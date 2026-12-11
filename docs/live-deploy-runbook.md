@@ -102,7 +102,8 @@ live daemon installs the sink today; other entry points are unaffected.
 `live_runner/deployment_validation.py::validate_deployment` is the single validity check. Every
 entry point runs it: deployment create and account re-point (the viewer API delegates to
 `live_runner/deployments_store.py::create_live_deployment` and `live_runner/deployments_store.py::update_live_deployment_account`,
-which compose the same rule functions because `shared` must not import `live_runner`), the YAML
+which compose the same rule functions (they moved here from `shared.database`,
+where `shared` had to avoid importing `live_runner`), the YAML
 config load (`live_runner/config_parser.py::parse_live_deployments_config`, used by preflight) and
 the daemon's stored-row load (`live_runner/daemon.py::_load_db_accounts_and_deployments`).
 
@@ -346,6 +347,18 @@ clean-up.
   `pending_cancel` here, unlike the
   entry-cancel sweep: the daemon gates the STOPPED stamp on this sweep being `complete`, and
   `pending_cancel` does not make an outcome incomplete, so it would be read as a clean sweep.)
+  The same settle budget bounds the pending-entry re-protection reads too, and it is spent
+  twice per cancelled pending — once for the parent, once for its legs — so one cancelled
+  partial fill can hold the adapter's order-book lock
+  (`live_runner/alpaca_adapter.py::_order_book_lock`) for up to ~7 s
+  (2 × 7 × 0.5 s); that is the accepted cost of never sizing the
+  re-protection OCO on a guess (#562).
+  The named entry cancel (`live_runner/alpaca_adapter.py::AlpacaLiveAdapter.cancel_orders`,
+  used by the strategy exit, expiry and supersede sweeps, the kill switch's `entries` halt and
+  the scoped STOPPED sweep) re-reads its cancels inside the same bound too, adding up to ~3 s
+  of lock hold per call: an order still listed `pending_cancel` afterwards is reported as
+  `pending_cancel`, anything else still listed as `failed`, so none of those callers reads an
+  unsettled cancel as a retirement (#562).
 - That verification is scoped to the symbols the sweep cancelled, and the scope is those
   symbols however many cancels it took to clear them - both legs of one orphaned bracket, or two
   brackets on one symbol, do not widen it, because the daemon runs this sweep every sync tick
@@ -912,6 +925,136 @@ unreadable states keep it. Accounts holding positions or orders placed
 for them; flatten or adopt them at the broker before relying on a clean
 report.
 
+On a **proven-hedging cTrader account** (`account_type()` reports `hedged`)
+the reconciler additionally runs a per-deployment, per-position pass (#422),
+after the halt machine (so its reads can never delay an entry halt):
+the net-per-symbol check above stays the floor, and on top of it every open
+ledger lot must map to exactly one open broker position. A lot resolves its
+position through the `broker_position_id` its entry fills persisted (#577),
+falling back to the adapter's opener resolver (the #382 order-list read,
+served by its bounded cache) for rows that predate the column. The pass
+reports, per deployment and position id:
+
+- `position_lot_missing` - a ledger lot has no open broker position;
+- `position_without_ledger_lot` - an open broker position no ledger lot
+  claims, with the deployments its recorded fills attribute it to;
+- `position_lot_qty_mismatch` - the claimed position's volume/side differs
+  from the lot's residual beyond the configured tolerance;
+- `position_cross_attribution` - one position claimed by several lots, or
+  recorded under several deployments' fills;
+- `position_attribution_ambiguous` / `position_attribution_unreadable` -
+  the ledger recorded several position ids for one entry, or the opener
+  resolver could not answer (fail closed).
+
+These findings page the ops alert channel with
+`alert=broker_reconciliation_position_mismatch` when the account's finding set
+CHANGES - the alert carries a digest of the set's stable identity fields, so a
+failing read whose message carries an elapsed time or timestamp does not read
+as a change every pass.
+`live_runner/broker_reconciliation.py::_FINDING_SIGNATURE_EXCLUDED_DETAIL_KEYS`
+names those fields' exclusions - exception text, the quantities that drift by a
+dust amount on a partial fill, the configured tolerance, and `budget_cause`
+(which resolver bound - the lookup cap, the phase deadline, or a read of this
+pass still in flight - tripped first is a per-pass accident): every one of them
+stays in the finding detail the report serves, but none of them may move the
+digest, or an unchanged set reads as changed and pages at every interval.
+
+Pages are bounded per ACCOUNT, independent of the digest: at most one page
+per account per
+`live_runner/broker_reconciliation.py::POSITION_MISMATCH_MIN_PAGE_SECONDS`,
+whatever set trips it. A changed set inside the window - a second
+deployment's new drift, or a structurally oscillating set (the documented
+mid-pass fill race, a read that sometimes misses its deadline) that would
+otherwise present a fresh digest every pass - is logged at INFO with
+`findings_changed: true`, the served report carries it, and its page is owed
+to the next window edge rather than dropped. While a set repeats unchanged
+the pass logs a plain INFO line (no alert marker - a marker would bypass the
+alert sink's level floor and page every pass) and re-pages on a bounded
+wall-clock cadence
+(`live_runner/broker_reconciliation.py::POSITION_FINDING_REPAGE_SECONDS`,
+one page per hour while the set holds) so a set nobody acts on cannot go
+quiet. Disabling reconciliation for an account
+clears the alert memory with the streak, so re-enabling it re-pages the first
+drifted pass. They mark the report
+`ok: false` / `mismatches: true`, but they deliberately do **not** feed
+`consecutive_mismatches` or the entry halt: only the net-per-symbol floor
+keeps that blast radius. Netted accounts, Alpaca and
+accounts whose type cannot be proven reconcile per-symbol only.
+
+A skipped per-position pass is never silent: `ok` stays the net floor's
+verdict, and `position_check_verified: false` is what marks the skip. A
+proven-hedging account whose per-position check was skipped serves
+`position_check_verified: false` in the account's report entry (`true` also
+for an account whose per-position check cannot run at all - netted, unproven,
+Alpaca - because there is nothing to verify), and it pages one of
+`alert=broker_reconciliation_account_type_unreadable` (an unreadable account
+type), `alert=broker_reconciliation_position_check_unsupported` (an adapter
+that cannot resolve exit position targets; only cTrader runs the pass today,
+and it implements the resolver) or
+`alert=broker_reconciliation_account_type_unknown` (a type this build does not
+know, with the observed value), or
+`alert=broker_reconciliation_position_check_failed` (the check itself raised).
+Each marker is gated to one page per account
+per `live_runner/broker_reconciliation.py::POSITION_SKIP_RELOG_SECONDS`, which
+matches the cTrader adapter's own 60 s negative cache for an unreadable read. The halt-bearing report fields stay
+`consecutive_mismatches` and `entries_halted_deployment_ids`; `mismatches:
+true` on its own means this pass found drift and nothing more, and a pass
+logs its shape (open lots, attribution rows, resolver lookups, findings) at
+INFO so a growing ledger is visible.
+
+The whole per-position phase - the account-type read, both ledger reads and the
+resolver lookups - shares ONE deadline, so one account cannot spend twice the
+bound while later accounts' halts wait behind it; the pass's INFO line records
+the phase's elapsed seconds. Within it the opener resolver may read a
+position's order list at the broker, so one pass makes at most 10 resolver
+calls - one call can read several positions' order lists of that symbol, each
+bounded by its own broker timeout and the phase's shared deadline. Lots the budget cannot reach are reported as
+`position_attribution_unreadable` - named by symbol and signal id - rather
+than silently passing, and the report returns to clean once the legacy lots
+close. An open position that may belong to such an unverified lot is reported
+with a `reason` (`resolver_budget_exhausted`, `resolver_no_match` or
+`resolver_unreadable` when one candidate explains it,
+`unverified_attribution` when several do) and
+`possible_owner_signal_ids`, so it cannot
+be read as a phantom orphan an operator would close. The pass's INFO line records how many claims were answered by a
+persisted `broker_position_id` versus by the opener resolver, so a green book
+that is not opener-proven stays visible. The order is deterministic (lexicographic
+by symbol, then deployment id, then signal id - a signal id is a UUID, so "earliest"
+means lexicographically first, not the oldest open position), so the SAME lots are
+re-tried every pass and the tail lots beyond the cap stay unverified -
+and loudly reported as such - until the book shrinks. A book that shrinks
+therefore frees cap slots, but only in lexicographic order: a lot that sorts
+last among the survivors can stay unverified while an older one is re-tried,
+which is why the unverified lot is reported by signal id rather than left to
+an operator's guess about ordering.
+
+A claim is only trusted when the position it names is an open position of the
+lot's own symbol, whichever answer named it. A persisted
+`broker_position_id` pointing at another symbol's position is reported as
+`position_lot_missing` (a recording bug, or swapped ids): a same-symbol swap
+between two lots of one deployment is the documented limit of the cost rule -
+both PR body and this section name it, and an opener read is what would catch
+it. Two broker rows for one position id are reported as
+`position_attribution_unreadable` rather than letting one position vanish
+from the pass.
+
+The per-position pass runs outside the account order-placement lock and may
+run concurrently with a live fill. On an account already proven hedged, both
+ledger reads are issued right after the broker snapshot - before compare,
+the terminal-order lookups and the halt machine - so the race window is the
+snapshot read itself rather than the whole slow phase; the first pass (and
+any account whose type is not yet proven) reads them inside the phase,
+after the account-type check, and the ahead-of-the-snapshot prefetch runs
+only on an account an earlier pass already proved hedged. A finding on a
+book that is filling
+mid-pass is a lead to verify, never an action.
+
+`position_lot_qty_mismatch` compares the ledger's own residual attribution
+with the broker's position volume: on a hedged book an unattributed
+deployment-level exit reduces the OLDEST lot in the ledger while the broker
+closes whichever position it closes, so such a finding is a lead to verify
+with an opener read before acting, not proof on its own.
+
 Settings live in deployment `settings` (see `live_deployments.example.yaml`).
 Broker state is account-level, so the strictest values across an account's
 deployments win:
@@ -1239,6 +1382,41 @@ What counts as "this deployment's" depends on the book:
   own order-placement section has its own, longer, 120 s wait bound
   (`live_runner/account_order_lock.py::ACCOUNT_ORDER_LOCK_TIMEOUT_SECONDS`).
 
+Working pending entries count against BOTH caps (#562): a resting
+stop/limit entry is committed-but-unfilled exposure no position row shows,
+so before this rule every deployment on an account could stack pendings
+past `max_positions` and `max_total_exposure` while the backtest engine
+counted them. The ledger's unfilled entry ORDERS
+(`live_runner/ledger/store.py::list_live_deployment_unfilled_entry_orders`) over every
+deployment on the account, filtered to the ones the broker still lists in
+`working_order_ids()`, are added to the account count — each also charged
+`max_risk_per_trade` in the risk-at-stake estimate — and this deployment's
+own working pendings are added to `deployment_count` on the attributed
+path (a sibling's pendings stay out of it, exactly like foreign positions).
+The count is per ORDER, not per ref: the ledger names one entry twice (its
+signal id, which is the broker's canonical client order id, plus the broker
+order id the placement persisted) and the broker lists a working order under
+both, so a single resting pending is one slot. The pending-entry read runs
+BEFORE the position read on both cap paths — a broker-side fill landing
+between the reads counts once (as the still-working order, or as the new
+position), never zero; only a fill inside the window itself double-counts,
+which over-refuses. A partially filled pending occupies two slots until its
+remainder resolves: the filled part is a broker position AND the unfilled
+remainder is still a working order. Only ledger-tracked pendings count — a
+working entry order placed manually at the broker consumes no cap slot,
+while manual positions do count through the position read.
+One exception (#562 decision (k)(a)): an internal-strategy signal that
+supersedes this deployment's own fill-less resting pendings carries their
+ids (`pending_entry_supersedes`), and the gate frees exactly those slots in
+the position counts and the risk-at-stake estimate, because the pre-submit
+hook then cancels them and refuses the entry unless every cancel is proven
+fill-less. The hookless `submit_order_with_risk` path drops the stamp. See
+`docs/live-risk-consistency.md`.
+An unreadable ledger or working-order read refuses the entry with
+`UnreadableWorkingOrdersError` and an ERROR alert
+(`alert=working_pending_entries_unreadable`), the same fail-closed rule as
+the unreadable-quantity case above.
+
 Both caps are validated when the deployment is written
 (`risk/live.py::deployment_position_limits`), so a malformed value is
 refused at creation rather than at the first entry.
@@ -1409,9 +1587,9 @@ with the lock held until the process dies. The daemon requires CPython's `asynci
 worker join reads CPython's private `_default_executor`, and a foreign loop policy (e.g.
 `uvloop`, already in `requirements.txt` for other components) has no executor the join can
 verify, so the daemon refuses to start at all - `WorkerJoinUnsupportedError`, exit 5, before
-the lock is taken. Do not install a loop policy for the live daemon. `systemctl stop` sends SIGTERM, which this build does
-not handle: the daemon dies immediately with no drain (graceful SIGTERM shutdown is a separate
-change). Deploy this build as stop, deploy, start - the first rollout is **not** protected against
+the lock is taken. Do not install a loop policy for the live daemon. `systemctl stop` sends SIGTERM, which this build
+handles with the bounded drain documented under "Stopping the daemon" below - the same SIGTERM/SIGINT path, exit code
+and worst-case budget apply. Deploy this build as stop, deploy, start - the first rollout is **not** protected against
 a daemon already running an older, lockless build: stop the old daemon before starting this one.
 A systemd unit with `Restart=always` (see `scripts/setup_services.sh`)
 therefore retries a second-instance refusal (exit 3) every `RestartSec` and logs it each time:
@@ -1499,8 +1677,12 @@ stays on the account-equity scale, so the same fractions apply:
   operator reset, which also re-bases the peak to the current equity.
 
 On breach the breaker blocks **new entries only** — exits are never blocked
-(PAUSED semantics), and resting entry orders already at the broker are NOT
-cancelled; they are the same class of exposure a manual PAUSE leaves. A
+(PAUSED semantics). Resting pending entries are the exception to "orders left
+untouched": the internal strategy runner cancels a deployment's resting
+pendings whenever it stops managing it — PAUSED, opted out of the runner,
+unusable config, unloadable strategy, or an adapter that cannot serve its
+bars — because nothing would manage a later fill (#562). Each cancelled
+pending is logged at WARNING with the reason. A
 breach latches and alerts once per episode through the `data.alert` log path —
 until #331 lands that is an ERROR log line (picked up by Sentry), not a
 webhook. An unreadable breaker state, unreadable equity, or a deployment P&L
@@ -1613,6 +1795,15 @@ ERROR with `data.alert = "loss_breaker_pnl_unmeasurable"` and a `reason`:
   value or a two-sided quote for a symbol with an open ledger position.
   Usually transient (market closed, symbol halted); if it persists, check the
   symbol's market-data classification and the adapter's quote/pip path.
+  On the daemon's balance poll (no entry is refused there), `unusable_quote`
+  pages only once the account's gap has lasted
+  `live_runner/loss_breaker.py::UNUSABLE_QUOTE_PAGE_GRACE_SECONDS` (45 s, i.e.
+  it survived the next minute poll), so a cTrader quote timeout at a busy bar
+  boundary (the US cash open) that recovers by the next poll does not page
+  (#663). The gap is per account: the alert carries `account_gap_seconds`
+  and the `first_failed_symbol` that opened it next to the current `symbol`.
+  A measurement on the entry path refuses an entry and pages at once, and
+  every failure still logs a WARNING.
 - `flows_unreadable` — the ledger query itself raised; check the database.
 
 Pip values are cached per account+symbol per UTC day (a pip value is in the
@@ -1693,7 +1884,7 @@ daemon reads it again on its first tick after starting.
 
 | Mode | New entries | Working orders | Open positions |
 |------|-------------|----------------|----------------|
-| `entries` | refused | left alone | left alone |
+| `entries` | refused | resting pending entries cancelled; other working orders left alone | left alone |
 | `orders` | refused | cancelled, except orders that protect or reduce a live position | left alone |
 | `flatten` | refused | cancelled | closed, then the protections the flatten orphaned are swept |
 
@@ -1786,7 +1977,9 @@ Every attempt, refused ones included, is attributed in `live_control_audit`
   *deployment execution* listeners are gated on the runnable set, so retention never grants
   trading permission; what stops an entry is the entry gate itself.
 - It does not stop the live trailing-stop loop (#167). A `flatten` sweep cancels what the flatten
-  orphaned; an `entries` halt leaves every working order exactly where it is.
+  orphaned; an `entries` halt leaves every working order exactly where it is except the
+  account's resting pending entries, which the sweep cancels — a pending is new exposure,
+  not a working order protecting a position.
 - It does not replace STOPPED. A STOPPED deployment is a deployment-level stop enforced once per
   transition; the kill switch is an account- or platform-level halt that stays in force until it
   is lifted.
@@ -1834,6 +2027,7 @@ Bars are keyed by canonical pair (`BTC/USD`) in every spelling (`BTCUSD`, `btc-u
 - A reconciled fill whose order has no usable `filled_avg_price` is not stored; the next reconciliation pass (adapter connect) retries it. Otherwise the missing QUANTITY is always stored. Its price is `(avg*broker_qty - sum(local price*qty)) / missing_qty`, labelled `derived`, when every local leg has a usable price and the result lies within 10% of the order's average (`REMAINDER_PRICE_MAX_REL_DEVIATION`); otherwise it is stored at `0.0` with `derived_unavailable`, so exit sizing and duplicate-order protection still see the quantity.
 - `live_executions.timestamp` drives PnL ordering and is never invented (#135). A fill takes the stream event's own timestamp, then the order's `filled_at`, then its `updated_at`; a stamp that carries no time of day (a bare date such as `2026-11-03`) is refused rather than read as midnight. When none parses, no row is stored: the stream path logs the quantity it dropped (`filled_qty`, `broker_cumulative_filled_qty`) and the reconciled path logs `missing_filled_qty`, and both say the retry is the next adapter connect, because Alpaca reconciliation runs on `connect()` only - there is no periodic pass. Until then the local filled quantity understates the broker's, so exit sizing and duplicate-order protection size against a flat position.
 - Every PnL reader treats a `sent_bad`/`absent`/`derived_unavailable` (or non-positive) price as unknown: API rows carry `actual_price: null` and `slippage: null`, and live stats report `total_pnl: null`, `pnl_complete: false` and `price_unknown_count`; the frontend shows "incomplete" instead of a number.
+- The same rule now covers every numeric field the viewer publishes (G22, #626): positions carry `qty`/`entry_price`/`current_price: null` and trades carry `theoretical_price`/`filled_qty: null` when the stored value is missing, non-finite or unusable — a `NaN` can no longer reach `JSONResponse` as a 500. Live stats publish `win_rate`, `current_balance`, `current_equity`, `max_drawdown` and `max_drawdown_pct` as `null` (with a `missing_reasons` entry) when there are zero closed round trips or no balance snapshots yet, instead of a measured-looking `0`. Consumers must treat these fields as nullable; a `null` renders "—", never `$0.00` or `0.0%`.
 
 ## Signal Bot Health Check (#158)
 
@@ -1889,6 +2083,15 @@ not warned at.
   an `INFO` summary naming the deployments it re-halted. An already-halted
   deployment logs nothing (re-writing it would move `updated_at` every pass), and
   a halt that cannot be written is its own `ERROR` alert.
+- The re-halt pass itself is bounded and backing off
+  (`live_runner/daemon_supervisor.py::CONFLICT_ENFORCE_TIMEOUT_SECONDS`,
+  `CONFLICT_ENFORCE_ALERT_THRESHOLD`): one wedged enforcement call is
+  abandoned after 30 s rather than pinning an executor worker, a failed pass
+  alerts `ERROR` on each of the first 3 consecutive ticks, escalates once at
+  `CRITICAL`, then continues at `INFO` until a success resets the count. Both
+  are compile-time safety bounds - deliberately not runtime-tunable - so
+  changing the paging sensitivity means a code change and a deploy, not a
+  config edit.
 
 **`PAUSED` still allows exits** (maintainer decision, #126). A pause blocks new
 entries and still dispatches exit-only signals, matching the `PAUSED` row of the

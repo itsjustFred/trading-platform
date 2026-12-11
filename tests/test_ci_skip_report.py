@@ -1180,6 +1180,13 @@ _NON_MONEY_PATH_MODULES = {
         "order/risk math"
     ),
     "tests.test_venue_calendar": "venue calendar helpers",
+    "tests.test_viewer_features": (
+        "#635 viewer dispatch (differential) tests: the backtest engine "
+        "runs in a subprocess via runner.job_viewer / runner.cli, and the "
+        "in-process runner.engines.base import only resolves strategy "
+        "parameters for the params-untouched assertion — no order/risk "
+        "math runs in-process"
+    ),
 }
 
 # The dataset-gated strategy suite (#289): every skip it emits is the data
@@ -1229,6 +1236,19 @@ def test_every_money_path_importing_module_is_classified() -> None:
         "classify them so their skips cannot pass silently: "
         + ", ".join(unclassified)
     )
+
+
+def test_job_grid_differential_modules_stay_gated():
+    """The anchored ``MUST_NOT_SKIP_PATTERNS`` entries covering the
+    job-grid/job-spec/run-request differentials must keep matching the
+    real module paths — a rename or package split would silently un-gate
+    the money-path tests the patterns exist to protect."""
+    tests_root = Path(__file__).resolve().parents[1] / "tests"
+    for rel in ("test_job_grid.py", "test_job_spec.py", "test_run_request.py"):
+        path = tests_root / rel
+        assert path.is_file(), rel
+        classname = "tests." + path.stem
+        assert is_money_path(classname), classname
 
 
 def test_every_must_not_skip_pattern_matches_a_real_module() -> None:

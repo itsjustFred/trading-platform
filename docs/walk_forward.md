@@ -128,6 +128,16 @@ The optimization result JSON now carries the following keys (in addition to the 
   - `test_distribution`: `{count, share_profitable, median_target_metric, target_metric, spearman_validation_to_test, ranked_by_test, note}`
   - `overfitting`: `{passed, checks: {degradation, deflated_sharpe}, thresholds, reasons, degradation, deflated_sharpe, metric, train_metric_value, validation_metric_value, n_selectable_trials, var_sharpe_per_obs, note}`
 
+### `job_routing`
+Every optimizer result (parameter-search and risk-parity modes) and every
+strategy walk-forward report carries `job_routing`:
+`{"job_spec": n, "legacy": m, "fallback_reasons": {reason: count}}`. Each train,
+validation, holdout or fold run builds its engine config through the job spec
+(`runner/job_trials.py`, sub-day window bounds use the datetime `range` form);
+runs the spec cannot express keep the legacy construction and are counted under
+their reason. See `docs/backtest_job_spec.md` ("Optimizer and walk-forward
+windows"). Results are identical on both paths.
+
 ### Migration
 **No migration of old results.** Existing two-way optimization results are left as they are; they render exactly as before with no `three_way` section. All backtests and optimizations will be recomputed later.
 

@@ -33,6 +33,7 @@ from runner.engines.base import (
     resolve_strategy_parameters,
 )
 from runner.engines.registry import get_engine
+from runner.job import emit_progress_stdout
 from runner.promotion_cli import add_promote_parser
 from runner.run_request import EngineRunRequest, build_backtest_config
 from runner.slippage import SLIPPAGE_CAPABLE_ENGINES, assert_slippage_supported
@@ -46,8 +47,8 @@ from runner.universe_provenance import (
     universe_provenance,
 )
 from runner.walkforward import run_walkforward
-from shared import ohlcv_store
-from shared.backtest_store import save_result_to_sqlite
+from shared import backtest_store, ohlcv_store
+from shared.backtest_store import BACKTESTS_DIR
 from shared.constants import DATA_DIR, normalize_timeframe
 from shared.logging import ensure_log_dir, get_logger
 from shared.models import StrategyType
@@ -55,8 +56,6 @@ from shared.sentry import initialize_sentry
 from shared.strategy_registry import detect_strategy_type
 
 logger = get_logger("runner")
-
-BACKTESTS_DIR = DATA_DIR / "backtests"
 
 HELP_INITIAL_CAPITAL = "Initial capital"
 HELP_OVERRIDE_DATA_DIR = "Override data directory"
@@ -95,6 +94,12 @@ def _detect_date_range(symbols: list[str], timeframe: str, data_dir: str = "") -
     Single-symbol callers with a plain ``data_dir`` may use the cheaper
     per-symbol facet in ``runner.backtest_grid._detect_date_range``; both share
     the same loud-failure contract (F19) over the same parquet layout.
+
+    Detection ranks datasets like ``find_dataset`` does, so with no
+    ``--data-source`` the detected window describes the dataset the engines
+    load. A ``--data-source`` filter is NOT applied here (it was not applied
+    before either), so the two can still disagree when the flag selects a
+    different source than the ranking.
     """
     data_root = Path(data_dir) if data_dir else DATA_DIR
     ohlcv_root = ohlcv_store.store_root(data_root)
@@ -107,19 +112,17 @@ def _detect_date_range(symbols: list[str], timeframe: str, data_dir: str = "") -
         )
 
     for symbol in symbols:
-        entries = ohlcv_store.list_datasets(
-            data_root, symbol=symbol, timeframe=normalized_timeframe
-        )
-        if not entries:
-            # Same fallback as the old scan: any timeframe stored for the
-            # symbol still contributes a covered period.
-            entries = ohlcv_store.list_datasets(data_root, symbol=symbol)
-        if not entries:
+        entry = ohlcv_store.find_dataset(data_root, symbol, normalized_timeframe)
+        if entry is None:
+            # Same fallback as the old scan: the best-ranked dataset at any
+            # timeframe still contributes a covered period.
+            candidates = ohlcv_store.find_datasets(data_root, symbol)
+            entry = candidates[0] if candidates else None
+        if entry is None:
             raise ValueError(
                 f"No OHLCV data found for {symbol}/{normalized_timeframe} under "
                 f"{ohlcv_root}; refusing to fabricate a backtest date range"
             )
-        entry = min(entries, key=lambda item: item.path.as_posix())
         bounds = ohlcv_store.dataset_bounds(entry)
         if bounds is None:
             logger.warning(
@@ -181,7 +184,7 @@ def cmd_run(args):
     progress_callback: Callable[[float, str], None] | None = None
     if bool(getattr(args, "progress_stdout", False)):
         def _stdout_progress(percent: float, message: str) -> None:
-            print(f"PROGRESS:{percent:.2f}:{message}", flush=True)
+            emit_progress_stdout(percent, message)
 
         progress_callback = _stdout_progress
 
@@ -377,7 +380,6 @@ def cmd_run(args):
 
     # Save result
     _emit_progress(progress_callback, 95.0, "Saving results...")
-    BACKTESTS_DIR.mkdir(parents=True, exist_ok=True)
     if args.output:
         output_path = args.output
     else:
@@ -389,12 +391,26 @@ def cmd_run(args):
         # serialized JSON omits indicators. The flag exists only on the
         # grid/matrix commands, which opt in explicitly.
         result.indicators = []
-    result.save(output_path)
-    if not getattr(args, "skip_sqlite", False):
-        try:
-            save_result_to_sqlite(result)
-        except Exception as exc:  # except-kind: best-effort - SQLite persist is best-effort
-            logger.warning("Could not persist backtest to SQLite: %s", exc, exc_info=True)
+    try:
+        backtest_store.save(
+            result,
+            path=output_path,
+            sqlite=not getattr(args, "skip_sqlite", False),
+        )
+    except backtest_store.BacktestSqlitePersistError as exc:
+        logger.warning("Could not persist backtest to SQLite: %s", exc, exc_info=True)
+        # The artifact is on disk; the row is not, so a standalone CLI user
+        # must not read the success line as a fully persisted run (the corpus
+        # scripts treat this same error as a failure). The caveat goes on its
+        # own line, deliberately NOT prefixed with ``Saved to:``: that prefix
+        # is a machine-read contract — the viewer's run task parses it for
+        # the artifact path — and a decorated path parses as prose, losing
+        # the run's result link, which is exactly the harm this branch fixes.
+        logger.warning(
+            "The JSON artifact only: %s — the SQLite row is missing. "
+            "Run `migrate_json_to_sqlite` to back-fill it.",
+            output_path,
+        )
     logger.info(
         "Result: %d trades, total PnL: $%.2f", len(result.trades), sum(t.pnl for t in result.trades)
     )

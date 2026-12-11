@@ -53,6 +53,13 @@ export interface RunBacktestRequest {
   max_leverage?: number;
   modeling_resolution?: string;
   parameters?: Record<string, number | string>;
+  /** Explicit cost declarations (#635), shaped like the job spec's cost
+   * fields. Omit for today's behaviour; declaring the same cost in
+   * `parameters` too is refused with a 422. */
+  fees?: "zero" | { rate?: number; flat_per_trade?: number };
+  slippage?: "none" | "zero" | "spread" | "bps" | "auto";
+  slippage_bps?: number;
+  slippage_default_bps?: number;
 }
 
 export interface RunBacktestResponse {
@@ -516,23 +523,30 @@ export interface BacktestStats {
   sortino: number | null;
   max_drawdown_pct: number | null;
   max_drawdown_duration: string;
-  win_rate: number;
-  profit_factor: number;
+  // null when no trades exist or the producer recorded it unmeasured; the
+  // card renders an em dash, never a coerced 0%.
+  win_rate: number | null;
+  // null when the run has trades but no losers (or the producer recorded it
+  // unmeasured); the card renders an em dash, never a red "0.00".
+  profit_factor: number | null;
   total_trades: number;
   avg_trade_pnl: number | null;
   total_return: number | null;
   avg_win: number;
   avg_loss: number;
-  best_trade: number;
-  worst_trade: number;
+  // null on a no-trade run: there is no measured extreme or expectancy (G22).
+  best_trade: number | null;
+  worst_trade: number | null;
   avg_bars_held: number;
   calmar: number | null;
-  expectancy: number;
+  expectancy: number | null;
   psr?: number | null;
   p_value?: number | null;
   // #132: equity reached zero; return ratios above are null by definition.
   ruined?: boolean;
   ruin_time?: string | null;
+  /** Why each unmeasured figure is missing, keyed by payload field name. */
+  missing_reasons?: Record<string, string>;
   [key: string]: unknown;
 }
 
@@ -837,12 +851,16 @@ export interface LiveAccountStats {
   price_unknown_count?: number;
   total_commission?: number | null;
   commission_unknown_count?: number;
+  commission_corrupt_count?: number;
   net_pnl?: number | null;
   net_pnl_complete?: boolean;
-  current_balance: number;
-  current_equity: number;
-  max_drawdown: number;
-  max_drawdown_pct: number;
+  /** Why each null stat is missing, keyed by payload field name (G22). */
+  missing_reasons?: Record<string, string>;
+  /** null when no balance snapshots exist yet — never a measured 0 (G22). */
+  current_balance: number | null;
+  current_equity: number | null;
+  max_drawdown: number | null;
+  max_drawdown_pct: number | null;
 }
 
 export interface LiveTradeSlippage {
@@ -852,7 +870,8 @@ export interface LiveTradeSlippage {
   account_id: string;
   symbol: string;
   action: string;
-  theoretical_price: number;
+  /** null: the signal price was not stated or is not usable (G22). */
+  theoretical_price: number | null;
   /** null: the fill's price is unknown (not stated, or not derivable); never a fill at 0. */
   actual_price: number | null;
   /** observed | derived | sent_bad | absent | derived_unavailable; null for legacy rows. */
@@ -876,7 +895,8 @@ export interface LiveTradeSlippage {
   message_received_at?: string | null;
   order_submitted_at?: string | null;
   broker_ack_at?: string | null;
-  filled_qty: number;
+  /** null: the filled size was not stated or is not usable (G22). */
+  filled_qty: number | null;
   /** null: the fee is not known yet (Alpaca posts crypto fees end of day); not a zero fee. */
   commission: number | null;
   position_size?: number | null;
@@ -903,16 +923,18 @@ export interface LiveTradesResponse {
 }
 
 export interface LiveDashboardAccount extends LiveAccount {
-  current_equity: number;
-  current_balance: number;
+  /** null when no usable balance snapshot exists — unknown, not $0 (G22). */
+  current_equity: number | null;
+  current_balance: number | null;
   /** `null` when a fill price was unusable: the figure is unknown, not zero. */
   total_trades: number | null;
   total_pnl: number | null;
 }
 
 export interface LiveDashboardStrategy extends LiveDeploymentConfig {
-  capital_allocation: number;
-  account_equity: number;
+  /** null when the account's equity (or the fleet total) is unknown (G22). */
+  capital_allocation: number | null;
+  account_equity: number | null;
 }
 
 export interface LiveDashboardResponse {
@@ -920,7 +942,8 @@ export interface LiveDashboardResponse {
   accounts: LiveDashboardAccount[];
   active_strategies: LiveDashboardStrategy[];
   capital: {
-    total_equity: number;
+    /** null when any account's equity is unknown — the sum would understate (G22). */
+    total_equity: number | null;
     active_account_count: number;
     active_strategy_count: number;
   };
@@ -948,10 +971,12 @@ export interface LiveQuoteResponse {
 
 export interface LivePosition {
   symbol: string;
-  qty: number;
-  entry_price: number;
-  current_price: number;
-  unrealized_pnl: number;
+  /** null: the broker did not state a usable size/price (G22). */
+  qty: number | null;
+  entry_price: number | null;
+  current_price: number | null;
+  /** null: the broker did not state an unrealized P&L, or it was non-finite; not a measured zero. */
+  unrealized_pnl: number | null;
 }
 
 export interface LivePositionsResponse {
@@ -1018,6 +1043,8 @@ export interface BacktestListItem {
   psr?: number | null;
   p_value?: number | null;
   win_rate?: number | null;
+  /** #132: the run's equity hit zero, so its return metrics are undefined. */
+  ruined?: boolean;
   equity_mini?: number[];
 }
 
@@ -1034,6 +1061,8 @@ export interface BacktestMetadataItem {
   max_drawdown: number | null;
   trade_count: number;
   win_rate: number | null;
+  /** #132: the run's equity hit zero, so its return metrics are undefined. */
+  ruined?: boolean;
   start_date: string;
   end_date: string;
   created_at: string;

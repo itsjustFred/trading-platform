@@ -588,6 +588,7 @@ def _leased_run(
     patch_exit_ledger: bool = False,
     adapter_positions: list[dict[str, Any]] | None = None,
     decision=None,
+    pre_submit=None,
 ):
     adapter = _Adapter(
         positions=(
@@ -631,6 +632,7 @@ def _leased_run(
             live_signal,
             is_exit=is_exit,
             decision=decision,
+            pre_submit=pre_submit,
         )
     )
     return outcome, events, adapter
@@ -1138,6 +1140,369 @@ def test_gate_check_allows_a_clean_entry(account) -> None:
     assert decision.prepared_signal.metadata["qty"] == decision.qty
 
 
+# ── #527: pending (resting stop/limit) entries through the gate ──────────────
+
+
+def _pending_entry_signal(
+    deployment: LiveDeploymentConfig,
+    *,
+    order_type: str = "stop",
+    level: float = 105.0,
+    theoretical_price: float = 105.0,
+    extra_metadata: dict[str, Any] | None = None,
+) -> LiveSignal:
+    """A pending entry as the runner emits it: the resting level IS the
+    resolved entry (``theoretical_price``), SL/TP absolute."""
+    return LiveSignal(
+        deployment_id=str(deployment.id),
+        symbol="AAPL",
+        action="buy",
+        theoretical_price=theoretical_price,
+        timestamp=datetime.now(timezone.utc),
+        metadata={
+            "stop_loss": 95.0,
+            "take_profit": 110.0,
+            "pending_entry_order_type": order_type,
+            "pending_entry_level": level,
+            **dict(extra_metadata or {}),
+        },
+    )
+
+
+def test_gate_allows_pending_entry_when_adapter_supports(account) -> None:
+    """A resting stop entry on a capable adapter passes the whole gate: the
+    deviation-vs-entry rule is replaced by the quote freshness check, and
+    the pending contract survives onto the prepared signal."""
+    deployment = _deployment()
+    adapter = _Adapter()
+    adapter._pending_entry_order_types = frozenset({"stop", "limit"})
+    signal = _pending_entry_signal(deployment)
+
+    decision = asyncio.run(EntryGate(adapter, deployment, signal).check())
+
+    assert isinstance(decision, Allow)
+    assert decision.qty > 0
+    prepared = decision.prepared_signal
+    assert prepared is not None
+    metadata = prepared.metadata
+    assert metadata["pending_entry_order_type"] == "stop"
+    assert metadata["pending_entry_level"] == pytest.approx(105.0)
+    assert metadata["entry_price"] == pytest.approx(105.0)
+
+
+def test_gate_rejects_pending_entry_when_adapter_lacks_capability(account) -> None:
+    """An adapter that cannot carry protective SL/TP on the order type is
+    refused loudly at the gate — never degraded to a market entry."""
+    deployment = _deployment()
+    adapter = _Adapter()  # default: no pending-entry capability
+    signal = _pending_entry_signal(deployment)
+
+    decision = asyncio.run(EntryGate(adapter, deployment, signal).check())
+
+    assert isinstance(decision, Reject)
+    assert decision.reason == "pending_entry"
+    assert isinstance(decision.exc, ValueError)
+    assert adapter.submitted == []
+
+
+def test_gate_rejects_pending_entry_level_mismatch(account) -> None:
+    """The pending level must BE the resolved entry — a mismatch means the
+    metadata was altered between sizing and assembly."""
+    deployment = _deployment()
+    adapter = _Adapter()
+    adapter._pending_entry_order_types = frozenset({"stop", "limit"})
+    signal = _pending_entry_signal(
+        deployment, level=105.0, theoretical_price=100.0
+    )
+
+    decision = asyncio.run(EntryGate(adapter, deployment, signal).check())
+
+    assert isinstance(decision, Reject)
+    assert decision.reason == "pending_entry"
+    assert isinstance(decision.exc, ValueError)
+
+
+def test_gate_rejects_malformed_pending_metadata(account) -> None:
+    """A pending marker without a usable level fails closed at the gate."""
+    deployment = _deployment()
+    adapter = _Adapter()
+    adapter._pending_entry_order_types = frozenset({"stop", "limit"})
+    signal = _pending_entry_signal(
+        deployment, extra_metadata={"pending_entry_level": None}
+    )
+    # ``None`` removes the level the helper stamped: rebuild without it.
+    signal.metadata.pop("pending_entry_level")
+
+    decision = asyncio.run(EntryGate(adapter, deployment, signal).check())
+
+    assert isinstance(decision, Reject)
+    assert decision.reason == "pending_entry"
+    assert isinstance(decision.exc, ValueError)
+
+
+def test_gate_rejects_unknown_pending_order_type(account) -> None:
+    deployment = _deployment()
+    adapter = _Adapter()
+    adapter._pending_entry_order_types = frozenset({"stop", "limit"})
+    signal = _pending_entry_signal(deployment, order_type="stop_limit")
+
+    decision = asyncio.run(EntryGate(adapter, deployment, signal).check())
+
+    assert isinstance(decision, Reject)
+    assert decision.reason == "pending_entry"
+    assert isinstance(decision.exc, ValueError)
+
+
+def test_gate_rounds_pending_level_onto_adapter_tick(account) -> None:
+    """#527 review: the resting trigger is rounded onto the instrument's
+    tick, non-aggressively, by the adapter's hook; the persisted
+    ``pending_entry_level`` is the rounded value while ``entry_price``
+    keeps the strategy's resolved level as the sizing reference."""
+    deployment = _deployment()
+    adapter = _Adapter()
+    adapter._pending_entry_order_types = frozenset({"stop", "limit"})
+
+    def _round(**kwargs: Any) -> float:
+        # Buy stop rounds UP to the next whole dollar: 105.4 -> 106.0.
+        assert kwargs["level"] == pytest.approx(105.4)
+        assert kwargs["order_type"] == "stop"
+        assert kwargs["action"] == "buy"
+        return 106.0
+
+    adapter.round_pending_entry_level = _round  # type: ignore[method-assign]
+    signal = _pending_entry_signal(
+        deployment, level=105.4, theoretical_price=105.4
+    )
+
+    decision = asyncio.run(EntryGate(adapter, deployment, signal).check())
+
+    assert isinstance(decision, Allow)
+    prepared = decision.prepared_signal
+    assert prepared is not None
+    assert prepared.metadata["pending_entry_level"] == pytest.approx(106.0)
+    assert prepared.metadata["entry_price"] == pytest.approx(105.4)
+
+
+@pytest.mark.parametrize("rounded", [float("nan"), float("inf"), float("-inf")])
+def test_gate_rejects_pending_level_rounding_to_non_finite(
+    account, rounded: float
+) -> None:
+    """#562 code-review: a non-finite rounded trigger slips past a ``<= 0``
+    comparison (``nan <= 0`` is False and ``inf`` compares greater than
+    everything), so the guard has to name finiteness explicitly. A NaN or
+    infinite resting level would be persisted and submitted - an order that
+    can never fire honestly. The strategy level stays finite, so only the
+    rounding hook can produce it."""
+    deployment = _deployment()
+    adapter = _Adapter()
+    adapter._pending_entry_order_types = frozenset({"stop", "limit"})
+    adapter.round_pending_entry_level = lambda **kwargs: rounded  # type: ignore[method-assign]
+    signal = _pending_entry_signal(deployment)
+
+    decision = asyncio.run(EntryGate(adapter, deployment, signal).check())
+
+    assert isinstance(decision, Reject)
+    assert decision.reason == "pending_entry"
+    assert isinstance(decision.exc, ValueError)
+
+
+@pytest.mark.parametrize("rounded", [0.0, -1.0])
+def test_gate_rejects_pending_level_rounding_to_nonpositive(
+    account, rounded: float
+) -> None:
+    """#562 review (SF1 hardening): a pending whose tick-rounded resting
+    level is <= 0 can never trigger (a sell stop / buy limit at 0 rests
+    forever or is broker-rejected) — refuse it at the gate. The strategy
+    level stays sane so sizing passes and only the new guard can refuse."""
+    deployment = _deployment()
+    adapter = _Adapter()
+    adapter._pending_entry_order_types = frozenset({"stop", "limit"})
+    adapter.round_pending_entry_level = lambda **kwargs: rounded  # type: ignore[method-assign]
+    signal = _pending_entry_signal(deployment)
+
+    decision = asyncio.run(EntryGate(adapter, deployment, signal).check())
+
+    assert isinstance(decision, Reject)
+    assert decision.reason == "pending_entry"
+    assert isinstance(decision.exc, ValueError)
+
+
+def test_gate_substitutes_already_crossed_stop_with_market_entry(account) -> None:
+    """#527 review (decision d): a buy stop at or below the current ask would
+    trigger immediately — the order is submitted as the market entry it
+    became, with the pending contract stripped and the substitution
+    recorded."""
+    deployment = _deployment()
+    adapter = _Adapter(
+        quote=LiveQuote(
+            bid=99.5,
+            ask=100.5,
+            timestamp=datetime.now(timezone.utc),
+            source="test",
+            timestamp_source="broker",
+        )
+    )
+    adapter._pending_entry_order_types = frozenset({"stop", "limit"})
+    # Buy stop at 100.0 <= ask 100.5: already crossed at placement.
+    signal = _pending_entry_signal(
+        deployment, level=100.0, theoretical_price=100.0
+    )
+
+    decision = asyncio.run(EntryGate(adapter, deployment, signal).check())
+
+    assert isinstance(decision, Allow)
+    prepared = decision.prepared_signal
+    assert prepared is not None
+    metadata = prepared.metadata
+    assert "pending_entry_order_type" not in metadata
+    assert "pending_entry_level" not in metadata
+    assert "pending_entry_expiry_time" not in metadata
+    assert metadata["pending_entry_substitution"] == "stop_level_already_crossed"
+    assert metadata["pending_entry_substituted_level"] == pytest.approx(100.0)
+
+
+def test_gate_substitutes_stop_exactly_at_the_quote(account) -> None:
+    """#562 review: the crossed check is ``<=``/``>=``, not strict — a buy
+    stop AT the ask already triggers on any uptick, so it is a market entry.
+    (A strict ``<`` mutant survived mutation testing on this boundary.)"""
+    deployment = _deployment()
+    adapter = _Adapter(
+        quote=LiveQuote(
+            bid=100.0,
+            ask=100.0,
+            timestamp=datetime.now(timezone.utc),
+            source="test",
+            timestamp_source="broker",
+        )
+    )
+    adapter._pending_entry_order_types = frozenset({"stop", "limit"})
+    # Buy stop at 100.0 == ask 100.0: exactly at the boundary, still crossed.
+    signal = _pending_entry_signal(
+        deployment, level=100.0, theoretical_price=100.0
+    )
+
+    decision = asyncio.run(EntryGate(adapter, deployment, signal).check())
+
+    assert isinstance(decision, Allow)
+    prepared = decision.prepared_signal
+    assert prepared is not None
+    metadata = prepared.metadata
+    assert "pending_entry_order_type" not in metadata
+    assert metadata["pending_entry_substitution"] == "stop_level_already_crossed"
+
+
+def test_substituted_market_entry_still_faces_the_price_deviation_cap(
+    account,
+) -> None:
+    """#562 pre-mortem (moderate): a crossed stop is submitted as the MARKET
+    entry it became, so it must face the same deviation cap every market
+    entry does - nothing about the substitution exempts it.
+
+    What makes it face the cap lives in an ORDERING: the gate strips the
+    pending keys at assembly, so by the time the pre-submit caps re-derive
+    their figures the prepared signal is a plain market entry whose
+    ``entry_price`` is the substituted level. Nothing asserts that chain,
+    so a refactor that passes the raw signal to the caps (or moves the strip
+    after them) would let a drifted fill land unrefused. Here the gate
+    reads a tight quote, the market then runs away, and the caps refuse the
+    submission on their own read.
+    """
+    from live_runner.pre_submit_caps import enforce_pre_submit_caps
+    from risk.config import RiskConfig
+
+    deployment = _deployment()
+    adapter = _Adapter(
+        quote=LiveQuote(
+            bid=99.5,
+            ask=100.5,
+            timestamp=datetime.now(timezone.utc),
+            source="test",
+            timestamp_source="broker",
+        )
+    )
+    adapter._pending_entry_order_types = frozenset({"stop", "limit"})
+    # Buy stop at 100.0 <= ask 100.5: crossed at the gate's read.
+    signal = _pending_entry_signal(
+        deployment, level=100.0, theoretical_price=100.0
+    )
+
+    decision = asyncio.run(EntryGate(adapter, deployment, signal).check())
+    assert isinstance(decision, Allow)
+    prepared = decision.prepared_signal
+    assert prepared is not None
+    assert "pending_entry_order_type" not in prepared.metadata
+    assert prepared.metadata["pending_entry_substitution"] == (
+        "stop_level_already_crossed"
+    )
+
+    # The market runs 10 % between the gate's read and the pre-submit caps'.
+    drifted = _Adapter(
+        quote=LiveQuote(
+            bid=110.0,
+            ask=110.0,
+            timestamp=datetime.now(timezone.utc),
+            source="test",
+            timestamp_source="broker",
+        )
+    )
+    with pytest.raises(PreSubmitCapViolation, match="price_deviation"):
+        asyncio.run(
+            enforce_pre_submit_caps(
+                drifted,
+                deployment,
+                prepared,
+                qty=200.0,
+                risk_config=RiskConfig(max_risk_per_trade=0.01),
+            )
+        )
+    assert drifted.submitted == []
+
+
+def test_gate_keeps_uncrossed_stop_pending(account) -> None:
+    """The mirror of the substitution: a buy stop ABOVE the ask still rests
+    as a pending order — the default quote (100/100) vs level 105."""
+    deployment = _deployment()
+    adapter = _Adapter()
+    adapter._pending_entry_order_types = frozenset({"stop", "limit"})
+    signal = _pending_entry_signal(deployment)
+
+    decision = asyncio.run(EntryGate(adapter, deployment, signal).check())
+
+    assert isinstance(decision, Allow)
+    prepared = decision.prepared_signal
+    assert prepared is not None
+    assert prepared.metadata["pending_entry_order_type"] == "stop"
+    assert "pending_entry_substitution" not in prepared.metadata
+
+
+def test_gate_leaves_marketable_limit_pending(account) -> None:
+    """Decision (d): a LIMIT already marketable is submitted as the limit —
+    the broker fills at the better price; no substitution."""
+    deployment = _deployment()
+    adapter = _Adapter(
+        quote=LiveQuote(
+            bid=99.5,
+            ask=100.5,
+            timestamp=datetime.now(timezone.utc),
+            source="test",
+            timestamp_source="broker",
+        )
+    )
+    adapter._pending_entry_order_types = frozenset({"stop", "limit"})
+    # Buy limit at 101.0 >= ask 100.5: marketable, but stays a limit.
+    signal = _pending_entry_signal(
+        deployment, order_type="limit", level=101.0, theoretical_price=101.0
+    )
+
+    decision = asyncio.run(EntryGate(adapter, deployment, signal).check())
+
+    assert isinstance(decision, Allow)
+    prepared = decision.prepared_signal
+    assert prepared is not None
+    assert prepared.metadata["pending_entry_order_type"] == "limit"
+    assert "pending_entry_substitution" not in prepared.metadata
+
+
 # ── Table 4: the gate's call ORDER is pinned, not just its refusals ───────────
 #
 # Every row above triggers exactly one refusal, so a step moved to the wrong
@@ -1223,6 +1588,7 @@ def _record_full_gate_order(
         "validate_trailing_sl_config",
         "validate_adapter_trailing_timeframe",
         "enforce_promotion_gate",
+        "_account_working_pending_entries",
         "_broker_exposure_estimate",
         "_resolve_account_balance",
         "_resolve_live_pip_value",
@@ -1258,6 +1624,9 @@ _PREPARE_SEAM_ORDER = [
     "validate_trailing_sl_config",
     "validate_adapter_trailing_timeframe",
     "enforce_promotion_gate",
+    # #562: the account's working pending entries are read once, BEFORE the
+    # position read, and shared with the per-deployment count.
+    "_account_working_pending_entries",
     "_broker_exposure_estimate",
     "_resolve_account_balance",
     "account_loss_breaker_limits",
@@ -1564,6 +1933,7 @@ def test_gate_step_registry_covers_every_step_method() -> None:
         "_step_broker_max_leverage",
         "_step_sizing",
         "_step_levels",
+        "_step_pending_entry",
         "_step_stop_loss_take_profit_guard",
         "_step_entry_deviation",
         "_step_assemble_order",
@@ -1573,3 +1943,179 @@ def test_gate_step_registry_covers_every_step_method() -> None:
     }
     assert methods == set(EntryGate._STEP_NAMES)
     assert len(EntryGate._STEP_NAMES) == len(set(EntryGate._STEP_NAMES))
+
+
+# ── #562 re-check 3: mutation survivors on the pending-entry path ────────────
+
+
+def test_gate_rejects_pending_entry_stale_quote(account) -> None:
+    """A resting level still needs a LIVE feed: a stale broker quote refuses
+    the pending entry exactly like it refuses a market entry — otherwise the
+    order rests against a dead feed."""
+    deployment = _deployment()
+    adapter = _Adapter(quote=_stale_quote())
+    adapter._pending_entry_order_types = frozenset({"stop", "limit"})
+    signal = _pending_entry_signal(deployment)
+
+    decision = asyncio.run(EntryGate(adapter, deployment, signal).check())
+
+    assert isinstance(decision, Reject)
+    assert decision.reason == "entry_deviation"
+    assert isinstance(decision.exc, ValueError)
+    assert "stale" in str(decision.exc)
+
+
+def test_leased_pre_submit_hook_refusal_submits_nothing(
+    isolated_db_sandbox, monkeypatch
+) -> None:
+    """#527/#562: the runner's supersede hook returning ``False`` inside the
+    order-placement lock refuses the order — the lease is released, nothing
+    reaches the broker, and the resting pending it would have superseded
+    stays untouched."""
+    database, _engine, _data_dir = isolated_db_sandbox
+    database.init_db()
+    deployment = _seed_deployment(database, status="ACTIVE")
+    live_signal = _entry_signal(deployment)
+
+    async def _refuse() -> bool:
+        return False
+
+    outcome, events, adapter = _leased_run(
+        monkeypatch,
+        deployment=deployment,
+        live_signal=live_signal,
+        is_exit=False,
+        pre_submit=_refuse,
+    )
+
+    assert outcome == "refused"
+    assert adapter.submitted == []
+    assert events == ["claimed", "released"]
+
+
+def test_direct_submit_refuses_pending_entry_metadata(account) -> None:
+    """``submit_order_with_risk`` has no pre-submit hook, so a pending-entry
+    signal routed there would submit while the pending it supersedes keeps
+    resting. The direct chokepoint refuses pending metadata outright — the
+    internal runner always takes the leased path that carries the hook."""
+    deployment = _deployment()
+    adapter = _Adapter()
+    adapter._pending_entry_order_types = frozenset({"stop", "limit"})
+    signal = _pending_entry_signal(deployment)
+
+    with pytest.raises(ValueError, match="pending"):
+        asyncio.run(daemon.submit_order_with_risk(adapter, deployment, signal))
+
+    assert adapter.submitted == []
+
+
+def _pending_signal_with_levels(
+    deployment: LiveDeploymentConfig,
+    *,
+    action: str = "buy",
+    order_type: str = "stop",
+    level: float = 105.0,
+    stop_loss: float,
+    take_profit: float | None,
+) -> LiveSignal:
+    signal = _pending_entry_signal(
+        deployment,
+        order_type=order_type,
+        level=level,
+        theoretical_price=level,
+        extra_metadata={
+            "stop_loss": stop_loss,
+            "take_profit": take_profit,
+        },
+    )
+    return signal.model_copy(update={"action": action})
+
+
+@pytest.mark.parametrize(
+    "action,order_type,stop_loss,take_profit",
+    [
+        # Buy: SL must sit BELOW the resting level, TP above it.
+        ("buy", "stop", 110.0, 115.0),   # SL above the level
+        ("buy", "stop", 95.0, 100.0),    # TP below the level
+        # Sell: SL must sit ABOVE the level, TP below it.
+        ("sell", "limit", 100.0, 95.0),  # SL below the level
+        ("sell", "limit", 115.0, 110.0), # TP above the level
+    ],
+)
+def test_gate_rejects_pending_entry_levels_on_wrong_side(
+    account, action, order_type, stop_loss, take_profit
+) -> None:
+    """#562 pre-mortem: the SL/TP guard checked presence only — a pending
+    whose stop sits on the wrong side of the (rounded) resting level would
+    rest and fill into an immediate stop-out the size never priced. The
+    side check refuses it loudly, like the deviation gate does for market
+    entries."""
+    deployment = _deployment()
+    adapter = _Adapter()
+    adapter._pending_entry_order_types = frozenset({"stop", "limit"})
+    signal = _pending_signal_with_levels(
+        deployment,
+        action=action,
+        order_type=order_type,
+        stop_loss=stop_loss,
+        take_profit=take_profit,
+    )
+
+    decision = asyncio.run(EntryGate(adapter, deployment, signal).check())
+
+    assert isinstance(decision, Reject), (
+        f"pending levels on the wrong side of the resting level allowed: "
+        f"{decision!r}"
+    )
+
+
+def test_gate_allows_pending_entry_with_levels_on_correct_side(account) -> None:
+    """Control: a sell limit resting above the market with SL above and TP
+    below the level passes the side check (and the whole gate)."""
+    deployment = _deployment()
+    adapter = _Adapter()
+    adapter._pending_entry_order_types = frozenset({"stop", "limit"})
+    signal = _pending_signal_with_levels(
+        deployment,
+        action="sell",
+        order_type="limit",
+        level=105.0,
+        stop_loss=115.0,
+        take_profit=95.0,
+    )
+
+    decision = asyncio.run(EntryGate(adapter, deployment, signal).check())
+
+    assert isinstance(decision, Allow)
+
+
+@pytest.mark.parametrize(
+    "action,stop_loss,take_profit",
+    [
+        ("buy", 105.0, 110.0),    # SL == resting level
+        ("buy", 95.0, 105.0),     # TP == resting level
+        ("sell", 105.0, 95.0),    # SL == resting level
+        ("sell", 115.0, 105.0),   # TP == resting level
+    ],
+)
+def test_pending_guard_refuses_levels_equal_to_resting_level(
+    account, action, stop_loss, take_profit
+) -> None:
+    """#562 re-check #5: SL/TP exactly AT the rounded resting level is
+    refused — a fill at the level would stop out or target instantly. The
+    black-box path refuses a zero stop distance at sizing first, so the
+    guard is exercised directly to pin the equality boundary."""
+    from live_runner.pending_entries import PendingEntrySpec
+
+    deployment = _deployment()
+    signal = _pending_entry_signal(deployment).model_copy(
+        update={"action": action}
+    )
+    gate = EntryGate(_Adapter(), deployment, signal)
+    gate._pending_spec = PendingEntrySpec(order_type="stop", level=105.0)
+    gate._stop_loss = stop_loss
+    gate._take_profit = take_profit
+    gate._unbounded_tp = False
+
+    with pytest.raises(ValueError, match="wrong side"):
+        gate._step_stop_loss_take_profit_guard()

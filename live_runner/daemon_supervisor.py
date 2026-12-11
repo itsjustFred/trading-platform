@@ -385,11 +385,44 @@ async def disconnect_adapter(
     shutdown time - a rename would then break every stop, not the import.
     """
     if not adapter_implements(adapter, BaseLiveAdapter.disconnect):
-        return True
+        # ``disconnect`` is abstract on ``BaseLiveAdapter``, so this is only
+        # reachable for a duck-typed adapter that never implemented it - and
+        # a session that cannot be closed is NOT a clean stop: reporting
+        # success here would leave the broker connection open while the
+        # shutdown phase claims it closed.
+        logger.error(
+            "Adapter has no disconnect implementation; its broker session "
+            "cannot be verified closed",
+            extra={
+                "data": {
+                    "account_id": account_id,
+                    "adapter": type(adapter).__name__,
+                    "reason": reason,
+                }
+            },
+        )
+        return False
     try:
         result = adapter.disconnect()
         if inspect.isawaitable(result):
             await result
+    except NotImplementedError as exc:
+        # A contract violation, not a transient failure: the override exists
+        # but refuses to run, so the session's state is as unverifiable as a
+        # missing method - ERROR like that branch, not a WARNING.
+        logger.error(
+            "Adapter disconnect is not implemented; its broker session "
+            "cannot be verified closed",
+            extra={
+                "data": {
+                    "account_id": account_id,
+                    "adapter": type(adapter).__name__,
+                    "reason": reason,
+                    "error": str(exc),
+                }
+            },
+        )
+        return False
     except Exception as exc:  # except-kind: loop-survival
         logger.warning(
             "Adapter disconnect failed",
@@ -833,7 +866,103 @@ def join_default_executor(timeout: float) -> None:
         raise failure[0]
 
 
+#: Bound on one broker-order-conflict halt enforcement pass. The call is a
+#: couple of SQL statements against the local SQLite; even a locked database
+#: resolves in seconds, so 30 s is orders of magnitude of headroom while
+#: still bounding the abandoned ``asyncio.to_thread`` worker - an unbounded
+#: wait would pin a default-executor worker until ``join_default_executor``'s
+#: budget at shutdown (fail-closed but late). The abandoned thread still
+#: finishes the call it is inside (``to_thread`` cannot kill it) and is
+#: accounted by that same join.
+CONFLICT_ENFORCE_TIMEOUT_SECONDS = 30.0
+
+#: Consecutive enforcement failures that each get the ERROR alert before the
+#: loop escalates once and then backs off. Three ticks is ~3 minutes of
+#: failures: long enough to ride out a transient lock or checkpoint, short
+#: enough to escalate a real outage (disk full, corruption) while the
+#: per-tick ERRORs are still fresh. The count resets on the first success,
+#: so a NEW outage alerts from its first tick again.
+CONFLICT_ENFORCE_ALERT_THRESHOLD = 3
+
 SERVICE_SYNC_INTERVAL_SECONDS = 60
+
+
+def _report_conflict_enforce_failure(
+    consecutive_failures: int, error: str
+) -> None:
+    """Alert on a failed halt enforcement, backing off while it persists.
+
+    The first ``CONFLICT_ENFORCE_ALERT_THRESHOLD`` consecutive failures each
+    log the ERROR an operator must see; the next one escalates once at
+    CRITICAL; failures beyond that stay at INFO - still in the journal at
+    the usual production level, but without re-paging every 60 s tick for
+    one unchanged outage. Any success resets the count (the caller owns it),
+    so the next outage starts over.
+    """
+    if consecutive_failures <= CONFLICT_ENFORCE_ALERT_THRESHOLD:
+        logger.error(
+            "ALERT: could not enforce the broker order id conflict halts; an "
+            "untracked broker order may exist and a deployment may be trading",
+            extra={
+                "data": {
+                    "alert": "live_broker_order_id_conflict_enforce_failed",
+                    "error": error,
+                    "consecutive_failures": consecutive_failures,
+                }
+            },
+        )
+    elif consecutive_failures == CONFLICT_ENFORCE_ALERT_THRESHOLD + 1:
+        logger.critical(
+            "ALERT: broker order id conflict halt enforcement has now failed "
+            "%d consecutive ticks; per-tick alerts back off until it "
+            "recovers",
+            consecutive_failures,
+            extra={
+                "data": {
+                    "alert": "live_broker_order_id_conflict_enforce_failed",
+                    "error": error,
+                    "consecutive_failures": consecutive_failures,
+                }
+            },
+        )
+    else:
+        logger.info(
+            "Broker order id conflict halt enforcement still failing "
+            "(%d consecutive); per-tick alert backed off",
+            consecutive_failures,
+            extra={
+                "data": {
+                    "error": error,
+                    "consecutive_failures": consecutive_failures,
+                }
+            },
+        )
+
+
+async def _run_conflict_halt_enforcement() -> (
+    tuple[list[dict[str, Any]] | None, str | None]
+):
+    """One bounded pass of ``enforce_broker_order_conflict_halts``.
+
+    Returns ``(halted, None)`` on success - ``halted`` the rows the pass
+    re-paused - or ``(None, error)`` on failure or timeout, so the loop can
+    count and report it without a nested try. ``CancelledError`` propagates:
+    a cancelled loop must stay a cancellation, never a reported failure.
+    """
+    try:
+        halted = await asyncio.wait_for(
+            asyncio.to_thread(enforce_broker_order_conflict_halts),
+            timeout=CONFLICT_ENFORCE_TIMEOUT_SECONDS,
+        )
+    except asyncio.CancelledError:
+        raise
+    except TimeoutError:
+        # ``asyncio.wait_for`` raises the builtin ``TimeoutError`` (3.11+;
+        # ``asyncio.TimeoutError`` is an alias) when the bound expires.
+        return None, f"timed out after {CONFLICT_ENFORCE_TIMEOUT_SECONDS}s"
+    except Exception as exc:  # except-kind: loop-survival
+        return None, str(exc)
+    return halted, None
 
 
 async def sync_services_loop(
@@ -841,6 +970,11 @@ async def sync_services_loop(
     *,
     interval_seconds: int = SERVICE_SYNC_INTERVAL_SECONDS,
 ) -> None:
+    # Per-process by design, like the runner's pending-cancel pass counts: a
+    # daemon restart resets the backoff and a persistent outage re-escalates
+    # from its first tick - the restart itself is the operator-visible event
+    # that re-arms the alert.
+    consecutive_enforce_failures = 0
     while True:
         # Fail closed (#126): a deployment with an unresolved broker order id conflict
         # stays halted. This is the tick that re-pauses it if a status write, a restore
@@ -852,24 +986,14 @@ async def sync_services_loop(
         # reload raised before this point would skip the re-halt entirely, and a warning
         # about a failed service sync is not something anyone reads as "a deployment
         # with an untracked broker order went back to trading".
-        try:
-            halted = await asyncio.to_thread(enforce_broker_order_conflict_halts)
-        except asyncio.CancelledError:
-            raise
-        except Exception as exc:  # except-kind: loop-survival
+        halted, error = await _run_conflict_halt_enforcement()
+        if error is not None:
             # The halt is the safety property. Failing to write it must be loud, and it
             # must not stop this loop from going on to keep the services in sync.
-            logger.error(
-                "ALERT: could not enforce the broker order id conflict halts; an "
-                "untracked broker order may exist and a deployment may be trading",
-                extra={
-                    "data": {
-                        "alert": "live_broker_order_id_conflict_enforce_failed",
-                        "error": str(exc),
-                    }
-                },
-            )
+            consecutive_enforce_failures += 1
+            _report_conflict_enforce_failure(consecutive_enforce_failures, error)
         else:
+            consecutive_enforce_failures = 0
             if halted:
                 # The alert itself is ERROR, from the enforcement: this tick only records
                 # that the halt was re-asserted.

@@ -631,6 +631,9 @@ def test_ctrader_submit_refuses_a_malformed_sized_scale():
 
 class _Adapter(BaseLiveAdapter):
     """Generic adapter whose pip value a test sets; quotes are at 100."""
+
+    async def disconnect(self) -> None:
+        return None
     # Provably demo: the promotion gate (#165) must pass through to the logic under test.
     demo = True
 

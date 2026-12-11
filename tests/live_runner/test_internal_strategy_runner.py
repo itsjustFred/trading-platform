@@ -21,6 +21,8 @@ from live_runner.internal_strategy_runner import (
     internal_runner_untradeable_reason,
 )
 from risk.models import TradeSignal
+from runner.engines.base import BacktestConfig, resolve_strategy_parameters
+from runner.run_request import EngineRunRequest, build_backtest_config
 from shared.models import LiveDeploymentConfig
 from tests.helpers.adapter import FakeLiveAdapter
 
@@ -49,8 +51,14 @@ class FakeAdapter(FakeLiveAdapter):
 
     demo = True
 
-    def __init__(self, frame: pd.DataFrame | None = None, *, serve_bars: bool = True) -> None:
-        super().__init__()
+    def __init__(
+        self,
+        frame: pd.DataFrame | None = None,
+        *,
+        serve_bars: bool = True,
+        pending_entry_order_types: frozenset[str] = frozenset(),
+    ) -> None:
+        super().__init__(pending_entry_order_types=pending_entry_order_types)
         self.frame = frame if frame is not None else _bars()
         self.serve_bars = serve_bars
         self.calls: list[tuple[str, str, int]] = []
@@ -149,7 +157,17 @@ def _runner(
 def _collect() -> tuple[list[TradeSignal], Any]:
     sent: list[TradeSignal] = []
 
-    async def submit(adapter: Any, deployment: LiveDeploymentConfig, signal: TradeSignal) -> str:
+    async def submit(
+        adapter: Any,
+        deployment: LiveDeploymentConfig,
+        signal: TradeSignal,
+        pre_submit: Any = None,
+    ) -> str:
+        # The daemon runs the pre-submit hook after every validation and
+        # immediately before the broker sees the order; a refusal means the
+        # signal never submitted.
+        if pre_submit is not None and not await pre_submit():
+            return "refused"
         sent.append(signal)
         return "submitted"
 
@@ -588,6 +606,7 @@ def _patched_prepare(monkeypatch: pytest.MonkeyPatch) -> list[dict[str, Any]]:
         live_signal: Any,
         *,
         is_exit: bool,
+        pre_submit: Any = None,
     ) -> None:
         calls.append(
             {
@@ -595,6 +614,7 @@ def _patched_prepare(monkeypatch: pytest.MonkeyPatch) -> list[dict[str, Any]]:
                 "action": live_signal.action,
                 "idempotency_key": live_signal.metadata.get("idempotency_key"),
                 "source": live_signal.metadata.get("source"),
+                "pre_submit": pre_submit,
             }
         )
 
@@ -614,7 +634,13 @@ def test_daemon_submit_routes_entry_through_claim_and_submit(
     asyncio.run(daemon._submit_internal_strategy_signal(FakeAdapter(), deployment, signal))
 
     assert calls == [
-        {"is_exit": False, "action": "buy", "idempotency_key": "a" * 32, "source": "internal"}
+        {
+            "is_exit": False,
+            "action": "buy",
+            "idempotency_key": "a" * 32,
+            "source": "internal",
+            "pre_submit": None,
+        }
     ]
 
 
@@ -1615,6 +1641,81 @@ def test_signal_processor_config_is_refused(tmp_path: Path) -> None:
     assert sent == []
 
 
+def test_bundle_engine_config_matches_legacy_inline_and_shared_builder(
+    tmp_path: Path,
+) -> None:
+    """#556 pin: the live bundle's ``TradeEngine`` config is byte-identical to
+    the pre-#556 inline ``BacktestConfig`` construction and to the shared
+    ``EngineRunRequest`` -> ``BacktestConfig`` builder for the same inputs —
+    routing the bundle's config build through the shared builder must not
+    move a single field on the money path."""
+    path = _strategy_file(tmp_path, META)
+    _, submit = _collect()
+    runner = _runner(submit, path=path, module=_module_with(_entry_strategy))
+    deployment = _deployment()
+
+    asyncio.run(
+        runner.run_once(
+            [deployment], {"acct-1": FakeAdapter()}, now=BASE + timedelta(seconds=70)
+        )
+    )
+
+    bundle = runner._bundles[str(deployment.id)]
+    parameters = resolve_strategy_parameters(path, None)
+    legacy = BacktestConfig(
+        strategy_name=deployment.strategy_name,
+        symbols=["AAPL"],
+        timeframe="1m",
+        start_date="1970-01-01",
+        end_date="2100-01-01",
+        parameters=parameters,
+    )
+    shared = build_backtest_config(
+        EngineRunRequest(
+            engine_name="native",
+            strategy_name=deployment.strategy_name,
+            symbols=("AAPL",),
+            timeframe="1m",
+            start_date="1970-01-01",
+            end_date="2100-01-01",
+            parameters=parameters,
+        )
+    )
+    assert bundle.engine.config.model_dump() == legacy.model_dump()
+    assert bundle.engine.config.model_dump() == shared.model_dump()
+
+
+def test_bundle_engine_config_pins_first_symbol_of_multi_symbol_deployment(
+    tmp_path: Path,
+) -> None:
+    """#556 pin, multi-symbol: the bundle's ``TradeEngine`` is built for the
+    deployment's first symbol only, exactly as the pre-#556 inline config was —
+    passing every deployment symbol to the shared builder would change the
+    engine config on the money path."""
+    path = _strategy_file(tmp_path, META)
+    _, submit = _collect()
+    runner = _runner(submit, path=path, module=_module_with(_entry_strategy))
+    deployment = _deployment(symbols=["AAPL", "MSFT"])
+
+    asyncio.run(
+        runner.run_once(
+            [deployment], {"acct-1": FakeAdapter()}, now=BASE + timedelta(seconds=70)
+        )
+    )
+
+    bundle = runner._bundles[str(deployment.id)]
+    legacy = BacktestConfig(
+        strategy_name=deployment.strategy_name,
+        symbols=["AAPL"],
+        timeframe="1m",
+        start_date="1970-01-01",
+        end_date="2100-01-01",
+        parameters=resolve_strategy_parameters(path, None),
+    )
+    assert bundle.engine.config.symbols == ["AAPL"]
+    assert bundle.engine.config.model_dump() == legacy.model_dump()
+
+
 def test_nan_close_row_is_skipped(tmp_path: Path) -> None:
     """A NaN close on the signal bar must not become an order price."""
     frame = _bars(count=30, last_open=BASE)
@@ -1989,7 +2090,7 @@ def test_unreadable_unfilled_refs_still_evaluates_exits_and_later_deployments(
     path = _strategy_file(tmp_path, META)
     sent: list[tuple[str, TradeSignal]] = []
 
-    async def submit(adapter, deployment, signal):
+    async def submit(adapter, deployment, signal, pre_submit=None):
         sent.append((str(deployment.id), signal))
         return "submitted"
 
@@ -2143,6 +2244,7 @@ def test_run_daemon_creates_and_cancels_internal_strategy_task(
     long-running task: created with the deployment snapshot and cancelled
     (awaited) on shutdown."""
     import live_runner.daemon as daemon
+    import live_runner.daemon_supervisor as daemon_supervisor
 
     events: list[str] = []
 
@@ -2175,7 +2277,7 @@ def test_run_daemon_creates_and_cancels_internal_strategy_task(
     monkeypatch.setattr(daemon, "ServiceScheduler", lambda: _Scheduler())
     monkeypatch.setattr(daemon, "LiveTrailingStopManager", lambda **_kwargs: object())
     monkeypatch.setattr(daemon, "sync_deployments_loop", _boom)
-    monkeypatch.setattr(daemon, "sync_services_loop", _noop)
+    monkeypatch.setattr(daemon_supervisor, "sync_services_loop", _noop)
     monkeypatch.setattr(daemon, "_poll_balances", _noop)
     monkeypatch.setattr(daemon, "run_trailing_stops_loop", _noop)
     monkeypatch.setattr(daemon, "_backfill_commissions_loop", _noop)
@@ -2557,6 +2659,14 @@ def test_control_outcome_outstanding_covers_every_unresolved_bucket() -> None:
     assert ControlOutcome(completed=1, unknown=("o-2",)).outstanding is True
     assert ControlOutcome(completed=1, failed=("o-3",)).outstanding is True
     assert ControlOutcome(completed=1, unidentified=("o-4",)).outstanding is True
+    # ``unmatched`` is "already gone", never outstanding: it must not block a
+    # STOPPED stamp or a kill-switch sweep (#562, Opus bundle 129 B2).
+    assert ControlOutcome(unmatched=("o-5",)).complete is True
+    assert ControlOutcome(unmatched=("o-5",)).outstanding is False
+    # ``executed`` is neutral too: the lot exists and is handled as a
+    # position; only the runner's retirement proof reads it (bundle 131 D1).
+    assert ControlOutcome(completed=1, executed=("o-6",)).complete is True
+    assert ControlOutcome(completed=1, executed=("o-6",)).outstanding is False
 
 
 def test_entry_cancel_refs_read_alerts_on_every_incident(
@@ -2720,6 +2830,350 @@ def test_successful_entry_cancel_emits_no_uncancelled_error(
         for r in caplog.records
         if "left working entry orders uncancelled" in r.getMessage()
     ]
+
+
+def _entry_cancel_gate_harness(
+    tmp_path: Path,
+    monkeypatch: pytest.MonkeyPatch,
+    events: list[str],
+    gate: Any,
+) -> tuple[InternalStrategyRunner, LiveDeploymentConfig, FakeAdapter]:
+    """Shared wiring for the entry-order-cancel mutation-gate tests: one
+    still-working entry ref, a runner on ``_exit_only_strategy`` built with
+    ``mutation_gate``, and an adapter recording ``cancel_orders`` calls."""
+    import live_runner.internal_strategy_runner as runner_mod
+    from live_runner.base_adapter import ControlOutcome
+
+    monkeypatch.setattr(
+        runner_mod,
+        "list_live_deployment_unfilled_entry_order_refs",
+        lambda deployment_id, symbol=None: {"sig-open"},
+    )
+    path = _strategy_file(tmp_path, META)
+    _sent, submit = _collect()
+    runner = _runner(
+        submit,
+        path=path,
+        module=_module_with(_exit_only_strategy),
+        mutation_gate=gate,
+    )
+
+    class _RecordingCancelAdapter(FakeAdapter):
+        async def cancel_orders(self, order_refs, *, symbol):
+            events.append("cancel_orders")
+            return ControlOutcome(completed=1)
+
+    return runner, _deployment(), _RecordingCancelAdapter()
+
+
+@pytest.mark.parametrize("admit", [True, False], ids=["admitted", "refused"])
+def test_entry_order_cancel_runs_inside_the_mutation_gate(
+    tmp_path: Path,
+    monkeypatch: pytest.MonkeyPatch,
+    caplog: pytest.LogCaptureFixture,
+    admit: bool,
+) -> None:
+    """The pre-exit cancel of still-working entry orders is a broker mutation:
+    it must sit inside the shutdown ledger gate for the whole broker call, so
+    the drain waits for it instead of cancelling mid-request. Before the fix
+    the call ran under only the account placement lock and a shutdown could
+    cut the cancel out from under the broker.
+
+    ``admitted`` pins the ordering (gate entered, then ``cancel_orders``, then
+    gate exited); ``refused`` pins that a shutdown-requested gate verdict
+    skips the cancel entirely - the exit itself still goes out through the
+    submission chokepoint's own gate, the cancel is best-effort by contract.
+    """
+    import contextlib
+    import logging
+
+    events: list[str] = []
+
+    @contextlib.asynccontextmanager
+    async def _gate():
+        events.append("gate-enter")
+        yield admit
+        events.append("gate-exit")
+
+    runner, deployment, adapter = _entry_cancel_gate_harness(
+        tmp_path, monkeypatch, events, _gate
+    )
+
+    asyncio.run(runner._cancel_working_entry_orders(adapter, deployment, "AAPL"))
+
+    expected = (
+        ["gate-enter", "cancel_orders", "gate-exit"]
+        if admit
+        else ["gate-enter", "gate-exit"]
+    )
+    assert events == expected
+
+    skipped = [
+        r
+        for r in caplog.records
+        if "skipped cancelling" in r.getMessage()
+    ]
+    if admit:
+        assert not skipped
+    else:
+        # A refused cancel leaves the refs resting at the broker - that must
+        # be on the record, or a late fill opens a lot nothing accounts for.
+        assert len(skipped) == 1
+        assert skipped[0].levelno == logging.WARNING
+
+
+def test_run_internal_strategy_loop_forwards_the_mutation_gate(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    """The loop's default runner construction must pass the shutdown-ledger
+    gate through: dropping ``mutation_gate=`` here would leave the pre-exit
+    entry-order cancel ungated on the daemon's real path even though every
+    call-site test stays green."""
+    import live_runner.internal_strategy_runner as runner_mod
+
+    captured: dict[str, Any] = {}
+
+    class _SpyRunner:
+        def __init__(self, **kwargs: Any) -> None:
+            captured.update(kwargs)
+
+        async def run_once(self, *_args: Any) -> None:
+            return None
+
+    monkeypatch.setattr(runner_mod, "InternalStrategyRunner", _SpyRunner)
+
+    gate: Any = object()
+
+    async def _drive() -> None:
+        task = asyncio.create_task(
+            runner_mod.run_internal_strategy_loop(
+                current_deployments=lambda: [],
+                eligible_adapters=lambda: {},
+                submit_signal=lambda *_a, **_k: None,
+                interval_seconds=0,
+                mutation_gate=gate,
+            )
+        )
+        await asyncio.sleep(0)
+        task.cancel()
+        with pytest.raises(asyncio.CancelledError):
+            await task
+
+    asyncio.run(_drive())
+    assert captured["mutation_gate"] is gate
+
+
+@pytest.mark.parametrize("admit", [True, False], ids=["admitted", "refused"])
+@pytest.mark.parametrize(
+    "cancel_path",
+    ["expiry", "paused_sweep", "orphan_sweep"],
+    ids=["expiry", "paused-sweep", "orphan-sweep"],
+)
+def test_pending_entry_cancels_run_inside_the_mutation_gate(
+    tmp_path: Path,
+    monkeypatch: pytest.MonkeyPatch,
+    caplog: pytest.LogCaptureFixture,
+    admit: bool,
+    cancel_path: str,
+) -> None:
+    """#562's pending-entry cancels are broker mutations too: expiry and the
+    unmanaged/orphan sweeps must sit inside the shutdown ledger gate exactly
+    like the pre-exit entry-order cancel (#624). A shutdown-requested verdict
+    must skip ``adapter.cancel_orders`` entirely - the refs keep resting
+    until the next start - while an admitted cancel registers on the ledger
+    for the whole broker call. The supersede hook is NOT covered here: it
+    runs inside the daemon's submission section, already on the ledger."""
+    import contextlib
+    import logging
+
+    events: list[str] = []
+
+    @contextlib.asynccontextmanager
+    async def _gate():
+        events.append("gate-enter")
+        yield admit
+        events.append("gate-exit")
+
+    resting = _pending_order(
+        metadata={
+            "pending_entry_order_type": "stop",
+            "pending_entry_level": 105.0,
+            "pending_entry_expiry_time": "2020-01-01T00:00:00+00:00",
+        }
+    )
+    _patch_pending_ledger(monkeypatch, [resting])
+    adapter = _resting_adapter([resting])
+    original_cancel = adapter.cancel_orders
+
+    async def _recording_cancel(order_refs: Any, *, symbol: str) -> Any:
+        events.append("cancel_orders")
+        return await original_cancel(order_refs, symbol=symbol)
+
+    adapter.cancel_orders = _recording_cancel  # type: ignore[method-assign]
+
+    path = _strategy_file(tmp_path, META)
+    _sent, submit = _collect()
+    runner = _runner(
+        submit,
+        path=path,
+        module=_module_with(_entry_strategy),
+        mutation_gate=_gate,
+    )
+    deployment = _deployment()
+
+    with caplog.at_level(logging.WARNING):
+        if cancel_path == "expiry":
+            result = asyncio.run(
+                runner._expire_pending_entries(
+                    adapter,
+                    deployment,
+                    "AAPL",
+                    moment=BASE,
+                    bar_seconds=60,
+                    orders=[resting],
+                )
+            )
+        elif cancel_path == "paused_sweep":
+            result = asyncio.run(
+                runner._sweep_paused_pending_entries(
+                    adapter, deployment, reason="paused"
+                )
+            )
+        else:
+            # No configured symbols: every ledger row is orphaned.
+            result = asyncio.run(
+                runner._sweep_orphaned_pending_entries(adapter, deployment, [])
+            )
+
+    expected = (
+        ["gate-enter", "cancel_orders", "gate-exit"]
+        if admit
+        else ["gate-enter", "gate-exit"]
+    )
+    assert events == expected
+    if admit:
+        assert adapter.cancelled == [({"old-sig", "old-bo"}, "AAPL")]
+        assert not [
+            r for r in caplog.records if "shutdown was requested" in r.getMessage()
+        ]
+    else:
+        # The cancel never reached the broker and nothing was marked
+        # cancelled: the refs keep resting until the next start, and that
+        # refusal must be on the record. Each path reports "nothing
+        # retired" its own way - an empty retired set, a not-clean sweep
+        # verdict, a silent orphan pass - and none may log a retry-next-pass
+        # ERROR for a pass shutdown will never let happen.
+        assert result == {"expiry": set(), "paused_sweep": False, "orphan_sweep": None}[
+            cancel_path
+        ]
+        assert adapter.cancelled == []
+        skipped = [
+            r
+            for r in caplog.records
+            if "shutdown was requested" in r.getMessage()
+        ]
+        assert len(skipped) == 1
+        assert skipped[0].levelno == logging.WARNING
+        assert not [
+            r for r in caplog.records if r.levelno >= logging.ERROR
+        ], "a refused cancel is not a failed sweep: no ERROR may be logged"
+
+
+@pytest.mark.parametrize(
+    "cancel_path",
+    ["expiry", "paused_sweep", "orphan_sweep"],
+    ids=["expiry", "paused-sweep", "orphan-sweep"],
+)
+def test_pending_entry_cancel_gate_verdict_is_read_after_the_account_lock(
+    tmp_path: Path,
+    monkeypatch: pytest.MonkeyPatch,
+    caplog: pytest.LogCaptureFixture,
+    cancel_path: str,
+) -> None:
+    """A shutdown requested while a pending-entry cancel queues on the
+    account lock must still refuse it: the gate verdict is read after the
+    lock is held, so it cannot go stale across the wait - the same ordering
+    ``test_entry_cancel_gate_verdict_is_read_after_the_account_lock`` pins
+    for ``_cancel_working_entry_orders``, here for the expiry and both
+    unmanaged/orphan sweep paths."""
+    import contextlib
+    import logging
+
+    from live_runner.account_order_lock import account_order_placement
+
+    events: list[str] = []
+    admitted = True
+
+    @contextlib.asynccontextmanager
+    async def _gate():
+        events.append("gate-enter")
+        yield admitted
+        events.append("gate-exit")
+
+    resting = _pending_order(
+        metadata={
+            "pending_entry_order_type": "stop",
+            "pending_entry_level": 105.0,
+            "pending_entry_expiry_time": "2020-01-01T00:00:00+00:00",
+        }
+    )
+    _patch_pending_ledger(monkeypatch, [resting])
+    adapter = _resting_adapter([resting])
+
+    path = _strategy_file(tmp_path, META)
+    _sent, submit = _collect()
+    runner = _runner(
+        submit,
+        path=path,
+        module=_module_with(_entry_strategy),
+        mutation_gate=_gate,
+    )
+    deployment = _deployment()
+
+    async def _drive() -> Any:
+        if cancel_path == "expiry":
+            return await runner._expire_pending_entries(
+                adapter,
+                deployment,
+                "AAPL",
+                moment=BASE,
+                bar_seconds=60,
+                orders=[resting],
+            )
+        if cancel_path == "paused_sweep":
+            return await runner._sweep_paused_pending_entries(
+                adapter, deployment, reason="paused"
+            )
+        return await runner._sweep_orphaned_pending_entries(adapter, deployment, [])
+
+    async def scenario() -> Any:
+        nonlocal admitted
+        async with account_order_placement(str(deployment.account_id)):
+            task = asyncio.create_task(_drive())
+            await asyncio.sleep(0.05)
+            assert not task.done()
+            # Still queued on the lock (or in its pre-lock reads): the gate
+            # must not have been entered yet - its verdict has to be read
+            # after the wait, not before.
+            assert events == []
+            admitted = False  # shutdown lands during the lock wait
+        return await asyncio.wait_for(task, timeout=5)
+
+    with caplog.at_level(logging.WARNING):
+        result = asyncio.run(scenario())
+
+    assert events == ["gate-enter", "gate-exit"]
+    assert adapter.cancelled == []
+    assert result == {"expiry": set(), "paused_sweep": False, "orphan_sweep": None}[
+        cancel_path
+    ]
+    skipped = [
+        r
+        for r in caplog.records
+        if "shutdown was requested" in r.getMessage()
+    ]
+    assert len(skipped) == 1
+    assert skipped[0].levelno == logging.WARNING
 
 
 class _CTraderFakeAdapter(FakeAdapter):
@@ -2959,6 +3413,56 @@ def test_entry_cancel_waits_on_the_account_lock(
     asyncio.run(scenario())
 
     assert cancelled == [({"sig-open"}, "AAPL")]
+
+
+def test_entry_cancel_gate_verdict_is_read_after_the_account_lock(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch, caplog: pytest.LogCaptureFixture
+) -> None:
+    """A shutdown requested while the cancel queues on the account lock must
+    still refuse it: the gate verdict is read after the lock is held, so it
+    cannot go stale across the wait. With the gate outside the lock the
+    admit would be taken before the queue and the cancel would slip through
+    while the drain is already closing connections."""
+    import contextlib
+    import logging
+
+    from live_runner.account_order_lock import account_order_placement
+
+    events: list[str] = []
+    admitted = True
+
+    @contextlib.asynccontextmanager
+    async def _gate():
+        events.append("gate-enter")
+        yield admitted
+        events.append("gate-exit")
+
+    runner, deployment, adapter = _entry_cancel_gate_harness(
+        tmp_path, monkeypatch, events, _gate
+    )
+
+    async def scenario() -> None:
+        nonlocal admitted
+        async with account_order_placement(str(deployment.account_id)):
+            task = asyncio.create_task(
+                runner._cancel_working_entry_orders(adapter, deployment, "AAPL")
+            )
+            await asyncio.sleep(0.05)
+            assert not task.done()
+            # Still queued on the lock: the gate must not have been entered
+            # yet - its verdict has to be read after the wait, not before.
+            assert events == []
+            admitted = False  # shutdown lands during the lock wait
+        await asyncio.wait_for(task, timeout=5)
+
+    asyncio.run(scenario())
+
+    assert events == ["gate-enter", "gate-exit"]
+    skipped = [
+        r for r in caplog.records if "skipped cancelling" in r.getMessage()
+    ]
+    assert len(skipped) == 1
+    assert skipped[0].levelno == logging.WARNING
 
 
 class _PositionMappingAdapter(FakeAdapter):
@@ -3276,7 +3780,14 @@ def _shared_symbol_guard_setup(
     )
     sent: list[Any] = []
 
-    async def submit(adapter: Any, deployment: LiveDeploymentConfig, signal: TradeSignal) -> str:
+    async def submit(
+        adapter: Any,
+        deployment: LiveDeploymentConfig,
+        signal: TradeSignal,
+        pre_submit: Any = None,
+    ) -> str:
+        if pre_submit is not None and not await pre_submit():
+            return "refused"
         sent.append((deployment.id, signal))
         return "submitted"
 
@@ -3683,7 +4194,13 @@ def test_fallback_broker_stop_price_characterization(
     assert sent[0].metadata["internal_stop_source"] == "fallback_pct"
 
 
-# ── pending-entry signals fail closed until live stop/limit exists (#527) ──
+# ── pending (resting stop/limit) entry signals — #527 ──────────────────────
+#
+# The engine's pending-entry contract (#525) is honoured live: a non-MARKET
+# ``entry_order_type``/``entry_stop`` emits a resting-order signal carrying
+# ``pending_entry_*`` metadata — but only when the adapter declares it can
+# carry protective SL/TP on that order type. Anything else is skipped loudly
+# rather than degraded to a market entry.
 
 
 def _pending_entry_strategy(df: pd.DataFrame, params: dict[str, Any]):
@@ -3700,9 +4217,12 @@ def _pending_entry_strategy(df: pd.DataFrame, params: dict[str, Any]):
     return entries, exits, indicators, []
 
 
-def test_pending_entry_signal_is_skipped_not_marketed(tmp_path: Path) -> None:
-    """#528 live safety: until #527 lands, a valued ``entry_stop`` must NOT
-    become a market entry — the signal is skipped with a warning instead."""
+def test_pending_entry_signal_is_skipped_when_adapter_cannot_rest(
+    tmp_path: Path,
+) -> None:
+    """#527: a valued ``entry_stop`` on an adapter with no pending-entry
+    capability must NOT become a market entry — the signal is skipped with a
+    warning instead."""
     path = _strategy_file(tmp_path, META)
     sent, submit = _collect()
     runner = _runner(submit, path=path, module=_module_with(_pending_entry_strategy))
@@ -3717,7 +4237,7 @@ def test_pending_entry_signal_is_skipped_not_marketed(tmp_path: Path) -> None:
 
 
 @pytest.mark.parametrize("order_type", ["limit", "stop"])
-def test_explicit_pending_order_type_is_skipped_not_marketed(
+def test_explicit_pending_order_type_is_skipped_when_adapter_cannot_rest(
     tmp_path: Path, order_type: str
 ) -> None:
     """``entry_order_type`` + ``entry_price`` is a resting order too — the
@@ -3794,6 +4314,680 @@ def test_plain_market_entry_signal_still_submits(tmp_path: Path) -> None:
     assert sent[0].action == "buy"
 
 
+def test_pending_entry_signal_submits_resting_order(tmp_path: Path) -> None:
+    """#527: on an adapter that declares the capability, ``entry_stop`` emits
+    a resting-order signal — entry/SL/TP resolved against the LEVEL, and the
+    pending contract carried in metadata for the adapter."""
+    path = _strategy_file(tmp_path, META)
+    sent, submit = _collect()
+    runner = _runner(submit, path=path, module=_module_with(_pending_entry_strategy))
+    adapter = FakeAdapter(pending_entry_order_types=frozenset({"stop", "limit"}))
+
+    asyncio.run(
+        runner.run_once(
+            [_deployment()], {"acct-1": adapter}, now=BASE + timedelta(seconds=70)
+        )
+    )
+
+    assert len(sent) == 1
+    signal = sent[0]
+    assert signal.action == "buy"
+    # The resting level IS the entry — sizing and levels resolve against it,
+    # never the signal bar's close.
+    assert signal.entry_price == pytest.approx(105.0)
+    assert signal.stop_loss == pytest.approx(95.0)
+    assert signal.take_profit == pytest.approx(110.0)
+    metadata = signal.metadata
+    assert metadata["pending_entry_order_type"] == "stop"
+    assert metadata["pending_entry_level"] == pytest.approx(105.0)
+    assert "pending_entry_expiry_bars" not in metadata
+    assert "pending_entry_expiry_time" not in metadata
+
+
+def test_pending_limit_entry_uses_entry_price_level(tmp_path: Path) -> None:
+    """``entry_order_type='limit'`` + ``entry_price`` is the limit level."""
+
+    def strategy(df: pd.DataFrame, params: dict[str, Any]):
+        entries = pd.Series(False, index=df.index)
+        exits = pd.Series(False, index=df.index)
+        entries.iloc[-1] = True
+        indicators = _indicators(
+            sl_price=[90.0] * 30,
+            tp_price=[115.0] * 30,
+            direction=["LONG"] * 30,
+            entry_order_type=["limit"] * 30,
+            entry_price=[99.0] * 30,
+        )
+        return entries, exits, indicators, []
+
+    path = _strategy_file(tmp_path, META)
+    sent, submit = _collect()
+    runner = _runner(submit, path=path, module=_module_with(strategy))
+    adapter = FakeAdapter(pending_entry_order_types=frozenset({"limit"}))
+
+    asyncio.run(
+        runner.run_once(
+            [_deployment()], {"acct-1": adapter}, now=BASE + timedelta(seconds=70)
+        )
+    )
+
+    assert len(sent) == 1
+    signal = sent[0]
+    assert signal.entry_price == pytest.approx(99.0)
+    assert signal.metadata["pending_entry_order_type"] == "limit"
+    assert signal.metadata["pending_entry_level"] == pytest.approx(99.0)
+
+
+def test_exit_and_pending_entry_on_one_bar_re_arms_patched_ledger(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch, caplog
+) -> None:
+    """#562 pre-mortem (moderate): a bar carrying BOTH an exits signal and a
+    new pending entry must still re-arm.
+
+    The exit's #382 sweep retires this deployment's still-working entry
+    orders for the symbol before the intents go out. That is THIS pass's own
+    cancel, so the new entry's supersede hook must not read the vanished
+    pendings as a phantom fill and refuse the entry with "it may have
+    filled": the exit+re-entry pattern would then never re-arm."""
+    import logging
+
+    def exit_then_pending_strategy(df: pd.DataFrame, params: dict[str, Any]):
+        entries = pd.Series(False, index=df.index)
+        exits = pd.Series(False, index=df.index)
+        entries.iloc[-1] = True
+        exits.iloc[-1] = True
+        indicators = _indicators(
+            sl_price=[95.0] * 30,
+            tp_price=[110.0] * 30,
+            direction=["LONG"] * 30,
+            entry_stop=[105.0] * 30,
+        )
+        return entries, exits, indicators, []
+
+    resting = _pending_order()
+    _patch_pending_ledger(monkeypatch, [resting])
+    adapter = _resting_adapter([resting])
+    path = _strategy_file(tmp_path, META)
+    sent, submit = _collect()
+    runner = _runner(
+        submit, path=path, module=_module_with(exit_then_pending_strategy)
+    )
+
+    with caplog.at_level(logging.ERROR):
+        asyncio.run(
+            runner.run_once(
+                [_deployment()],
+                {"acct-1": adapter},
+                now=BASE + timedelta(seconds=70),
+            )
+        )
+
+    # The exit retired the resting pending...
+    assert adapter.cancelled == [({"old-sig", "old-bo"}, "AAPL")]
+    # ...and the new entry on the same bar still went out.
+    intents = [(getattr(s, "metadata", None) or {}).get("signal_intent") for s in sent]
+    assert "exit" in intents
+    assert len(sent) == 2
+    assert not [
+        record
+        for record in caplog.records
+        if "no longer working" in record.getMessage()
+    ]
+
+
+def test_pending_entry_the_adapter_cannot_carry_is_skipped(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch, caplog
+) -> None:
+    """Alpaca's shape: ``pending_entry_order_types`` is LIMIT only.
+
+    A strategy asking for a resting STOP on that adapter gets no order at all
+    - a market entry instead would strip the protection the engine asked for,
+    which is the one thing the pending-entry contract exists to prevent."""
+    import logging
+
+    def strategy(df: pd.DataFrame, params: dict[str, Any]):
+        entries = pd.Series(False, index=df.index)
+        exits = pd.Series(False, index=df.index)
+        entries.iloc[-1] = True
+        indicators = _indicators(
+            sl_price=[95.0] * 30,
+            tp_price=[110.0] * 30,
+            direction=["LONG"] * 30,
+            entry_order_type=["stop"] * 30,
+            entry_price=[105.0] * 30,
+        )
+        return entries, exits, indicators, []
+
+    path = _strategy_file(tmp_path, META)
+    sent, submit = _collect()
+    runner = _runner(submit, path=path, module=_module_with(strategy))
+    adapter = FakeAdapter(pending_entry_order_types=frozenset({"limit"}))
+
+    with caplog.at_level(logging.WARNING):
+        asyncio.run(
+            runner.run_once(
+                [_deployment()],
+                {"acct-1": adapter},
+                now=BASE + timedelta(seconds=70),
+            )
+        )
+
+    assert sent == []
+    assert adapter.submitted == []
+    assert "resting stop order" in caplog.text
+    assert "cannot carry protective SL/TP" in caplog.text
+    assert adapter.pending_entry_order_types == frozenset({"limit"})
+
+
+def test_pending_entry_expiry_metadata_roundtrip(tmp_path: Path) -> None:
+    """Both expiry bounds land in metadata: bar-count expiry names the
+    signal bar it counts from; the persisted absolute expiry instant is the
+    EARLIER of the bar-count conversion and the explicit wall-clock bound."""
+
+    def strategy(df: pd.DataFrame, params: dict[str, Any]):
+        entries = pd.Series(False, index=df.index)
+        exits = pd.Series(False, index=df.index)
+        entries.iloc[-1] = True
+        indicators = _indicators(
+            sl_price=[95.0] * 30,
+            tp_price=[110.0] * 30,
+            direction=["LONG"] * 30,
+            entry_stop=[105.0] * 30,
+            entry_expiry_bars=[2] * 30,
+            entry_expiry_time=["2026-01-05T18:00:00+00:00"] * 30,
+        )
+        return entries, exits, indicators, []
+
+    path = _strategy_file(tmp_path, META)
+    sent, submit = _collect()
+    runner = _runner(submit, path=path, module=_module_with(strategy))
+    adapter = FakeAdapter(pending_entry_order_types=frozenset({"stop"}))
+
+    asyncio.run(
+        runner.run_once(
+            [_deployment()], {"acct-1": adapter}, now=BASE + timedelta(seconds=70)
+        )
+    )
+
+    assert len(sent) == 1
+    metadata = sent[0].metadata
+    assert metadata["pending_entry_expiry_bars"] == 2
+    # The signal bar is the last bar of the 30-bar frame: it opens at BASE.
+    assert metadata["pending_entry_bar_open"] == BASE.isoformat()
+    # expiry_bars=2 on 1m bars converts to BASE + 3min, earlier than the
+    # explicit 18:00 bound — the engine expires at the earliest bound.
+    assert metadata["pending_entry_expiry_time"] == (
+        BASE + timedelta(minutes=3)
+    ).isoformat()
+
+
+def _pending_order(
+    *,
+    signal_id: str = "old-sig",
+    broker_order_id: str = "old-bo",
+    action: str = "buy",
+    metadata: dict[str, Any] | None = None,
+    filled_qty: float = 0.0,
+):
+    from live_runner.ledger.store import LivePendingEntryOrder
+
+    return LivePendingEntryOrder(
+        signal_id=signal_id,
+        broker_order_id=broker_order_id,
+        action=action,
+        symbol="AAPL",
+        metadata=metadata
+        or {
+            "pending_entry_order_type": "stop",
+            "pending_entry_level": 105.0,
+        },
+        filled_qty=filled_qty,
+    )
+
+
+def _resting_adapter(
+    orders: list[Any],
+    *,
+    pending_types: frozenset[str] = frozenset({"stop", "limit"}),
+    cancel_outcome: Any = None,
+) -> FakeAdapter:
+    """FakeAdapter whose ledger holds ``orders`` and broker lists them working."""
+    from live_runner.base_adapter import ControlOutcome
+
+    class _Resting(FakeAdapter):
+        def __init__(self) -> None:
+            super().__init__(pending_entry_order_types=pending_types)
+            self.working_ids = {
+                ref
+                for order in orders
+                for ref in (order.signal_id, order.broker_order_id)
+                if ref
+            }
+            self.cancelled: list[tuple[set[str], str]] = []
+
+        async def cancel_orders(self, order_refs, *, symbol):
+            self.cancelled.append((set(order_refs), symbol))
+            if cancel_outcome is not None:
+                return cancel_outcome
+            # A completed cancel takes the order off the broker's working
+            # list — later sweeps in the same pass must not re-cancel it.
+            self.working_ids -= set(order_refs)
+            return ControlOutcome(completed=len(order_refs))
+
+    return _Resting()
+
+
+def _patch_pending_ledger(
+    monkeypatch: pytest.MonkeyPatch, orders: list[Any]
+) -> None:
+    import live_runner.internal_strategy_runner as runner_mod
+
+    monkeypatch.setattr(
+        runner_mod,
+        "list_live_deployment_pending_entry_orders",
+        lambda deployment_id, symbol=None: list(orders),
+    )
+
+
+def test_pending_entry_supersedes_resting_pending(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    """#525 parity: a new pending entry replaces every resting pending for
+    the symbol — the old order is cancelled before the new one submits."""
+    resting = _pending_order(action="sell")
+    _patch_pending_ledger(monkeypatch, [resting])
+    adapter = _resting_adapter([resting])
+    path = _strategy_file(tmp_path, META)
+    sent, submit = _collect()
+    runner = _runner(
+        submit,
+        path=path,
+        module=_module_with(_pending_entry_strategy),
+    )
+
+    asyncio.run(
+        runner.run_once(
+            [_deployment()], {"acct-1": adapter}, now=BASE + timedelta(seconds=70)
+        )
+    )
+
+    assert len(sent) == 1
+    assert adapter.cancelled == [({"old-sig", "old-bo"}, "AAPL")]
+
+
+def test_unreadable_hook_time_pending_ledger_refuses_the_entry(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    """#562 review N1: the pre-submit supersede hook's OWN ledger read
+    failing must refuse the entry. An unreadable resting set cannot prove
+    the supersede — proceeding would let the new pending coexist with a
+    resting one the engine never allows — exactly like the unprovable-
+    cancel case."""
+    import live_runner.internal_strategy_runner as runner_mod
+
+    resting = _pending_order(action="sell")
+
+    def _flaky_ledger(deployment_id, symbol=None):
+        # Every symbol-scoped read fails — the pass-level snapshot AND the
+        # hook's fresh one — while the deployment-wide orphan sweep's
+        # unscoped read still answers. The pass then counts no resting
+        # pendings, so only the hook's own unreadable read stands between
+        # the new pending and a coexistence the engine never allows.
+        if symbol is not None:
+            raise RuntimeError("ledger unreadable")
+        return []
+
+    monkeypatch.setattr(
+        runner_mod, "list_live_deployment_pending_entry_orders", _flaky_ledger
+    )
+    adapter = _resting_adapter([resting])
+    path = _strategy_file(tmp_path, META)
+    sent, submit = _collect()
+    runner = _runner(
+        submit,
+        path=path,
+        module=_module_with(_pending_entry_strategy),
+    )
+
+    asyncio.run(
+        runner.run_once(
+            [_deployment()], {"acct-1": adapter}, now=BASE + timedelta(seconds=70)
+        )
+    )
+
+    assert sent == [], "entry submitted on an unproven supersede read"
+    assert adapter.cancelled == [], "nothing may be retired unproven"
+
+
+@pytest.mark.parametrize("resting_action", ["buy", "sell"])
+def test_market_entry_cancels_only_opposite_pending(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch, resting_action: str
+) -> None:
+    """#525 parity: a MARKET entry cancels opposite-side pendings only — a
+    same-side pending is left resting exactly like the engine leaves it."""
+    resting = _pending_order(action=resting_action)
+    _patch_pending_ledger(monkeypatch, [resting])
+    adapter = _resting_adapter([resting])
+    path = _strategy_file(tmp_path, META)
+    sent, submit = _collect()
+    runner = _runner(submit, path=path, module=_module_with(_entry_strategy))
+
+    asyncio.run(
+        runner.run_once(
+            [_deployment()], {"acct-1": adapter}, now=BASE + timedelta(seconds=70)
+        )
+    )
+
+    assert len(sent) == 1
+    expected = [] if resting_action == "buy" else [({"old-sig", "old-bo"}, "AAPL")]
+    assert adapter.cancelled == expected
+
+
+def test_pending_entry_skipped_when_supersede_unproven(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    """When the supersede cancel cannot be proven complete the entry is
+    skipped — two resting entries the engine never allows must not coexist."""
+    from live_runner.base_adapter import ControlOutcome
+
+    resting = _pending_order()
+    _patch_pending_ledger(monkeypatch, [resting])
+    adapter = _resting_adapter(
+        [resting], cancel_outcome=ControlOutcome(failed=("old-bo",))
+    )
+    path = _strategy_file(tmp_path, META)
+    sent, submit = _collect()
+    runner = _runner(
+        submit,
+        path=path,
+        module=_module_with(_pending_entry_strategy),
+    )
+
+    asyncio.run(
+        runner.run_once(
+            [_deployment()], {"acct-1": adapter}, now=BASE + timedelta(seconds=70)
+        )
+    )
+
+    assert sent == []
+    assert adapter.cancelled == [({"old-sig", "old-bo"}, "AAPL")]
+
+
+def test_pending_entry_expiry_time_cancels_resting_order(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    """``entry_expiry_time`` is wall-clock: the sweep cancels the resting
+    order on any pass once the instant has passed — no new bar required."""
+
+    def flat_strategy(df: pd.DataFrame, params: dict[str, Any]):
+        return (
+            pd.Series(False, index=df.index),
+            pd.Series(False, index=df.index),
+            {},
+            [],
+        )
+
+    resting = _pending_order(
+        metadata={
+            "pending_entry_order_type": "stop",
+            "pending_entry_level": 105.0,
+            "pending_entry_expiry_time": "2020-01-01T00:00:00+00:00",
+        }
+    )
+    _patch_pending_ledger(monkeypatch, [resting])
+    adapter = _resting_adapter([resting])
+    path = _strategy_file(tmp_path, META)
+    sent, submit = _collect()
+    runner = _runner(submit, path=path, module=_module_with(flat_strategy))
+
+    asyncio.run(
+        runner.run_once(
+            [_deployment()], {"acct-1": adapter}, now=BASE + timedelta(seconds=70)
+        )
+    )
+
+    assert sent == []
+    assert adapter.cancelled == [({"old-sig", "old-bo"}, "AAPL")]
+
+
+def test_pending_entry_expiry_instant_cancels_the_resting_order(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    """The expiry boundary is INCLUSIVE.
+
+    A pass whose clock reads exactly the expiry instant cancels the resting
+    order: an exclusive boundary (``now > expiry``) would leave it working for
+    one more tick, which is exposure the deployment asked to retire."""
+    from datetime import datetime, timezone
+
+    def flat_strategy(df: pd.DataFrame, params: dict[str, Any]):
+        return (
+            pd.Series(False, index=df.index),
+            pd.Series(False, index=df.index),
+            {},
+            [],
+        )
+
+    expiry = datetime(2020, 1, 1, 0, 0, tzinfo=timezone.utc)
+    resting = _pending_order(
+        metadata={
+            "pending_entry_order_type": "stop",
+            "pending_entry_level": 105.0,
+            "pending_entry_expiry_time": "2020-01-01T00:00:00+00:00",
+        }
+    )
+    _patch_pending_ledger(monkeypatch, [resting])
+    adapter = _resting_adapter([resting])
+    path = _strategy_file(tmp_path, META)
+    sent, submit = _collect()
+    runner = _runner(submit, path=path, module=_module_with(flat_strategy))
+
+    asyncio.run(
+        runner.run_once([_deployment()], {"acct-1": adapter}, now=expiry)
+    )
+
+    assert sent == []
+    assert adapter.cancelled == [({"old-sig", "old-bo"}, "AAPL")]
+
+
+def test_pending_entry_expiry_bars_cancels_after_window(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    """``entry_expiry_bars`` counts closed bars after the signal bar: the
+    order dies once that many bars have closed (engine ``expires_index``
+    parity)."""
+
+    def flat_strategy(df: pd.DataFrame, params: dict[str, Any]):
+        return (
+            pd.Series(False, index=df.index),
+            pd.Series(False, index=df.index),
+            {},
+            [],
+        )
+
+    # Signal bar opened at the first frame bar; 29 bars closed after it, so
+    # even expiry_bars=29 has lapsed by evaluation time.
+    first_bar_open = (BASE - timedelta(seconds=60 * 29)).isoformat()
+    resting = _pending_order(
+        metadata={
+            "pending_entry_order_type": "stop",
+            "pending_entry_level": 105.0,
+            "pending_entry_expiry_bars": 29,
+            "pending_entry_bar_open": first_bar_open,
+        }
+    )
+    _patch_pending_ledger(monkeypatch, [resting])
+    adapter = _resting_adapter([resting])
+    path = _strategy_file(tmp_path, META)
+    sent, submit = _collect()
+    runner = _runner(submit, path=path, module=_module_with(flat_strategy))
+
+    asyncio.run(
+        runner.run_once(
+            [_deployment()], {"acct-1": adapter}, now=BASE + timedelta(seconds=70)
+        )
+    )
+
+    assert sent == []
+    assert adapter.cancelled == [({"old-sig", "old-bo"}, "AAPL")]
+
+
+def test_pending_entry_expiry_bars_one_dies_after_one_closed_bar(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    """Mutation guard (#562): the bar-count bound is "may fill through the bar
+    ``expiry_bars`` places after the signal bar", so with ``expiry_bars=1``
+    the order survives the NEXT bar and dies when the one after it closes.
+    An off-by-one (``+0`` instead of ``+1``) kills it on its own signal bar,
+    and a ``+2`` keeps it a bar too long — neither shows up in the two-bar
+    window the wider tests use."""
+    from live_runner.ledger.store import LivePendingEntryOrder
+
+    signal_id = "bars-one"
+    order = LivePendingEntryOrder(
+        signal_id=signal_id,
+        broker_order_id="bo-bars-one",
+        action="buy",
+        symbol="AAPL",
+        metadata={
+            "pending_entry_order_type": "stop",
+            "pending_entry_level": 105.0,
+            "pending_entry_expiry_bars": 1,
+            "pending_entry_bar_open": BASE.isoformat(),
+        },
+        filled_qty=0.0,
+    )
+
+    adapter = _resting_adapter([order])
+    _patch_pending_ledger(monkeypatch, [order])
+    path = _strategy_file(tmp_path, META)
+    _sent, submit = _collect()
+    runner = _runner(submit, path=path, module=_module_with(_pending_entry_strategy))
+
+    # Inside the window (one bar later, a moment before the second bar closes)
+    # the order still rests: the sweep must not retire it early.
+    inside_window = BASE + timedelta(seconds=119)
+    asyncio.run(
+        runner.run_once([_deployment()], {"acct-1": adapter}, now=inside_window)
+    )
+    assert adapter.cancelled == [], "expiry_bars=1 expired the order one bar early"
+
+    # Past the window (the second bar after the signal bar has closed) it is
+    # cancelled by name.
+    outside_window = BASE + timedelta(seconds=121)
+    asyncio.run(
+        runner.run_once([_deployment()], {"acct-1": adapter}, now=outside_window)
+    )
+    assert adapter.cancelled == [
+        ({"bars-one", "bo-bars-one"}, "AAPL")
+    ], "expiry_bars=1 left the order resting past its window"
+
+
+def test_pending_entry_within_expiry_window_stays_resting(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    """A pending order still inside its expiry window is neither cancelled
+    nor duplicated."""
+
+    def flat_strategy(df: pd.DataFrame, params: dict[str, Any]):
+        return (
+            pd.Series(False, index=df.index),
+            pd.Series(False, index=df.index),
+            {},
+            [],
+        )
+
+    resting = _pending_order(
+        metadata={
+            "pending_entry_order_type": "stop",
+            "pending_entry_level": 105.0,
+            "pending_entry_expiry_bars": 500,
+            "pending_entry_bar_open": BASE.isoformat(),
+            "pending_entry_expiry_time": "2999-01-01T00:00:00+00:00",
+        }
+    )
+    _patch_pending_ledger(monkeypatch, [resting])
+    adapter = _resting_adapter([resting])
+    path = _strategy_file(tmp_path, META)
+    sent, submit = _collect()
+    runner = _runner(submit, path=path, module=_module_with(flat_strategy))
+
+    asyncio.run(
+        runner.run_once(
+            [_deployment()], {"acct-1": adapter}, now=BASE + timedelta(seconds=70)
+        )
+    )
+
+    assert sent == []
+    assert adapter.cancelled == []
+
+
+def test_malformed_pending_entry_is_cancelled_not_left_resting(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    """A persisted pending whose contract cannot be parsed can never be
+    expired by rule — the sweep cancels it outright rather than leaving it
+    resting unmanaged forever (#562 review)."""
+
+    def flat_strategy(df: pd.DataFrame, params: dict[str, Any]):
+        return (
+            pd.Series(False, index=df.index),
+            pd.Series(False, index=df.index),
+            {},
+            [],
+        )
+
+    # expiry_bars=0 violates the >= 1 contract: pending_entry_spec raises.
+    resting = _pending_order(
+        metadata={
+            "pending_entry_order_type": "stop",
+            "pending_entry_level": 105.0,
+            "pending_entry_expiry_bars": 0,
+        }
+    )
+    _patch_pending_ledger(monkeypatch, [resting])
+    adapter = _resting_adapter([resting])
+    path = _strategy_file(tmp_path, META)
+    sent, submit = _collect()
+    runner = _runner(submit, path=path, module=_module_with(flat_strategy))
+
+    asyncio.run(
+        runner.run_once(
+            [_deployment()], {"acct-1": adapter}, now=BASE + timedelta(seconds=70)
+        )
+    )
+
+    assert sent == []
+    assert adapter.cancelled == [({"old-sig", "old-bo"}, "AAPL")]
+
+
+def test_pending_entry_expiring_on_signal_bar_is_skipped(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    """``expires_index <= position`` would write ``expiry_bars < 1`` — a
+    contract the gate's parser refuses. The runner skips the entry cleanly
+    instead of emitting a signal that can only fail at submission."""
+    from runner.engine_pkg.orders import OrderType
+    from runner.engine_pkg.trading_engine import TradeEngine
+
+    def flat_spec(self, row, i):
+        return (OrderType.STOP, 105.0, i, None)  # expires_index == position
+
+    monkeypatch.setattr(TradeEngine, "_entry_order_spec", flat_spec)
+    path = _strategy_file(tmp_path, META)
+    sent, submit = _collect()
+    runner = _runner(submit, path=path, module=_module_with(_pending_entry_strategy))
+    adapter = FakeAdapter(pending_entry_order_types=frozenset({"stop"}))
+
+    asyncio.run(
+        runner.run_once(
+            [_deployment()], {"acct-1": adapter}, now=BASE + timedelta(seconds=70)
+        )
+    )
+
+    assert sent == []
+
+
 # ── G01: NotImplementedError capability branches ────────────────────────────
 
 
@@ -3859,3 +5053,1769 @@ def test_lot_position_map_is_a_noop_without_the_resolver(tmp_path: Path) -> None
         )
         is False
     )
+
+
+# ── #562 review fixes: cap/supersede, partial fills, tick rounding, expiry ──
+#
+# Opus review findings on the pending-entry PR: a resting pending must not
+# count against the per-symbol open-entry cap for its own cancel/replace; a
+# partially filled pending's remainder must stay visible to expiry,
+# supersede and the exit cancel; pending levels are rounded onto the
+# instrument's tick without becoming more aggressive; and bar-count expiry is
+# converted to an absolute instant at placement.
+
+
+def _persist_resting_pending(database, deployment_id: str, *, action: str) -> str:
+    """A persisted, broker-acknowledged pending entry row (real ledger)."""
+    from tests.helpers.live_ledger import persist_pending_entry
+
+    return persist_pending_entry(
+        database,
+        deployment_id,
+        account_id="acct-1",
+        action=action,
+        timestamp=BASE - timedelta(minutes=5),
+        broker_order_id="old-bo",
+    )
+
+
+def _broker_resting_adapter(working: set[str]):
+    """Pending-capable adapter tracking broker working ids and cancels."""
+    from tests.helpers.adapter import PendingCancelRecordingAdapter
+
+    return PendingCancelRecordingAdapter(
+        working,
+        pending_entry_order_types=frozenset({"stop", "limit"}),
+        frame=_bars(),
+    )
+
+
+def _run_with_db(
+    tmp_path, adapter, deployment, strategy, isolated_db
+) -> list[Any]:
+    database, _engine, _dir = isolated_db
+    del database  # rows were persisted by the test through the fixture
+    path = _strategy_file(tmp_path, META)
+    sent, submit = _collect()
+    runner = _runner(submit, path=path, module=_module_with(strategy))
+    asyncio.run(
+        runner.run_once(
+            [deployment], {"acct-1": adapter}, now=BASE + timedelta(seconds=70)
+        )
+    )
+    return sent
+
+
+def test_same_side_resignal_replaces_resting_pending_with_default_cap(
+    isolated_db, tmp_path
+) -> None:
+    """A resting pending must not count against ``internal_max_open_per_symbol``
+    for its own cancel/replace: with the default cap of 1 the re-signal is
+    evaluated, the stale pending cancelled, and the new one submitted."""
+    database, _engine, _dir = isolated_db
+    deployment = _deployment()
+    old_id = _persist_resting_pending(database, str(deployment.id), action="buy")
+    adapter = _broker_resting_adapter({old_id, "old-bo"})
+
+    sent = _run_with_db(tmp_path, adapter, deployment, _pending_entry_strategy, isolated_db)
+
+    assert adapter.cancelled == [{old_id, "old-bo"}], "old pending not cancelled"
+    assert len(sent) == 1, "new pending not submitted"
+    assert sent[0].metadata["pending_entry_order_type"] == "stop"
+
+
+def test_a_superseding_signal_stamps_the_counted_pendings_it_retires(
+    isolated_db, tmp_path
+) -> None:
+    """#562 decision (k)(a): the runner stamps the signal ids of the counted,
+    fill-less resting pendings the signal supersedes, so the entry gate can
+    free exactly those slots at the account and deployment caps."""
+    from live_runner.pending_entries import PENDING_ENTRY_SUPERSEDES_KEY
+
+    database, _engine, _dir = isolated_db
+    deployment = _deployment()
+    old_id = _persist_resting_pending(database, str(deployment.id), action="buy")
+    adapter = _broker_resting_adapter({old_id, "old-bo"})
+
+    sent = _run_with_db(tmp_path, adapter, deployment, _pending_entry_strategy, isolated_db)
+
+    assert len(sent) == 1
+    assert sent[0].metadata[PENDING_ENTRY_SUPERSEDES_KEY] == [old_id]
+
+
+def test_a_signal_superseding_nothing_carries_no_stamp(isolated_db, tmp_path) -> None:
+    """No resting pending, no stamp: the gate then frees nothing."""
+    from live_runner.pending_entries import PENDING_ENTRY_SUPERSEDES_KEY
+
+    _database, _engine, _dir = isolated_db
+    deployment = _deployment()
+    adapter = _broker_resting_adapter(set())
+
+    sent = _run_with_db(tmp_path, adapter, deployment, _pending_entry_strategy, isolated_db)
+
+    assert len(sent) == 1
+    assert PENDING_ENTRY_SUPERSEDES_KEY not in sent[0].metadata
+
+
+def _short_pending_strategy(df: pd.DataFrame, params: dict[str, Any]):
+    entries = pd.Series(False, index=df.index)
+    exits = pd.Series(False, index=df.index)
+    entries.iloc[-1] = True
+    indicators = _indicators(
+        sl_price=[115.0] * 30,
+        tp_price=[90.0] * 30,
+        direction=["SHORT"] * 30,
+        entry_stop=[100.0] * 30,
+    )
+    return entries, exits, indicators, []
+
+
+def test_opposite_side_signal_cancels_resting_pending_with_default_cap(
+    isolated_db, tmp_path
+) -> None:
+    """An opposite-direction signal cancels the resting pending and is then
+    evaluated normally — the stale opposite-side order cannot fill."""
+    database, _engine, _dir = isolated_db
+    deployment = _deployment()
+    old_id = _persist_resting_pending(database, str(deployment.id), action="buy")
+    adapter = _broker_resting_adapter({old_id, "old-bo"})
+
+    sent = _run_with_db(
+        tmp_path, adapter, deployment, _short_pending_strategy, isolated_db
+    )
+
+    assert adapter.cancelled == [{old_id, "old-bo"}], "stale opposite pending kept"
+    assert len(sent) == 1
+    assert sent[0].action == "sell"
+
+
+def test_refused_resignal_leaves_the_resting_pending(
+    isolated_db, tmp_path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    """Validate first, then cancel/replace: when the new signal is refused by
+    the submission chokepoint the old resting pending stays."""
+    import live_runner.internal_strategy_runner as runner_mod
+
+    database, _engine, _dir = isolated_db
+    deployment = _deployment()
+    old_id = _persist_resting_pending(database, str(deployment.id), action="buy")
+    adapter = _broker_resting_adapter({old_id, "old-bo"})
+
+    async def refusing_submit(adapter, deployment, signal, pre_submit=None):
+        return "refused"
+
+    path = _strategy_file(tmp_path, META)
+    runner = _runner(refusing_submit, path=path, module=_module_with(_pending_entry_strategy))
+    asyncio.run(
+        runner.run_once(
+            [deployment], {"acct-1": adapter}, now=BASE + timedelta(seconds=70)
+        )
+    )
+
+    assert adapter.cancelled == [], "pending cancelled for a refused signal"
+    assert old_id in adapter.working
+    del runner_mod
+
+
+@pytest.mark.parametrize(
+    ("expiry_indicator", "expected_bars", "expected_expiry_time"),
+    [
+        pytest.param(
+            {"entry_expiry_bars": [2] * 30},
+            2,
+            # 1m bars: signal bar opens at BASE; expiry = BASE + 3 minutes.
+            (BASE + timedelta(minutes=3)).isoformat(),
+            id="bar-count-became-absolute",
+        ),
+        pytest.param(
+            {
+                "entry_expiry_bars": [500] * 30,
+                "entry_expiry_time": ["2026-01-05T16:00:00+00:00"] * 30,
+            },
+            500,
+            "2026-01-05T16:00:00+00:00",
+            id="explicit-earlier-instant-wins",
+        ),
+    ],
+)
+def test_pending_entry_expiry_time_at_placement(
+    tmp_path: Path,
+    expiry_indicator: dict[str, list],
+    expected_bars: int,
+    expected_expiry_time: str,
+) -> None:
+    """Bar-count expiry is converted to an absolute instant at placement:
+    ``pending_entry_expiry_time`` = signal bar open + (expiry_bars + 1)
+    bars, so expiry no longer depends on the feed's history length. With
+    both bounds set the engine expires at the earlier instant."""
+
+    def strategy(df: pd.DataFrame, params: dict[str, Any]):
+        entries = pd.Series(False, index=df.index)
+        exits = pd.Series(False, index=df.index)
+        entries.iloc[-1] = True
+        indicators = _indicators(
+            sl_price=[95.0] * 30,
+            tp_price=[110.0] * 30,
+            direction=["LONG"] * 30,
+            entry_stop=[105.0] * 30,
+            **expiry_indicator,
+        )
+        return entries, exits, indicators, []
+
+    path = _strategy_file(tmp_path, META)
+    sent, submit = _collect()
+    runner = _runner(submit, path=path, module=_module_with(strategy))
+    adapter = FakeAdapter(pending_entry_order_types=frozenset({"stop"}))
+
+    asyncio.run(
+        runner.run_once(
+            [_deployment()], {"acct-1": adapter}, now=BASE + timedelta(seconds=70)
+        )
+    )
+
+    assert len(sent) == 1
+    metadata = sent[0].metadata
+    assert metadata["pending_entry_expiry_bars"] == expected_bars
+    assert metadata["pending_entry_expiry_time"] == expected_expiry_time
+
+
+def _persist_pending_with_fill(
+    database,
+    deployment_id: str,
+    *,
+    filled_qty: float,
+    expiry_time: str | None = None,
+) -> str:
+    """A persisted pending LIMIT with ``filled_qty`` of 10 already filled."""
+    from tests.helpers.live_ledger import persist_pending_entry
+
+    return persist_pending_entry(
+        database,
+        deployment_id,
+        account_id="acct-1",
+        action="buy",
+        timestamp=BASE - timedelta(minutes=5),
+        order_type="limit",
+        broker_order_id=f"bo-{filled_qty}",
+        requested_qty=10.0,
+        filled_qty=filled_qty,
+        expiry_time=expiry_time,
+    )
+
+
+def test_partially_filled_pending_remainder_is_still_expired(isolated_db) -> None:
+    """A resting LIMIT can partially fill; the unfilled remainder still rests
+    at the broker (GTC) and must stay visible to expiry, supersede and the
+    #382 exit cancel."""
+    database, _engine, _dir = isolated_db
+    deployment_id = str(uuid.uuid4())
+    # 3 of 10 filled, 7 still resting.
+    signal_id = _persist_pending_with_fill(
+        database,
+        deployment_id,
+        filled_qty=3.0,
+        expiry_time=(BASE - timedelta(minutes=1)).isoformat(),
+    )
+    pending = database.list_live_deployment_pending_entry_orders(deployment_id, "AAPL")
+    refs = database.list_live_deployment_unfilled_entry_order_refs(deployment_id, "AAPL")
+    assert [p.signal_id for p in pending] == [signal_id], (
+        f"remainder invisible to expiry/supersede (pending={pending}, exit refs={refs})"
+    )
+    assert signal_id in refs
+    assert "bo-3.0" in refs
+
+
+def test_fully_filled_pending_is_not_listed(isolated_db) -> None:
+    """Once the persisted fill covers the requested quantity the remainder is
+    provably gone: the row drops out of the pending view again."""
+    database, _engine, _dir = isolated_db
+    deployment_id = str(uuid.uuid4())
+    _persist_pending_with_fill(database, deployment_id, filled_qty=10.0)
+    assert database.list_live_deployment_pending_entry_orders(deployment_id, "AAPL") == []
+
+
+# ── #562 re-check: pendings count toward the cap except what this signal
+#    supersedes (Opus blocker on head 1fc4c342) ────────────────────────────
+
+
+def test_REVIEW_market_entry_with_same_side_resting_pending_respects_default_cap(
+    isolated_db, tmp_path
+) -> None:
+    """Review repro (opus 562b): with the default cap of 1, a market entry
+    must not be submitted while a same-side pending rests un-cancelled —
+    otherwise the pending can fill later and the deployment holds 2 lots."""
+    database, _engine, _dir = isolated_db
+    deployment = _deployment()
+    old_id = _persist_resting_pending(database, str(deployment.id), action="buy")
+    adapter = _broker_resting_adapter({old_id, "old-bo"})
+
+    sent = _run_with_db(tmp_path, adapter, deployment, _entry_strategy, isolated_db)
+
+    still_resting = old_id in adapter.working and not adapter.cancelled
+    assert not (len(sent) == 1 and still_resting), (
+        f"market entry submitted (sent={len(sent)}) while same-side pending "
+        f"rests (cancelled={adapter.cancelled}) under cap 1"
+    )
+
+
+def test_REVIEW_filled_but_unbooked_pending_still_counts_against_cap(isolated_db) -> None:
+    """Review repro (opus 562b): a pending that filled at the broker but whose
+    fill is not yet booked (no longer working, broker holds the symbol) must
+    still count as open — the #360 filled-but-unbooked fail-closed rule."""
+    from live_runner.ledger.store import list_live_deployment_open_entry_counts_by_symbol
+
+    database, _engine, _dir = isolated_db
+    deployment = _deployment()
+    _persist_resting_pending(database, str(deployment.id), action="buy")
+
+    counts = list_live_deployment_open_entry_counts_by_symbol(
+        str(deployment.id), working_order_ids=set(), broker_held_symbols={"AAPL"}
+    )
+
+    assert counts.get("AAPL") == 1, counts
+
+
+@pytest.mark.parametrize("strategy_name", ["_entry_strategy", "_pending_entry_strategy"])
+def test_REVIEW_filled_unbooked_pending_blocks_second_entry_end_to_end(
+    isolated_db, tmp_path, strategy_name
+) -> None:
+    """Review repro (opus 562b): the pending filled at the broker (gone from
+    the working list, broker holds AAPL) but the fill is not booked yet. With
+    cap 1 no further entry may be submitted."""
+    from tests.helpers.adapter import PendingCancelRecordingAdapter
+
+    class _Held(PendingCancelRecordingAdapter):
+        async def get_positions(self):
+            return [{"symbol": "AAPL", "qty": 10.0}]
+
+    database, _engine, _dir = isolated_db
+    deployment = _deployment()
+    _persist_resting_pending(database, str(deployment.id), action="buy")
+    adapter = _Held(
+        set(), pending_entry_order_types=frozenset({"stop", "limit"}), frame=_bars()
+    )
+    strategy = globals()[strategy_name]
+
+    sent = _run_with_db(tmp_path, adapter, deployment, strategy, isolated_db)
+
+    assert sent == [], f"second entry submitted on a cap-1 symbol already held: {sent}"
+
+
+def test_REVIEW_CONTROL_filled_unbooked_market_entry_blocks_second_entry(
+    isolated_db, tmp_path
+) -> None:
+    """Control: the same filled-but-unbooked shape for a plain MARKET entry row
+    is blocked by the #360 held-symbol rule — so the pending path lost it."""
+    from uuid import uuid4
+
+    from tests.builders import make_live_signal
+    from tests.conftest import seed_live_deployments
+    from tests.helpers.adapter import PendingCancelRecordingAdapter
+
+    class _Held(PendingCancelRecordingAdapter):
+        async def get_positions(self):
+            return [{"symbol": "AAPL", "qty": 10.0}]
+
+    database, _engine, _dir = isolated_db
+    deployment = _deployment()
+    seed_live_deployments(database, [str(deployment.id)], account_id="acct-1")
+    sig = make_live_signal(
+        id=uuid4(), deployment_id=str(deployment.id), symbol="AAPL", action="buy",
+        theoretical_price=99.0, timestamp=BASE - timedelta(minutes=5),
+        metadata={"idempotency_key": uuid4().hex, "broker_order_id": "old-bo"},
+    )
+    sid, _ = database.save_live_signal(sig)
+    assert database.set_live_signal_broker_order_id(sid, "old-bo")
+    adapter = _Held(
+        set(), pending_entry_order_types=frozenset({"stop", "limit"}), frame=_bars()
+    )
+
+    sent = _run_with_db(tmp_path, adapter, deployment, _entry_strategy, isolated_db)
+
+    assert sent == []
+
+
+# ── #562 re-check 3: the supersede subtraction may only remove pendings the
+#    pass-level count actually counted; PAUSED sweep; global-cap clamp ────
+
+
+@pytest.mark.parametrize("fail_call", [2, 3])
+def test_unprovable_second_working_read_does_not_over_subtract(
+    isolated_db, tmp_path, fail_call
+) -> None:
+    """Cap 1: a same-side BUY pending works (counted), and a dead SELL pending
+    row with a broker id lingers (not working, symbol flat -> not counted).
+    If the per-symbol working read fails after the pass-level read succeeded,
+    the fallback lists every broker-id row — the dead SELL must NOT be
+    subtracted from a count that never included it, or a market BUY passes
+    cap 1 while the same-side BUY pending keeps resting -> 2 lots."""
+    from tests.helpers.adapter import PendingCancelRecordingAdapter
+    from tests.helpers.live_ledger import persist_pending_entry
+
+    database, _engine, _dir = isolated_db
+    deployment = _deployment()
+    live_id = persist_pending_entry(
+        database, str(deployment.id), account_id="acct-1", action="buy",
+        timestamp=BASE - timedelta(minutes=5), broker_order_id="live-bo",
+    )
+    persist_pending_entry(
+        database, str(deployment.id), account_id="acct-1", action="sell",
+        timestamp=BASE - timedelta(minutes=6), broker_order_id="dead-bo",
+    )
+
+    class _Flaky(PendingCancelRecordingAdapter):
+        calls = 0
+
+        async def working_order_ids(self):
+            type(self).calls += 1
+            if type(self).calls == fail_call:
+                raise RuntimeError("transient broker read failure")
+            return set(self.working)
+
+    adapter = _Flaky(
+        {live_id, "live-bo"},
+        pending_entry_order_types=frozenset({"stop", "limit"}),
+        frame=_bars(),
+    )
+
+    sent = _run_with_db(tmp_path, adapter, deployment, _entry_strategy, isolated_db)
+
+    still_resting = "live-bo" in adapter.working
+    assert not (sent and still_resting), (
+        f"market BUY submitted (sent={len(sent)}, calls={_Flaky.calls}) on cap 1 "
+        f"while the same-side BUY pending still rests (cancelled={adapter.cancelled})"
+    )
+
+
+@pytest.mark.parametrize("strategy_name", ["_pending_entry_strategy", "_short_pending_strategy"])
+def test_partially_filled_superseded_pending_still_counts(
+    isolated_db, tmp_path, strategy_name
+) -> None:
+    """Cap 1: a BUY pending has 4 of 10 filled and its remainder still works.
+    A new pending (same or opposite side) supersedes the remainder, but the
+    filled 4 is a real open lot, so cap 1 must refuse the new entry."""
+    from tests.helpers.live_ledger import persist_pending_entry
+
+    database, _engine, _dir = isolated_db
+    deployment = _deployment()
+    sid = persist_pending_entry(
+        database, str(deployment.id), account_id="acct-1", action="buy",
+        timestamp=BASE - timedelta(minutes=5), broker_order_id="part-bo",
+        requested_qty=10.0, filled_qty=4.0,
+    )
+
+    class _Held(type(_broker_resting_adapter(set()))):
+        async def get_positions(self):
+            return [{"symbol": "AAPL", "qty": 4.0}]
+
+    adapter = _Held(
+        {sid, "part-bo"},
+        pending_entry_order_types=frozenset({"stop", "limit"}),
+        frame=_bars(),
+    )
+
+    sent = _run_with_db(
+        tmp_path, adapter, deployment, globals()[strategy_name], isolated_db
+    )
+
+    assert sent == [], f"new entry submitted over a partially filled lot: {sent}"
+
+
+def _persist_filled_entry(
+    database,
+    deployment_id: str,
+    *,
+    symbol: str,
+    action: str = "buy",
+    qty: float = 1.0,
+) -> str:
+    """A persisted, fully filled plain entry row (a real open lot)."""
+    from uuid import UUID
+
+    from shared.models import LiveExecution
+    from tests.builders import make_live_signal
+    from tests.conftest import seed_live_deployments
+
+    seed_live_deployments(database, [deployment_id], account_id="acct-1")
+    timestamp = BASE - timedelta(minutes=10)
+    sig = make_live_signal(
+        id=uuid.uuid4(),
+        deployment_id=deployment_id,
+        symbol=symbol,
+        action=action,  # type: ignore[arg-type]
+        theoretical_price=99.0,
+        timestamp=timestamp,
+        metadata={
+            "idempotency_key": uuid.uuid4().hex,
+            "broker_order_id": f"bo-{symbol}",
+        },
+    )
+    signal_id, created = database.save_live_signal(sig)
+    assert created
+    database.save_live_execution(
+        LiveExecution(
+            signal_id=UUID(signal_id),
+            actual_price=99.0,
+            filled_qty=qty,
+            commission=0.0,
+            timestamp=timestamp + timedelta(minutes=1),
+            broker_order_id=f"bo-{symbol}",
+        )
+    )
+    return signal_id
+
+
+def test_superseded_pending_frees_engine_position_cap(isolated_db, tmp_path) -> None:
+    """The supersede subtraction applies to ``TRADE_ENGINE_MAX_POSITIONS``
+    too: four filled lots on other symbols plus this symbol's one working
+    pending make 5 — the engine cap. The pending this signal supersedes
+    frees its slot, so the replacement may submit."""
+    database, _engine, _dir = isolated_db
+    symbols = ["AAPL", "MSFT", "GOOG", "AMZN", "META"]
+    deployment = _deployment(symbols=symbols)
+    old_id = _persist_resting_pending(database, str(deployment.id), action="buy")
+    for symbol in symbols[1:]:
+        _persist_filled_entry(database, str(deployment.id), symbol=symbol)
+    adapter = _broker_resting_adapter({old_id, "old-bo"})
+
+    sent = _run_with_db(
+        tmp_path, adapter, deployment, _pending_entry_strategy, isolated_db
+    )
+
+    assert len(sent) == 1, (
+        f"supersede refused at the engine cap: sent={sent} "
+        f"(cancelled={adapter.cancelled})"
+    )
+    assert sent[0].symbol == "AAPL"
+
+
+def test_PAUSED_deployment_resting_pendings_are_cancelled(
+    isolated_db, tmp_path
+) -> None:
+    """#562 decision (e): a PAUSED deployment's resting GTC pending is still
+    live exposure the runner will never exit — every pass sweeps and cancels
+    it, so a pause cannot leave an unmanaged order to fill later."""
+    database, _engine, _dir = isolated_db
+    deployment = _deployment(status="PAUSED")
+    old_id = _persist_resting_pending(database, str(deployment.id), action="buy")
+    adapter = _broker_resting_adapter({old_id, "old-bo"})
+
+    sent = _run_with_db(
+        tmp_path, adapter, deployment, _pending_entry_strategy, isolated_db
+    )
+
+    assert adapter.cancelled == [{old_id, "old-bo"}], (
+        f"PAUSED deployment's resting pending not swept: cancelled={adapter.cancelled}"
+    )
+    assert sent == []
+
+
+# ── #562 round on e5790f6c: hook fill-race, removed-symbol sweep ──────────
+
+
+@pytest.mark.parametrize(
+    "strategy_name", ["_pending_entry_strategy", "_short_pending_strategy"]
+)
+def test_pending_filled_between_count_and_hook_is_not_superseded_over_cap(
+    isolated_db, tmp_path, strategy_name
+) -> None:
+    """Cap 1: a BUY pending works at the pass-level read (counted, then
+    subtracted as 'superseded'). Before the pre-submit hook runs it FILLS:
+    the hook's fresh working read no longer lists it, so nothing is cancelled
+    and the new pending entry submits next to a real filled lot -> 2 lots
+    (same side) or a hedge (opposite side) under cap 1."""
+    from tests.helpers.adapter import PendingCancelRecordingAdapter
+
+    database, _engine, _dir = isolated_db
+    deployment = _deployment()
+    old_id = _persist_resting_pending(database, str(deployment.id), action="buy")
+
+    class _FillsBeforeHook(PendingCancelRecordingAdapter):
+        calls = 0
+
+        async def working_order_ids(self):
+            type(self).calls += 1
+            if type(self).calls >= 2:
+                # The old pending filled after the pass-level read.
+                self.working.clear()
+            return set(self.working)
+
+        async def get_positions(self):
+            return (
+                [{"symbol": "AAPL", "qty": 1.0}]
+                if type(self).calls >= 2
+                else []
+            )
+
+    adapter = _FillsBeforeHook(
+        {old_id, "old-bo"},
+        pending_entry_order_types=frozenset({"stop", "limit"}),
+        frame=_bars(),
+    )
+    sent = _run_with_db(
+        tmp_path, adapter, deployment, globals()[strategy_name], isolated_db
+    )
+    assert sent == [], (
+        f"new entry submitted while the superseded pending had filled "
+        f"(calls={_FillsBeforeHook.calls}, cancelled={adapter.cancelled})"
+    )
+
+
+def _exit_and_pending_strategy(df: pd.DataFrame, params: dict[str, Any]):
+    """One bar carrying BOTH an exits signal and a new pending entry.
+
+    Same-bar entries are appended after the exit, so the exit's #382 sweep
+    runs first — this pass's own cancel is what the new entry's supersede
+    hook must not mistake for a phantom fill."""
+    entries = pd.Series(False, index=df.index)
+    exits = pd.Series(False, index=df.index)
+    entries.iloc[-1] = True
+    exits.iloc[-1] = True
+    indicators = _indicators(
+        sl_price=[95.0] * 30,
+        tp_price=[110.0] * 30,
+        direction=["LONG"] * 30,
+        entry_stop=[105.0] * 30,
+    )
+    return entries, exits, indicators, []
+
+
+def test_exit_and_pending_entry_on_one_bar_re_arms(isolated_db, tmp_path) -> None:
+    """#562 pre-mortem (moderate): the exit's #382 sweep retires this
+    deployment's still-working entry orders for the symbol BEFORE the
+    same-bar entry submits, so that entry's supersede hook sees its own
+    pass's cancellation. Reading those rows as "no longer working" refuses
+    the re-entry with "it may have filled" and the exit+re-entry pattern
+    never re-arms — a silent failure with a misattributed alert."""
+    from tests.helpers.adapter import PendingCancelRecordingAdapter
+
+    database, _engine, _dir = isolated_db
+    deployment = _deployment()
+    old_id = _persist_resting_pending(database, str(deployment.id), action="buy")
+    adapter = PendingCancelRecordingAdapter(
+        {old_id, "old-bo"},
+        pending_entry_order_types=frozenset({"stop", "limit"}),
+        frame=_bars(),
+    )
+
+    sent = _run_with_db(
+        tmp_path, adapter, deployment, _exit_and_pending_strategy, isolated_db
+    )
+
+    # The exit retired the resting pending...
+    assert adapter.cancelled == [{old_id, "old-bo"}]
+    # ...and the same-bar entry still went out instead of being refused for a
+    # fill this pass itself caused.
+    assert len(sent) == 2
+    assert sent[0].metadata["signal_intent"] == "exit"
+    assert sent[1].metadata["pending_entry_order_type"] == "stop"
+
+
+def test_paused_sweep_names_the_unacked_rows_the_narrowing_drops(
+    isolated_db, tmp_path, caplog: pytest.LogCaptureFixture
+) -> None:
+    """#562 pre-mortem (moderate): a deployment the runner stops managing
+    (here PAUSED) whose pending row never got a broker ack cannot be named
+    by a cancel when the working list is unprovable, so it would stay
+    resting - fillable into a position nothing manages - with nothing
+    saying so. The kill-switch halt already logs those rows by id; the
+    paused sweep must not be quieter than its twin.
+    """
+    import logging
+
+    from tests.helpers.adapter import PendingCancelRecordingAdapter
+    from tests.helpers.live_ledger import persist_pending_entry
+
+    database, _engine, _dir = isolated_db
+    deployment = _deployment(status="PAUSED")
+    acked_id = persist_pending_entry(
+        database,
+        str(deployment.id),
+        account_id="acct-1",
+        action="buy",
+        timestamp=BASE - timedelta(minutes=5),
+        broker_order_id="acked-bo",
+    )
+    unacked_id = persist_pending_entry(
+        database,
+        str(deployment.id),
+        account_id="acct-1",
+        action="buy",
+        timestamp=BASE - timedelta(minutes=5),
+        broker_order_id="",
+        acknowledge=False,
+    )
+
+    class _WorkingReadDown(PendingCancelRecordingAdapter):
+        async def working_order_ids(self):
+            raise RuntimeError("working orders endpoint down")
+
+    adapter = _WorkingReadDown(
+        {acked_id, "acked-bo"}, pending_entry_order_types=frozenset({"stop", "limit"})
+    )
+    with caplog.at_level(logging.WARNING):
+        _run_with_db(
+            tmp_path, adapter, deployment, _pending_entry_strategy, isolated_db
+        )
+
+    named = [
+        r
+        for r in caplog.records
+        if "narrowed to broker-acknowledged rows" in r.getMessage()
+    ]
+    assert named, [r.getMessage() for r in caplog.records]
+    data = getattr(named[0], "data", None) or {}
+    assert data["unacknowledged_pending_entries"] == [
+        {"symbol": "AAPL", "signal_id": unacked_id}
+    ]
+    # The acked row is still the one the sweep targets.
+    assert adapter.cancelled == [{acked_id, "acked-bo"}]
+
+
+def test_an_empty_working_id_does_not_make_a_dead_pending_look_resting(
+    isolated_db,
+) -> None:
+    """#562 pre-mortem (minor): the match set is built from non-empty ids.
+
+    A third adapter whose ``working_order_ids()`` emits ``""`` would
+    otherwise make every acked row match the working list, so a dead row
+    counts as resting against the cap and every sweep re-cancels it forever.
+    An unacknowledged row (the placement never got a broker id back) is the
+    shape that proves it: with ``""`` in the working set it reads as resting
+    only if the empty id is allowed to match.
+    """
+    from live_runner.internal_strategy_runner import InternalStrategyRunner
+    from tests.helpers.adapter import PendingCancelRecordingAdapter
+    from tests.helpers.live_ledger import persist_pending_entry
+
+    database, _engine, _dir = isolated_db
+    deployment = _deployment()
+    persist_pending_entry(
+        database,
+        str(deployment.id),
+        account_id="acct-1",
+        action="buy",
+        timestamp=BASE - timedelta(minutes=5),
+        broker_order_id="",
+        acknowledge=False,
+    )
+    adapter = PendingCancelRecordingAdapter(
+        {""}, pending_entry_order_types=frozenset({"stop", "limit"})
+    )
+    runner = InternalStrategyRunner(
+        submit_signal=_collect()[1],
+        load_target=lambda name: (_ for _ in ()).throw(AssertionError(name)),
+        load_module=lambda p, strategies_dir=None: {},
+    )
+
+    resting = asyncio.run(
+        runner._pending_entry_orders(
+            adapter, deployment, "AAPL", working_ids={""}
+        )
+    )
+
+    assert resting == [], f"dead row read as resting: {resting}"
+
+
+def test_an_unreadable_pending_level_skips_the_entry_and_keeps_the_exits(
+    isolated_db, tmp_path, caplog: pytest.LogCaptureFixture
+) -> None:
+    """#562 pre-mortem (moderate): the pending level is STRATEGY data.
+
+    A level the runner cannot convert (an empty string, a list) must skip
+    that entry with the same report a missing level gets, never raise out of
+    the per-position loop: the raise discards the symbol's already-queued
+    exit intents for the tick and leaves ``_last_bar`` unadvanced, so every
+    later pass re-hits it and the symbol's exits are never evaluated again
+    while its position is left to the broker-side SL/TP alone.
+    """
+    import logging
+
+    def strategy(df: pd.DataFrame, params: dict[str, Any]):
+        entries = pd.Series(False, index=df.index)
+        exits = pd.Series(False, index=df.index)
+        entries.iloc[-1] = True
+        exits.iloc[-1] = True
+        indicators = _indicators(
+            sl_price=[95.0] * 30,
+            tp_price=[110.0] * 30,
+            direction=["LONG"] * 30,
+            entry_stop=["not-a-level"] * 30,
+        )
+        return entries, exits, indicators, []
+
+    database, _engine, _dir = isolated_db
+    deployment = _deployment()
+    _persist_filled_entry(database, str(deployment.id), symbol="AAPL", qty=1.0)
+    adapter = _broker_resting_adapter(set())
+
+    with caplog.at_level(logging.WARNING):
+        sent = _run_with_db(tmp_path, adapter, deployment, strategy, isolated_db)
+
+    # No entry signal (the level could not be read) ...
+    assert [s.metadata.get("signal_intent") for s in sent] == ["exit"], sent
+    # ... and the exit went out on the same bar, so the symbol is not stalled:
+    # the engine's own parse refuses the level INSIDE the per-position guard,
+    # which skips only that entry.
+    assert any(
+        "unreadable pending-entry keys" in record.getMessage()
+        for record in caplog.records
+    ), [record.getMessage() for record in caplog.records]
+
+
+def test_an_unprovable_hook_time_working_read_refuses_the_entry(
+    isolated_db, tmp_path, caplog: pytest.LogCaptureFixture
+) -> None:
+    """#562 pre-mortem (moderate): the supersede hook's FRESH working-order
+    read is the last proof that a counted pending this signal retires is
+    still resting. The pass-level read proved the same rows moments
+    earlier; a transient broker failure on the hook's own read is what
+    makes the difference, because the unprovable answer falls back to every
+    broker-acknowledged row - and a pending that FILLED in between keeps
+    its broker id, so it stays in the fallback, is not seen missing, and the
+    entry would be submitted beside the lot the caps already subtracted.
+    Refuse instead, exactly like the unreadable ledger read above."""
+    import logging
+
+    from tests.helpers.adapter import PendingCancelRecordingAdapter
+    from tests.helpers.live_ledger import persist_pending_entry
+
+    database, _engine, _dir = isolated_db
+    deployment = _deployment()
+    old_id = persist_pending_entry(
+        database,
+        str(deployment.id),
+        account_id="acct-1",
+        action="buy",
+        timestamp=BASE - timedelta(minutes=5),
+        broker_order_id="old-bo",
+    )
+
+    class _WorkingReadDownAtHook(PendingCancelRecordingAdapter):
+        """The pass-level read answers; the hook's own read does not."""
+
+        reads = 0
+
+        async def working_order_ids(self):
+            type(self).reads += 1
+            if type(self).reads > 1:
+                raise RuntimeError("working orders endpoint down")
+            return set(self.working)
+
+    adapter = _WorkingReadDownAtHook(
+        {old_id, "old-bo"},
+        pending_entry_order_types=frozenset({"stop", "limit"}),
+        frame=_bars(),
+    )
+    with caplog.at_level(logging.ERROR):
+        sent = _run_with_db(
+            tmp_path, adapter, deployment, _pending_entry_strategy, isolated_db
+        )
+
+    assert sent == [], f"entry submitted on an unproven working read: {sent}"
+    messages = [record.getMessage() for record in caplog.records]
+    assert any("working orders" in message for message in messages), messages
+
+
+def test_global_cap_not_over_subtracted_by_uncounted_pending(
+    isolated_db, tmp_path
+) -> None:
+    """Engine cap 5: five filled lots on other symbols, AAPL flat with only a
+    dead SELL pending row (broker id, not working). A market BUY on AAPL must
+    be refused by TRADE_ENGINE_MAX_POSITIONS even if a second working read
+    fails and the dead row is listed as 'superseded'."""
+    from tests.helpers.adapter import PendingCancelRecordingAdapter
+    from tests.helpers.live_ledger import persist_pending_entry
+
+    database, _engine, _dir = isolated_db
+    symbols = ["AAPL", "MSFT", "GOOG", "AMZN", "META", "NFLX"]
+    deployment = _deployment(symbols=symbols)
+    persist_pending_entry(
+        database,
+        str(deployment.id),
+        account_id="acct-1",
+        action="sell",
+        timestamp=BASE - timedelta(minutes=6),
+        broker_order_id="dead-bo",
+    )
+    for symbol in symbols[1:]:
+        _persist_filled_entry(database, str(deployment.id), symbol=symbol)
+
+    class _Flaky(PendingCancelRecordingAdapter):
+        calls = 0
+
+        async def working_order_ids(self):
+            type(self).calls += 1
+            if type(self).calls == 2:
+                raise RuntimeError("transient broker read failure")
+            return set(self.working)
+
+        async def get_positions(self):
+            return [{"symbol": s, "qty": 1.0} for s in symbols[1:]]
+
+    adapter = _Flaky(
+        set(),
+        pending_entry_order_types=frozenset({"stop", "limit"}),
+        frame=_bars(),
+    )
+    sent = _run_with_db(tmp_path, adapter, deployment, _entry_strategy, isolated_db)
+    assert [s for s in sent if s.symbol == "AAPL"] == [], (
+        f"engine cap leaked: {sent}"
+    )
+
+
+def test_pending_on_symbol_removed_from_config_is_cancelled(
+    isolated_db, tmp_path
+) -> None:
+    """#562 pre-mortem: a pending resting on a symbol the ACTIVE deployment
+    no longer lists is unreachable by ``_evaluate_symbol`` — the pass-start
+    reconcile must cancel it before it can fill unmanaged."""
+    from tests.helpers.live_ledger import persist_pending_entry
+
+    database, _engine, _dir = isolated_db
+    deployment = _deployment()  # lists only AAPL
+    old_id = persist_pending_entry(
+        database,
+        str(deployment.id),
+        account_id="acct-1",
+        action="buy",
+        symbol="MSFT",
+        timestamp=BASE - timedelta(minutes=5),
+        broker_order_id="old-bo",
+    )
+    adapter = _broker_resting_adapter({old_id, "old-bo"})
+
+    sent = _run_with_db(
+        tmp_path, adapter, deployment, _pending_entry_strategy, isolated_db
+    )
+
+    assert adapter.cancelled == [{old_id, "old-bo"}], (
+        f"orphaned pending not cancelled: {adapter.cancelled}"
+    )
+    # The AAPL signal still evaluates normally.
+    assert len(sent) == 1
+
+
+@pytest.mark.parametrize("old_action", ["buy", "sell"])
+def test_expired_pending_does_not_block_new_pending_same_pass(
+    isolated_db, tmp_path, old_action
+) -> None:
+    """#562 re-check #5: cap 1 — a resting pending whose expiry passed is
+    cancelled by this pass's expiry sweep; on the same pass the strategy
+    re-arms with a new pending. The engine would place it (the old one
+    expired), so the hook must not refuse it merely because the expired
+    pending left the working list — the sweep cancelled it cleanly."""
+    from tests.helpers.live_ledger import persist_pending_entry
+
+    database, _engine, _dir = isolated_db
+    deployment = _deployment()
+    old_id = persist_pending_entry(
+        database,
+        str(deployment.id),
+        account_id="acct-1",
+        action=old_action,
+        timestamp=BASE - timedelta(minutes=5),
+        broker_order_id="old-bo",
+        expiry_time="2020-01-01T00:00:00+00:00",
+    )
+    adapter = _broker_resting_adapter({old_id, "old-bo"})
+
+    sent = _run_with_db(
+        tmp_path, adapter, deployment, _pending_entry_strategy, isolated_db
+    )
+
+    assert adapter.cancelled and {old_id, "old-bo"} <= adapter.cancelled[0], (
+        adapter.cancelled
+    )
+    assert len(sent) == 1, (
+        f"re-armed pending refused after same-pass expiry: sent={sent}"
+    )
+
+
+def test_orphan_sweep_cancels_only_working_rows_once(
+    isolated_db, tmp_path, caplog: pytest.LogCaptureFixture
+) -> None:
+    """#562 re-check #5: the orphan sweep must not re-cancel or re-warn for
+    rows already gone from the broker — a dead ledger row (or one cancelled
+    on an earlier pass) produces no cancel call and no 'Cancelling' warning
+    while the working list is readable."""
+    import logging
+
+    from tests.helpers.live_ledger import persist_pending_entry
+
+    database, _engine, _dir = isolated_db
+    deployment = _deployment()  # lists only AAPL
+    live_id = persist_pending_entry(
+        database,
+        str(deployment.id),
+        account_id="acct-1",
+        action="buy",
+        symbol="MSFT",
+        timestamp=BASE - timedelta(minutes=5),
+        broker_order_id="live-bo",
+    )
+    dead_id = persist_pending_entry(
+        database,
+        str(deployment.id),
+        account_id="acct-1",
+        action="buy",
+        symbol="MSFT",
+        timestamp=BASE - timedelta(minutes=4),
+        broker_order_id="dead-bo",
+    )
+    # Only the live row is working at the broker; dead_id is a dead ledger row.
+    adapter = _broker_resting_adapter({live_id, "live-bo"})
+
+    path = _strategy_file(tmp_path, META)
+    _sent, submit = _collect()
+    runner = _runner(
+        submit, path=path, module=_module_with(_pending_entry_strategy)
+    )
+
+    with caplog.at_level(logging.WARNING):
+        asyncio.run(
+            runner.run_once(
+                [deployment],
+                {"acct-1": adapter},
+                now=BASE + timedelta(seconds=70),
+            )
+        )
+        asyncio.run(
+            runner.run_once(
+                [deployment],
+                {"acct-1": adapter},
+                now=BASE + timedelta(seconds=140),
+            )
+        )
+
+    assert adapter.cancelled == [{live_id, "live-bo"}], (
+        f"expected exactly one cancel of the working orphan: {adapter.cancelled}"
+    )
+    orphan_warnings = [
+        r
+        for r in caplog.records
+        if "no longer configures" in r.getMessage()
+    ]
+    assert len(orphan_warnings) == 1, (
+        f"expected one orphan warning across two passes: {orphan_warnings}"
+    )
+    warned_signal_ids = {
+        (r.data or {}).get("signal_id") for r in orphan_warnings
+    }
+    assert warned_signal_ids == {live_id}, (
+        f"dead row {dead_id} warned or live row missed: {warned_signal_ids}"
+    )
+
+
+def test_opted_out_deployment_resting_pendings_are_cancelled(
+    isolated_db, tmp_path, caplog: pytest.LogCaptureFixture
+) -> None:
+    """#562 decision (h): opting out of the internal runner stops managing
+    the deployment — the same rationale as the PAUSED sweep (decision e):
+    a resting GTC pending would otherwise fill into a position nothing
+    manages. The cancel goes through the shared sweep path and is reported
+    once at ERROR."""
+    import logging
+
+    database, _engine, _dir = isolated_db
+    deployment = _deployment(opted_in=False)
+    old_id = _persist_resting_pending(database, str(deployment.id), action="buy")
+    adapter = _broker_resting_adapter({old_id, "old-bo"})
+
+    with caplog.at_level(logging.ERROR):
+        sent = _run_with_db(
+            tmp_path, adapter, deployment, _pending_entry_strategy, isolated_db
+        )
+
+    assert adapter.cancelled == [{old_id, "old-bo"}], (
+        f"opted-out deployment's resting pending not cancelled: {adapter.cancelled}"
+    )
+    assert sent == []
+    assert any(
+        "pending" in r.getMessage().lower() for r in caplog.records
+    ), "sweep of an unmanaged deployment's pendings was not reported"
+
+
+def test_unusable_config_deployment_resting_pendings_are_cancelled(
+    isolated_db, tmp_path
+) -> None:
+    """#562 decision (h): a deployment whose config cannot be parsed skips
+    evaluation entirely — its resting pendings are cancelled through the
+    same sweep path rather than left to fill unmanaged."""
+    database, _engine, _dir = isolated_db
+    deployment = _deployment(symbols=["*"])  # wildcard -> unusable config
+    old_id = _persist_resting_pending(database, str(deployment.id), action="buy")
+    adapter = _broker_resting_adapter({old_id, "old-bo"})
+
+    sent = _run_with_db(
+        tmp_path, adapter, deployment, _pending_entry_strategy, isolated_db
+    )
+
+    assert adapter.cancelled == [{old_id, "old-bo"}], (
+        f"unusable-config deployment's resting pending not cancelled: "
+        f"{adapter.cancelled}"
+    )
+    assert sent == []
+
+
+# ── #562 round on 17769136: remaining unmanaged-skip sweeps + sweep logging ──
+
+
+def test_strategy_load_failure_resting_pendings_are_cancelled(
+    isolated_db, tmp_path, caplog: pytest.LogCaptureFixture
+) -> None:
+    """#562 decision (h), extended: a strategy that cannot be resolved, read
+    or loaded skips evaluation entirely — no expiry sweep, no supersede — so
+    its resting pendings are unmanaged and cancelled through the same sweep
+    path, with a per-order WARNING naming the reason."""
+    import logging
+
+    database, _engine, _dir = isolated_db
+    deployment = _deployment()
+    old_id = _persist_resting_pending(database, str(deployment.id), action="buy")
+    adapter = _broker_resting_adapter({old_id, "old-bo"})
+    missing = tmp_path / "missing_strategy.py"
+    sent, submit = _collect()
+    runner = _runner(
+        submit,
+        path=missing,  # stat fails -> _bundle returns None
+        module=_module_with(_pending_entry_strategy),
+    )
+
+    with caplog.at_level(logging.WARNING):
+        asyncio.run(
+            runner.run_once(
+                [deployment],
+                {"acct-1": adapter},
+                now=BASE + timedelta(seconds=70),
+            )
+        )
+
+    assert adapter.cancelled == [{old_id, "old-bo"}], (
+        f"strategy-load-failure deployment's resting pending not cancelled: "
+        f"{adapter.cancelled}"
+    )
+    assert sent == []
+    warnings = [
+        r
+        for r in caplog.records
+        if r.levelno == logging.WARNING
+        and (getattr(r, "data", None) or {}).get("reason") == "strategy_load_failure"
+    ]
+    assert len(warnings) == 1, (
+        f"expected one sweep WARNING for the cancelled pending: "
+        f"{[(r.levelname, r.getMessage()) for r in caplog.records]}"
+    )
+    data = getattr(warnings[0], "data", None) or {}
+    assert data["deployment_id"] == str(deployment.id)
+    assert data["signal_id"] == old_id
+    assert data["broker_order_id"] == "old-bo"
+
+
+def test_adapter_cannot_serve_bars_resting_pendings_are_cancelled(
+    isolated_db, tmp_path
+) -> None:
+    """#562 decision (h), extended: an adapter that cannot serve bars for the
+    deployment's timeframe skips evaluation entirely, so resting pendings it
+    cannot expire or supersede are cancelled through the same sweep path."""
+    database, _engine, _dir = isolated_db
+    deployment = _deployment()
+    old_id = _persist_resting_pending(database, str(deployment.id), action="buy")
+    adapter = _broker_resting_adapter({old_id, "old-bo"})
+    adapter.supports_market_data_timeframe = lambda timeframe: False  # type: ignore[method-assign]
+
+    sent = _run_with_db(
+        tmp_path, adapter, deployment, _pending_entry_strategy, isolated_db
+    )
+
+    assert adapter.cancelled == [{old_id, "old-bo"}], (
+        f"no-bars adapter deployment's resting pending not cancelled: "
+        f"{adapter.cancelled}"
+    )
+    assert sent == []
+
+
+def test_unmanaged_sweep_warns_per_cancelled_pending(
+    isolated_db, tmp_path, caplog: pytest.LogCaptureFixture
+) -> None:
+    """#562 pre-mortem: the paused/opt-out/skip sweeps cancel live resting
+    orders — each cancelled pending gets a WARNING carrying the deployment,
+    symbol, order refs and the reason, so the clean path is never silent."""
+    import logging
+
+    database, _engine, _dir = isolated_db
+    deployment = _deployment(status="PAUSED")
+    old_id = _persist_resting_pending(database, str(deployment.id), action="buy")
+    adapter = _broker_resting_adapter({old_id, "old-bo"})
+
+    with caplog.at_level(logging.WARNING):
+        _run_with_db(
+            tmp_path, adapter, deployment, _pending_entry_strategy, isolated_db
+        )
+
+    assert adapter.cancelled == [{old_id, "old-bo"}]
+    warnings = [
+        r
+        for r in caplog.records
+        if r.levelno == logging.WARNING
+        and (getattr(r, "data", None) or {}).get("reason") == "paused"
+    ]
+    assert len(warnings) == 1, (
+        f"expected one sweep WARNING for the cancelled pending: "
+        f"{[(r.levelname, r.getMessage()) for r in caplog.records]}"
+    )
+    data = getattr(warnings[0], "data", None) or {}
+    assert data["deployment_id"] == str(deployment.id)
+    assert data["symbol"] == "AAPL"
+    assert data["signal_id"] == old_id
+    assert data["broker_order_id"] == "old-bo"
+
+
+def test_paused_pending_sweep_reports_when_no_adapter_can_serve(
+    isolated_db, tmp_path, caplog: pytest.LogCaptureFixture
+) -> None:
+    """#562 pre-mortem (severe): a PAUSED deployment whose account has no
+    connected adapter cannot run the pending sweep at all — a GTC pending it
+    placed earlier may still rest at the broker and fill unmanaged. The gap
+    must be named once, not skipped silently."""
+    import logging
+
+    database, _engine, _dir = isolated_db
+    deployment = _deployment(status="PAUSED")
+    _persist_resting_pending(database, str(deployment.id), action="buy")
+    path = _strategy_file(tmp_path, META)
+    _sent, _submit = _collect()
+    runner = _runner(_submit, path=path, module=_module_with(_pending_entry_strategy))
+
+    with caplog.at_level(logging.ERROR):
+        asyncio.run(
+            runner.run_once(
+                [deployment], {}, now=BASE + timedelta(seconds=70)
+            )
+        )
+
+    reports = [
+        r
+        for r in caplog.records
+        if "no connected adapter" in r.getMessage()
+        and (getattr(r, "data", None) or {}).get("deployment_id")
+        == str(deployment.id)
+    ]
+    assert len(reports) == 1, (
+        f"paused deployment with no adapter produced no gap report: "
+        f"{[(r.levelname, r.getMessage()) for r in caplog.records]}"
+    )
+
+
+def test_paused_pending_sweep_reports_the_retirement_once(
+    isolated_db, tmp_path, caplog: pytest.LogCaptureFixture
+) -> None:
+    """#562 pre-mortem (minor): the PAUSED branch discarded the sweep's
+    return, so a deployment whose pendings were retired got only the
+    per-cancel WARNINGs and none of the deployment-scoped retirement report
+    the other unmanaged branches emit."""
+    import logging
+
+    database, _engine, _dir = isolated_db
+    deployment = _deployment(status="PAUSED")
+    old_id = _persist_resting_pending(database, str(deployment.id), action="buy")
+    adapter = _broker_resting_adapter({old_id, "old-bo"})
+
+    with caplog.at_level(logging.ERROR):
+        _run_with_db(
+            tmp_path, adapter, deployment, _pending_entry_strategy, isolated_db
+        )
+
+    assert adapter.cancelled == [{old_id, "old-bo"}]
+    reports = [
+        r
+        for r in caplog.records
+        if "resting pending entries were cancelled" in r.getMessage()
+        and (getattr(r, "data", None) or {}).get("deployment_id")
+        == str(deployment.id)
+    ]
+    assert len(reports) == 1, (
+        f"paused sweep retired a pending with no retirement report: "
+        f"{[(r.levelname, r.getMessage()) for r in caplog.records]}"
+    )
+
+
+def test_paused_pending_sweep_with_unclean_cancel_reports_no_retirement(
+    isolated_db, tmp_path, caplog: pytest.LogCaptureFixture
+) -> None:
+    """#562 pre-mortem (moderate): the sweep returned True whenever a cancel
+    was *attempted*, so an unsettled cancel still produced the "were
+    cancelled" retirement report. The report must wait for a provably clean
+    sweep; the unsettled pass reports only the retry ERROR."""
+    import logging
+
+    from live_runner.base_adapter import ControlOutcome
+
+    database, _engine, _dir = isolated_db
+    deployment = _deployment(status="PAUSED")
+    old_id = _persist_resting_pending(database, str(deployment.id), action="buy")
+    adapter = _broker_resting_adapter({old_id, "old-bo"})
+
+    async def unclean_cancel(order_refs, *, symbol):
+        refs = {str(ref) for ref in order_refs}
+        adapter.cancelled.append(refs)
+        return ControlOutcome(completed=0, pending_cancel=sorted(refs))
+
+    adapter.cancel_orders = unclean_cancel  # type: ignore[method-assign]
+
+    with caplog.at_level(logging.ERROR):
+        _run_with_db(
+            tmp_path, adapter, deployment, _pending_entry_strategy, isolated_db
+        )
+
+    assert adapter.cancelled, "sweep never attempted the cancel"
+    reports = [
+        r
+        for r in caplog.records
+        if "were cancelled" in r.getMessage()
+        and (getattr(r, "data", None) or {}).get("deployment_id")
+        == str(deployment.id)
+    ]
+    assert reports == [], (
+        f"unclean sweep still reported a retirement: "
+        f"{[(r.levelname, r.getMessage()) for r in caplog.records]}"
+    )
+    unsettled = [
+        r
+        for r in caplog.records
+        if "Unmanaged deployment pending-entry sweep left refs unsettled"
+        in r.getMessage()
+    ]
+    assert len(unsettled) == 1
+
+
+@pytest.mark.parametrize("old_action", ["buy", "sell"])
+def test_outstanding_expiry_cancel_stays_counted_and_refuses(
+    isolated_db, tmp_path, old_action
+) -> None:
+    """#562 fail-closed pin: the expiry sweep's cancel is accepted but left
+    ``pending_cancel`` (may still fill), and the order then fills — it is
+    gone from the working list by the hook's fresh read. The expired pending
+    must stay counted so the hook refuses the same-pass re-arm; otherwise the
+    new pending rests on top of a position the cap already spent."""
+    from live_runner.base_adapter import ControlOutcome
+    from tests.helpers.live_ledger import persist_pending_entry
+
+    database, _engine, _dir = isolated_db
+    deployment = _deployment()
+    old_id = persist_pending_entry(
+        database,
+        str(deployment.id),
+        account_id="acct-1",
+        action=old_action,
+        timestamp=BASE - timedelta(minutes=5),
+        broker_order_id="old-bo",
+        expiry_time="2020-01-01T00:00:00+00:00",
+    )
+    adapter = _broker_resting_adapter({old_id, "old-bo"})
+
+    async def cancel_then_fill(order_refs, *, symbol):
+        refs = {str(ref) for ref in order_refs}
+        adapter.cancelled.append(refs)
+        adapter.working -= refs  # it filled: no longer working
+        return ControlOutcome(completed=0, pending_cancel=sorted(refs))
+
+    adapter.cancel_orders = cancel_then_fill  # type: ignore[method-assign]
+
+    sent = _run_with_db(
+        tmp_path, adapter, deployment, _pending_entry_strategy, isolated_db
+    )
+
+    assert adapter.cancelled, "expiry sweep never cancelled"
+    assert sent == [], (
+        f"re-arm submitted over a may-have-filled expired pending: {sent}"
+    )
+
+
+def test_bar_count_expiry_on_session_bound_symbol_warns_once(
+    tmp_path: Path, caplog: pytest.LogCaptureFixture
+) -> None:
+    """#527 contract: bar-count expiry on a session-bound symbol approximates
+    session gaps on the nominal bar grid — the divergence is surfaced as a
+    warning, once per deployment per symbol, not silently."""
+
+    def strategy(df: pd.DataFrame, params: dict[str, Any]):
+        entries = pd.Series(False, index=df.index)
+        exits = pd.Series(False, index=df.index)
+        entries.iloc[-1] = True
+        indicators = _indicators(
+            sl_price=[95.0] * 30,
+            tp_price=[110.0] * 30,
+            direction=["LONG"] * 30,
+            entry_stop=[105.0] * 30,
+            entry_expiry_bars=[2] * 30,
+        )
+        return entries, exits, indicators, []
+
+    path = _strategy_file(tmp_path, META)
+    sent, submit = _collect()
+    runner = _runner(submit, path=path, module=_module_with(strategy))
+    adapter = FakeAdapter(pending_entry_order_types=frozenset({"stop"}))
+
+    with caplog.at_level("WARNING"):
+        asyncio.run(
+            runner.run_once(
+                [_deployment()],
+                {"acct-1": adapter},
+                now=BASE + timedelta(seconds=70),
+            )
+        )
+
+    assert len(sent) == 1
+    # The absolute stamp is the NOMINAL-grid conversion - bar_open +
+    # (expiry_bars + 1) bars - which is the documented approximation of a
+    # session-gapped window, so a reader can see the divergence rather than
+    # infer it.
+    assert sent[0].metadata["pending_entry_expiry_time"] == (
+        BASE + timedelta(minutes=3)
+    ).isoformat()
+    warnings = [
+        record
+        for record in caplog.records
+        if "bar-count expiry" in record.getMessage()
+    ]
+    assert len(warnings) == 1
+
+
+def test_pending_type_the_adapter_lacks_is_skipped_with_a_warning(
+    tmp_path: Path, caplog: pytest.LogCaptureFixture
+) -> None:
+    """#527: the capability check is per order type — an adapter declaring
+    only ``limit`` must skip a stop pending loudly, not degrade it to a
+    market entry or let it reach the broker."""
+    path = _strategy_file(tmp_path, META)
+    sent, submit = _collect()
+    runner = _runner(
+        submit, path=path, module=_module_with(_pending_entry_strategy)
+    )
+    adapter = FakeAdapter(pending_entry_order_types=frozenset({"limit"}))
+
+    with caplog.at_level("WARNING"):
+        asyncio.run(
+            runner.run_once(
+                [_deployment()],
+                {"acct-1": adapter},
+                now=BASE + timedelta(seconds=70),
+            )
+        )
+
+    assert sent == []
+    assert any(
+        "cannot carry" in record.getMessage() for record in caplog.records
+    )
+
+
+def test_a_no_match_exit_cancel_that_filled_refuses_the_same_bar_reentry(
+    isolated_db, tmp_path
+) -> None:
+    """Opus bundle 129 B2: the pending FILLED between the pass's working
+    read and the exit sweep's cancel, so the cancel's own listing matches
+    nothing and reports every ref ``unmatched`` with nothing outstanding.
+    That proves no retirement: the re-entry's hook must still see the
+    vanished counted pending and refuse."""
+    from live_runner.base_adapter import ControlOutcome
+    from tests.helpers.adapter import PendingCancelRecordingAdapter
+
+    class _FilledBeforeCancel(PendingCancelRecordingAdapter):
+        async def cancel_orders(self, order_refs, *, symbol):
+            refs = {str(ref) for ref in order_refs}
+            self.cancelled.append(refs)
+            self.working -= refs  # it filled: no longer working
+            return ControlOutcome(unmatched=tuple(sorted(refs)))
+
+    database, _engine, _dir = isolated_db
+    deployment = _deployment()
+    old_id = _persist_resting_pending(database, str(deployment.id), action="buy")
+    adapter = _FilledBeforeCancel(
+        {old_id, "old-bo"},
+        pending_entry_order_types=frozenset({"stop", "limit"}),
+        frame=_bars(),
+    )
+    sent = _run_with_db(
+        tmp_path, adapter, deployment, _exit_and_pending_strategy, isolated_db
+    )
+    assert [s.metadata.get("signal_intent") for s in sent] == ["exit"], sent
+
+
+@pytest.mark.parametrize("old_action", ["buy", "sell"])
+def test_a_no_match_expiry_cancel_that_filled_refuses_the_same_pass_rearm(
+    isolated_db, tmp_path, old_action
+) -> None:
+    """Opus bundle 129 B2, expiry-sweep twin: the expired pending fills just
+    before the expiry cancel lists open orders, so every ref comes back
+    ``unmatched`` with nothing outstanding. It stays counted and the hook
+    refuses the same-pass re-arm."""
+    from live_runner.base_adapter import ControlOutcome
+    from tests.helpers.live_ledger import persist_pending_entry
+
+    database, _engine, _dir = isolated_db
+    deployment = _deployment()
+    old_id = persist_pending_entry(
+        database,
+        str(deployment.id),
+        account_id="acct-1",
+        action=old_action,
+        timestamp=BASE - timedelta(minutes=5),
+        broker_order_id="old-bo",
+        expiry_time="2020-01-01T00:00:00+00:00",
+    )
+    adapter = _broker_resting_adapter({old_id, "old-bo"})
+
+    async def filled_then_no_match(order_refs, *, symbol):
+        refs = {str(ref) for ref in order_refs}
+        adapter.cancelled.append(refs)
+        adapter.working -= refs  # it filled: no longer working
+        return ControlOutcome(unmatched=tuple(sorted(refs)))
+
+    adapter.cancel_orders = filled_then_no_match  # type: ignore[method-assign]
+
+    sent = _run_with_db(
+        tmp_path, adapter, deployment, _pending_entry_strategy, isolated_db
+    )
+
+    assert adapter.cancelled, "expiry sweep never cancelled"
+    assert sent == [], (
+        f"re-arm submitted over a may-have-filled expired pending: {sent}"
+    )
+
+
+def test_a_supersede_cancel_that_matched_nothing_refuses_the_entry(
+    isolated_db, tmp_path
+) -> None:
+    """Opus bundle 130 C2: the resting pending is still working at the
+    hook's fresh read but FILLS before the supersede cancel lists open
+    orders, so the cancel matches nothing (every ref ``unmatched``, nothing
+    outstanding). That proves no retirement: the hook refuses the new entry
+    instead of submitting it beside the fill."""
+    from live_runner.base_adapter import ControlOutcome
+
+    database, _engine, _dir = isolated_db
+    deployment = _deployment()
+    old_id = _persist_resting_pending(database, str(deployment.id), action="buy")
+    adapter = _broker_resting_adapter({old_id, "old-bo"})
+
+    async def filled_then_no_match(order_refs, *, symbol):
+        refs = {str(ref) for ref in order_refs}
+        adapter.cancelled.append(refs)
+        adapter.working -= refs  # it filled: no longer working
+        return ControlOutcome(unmatched=tuple(sorted(refs)))
+
+    adapter.cancel_orders = filled_then_no_match  # type: ignore[method-assign]
+    sent = _run_with_db(
+        tmp_path, adapter, deployment, _pending_entry_strategy, isolated_db
+    )
+
+    assert adapter.cancelled, "supersede never cancelled"
+    assert sent == [], f"new pending submitted beside a filled one: {sent}"
+
+
+def test_a_supersede_cancel_of_an_executed_pending_refuses_the_entry(
+    isolated_db, tmp_path
+) -> None:
+    """Opus bundle 131 D1/D2: the counted, fill-less pending partially filled
+    (or filled instead of cancelling) before the supersede cancel; the cancel
+    acted on it, but its refs come back ``executed``. Its slot was freed as
+    fill-less, so the hook refuses the new entry."""
+    from live_runner.base_adapter import ControlOutcome
+
+    database, _engine, _dir = isolated_db
+    deployment = _deployment()
+    old_id = _persist_resting_pending(database, str(deployment.id), action="buy")
+    adapter = _broker_resting_adapter({old_id, "old-bo"})
+
+    async def executed_cancel(order_refs, *, symbol):
+        refs = {str(ref) for ref in order_refs}
+        adapter.cancelled.append(refs)
+        adapter.working -= refs
+        return ControlOutcome(completed=1, executed=tuple(sorted(refs)))
+
+    adapter.cancel_orders = executed_cancel  # type: ignore[method-assign]
+    sent = _run_with_db(
+        tmp_path, adapter, deployment, _pending_entry_strategy, isolated_db
+    )
+
+    assert adapter.cancelled, "supersede never cancelled"
+    assert sent == [], f"new pending submitted beside an executed one: {sent}"
+
+
+def test_an_executed_exit_cancel_refuses_the_same_bar_reentry(
+    isolated_db, tmp_path
+) -> None:
+    """Opus bundle 131 D1/D2, exit-sweep twin: the exit sweep's cancel acted
+    on the pending but it had executed quantity, so it is not reported as
+    retired and the same-bar re-entry's hook refuses."""
+    from live_runner.base_adapter import ControlOutcome
+    from tests.helpers.adapter import PendingCancelRecordingAdapter
+
+    class _ExecutedCancel(PendingCancelRecordingAdapter):
+        async def cancel_orders(self, order_refs, *, symbol):
+            refs = {str(ref) for ref in order_refs}
+            self.cancelled.append(refs)
+            self.working -= refs
+            return ControlOutcome(completed=1, executed=tuple(sorted(refs)))
+
+    database, _engine, _dir = isolated_db
+    deployment = _deployment()
+    old_id = _persist_resting_pending(database, str(deployment.id), action="buy")
+    adapter = _ExecutedCancel(
+        {old_id, "old-bo"},
+        pending_entry_order_types=frozenset({"stop", "limit"}),
+        frame=_bars(),
+    )
+    sent = _run_with_db(
+        tmp_path, adapter, deployment, _exit_and_pending_strategy, isolated_db
+    )
+    assert [s.metadata.get("signal_intent") for s in sent] == ["exit"], sent
+
+
+@pytest.mark.parametrize("old_action", ["buy", "sell"])
+def test_an_executed_expiry_cancel_refuses_the_same_pass_rearm(
+    isolated_db, tmp_path, old_action
+) -> None:
+    """Opus bundle 131 D1/D2, expiry-sweep twin."""
+    from live_runner.base_adapter import ControlOutcome
+    from tests.helpers.live_ledger import persist_pending_entry
+
+    database, _engine, _dir = isolated_db
+    deployment = _deployment()
+    old_id = persist_pending_entry(
+        database,
+        str(deployment.id),
+        account_id="acct-1",
+        action=old_action,
+        timestamp=BASE - timedelta(minutes=5),
+        broker_order_id="old-bo",
+        expiry_time="2020-01-01T00:00:00+00:00",
+    )
+    adapter = _broker_resting_adapter({old_id, "old-bo"})
+
+    async def executed_cancel(order_refs, *, symbol):
+        refs = {str(ref) for ref in order_refs}
+        adapter.cancelled.append(refs)
+        adapter.working -= refs
+        return ControlOutcome(completed=1, executed=tuple(sorted(refs)))
+
+    adapter.cancel_orders = executed_cancel  # type: ignore[method-assign]
+    sent = _run_with_db(
+        tmp_path, adapter, deployment, _pending_entry_strategy, isolated_db
+    )
+    assert adapter.cancelled, "expiry sweep never cancelled"
+    assert sent == [], f"re-arm submitted over an executed pending: {sent}"
+
+
+def _exit_and_huge_expiry_strategy(df: pd.DataFrame, params: dict[str, Any]):
+    entries = pd.Series(False, index=df.index)
+    exits = pd.Series(False, index=df.index)
+    entries.iloc[-1] = True
+    exits.iloc[-1] = True
+    indicators = _indicators(
+        sl_price=[95.0] * 30,
+        tp_price=[110.0] * 30,
+        direction=["LONG"] * 30,
+        entry_stop=[105.0] * 30,
+        entry_expiry_bars=[10**12] * 30,
+    )
+    return entries, exits, indicators, []
+
+
+def test_a_bar_count_expiry_above_the_cap_skips_only_the_entry(
+    isolated_db, tmp_path
+) -> None:
+    """Opus bundle 129 B1: an engine ``entry_expiry_bars`` above
+    ``PENDING_ENTRY_MAX_EXPIRY_BARS`` overflowed the runner's
+    ``pd.Timedelta`` before the gate's parser ever ran, discarding the same
+    bar's exit with it. The runner skips only the pending entry."""
+    from tests.helpers.adapter import PendingCancelRecordingAdapter
+
+    database, _engine, _dir = isolated_db
+    deployment = _deployment()
+    old_id = _persist_resting_pending(database, str(deployment.id), action="buy")
+    adapter = PendingCancelRecordingAdapter(
+        {old_id, "old-bo"},
+        pending_entry_order_types=frozenset({"stop", "limit"}),
+        frame=_bars(),
+    )
+    sent = _run_with_db(
+        tmp_path, adapter, deployment, _exit_and_huge_expiry_strategy, isolated_db
+    )
+    assert [s.metadata.get("signal_intent") for s in sent] == ["exit"], sent
+
+
+def test_an_unsettled_exit_cancel_that_filled_refuses_the_same_bar_reentry(
+    isolated_db, tmp_path
+) -> None:
+    """A bar carries an exit and a new pending entry; the #382 sweep's
+    cancel races a broker-side fill and the broker answers ``unknown``
+    while the order leaves the working list because it FILLED. The
+    re-entry's hook must still see the vanished counted pending and
+    refuse — an unsettled cancel cannot explain the disappearance."""
+    from live_runner.base_adapter import ControlOutcome
+    from tests.helpers.adapter import PendingCancelRecordingAdapter
+
+    class _CancelRacesFill(PendingCancelRecordingAdapter):
+        async def cancel_orders(self, order_refs, *, symbol):
+            refs = {str(ref) for ref in order_refs}
+            self.cancelled.append(refs)
+            self.working -= refs  # it filled: no longer working
+            return ControlOutcome(unknown=tuple(sorted(refs)))
+
+    database, _engine, _dir = isolated_db
+    deployment = _deployment()
+    old_id = _persist_resting_pending(database, str(deployment.id), action="buy")
+    adapter = _CancelRacesFill(
+        {old_id, "old-bo"},
+        pending_entry_order_types=frozenset({"stop", "limit"}),
+        frame=_bars(),
+    )
+    sent = _run_with_db(
+        tmp_path, adapter, deployment, _exit_and_pending_strategy, isolated_db
+    )
+    assert [s.metadata.get("signal_intent") for s in sent] == ["exit"], sent
+
+
+def test_an_executed_target_booked_between_the_reads_still_refuses(
+    isolated_db, tmp_path, monkeypatch
+) -> None:
+    """Opus bundle 132 E1: the pass read counted P fill-less (its slot was
+    freed), P partially fills and is booked before the hook's fresh read, and
+    the cancel reports it executed. The exemption for booked fills must come
+    from the snapshot that freed the slot, so the hook still refuses."""
+    import dataclasses
+
+    from live_runner.base_adapter import ControlOutcome
+    from live_runner.internal_strategy_runner import InternalStrategyRunner
+
+    database, _engine, _dir = isolated_db
+    deployment = _deployment()
+    old_id = _persist_resting_pending(database, str(deployment.id), action="buy")
+    adapter = _broker_resting_adapter({old_id, "old-bo"})
+
+    real = InternalStrategyRunner._pending_entry_orders
+
+    async def booked_on_fresh_read(self, *args, **kwargs):
+        rows = await real(self, *args, **kwargs)
+        if kwargs.get("require_working_proof") and rows is not None:
+            return [dataclasses.replace(r, filled_qty=1.0) for r in rows]
+        return rows
+
+    monkeypatch.setattr(
+        InternalStrategyRunner, "_pending_entry_orders", booked_on_fresh_read
+    )
+
+    async def executed_cancel(order_refs, *, symbol):
+        refs = {str(ref) for ref in order_refs}
+        adapter.cancelled.append(refs)
+        adapter.working -= refs
+        return ControlOutcome(completed=1, executed=tuple(sorted(refs)))
+
+    adapter.cancel_orders = executed_cancel  # type: ignore[method-assign]
+    sent = _run_with_db(
+        tmp_path, adapter, deployment, _pending_entry_strategy, isolated_db
+    )
+    assert adapter.cancelled, "supersede never cancelled"
+    assert sent == [], f"new pending submitted beside an executed one: {sent}"

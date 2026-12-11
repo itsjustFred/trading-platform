@@ -831,7 +831,7 @@ def _scoped_stop_soak(root: Path, *, manual: bool) -> dict[str, Any]:
         fake_ctrader_transport,
     )
 
-    _database = _sandbox_database(root / "db")
+    _sandbox_database(root / "db")
     _db_core.init_db()
     DEP_A = "11111111-1111-1111-1111-111111111111"
     DEP_B = "22222222-2222-2222-2222-222222222222"

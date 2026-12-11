@@ -21,6 +21,9 @@ def test_base_adapter_get_quote_is_unsupported_by_default():
     from live_runner.base_adapter import BaseLiveAdapter
 
     class _Minimal(BaseLiveAdapter):
+
+        async def disconnect(self) -> None:
+            return None
         async def connect(self) -> None:
             return None
 
