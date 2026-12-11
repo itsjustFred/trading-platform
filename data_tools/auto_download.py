@@ -156,8 +156,12 @@ def _explicit_session_window(
         if reason is session_model.SessionWindowReason.END_NOT_AFTER_START:
             raise ValueError("session end must be after session start")
         raise ValueError("invalid session window")
-    assert resolution.window is not None
-    return resolution.window
+    if (
+        resolution.status is session_model.SessionWindowStatus.VALID
+        and resolution.window is not None
+    ):
+        return resolution.window
+    raise ValueError(f"unexpected session resolution status: {resolution.status}")
 
 
 def _observed_session_window(

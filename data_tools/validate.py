@@ -124,8 +124,12 @@ def _session_window(value: object) -> tuple[int, int] | _MalformedSession | None
         return MALFORMED_SESSION
     if resolution.status is session_model.SessionWindowStatus.ABSENT:
         return None
-    assert resolution.window is not None
-    return resolution.window
+    if (
+        resolution.status is session_model.SessionWindowStatus.VALID
+        and resolution.window is not None
+    ):
+        return resolution.window
+    return MALFORMED_SESSION
 
 
 def _holiday_dates(
