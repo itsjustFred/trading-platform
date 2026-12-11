@@ -67,50 +67,6 @@ export interface RunBacktestStatusResponse {
   error: unknown;
 }
 
-export interface SignalReplayInput {
-  timestamp: string;
-  symbol: string;
-  action: "buy" | "sell" | "long" | "short";
-  entry_price: number;
-  stop_loss?: number;
-  take_profit?: number;
-  timeframe?: string;
-  source?: string;
-  metadata?: Record<string, unknown>;
-}
-
-export type BacktestFromSignalsSource = "csv" | "discord-history";
-
-export interface RunBacktestSignalsRequest {
-  signals?: SignalReplayInput[];
-  signal_source?: LiveSignalSource;
-  signal_processor?: string;
-  account_id?: string;
-  start_date: string;
-  end_date: string;
-  timeframe?: string;
-  capital?: number;
-  risk_per_trade_pct?: number;
-  max_position_pct?: number;
-  max_positions?: number;
-  auto_download?: boolean;
-}
-
-export interface RunBacktestFromSignalsRequest {
-  signal_source: BacktestFromSignalsSource;
-  filepath?: string;
-  signal_processor?: string;
-  account_id?: string;
-  start_date: string;
-  end_date: string;
-  timeframe?: string;
-  capital?: number;
-  risk_per_trade_pct?: number;
-  max_position_pct?: number;
-  max_positions?: number;
-  auto_download?: boolean;
-}
-
 export interface BacktestSummary {
   id: string;
   title: string;

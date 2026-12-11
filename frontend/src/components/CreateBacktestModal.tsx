@@ -16,9 +16,6 @@ import { useDebouncedValue } from "../hooks/useDebouncedValue";
 const TIMEFRAME_ORDER = ["tick", "s1", "1m", "5m", "15m", "30m", "1h", "4h", "1d", "1w"] as const;
 const ENGINE_BADGE_TONES: Record<string, CSSProperties> = {
   native: { color: "#86efac", backgroundColor: "rgba(20, 83, 45, 0.35)" },
-  pynecore: { color: "#93c5fd", backgroundColor: "rgba(30, 64, 175, 0.35)" },
-  lean: { color: "#c4b5fd", backgroundColor: "rgba(76, 29, 149, 0.35)" },
-  vectorbt: { color: "#fcd34d", backgroundColor: "rgba(120, 53, 15, 0.35)" },
   default: { color: "#e2e8f0", backgroundColor: "rgba(51, 65, 85, 0.45)" },
 };
 const TIMEFRAME_LABELS: Record<string, string> = {
@@ -60,7 +57,7 @@ export function CreateBacktestModal({
   const { showToast } = useToast();
   const { strategies, ensureLoaded } = useStrategiesCache();
   const [strategy, setStrategy] = useState("");
-  const [engine, setEngine] = useState("native");
+  const engine = "native";
   const [symbols, setSymbols] = useState("AAPL");
   const [timeframe, setTimeframe] = useState("1d");
   const [start, setStart] = useState("");
@@ -122,13 +119,6 @@ export function CreateBacktestModal({
     setStrategyParameters(values);
     setParameterTypes(types);
   }, [strategy, strategyDetailQuery.data]);
-
-  // Auto-detect engine from selected strategy (no manual override)
-  useEffect(() => {
-    if (!strategy) return;
-    const meta = strategies.find((item) => item.file === strategy);
-    setEngine(meta?.engine === "pynecore" ? "pynecore" : "native");
-  }, [strategy, strategies]);
 
   // Update modeling resolution default when main timeframe changes
   useEffect(() => {

@@ -21,7 +21,6 @@ import { ConfirmDialog } from "../components/ConfirmDialog";
 import { LiveKillSwitchPanel } from "../components/LiveKillSwitchPanel";
 import { Modal } from "../components/Modal";
 import { Sparkline } from "../components/Sparkline";
-import { SignalReplayModal } from "../components/SignalReplayModal";
 import { SymbolInput } from "../components/SymbolInput";
 import { useLiveAccountsStream } from "../hooks/liveStreams";
 import { useLiveKillSwitch } from "../hooks/useLiveKillSwitch";
@@ -297,7 +296,6 @@ export function LiveHubPage() {
     () => new Set(),
   );
   const [createOpenAccountId, setCreateOpenAccountId] = useState("");
-  const [replayOpenAccountId, setReplayOpenAccountId] = useState("");
   const [isCreating, setIsCreating] = useState(false);
   const [strategiesLoading, setStrategiesLoading] = useState(false);
   const [createForm, setCreateForm] = useState<CreateDeploymentForm>({
@@ -633,10 +631,6 @@ export function LiveHubPage() {
     void refreshStrategies();
   };
 
-  const openReplayModal = (accountId: string) => {
-    setReplayOpenAccountId(accountId);
-  };
-
   const handlePlayControl = useCallback((card: DeploymentCard, event: React.MouseEvent<HTMLButtonElement>) => {
     void handleControl("play", card, event);
   }, [handleControl]);
@@ -847,14 +841,6 @@ export function LiveHubPage() {
         </form>
       </Modal>
 
-      <SignalReplayModal
-        open={Boolean(replayOpenAccountId)}
-        onClose={() => setReplayOpenAccountId("")}
-        accounts={accounts}
-        defaultAccountId={replayOpenAccountId}
-        timeframes={LIVE_TIMEFRAMES}
-        onStarted={() => navigate("/backtests")}
-      />
 
       <div
         style={{
@@ -1162,13 +1148,6 @@ export function LiveHubPage() {
                       style={openViewerBtnStyle}
                     >
                       Open Viewer
-                    </button>
-                    <button
-                      type="button"
-                      onClick={() => openReplayModal(account.id)}
-                      style={replayBtnStyle}
-                    >
-                      Backtest Signals
                     </button>
                     <button
                       type="button"
@@ -1537,15 +1516,6 @@ const openViewerBtnStyle: React.CSSProperties = {
   cursor: "pointer",
 };
 
-const replayBtnStyle: React.CSSProperties = {
-  border: "1px solid rgba(168, 85, 247, 0.45)",
-  background: "rgba(168, 85, 247, 0.16)",
-  color: "#e9d5ff",
-  borderRadius: "10px",
-  padding: "8px 10px",
-  fontSize: "0.82rem",
-  cursor: "pointer",
-};
 
 const fieldLabelStyle: React.CSSProperties = {
   display: "grid",

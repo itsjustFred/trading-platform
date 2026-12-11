@@ -2,7 +2,7 @@
 
 Split out of ``shared/database.py`` by owner (S01): everything that records
 or reads what the live deployments actually did - signals, executions,
-broker-side closes, reconciliation flags, positions and replay payloads.
+broker-side closes, reconciliation flags and positions.
 Engine/session/migrations stay in ``shared.db.core``; table models stay in
 ``shared.db.live_models``.
 """
@@ -45,7 +45,6 @@ from sqlmodel import (
 )
 from sqlmodel.sql.expression import (
     Select,
-    SelectOfScalar,
 )
 
 from live_runner.control_state import (
@@ -963,9 +962,9 @@ BROKER_CLOSE_REASON_KEY = "broker_close_reason"
 BROKER_CLOSE_PARENT_SIGNAL_KEY = "parent_signal_id"
 
 
-#: `source` of a broker-close signal. Deliberately neither `internal` nor `discord*`: the replay
-#: path only replays those two, and a close that already happened at the broker must never be
-#: re-submitted as a new order.
+#: `source` of a broker-close signal. Deliberately neither `internal` nor `discord*`: it is not
+#: a signal the platform would act on, and a close that already happened at the broker must
+#: never be re-submitted as a new order.
 BROKER_CLOSE_SIGNAL_SOURCE = "broker_close"
 
 
@@ -3936,97 +3935,6 @@ def list_live_signals_for_deployments(
 
     latest_execution_by_signal = _latest_executions_by_signal(execution_rows)
     return _live_signal_deployment_payload(signal_rows, latest_execution_by_signal)
-
-
-def _normalized_replay_deployment_ids(
-    deployment_ids: list[str] | None,
-) -> list[str]:
-    return sorted(
-        {str(item).strip() for item in (deployment_ids or []) if str(item).strip()}
-    )
-
-
-def _validate_replay_source(source: str | None) -> str:
-    normalized_source = str(source or "").strip().lower()
-    if normalized_source and (
-        normalized_source != "internal" and not normalized_source.startswith("discord")
-    ):
-        raise ValueError(f"Invalid signal source '{source}'")
-    return normalized_source
-
-
-def _replay_signal_statement(
-    normalized_ids: list[str],
-    normalized_source: str,
-    start: datetime | None,
-    end: datetime | None,
-) -> "SelectOfScalar[LiveSignalModel]":
-    statement = select(LiveSignalModel).order_by(
-        LiveSignalModel.timestamp.asc(),
-        LiveSignalModel.id.asc(),
-    )
-    if normalized_ids:
-        statement = statement.where(LiveSignalModel.deployment_id.in_(normalized_ids))
-    if normalized_source == "internal":
-        statement = statement.where(LiveSignalModel.source == "internal")
-    elif normalized_source == "discord":
-        statement = statement.where(
-            or_(
-                LiveSignalModel.source == "discord",
-                LiveSignalModel.source.like("discord_%"),
-            )
-        )
-    elif normalized_source:
-        statement = statement.where(LiveSignalModel.source == normalized_source)
-    if start is not None:
-        statement = statement.where(LiveSignalModel.timestamp >= start)
-    if end is not None:
-        statement = statement.where(LiveSignalModel.timestamp <= end)
-    return statement
-
-
-def _replay_signal_payload(rows: list[LiveSignalModel]) -> list[dict[str, Any]]:
-    payload: list[dict[str, Any]] = []
-    for row in rows:
-        metadata = dict(row.metadata_json or {})
-        payload.append(
-            {
-                "signal_id": str(row.id),
-                "deployment_id": str(row.deployment_id),
-                "symbol": str(row.symbol or "").upper(),
-                "action": str(row.action or "").lower(),
-                "source": str(row.source or "internal").lower(),
-                "timestamp": row.timestamp,
-                "entry_price": float(row.theoretical_price or 0.0),
-                "stop_loss": metadata.get("stop_loss"),
-                "take_profit": metadata.get("take_profit"),
-                "timeframe": str(metadata.get("timeframe") or ""),
-                "metadata": metadata,
-            }
-        )
-    return payload
-
-
-def list_live_signals_for_replay(
-    *,
-    deployment_ids: list[str] | None = None,
-    source: str | None = None,
-    start: datetime | None = None,
-    end: datetime | None = None,
-    limit: int = 5000,
-) -> list[dict[str, Any]]:
-    normalized_ids = _normalized_replay_deployment_ids(deployment_ids)
-
-    normalized_source = _validate_replay_source(source)
-
-    bounded_limit = _bounded_query_limit(limit, default=5000, maximum=20000)
-
-    init_db()
-    with get_session() as session:
-        statement = _replay_signal_statement(normalized_ids, normalized_source, start, end)
-        rows = session.exec(statement.limit(bounded_limit)).all()
-
-    return _replay_signal_payload(rows)
 
 
 def _optional_execution_price(execution: LiveExecutionModel | None) -> float | None:
