@@ -1374,3 +1374,64 @@ def test_replay_same_stamp_entries_size_before_a_same_stamp_round_trip(round_tri
     assert by_symbol["CCC"]["equity_at_entry"] == 100_000.0
     assert by_symbol["BBB"]["equity_at_entry"] == 90_000.0
     assert by_symbol["BBB"]["open_positions"] == 0
+
+
+def test_replay_same_stamp_round_trip_rescales_a_later_proportional_trade():
+    # #659, money effect: a proportional trade after a -10 000 same-stamp
+    # round trip re-scales onto 90 000 (10 units -> 9), and its PnL with it.
+    from runner.engines._shared import replay_shared_equity
+    from shared.models import Trade, TradeExit
+
+    t = "2024-01-01T01:00:00+00:00"
+    later = Trade(
+        id=2,
+        symbol="BBB",
+        direction="LONG",
+        entry_time="2024-01-01T05:00:00+00:00",
+        entry_price=100.0,
+        quantity=10.0,
+        exits=[
+            TradeExit(
+                time="2024-01-01T06:00:00+00:00",
+                price=110.0,
+                quantity=10.0,
+                pnl=100.0,
+                reason="signal",
+            )
+        ],
+        pnl=100.0,
+        meta={"equity_at_entry": 100_000.0, "equity_proportional_sizing": True},
+    )
+    replayed, _, _ = replay_shared_equity(
+        [_fixed_trade(1, "AAA", t, t, -10_000.0, "stop_loss"), later], 100_000.0
+    )
+    bbb = next(trade for trade in replayed if trade.symbol == "BBB")
+    assert bbb.meta["portfolio"]["equity_at_entry"] == 90_000.0
+    assert bbb.quantity == 9.0
+    assert bbb.pnl == 90.0
+
+
+def test_replay_multi_leg_same_stamp_round_trip_is_credited_in_full():
+    # #659: a partial and a final leg both at the entry stamp - the trade's
+    # last exit is that stamp, and both legs' PnL reach shared equity.
+    from runner.engines._shared import replay_shared_equity
+    from shared.models import TradeExit
+
+    t = "2024-01-01T01:00:00+00:00"
+    split = _fixed_trade(1, "AAA", t, t, -10_000.0, "stop_loss")
+    split.exits = [
+        TradeExit(time=t, price=100.0 - 4_000.0 / 5.0, quantity=5.0, pnl=-4_000.0,
+                  reason="partial"),
+        TradeExit(time=t, price=100.0 - 6_000.0 / 5.0, quantity=5.0, pnl=-6_000.0,
+                  reason="stop_loss"),
+    ]
+    trades = [
+        split,
+        _fixed_trade(
+            2, "BBB", "2024-01-01T05:00:00+00:00", "2024-01-01T06:00:00+00:00", 0.0, "signal"
+        ),
+    ]
+    replayed, _, _ = replay_shared_equity(trades, 100_000.0)
+    by_symbol = {trade.symbol: trade.meta["portfolio"] for trade in replayed}
+    assert by_symbol["BBB"]["equity_at_entry"] == 90_000.0
+    assert by_symbol["BBB"]["open_positions"] == 0

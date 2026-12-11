@@ -541,7 +541,8 @@ def replay_shared_equity(
     # Exit events ordered by exit time release exposure AND credit realized
     # PnL back. Processed lazily: before each entry, release every trade
     # whose last exit time is before this entry time, or equal to it unless
-    # that exit is booked after the bar's observation (see below). PnL is credited
+    # that exit is booked after the bar's observation (see below) or closes a
+    # trade that also opened at this stamp (#659, below). PnL is credited
     # exactly at exit time (not when the entry is processed), so simultaneous
     # entries all size from the same pre-exit equity.
     # Exits an engine books AFTER its end-of-bar observation — the
@@ -597,6 +598,8 @@ def replay_shared_equity(
         nonlocal released_idx
         waiting: list[Trade] = []
         for candidate in deferred:
+            # Invariant: a deferred trade's exit stamp equals its entry stamp,
+            # so a strictly later cutoff means its entry was processed.
             if _release_key(candidate)[0] < cutoff:
                 _release(candidate)
             else:
