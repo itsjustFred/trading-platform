@@ -745,9 +745,11 @@ GitHub cancels it; the script keeps watching until then.
 **Dispatching from a checkout** — `scripts/dispatch_backtest_job.py`
 validates the spec locally first (a spec that would fail on the runner
 fails here for free), then runs `gh workflow run` with a random
-`correlation_id`, waits for the run whose `run-name` carries that id —
-never "the newest unseen run", so a concurrent dispatch of the same
-workflow cannot be mistaken for ours — watches it and downloads the
+`correlation_id`, waits for the run whose `run-name` carries that id as
+its bracketed `[<id>]` field — never "the newest unseen run", so a
+concurrent dispatch of the same workflow cannot be mistaken for ours, and
+never a bare substring of the title, which also holds the runner label —
+watches it and downloads the
 artifact into the same layout `run_job` writes locally
 (`<DATA_DIR>/backtest_jobs/<spec-name>` by default — inline specs get an
 `inline-spec-<hash>` name so different specs never share a directory — or

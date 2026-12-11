@@ -133,6 +133,8 @@ def _check_runner_label(runner: str) -> None:
     one character, so it also refuses the empty string.
     """
     if not _RUNNER_LABEL_RE.fullmatch(runner):
+        # Never interpolate the value into this message, not even with !r:
+        # it reaches stderr and archived CI logs verbatim.
         raise JobSpecError(
             f"invalid --runner value ({len(runner)} chars): expected a runner "
             "label (letters, digits, '.', '_' or '-', no whitespace)"
@@ -209,13 +211,16 @@ def _wait_for_run(
 ) -> int:
     """Poll ``gh run list`` until the run stamped with ``correlation_id`` appears.
 
-    The workflow's ``run-name`` carries the id, so the match is on
-    ``displayTitle`` — never "the newest run that was not there before",
-    which a concurrent dispatch of the same workflow would win.
+    The workflow's ``run-name`` carries the id bracketed, so the match is on
+    that field in ``displayTitle`` — never "the newest run that was not there
+    before", which a concurrent dispatch of the same workflow would win, and
+    never a bare substring of the title, which now also holds the
+    operator-supplied runner label (``backtest-job [<id>] on <label>``).
     """
+    marker = f"[{correlation_id}]"
     for _ in range(polls):
         for run_id, title in _run_titles(ref, repo).items():
-            if correlation_id in title:
+            if marker in title:
                 return run_id
         _sleep(interval)
     raise TimeoutError(
@@ -518,10 +523,13 @@ def _build_parser() -> argparse.ArgumentParser:
     )
     parser.add_argument(
         "--runner",
+        # None, not "": unset must omit the input entirely, while "" is a
+        # value the label check rejects — keep this default when editing.
         default=None,
         help="Runner label override for this dispatch (e.g. a self-hosted "
         "runner); default: the workflow's vars.BACKTEST_RUNNER or "
-        "ubuntu-latest",
+        "ubuntu-latest. Unset means the input is not sent; an empty value "
+        "is refused",
     )
     parser.add_argument(
         "--out",

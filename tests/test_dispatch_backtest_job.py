@@ -344,6 +344,21 @@ def test_runner_label_regex_accepts_valid_labels(good_label) -> None:
     assert dj._RUNNER_LABEL_RE.fullmatch(good_label)
 
 
+def test_wait_for_run_matches_the_bracketed_id_not_a_label_substring(
+    monkeypatch,
+) -> None:
+    # The run-name now ends with "on <label>", and the label is operator
+    # input: a label that spells another dispatch's correlation id must not
+    # make this dispatcher adopt that run and download its results.
+    cid = "deadbeefdeadbeef"
+    titles = {
+        999: f"backtest-job [cafebabecafebabe] on {cid}",
+        1001: f"backtest-job [{cid}] on ubuntu-latest",
+    }
+    monkeypatch.setattr(dj, "_run_titles", lambda ref, repo: titles)
+    assert dj._wait_for_run(cid, "main", "") == 1001
+
+
 def test_run_list_queries_display_titles(tmp_path, fake_gh) -> None:
     fake = fake_gh()
     dj.main(["--spec", _spec_json(), "--out", str(tmp_path / "out")])

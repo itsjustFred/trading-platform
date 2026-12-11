@@ -225,6 +225,14 @@ def test_backtest_job_runner_override_matches_platform_pattern() -> None:
     assert str(platform["jobs"]["platform"]["runs-on"]) == resolved_runner
 
     for job_def in job["jobs"].values():
+        # Job-level env/defaults/container/services reach a shell the same
+        # way step-level values do; only runs-on may read the label.
+        for key, value in job_def.items():
+            if key in ("runs-on", "steps"):
+                continue
+            assert "inputs.runner" not in str(value), (
+                f"job-level {key}: reads the runner input — only runs-on may"
+            )
         for step in job_def.get("steps") or []:
             run = step.get("run")
             if isinstance(run, str):
