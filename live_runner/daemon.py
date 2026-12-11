@@ -185,6 +185,7 @@ from live_runner.loss_breaker import (
     account_loss_breaker_scope,  # noqa: F401 - entry gate delegates via daemon attrs
     deployment_loss_breaker_limits,  # noqa: F401 - entry gate delegates via daemon attrs
     deployment_loss_breaker_scope,
+    forget_unusable_quote_gap,
     observe_account_loss_breaker_equity,
     refuse_entry_if_loss_breaker_tripped,  # noqa: F401 - entry gate delegates via daemon attrs
     set_accounts_env_file,
@@ -4576,6 +4577,7 @@ async def _handle_terminal_balance_error(
 ) -> None:
     _block_ctrader_account(account_id, exc)
     adapters.pop(account_id, None)
+    forget_unusable_quote_gap(account_id)
     _log_terminal_balance_auth_failure(account_id, adapter, exc)
     await disconnect_adapter(
         adapter,
@@ -4646,7 +4648,11 @@ async def _poll_adapter_balance(
                 breaker_equity,
                 now=snapshot_time,
             )
-            deployment_pnls = await account_deployment_trading_pnls(adapter, account_id)
+            # #663: the poll refuses no entry, so a transient quote gap
+            # pages only once it survives the next poll.
+            deployment_pnls = await account_deployment_trading_pnls(
+                adapter, account_id, page_grace=True
+            )
             await asyncio.to_thread(
                 observe_account_loss_breaker_equity,
                 account_id,
