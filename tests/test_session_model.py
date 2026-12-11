@@ -64,6 +64,7 @@ class TestSessionClockParsing:
         # reject it: the pre-refactor validator parsed `str(0)` to NaT (not
         # minute 0) and the downloader already used `value or ""`, so this is
         # unchanged behaviour, not a falsy-value regression (PR #670 pre-mortem).
+        assert pd.isna(pd.to_datetime("2000-01-01 0", errors="coerce"))
         assert validate._session_window({"start": 0, "end": "24:00"}) is (
             validate.MALFORMED_SESSION
         )
@@ -489,6 +490,21 @@ class TestDownloaderDayGridInvariant:
                 timeframe="1h",
                 start="2024-01-02T09:00:00Z",
                 end="2024-01-02T12:00:00Z",
+            )
+            is False
+        )
+
+    def test_coverage_gate_refuses_an_inverted_session(self) -> None:
+        # No monkeypatching: the resolver itself refuses end <= start, so the
+        # gate fails closed even if the day-grid guard were ever relaxed
+        # (PR #670 pre-mortem).
+        assert (
+            auto_download.has_sufficient_segment_coverage(
+                symbol="EURUSD",
+                timeframe="1h",
+                start="2024-01-02T09:00:00Z",
+                end="2024-01-02T12:00:00Z",
+                session={"start": "16:00", "end": "09:30"},
             )
             is False
         )
