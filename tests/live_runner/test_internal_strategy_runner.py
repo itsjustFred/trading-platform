@@ -7147,7 +7147,7 @@ def test_dead_entry_narrowing_unresolved_elsewhere_still_frees_a_foreign_symbol(
 
     result, runner = _narrow(monkeypatch, tmp_path, adapter, orders, {"AAPL", "MSFT"})
     assert result == {"AAPL"}
-    assert runner._proven_foreign_positions[str(uuid.UUID(int=593))][1] == {77}
+    assert runner._proven_foreign_positions[str(uuid.UUID(int=593))][2] == {77}
 
 
 def test_dead_entry_narrowing_backs_off_after_a_failed_attribution(
@@ -7265,6 +7265,13 @@ def test_dead_entry_narrowing_gives_way_on_a_busy_account_lock(
 
     assert asyncio.run(scenario()) == {"AAPL"}
     assert adapter.resolve_calls == []
+    # A busy lock is not a broken read: no back-off, so the next tick may
+    # attribute again and free the symbol.
+    assert str(deployment.id) not in runner._dead_entry_attribution_retry_at
+    freed = asyncio.run(
+        runner._drop_proven_foreign_symbols(adapter, deployment, {"AAPL"}, set())
+    )
+    assert freed == set()
 
 
 def test_dead_entry_narrowing_reuses_proven_foreign_positions(
@@ -7367,38 +7374,29 @@ def test_dead_entry_narrowing_cache_is_keyed_on_the_dead_set(
     assert second == {"AAPL"}
 
 
-def test_dead_entry_narrowing_busy_lock_does_not_back_off(
+
+def test_dead_entry_narrowing_cache_is_scoped_to_the_account(
     tmp_path: Path, monkeypatch: pytest.MonkeyPatch
 ) -> None:
-    """A busy lock is not a broken read: the symbol stays held this pass,
-    but the next tick may attribute again (no back-off)."""
-    import live_runner.internal_strategy_runner as runner_mod
-    from live_runner.account_order_lock import account_order_placement
+    """Position ids are per-account sequences: after a deployment is
+    re-pointed to another account, a position id proven foreign on the old
+    account must not free a symbol on the new one."""
+    from live_runner.base_adapter import OwnedPositionsResolution
 
-    monkeypatch.setattr(
-        runner_mod, "_DEAD_ENTRY_ATTRIBUTION_LOCK_TIMEOUT_SECONDS", 0.05
-    )
     adapter = _OwnedResolvingAdapter(resolution=_foreign(77))
     adapter.positions = [{"symbol": "AAPL", "qty": 5.0, "position_id": 77}]
     orders = [_dead_order("sig-dead", "AAPL", broker_order_id="bo-dead")]
-    monkeypatch.setattr(
-        runner_mod, "list_live_deployment_unfilled_entry_orders", lambda _d: orders
-    )
-    _, submit = _collect()
-    runner = _runner(
-        submit, path=_strategy_file(tmp_path, META), module=_module_with(_entry_strategy)
-    )
-    deployment = _deployment()
+    first, runner = _narrow(monkeypatch, tmp_path, adapter, orders, {"AAPL"})
+    assert first == set()
 
-    async def busy() -> set[str]:
-        async with account_order_placement("acct-1"):
-            return await runner._drop_proven_foreign_symbols(
-                adapter, deployment, {"AAPL"}, set()
-            )
-
-    assert asyncio.run(busy()) == {"AAPL"}
-    assert str(deployment.id) not in runner._dead_entry_attribution_retry_at
-    freed = asyncio.run(
-        runner._drop_proven_foreign_symbols(adapter, deployment, {"AAPL"}, set())
+    cache = runner._proven_foreign_positions
+    (key,) = cache
+    _acct, dead_ids, foreign = cache[key]
+    cache[key] = ("acct-old", dead_ids, foreign)
+    adapter._resolution = OwnedPositionsResolution(
+        owned_position_ids=(77,), unresolved=(), foreign_position_ids=()
     )
-    assert freed == set()
+    second, _ = _narrow(monkeypatch, tmp_path, adapter, orders, {"AAPL"}, runner=runner)
+
+    assert len(adapter.resolve_calls) == 2
+    assert second == {"AAPL"}

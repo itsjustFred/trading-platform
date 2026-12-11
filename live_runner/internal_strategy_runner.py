@@ -797,10 +797,11 @@ class InternalStrategyRunner:
         self._calendars: dict[tuple[str, str], venue_calendar.VenueCalendar | None] = {}
         # Throttled one-shot logs: (key, category) already reported.
         self._reported: set[tuple[str, str]] = set()
-        # #593: per deployment, the dead-entry set a resolution ran for and
-        # the position ids it proved foreign (openers never change).
+        # #593: per deployment, the account and dead-entry set a resolution
+        # ran for and the position ids it proved foreign (openers never
+        # change; ids are only unique within one account).
         self._proven_foreign_positions: dict[
-            str, tuple[frozenset[str], frozenset[int]]
+            str, tuple[str, frozenset[str], frozenset[int]]
         ] = {}
         self._dead_entry_attribution_retry_at: dict[str, float] = {}
         # Grace before a proven lot/position mismatch may write its durable
@@ -2176,9 +2177,15 @@ class InternalStrategyRunner:
             )
             if not dead_symbols:
                 return held
-            cached_ids, cached_foreign = self._proven_foreign_positions.get(
-                deployment_id, (frozenset(), frozenset())
+            # Position ids are per-account sequences: a deployment re-pointed
+            # to another account must not reuse the old account's proof.
+            cached_account, cached_ids, cached_foreign = (
+                self._proven_foreign_positions.get(
+                    deployment_id, ("", frozenset(), frozenset())
+                )
             )
+            if cached_account != account_id:
+                cached_ids, cached_foreign = frozenset(), frozenset()
             # Every broker read here rewrites the adapter's position maps, so
             # all of them run inside the account lock (adapter contract).
             async with account_order_placement(
@@ -2226,7 +2233,11 @@ class InternalStrategyRunner:
         # OTHER positions resolved. An unresolved position is never in it,
         # so its symbol stays held while an all-foreign candidate is freed.
         foreign = frozenset(resolution.foreign_position_ids)
-        self._proven_foreign_positions[deployment_id] = (dead_ids, foreign)
+        self._proven_foreign_positions[deployment_id] = (
+            account_id,
+            dead_ids,
+            foreign,
+        )
         narrowed = _symbols_without_proven_foreign(
             held, dead_symbols, positions, foreign
         )
