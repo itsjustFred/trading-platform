@@ -35,9 +35,15 @@ async def run_optimization_job(payload: dict[str, Any]) -> dict[str, Any]:
     try:
         config = OptimizationConfig.model_validate(payload)
     except ValidationError as exc:
+        # include_context=False: a ``value_error`` entry carries the raised
+        # exception in ``ctx``, which is not JSON-serializable and would turn
+        # this 400 into a 500.
         raise HTTPException(
             status_code=400,
-            detail={"error": "Invalid optimization payload", "details": exc.errors()},
+            detail={
+                "error": "Invalid optimization payload",
+                "details": exc.errors(include_context=False),
+            },
         ) from exc
 
     task_id = str(uuid.uuid4())[:8]

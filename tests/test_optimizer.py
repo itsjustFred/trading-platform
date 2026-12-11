@@ -16,6 +16,17 @@ from data_tools.auto_download import has_ohlcv_bars_in_range
 from shared.models import BacktestMeta, BacktestResult, EquityPoint, Trade, TradeExit
 
 
+@pytest.fixture(autouse=True)
+def _isolated_optimizer_db(isolated_db):
+    """Every test here gets a throwaway SQLite DB.
+
+    ``_load_base_backtest`` consults the DB before the artifact, so a row
+    another test (or the session-shared sandbox) happens to hold would
+    silently win over the artifact a test wrote — results would depend on
+    test order.
+    """
+
+
 def _optimization_config(*, train_split_pct: float) -> optimizer_module.OptimizationConfig:
     return optimizer_module.OptimizationConfig(
         base_backtest_id="base-demo",
@@ -1702,3 +1713,186 @@ def test_load_base_backtest_finds_cli_named_artifact_by_meta_id(
     loaded = optimizer_module._load_base_backtest("native-demo-20240101-000000")
 
     assert loaded.meta.id == "native-demo-20240101-000000"
+
+
+def _base_backtest_result(backtest_id: str, **meta_overrides) -> BacktestResult:
+    meta_kwargs = {
+        "id": backtest_id,
+        "created_at": "2024-01-01T00:00:00+00:00",
+        "engine": "native",
+        "strategies": ["example_sma"],
+        "backtest_start": "2024-01-01",
+        "backtest_end": "2024-01-10",
+        "initial_capital": 100000.0,
+        "risk_per_trade_pct": 0.01,
+        "data": {"symbols": ["AAPL"], "timeframes": ["1d"], "source": "test"},
+    }
+    meta_kwargs.update(meta_overrides)
+    return BacktestResult(meta=BacktestMeta(**meta_kwargs), trades=[])
+
+
+def test_optimization_config_rejects_unsafe_base_backtest_id():
+    with pytest.raises(ValidationError) as exc_info:
+        optimizer_module.OptimizationConfig(
+            base_backtest_id="a/b",
+            target_metric="sharpe",
+            n_trials=1,
+            parameter_ranges={"window": {"type": "int", "min": 2, "max": 2}},
+        )
+
+    assert exc_info.value.errors()[0]["loc"] == ("base_backtest_id",)
+
+
+def test_load_base_backtest_refuses_unsafe_id_even_with_db_row():
+    """#666 review: the SQLite lookup is a primary-key read with no charset
+    check, so the safe-segment refusal must run before it — the id is
+    interpolated into the optimization output filename."""
+    result = _base_backtest_result("a/b")
+    assert backtest_store.save_result_to_sqlite(result) is True
+
+    with pytest.raises(FileNotFoundError, match="is not a valid artifact id"):
+        optimizer_module._load_base_backtest("a/b")
+
+
+def test_load_base_backtest_not_found_message_names_row_and_artifact(
+    monkeypatch, tmp_path: Path
+):
+    """The not-found error must say BOTH lookups ran — the DB first, then the
+    ``{id}.trades.json`` artifact — and point at the CLI-named-artifact gap."""
+    backtests_dir = tmp_path / "backtests"
+    backtests_dir.mkdir()
+    monkeypatch.setattr(optimizer_module, "BACKTESTS_DIR", backtests_dir)
+
+    with pytest.raises(FileNotFoundError) as exc_info:
+        optimizer_module._load_base_backtest("missing-base")
+
+    message = str(exc_info.value)
+    assert "no SQLite row" in message
+    assert "missing-base.trades.json" in message
+    assert "migrate_json_to_sqlite" in message
+
+
+def test_db_and_artifact_loads_agree_on_optimizer_runtime_config(
+    monkeypatch, tmp_path: Path
+):
+    """#666 review: the SQLite row must rebuild every runtime field the
+    optimizer reads. A dropped key (e.g. ``signal_exit_fill`` falling back to
+    the legacy fill model) would silently change every trial's fills."""
+    backtests_dir = tmp_path / "backtests"
+    backtests_dir.mkdir()
+    result = _base_backtest_result(
+        "equiv-base",
+        currency="EUR",
+        duration_days=69,
+        total_bars=500,
+        max_position_exposure_pct=0.05,
+        max_leverage=3.0,
+        modeling_resolution="open_close",
+        signal_exit_fill="next_open",
+        allow_fallback_stop=False,
+        reject_missing_stop=True,
+        require_explicit_column_roles=True,
+        parameters={"window": 10},
+        data={
+            "symbols": ["AAPL"],
+            "timeframes": ["1d"],
+            "source": "test",
+            "session": {"start": "09:30", "end": "16:00"},
+            "execution_context": {"data_source": "dukascopy"},
+            "rules_config": {"lot_sizing": {"mode": "fixed", "volume": 0.01}},
+        },
+    )
+    backtest_store.save(result, backtests_dir=backtests_dir)
+    monkeypatch.setattr(optimizer_module, "BACKTESTS_DIR", backtests_dir)
+
+    db_loaded = backtest_store.load_backtest_result("equiv-base")
+    artifact_loaded = backtest_store.load("equiv-base", backtests_dir=backtests_dir)
+    assert db_loaded is not None
+    assert artifact_loaded is not None
+
+    expected = optimizer_module._runtime_config_from_base_result(artifact_loaded)
+    assert optimizer_module._runtime_config_from_base_result(db_loaded) == expected
+    assert (
+        optimizer_module._runtime_config_from_base_result(
+            optimizer_module._load_base_backtest("equiv-base")
+        )
+        == expected
+    )
+
+
+def test_load_base_backtest_raises_on_corrupt_row_despite_valid_artifact(
+    monkeypatch, tmp_path: Path
+):
+    """A row that exists but fails to load must raise — the artifact is never
+    substituted for a corrupt row."""
+    from sqlmodel import select
+
+    from shared.db.core import get_session
+    from shared.db.models import TradeRecord
+
+    backtests_dir = tmp_path / "backtests"
+    backtests_dir.mkdir()
+    result = _base_backtest_result("corrupt-base")
+    result.trades = [
+        Trade(
+            id=1,
+            symbol="AAPL",
+            direction="LONG",
+            entry_time="2024-01-02T00:00:00+00:00",
+            entry_price=100.0,
+            quantity=1.0,
+            exits=[
+                TradeExit(
+                    time="2024-01-03T00:00:00+00:00",
+                    price=101.0,
+                    quantity=1.0,
+                    pnl=1.0,
+                )
+            ],
+            pnl=1.0,
+        )
+    ]
+    # Artifact AND row, both valid — then corrupt only the row.
+    backtest_store.save(result, backtests_dir=backtests_dir)
+    with get_session() as session:
+        trade_row = session.exec(
+            select(TradeRecord).where(TradeRecord.backtest_id == "corrupt-base")
+        ).first()
+        assert trade_row is not None
+        trade_row.direction = "SIDEWAYS"
+        session.add(trade_row)
+        session.commit()
+    monkeypatch.setattr(optimizer_module, "BACKTESTS_DIR", backtests_dir)
+
+    with pytest.raises(ValueError, match="direction must be one of"):
+        optimizer_module._load_base_backtest("corrupt-base")
+
+
+def test_load_base_backtest_loads_row_without_artifact(monkeypatch, tmp_path: Path):
+    """A SQLite row with no ``{id}.trades.json`` artifact still loads — the
+    row is authoritative once it exists."""
+    backtests_dir = tmp_path / "backtests"
+    backtests_dir.mkdir()
+    result = _base_backtest_result("row-only-base")
+    assert backtest_store.save_result_to_sqlite(result) is True
+    monkeypatch.setattr(optimizer_module, "BACKTESTS_DIR", backtests_dir)
+
+    loaded = optimizer_module._load_base_backtest("row-only-base")
+
+    assert loaded.meta.id == "row-only-base"
+
+
+def test_load_base_backtest_falls_back_to_artifact_without_row(
+    monkeypatch, tmp_path: Path
+):
+    """An artifact with no SQLite row (isolated DB) still loads via the
+    artifact fallback."""
+    backtests_dir = tmp_path / "backtests"
+    backtests_dir.mkdir()
+    result = _base_backtest_result("artifact-only-base")
+    result.save(backtests_dir / "artifact-only-base.trades.json")
+    monkeypatch.setattr(optimizer_module, "BACKTESTS_DIR", backtests_dir)
+
+    loaded = optimizer_module._load_base_backtest("artifact-only-base")
+
+    assert loaded.meta.id == "artifact-only-base"
