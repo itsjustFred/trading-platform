@@ -1314,6 +1314,62 @@ def test_unmeasurable_pnl_alerts_once_per_episode_and_names_fills(
     assert named[0]["actual_price_observed"] == "absent"
 
 
+@pytest.mark.parametrize(
+    "corrupt",
+    [-5.0, float("inf"), "garbage"],
+    ids=["negative", "inf", "text"],
+)
+def test_corrupt_stored_commission_makes_deployment_pnl_unmeasurable(caplog, corrupt):
+    """A stored commission the write guard would refuse is corrupt (#676).
+
+    Summed raw, a negative fee shrinks the loss, an infinite one breaks the
+    P&L and SQLite's ``sum()`` reads text as 0 - each would let the breaker
+    judge the deployment on a wrong number. It fails closed like an
+    untrusted fill instead, with its own alert reason.
+    """
+    import logging
+
+    from sqlalchemy import text
+
+    from live_runner.loss_breaker import account_deployment_trading_pnls
+
+    account = f"acc-corrupt-fee-{uuid4().hex[:6]}"
+    dep_id = str(uuid4())
+    _persist_fill(account, dep_id, "AAPL", "buy", 10.0, 100.0, commission=1.0)
+    with _db_core.get_session() as session:
+        session.exec(
+            text("update live_executions set commission = :v").bindparams(v=corrupt)
+        )
+        session.commit()
+
+    with caplog.at_level(logging.ERROR, logger=loss_breaker.logger.name):
+        pnls = asyncio.run(account_deployment_trading_pnls(_PnlAdapter(100.0), account))
+
+    assert pnls is None
+    alerts = [
+        r for r in caplog.records
+        if getattr(r, "data", {}).get("alert") == "loss_breaker_pnl_unmeasurable"
+    ]
+    assert [a.data["reason"] for a in alerts] == ["corrupt_commission"]
+    assert alerts[0].data["corrupt_commission_count"] == 1
+    assert alerts[0].data["deployment_id"] == dep_id
+
+
+def test_valid_and_unknown_commissions_still_measure(caplog):
+    """A known fee is subtracted and a NULL fee still sums as 0 (the
+    documented Alpaca crypto CFEE approximation) - neither is corrupt."""
+    from live_runner.loss_breaker import account_deployment_trading_pnls
+
+    account = f"acc-valid-fee-{uuid4().hex[:6]}"
+    dep_id = str(uuid4())
+    _persist_fill(account, dep_id, "AAPL", "buy", 10.0, 100.0, commission=2.5)
+    _persist_fill(account, dep_id, "AAPL", "sell", 10.0, 100.0, commission=None)
+
+    pnls = asyncio.run(account_deployment_trading_pnls(_PnlAdapter(100.0), account))
+
+    assert pnls == {dep_id: pytest.approx(-2.5)}
+
+
 def test_unmeasurable_pnl_alert_clears_when_measurable_again(caplog):
     import logging
 
