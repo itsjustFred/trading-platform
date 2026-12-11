@@ -298,49 +298,10 @@ def _verify_downloaded_jobs(root: Path, spec: JobSpec) -> None:
     # partial tree killed before either marker was written is just as
     # unverified as one killed between them (#604).
     result_dirs = _result_dirs_in(root)
-    found_jobs: set[str] = set()
-    for directory in sorted(result_dirs):
-        missing = [
-            name
-            for name in _JOB_OUTPUT_NAMES
-            if not (directory / name).is_file()
-        ]
-        if missing:
-            raise JobSpecError(
-                f"downloaded result directory {directory.relative_to(root)} "
-                f"has no {' or '.join(missing)} — refusing to keep "
-                "an unverified partial tree"
-            )
-        job_json = directory / _JOB_JSON_NAME
-        try:
-            payload = json.loads(job_json.read_text(encoding="utf-8"))
-            canonical = JobSpec.model_validate(payload).model_dump_json(
-                by_alias=True
-            )
-        except (OSError, ValueError) as exc:
-            raise JobSpecError(
-                f"downloaded {job_json} is not a valid job spec: {exc}"
-            ) from exc
-        if canonical not in expected:
-            raise JobSpecError(
-                f"downloaded {job_json} does not match the dispatched spec "
-                "(strategy/symbol/timeframe/params differ) — refusing to "
-                "keep results that may belong to another run"
-            )
-        result_json = directory / _RESULT_JSON_NAME
-        try:
-            result_payload = json.loads(result_json.read_text(encoding="utf-8"))
-        except (OSError, ValueError) as exc:
-            raise JobSpecError(
-                f"downloaded {result_json.relative_to(root)} is not valid "
-                f"JSON: {exc}"
-            ) from exc
-        if not isinstance(result_payload, dict):
-            raise JobSpecError(
-                f"downloaded {result_json.relative_to(root)} is not a JSON "
-                "object — refusing to keep an unverified result"
-            )
-        found_jobs.add(canonical)
+    found_jobs = {
+        _verified_job_dir(root, directory, expected)
+        for directory in sorted(result_dirs)
+    }
     # Every directory the run reported in summary.json must have arrived,
     # and nothing else may be present: a truncated upload that dropped a
     # whole result directory would otherwise pass as a complete result
@@ -376,6 +337,59 @@ def _verify_downloaded_jobs(root: Path, spec: JobSpec) -> None:
             f"{SUMMARY_JSON} reports run_status {run_status!r} — refusing "
             "to keep a result set that does not cover the spec"
         )
+
+
+def _verified_job_dir(
+    root: Path, directory: Path, expected: set[str]
+) -> str:
+    """Validate one downloaded result directory; return its canonical job.
+
+    The directory must carry the full ``run_job`` output set (a partial
+    tree killed before either marker was written is just as unverified as
+    one killed between them — #604), its ``job.json`` must re-validate to
+    a job ``expand_jobs(spec)`` produces (compared as the canonical
+    ``model_dump_json`` payload ``run_job`` writes), and its
+    ``result.json`` must be a JSON object.
+    """
+    missing = [
+        name for name in _JOB_OUTPUT_NAMES if not (directory / name).is_file()
+    ]
+    if missing:
+        raise JobSpecError(
+            f"downloaded result directory {directory.relative_to(root)} "
+            f"has no {' or '.join(missing)} — refusing to keep "
+            "an unverified partial tree"
+        )
+    job_json = directory / _JOB_JSON_NAME
+    try:
+        payload = json.loads(job_json.read_text(encoding="utf-8"))
+        canonical = JobSpec.model_validate(payload).model_dump_json(
+            by_alias=True
+        )
+    except (OSError, ValueError) as exc:
+        raise JobSpecError(
+            f"downloaded {job_json} is not a valid job spec: {exc}"
+        ) from exc
+    if canonical not in expected:
+        raise JobSpecError(
+            f"downloaded {job_json} does not match the dispatched spec "
+            "(strategy/symbol/timeframe/params differ) — refusing to "
+            "keep results that may belong to another run"
+        )
+    result_json = directory / _RESULT_JSON_NAME
+    try:
+        result_payload = json.loads(result_json.read_text(encoding="utf-8"))
+    except (OSError, ValueError) as exc:
+        raise JobSpecError(
+            f"downloaded {result_json.relative_to(root)} is not valid "
+            f"JSON: {exc}"
+        ) from exc
+    if not isinstance(result_payload, dict):
+        raise JobSpecError(
+            f"downloaded {result_json.relative_to(root)} is not a JSON "
+            "object — refusing to keep an unverified result"
+        )
+    return canonical
 
 
 def _read_summary(root: Path) -> object:
@@ -480,6 +494,38 @@ def _build_parser() -> argparse.ArgumentParser:
     return parser
 
 
+def _run_outcome_exit(out_dir: Path, run_id: int, watch_failed: bool) -> int:
+    """Report a finished run's outcome and give its exit code.
+
+    A run the watch step saw fail, or whose ``summary.json`` reports a
+    failed run, keeps its downloaded partial results in ``out_dir`` but
+    must not exit 0 as if it were complete.
+    """
+    try:
+        summary = _read_summary(out_dir)
+    except JobSpecError as exc:
+        print(f"error: result download failed: {exc}", file=sys.stderr)
+        return 1
+    summary_failed = (
+        isinstance(summary, dict)
+        and summary.get("run_status") == _FAILED_RUN_STATUS
+    )
+    if watch_failed or summary_failed:
+        _report_failed_jobs(out_dir)
+        reason = (
+            "failed"
+            if watch_failed
+            else f"concluded success but its {SUMMARY_JSON} reports a failed run"
+        )
+        print(
+            f"error: run {run_id} {reason}; partial results are in {out_dir}",
+            file=sys.stderr,
+        )
+        return 1
+    print(f"results downloaded to {out_dir}")
+    return 0
+
+
 def main(argv: list[str] | None = None) -> int:
     args = _build_parser().parse_args(argv)
     try:
@@ -550,29 +596,7 @@ def main(argv: list[str] | None = None) -> int:
     # own run_status, so the exit code must honour it too: a workflow that
     # swallows the job step's failure concludes success, and a subset
     # result set must still never exit 0 as if it were complete.
-    try:
-        summary = _read_summary(out_dir)
-    except JobSpecError as exc:
-        print(f"error: result download failed: {exc}", file=sys.stderr)
-        return 1
-    summary_failed = (
-        isinstance(summary, dict)
-        and summary.get("run_status") == _FAILED_RUN_STATUS
-    )
-    if watch_failed or summary_failed:
-        _report_failed_jobs(out_dir)
-        reason = (
-            "failed"
-            if watch_failed
-            else f"concluded success but its {SUMMARY_JSON} reports a failed run"
-        )
-        print(
-            f"error: run {run_id} {reason}; partial results are in {out_dir}",
-            file=sys.stderr,
-        )
-        return 1
-    print(f"results downloaded to {out_dir}")
-    return 0
+    return _run_outcome_exit(out_dir, run_id, watch_failed)
 
 
 if __name__ == "__main__":
