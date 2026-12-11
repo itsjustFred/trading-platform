@@ -1466,7 +1466,10 @@ def test_prepare_order_refuses_losing_deployment_at_dispatch():
     )
     adapter = _Adapter(equity=100_000.0)
 
-    async def _pnls(adapter_arg, acct):
+    seen_kwargs: list[dict] = []
+
+    async def _pnls(adapter_arg, acct, **kwargs):
+        seen_kwargs.append(kwargs)
         return {a_id: -25_000.0, b_id: 25_000.0}
 
     import live_runner.daemon as daemon_module
@@ -1486,6 +1489,9 @@ def test_prepare_order_refuses_losing_deployment_at_dispatch():
             daemon.prepare_order_with_risk(adapter, dep_b, _entry_signal(dep_b))
         )
         assert qty > 0
+        # #663: the entry path refuses entries on a None measurement, so it
+        # must never opt into the poll-only page grace.
+        assert seen_kwargs and all(not kw.get("page_grace") for kw in seen_kwargs)
     finally:
         daemon_module.account_deployment_trading_pnls = original
 
@@ -3577,3 +3583,71 @@ def test_poll_grace_is_shorter_than_the_balance_poll_interval():
 
     assert UNUSABLE_QUOTE_PAGE_GRACE_SECONDS < daemon.BALANCE_POLL_INTERVAL_SECONDS
 
+
+
+def test_another_unmeasurable_reason_restarts_the_quote_gap(caplog, monkeypatch):
+    """#663: a quote gap interrupted by another unmeasurable reason is a new
+    gap afterwards - its age is measured from the new first failure."""
+    import logging
+
+    from live_runner.loss_breaker import (
+        UNUSABLE_QUOTE_PAGE_GRACE_SECONDS,
+        account_deployment_trading_pnls,
+    )
+
+    clock = [1000.0]
+    monkeypatch.setattr(loss_breaker, "_monotonic", lambda: clock[0])
+    dep_id = str(uuid4())
+    _persist_fill("acc-gap4", dep_id, "AAPL", "buy", 10.0, 100.0)
+
+    class _NoPip(_PnlAdapter):
+        async def get_pip_value(self, symbol):
+            raise RuntimeError("no pip value")
+
+    def measure(adapter):
+        return asyncio.run(
+            account_deployment_trading_pnls(adapter, "acc-gap4", page_grace=True)
+        )
+
+    with caplog.at_level(logging.ERROR, logger=loss_breaker.logger.name):
+        assert measure(_PnlAdapter(quote_fails=True)) is None
+        clock[0] += 100.0
+        loss_breaker._PIP_VALUE_CACHE.clear()
+        assert measure(_NoPip()) is None
+        clock[0] += 10.0
+        assert measure(_PnlAdapter(quote_fails=True)) is None
+        quote_pages = [
+            a for a in _unmeasurable_alerts(caplog) if a.data["reason"] == "unusable_quote"
+        ]
+        assert quote_pages == []
+        clock[0] += UNUSABLE_QUOTE_PAGE_GRACE_SECONDS
+        assert measure(_PnlAdapter(quote_fails=True)) is None
+    quote_pages = [
+        a for a in _unmeasurable_alerts(caplog) if a.data["reason"] == "unusable_quote"
+    ]
+    assert len(quote_pages) == 1
+    assert quote_pages[0].data["account_gap_seconds"] == UNUSABLE_QUOTE_PAGE_GRACE_SECONDS
+
+
+def test_dropping_an_adapter_forgets_its_quote_gap(monkeypatch):
+    """#663: a gap opened before the adapter was dropped must not age through
+    the downtime and page at once after the reconnect."""
+    loss_breaker._UNUSABLE_QUOTE_SINCE["acc-drop"] = (1.0, "AAPL")
+    loss_breaker._UNUSABLE_QUOTE_SINCE["acc-other"] = (1.0, "AAPL")
+    monkeypatch.setattr(daemon, "_block_ctrader_account", lambda *_a, **_k: None)
+    monkeypatch.setattr(daemon, "_log_terminal_balance_auth_failure", lambda *_a, **_k: None)
+
+    async def _no_disconnect(*_a, **_k):
+        return None
+
+    monkeypatch.setattr(daemon, "disconnect_adapter", _no_disconnect)
+    adapters = {"acc-drop": object()}
+
+    asyncio.run(
+        daemon._handle_terminal_balance_error(
+            adapters, "acc-drop", adapters["acc-drop"], RuntimeError("auth")
+        )
+    )
+
+    assert "acc-drop" not in loss_breaker._UNUSABLE_QUOTE_SINCE
+    assert "acc-other" in loss_breaker._UNUSABLE_QUOTE_SINCE

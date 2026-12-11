@@ -707,6 +707,9 @@ _PNL_UNMEASURABLE_ALERTED: set[tuple[str, str]] = set()
 #: A measurement on the entry path refuses an entry and pages at once.
 UNUSABLE_QUOTE_PAGE_GRACE_SECONDS = 45.0
 
+#: The ``reason`` of a quote-gap episode (the only graced reason, #663).
+UNUSABLE_QUOTE_REASON = "unusable_quote"
+
 #: ``account_id`` -> (monotonic time its current ``unusable_quote`` gap
 #: began, the symbol that opened it). One entry per account with a live gap;
 #: bounded by the account count and cleared on every measured P&L.
@@ -740,7 +743,7 @@ def _alert_pnl_unmeasurable(
     (``ledger_reconciliation``, ``unpriced_fills``, ``missing_pip_value``,
     ``unusable_quote``, ``flows_unreadable``).
     """
-    if reason != "unusable_quote":
+    if reason != UNUSABLE_QUOTE_REASON:
         # Another cause took over: a later quote gap is a new gap, so its
         # ``account_gap_seconds`` must not include this episode (#663).
         _UNUSABLE_QUOTE_SINCE.pop(str(account_id), None)
@@ -762,6 +765,16 @@ def _alert_pnl_unmeasurable(
             }
         },
     )
+
+
+def forget_unusable_quote_gap(account_id: str) -> None:
+    """Drop ``account_id``'s quote-gap start (its adapter was dropped).
+
+    A gap that began before a reconnect must not age through the downtime:
+    the first failure after it would page at once with an inflated
+    ``account_gap_seconds`` (#663).
+    """
+    _UNUSABLE_QUOTE_SINCE.pop(str(account_id), None)
 
 
 def _clear_pnl_unmeasurable(account_id: str) -> None:
@@ -928,7 +941,7 @@ async def account_deployment_trading_pnls(
             if not page_grace or now - since >= UNUSABLE_QUOTE_PAGE_GRACE_SECONDS:
                 _alert_pnl_unmeasurable(
                     account_id,
-                    "unusable_quote",
+                    UNUSABLE_QUOTE_REASON,
                     {
                         "symbol": symbol,
                         "first_failed_symbol": first_symbol,
