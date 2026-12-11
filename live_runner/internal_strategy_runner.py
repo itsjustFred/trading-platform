@@ -128,7 +128,8 @@ import asyncio
 import contextlib
 import hashlib
 import math
-from collections.abc import AsyncIterator, Awaitable, Callable, Iterable, Mapping
+import time
+from collections.abc import AsyncIterator, Awaitable, Callable, Collection, Iterable, Mapping
 from dataclasses import dataclass
 from datetime import datetime, timezone
 from pathlib import Path
@@ -160,6 +161,7 @@ from live_runner.ledger.store import (
     list_live_deployment_open_position_lots,
     list_live_deployment_pending_entry_orders,
     list_live_deployment_unfilled_entry_order_refs,
+    list_live_deployment_unfilled_entry_orders,
 )
 from live_runner.pending_entries import (
     PENDING_ENTRY_BAR_OPEN_KEY,
@@ -189,6 +191,7 @@ from runner.engine_pkg.trading_engine import TRADE_ENGINE_MAX_POSITIONS, TradeEn
 from runner.engines.base import resolve_strategy_parameters
 from runner.run_request import EngineRunRequest, build_backtest_config
 from shared import venue_calendar
+from shared.alpaca_symbols import crypto_pair_key
 from shared.constants import normalize_symbols, normalize_timeframe
 from shared.db.core import DATA_DIR
 from shared.logging import get_logger
@@ -444,6 +447,93 @@ async def _multi_lot_cap_refusal(
                 "exits still evaluated."
             )
     return None
+
+
+#: Report bucket for chronic per-pass conditions: one report per window.
+_CHRONIC_REPORT_BUCKET_SECONDS = 900
+
+#: Bound on the order-placement lock wait of the optional #593 narrowing:
+#: it must give way to submissions rather than queue for the full
+#: ``ACCOUNT_ORDER_LOCK_TIMEOUT_SECONDS``; a timeout keeps the symbol held.
+_DEAD_ENTRY_ATTRIBUTION_LOCK_TIMEOUT_SECONDS = 5.0
+#: Back-off after a #593 attribution that left a candidate symbol held or
+#: failed: the whole-book read holds the account lock, and what keeps a
+#: symbol held (this deployment's own unbooked fill, an unattributable
+#: position, a broken order-list read) does not clear within a 15 s tick.
+#: Four runner ticks: a sibling's position still frees the entry within a
+#: minute once it is proven foreign.
+_DEAD_ENTRY_ATTRIBUTION_RETRY_SECONDS = 60.0
+
+
+#: The #593 back-off clock. Patched in tests instead of ``time.monotonic``,
+#: which the event loop (and the lock's bounded wait) also reads.
+_monotonic = time.monotonic
+
+
+def _dead_entry_candidates(
+    unfilled: Iterable[Any],
+    working: set[str],
+    held: set[str],
+) -> tuple[frozenset[str], set[str]]:
+    """The #593 owned set and candidate symbols from the unfilled entries.
+
+    Owned: EVERY non-working unfilled entry - also one with no broker order
+    id (an outcome-unknown submission the broker accepted under
+    ``clientOrderId = signal.id``) or a differently spelled symbol: its own
+    fill must classify as owned, never as a foreign position that frees a
+    candidate. Candidates: held symbols carrying a dead entry with a broker
+    order id - the only entries the ledger counts through the held check
+    (``list_live_deployment_open_entry_counts_by_symbol``). Symbols compare
+    through ``crypto_pair_key`` (a ledger ``BTC/USD`` is the broker's
+    ``BTCUSD``, as in that read); candidates keep ``held``'s spelling.
+    """
+    dead = [order for order in unfilled if not working.intersection(order.refs)]
+    dead_keys = {
+        crypto_pair_key(order.symbol)
+        for order in dead
+        if any(ref != order.signal_id for ref in order.refs)
+    }
+    candidates = {symbol for symbol in held if crypto_pair_key(symbol) in dead_keys}
+    return frozenset(order.signal_id for order in dead), candidates
+
+
+def _symbols_without_proven_foreign(
+    held: set[str],
+    candidates: set[str],
+    positions: Any,
+    foreign: frozenset[int],
+) -> set[str] | None:
+    """``held`` minus the ``candidates`` whose every row is in ``foreign`` (#593).
+
+    ``None`` when the position read is unusable (not a list, a non-dict
+    row): the caller keeps ``held``. A row whose ``position_id`` is not an
+    int in ``foreign`` (missing, ``bool``, unclassified) keeps its symbol.
+    Rows and ``held`` compare through ``crypto_pair_key``.
+    """
+    if not isinstance(positions, list):
+        return None
+    proven: set[str] = set()
+    unproven: set[str] = set()
+    for row in positions:
+        if not isinstance(row, dict):
+            return None
+        symbol = crypto_pair_key(row.get("symbol"))
+        position_id = row.get("position_id")
+        if (
+            isinstance(position_id, int)
+            and not isinstance(position_id, bool)
+            and position_id in foreign
+        ):
+            proven.add(symbol)
+        else:
+            unproven.add(symbol)
+    return {
+        symbol
+        for symbol in held
+        if symbol not in candidates
+        or crypto_pair_key(symbol) not in proven
+        or crypto_pair_key(symbol) in unproven
+    }
 
 
 async def _adapter_account_type(adapter: BaseLiveAdapter) -> str | None:
@@ -714,6 +804,13 @@ class InternalStrategyRunner:
         self._calendars: dict[tuple[str, str], venue_calendar.VenueCalendar | None] = {}
         # Throttled one-shot logs: (key, category) already reported.
         self._reported: set[tuple[str, str]] = set()
+        # #593: per deployment, the account and dead-entry set a resolution
+        # ran for and the position ids it proved foreign (openers never
+        # change; ids are only unique within one account).
+        self._proven_foreign_positions: dict[
+            str, tuple[str, frozenset[str], frozenset[int]]
+        ] = {}
+        self._dead_entry_attribution_retry_at: dict[str, float] = {}
         # Grace before a proven lot/position mismatch may write its durable
         # flag (#422): entries stay blocked from the first observation, the
         # flag waits out the passes-and-seconds window so a broker close
@@ -1910,7 +2007,8 @@ class InternalStrategyRunner:
         working list does not cover. ``None`` fails closed — the caller
         disables entries rather than guess — and is reported once per
         deployment. Over-counts when another deployment holds the symbol:
-        that only blocks entries.
+        that only blocks entries, and on a proven-hedged account
+        :meth:`_drop_proven_foreign_symbols` removes the over-count (#593).
         """
         deployment_id = str(deployment.id)
         try:
@@ -1954,7 +2052,9 @@ class InternalStrategyRunner:
         # One bucket per pass, computed before the loop: a clock crossing
         # the 900s boundary mid-loop must not split the report keys and
         # warn twice for one chronic row (pre-mortem on #601).
-        qty_report_bucket = int(datetime.now(timezone.utc).timestamp() // 900)
+        qty_report_bucket = int(
+            datetime.now(timezone.utc).timestamp() // _CHRONIC_REPORT_BUCKET_SECONDS
+        )
         for position in positions:
             if not isinstance(position, dict):
                 self._report_once(
@@ -2017,6 +2117,158 @@ class InternalStrategyRunner:
             ):
                 held.add(symbol)
         return held
+
+    def _cached_proven_foreign(
+        self, deployment_id: str, account_id: str
+    ) -> tuple[frozenset[str], frozenset[int]]:
+        """The #593 cached ``(dead_ids, foreign)`` for this deployment.
+
+        Position ids are per-account sequences: a deployment re-pointed to
+        another account must not reuse the old account's proof, so an entry
+        cached for a different account reads as empty.
+        """
+        cached = self._proven_foreign_positions.get(deployment_id)
+        if cached is None or cached[0] != account_id:
+            return frozenset(), frozenset()
+        return cached[1], cached[2]
+
+    async def _drop_proven_foreign_symbols(
+        self,
+        adapter: BaseLiveAdapter,
+        deployment: LiveDeploymentConfig,
+        held: set[str],
+        working_ids: Collection[str],
+    ) -> set[str]:
+        """Drop held symbols whose every position is proven another's (#593).
+
+        ``_broker_held_symbols`` counts per symbol, so on a hedged account a
+        sibling deployment's position makes this deployment's dead unfilled
+        entry look filled-but-unbooked and blocks its entries for as long as
+        the sibling holds. On a proven-hedged book each entry is its own
+        position, so ``resolve_owned_positions`` - the exclusive-opener rule
+        the scoped STOPPED sweep and the deployment cap use - can tell the
+        dead entries' own positions from foreign ones.
+
+        Only the symbols this can change are looked at: held symbols that
+        carry a dead entry with a broker order id (the only entries the
+        ledger's held check counts). The owned set handed to the resolver is
+        every non-working unfilled entry. A symbol is dropped only when every
+        one of its position rows carries an id classified foreign. Anything
+        less - not a proven-hedged account, no attribution capability, an
+        unresolved position on that symbol, a row with no id, a position the
+        resolution never saw, a failed ledger/lock/broker read - keeps the
+        symbol held:
+        the symbol-level over-count only blocks entries, the fail-closed
+        side. A held symbol with no row in this read is kept too.
+
+        Cost: ``resolve_owned_positions`` reads every open position's order
+        list and rewrites the adapter's position maps, so it runs under the
+        account's order-placement lock (the adapter contract; ``run_once``
+        does not hold it here). This narrowing is optional, so the lock is
+        taken with a short timeout and gives way to submissions. A position's
+        opener never changes, so a position proven foreign for a dead set
+        stays foreign for any subset of it: those ids are cached per
+        deployment and a pass whose candidate rows are all cached skips the
+        broker attribution - a stale dead entry next to a sibling's
+        long-held position then costs one position read per tick, not a
+        whole-book attribution. An attribution that leaves a candidate held
+        is not retried for ``_DEAD_ENTRY_ATTRIBUTION_RETRY_SECONDS``.
+
+        The resolution is relative to the DEAD entries only: this
+        deployment's own booked positions classify as ``foreign`` here. The
+        result must not be reused to count or close positions.
+        """
+        if not adapter_implements(adapter, BaseLiveAdapter.resolve_owned_positions):
+            return held
+        if (await _adapter_account_type(adapter)) != "hedged":
+            return held
+        deployment_id = str(deployment.id)
+        account_id = str(deployment.account_id)
+        working = {str(order_id) for order_id in working_ids}
+        bucket = int(
+            datetime.now(timezone.utc).timestamp() // _CHRONIC_REPORT_BUCKET_SECONDS
+        )
+        try:
+            dead_ids, dead_symbols = _dead_entry_candidates(
+                await asyncio.to_thread(
+                    list_live_deployment_unfilled_entry_orders, deployment_id
+                ),
+                working,
+                held,
+            )
+            if not dead_symbols:
+                return held
+            cached_ids, cached_foreign = self._cached_proven_foreign(
+                deployment_id, account_id
+            )
+            # Every broker read here rewrites the adapter's position maps, so
+            # all of them run inside the account lock (adapter contract).
+            async with account_order_placement(
+                account_id, timeout=_DEAD_ENTRY_ATTRIBUTION_LOCK_TIMEOUT_SECONDS
+            ):
+                positions = await adapter.get_positions()
+                # The cache holds only for a subset of the dead set it was
+                # proven for: a new dead entry may be the opener of a
+                # "cached foreign" position's sibling, so it re-attributes.
+                narrowed = _symbols_without_proven_foreign(
+                    held,
+                    dead_symbols,
+                    positions,
+                    cached_foreign if dead_ids <= cached_ids else frozenset(),
+                )
+                if narrowed is not None and not narrowed & dead_symbols:
+                    return narrowed
+                retry_at = self._dead_entry_attribution_retry_at.get(
+                    deployment_id, 0.0
+                )
+                if _monotonic() < retry_at:
+                    return held if narrowed is None else narrowed
+                # ``owned_entry_signal_ids`` is the DEAD subset on purpose:
+                # this deployment's booked positions classify as foreign.
+                resolution = await adapter.resolve_owned_positions(dead_ids)
+                positions = await adapter.get_positions()
+        except Exception as exc:  # except-kind: money-decision
+            if not isinstance(exc, AccountOrderLockTimeoutError):
+                # A broken broker or ledger read does not heal within a
+                # tick; do not re-run a whole-book read under the lock. A
+                # busy lock is not broken: the next tick may try again.
+                self._back_off_dead_entry_attribution(deployment_id)
+            self._report_once(
+                deployment_id,
+                f"dead_entry_attribution:{bucket}",
+                "Dead unfilled entries could not be attributed to broker "
+                "positions on this hedged account; their held symbols keep "
+                "blocking re-entry this pass",
+                level="warning",
+                deployment_id=deployment_id,
+                error=str(exc),
+            )
+            return held
+        # ``foreign`` is positive per-position proof: it holds whether or not
+        # OTHER positions resolved. An unresolved position is never in it,
+        # so its symbol stays held while an all-foreign candidate is freed.
+        foreign = frozenset(resolution.foreign_position_ids)
+        self._proven_foreign_positions[deployment_id] = (
+            account_id,
+            dead_ids,
+            foreign,
+        )
+        narrowed = _symbols_without_proven_foreign(
+            held, dead_symbols, positions, foreign
+        )
+        if narrowed is None or narrowed & dead_symbols:
+            # Not every candidate was proven foreign: the book may hold this
+            # deployment's own unbooked fill or an unattributable position.
+            # Re-attributing the whole book every tick would not change that
+            # sooner, so back off.
+            self._back_off_dead_entry_attribution(deployment_id)
+        return held if narrowed is None else narrowed
+
+    def _back_off_dead_entry_attribution(self, deployment_id: str) -> None:
+        """Skip the #593 whole-book attribution for the retry window."""
+        self._dead_entry_attribution_retry_at[deployment_id] = (
+            _monotonic() + _DEAD_ENTRY_ATTRIBUTION_RETRY_SECONDS
+        )
 
     async def _lot_position_map_blocks_entries(
         self,
@@ -3403,6 +3655,10 @@ class InternalStrategyRunner:
                             )
                             if held is None:
                                 max_open_per_symbol = 0
+                            elif held:
+                                held_symbols = await self._drop_proven_foreign_symbols(
+                                    adapter, deployment, held, working_ids
+                                )
                             else:
                                 held_symbols = held
                 if max_open_per_symbol > 0:
