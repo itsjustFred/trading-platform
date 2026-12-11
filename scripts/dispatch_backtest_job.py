@@ -160,7 +160,9 @@ def _dispatch(
     ]
     # The runner input is only sent when the operator asked for an
     # override — an absent input lets the workflow fall back to
-    # vars.BACKTEST_RUNNER || 'ubuntu-latest'.
+    # vars.BACKTEST_RUNNER || 'ubuntu-latest'. `None` is that "unset"
+    # sentinel; "" is a (rejected) value, so argparse must keep
+    # `default=None` and a wrapper must pass None, never "".
     if runner is not None:
         _check_runner_label(runner)
         args += ["-f", f"runner={runner}"]

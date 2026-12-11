@@ -216,9 +216,13 @@ def test_backtest_job_runner_override_matches_platform_pattern() -> None:
     assert runner_input["description"] == platform_runner["description"]
     assert runner_input.get("default") == platform_runner.get("default") == ""
 
-    assert str(job["jobs"]["run"]["runs-on"]) == (
-        "${{ inputs.runner || vars.BACKTEST_RUNNER || 'ubuntu-latest' }}"
-    )
+    resolved_runner = "${{ inputs.runner || vars.BACKTEST_RUNNER || 'ubuntu-latest' }}"
+    assert str(job["jobs"]["run"]["runs-on"]) == resolved_runner
+    # The comment above and the docs both claim the same resolution chain as
+    # backtest-platform.yml; only the expression string holds that claim —
+    # pinning the input block alone stays green if the platform workflow's
+    # own runs-on drifts.
+    assert str(platform["jobs"]["platform"]["runs-on"]) == resolved_runner
 
     for job_def in job["jobs"].values():
         for step in job_def.get("steps") or []:
