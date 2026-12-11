@@ -87,10 +87,14 @@ def _store_raw_commission(engine, value) -> None:
         session.commit()
 
 
-def _read_commissions() -> tuple[object, object]:
+def _read_commissions() -> tuple[tuple[object, object], tuple[object, object]]:
+    """``(commission, commission_corrupt)`` from both reader families."""
     (signal_row,) = list_live_signal_executions_for_deployments([DEPLOYMENT])
     (backfill_row,) = list_live_executions_for_broker_orders(ACCOUNT, [BROKER_ORDER])
-    return signal_row["commission"], backfill_row["commission"]
+    return (
+        (signal_row["commission"], signal_row["commission_corrupt"]),
+        (backfill_row["commission"], backfill_row["commission_corrupt"]),
+    )
 
 
 @pytest.mark.parametrize(
@@ -103,12 +107,14 @@ def _read_commissions() -> tuple[object, object]:
 def test_corrupt_stored_commission_reads_as_unknown(db, corrupt):
     _store_raw_commission(db, corrupt)
 
-    assert _read_commissions() == (None, None)
+    # Unknown, and flagged so consumers can tell corrupt data from a fee the
+    # broker has not reported yet.
+    assert _read_commissions() == ((None, True), (None, True))
 
 
 def test_known_zero_and_null_commissions_stay_distinct(db):
-    assert _read_commissions() == (0.0, 0.0)
+    assert _read_commissions() == ((0.0, False), (0.0, False))
 
     _store_raw_commission(db, None)
 
-    assert _read_commissions() == (None, None)
+    assert _read_commissions() == ((None, False), (None, False))

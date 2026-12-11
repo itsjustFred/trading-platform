@@ -829,7 +829,7 @@ def _commission_backfill_row(execution: LiveExecutionModel, signal: LiveSignalMo
         "action": str(signal.action or "").strip().lower(),
         "actual_price": float(execution.actual_price or 0.0),
         "filled_qty": float(execution.filled_qty or 0.0),
-        "commission": _optional_commission(execution),
+        **_commission_fields(execution),
         "timestamp": timestamp,
         "broker_order_id": str(execution.broker_order_id or ""),
     }
@@ -3886,7 +3886,7 @@ def _live_signal_deployment_execution_fields(
             float(execution.filled_qty or 0.0) if execution is not None else None
         ),
         # NULL stays None: an unknown fee is not a zero fee (#124).
-        "commission": _optional_commission(execution),
+        **_commission_fields(execution),
         "broker_order_id": (
             str(execution.broker_order_id or "") if execution is not None else None
         ),
@@ -4039,18 +4039,24 @@ def _optional_execution_price(execution: LiveExecutionModel | None) -> float | N
     return float(execution.actual_price)
 
 
-def _optional_commission(execution: LiveExecutionModel | None) -> float | None:
-    """A row's commission, keeping NULL ("not known yet", #124) distinct from a known 0.0.
+def _commission_fields(execution: LiveExecutionModel | None) -> dict[str, Any]:
+    """A row's ``commission`` and ``commission_corrupt`` read fields (#124, #646).
 
-    A stored value that is not a finite non-negative number reads as ``None``
-    (`shared/money.py::known_commission`, the viewer's rule too).
+    ``commission`` keeps NULL ("not known yet", #124) distinct from a known
+    0.0. A stored value that is not a finite non-negative number - the write
+    guard would refuse it, so it is corrupt - reads as ``None`` too, via
+    `shared/money.py::known_commission` (the viewer's rule), instead of
+    raising or being published as a fee. ``commission_corrupt`` marks that
+    case, so a consumer can tell corrupt data from a fee the broker has not
+    reported: the viewer counts it, and the commission back-fill refuses the
+    order rather than trying to price around it.
     """
-    if execution is None:
-        return None
-    # The write guard refuses anything but a finite non-negative number, so a
-    # stored value that fails the same rule is corrupt: read it as unknown
-    # rather than raising or publishing it (#646).
-    return known_commission(execution.commission)
+    raw = None if execution is None else execution.commission
+    commission = known_commission(raw)
+    return {
+        "commission": commission,
+        "commission_corrupt": raw is not None and commission is None,
+    }
 
 
 def _usable_quote_price(value: Any) -> float | None:
@@ -4191,7 +4197,7 @@ def _serialize_live_signal_execution_rows(rows: Iterable[Any]) -> list[dict[str,
                     else None
                 ),
                 "order_type": execution.order_type,
-                "commission": _optional_commission(execution),
+                **_commission_fields(execution),
                 "signal_timestamp": signal.timestamp,
                 "execution_timestamp": execution.timestamp,
                 "producer_at": signal.producer_at,
