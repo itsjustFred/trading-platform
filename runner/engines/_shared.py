@@ -541,7 +541,8 @@ def replay_shared_equity(
     # Exit events ordered by exit time release exposure AND credit realized
     # PnL back. Processed lazily: before each entry, release every trade
     # whose last exit time is before this entry time, or equal to it unless
-    # that exit is booked after the bar's observation (see below). PnL is credited
+    # that exit is booked after the bar's observation (see below) or closes a
+    # trade that also opened at this stamp (#659, below). PnL is credited
     # exactly at exit time (not when the entry is processed), so simultaneous
     # entries all size from the same pre-exit equity.
     # Exits an engine books AFTER its end-of-bar observation — the
@@ -575,23 +576,50 @@ def replay_shared_equity(
     )
     kept: list[Trade] = []
 
+    # #659: a same-stamp round trip (entry and last exit at one stamp, e.g.
+    # a fill-bar stop) reaches the release cursor before its own entry is
+    # booked - releasing it then would miss its ledger/PnL pops for good.
+    # It is deferred instead and released once a STRICTLY later entry (or
+    # the final flush) arrives: every entry at that stamp filled at the
+    # bar's open, before the round trip realized anything, so they all
+    # size from the pre-round-trip equity whatever their id order.
+    processed: set[int] = set()
+    deferred: list[Trade] = []
+
+    def _release(candidate: Trade) -> None:
+        nonlocal open_notional, open_risk, shared
+        booked = open_ledger.pop(candidate.id, None)
+        if booked is not None:
+            open_notional -= booked[0]
+            open_risk -= booked[1]
+        shared += pending_pnl.pop(candidate.id, 0.0)
+
     def _release_through(cutoff: str) -> None:
-        nonlocal released_idx, open_notional, open_risk, shared
+        nonlocal released_idx
+        waiting: list[Trade] = []
+        for candidate in deferred:
+            # Invariant: a deferred trade's exit stamp equals its entry stamp,
+            # so a strictly later cutoff means its entry was processed.
+            if _release_key(candidate)[0] < cutoff:
+                _release(candidate)
+            else:
+                waiting.append(candidate)
+        deferred[:] = waiting
         while released_idx < len(by_exit):
             candidate = by_exit[released_idx]
             exit_key, late, _ = _release_key(candidate)
             if exit_key > cutoff or (late and exit_key == cutoff):
                 break
-            booked = open_ledger.pop(candidate.id, None)
-            if booked is not None:
-                open_notional -= booked[0]
-                open_risk -= booked[1]
-            shared += pending_pnl.pop(candidate.id, 0.0)
             released_idx += 1
+            if id(candidate) not in processed:
+                deferred.append(candidate)
+                continue
+            _release(candidate)
 
     for trade in ordered:
         entry_key = str(trade.entry_time)
         _release_through(entry_key)
+        processed.add(id(trade))
         basis = _trade_equity_basis(trade, initial_capital)
         orig_qty = float(trade.quantity or 0.0)
         proportional = bool((trade.meta or {}).get("equity_proportional_sizing", True))

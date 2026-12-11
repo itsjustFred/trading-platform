@@ -186,7 +186,8 @@ from live_runner.symbol_class import classify_symbol
 from risk.models import TradeSignal
 from runner.engine_pkg.orders import OrderType
 from runner.engine_pkg.trading_engine import TRADE_ENGINE_MAX_POSITIONS, TradeEngine
-from runner.engines.base import BacktestConfig, resolve_strategy_parameters
+from runner.engines.base import resolve_strategy_parameters
+from runner.run_request import EngineRunRequest, build_backtest_config
 from shared import venue_calendar
 from shared.constants import normalize_symbols, normalize_timeframe
 from shared.db.core import DATA_DIR
@@ -827,15 +828,20 @@ class InternalStrategyRunner:
             if not callable(generate_signals):
                 raise ValueError("strategy module does not define generate_signals")
             parameters = resolve_strategy_parameters(path, None)
-            config = BacktestConfig(
-                strategy_name=deployment.strategy_name,
-                symbols=[str(deployment.symbols[0] if deployment.symbols else "")],
-                timeframe=timeframe,
-                start_date="1970-01-01",
-                end_date="2100-01-01",
-                parameters=parameters,
-            )
             engine_symbol = str(deployment.symbols[0] if deployment.symbols else "")
+            # #556: the bundle's engine config comes from the same shared
+            # request->config builder every backtest entry point uses —
+            # field-identical to the previous inline BacktestConfig.
+            config = build_backtest_config(
+                EngineRunRequest(
+                    strategy_name=deployment.strategy_name,
+                    symbols=(engine_symbol,),
+                    timeframe=timeframe,
+                    start_date="1970-01-01",
+                    end_date="2100-01-01",
+                    parameters=parameters,
+                )
+            )
             engine = TradeEngine(
                 config,
                 symbol=engine_symbol,

@@ -2322,6 +2322,7 @@ def _isolate_loss_breaker_state():
     # change a later test's behaviour.
     loss_breaker._PNL_UNMEASURABLE_ALERTED.clear()
     loss_breaker._PIP_VALUE_CACHE.clear()
+    loss_breaker._UNUSABLE_QUOTE_SINCE.clear()
     yield
 
 
