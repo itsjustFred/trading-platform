@@ -390,4 +390,6 @@ def test_nyse_holidays_equal_the_old_table_plus_special_closures(year):
         for day in market_calendar.SPECIAL_CLOSURES
         if day.year == year
     }
-    assert nyse_holidays(year) == _reference_nyse_holidays(year) | special
+    assert {day.isoformat() for day in nyse_holidays(year)} == (
+        _reference_nyse_holidays(year) | special
+    )

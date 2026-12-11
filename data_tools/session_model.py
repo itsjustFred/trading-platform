@@ -23,6 +23,12 @@ The trading-minute helpers below keep the downloader's session-grid semantics:
 a session window is ``(start_minutes, end_minutes)`` on each timestamp's own
 day and does not wrap midnight. Overnight sessions that cross midnight are a
 validator-side policy and are represented there as ``end_minutes > 1440``.
+Clocks are minutes after midnight in the timezone of the timestamps a helper
+is called with (the grid walks each timestamp's normalized day); matching a
+configured clock's timezone to the data's stamp timezone is the caller's job.
+The helpers also do not check a window's width against a timeframe step -
+where that gate matters, as in the segment-coverage check, the caller owns
+the policy.
 """
 
 from __future__ import annotations
@@ -118,17 +124,17 @@ def _valid(window: SessionWindow) -> SessionWindowResolution:
 
 
 @lru_cache(maxsize=None)
-def nyse_holidays(year: int) -> frozenset[str]:
-    """ISO dates of the NYSE closures in ``year``.
+def nyse_holidays(year: int) -> frozenset[dt.date]:
+    """Dates of the NYSE closures in ``year``.
 
     Delegates to :mod:`shared.market_calendar`, the single holiday model in this
     repo, so the coverage gate, the validator and the walk-forward runner cannot
-    disagree about which days were closed.
+    disagree about which days were closed. Returns ``dt.date`` values - the same
+    convention the trading-minute helpers take for their ``holidays`` argument;
+    config-facing holiday lists that work in ISO strings format these with
+    ``isoformat()``.
     """
-    return frozenset(
-        day.isoformat()
-        for day in market_calendar.holidays(dt.date(year, 1, 1), dt.date(year, 12, 31))
-    )
+    return frozenset(market_calendar.holidays(dt.date(year, 1, 1), dt.date(year, 12, 31)))
 
 
 def parse_session_clock(value: object) -> int | None:
@@ -484,17 +490,18 @@ def _require_day_grid_window(session_window: SessionWindow) -> None:
 
     The trading-minute helpers below walk one calendar day at a time and add
     ``end_minutes`` to that day's midnight. A window with ``end_minutes > 1440``
-    (the validator's overnight representation) or ``end <= start`` would spill
-    into the wrong part of the day and silently inflate session minutes and
-    expected bars (PR #670 pre-mortem), so the two conventions must not meet
-    here even though the resolvers never produce such a window.
+    — which :func:`resolve_session_window` legitimately produces for overnight
+    sessions on the validator side — or ``end <= start`` would spill into the
+    wrong part of the day and silently inflate session minutes and expected
+    bars (PR #670 pre-mortem), so the two conventions must not meet here.
     """
     start_minutes, end_minutes = session_window
-    assert 0 <= start_minutes < end_minutes <= 1440, (
-        f"session window {session_window!r} is not a same-day day-grid window "
-        "(0 <= start < end <= 1440); validator-side overnight windows "
-        "(end > 1440) must not reach the downloader grid math"
-    )
+    if not 0 <= start_minutes < end_minutes <= 1440:
+        raise ValueError(
+            f"session window {session_window!r} is not a same-day day-grid "
+            "window (0 <= start < end <= 1440); validator-side overnight "
+            "windows (end > 1440) must not reach the downloader grid math"
+        )
 
 
 def session_trading_minutes_between(

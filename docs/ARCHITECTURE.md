@@ -26,7 +26,7 @@ Map of the top-level packages. Detail lives in the linked docs; decisions in
   Largest and most depended-on package.
 - `data_tools/` — OHLCV data: `catalog_builder.py`, `validate.py`,
   `resample.py`, `auto_download.py`, `dolthub_manager.py`,
-  `downloaders/`. Layout: `docs/DATA_SOURCES.md`.
+  `session_model.py`, `downloaders/`. Layout: `docs/DATA_SOURCES.md`.
 - `risk/` — position sizing and risk gating (`engine.py`, `live.py`,
   `models.py`, `config.py`) shared by backtest and live paths.
 - `live_runner/` — live trading: `daemon.py`, the shutdown/supervision

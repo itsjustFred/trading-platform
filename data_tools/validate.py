@@ -153,7 +153,7 @@ def _holiday_dates(
                 dates.add(pd.Timestamp(parsed).date().isoformat())
     if include_nyse:
         for year in range(start_year - 1, end_year + 2):
-            dates |= session_model.nyse_holidays(year)
+            dates |= {day.isoformat() for day in session_model.nyse_holidays(year)}
     return dates
 
 

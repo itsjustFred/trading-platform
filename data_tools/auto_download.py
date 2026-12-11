@@ -111,7 +111,7 @@ US_EQUITY_CALENDAR_SOURCES = frozenset(
 def is_us_equity_holiday(value: object) -> bool:
     day = pd.Timestamp(value).date()
     return any(
-        day.isoformat() in session_model.nyse_holidays(adjacent_year)
+        day in session_model.nyse_holidays(adjacent_year)
         for adjacent_year in (day.year - 1, day.year, day.year + 1)
     )
 
@@ -922,9 +922,9 @@ def _expected_us_equity_holidays(
     values: set[date] = set()
     for year in range(start_ts.year - 1, end_ts.year + 2):
         values.update(
-            pd.Timestamp(value).date()
-            for value in session_model.nyse_holidays(year)
-            if start_ts.date() <= pd.Timestamp(value).date() <= end_ts.date()
+            day
+            for day in session_model.nyse_holidays(year)
+            if start_ts.date() <= day <= end_ts.date()
         )
     return frozenset(values)
 

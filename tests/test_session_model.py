@@ -118,8 +118,10 @@ class TestExplicitSessionWindow:
 
     def test_mapping_alias_precedence_differs_between_the_two_policies(self) -> None:
         # The two tools historically resolved mapping aliases in different
-        # orders; the shared module keeps both so one config cannot silently
-        # mean different windows to the validator and the downloader.
+        # orders; the shared module keeps both, deliberately. A mapping that
+        # carries more than one start (or end) alias therefore resolves to
+        # different windows on the two sides - this test pins that divergence
+        # so any change to either order is a deliberate, visible decision.
         start_aliases = {"open": "10:00", "session_start": "09:30", "end": "16:00"}
         end_aliases = {"start": "09:30", "close": "15:00", "session_end": "17:00"}
 
@@ -365,8 +367,8 @@ class TestSharedSessionModel:
 
     def test_nyse_holidays_delegate_to_market_calendar(self) -> None:
         holidays = session_model.nyse_holidays(2024)
-        assert "2024-07-04" in holidays
-        assert "2024-07-06" not in holidays
+        assert date(2024, 7, 4) in holidays
+        assert date(2024, 7, 6) not in holidays
 
 
 class TestDownloaderDayGridInvariant:
@@ -393,9 +395,9 @@ class TestDownloaderDayGridInvariant:
         start = _ts("2024-01-09T20:00:00Z")
         end = _ts("2024-01-10T02:00:00Z")
 
-        with pytest.raises(AssertionError, match="day-grid"):
+        with pytest.raises(ValueError, match="day-grid"):
             session_model.session_trading_minutes_between(start, end, window)
-        with pytest.raises(AssertionError, match="day-grid"):
+        with pytest.raises(ValueError, match="day-grid"):
             session_model.expected_trading_bars(start, end, 60.0, window)
 
     def test_full_day_window_remains_accepted(self) -> None:
