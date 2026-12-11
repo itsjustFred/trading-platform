@@ -81,12 +81,13 @@ _RUN_APPEAR_INTERVAL = 3.0
 
 _SAFE_NAME_RE = re.compile(r"[^A-Za-z0-9_.-]+")
 
-#: The files ``run_job`` writes into each job directory, in write order.
-#: Every result directory must carry ALL of them: ``run_job`` writes
-#: ``trades.parquet``/``stats.json`` first and ``result.json`` before
-#: ``job.json``, so a run killed mid-write leaves a partial directory —
-#: and a directory carrying only the two markers but no data outputs is
-#: just as incomplete (#604).
+#: The four files ``run_job`` writes into each job directory. Verification
+#: requires exactly this SET of names — the write order carries no weight
+#: here. (Today ``run_job`` writes ``trades.parquet``/``stats.json`` first
+#: and ``result.json`` before ``job.json``, so a run killed mid-write
+#: leaves a partial directory — and a directory carrying only the two
+#: markers but no data outputs is just as incomplete (#604). A later
+#: change of that order invalidates only this rationale, not the check.)
 _JOB_JSON_NAME = "job.json"
 _RESULT_JSON_NAME = "result.json"
 _JOB_OUTPUT_NAMES = (
