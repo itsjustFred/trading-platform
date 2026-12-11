@@ -1818,6 +1818,10 @@ def test_db_and_artifact_loads_agree_on_optimizer_runtime_config(
         )
         == expected
     )
+    # The agreement above is vacuous if the runtime config dropped the field
+    # for BOTH loads — pin the values the optimizer must actually see.
+    assert expected["signal_exit_fill"] == "next_open"
+    assert expected["rules"]["lot_sizing"]["mode"] == "fixed"
 
 
 def test_load_base_backtest_raises_on_corrupt_row_despite_valid_artifact(
@@ -1896,3 +1900,34 @@ def test_load_base_backtest_falls_back_to_artifact_without_row(
     loaded = optimizer_module._load_base_backtest("artifact-only-base")
 
     assert loaded.meta.id == "artifact-only-base"
+
+
+def test_load_base_backtest_prefers_db_row_over_artifact(
+    monkeypatch, tmp_path: Path
+):
+    """When a row AND an artifact exist, the SQLite row is served — DB-first
+    is the #655 contract, so overwriting only the artifact must not change
+    what the optimizer optimizes against."""
+    backtests_dir = tmp_path / "backtests"
+    backtests_dir.mkdir()
+    row_result = _base_backtest_result("precedence-base", parameters={"window": 10})
+    backtest_store.save(row_result, backtests_dir=backtests_dir)
+    # Overwrite ONLY the artifact file with a divergent copy — the row keeps
+    # the snapshot the store of record holds.
+    artifact_copy = _base_backtest_result("precedence-base", parameters={"window": 99})
+    artifact_copy.save(backtests_dir / "precedence-base.trades.json")
+    monkeypatch.setattr(optimizer_module, "BACKTESTS_DIR", backtests_dir)
+
+    loaded = optimizer_module._load_base_backtest("precedence-base")
+
+    assert loaded.meta.parameters == {"window": 10}
+
+
+def test_runtime_config_rejects_blank_signal_exit_fill():
+    """A recorded-but-blank ``signal_exit_fill`` is corrupt: the shared
+    builder would silently resolve it to the engine default, changing every
+    trial's exit fills vs. the base. It must be refused, not defaulted."""
+    result = _base_backtest_result("blank-fill-base", signal_exit_fill="")
+
+    with pytest.raises(ValueError, match="signal_exit_fill"):
+        optimizer_module._runtime_config_from_base_result(result)
