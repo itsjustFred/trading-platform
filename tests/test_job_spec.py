@@ -280,6 +280,17 @@ def test_expand_mode_multi_symbol_allows_fixed_risk_caps(store):
         {"fees": {"rate": True}},
         {"slippage": "none", "slippage_bps": 5.0},
         {"slippage": "auto", "slippage_bps": 5.0},
+        {"slippage_bps": -1.0},
+        # The engine refuses these at run time; the spec must refuse them
+        # up front (#635 exposes the fields on the viewer request).
+        {"slippage": "none", "slippage_default_bps": 5.0},
+        {"slippage": "zero", "slippage_default_bps": 5.0},
+        {"slippage": "bps", "slippage_bps": 5.0, "slippage_default_bps": 2.0},
+        {"slippage_bps": 5.0, "slippage_default_bps": 2.0},
+        {"slippage_default_bps": -1.0},
+        # ``slippage: "bps"`` without ``slippage_bps`` has no bps to fix ---
+        # the engine silently falls back to DEFAULT_SLIPPAGE_BPS instead.
+        {"slippage": "bps"},
         {"signal_exit_fill": "market"},
         {"signal_exit_fill": "open"},  # removed lookahead mode (#153)
         {"rules": "refuse"},

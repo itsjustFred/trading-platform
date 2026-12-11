@@ -241,6 +241,44 @@ class ViewerJobSpecRequest:
     max_leverage: float | None
     modeling_resolution: str
     parameters: dict[str, Any]
+    #: #635 explicit cost declarations, named and shaped exactly like the
+    #: ``JobSpec`` fields of the same name (no second cost model). ``None``
+    #: = not declared: the emitted spec and the legacy command are then
+    #: byte-identical to what they were before these fields existed.
+    fees: str | dict[str, Any] | None = None
+    slippage: str | None = None
+    slippage_bps: float | None = None
+    slippage_default_bps: float | None = None
+
+
+def legacy_cost_parameters(
+    parameters: dict[str, Any] | None,
+    *,
+    fees: Any = None,
+    slippage: str | None = None,
+    slippage_bps: float | None = None,
+    slippage_default_bps: float | None = None,
+) -> dict[str, Any]:
+    """``parameters`` with the explicit cost fields laid in as engine params.
+
+    The legacy ``runner.cli run`` projection of the #635 cost fields: that
+    command has no per-field cost flags in the viewer's argv, it reads the
+    engine cost keys (``fee_rate``, ``slippage_bps`` ...) out of ``--params``.
+    The translation is :func:`runner.job.cost_engine_params` — the same one
+    ``run_job`` applies to the spec's cost fields — so both paths hand the
+    engine the same parameters. A cost already declared in ``parameters`` is
+    refused (``ValueError``), not overridden. With no cost field set the
+    result equals ``parameters`` (a copy).
+    """
+    return _job.merge_cost_params(
+        parameters,
+        _job.cost_engine_params(
+            fees=fees,
+            slippage=slippage,
+            slippage_bps=slippage_bps,
+            slippage_default_bps=slippage_default_bps,
+        ),
+    )
 
 
 def _single_clean_symbol(symbols: list[str]) -> str | None:
@@ -296,6 +334,15 @@ def _spec_payload(
         payload["max_position_exposure_pct"] = request.max_position_pct
     if request.max_leverage is not None:
         payload["max_leverage"] = request.max_leverage
+    # #635: costs map one-to-one onto the spec's own cost fields.
+    if request.fees is not None:
+        payload["fees"] = request.fees
+    if request.slippage is not None:
+        payload["slippage"] = request.slippage
+    if request.slippage_bps is not None:
+        payload["slippage_bps"] = request.slippage_bps
+    if request.slippage_default_bps is not None:
+        payload["slippage_default_bps"] = request.slippage_default_bps
     return payload
 
 

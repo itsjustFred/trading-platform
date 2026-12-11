@@ -5459,6 +5459,63 @@
       "type": "object",
       "title": "Parameters",
       "default": {}
+     },
+     "fees": {
+      "anyOf": [
+       {
+        "type": "string"
+       },
+       {
+        "additionalProperties": true,
+        "type": "object"
+       },
+       {
+        "type": "null"
+       }
+      ],
+      "title": "Fees"
+     },
+     "slippage": {
+      "anyOf": [
+       {
+        "type": "string",
+        "enum": [
+         "none",
+         "zero",
+         "spread",
+         "bps",
+         "auto"
+        ]
+       },
+       {
+        "type": "null"
+       }
+      ],
+      "title": "Slippage"
+     },
+     "slippage_bps": {
+      "anyOf": [
+       {
+        "type": "number",
+        "minimum": 0.0
+       },
+       {
+        "type": "null"
+       }
+      ],
+      "title": "Slippage Bps"
+     },
+     "slippage_default_bps": {
+      "anyOf": [
+       {
+        "type": "number",
+        "minimum": 0.0
+       },
+       {
+        "type": "null"
+       }
+      ],
+      "title": "Slippage Default Bps"
      }
     },
     "type": "object",

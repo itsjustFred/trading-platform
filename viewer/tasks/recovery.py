@@ -116,12 +116,20 @@ class BacktestRecoveryParameters(BaseModel):
     modeling_resolution: str | None = None
     intrabar_resolution: str | None = None
     parameters: dict[str, Any] = PydanticField(default_factory=dict)
+    # #635: the request's explicit cost declarations (same shapes as
+    # ``BacktestRunRequest``, which re-validates them on recovery).
+    fees: str | dict[str, Any] | None = None
+    slippage: str | None = None
+    slippage_bps: float | None = None
+    slippage_default_bps: float | None = None
 
     @field_validator(
         "capital",
         "risk_per_trade_pct",
         "max_position_pct",
         "max_leverage",
+        "slippage_bps",
+        "slippage_default_bps",
         mode="before",
     )
     @classmethod
@@ -348,6 +356,12 @@ def backtest_request_from_recovery_spec(
             else None
         ),
         parameters=dict(parameters or {}),
+        fees=payload.get("fees"),
+        slippage=payload.get("slippage"),
+        slippage_bps=_recovery_require_finite_if_present(payload, "slippage_bps"),
+        slippage_default_bps=_recovery_require_finite_if_present(
+            payload, "slippage_default_bps"
+        ),
     )
 
 
