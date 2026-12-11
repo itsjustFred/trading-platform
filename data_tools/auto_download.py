@@ -1009,11 +1009,12 @@ def has_sufficient_segment_coverage(
                 )
                 if gap_trading_minutes > limit_minutes:
                     return False
-        except ValueError:
+        except session_model.SessionGridWindowError:
             # The shared grid math refuses windows that are not same-day
             # (end <= start or end > 1440). The resolver above cannot produce
             # one today; fail closed instead of aborting the caller's study if
-            # that ever changes (PR #670 pre-mortem).
+            # that ever changes (PR #670 pre-mortem). Catching the dedicated
+            # type keeps an unrelated ValueError visible.
             logger.warning(
                 "Session window %r is not a same-day day-grid window; "
                 "coverage for %s %s %s -> %s is unknown",

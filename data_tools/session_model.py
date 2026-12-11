@@ -53,6 +53,7 @@ __all__ = [
     "SessionWindowReason",
     "SessionWindowResolution",
     "SessionWindowStatus",
+    "SessionGridWindowError",
     "VALIDATOR_END_ALIASES",
     "VALIDATOR_START_ALIASES",
     "expected_trading_bars",
@@ -67,6 +68,15 @@ __all__ = [
 ]
 
 SessionWindow = tuple[int, int]
+
+
+class SessionGridWindowError(ValueError):
+    """A window that is not a same-day day-grid ``(start, end)`` pair.
+
+    Separate from plain :class:`ValueError` so a caller that fails closed on
+    this specific invariant (the downloader's coverage gate) does not swallow
+    an unrelated ``ValueError`` from the arithmetic around it.
+    """
 
 
 class SessionWindowStatus(Enum):
@@ -525,7 +535,7 @@ def _require_day_grid_window(session_window: SessionWindow) -> None:
     """
     start_minutes, end_minutes = session_window
     if not 0 <= start_minutes < end_minutes <= 1440:
-        raise ValueError(
+        raise SessionGridWindowError(
             f"session window {session_window!r} is not a same-day day-grid "
             "window (0 <= start < end <= 1440); validator-side overnight "
             "windows (end > 1440) must not reach the downloader grid math"

@@ -225,6 +225,30 @@ class TestObservedSessionWindow:
 
         assert auto_download._observed_session_window(stamps, 60.0) is None
 
+    def test_the_two_observed_window_algorithms_can_disagree(self) -> None:
+        # The maintainer's option-b decision keeps the two algorithms as
+        # separate functions because they are not provably identical. On a
+        # two-day fixture the median-of-days window is dragged by the
+        # truncated first day, while the edge-aware one recovers the un-cut
+        # edge. This test fails if the two are silently unified (PR #670
+        # pre-mortem).
+        stamps = [
+            *pd.date_range("2024-01-02T11:00", periods=5, freq="1h", tz="UTC"),
+            *pd.date_range("2024-01-03T09:00", periods=7, freq="1h", tz="UTC"),
+        ]
+
+        median = validate._observed_session_window(stamps, "1h")
+        edge = auto_download._observed_session_window(
+            stamps,
+            60.0,
+            start_ts=_ts("2024-01-02T11:00:00Z"),
+            end_ts=_ts("2024-01-03T16:00:00Z"),
+        )
+
+        assert median == (660, 960)
+        assert edge == (540, 960)
+        assert median != edge
+
 
 class TestTradingMinutesAndBars:
     _SESSION = (540, 1020)  # 09:00-17:00 on the timestamp's own day grid.
@@ -429,9 +453,9 @@ class TestDownloaderDayGridInvariant:
         start = _ts("2024-01-09T20:00:00Z")
         end = _ts("2024-01-10T02:00:00Z")
 
-        with pytest.raises(ValueError, match="day-grid"):
+        with pytest.raises(session_model.SessionGridWindowError, match="day-grid"):
             session_model.session_trading_minutes_between(start, end, window)
-        with pytest.raises(ValueError, match="day-grid"):
+        with pytest.raises(session_model.SessionGridWindowError, match="day-grid"):
             session_model.expected_trading_bars(start, end, 60.0, window)
 
     def test_full_day_window_remains_accepted(self) -> None:
