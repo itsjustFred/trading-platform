@@ -121,6 +121,29 @@ positions do count through the position read. An unreadable ledger or
 working-order read refuses the entry (`UnreadableWorkingOrdersError`),
 fail closed like the unreadable-quantity case.
 
+**Dead unfilled entries on a hedged account (#593):** the internal
+runner's per-symbol cap counts an unfilled entry the broker no longer lists
+as open while its symbol has a broker position — the position may be its
+fill that the ledger has not booked yet (#360). On a proven-hedged account
+with position attribution,
+`live_runner/internal_strategy_runner.py::InternalStrategyRunner._drop_proven_foreign_symbols`
+drops a symbol from that check only when every position on it is proven
+foreign by `resolve_owned_positions` (its opener is not one of the
+deployment's dead entries), so a sibling deployment's position no longer
+blocks re-entry. Anything unproven — an unresolved position, a row without
+a position id, a failed read — keeps the symbol-level check. It only runs
+for held symbols that carry a dead entry with a broker order id; symbols
+compare through `shared/alpaca_symbols.py::crypto_pair_key`, as the ledger's
+cap read does (a ledger `BTC/USD` is the broker's `BTCUSD`). Positions
+proven foreign are cached per deployment and account (position ids are only
+unique within an account). The
+whole-book attribution holds the account's order-placement lock, so the
+lock wait is bounded to a few seconds and gives way to submissions.
+The cache holds because an opener never changes, and an
+attribution that leaves a symbol held is retried at most once a minute: a
+dead entry stays in the ledger's unfilled set indefinitely, so without
+this the attribution would run on every tick.
+
 **Superseded pendings at the account and deployment caps (#562 decision
 (k)(a)):** the internal runner's per-symbol cap (`internal_max_open_per_symbol`)
 subtracts the resting pendings the incoming signal supersedes, exactly as the
