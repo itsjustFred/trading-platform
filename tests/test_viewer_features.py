@@ -3920,6 +3920,33 @@ def test_backtest_run_registers_task_manager_progress(viewer_client, monkeypatch
     assert "Completed - " in log_text
 
 
+def test_backtest_run_rejects_non_native_engine(viewer_client, monkeypatch, tmp_path):
+    """#318: ``native`` is the only backtest engine — the run endpoint must
+    refuse anything else at the API edge instead of queueing a 202 task
+    whose child process can only fail."""
+    strategies_dir = tmp_path / "strategies"
+    strategies_dir.mkdir(parents=True, exist_ok=True)
+    (strategies_dir / "demo_strategy.py").write_text(
+        "class DemoStrategy:\n    pass\n", encoding="utf-8"
+    )
+    monkeypatch.setattr(viewer.http_helpers, "STRATEGIES_DIR", strategies_dir)
+    monkeypatch.setattr(viewer.core, "STRATEGIES_DIR", viewer.http_helpers.STRATEGIES_DIR)
+
+    response = viewer_client.post(
+        "/api/backtests/run",
+        json={
+            "strategy": "demo_strategy.py",
+            "engine": "lean",
+            "symbols": ["AAPL"],
+            "timeframe": "1d",
+            "capital": 100000,
+        },
+    )
+
+    assert response.status_code == 400
+    assert "native" in response.json().get("detail", "")
+
+
 def _viewer_backtest_dispatch_setup(
     monkeypatch,
     tmp_path,

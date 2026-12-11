@@ -2452,6 +2452,17 @@ async def run_backtest(payload: _vh.BacktestRunRequest) -> dict[str, Any]:
             raise HTTPException(status_code=400, detail=str(exc)) from exc
         if parameter_errors:
             raise HTTPException(status_code=400, detail="; ".join(parameter_errors))
+    else:
+        # #318: native is the only backtest engine — refuse anything else at
+        # the API edge instead of queueing a 202 task whose child process
+        # can only fail.
+        raise HTTPException(
+            status_code=400,
+            detail=(
+                f"engine {engine!r} is not available: 'native' is the only "
+                "backtest engine"
+            ),
+        )
     timeframe = _vh.normalize_timeframe(str(payload.timeframe or "1d"))
     data_source = str(payload.data_source or "").strip()
     if data_source:
