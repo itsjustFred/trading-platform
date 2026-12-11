@@ -6,8 +6,10 @@ parsing, explicit/observed session-window inference, and trading-minute/bar
 math. It deliberately does **not** choose a malformed-session policy. Parsing
 returns an explicit :class:`SessionWindowResolution` distinguishing absent,
 malformed and valid input; each caller decides whether malformed input raises
-(``auto_download``) or is reported (``validate``). Nothing here substitutes an
-observed window for a configured one.
+(``auto_download``) or is reported (``validate``). The resolvers never raise;
+the trading-minute helpers further down do refuse a window outside the
+day-grid convention with a ``ValueError`` (see :func:`_require_day_grid_window`).
+Nothing here substitutes an observed window for a configured one.
 
 The two observed-window inferences are intentionally separate, explicitly
 named functions because they are not the same algorithm:
