@@ -1063,6 +1063,10 @@ def test_run_strategy_grid_keeps_legacy_path_for_other_engines(
 
     class FakeEngine:
         name = "fake_engine"
+        # #318: a non-native adapter must declare its own fill default —
+        # without this the builder refuses the ``signal_exit_fill=None``
+        # request before the legacy path can hand the cell to the engine.
+        default_signal_exit_fill = "next_open"
 
         def __init__(self):
             self.calls = 0
@@ -1131,6 +1135,9 @@ def test_grid_cell_falls_back_to_legacy_on_manifest_mismatch(
 
     class FakeEngine:
         name = "native"
+        # #318: the fill default is adapter-declared; the double models the
+        # native engine, which declares ``next_open``.
+        default_signal_exit_fill = "next_open"
 
         def __init__(self):
             self.calls = 0
@@ -1186,6 +1193,9 @@ def test_grid_cell_fails_on_store_fault_not_pin_race(monkeypatch):
 
     class FakeEngine:
         name = "native"
+        # #318: the fill default is adapter-declared; the double models the
+        # native engine, which declares ``next_open``.
+        default_signal_exit_fill = "next_open"
 
         def __init__(self):
             self.calls = 0
@@ -1232,6 +1242,9 @@ def test_grid_payload_counts_pin_fallback_cells(
 
     class FakeEngine:
         name = "native"
+        # #318: the fill default is adapter-declared; the double models the
+        # native engine, which declares ``next_open``.
+        default_signal_exit_fill = "next_open"
 
         def __init__(self):
             self.calls = 0
@@ -1281,6 +1294,9 @@ def test_matrix_cell_falls_back_to_legacy_on_manifest_mismatch(
 
     class FakeEngine:
         name = "native"
+        # #318: the fill default is adapter-declared; the double models the
+        # native engine, which declares ``next_open``.
+        default_signal_exit_fill = "next_open"
 
         def __init__(self):
             self.calls = 0
@@ -1339,6 +1355,9 @@ def test_matrix_cell_fails_on_store_fault_not_pin_race(
 
     class FakeEngine:
         name = "native"
+        # #318: the fill default is adapter-declared; the double models the
+        # native engine, which declares ``next_open``.
+        default_signal_exit_fill = "next_open"
 
         def __init__(self):
             self.calls = 0
@@ -1451,6 +1470,9 @@ def test_backtest_grid_cell_fails_on_store_fault_not_pin_race(
 
     class FakeEngine:
         name = "native"
+        # #318: the fill default is adapter-declared; the double models the
+        # native engine, which declares ``next_open``.
+        default_signal_exit_fill = "next_open"
 
         def __init__(self):
             self.calls = 0
@@ -1506,6 +1528,9 @@ def test_backtest_grid_failed_cell_keeps_its_pin_fallback_marker(
 
     class RejectingEngine:
         name = "native"
+        # #318: the fill default is adapter-declared; the double models the
+        # native engine, which declares ``next_open``.
+        default_signal_exit_fill = "next_open"
 
         def validate_config(self, config):
             return ["boom"]
@@ -2215,6 +2240,10 @@ def test_backtest_grid_cell_falls_back_for_non_native_engine(
 
     class FakeEngine:
         name = "fake_engine"
+        # #318: a non-native adapter must declare its own fill default —
+        # without this the builder refuses the ``signal_exit_fill=None``
+        # request before the legacy path can hand the cell to the engine.
+        default_signal_exit_fill = "next_open"
 
         def validate_config(self, config):
             return []
@@ -2639,6 +2668,9 @@ def test_matrix_grid_warns_on_spec_inexpressible_cells(
 
     class FakeEngine:
         name = "native"
+        # #318: the fill default is adapter-declared; the double models the
+        # native engine, which declares ``next_open``.
+        default_signal_exit_fill = "next_open"
 
         def __init__(self):
             self.calls = 0
@@ -2942,6 +2974,10 @@ def test_matrix_run_strategy_grid_never_calls_run_cell_job_for_fake_engine(
 
     class FakeEngine:
         name = "fake_engine"
+        # #318: a non-native adapter must declare its own fill default —
+        # without this the builder refuses the ``signal_exit_fill=None``
+        # request before the legacy path can hand the cell to the engine.
+        default_signal_exit_fill = "next_open"
 
         def run(self, config, strategy_path, progress_callback=None):
             raise RuntimeError("fake engine marker")

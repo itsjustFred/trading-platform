@@ -408,6 +408,12 @@ class EngineAdapter(ABC):
     #: today, others later) must fail loudly on engines that do not apply it
     #: rather than pass the coarse ``supports_rules`` gate untouched.
     supported_rule_names: frozenset[str] = frozenset()
+    #: The signal-exit fill this adapter declares as its default for
+    #: ``signal_exit_fill=None`` runs (#318 pre-mortem). ``None`` declares no
+    #: default: ``build_backtest_config`` then refuses such a request instead
+    #: of silently inheriting the native engine's ``next_open`` — a new
+    #: adapter must state its own fill semantics, not inherit them.
+    default_signal_exit_fill: str | None = None
 
     @property
     @abstractmethod

@@ -23,10 +23,7 @@ from dataclasses import dataclass, field
 from typing import Any, Mapping
 
 from runner.engines.base import BacktestConfig, EngineAdapter
-from runner.engines.contract import (
-    SIGNAL_EXIT_FILL_NEXT_OPEN,
-    normalize_signal_exit_fill,
-)
+from runner.engines.contract import normalize_signal_exit_fill
 from runner.engines.registry import get_engine
 from runner.engines.rules import BacktestRuleSet
 
@@ -39,9 +36,10 @@ class EngineRunRequest:
     (``"main_timeframe"``) so callers that historically omitted the field —
     ``runner.grid_tester`` and ``runner.backtest_matrix`` — keep their exact
     semantics when they adopt the builder. ``signal_exit_fill=None`` means
-    "the engine's declared default" — ``next_open``, the native engine's —
-    and is refused for any other adapter (#318: native is the only engine;
-    a new adapter must declare its own fill instead of inheriting it).
+    "the engine's declared default" — resolved from the adapter's
+    ``default_signal_exit_fill`` declaration; an adapter that declares none
+    is refused instead of silently inheriting the native engine's
+    ``next_open`` (#318 pre-mortem).
     """
 
     engine_name: str = "native"
@@ -125,18 +123,21 @@ def build_backtest_config(
                 "declared rules would be silently ignored"
             )
     if request.signal_exit_fill is None:
-        if engine_label != "native":
-            # #318/pre-mortem: the per-engine resolver is gone; ``next_open``
-            # is the native engine's declared default, not a portable one. A
-            # future adapter must declare its own fill at the call site —
-            # silently inheriting ``next_open`` would persist fill meta for
-            # fills the adapter never simulated.
+        declared = getattr(engine, "default_signal_exit_fill", None)
+        if declared is None:
+            # #318/pre-mortem: the per-engine resolver is gone; a fill
+            # default is an adapter-declared property now. Refusing a
+            # ``None`` request for an adapter that declares none keeps a
+            # future engine from silently inheriting the native engine's
+            # ``next_open`` — it would persist fill meta for fills the
+            # adapter never simulated.
             raise ValueError(
-                f"engine {engine_label!r} must declare signal_exit_fill "
-                "explicitly — 'next_open' is the native engine's default, "
-                "not a portable one"
+                f"engine {engine_label!r} must declare "
+                "default_signal_exit_fill or an explicit signal_exit_fill — "
+                "'next_open' is the native engine's default, not a portable "
+                "one"
             )
-        signal_exit_fill = SIGNAL_EXIT_FILL_NEXT_OPEN
+        signal_exit_fill = normalize_signal_exit_fill(str(declared))
     else:
         # Only ``None`` means "the engine's declared default": a blank or
         # non-string value must fail loudly (the optimizer's snapshot guard

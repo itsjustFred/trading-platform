@@ -105,11 +105,11 @@ def test_signal_exit_fill_defaults_to_next_open_and_explicit_wins():
 
 
 def test_signal_exit_fill_default_is_native_only():
-    """#318/pre-mortem: ``signal_exit_fill=None`` is the native engine's
-    declared default (``next_open``) — and nobody else's. A non-native
-    adapter reaching the builder must declare its fill explicitly; silently
-    inheriting ``next_open`` would persist fill meta for fills the adapter
-    never simulated."""
+    """#318/pre-mortem: ``signal_exit_fill=None`` resolves from the
+    adapter's ``default_signal_exit_fill`` declaration — the native engine
+    declares ``next_open``. An adapter that declares no default is refused
+    instead of silently inheriting ``next_open``, which would persist fill
+    meta for fills the adapter never simulated."""
     class _NonNativeEngine:
         name = "mt5"
 
@@ -260,6 +260,9 @@ def test_regenerate_backtests_config_matches_legacy_kwargs():
     for engine_name, expected_fill in (("native", "next_open"),):
         class _Engine:
             name = engine_name
+            # #318: the fill default is adapter-declared; the double models
+            # the native engine, which declares ``next_open``.
+            default_signal_exit_fill = expected_fill
 
         config = build_backtest_config(
             EngineRunRequest(
