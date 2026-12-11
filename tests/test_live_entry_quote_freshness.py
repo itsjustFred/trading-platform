@@ -65,6 +65,9 @@ def _quote(*, age: float | None = 1.0, bid: float = 99.99, ask: float = 100.0, *
 
 @dataclass
 class _Adapter(BaseLiveAdapter):
+
+    async def disconnect(self) -> None:
+        return None
     # Provably demo: the promotion gate (#165) must pass through to the logic under test.
     demo = True
 

@@ -113,3 +113,10 @@ def test_regenerate_loads_prices_from_margined_history_start(monkeypatch, tmp_pa
             start="2016-01-01", end="2016-06-30",
         )
     assert seen == [price_history_start("2016-01-01", "2015-08-04")] == ["2015-01-16"]
+
+
+def test_load_local_prices_reports_a_missing_ticker(tmp_path: Path):
+    """A ticker with no local data is a loud, named failure — never a silent
+    ``None``-entry crash."""
+    with pytest.raises(FileNotFoundError, match="Missing local Risk Parity data"):
+        _load_local_prices(tmp_path, "yfinance", "2020-01-01", "2020-01-03")

@@ -691,6 +691,68 @@ def test_detect_date_range_allows_single_day_overlap(tmp_path):
     )
 
 
+def test_detect_date_range_uses_the_dataset_the_engines_would_load(tmp_path):
+    """The auto-detected window must come from the dataset ``find_dataset``
+    picks, not from the alphabetically-first source.
+
+    SPY is stored under two sources: ``alpaca`` sorts first by path while
+    ``selection_rank`` prefers ``dukascopy``. Detecting the alpaca window
+    while the engine loads dukascopy produced an auto-detected range that
+    lay outside the bars actually backtested. This test fails on the
+    pre-fix code (``min(entries, key=path)``).
+    """
+    from shared import ohlcv_store
+    from tests.helpers import write_two_source_dataset
+
+    data_dir = tmp_path / "data"
+    write_two_source_dataset(
+        data_dir, "SPY", {"alpaca": ("2020-01-01", 250), "dukascopy": ("2022-01-01", 250)}
+    )
+
+    entry = ohlcv_store.find_dataset(data_dir, "SPY", "1d")
+    assert entry is not None
+    assert entry.source == "dukascopy"
+    assert runner_cli._detect_date_range(["SPY"], "1d", str(data_dir)) == (
+        "2022-01-01",
+        "2022-09-07",
+    )
+
+
+def test_detect_date_range_falls_back_to_any_stored_timeframe(tmp_path):
+    """The no-data-at-this-timeframe fallback is timeframe-agnostic by
+    contract: the best-ranked dataset at ANY stored timeframe still
+    contributes its window (the requested timeframe's own miss would
+    otherwise fabricate nothing and fail loudly)."""
+    import pandas as pd
+
+    from shared import ohlcv_store
+
+    data_dir = tmp_path / "data"
+    stamps = pd.date_range("2024-03-01", periods=10, freq="D", tz="UTC")
+    ohlcv_store.write_frame(
+        data_dir,
+        "test",
+        "AAA",
+        "1d",
+        pd.DataFrame(
+            {
+                "timestamp": stamps,
+                "open": [1.0] * 10,
+                "high": [1.0] * 10,
+                "low": [1.0] * 10,
+                "close": [1.0] * 10,
+                "volume": [1.0] * 10,
+            }
+        ),
+        asset_class="equities",
+    )
+
+    assert runner_cli._detect_date_range(["AAA"], "1h", str(data_dir)) == (
+        "2024-03-01",
+        "2024-03-10",
+    )
+
+
 class TestMaxPositionPctHelpSemantics:
     """Mutation hardening (F7/D12): the CLI help must pin the flag semantics."""
 
@@ -777,6 +839,63 @@ def test_cmd_run_native_defaults_signal_exit_fill_next_open(monkeypatch, tmp_pat
 
     payload = json.loads(output_path.read_text(encoding="utf-8"))
     assert payload["meta"]["signal_exit_fill"] == "next_open"
+
+
+def test_cmd_run_survives_sqlite_persist_failure(monkeypatch, tmp_path: Path, caplog):
+    """A locked SQLite must not fail a CLI run that wrote its artifact.
+
+    ``backtest_store.save`` writes the artifact first, so a failing row write
+    raises ``BacktestSqlitePersistError`` with the JSON already on disk. The
+    CLI keeps the pre-S04 semantics (best-effort SQLite): it warns, completes,
+    and its "Saved to:" line says the row is missing so a standalone user does
+    not read it as a fully persisted run.
+    """
+    output_path = tmp_path / "cli-demo.trades.json"
+    monkeypatch.setattr(runner_cli, "get_engine", lambda _: _DummyEngine())
+    monkeypatch.setattr(runner_cli, "ensure_backtest_data", lambda **_kwargs: [])
+
+    real_save = runner_cli.backtest_store.save
+
+    def save_without_sqlite(result, **kwargs):
+        kwargs["sqlite"] = False
+        written = real_save(result, **kwargs)
+        raise runner_cli.backtest_store.BacktestSqlitePersistError(
+            "database is locked"
+        )
+
+    monkeypatch.setattr(runner_cli.backtest_store, "save", save_without_sqlite)
+
+    with caplog.at_level("INFO", logger="runner.cli"):
+        runner_cli.cmd_run(_cmd_run_args(output_path, engine="pynecore"))
+
+    assert output_path.is_file()
+    assert any(record.levelname == "WARNING" and "database is locked" in record.message for record in caplog.records)
+    # The caveat is its own line. "Saved to:" stays a bare path, because the
+    # viewer's run task parses that exact prefix for the artifact path — a
+    # decorated path would parse as prose and drop the run's result link.
+    caveats = [
+        record.getMessage()
+        for record in caplog.records
+        if record.levelname == "WARNING" and "the SQLite row is missing" in record.getMessage()
+    ]
+    assert caveats and not any(c.startswith("Saved to:") for c in caveats), caveats
+    saved_lines = [
+        record.getMessage()
+        for record in caplog.records
+        if record.levelname == "INFO" and record.getMessage().startswith("Saved to: ")
+    ]
+    assert saved_lines == [f"Saved to: {output_path}"]
+
+    # The contract the viewer actually consumes: feeding the emitted line back
+    # through the run-task parser must still recover the artifact path.
+    import viewer.http_helpers as _vh
+
+    parsed = _vh._consume_backtest_line(
+        json.dumps({"message": saved_lines[0]}), output_path="", backtest_id=""
+    )
+    assert parsed is not None
+    assert parsed[2] == str(output_path)
+    assert parsed[3] == output_path.stem.removesuffix(".trades")
 
 
 def test_cmd_run_progress_stdout_emits_progress_lines(monkeypatch, tmp_path: Path, capsys):

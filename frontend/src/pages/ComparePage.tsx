@@ -94,7 +94,9 @@ function formatMetric(value: number | null, metric: MetricConfig): string {
     )}`;
   }
   if (metric.format === "percent") {
-    return `${value >= 0 ? "+" : ""}${(toPercentPoints(value, metric.scale) ?? 0).toFixed(2)}%`;
+    const points = toPercentPoints(value, metric.scale);
+    if (points == null) return "—";
+    return `${value >= 0 ? "+" : ""}${points.toFixed(2)}%`;
   }
   if (metric.format === "integer") {
     return `${value >= 0 ? "+" : ""}${Math.trunc(value)}`;
@@ -116,7 +118,9 @@ function formatMetricRaw(value: number | null, metric: MetricConfig): string {
     return `$${value.toLocaleString("en-US", { maximumFractionDigits: 2 })}`;
   }
   if (metric.format === "percent") {
-    return `${(toPercentPoints(value, metric.scale) ?? 0).toFixed(2)}%`;
+    const points = toPercentPoints(value, metric.scale);
+    if (points == null) return "—";
+    return `${points.toFixed(2)}%`;
   }
   if (metric.format === "integer") {
     return Math.trunc(value).toLocaleString("en-US");

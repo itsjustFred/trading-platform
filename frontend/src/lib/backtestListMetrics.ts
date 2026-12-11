@@ -8,7 +8,7 @@
  */
 
 // Explicit `.ts` so `node --test` can load this module directly.
-import { normalizeWinRate, toPercentPointsForKey } from "../api/metricScale.ts";
+import { toPercentPointsForKey } from "../api/metricScale.ts";
 import type { BacktestMetadataItem } from "../api/types.ts";
 
 export interface NumericRange {
@@ -149,7 +149,11 @@ export function sortableMetric(
   item: BacktestMetadataItem,
   field: SortableMetricField,
 ): number | null {
-  if (field === "win_rate") return normalizeWinRate(item.win_rate);
+  // Sorting is scale-invariant, so the raw measured value orders correctly
+  // without any fraction/points guess (G22). It also no longer clamps: a
+  // corrupt out-of-range value (e.g. win_rate 5.0 in a fraction payload)
+  // sorts above every measured rate — expected, since it is not a measured
+  // figure the formatter may repair.
   return measuredOrNull(item[field]);
 }
 

@@ -201,6 +201,7 @@ def test_run_daemon_starts_the_protective_maintenance_loop(
     task: removing it would leave expired and aged-out stops unhealed
     until the next adapter connect."""
     from live_runner import daemon
+    from live_runner import daemon_supervisor
 
     calls: list[object] = []
 
@@ -228,7 +229,7 @@ def test_run_daemon_starts_the_protective_maintenance_loop(
     monkeypatch.setattr(daemon, "_recover_failed_services", _noop_sync)
     monkeypatch.setattr(daemon, "ServiceScheduler", lambda: _Scheduler())
     monkeypatch.setattr(daemon, "sync_deployments_loop", _noop_async)
-    monkeypatch.setattr(daemon, "sync_services_loop", _noop_async)
+    monkeypatch.setattr(daemon_supervisor, "sync_services_loop", _noop_async)
     monkeypatch.setattr(daemon, "run_trailing_stops_loop", _noop_async)
     monkeypatch.setattr(daemon, "_backfill_commissions_loop", _noop_async)
     monkeypatch.setattr(daemon, "run_internal_strategy_loop", _noop_async)
@@ -255,6 +256,7 @@ def test_run_daemon_wires_protective_maintenance_own_eligibility(
     silently drop every real-money adapter from protective coverage once
     the platform block is lifted (M48/M49)."""
     from live_runner import daemon
+    from live_runner import daemon_supervisor
 
     calls: list[object] = []
 
@@ -282,7 +284,7 @@ def test_run_daemon_wires_protective_maintenance_own_eligibility(
     monkeypatch.setattr(daemon, "_recover_failed_services", _noop_sync)
     monkeypatch.setattr(daemon, "ServiceScheduler", lambda: _Scheduler())
     monkeypatch.setattr(daemon, "sync_deployments_loop", _noop_async)
-    monkeypatch.setattr(daemon, "sync_services_loop", _noop_async)
+    monkeypatch.setattr(daemon_supervisor, "sync_services_loop", _noop_async)
     monkeypatch.setattr(daemon, "run_trailing_stops_loop", _noop_async)
     monkeypatch.setattr(daemon, "_backfill_commissions_loop", _noop_async)
     monkeypatch.setattr(daemon, "run_internal_strategy_loop", _noop_async)

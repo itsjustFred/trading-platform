@@ -55,6 +55,9 @@ def _quote(bid: float, ask: float, **kwargs: Any):
 @dataclass
 class _GateAdapter(BaseLiveAdapter):
     """Flat broker account with a configurable quote."""
+
+    async def disconnect(self) -> None:
+        return None
     # Provably demo: the promotion gate (#165) must pass through to the logic under test.
     demo = True
 
@@ -103,6 +106,9 @@ class _GateAdapter(BaseLiveAdapter):
 @dataclass
 class _QuotelessAdapter(BaseLiveAdapter):
     """An adapter that never implemented quotes (inherits the base default)."""
+
+    async def disconnect(self) -> None:
+        return None
     # Provably demo: the promotion gate (#165) must pass through to the logic under test.
     demo = True
 

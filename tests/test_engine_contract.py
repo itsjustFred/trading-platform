@@ -34,6 +34,7 @@ import numpy as np
 import pandas as pd
 import pytest
 
+from runner.engines import native_adapter, pynecore_adapter
 from runner.engines.base import BacktestConfig
 from runner.engines.contract import (
     EngineStatsKeys,
@@ -69,6 +70,7 @@ from runner.stats import compute_stats
 from shared.models import Trade, TradeExit
 from tests.conftest import sandboxed_env
 from tests.helpers import with_zero_fees
+from tests.helpers import write_ohlcv as write_ohlcv_fixture
 
 # ─── Shared fixture builders ─────────────────────────────────────────────────
 
@@ -116,10 +118,13 @@ def _deterministic_ohlcv(
 
 
 def _write_ohlcv(data_dir: Path, symbol: str, timeframe: str, frame: pd.DataFrame) -> Path:
-    from shared import ohlcv_store
-
-    return ohlcv_store.write_frame(
-        data_dir, "test_source", symbol, timeframe, frame, asset_class="equities"
+    return write_ohlcv_fixture(
+        data_dir,
+        symbol,
+        frame,
+        timeframe=timeframe,
+        source="test_source",
+        asset_class="equities",
     )
 
 
@@ -180,6 +185,42 @@ def test_contract_document_exists_and_covers_required_facets():
 
 
 # ─── Date filter convention (F9) ─────────────────────────────────────────────
+
+
+class TestEngineNoDataContracts:
+    """The unified loader seam must hand the engines their no-data contracts.
+
+    ``load_dataset`` returns ``(None, empty frame)`` on a miss, and the
+    adapters must turn that into their documented "no data" values instead
+    of feeding callers an empty frame they may not check.
+    """
+
+    def test_native_load_ohlcv_has_no_data_for_missing_symbol(self, tmp_path: Path):
+        assert (
+            native_adapter.load_ohlcv(tmp_path, "NOSTORE", "1h", "2024-01-01", "2024-01-31")
+            is None
+        )
+
+    def test_native_load_ohlcv_has_no_data_when_the_filter_empties_the_frame(
+        self, tmp_path: Path
+    ):
+        """Bars exist, but outside the requested window: the engine must get
+        ``None`` rather than an empty frame (a zero-bar backtest would look
+        like a traded strategy that never signalled)."""
+        frame = _deterministic_ohlcv(periods=24, freq="h")  # 2024-01-01 .. 2024-01-24
+        _write_ohlcv(tmp_path, "PARITY", "1h", frame)
+
+        assert (
+            native_adapter.load_ohlcv(
+                tmp_path, "PARITY", "1h", "2024-02-01", "2024-02-28"
+            )
+            is None
+        )
+
+    def test_pynecore_load_ohlcv_has_no_data_for_missing_symbol(self, tmp_path: Path):
+        assert pynecore_adapter._load_ohlcv(
+            tmp_path, "NOSTORE", "1h", "2024-01-01", "2024-01-31"
+        ) == (None, None)
 
 
 class TestDateFilterConvention:
@@ -1635,3 +1676,49 @@ def test_resolve_strategy_parameters_allows_nonexistent_path(tmp_path: Path) -> 
     missing = tmp_path / "does_not_exist.py"
 
     assert engine_base.resolve_strategy_parameters(missing, {"x": 1}) == {"x": 1}
+
+
+# ─── Intrabar load end: a base timeframe without a bar length is an error ────
+
+
+def test_intrabar_load_end_refuses_a_timeframe_without_a_bar_length() -> None:
+    """A datetime ``end`` needs the base bar's length to cover its last bar.
+
+    Silently skipping the extension would load the intrabar frame only up to
+    the bound, dropping the sub-bars of the last base bar — a result that
+    differs from the same window on a known timeframe with no sign why.
+    """
+    import pandas as pd
+
+    from runner.engines import native_adapter
+
+    base_frame = pd.DataFrame(
+        {"timestamp": pd.to_datetime(["2024-01-01T10:00:00Z"], utc=True)}
+    )
+    with pytest.raises(ValueError, match="7m"):
+        native_adapter._intrabar_load_end("2024-01-01T10:30:00Z", base_frame, "7m")
+
+
+def test_every_executable_timeframe_has_a_bar_length() -> None:
+    """The bar-length table must cover the execution vocabulary.
+
+    ``tick`` has no bar length and never selects a finer intrabar frame, so
+    it is the only member allowed to be absent.
+    """
+    from runner.engines import native_adapter
+    from shared.constants import VALID_TIMEFRAMES
+
+    missing = set(VALID_TIMEFRAMES) - set(native_adapter._BASE_BAR_SECONDS) - {"tick"}
+    assert not missing, f"timeframes without a bar length: {sorted(missing)}"
+
+
+def test_intrabar_load_end_date_bound_needs_no_bar_length() -> None:
+    """A whole-date ``end`` is already end-of-day: no extension, no table lookup."""
+    import pandas as pd
+
+    from runner.engines import native_adapter
+
+    base_frame = pd.DataFrame(
+        {"timestamp": pd.to_datetime(["2024-01-01T10:00:00Z"], utc=True)}
+    )
+    assert native_adapter._intrabar_load_end("2024-01-01", base_frame, "7m") == "2024-01-01"

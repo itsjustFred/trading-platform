@@ -125,9 +125,10 @@ and adapter persistence all apply unchanged.
 from __future__ import annotations
 
 import asyncio
+import contextlib
 import hashlib
 import math
-from collections.abc import Awaitable, Callable, Iterable, Mapping
+from collections.abc import AsyncIterator, Awaitable, Callable, Iterable, Mapping
 from dataclasses import dataclass
 from datetime import datetime, timezone
 from pathlib import Path
@@ -135,7 +136,10 @@ from typing import Any
 
 import pandas as pd
 
-from live_runner.account_order_lock import account_order_placement
+from live_runner.account_order_lock import (
+    AccountOrderLockTimeoutError,
+    account_order_placement,
+)
 from live_runner.base_adapter import (
     UNBOUNDED_TP_POLICY,
     BaseLiveAdapter,
@@ -145,19 +149,38 @@ from live_runner.exit_signals import (
     FULL_EXIT,
     SIGNAL_INTENT_EXIT,
     exit_intent_metadata,
+    is_exit_order,
 )
+from live_runner.kill_switch import sweep_pending_entry_cancels
 from live_runner.ledger.flag_grace import UnresolvedFlagGrace
 from live_runner.ledger.store import (
+    LivePendingEntryOrder,
     flag_live_ledger_reconciliation,
     list_live_deployment_open_entry_counts_by_symbol,
     list_live_deployment_open_position_lots,
+    list_live_deployment_pending_entry_orders,
     list_live_deployment_unfilled_entry_order_refs,
+)
+from live_runner.pending_entries import (
+    PENDING_ENTRY_BAR_OPEN_KEY,
+    PENDING_ENTRY_EXPIRY_BARS_KEY,
+    PENDING_ENTRY_EXPIRY_TIME_KEY,
+    PENDING_ENTRY_LEVEL_KEY,
+    PENDING_ENTRY_MAX_EXPIRY_BARS,
+    PENDING_ENTRY_ORDER_TYPE_KEY,
+    PENDING_ENTRY_SUPERSEDES_KEY,
+    PendingEntrySpec,
+    is_pending_entry_signal,
+    pending_cancel_targets_by_symbol,
+    pending_entry_spec,
+    superseded_pending_signal_ids,
 )
 from live_runner.promotion import (
     STRATEGY_PARAMETERS_KEY,
     deployment_signal_processor_name,
     strategy_target,
 )
+from live_runner.shutdown import BrokerMutationGate
 from live_runner.signal_sources.execution_timing import timeframe_seconds
 from live_runner.symbol_class import classify_symbol
 from risk.models import TradeSignal
@@ -237,17 +260,31 @@ _SUBMIT_MAY_HAVE_REACHED_BROKER = frozenset(
     {SUBMIT_OUTCOME_SUBMITTED, SUBMIT_OUTCOME_UNKNOWN}
 )
 
+#: A pre-submit hook the runner attaches to entry submissions (#527 review,
+#: decision c — validate first, then cancel/replace). The daemon invokes it
+#: inside the submission critical section, after every validation and halt
+#: re-check and immediately before ``adapter.submit_order``: returning
+#: ``False`` refuses the order (nothing is cancelled, the broker never sees
+#: it) so a refused signal leaves the resting pending it would have
+#: superseded untouched — the same order the backtest engine applies.
+PreSubmitHook = Callable[[], Awaitable[bool]]
+
 SubmitSignal = Callable[
-    [BaseLiveAdapter, LiveDeploymentConfig, TradeSignal], Awaitable[str]
+    [BaseLiveAdapter, LiveDeploymentConfig, TradeSignal, PreSubmitHook | None],
+    Awaitable[str],
 ]
+
+
+def _deployment_is_internal_source(deployment: LiveDeploymentConfig) -> bool:
+    source_type = str(deployment.signal_source_type or "internal").strip().lower()
+    source = str(deployment.signal_source or "internal").strip().lower()
+    return source_type == "internal" and source == "internal"
 
 
 def _deployment_is_active_internal(deployment: LiveDeploymentConfig) -> bool:
     if str(deployment.status or "").strip().upper() != "ACTIVE":
         return False
-    source_type = str(deployment.signal_source_type or "internal").strip().lower()
-    source = str(deployment.signal_source or "internal").strip().lower()
-    return source_type == "internal" and source == "internal"
+    return _deployment_is_internal_source(deployment)
 
 
 def _deployment_symbols(deployment: LiveDeploymentConfig) -> list[str]:
@@ -632,6 +669,24 @@ class _StrategyBundle:
     generate_signals: Any
 
 
+@contextlib.asynccontextmanager
+async def _mutation_gate_or_admit(
+    gate: BrokerMutationGate | None,
+) -> AsyncIterator[bool]:
+    """The runner's mutation gate, or an always-admitting stand-in without one.
+
+    ``None`` means the runner was built without a shutdown ledger (standalone
+    or test construction): broker mutations run ungated, exactly as before.
+    With a gate, ``may_mutate`` is the gate's verdict - ``False`` once shutdown
+    was requested, so no new broker mutation starts during the drain.
+    """
+    if gate is None:
+        yield True
+        return
+    async with gate() as may_mutate:
+        yield may_mutate
+
+
 class InternalStrategyRunner:
     """Evaluates ACTIVE internal deployments on newly closed bars."""
 
@@ -642,11 +697,13 @@ class InternalStrategyRunner:
         load_target: Callable[[str], Any] = strategy_target,
         load_module: Callable[..., Any] = load_strategy_module,
         bar_limit: int = INTERNAL_RUNNER_BAR_LIMIT,
+        mutation_gate: BrokerMutationGate | None = None,
     ) -> None:
         self._submit_signal = submit_signal
         self._load_target = load_target
         self._load_module = load_module
         self._bar_limit = int(bar_limit)
+        self._mutation_gate = mutation_gate
         self._bundles: dict[str, _StrategyBundle] = {}
         # (deployment_id, SYMBOL) -> open time of the newest bar already acted on.
         self._last_bar: dict[tuple[str, str], pd.Timestamp] = {}
@@ -850,7 +907,7 @@ class InternalStrategyRunner:
         adapter: BaseLiveAdapter,
         deployment: LiveDeploymentConfig,
         symbol: str,
-    ) -> None:
+    ) -> set[str]:
         """Retire this deployment's still-working entry orders for ``symbol``.
 
         A strategy exit closes every filled lot; an entry still working at
@@ -867,6 +924,22 @@ class InternalStrategyRunner:
         one is logged - the ops sink already dedupes identical alerts, and
         a ``_report_once`` marker would silence every later incident on the
         same deployment+symbol for the daemon's lifetime.
+
+        Returns the refs this pass provably retired — only when the cancel
+        settled with nothing outstanding, and only refs that named a listed
+        working order (not ``ControlOutcome.unmatched``), the same contract
+        ``_expire_pending_entries`` keeps for ``expired_cancelled``. An
+        unsettled cancel (unknown, failed, pending_cancel or unidentified)
+        can race a broker-side fill, so those refs are NOT reported as
+        retired: the same-bar re-entry's supersede hook then still sees the
+        counted pending it vanished from the working list and refuses
+        (#562 pre-mortem).
+
+        The cancel is a broker mutation, so it runs inside the shutdown
+        ledger's mutation gate when the runner was given one: the drain
+        waits for a cancel already at the broker and the stop flag refuses
+        a new one (the exit itself is unaffected - it goes through the
+        submission chokepoint, which has its own gate).
         """
         deployment_id = str(deployment.id)
         try:
@@ -887,11 +960,36 @@ class InternalStrategyRunner:
                     }
                 },
             )
-            return
+            return set()
         if not refs:
-            return
+            return set()
         try:
-            async with account_order_placement(str(deployment.account_id)):
+            # The account lock is outermost so the gate verdict is read after
+            # the last blocking wait, immediately before the broker call: a
+            # shutdown requested while queued on the lock must still refuse
+            # the cancel, not slip through on a verdict taken before the wait.
+            async with (
+                account_order_placement(str(deployment.account_id)),
+                _mutation_gate_or_admit(self._mutation_gate) as may_mutate,
+            ):
+                if not may_mutate:
+                    # The cancel is skipped, not failed: the exit is
+                    # refused by the same stop flag; the refs keep
+                    # resting until the next start - say so, or a late
+                    # fill opens a lot nothing records.
+                    logger.warning(
+                        "Internal strategy exit skipped cancelling "
+                        "still-working entry orders: shutdown was "
+                        "requested before the mutation gate admitted",
+                        extra={
+                            "data": {
+                                "deployment_id": deployment_id,
+                                "symbol": symbol,
+                                "refs": sorted(refs, key=str),
+                            }
+                        },
+                    )
+                    return set()
                 outcome = await adapter.cancel_orders(refs, symbol=symbol)
         except Exception as exc:  # except-kind: money-decision
             logger.exception(
@@ -906,7 +1004,7 @@ class InternalStrategyRunner:
                     }
                 },
             )
-            return
+            return set()
         # ``ControlOutcome.complete`` deliberately tolerates
         # ``pending_cancel`` (an accepted-but-unsettled cancel can still
         # fill), so this alert keys on ``outstanding`` - every bucket a ref
@@ -925,6 +1023,875 @@ class InternalStrategyRunner:
                     }
                 },
             )
+        # Only a SETTLED cancel explains a vanished counted pending: when
+        # the outcome leaves a ref outstanding the order may have filled
+        # after the exit went out, so nothing is reported as retired and
+        # the same-bar re-entry's hook still sees the missing pending.
+        if outcome.outstanding:
+            return set()
+        # A ref that named no listed working order proves nothing either: the
+        # pending may have FILLED between the pass's working read and this
+        # cancel's own listing (Opus bundle 129 B2). Only refs that named an
+        # order the cancel acted on count; a row is retired when any of its
+        # refs did.
+        # Refs whose order carried executed quantity (partially filled
+        # before the cancel, or filled instead of cancelling) are not a
+        # fill-less retirement either (Opus bundle 131 D1/D2).
+        return (
+            {str(ref) for ref in refs}
+            - set(outcome.unmatched)
+            - set(outcome.executed)
+        )
+
+    # ── pending (resting stop/limit) entries — #527 ──────────────────────
+
+    async def _pending_entry_orders(
+        self,
+        adapter: BaseLiveAdapter,
+        deployment: LiveDeploymentConfig,
+        symbol: str,
+        *,
+        working_ids: set[str] | None = None,
+        require_working_proof: bool = False,
+    ) -> list[LivePendingEntryOrder] | None:
+        """This deployment's pending entries that may still rest at the broker.
+
+        Ledger rows are narrowed by ``working_order_ids`` when the broker
+        list is provable — an order matches on its broker order id *or* its
+        signal id (the broker's client order id), so a row whose order id was
+        never persisted still matches while it works. When the working list
+        cannot be proven, only rows carrying a broker order id are kept:
+        those provably reached the broker, and a cancel attempt on a dead
+        one is a recorded per-order failure — while a row with no broker id
+        is as likely a signal that never left the gate, and cancelling it
+        every pass would be pure noise.
+
+        ``require_working_proof`` refuses that fallback: the caller must
+        know the resting set EXACTLY, so an unprovable working read
+        returns ``None`` — the same "cannot be proven" answer as a
+        failed ledger read. A sweep that only cancels cannot afford it
+        (an acked row that filled reads as resting there, and the cancel
+        is a no-op), but the pre-submit supersede hook must have it: its
+        fallback would let a counted pending that filled between the
+        pass read and the hook read as still resting, so the
+        counted-missing check could not catch the fill and the entry
+        would be submitted beside the lot the caps already subtracted.
+        The hook is the only such caller.
+
+        ``working_ids`` is the pass-level snapshot ``run_once`` already
+        fetched for the open-entry count: passing it keeps the cap's
+        supersede subtraction and the count on ONE broker read (a second
+        read could fail and fall back to dead rows the count never saw),
+        and it is what the expiry sweep and cap share per pass. ``None``
+        (entries disabled, or the hook's deliberately fresh read) fetches
+        the working list itself.
+
+        Returns ``None`` — distinct from an empty list — when the ledger
+        read itself failed: callers that must PROVE the resting set (the
+        pre-submit supersede hook) refuse on it, while the pass-level
+        caller keeps its report-once-and-continue behaviour.
+        """
+        deployment_id = str(deployment.id)
+        try:
+            orders = await asyncio.to_thread(
+                list_live_deployment_pending_entry_orders, deployment_id, symbol
+            )
+        except Exception as exc:  # except-kind: money-decision
+            self._report_once(
+                deployment_id,
+                f"pending_ledger:{symbol}",
+                "Internal deployment pending-entry ledger is unreadable; "
+                "expiry and supersede cannot be proven this pass",
+                deployment_id=deployment_id,
+                symbol=symbol,
+                error=str(exc),
+            )
+            return None
+        if not orders:
+            return []
+        if working_ids is not None:
+            working = working_ids
+        else:
+            fetched = await self._working_order_ids(adapter, deployment)
+            if fetched is None:
+                if require_working_proof:
+                    # The resting set cannot be proven, so this caller
+                    # refuses — it is not allowed to substitute rows.
+                    return None
+                return [order for order in orders if order.broker_order_id]
+            working = fetched
+        return [
+            order for order in orders if self._pending_order_refs(order) & working
+        ]
+
+    async def _sweep_pending_cancels_on_ledger(
+        self,
+        adapter: BaseLiveAdapter,
+        deployment: LiveDeploymentConfig,
+        by_symbol: Mapping[str, set[str]],
+        *,
+        what: str,
+    ) -> bool | None:
+        """``sweep_pending_entry_cancels`` registered on the shutdown ledger.
+
+        Every broker mutation from this loop must sit on the shutdown
+        ledger (#624): the account order lock is taken outermost so the
+        gate verdict is read after the last blocking wait, immediately
+        before the broker calls — the same ordering
+        ``_cancel_working_entry_orders`` uses. ``what`` names the sweep in
+        the refusal WARNING.
+
+        Returns the sweep's ``clean`` verdict, or ``None`` when the gate
+        refused because shutdown was already requested: nothing was
+        cancelled, the refs keep resting at the broker until the next
+        start, and the caller must neither report a retirement nor log a
+        retry-next-pass failure for a pass that will never come.
+        """
+        account_id = str(deployment.account_id)
+        deployment_id = str(deployment.id)
+        try:
+            async with (
+                account_order_placement(account_id),
+                _mutation_gate_or_admit(self._mutation_gate) as may_mutate,
+            ):
+                if not may_mutate:
+                    logger.warning(
+                        "Internal strategy %s skipped cancelling resting "
+                        "pending entries: shutdown was requested before "
+                        "the mutation gate admitted; the refs keep "
+                        "resting until the next start",
+                        what,
+                        extra={
+                            "data": {
+                                "deployment_id": deployment_id,
+                                "symbols": sorted(by_symbol),
+                            }
+                        },
+                    )
+                    return None
+                _attempted, clean = await sweep_pending_entry_cancels(
+                    account_id,
+                    adapter,
+                    by_symbol,
+                    deployment_id=deployment_id,
+                )
+                return clean
+        except AccountOrderLockTimeoutError as exc:
+            logger.exception(
+                "Pending-entry cancel refused: the account's "
+                "order-placement lock could not be acquired in time",
+                extra={
+                    "data": {
+                        "account_id": account_id,
+                        "deployment_id": deployment_id,
+                        "reason": str(exc),
+                    }
+                },
+            )
+            return False
+
+    async def _sweep_paused_pending_entries(
+        self,
+        adapter: BaseLiveAdapter,
+        deployment: LiveDeploymentConfig,
+        *,
+        reason: str,
+    ) -> bool:
+        """Cancel a deployment's resting pending entries the runner no longer manages (#562).
+
+        A PAUSED deployment gets no exits from this runner, so a GTC pending
+        placed before the pause could fill later and open a position nothing
+        manages — pausing must retire the resting intent, not just stop new
+        signals. The same applies when an ACTIVE deployment stops being
+        managed: opted out of the runner (decision h), left with an
+        unusable config, an unloadable strategy or an adapter that cannot
+        serve its bars. STOPPED deployments are left to the daemon's
+        cancel-and-flatten enforcement. The sweep reuses the kill-switch
+        cancel path so a partially failed cancel is retried next pass: the
+        working-order narrowing makes an already-cancelled pending a no-op.
+        ``reason`` names why the deployment is unmanaged and is logged per
+        cancelled pending. Returns True only when the cancel provably
+        completed, so callers report the retirement once — an unsettled
+        sweep stays silent here and retries next pass.
+        """
+        deployment_id = str(deployment.id)
+        try:
+            orders = await asyncio.to_thread(
+                list_live_deployment_pending_entry_orders, deployment_id
+            )
+        except Exception as exc:  # except-kind: money-decision
+            self._report_once(
+                deployment_id,
+                "paused_pending_ledger",
+                "Deployment pending-entry ledger is unreadable; "
+                "resting pendings cannot be proven cancelled this pass",
+                deployment_id=deployment_id,
+                error=str(exc),
+            )
+            return False
+        if not orders:
+            return False
+        working = await self._working_order_ids(adapter, deployment)
+        if working is None:
+            # The working list is unprovable, so the sweep is narrowed to
+            # rows that provably reached the broker and the caller keeps the
+            # deployment unmanaged (the sweep reports not-clean, so the
+            # caller says nothing about a retirement). Name the rows the
+            # narrowing dropped: an entry whose broker ack was lost still
+            # rests at the broker and can fill into a position nothing
+            # manages, and an operator chasing that incident needs the ids
+            # without re-reading the ledger - exactly what the kill-switch
+            # halt logs for the same shape.
+            logger.warning(
+                "Pending-entry sweep of a deployment the runner no longer "
+                "manages is narrowed to broker-acknowledged rows",
+                extra={
+                    "data": {
+                        "deployment_id": deployment_id,
+                        "reason": reason,
+                        "unacknowledged_pending_entries": [
+                            {
+                                "symbol": str(order.symbol),
+                                "signal_id": str(order.signal_id),
+                            }
+                            for order in orders
+                            if not order.broker_order_id
+                        ],
+                    }
+                },
+            )
+        by_symbol = pending_cancel_targets_by_symbol(orders, working)
+        if not by_symbol:
+            return False
+        # Warn only for rows the working-list narrowing actually targets —
+        # the same rule as the orphan sweep: dead ledger rows would warn
+        # every pass for orders already gone from the broker. "Targeting",
+        # not "cancelling": the mutation gate can still refuse the sweep, so
+        # the per-row line must not claim a cancel that never ran.
+        for order in orders:
+            if not (
+                self._pending_order_refs(order)
+                & by_symbol.get(str(order.symbol).upper(), set())
+            ):
+                continue
+            logger.warning(
+                "Targeting resting pending entry the runner no longer "
+                "manages for cancel",
+                extra={
+                    "data": {
+                        "deployment_id": deployment_id,
+                        "symbol": order.symbol,
+                        "signal_id": order.signal_id,
+                        "broker_order_id": order.broker_order_id,
+                        "reason": reason,
+                    }
+                },
+            )
+        clean = await self._sweep_pending_cancels_on_ledger(
+            adapter,
+            deployment,
+            by_symbol,
+            what="unmanaged pending-entry sweep",
+        )
+        if clean is None:
+            # The mutation gate refused the cancel: shutdown was requested,
+            # the WARNING is already logged and nothing was retired.
+            return False
+        if not clean:
+            logger.error(
+                "Unmanaged deployment pending-entry sweep left refs unsettled; "
+                "retrying next pass",
+                extra={
+                    "data": {
+                        "deployment_id": deployment_id,
+                        "symbols": sorted(by_symbol),
+                    }
+                },
+            )
+        return clean
+
+    async def _sweep_orphaned_pending_entries(
+        self,
+        adapter: BaseLiveAdapter,
+        deployment: LiveDeploymentConfig,
+        symbols: list[str],
+    ) -> None:
+        """Cancel resting pendings on symbols the deployment no longer lists (#562 pre-mortem).
+
+        ``_evaluate_symbol`` only ever sees configured symbols, so a pending
+        placed before a symbol was removed or renamed in the config is
+        unreachable by expiry, supersede and the entry caps — it would rest
+        and fill unmanaged. The pass-start sweep retires every ledger row
+        whose symbol is not in the current ``_deployment_symbols`` set,
+        reusing the same kill-switch cancel path as the PAUSED sweep so a
+        partially failed cancel is retried next pass.
+        """
+        deployment_id = str(deployment.id)
+        try:
+            orders = await asyncio.to_thread(
+                list_live_deployment_pending_entry_orders, deployment_id
+            )
+        except Exception as exc:  # except-kind: money-decision
+            self._report_once(
+                deployment_id,
+                "orphaned_pending_ledger",
+                "Deployment pending-entry ledger is unreadable; pendings on "
+                "removed symbols cannot be proven cancelled this pass",
+                deployment_id=deployment_id,
+                error=str(exc),
+            )
+            return
+        configured = {str(symbol).strip().upper() for symbol in symbols}
+        orphans = [
+            order
+            for order in orders
+            if str(order.symbol or "").strip().upper() not in configured
+        ]
+        if not orphans:
+            return
+        working = await self._working_order_ids(adapter, deployment)
+        if working is None:
+            # Same narrowing-and-naming as the paused sweep: an orphan whose
+            # broker ack was lost still rests on a symbol the deployment no
+            # longer configures, and nothing else names it.
+            logger.warning(
+                "Orphaned pending-entry sweep is narrowed to "
+                "broker-acknowledged rows",
+                extra={
+                    "data": {
+                        "deployment_id": deployment_id,
+                        "unacknowledged_pending_entries": [
+                            {
+                                "symbol": str(order.symbol),
+                                "signal_id": str(order.signal_id),
+                            }
+                            for order in orphans
+                            if not order.broker_order_id
+                        ],
+                    }
+                },
+            )
+        by_symbol = pending_cancel_targets_by_symbol(orphans, working)
+        if not by_symbol:
+            return
+        # Warn only for rows the working-list narrowing actually targets:
+        # dead ledger rows stay "unfilled" forever, so warning per orphan row
+        # would log a misleading "Targeting" every pass for orders already
+        # gone from the broker.
+        for order in orphans:
+            if not (
+                self._pending_order_refs(order)
+                & by_symbol.get(str(order.symbol).upper(), set())
+            ):
+                continue
+            logger.warning(
+                "Targeting resting pending entry on a symbol the deployment "
+                "no longer configures for cancel",
+                extra={
+                    "data": {
+                        "deployment_id": deployment_id,
+                        "symbol": order.symbol,
+                        "signal_id": order.signal_id,
+                        "broker_order_id": order.broker_order_id,
+                        "reason": "orphaned_symbol",
+                    }
+                },
+            )
+        clean = await self._sweep_pending_cancels_on_ledger(
+            adapter,
+            deployment,
+            by_symbol,
+            what="orphaned pending-entry sweep",
+        )
+        if clean is None:
+            # The mutation gate refused the cancel: shutdown was requested,
+            # the WARNING is already logged and nothing was retired - no
+            # retry-next-pass ERROR for a pass that will never come.
+            return
+        if clean is False:
+            logger.error(
+                "Orphaned pending-entry sweep left refs unsettled; "
+                "retrying next pass",
+                extra={
+                    "data": {
+                        "deployment_id": deployment_id,
+                        "symbols": sorted(by_symbol),
+                    }
+                },
+            )
+
+    @staticmethod
+    def _pending_order_refs(order: LivePendingEntryOrder) -> set[str]:
+        """The refs a pending row can be matched or cancelled by (#562 pre-mortem).
+
+        Built from non-empty refs alone: a row with no broker id yet would
+        otherwise carry ``""``, and an adapter whose working-order listing
+        emits ``""`` would then match every such row, so a dead row counts
+        as resting against the cap and every sweep re-cancels it forever.
+        Only falsy refs are dropped; a literal ``"None"`` string is kept.
+        """
+        refs = {ref for ref in (order.signal_id, order.broker_order_id) if ref}
+        return refs
+
+    @staticmethod
+    def _superseded_pending_count(
+        resting: list[LivePendingEntryOrder],
+        *,
+        is_pending_entry: bool,
+        action: str,
+    ) -> int:
+        """How many counted resting pendings this signal's supersede retires.
+
+        Mirrors ``_retire_superseded_pending_entries``: a new pending entry
+        replaces every resting pending for the symbol; a market entry retires
+        only opposite-side ones. Only *unfilled* pendings are excluded — a
+        partially filled one's filled part is a real open position that
+        still counts, and its resting remainder was never the cap's concern.
+        ``action`` is the signal's ``buy``/``sell`` spelling, the same
+        domain ``LivePendingEntryOrder.action`` carries.
+        """
+        return len(
+            InternalStrategyRunner._superseded_counted_pendings(
+                resting, is_pending_entry=is_pending_entry, action=action
+            )
+        )
+
+    @staticmethod
+    def _superseded_counted_pendings(
+        resting: list[LivePendingEntryOrder],
+        *,
+        is_pending_entry: bool,
+        action: str,
+    ) -> list[LivePendingEntryOrder]:
+        """The counted resting pendings ``_superseded_pending_count`` counts.
+
+        The same rows are stamped into the entry signal's
+        ``PENDING_ENTRY_SUPERSEDES_KEY`` so the entry gate frees exactly
+        their account/deployment cap slots (#562 decision (k)(a)).
+        """
+        side = str(action or "").strip().lower()
+        return [
+            order
+            for order in resting
+            if not order.has_booked_fills
+            and (
+                is_pending_entry
+                or str(order.action or "").strip().lower() != side
+            )
+        ]
+
+    async def _cancel_pending_refs(
+        self,
+        adapter: BaseLiveAdapter,
+        deployment: LiveDeploymentConfig,
+        symbol: str,
+        refs: set[str],
+        *,
+        what: str,
+        order_lock_held: bool = False,
+    ) -> Any:
+        """Cancel ``refs``; return the outcome.
+
+        ``what`` names the caller in the failure log ("expiry" /
+        "supersede"). ``order_lock_held`` is set when the caller already
+        holds the account's order-placement lock — the pre-submit supersede
+        hook runs inside the daemon's submission section, where re-acquiring
+        the non-reentrant lock would deadlock and the submission chokepoint
+        already registers the mutation on the shutdown ledger. Every other
+        caller's cancel runs inside the mutation gate instead: once a stop
+        was requested the gate refuses, nothing is cancelled, ``None`` is
+        returned and no ref is marked retired — the refs keep resting at
+        the broker until the next start.
+        """
+        deployment_id = str(deployment.id)
+
+        async def _cancel() -> Any:
+            return await adapter.cancel_orders(refs, symbol=symbol)
+
+        try:
+            if order_lock_held:
+                return await _cancel()
+            # The account lock is outermost so the gate verdict is read after
+            # the last blocking wait, immediately before the broker call: a
+            # shutdown requested while queued on the lock must still refuse
+            # the cancel, not slip through on a verdict taken before the wait.
+            async with (
+                account_order_placement(str(deployment.account_id)),
+                _mutation_gate_or_admit(self._mutation_gate) as may_mutate,
+            ):
+                if not may_mutate:
+                    # Refused only once a stop was requested: nothing was
+                    # cancelled and no ref is marked retired — they keep
+                    # resting at the broker until the next start.
+                    logger.warning(
+                        "Internal strategy %s skipped cancelling pending "
+                        "entry orders: shutdown was requested before the "
+                        "mutation gate admitted; the refs keep resting "
+                        "until the next start",
+                        what,
+                        extra={
+                            "data": {
+                                "deployment_id": deployment_id,
+                                "symbol": symbol,
+                                "refs": sorted(refs, key=str),
+                            }
+                        },
+                    )
+                    return None
+                return await _cancel()
+        except Exception as exc:  # except-kind: money-decision
+            logger.exception(
+                f"Internal strategy {what} could not cancel pending entry "
+                "orders; they may still rest at the broker",
+                extra={
+                    "data": {
+                        "deployment_id": deployment_id,
+                        "symbol": symbol,
+                        "refs": sorted(refs, key=str),
+                        "error": str(exc),
+                    }
+                },
+            )
+            return None
+
+    async def _expire_pending_entries(
+        self,
+        adapter: BaseLiveAdapter,
+        deployment: LiveDeploymentConfig,
+        symbol: str,
+        *,
+        moment: datetime,
+        bar_seconds: int,
+        orders: list[LivePendingEntryOrder],
+    ) -> set[str]:
+        """Cancel this deployment's resting pending entries past expiry (#527).
+
+        Returns the refs whose cancel provably completed (nothing
+        outstanding, and the ref named a listed working order), so the
+        pre-submit hook does not mistake a pending this
+        pass retired for one that may have filled.
+
+        Expiry is wall-clock only: ``pending_entry_expiry_time`` is persisted
+        as an absolute instant at placement — the earlier of the strategy's
+        explicit expiry and the bar-count expiry converted to
+        ``bar_open + (expiry_bars + 1) * bar_seconds`` — so it is checked on
+        every evaluation pass, including passes with no new bar, and never
+        depends on the feed's history length (#527 review). Rows persisted
+        before the absolute stamp existed still carry only the bar-count
+        bounds; their expiry is computed the same way from ``bar_open``.
+        ``orders`` is the caller's ``_pending_entry_orders`` snapshot — the
+        same list the open-entry cap subtracts superseded pendings from.
+        """
+        now = pd.Timestamp(moment)
+        expired_refs: set[str] = set()
+        for order in orders:
+            try:
+                spec = pending_entry_spec(order.metadata)
+            except ValueError as exc:
+                self._report_once(
+                    str(deployment.id),
+                    f"pending_expiry_malformed:{order.signal_id}",
+                    "Persisted pending entry carries an unreadable expiry "
+                    "contract; it cannot be expired by rule and is cancelled "
+                    "outright rather than left resting unmanaged",
+                    deployment_id=str(deployment.id),
+                    symbol=symbol,
+                    signal_id=order.signal_id,
+                    error=str(exc),
+                )
+                expired_refs |= self._pending_order_refs(order)
+                continue
+            if spec is not None and self._pending_entry_expired(
+                spec, now=now, bar_seconds=bar_seconds
+            ):
+                expired_refs |= self._pending_order_refs(order)
+        if not expired_refs:
+            return set()
+        outcome = await self._cancel_pending_refs(
+            adapter, deployment, symbol, expired_refs, what="expiry"
+        )
+        if outcome is not None and not outcome.outstanding:
+            # Refs that named no listed working order are not proven retired:
+            # the expired pending may have filled just before the cancel
+            # (Opus bundle 129 B2).
+            return (
+                expired_refs - set(outcome.unmatched) - set(outcome.executed)
+            )
+        if outcome is not None and outcome.outstanding:
+            logger.error(
+                "Internal strategy expiry left pending entry orders uncancelled",
+                extra={
+                    "data": {
+                        "deployment_id": str(deployment.id),
+                        "symbol": symbol,
+                        "unidentified": list(outcome.unidentified),
+                        "failed": list(outcome.failed),
+                        "pending_cancel": list(outcome.pending_cancel),
+                        "unknown": list(outcome.unknown),
+                    }
+                },
+            )
+        return set()
+
+    @staticmethod
+    def _pending_entry_expired(
+        spec: PendingEntrySpec,
+        *,
+        now: pd.Timestamp,
+        bar_seconds: int,
+    ) -> bool:
+        """Whether a parsed pending spec is past its absolute expiry instant.
+
+        ``expiry_time`` is authoritative. A row carrying only the bar-count
+        bounds (persisted before the absolute stamp, or hand-written) gets
+        the same conversion the runner applies at placement: the order may
+        fill through the bar ``expiry_bars`` places after the signal bar and
+        dies when that bar closes — ``bar_open + (expiry_bars + 1)`` bars.
+        """
+        expiry = spec.expiry_time
+        if (
+            expiry is None
+            and spec.expiry_bars is not None
+            and spec.bar_open is not None
+        ):
+            expiry = spec.bar_open + pd.Timedelta(
+                seconds=(spec.expiry_bars + 1) * int(bar_seconds)
+            )
+        return expiry is not None and now >= pd.Timestamp(expiry)
+
+    async def _retire_superseded_pending_entries(
+        self,
+        adapter: BaseLiveAdapter,
+        deployment: LiveDeploymentConfig,
+        symbol: str,
+        signal: TradeSignal,
+        resting: list[LivePendingEntryOrder],
+        *,
+        order_lock_held: bool = False,
+    ) -> bool:
+        """Cancel the resting pending entries ``signal`` supersedes (#525 parity).
+
+        A new *pending* entry replaces every resting pending entry for the
+        symbol (same side: replace; opposite side: the new direction
+        supersedes). A market entry cancels only opposite-side pendings —
+        the engine never lets a MARKET order replace a same-side pending.
+        Returns ``False`` when the supersede could not be proven complete -
+        an outcome with anything outstanding, or a target whose refs all came
+        back ``unmatched`` (it may have filled before the cancel listed open
+        orders): the caller must skip the entry rather than risk two resting
+        entries, or an entry beside a fill, the engine would never have
+        allowed to coexist.
+        """
+        metadata = signal.metadata or {}
+        new_is_pending = is_pending_entry_signal(metadata)
+        new_action = str(signal.action or "").strip().lower()
+        targets = [
+            order
+            for order in resting
+            if new_is_pending
+            or str(order.action or "").strip().lower() != new_action
+        ]
+        if not targets:
+            return True
+        refs: set[str] = set()
+        for order in targets:
+            refs |= self._pending_order_refs(order)
+        outcome = await self._cancel_pending_refs(
+            adapter,
+            deployment,
+            symbol,
+            refs,
+            what="supersede",
+            order_lock_held=order_lock_held,
+        )
+        if outcome is None or outcome.outstanding:
+            return False
+        # A target whose every ref came back ``unmatched`` was not found
+        # working by the cancel's own listing: it may have FILLED after the
+        # hook's fresh read, so its retirement is unproven and the new entry
+        # would sit beside a real lot the cap already subtracted (Opus
+        # bundle 130 C2). Same rule as the exit and expiry sweeps: a row is
+        # retired only when one of its refs named an order the cancel acted
+        # on.
+        # A target whose order the cancel found EXECUTED (partially filled
+        # before the cancel, or filled instead of cancelling) is unproven
+        # when its slot was freed as fill-less (Opus bundle 131 D1/D2). That
+        # is decided from the snapshot that freed it - the signal's
+        # ``PENDING_ENTRY_SUPERSEDES_KEY`` stamp - not from this fresh row,
+        # whose fill may have been booked after the cap counted it fill-less
+        # (Opus bundle 132 E1). Without a stamp the fresh row decides: a
+        # target already booked with fills was never subtracted.
+        unmatched = set(outcome.unmatched)
+        executed = set(outcome.executed)
+        freed_fill_less = superseded_pending_signal_ids(metadata)
+        unproven = [
+            order
+            for order in targets
+            if self._pending_order_refs(order) <= unmatched
+            or (
+                bool(self._pending_order_refs(order) & executed)
+                and (
+                    str(order.signal_id) in freed_fill_less
+                    or not order.has_booked_fills
+                )
+            )
+        ]
+        if unproven:
+            logger.error(
+                "Pending-entry supersede could not prove a target retired "
+                "fill-less (no working order matched, or it had executed); "
+                "the entry is refused",
+                extra={
+                    "data": {
+                        "deployment_id": str(deployment.id),
+                        "symbol": symbol,
+                        "signal_ids": sorted(
+                            str(order.signal_id) for order in unproven
+                        ),
+                    }
+                },
+            )
+            return False
+        resting[:] = [order for order in resting if order not in targets]
+        return True
+
+    @staticmethod
+    def _counted_retirable_pendings_missing(
+        counted: list[LivePendingEntryOrder],
+        fresh: list[LivePendingEntryOrder],
+        signal: TradeSignal,
+    ) -> list[LivePendingEntryOrder]:
+        """Counted fill-less pendings this signal retires that the hook's fresh read lost.
+
+        ``counted`` is the pass-level ``resting_pendings`` snapshot the open-
+        entry cap subtracted superseded pendings from; ``fresh`` is the hook's
+        own working-narrowed read moments later. A counted pending absent
+        from ``fresh`` either filled or was cancelled behind the runner's
+        back — either way the cap's subtraction is no longer provable, so the
+        caller must refuse rather than submit beside a possible real position.
+        Partially filled pendings are excluded: their filled part already
+        counts as an open position, so their disappearance cannot hide a
+        second lot. The retire predicate mirrors
+        ``_retire_superseded_pending_entries`` / ``_superseded_pending_count``.
+        """
+        metadata = signal.metadata or {}
+        new_is_pending = is_pending_entry_signal(metadata)
+        new_action = str(signal.action or "").strip().lower()
+        fresh_ids = {str(order.signal_id) for order in fresh}
+        return [
+            order
+            for order in counted
+            if not order.has_booked_fills
+            and (
+                new_is_pending
+                or str(order.action or "").strip().lower() != new_action
+            )
+            and str(order.signal_id) not in fresh_ids
+        ]
+
+    def _pending_supersede_hook(
+        self,
+        adapter: BaseLiveAdapter,
+        deployment: LiveDeploymentConfig,
+        symbol: str,
+        signal: TradeSignal,
+        *,
+        counted: list[LivePendingEntryOrder] | None = None,
+    ) -> PreSubmitHook:
+        """Build the pre-submit supersede hook for one entry intent (#527).
+
+        The daemon invokes the returned hook inside the account's
+        order-placement lock, after every validation and halt re-check and
+        immediately before ``adapter.submit_order`` — the last point where
+        cancelling the superseded pendings cannot strand the deployment
+        with neither the old order nor the new one. ``False`` refuses the
+        submission (the daemon releases the lease and records a refusal);
+        the resting pendings stay exactly as they were.
+
+        ``counted`` is the pass-level snapshot the open-entry cap used to
+        subtract superseded pendings (#562 re-check blocker): when a counted,
+        fill-less pending this signal would retire is absent from the hook's
+        fresh working read it may have FILLED between the two reads — the
+        cap subtracted it but no cancel will retire it — so the hook refuses
+        the entry (fail-closed: the signal is skipped this pass, never an
+        over-cap second lot).
+        """
+
+        async def _supersede() -> bool:
+            # ``require_working_proof``: the hook needs the resting set
+            # exactly. Its own fresh read is what a fill between the pass
+            # read and this chokepoint shows up in, so an unprovable
+            # working read here must refuse rather than fall back to
+            # every acked row (an acked row that filled would then read
+            # as still resting and the counted-missing check below could
+            # not catch it).
+            resting = await self._pending_entry_orders(
+                adapter, deployment, symbol, require_working_proof=True
+            )
+            if resting is None:
+                # The resting set cannot be proven: the ledger read failed
+                # or the broker's working-order list is unreadable
+                # (``_working_order_ids`` reports which), so neither the
+                # supersede nor the counted-missing check can run — refuse
+                # like the unprovable-cancel case below.
+                logger.error(
+                    "Internal strategy entry refused at submit: the resting "
+                    "pending entries cannot be proven, so the supersede "
+                    "cannot be proven",
+                    extra={
+                        "data": {
+                            "deployment_id": str(deployment.id),
+                            "symbol": symbol,
+                            "action": signal.action,
+                        }
+                    },
+                )
+                return False
+            if counted is not None:
+                missing = self._counted_retirable_pendings_missing(
+                    counted, resting, signal
+                )
+                if missing:
+                    logger.error(
+                        "Internal strategy entry refused at submit: a "
+                        "counted pending entry this signal supersedes is no "
+                        "longer working — it may have filled, so the cap "
+                        "subtraction cannot be proven",
+                        extra={
+                            "data": {
+                                "deployment_id": str(deployment.id),
+                                "symbol": symbol,
+                                "action": signal.action,
+                                "missing_signal_ids": sorted(
+                                    str(order.signal_id) for order in missing
+                                ),
+                            }
+                        },
+                    )
+                    return False
+            proceed = await self._retire_superseded_pending_entries(
+                adapter,
+                deployment,
+                symbol,
+                signal,
+                resting,
+                order_lock_held=True,
+            )
+            if not proceed:
+                logger.error(
+                    "Internal strategy entry refused at submit: the pending "
+                    "entries it supersedes could not be cancelled",
+                    extra={
+                        "data": {
+                            "deployment_id": str(deployment.id),
+                            "symbol": symbol,
+                            "action": signal.action,
+                        }
+                    },
+                )
+            return proceed
+
+        return _supersede
 
     async def _broker_held_symbols(
         self, adapter: BaseLiveAdapter, deployment: LiveDeploymentConfig
@@ -1280,10 +2247,37 @@ class InternalStrategyRunner:
         moment: datetime,
         open_entries: dict[str, int],
         max_open_per_symbol: int,
+        working_ids: set[str] | None = None,
         open_lots: dict[str, list[dict[str, Any]]] | None = None,
         hedged_book: bool = False,
     ) -> None:
         state_key = (str(deployment.id), symbol)
+        # #527: wall-clock pending-entry expiry runs before every early
+        # return below — a resting order dies at its expiry instant even on
+        # a pass with no new bar, a closed venue or an unresolvable calendar.
+        # This is also the startup/resume reconcile: the first pass after a
+        # restart cancels every pending already past its absolute expiry
+        # before any new signal is evaluated.
+        # One snapshot serves expiry, the open-entry cap's supersede
+        # exclusion and (via the pre-submit hook's own fresh read) the
+        # cancel itself — no extra broker round-trip per pass. It is
+        # narrowed by the SAME pass-level working-order read the cap count
+        # used, so the supersede subtraction can only remove pendings the
+        # count actually included (#562 re-check).
+        resting_pendings = (
+            await self._pending_entry_orders(
+                adapter, deployment, symbol, working_ids=working_ids
+            )
+            or []
+        )
+        expired_cancelled = await self._expire_pending_entries(
+            adapter,
+            deployment,
+            symbol,
+            moment=moment,
+            bar_seconds=bar_seconds,
+            orders=resting_pendings,
+        )
         calendar = self._symbol_calendar(adapter, symbol)
         if calendar is None:
             # The venue cannot be resolved: it may be session-bound, so
@@ -1635,15 +2629,17 @@ class InternalStrategyRunner:
             # deployment (cap or ledger unreadable): exits still flow, entries
             # do not — the fail-closed direction for new exposure.
             if max_open_per_symbol > 0 and bool(entries.iloc[position]):
-                # #528/#527: the live path cannot submit resting stop/limit
-                # entries yet, so a pending-entry signal must NOT degrade to
-                # a market entry (the backtest engine would rest the order).
-                # Fail closed: skip the entry loudly, exits unaffected.
+                # #527: the engine's pending-entry contract (#525) is honoured
+                # live — a non-MARKET spec emits a resting-order signal the
+                # adapter translates, never a degraded market entry. A broker
+                # that cannot carry protection on a resting entry is refused
+                # loudly here (and again at the gate and the adapter).
                 try:
-                    # Only ``order_type`` and ``level`` (indices 0-1) are
-                    # consumed below. ``expires_index`` is a relative
-                    # eval-frame index, NOT the engine's absolute bar
-                    # index — do not use it for bar arithmetic here.
+                    # Only the order type, level and expiry bounds (indices
+                    # 0-3) are consumed below. ``expires_index`` is a
+                    # relative eval-frame index, NOT the engine's absolute
+                    # bar index — ``expires_index - position`` is the
+                    # strategy's ``entry_expiry_bars``.
                     pending_spec = bundle.engine._entry_order_spec(
                         merged_row, position
                     )
@@ -1658,8 +2654,7 @@ class InternalStrategyRunner:
                         state_key[0],
                         f"pending_entry_invalid:{_iso(open_time)}",
                         "Internal strategy entry carries unreadable "
-                        "pending-entry keys; the live path cannot honour "
-                        "them and the signal is skipped",
+                        "pending-entry keys; the signal is skipped",
                         deployment_id=state_key[0],
                         symbol=symbol,
                         bar_open=_iso(open_time),
@@ -1668,23 +2663,160 @@ class InternalStrategyRunner:
                         level="warning",
                     )
                     continue
-                if pending_spec[0] is not OrderType.MARKET:
-                    self._report_once(
-                        state_key[0],
-                        f"pending_entry:{_iso(open_time)}",
-                        "Internal strategy entry asks for a resting "
-                        f"{pending_spec[0].value} order at "
-                        f"{pending_spec[1]!r}; live pending entries are not "
-                        "supported yet (#527), so the signal is skipped "
-                        "instead of entering at market",
-                        deployment_id=state_key[0],
-                        symbol=symbol,
-                        bar_open=_iso(open_time),
-                        entry_order_type=pending_spec[0].value,
-                        entry_level=pending_spec[1],
-                        level="warning",
+                pending_order_type = pending_spec[0]
+                is_pending_entry = pending_order_type is not OrderType.MARKET
+                pending_metadata: dict[str, Any] = {}
+                entry_reference = close_price
+                if is_pending_entry:
+                    if pending_order_type.value not in (
+                        adapter.pending_entry_order_types
+                    ):
+                        self._report_once(
+                            state_key[0],
+                            f"pending_unsupported:{state_key[1]}",
+                            "Internal strategy entry asks for a resting "
+                            f"{pending_order_type.value} order at "
+                            f"{pending_spec[1]!r}; the adapter cannot carry "
+                            "protective SL/TP on that order type, so the "
+                            "signal is skipped instead of entering at market",
+                            deployment_id=state_key[0],
+                            symbol=symbol,
+                            bar_open=_iso(open_time),
+                            entry_order_type=pending_order_type.value,
+                            entry_level=pending_spec[1],
+                            adapter=type(adapter).__name__,
+                            level="warning",
+                        )
+                        continue
+                    pending_level = pending_spec[1]
+                    if pending_level is None:
+                        # Engine contract: a non-MARKET spec always carries
+                        # its level; anything else is unreadable signal data.
+                        self._report_once(
+                            state_key[0],
+                            f"pending_entry_no_level:{state_key[1]}",
+                            "Internal strategy pending entry carries no "
+                            "level; the signal is skipped",
+                            deployment_id=state_key[0],
+                            symbol=symbol,
+                            bar_open=_iso(open_time),
+                            entry_order_type=pending_order_type.value,
+                            level="warning",
+                        )
+                        continue
+                    level = float(pending_level)
+                    # Sizing and level resolution run against the resting
+                    # level, the same reference the engine records on the
+                    # pending order — never the signal bar's close.
+                    entry_reference = level
+                    pending_metadata = {
+                        PENDING_ENTRY_ORDER_TYPE_KEY: pending_order_type.value,
+                        PENDING_ENTRY_LEVEL_KEY: level,
+                    }
+                    expires_index = pending_spec[2]
+                    bar_count_expiry: pd.Timestamp | None = None
+                    if expires_index is not None and expires_index <= position:
+                        # expiry_bars would be < 1 — a contract the gate's
+                        # parser refuses. Skip the entry cleanly instead of
+                        # emitting a signal that can only fail at submission.
+                        self._report_once(
+                            state_key[0],
+                            f"pending_expiry_before_signal:{_iso(open_time)}",
+                            "Internal strategy pending entry expires on or "
+                            "before its signal bar; the signal is skipped",
+                            deployment_id=state_key[0],
+                            symbol=symbol,
+                            bar_open=_iso(open_time),
+                            expires_index=expires_index,
+                            position=position,
+                            level="warning",
+                        )
+                        continue
+                    if (
+                        expires_index is not None
+                        and int(expires_index - position)
+                        > PENDING_ENTRY_MAX_EXPIRY_BARS
+                    ):
+                        # A bar count above the gate's cap would overflow the
+                        # absolute expiry below (``pd.Timedelta``) and escape
+                        # this loop, discarding the symbol's already-queued
+                        # exits with it. Skip only this entry (Opus bundle
+                        # 129 B1); the engine accepts such counts, live does
+                        # not (documented divergence).
+                        self._report_once(
+                            state_key[0],
+                            f"pending_expiry_above_cap:{_iso(open_time)}",
+                            "Internal strategy pending entry's bar-count "
+                            "expiry exceeds the live cap; the signal is "
+                            "skipped",
+                            deployment_id=state_key[0],
+                            symbol=symbol,
+                            bar_open=_iso(open_time),
+                            expiry_bars=int(expires_index - position),
+                            max_expiry_bars=PENDING_ENTRY_MAX_EXPIRY_BARS,
+                            level="warning",
+                        )
+                        continue
+                    if expires_index is not None:
+                        expiry_bars = int(expires_index - position)
+                        pending_metadata[PENDING_ENTRY_EXPIRY_BARS_KEY] = (
+                            expiry_bars
+                        )
+                        pending_metadata[PENDING_ENTRY_BAR_OPEN_KEY] = _iso(
+                            open_time
+                        )
+                        # #527 review: bar-count expiry is converted to an
+                        # absolute instant AT PLACEMENT so the sweep never
+                        # depends on the feed's history length. The engine
+                        # lets the order fill through the bar ``expiry_bars``
+                        # places after the signal bar and retires it once
+                        # that bar closes — ``bar_open + (expiry_bars + 1)``
+                        # bars on the nominal bar grid (session-bound
+                        # symbols approximate session gaps; documented).
+                        bar_count_expiry = open_time + pd.Timedelta(
+                            seconds=(expiry_bars + 1) * bar_seconds
+                        )
+                        if session_bound:
+                            # Documented divergence (#527): the bar-count
+                            # expiry runs on the nominal bar grid, so
+                            # session gaps are approximated, not counted —
+                            # surface it once per symbol instead of letting
+                            # live/backtest expiry parity silently differ.
+                            self._report_once(
+                                state_key[0],
+                                # Keyed per deployment: two deployments may
+                                # trade the same session-bound symbol, and a
+                                # symbol-only key would silence the second
+                                # one's warning for the process lifetime.
+                                f"pending_bar_expiry_session:{state_key[0]}:{symbol}",
+                                "Internal strategy pending entry uses a "
+                                "bar-count expiry on a session-bound "
+                                "symbol; the absolute expiry approximates "
+                                "session gaps on the nominal bar grid",
+                                level="warning",
+                                deployment_id=state_key[0],
+                                symbol=symbol,
+                                bar_open=_iso(open_time),
+                                expiry_bars=expiry_bars,
+                            )
+                    expires_time = pending_spec[3]
+                    explicit_expiry = (
+                        pd.Timestamp(expires_time)
+                        if expires_time is not None
+                        else None
                     )
-                    continue
+                    effective_expiries = [
+                        expiry
+                        for expiry in (bar_count_expiry, explicit_expiry)
+                        if expiry is not None
+                    ]
+                    if effective_expiries:
+                        # The engine expires at the EARLIEST bound: the
+                        # persisted absolute instant is the minimum of the
+                        # bar-count conversion and the explicit expiry.
+                        pending_metadata[PENDING_ENTRY_EXPIRY_TIME_KEY] = _iso(
+                            min(effective_expiries)
+                        )
                 try:
                     direction = bundle.engine._resolve_direction(merged_row)
                 except Exception as exc:  # except-kind: money-decision
@@ -1754,11 +2886,31 @@ class InternalStrategyRunner:
                     # the engine uses for sizing (one implementation, G03).
                     # Live never runs unprotected.
                     stop_loss = bundle.engine._risk_engine.fallback_stop(
-                        action=direction, entry_price=close_price
+                        action=direction, entry_price=entry_reference
                     )
                     fallback_stop = True
                 symbol_key = symbol.upper()
-                open_count = int(open_entries.get(symbol_key, 0))
+                raw_open_count = int(open_entries.get(symbol_key, 0))
+                # #562 review: pendings count toward the cap like any
+                # unfilled entry (#360 rules included), EXCEPT the working
+                # ones this signal's pre-submit supersede retires — counting
+                # those would refuse the cancel/replace the engine allows.
+                # ``resting_pendings`` is narrowed by the same pass-level
+                # working read the count used, so every row subtracted here
+                # was counted; a filled-but-unbooked pending is not working
+                # and keeps counting. The subtraction is clamped to this
+                # symbol's own count so it can never go negative — and the
+                # engine-wide total below subtracts exactly what the
+                # per-symbol clamp removed, never more.
+                superseded_pendings = min(
+                    self._superseded_pending_count(
+                        resting_pendings,
+                        is_pending_entry=is_pending_entry,
+                        action="buy" if direction == "LONG" else "sell",
+                    ),
+                    raw_open_count,
+                )
+                open_count = raw_open_count - superseded_pendings
                 if open_count >= max_open_per_symbol:
                     # The deployment already holds the configured number of
                     # open entries on this symbol; the runner does not
@@ -1777,7 +2929,9 @@ class InternalStrategyRunner:
                         level="warning",
                     )
                     continue
-                total_open = sum(open_entries.values())
+                total_open = (
+                    sum(open_entries.values()) - (raw_open_count - open_count)
+                )
                 if total_open >= TRADE_ENGINE_MAX_POSITIONS:
                     self._report_once(
                         state_key[0],
@@ -1796,6 +2950,21 @@ class InternalStrategyRunner:
                 )
                 entry_metadata = dict(common_metadata)
                 entry_metadata["internal_direction"] = direction
+                entry_metadata.update(pending_metadata)
+                # #562 decision (k)(a): name the counted pendings this signal
+                # supersedes so the entry gate frees exactly their account
+                # and deployment cap slots. Only when the per-symbol clamp
+                # subtracted something; the pre-submit hook still refuses
+                # unless their cancel is proven.
+                if superseded_pendings:
+                    entry_metadata[PENDING_ENTRY_SUPERSEDES_KEY] = sorted(
+                        str(order.signal_id)
+                        for order in self._superseded_counted_pendings(
+                            resting_pendings,
+                            is_pending_entry=is_pending_entry,
+                            action="buy" if direction == "LONG" else "sell",
+                        )
+                    )
                 if fallback_stop:
                     entry_metadata["internal_stop_source"] = "fallback_pct"
                 if take_profit is None:
@@ -1812,7 +2981,7 @@ class InternalStrategyRunner:
                         TradeSignal(
                             action="buy" if direction == "LONG" else "sell",
                             symbol=symbol,
-                            entry_price=close_price,
+                            entry_price=entry_reference,
                             stop_loss=stop_loss,
                             take_profit=take_profit,
                             timeframe=timeframe,
@@ -1833,19 +3002,87 @@ class InternalStrategyRunner:
         else:
             self._last_bar[state_key] = latest_open
 
-        if any(
+        has_exit_intent = any(
             str((signal.metadata or {}).get("signal_intent") or "")
             == SIGNAL_INTENT_EXIT
             for _position, signal in intents
-        ):
+        )
+        # #562 pre-mortem: every ref THIS pass's own sweeps retire is
+        # accumulated, so the same-bar re-entry's supersede hook can tell its
+        # pass's cancellation from a vanishing working list (a phantom fill).
+        # The expiry sweep's refs arrive as ``expired_cancelled``; the #382
+        # exit sweep's arrive here.
+        pass_retired_refs: set[str] = set()
+        if has_exit_intent:
             # #382 maintainer default: a strategy exit retires this
             # deployment's still-working entry orders for the symbol first,
             # so a late fill cannot open a lot the exit already closed past.
-            await self._cancel_working_entry_orders(adapter, deployment, symbol)
+            pass_retired_refs |= await self._cancel_working_entry_orders(
+                adapter, deployment, symbol
+            )
 
+        exit_cancel_bars: set[str] = set()
+        # Set once a pending entry is submitted (or may have reached the
+        # broker) earlier in THIS pass: only then can an exit bar still find
+        # a resting pending the pre-loop ledger sweep could not see. Without
+        # it the in-loop sweep would re-cancel the same persisted refs the
+        # pre-loop sweep already retired.
+        pending_submitted_this_pass = False
         for _position, signal in intents:
+            signal_metadata = signal.metadata or {}
+            pre_submit: PreSubmitHook | None = None
+            if is_exit_order(signal.action, signal_metadata):
+                # #527 engine parity: an exits signal retires every resting
+                # pending entry created on an EARLIER bar — including one
+                # submitted earlier in THIS pass, which the pre-loop sweep
+                # could not see (it was not persisted yet). Once per exit
+                # bar; the sweep is a no-op when nothing unfilled remains.
+                # Same-bar entries are appended after the exit, so they are
+                # never caught by this cancel.
+                exit_bar = str(
+                    signal_metadata.get("internal_bar_close")
+                    or signal_metadata.get("internal_bar_open")
+                    or ""
+                )
+                if (
+                    pending_submitted_this_pass
+                    and exit_bar
+                    and exit_bar not in exit_cancel_bars
+                ):
+                    exit_cancel_bars.add(exit_bar)
+                    pass_retired_refs |= await self._cancel_working_entry_orders(
+                        adapter, deployment, symbol
+                    )
+            else:
+                # #527 + review decision (c): validate first, then
+                # cancel/replace. The supersede runs inside the daemon's
+                # submission section via ``pre_submit`` — after sizing, the
+                # entry gate, every halt re-check and the pre-submit caps —
+                # so a signal refused anywhere upstream leaves the resting
+                # pending it would have superseded untouched, exactly like
+                # the backtest engine. A pending entry replaces every
+                # resting pending for the symbol; a market entry cancels
+                # opposite-side pendings only. When the cancel cannot be
+                # proven complete the hook refuses the entry rather than
+                # risking a coexistence the engine never allows.
+                pre_submit = self._pending_supersede_hook(
+                    adapter,
+                    deployment,
+                    symbol,
+                    signal,
+                    counted=[
+                        order
+                        for order in resting_pendings
+                        if not (
+                            self._pending_order_refs(order)
+                            & (expired_cancelled | pass_retired_refs)
+                        )
+                    ],
+                )
             try:
-                outcome = await self._submit_signal(adapter, deployment, signal)
+                outcome = await self._submit_signal(
+                    adapter, deployment, signal, pre_submit
+                )
             except asyncio.CancelledError:
                 raise
             except Exception as exc:  # except-kind: money-decision
@@ -1871,6 +3108,11 @@ class InternalStrategyRunner:
                     level="warning",
                     outcome=str(outcome),
                 )
+            if (
+                is_pending_entry_signal(signal_metadata)
+                and outcome in _SUBMIT_MAY_HAVE_REACHED_BROKER
+            ):
+                pending_submitted_this_pass = True
             if (
                 (signal.metadata or {}).get("internal_direction")
                 and outcome in _SUBMIT_MAY_HAVE_REACHED_BROKER
@@ -1898,6 +3140,44 @@ class InternalStrategyRunner:
         symbol_coverage = _account_symbol_coverage(deployments)
         for deployment in deployments:
             if not _deployment_is_active_internal(deployment):
+                # #562 decision (e): a non-ACTIVE internal deployment's
+                # resting pendings are still live exposure — a PAUSED
+                # deployment gets no exits from this runner, so a GTC
+                # pending placed before the pause could fill later and
+                # open a position nothing manages. STOPPED deployments are
+                # covered by the daemon's cancel-and-flatten enforcement;
+                # every other non-ACTIVE internal status is swept here.
+                if (
+                    _deployment_is_internal_source(deployment)
+                    and str(deployment.status or "").strip().upper() != "STOPPED"
+                ):
+                    paused_adapter = adapters.get(str(deployment.account_id))
+                    if paused_adapter is not None:
+                        if await self._sweep_paused_pending_entries(
+                            paused_adapter, deployment, reason="paused"
+                        ):
+                            self._report_once(
+                                str(deployment.id),
+                                "unmanaged_pending_sweep:paused",
+                                "Internal deployment is paused; its resting "
+                                "pending entries were cancelled because "
+                                "nothing manages them",
+                                deployment_id=str(deployment.id),
+                            )
+                    else:
+                        # No adapter can serve the sweep, but a GTC pending
+                        # placed before the pause may still rest at the
+                        # broker — name the gap once instead of skipping
+                        # silently (#562 pre-mortem).
+                        self._report_once(
+                            str(deployment.id),
+                            "paused_pending_no_adapter",
+                            "Internal deployment is paused but its account "
+                            "has no connected adapter; resting pending "
+                            "entries cannot be cancelled and may fill "
+                            "unmanaged",
+                            deployment_id=str(deployment.id),
+                        )
                 continue
             if not _internal_runner_opted_in(deployment):
                 # Maintainer decision (e): existing ACTIVE internal
@@ -1912,6 +3192,25 @@ class InternalStrategyRunner:
                     deployment_id=str(deployment.id),
                     level="warning",
                 )
+                # #562 decision (h): opting out stops the runner managing
+                # this deployment, so a resting pending it placed earlier
+                # would fill into a position nothing manages — same
+                # rationale as the PAUSED sweep. No adapter means nothing
+                # can be cancelled; the deployment is reported and skipped.
+                opted_out_adapter = adapters.get(str(deployment.account_id))
+                if opted_out_adapter is not None and (
+                    await self._sweep_paused_pending_entries(
+                        opted_out_adapter, deployment, reason="opted_out"
+                    )
+                ):
+                    self._report_once(
+                        str(deployment.id),
+                        "unmanaged_pending_sweep:opted_out",
+                        "Internal deployment is not opted into the strategy "
+                        "runner; its resting pending entries were cancelled "
+                        "because nothing manages them",
+                        deployment_id=str(deployment.id),
+                    )
                 continue
             adapter = adapters.get(str(deployment.account_id))
             if adapter is None:
@@ -1946,7 +3245,28 @@ class InternalStrategyRunner:
                     deployment_id=str(deployment.id),
                     error=str(exc),
                 )
+                # #562 decision (h): an unusable config skips evaluation
+                # entirely, so resting pendings placed earlier are unmanaged
+                # — cancel them through the same sweep path.
+                if await self._sweep_paused_pending_entries(
+                    adapter, deployment, reason="unusable_config"
+                ):
+                    self._report_once(
+                        deployment_id,
+                        "unmanaged_pending_sweep:unusable_config",
+                        "Internal deployment configuration is unusable; its "
+                        "resting pending entries were cancelled because "
+                        "nothing manages them",
+                        deployment_id=deployment_id,
+                        error=str(exc),
+                    )
                 continue
+            # #562 pre-mortem: a pending resting on a symbol the deployment
+            # no longer lists is unreachable by ``_evaluate_symbol`` — sweep
+            # it before evaluation, whether or not the adapter can serve
+            # bars and whether or not the configured set is empty (an empty
+            # set orphans every resting pending).
+            await self._sweep_orphaned_pending_entries(adapter, deployment, symbols)
             if not _adapter_serves_bars(adapter, timeframe):
                 self._report_once(
                     deployment_id,
@@ -1958,11 +3278,41 @@ class InternalStrategyRunner:
                     adapter=type(adapter).__name__,
                     timeframe=timeframe,
                 )
+                # #562 decision (h): no bars means no expiry sweep and no
+                # supersede — resting pendings are unmanaged; cancel them
+                # through the same sweep path.
+                if await self._sweep_paused_pending_entries(
+                    adapter, deployment, reason="adapter_cannot_serve_bars"
+                ):
+                    self._report_once(
+                        deployment_id,
+                        "unmanaged_pending_sweep:adapter_cannot_serve_bars",
+                        "Adapter cannot serve market data for this "
+                        "deployment's timeframe; its resting pending "
+                        "entries were cancelled because nothing manages "
+                        "them",
+                        deployment_id=deployment_id,
+                    )
                 continue
             if not symbols:
                 continue
             bundle = self._bundle(deployment, timeframe)
             if bundle is None:
+                # #562 decision (h): a strategy that cannot be resolved,
+                # read or loaded skips evaluation entirely — no expiry
+                # sweep, no supersede — so resting pendings are unmanaged;
+                # cancel them through the same sweep path.
+                if await self._sweep_paused_pending_entries(
+                    adapter, deployment, reason="strategy_load_failure"
+                ):
+                    self._report_once(
+                        deployment_id,
+                        "unmanaged_pending_sweep:strategy_load_failure",
+                        "Internal deployment strategy cannot be loaded; its "
+                        "resting pending entries were cancelled because "
+                        "nothing manages them",
+                        deployment_id=deployment_id,
+                    )
                 continue
             # Entry caps need the configured per-symbol limit AND a readable
             # ledger. When either is unusable the deployment's *entries* are
@@ -1998,6 +3348,12 @@ class InternalStrategyRunner:
                     max_open_per_symbol = 0
             open_entries: dict[str, int] = {}
             open_lots: dict[str, list[dict[str, Any]]] | None = None
+            # The pass-level broker working-order snapshot the open-entry
+            # count is built from. ``None`` means it was never fetched (no
+            # unfilled refs, entries disabled, or the read failed), so the
+            # per-symbol pending read falls back to its own probe — the cap
+            # can only subtract pendings this same snapshot counted.
+            broker_working_ids: set[str] | None = None
             if max_open_per_symbol > 0:
                 try:
                     unfilled_refs = await asyncio.to_thread(
@@ -2031,6 +3387,7 @@ class InternalStrategyRunner:
                         max_open_per_symbol = 0
                     else:
                         working_ids = fetched
+                        broker_working_ids = fetched
                         if unfilled_refs - working_ids:
                             # Some unfilled entry is no longer working: it is
                             # either dead or filled-but-unbooked, and only
@@ -2141,6 +3498,7 @@ class InternalStrategyRunner:
                         moment=symbol_moment,
                         open_entries=open_entries,
                         max_open_per_symbol=max_open_per_symbol,
+                        working_ids=broker_working_ids,
                         open_lots=open_lots,
                         hedged_book=hedged_book,
                     )
@@ -2166,9 +3524,18 @@ async def run_internal_strategy_loop(
     submit_signal: SubmitSignal,
     interval_seconds: float = INTERNAL_RUNNER_TICK_SECONDS,
     runner: InternalStrategyRunner | None = None,
+    mutation_gate: BrokerMutationGate | None = None,
 ) -> None:
-    """Drive ``runner`` forever. One failed tick never ends the loop."""
-    runner = runner or InternalStrategyRunner(submit_signal=submit_signal)
+    """Drive ``runner`` forever. One failed tick never ends the loop.
+
+    ``mutation_gate`` is the daemon's shutdown-ledger gate: the runner's
+    pre-exit cancel of still-working entry orders is a broker mutation the
+    drain must wait for (order submissions register themselves on the same
+    ledger inside the submission chokepoint).
+    """
+    runner = runner or InternalStrategyRunner(
+        submit_signal=submit_signal, mutation_gate=mutation_gate
+    )
     while True:
         try:
             await runner.run_once(

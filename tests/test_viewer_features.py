@@ -11046,3 +11046,71 @@ def test_merge_sentinel_in_asset_classes_never_becomes_the_class() -> None:
         }
     )
     assert payload.get("asset_class") != "mixed"
+
+
+class TestViewerSummaryIOPattern:
+    """The viewer's catalog summary keeps the same cheap rule as the catalog
+    builder: statistics first, a boundary row read only when that row group's
+    statistic is missing, and omitted bounds (never a crash) when the file's
+    timestamps parse to nothing."""
+
+    @staticmethod
+    def _multi_group_file(path: Path) -> None:
+        import pyarrow as pa
+        import pyarrow.parquet as pq
+
+        pq.write_table(
+            pa.table(
+                {
+                    "timestamp": pd.date_range(
+                        "2024-01-01", periods=4, freq="D", tz="UTC"
+                    ),
+                    "close": [1.0, 2.0, 3.0, 4.0],
+                }
+            ),
+            path,
+            row_group_size=1,
+        )
+
+    def test_complete_statistics_read_no_row_groups(self, tmp_path, monkeypatch):
+        import pyarrow.parquet as pq
+
+        from tests.helpers.parquet_probe import (
+            NoRowGroupReadsParquetFile,
+            patch_parquet_file,
+        )
+
+        path = tmp_path / "bars.parquet"
+        self._multi_group_file(path)
+        real = pq.ParquetFile(str(path))
+        assert real.metadata.num_row_groups > 1
+        patch_parquet_file(monkeypatch, NoRowGroupReadsParquetFile(real))
+
+        summary = viewer.http_helpers._read_parquet_summary(path)
+
+        assert summary["start"] == "2024-01-01"
+        assert summary["end"] == "2024-01-04"
+
+    def test_missing_bounds_are_omitted_not_crashed_on(self, tmp_path):
+        import pyarrow as pa
+        import pyarrow.parquet as pq
+
+        path = tmp_path / "nulls.parquet"
+        pq.write_table(
+            pa.table(
+                {
+                    "timestamp": pa.array(
+                        [None, None], type=pa.timestamp("us", tz="UTC")
+                    ),
+                    "close": [1.0, 2.0],
+                }
+            ),
+            path,
+            write_statistics=False,
+        )
+
+        summary = viewer.http_helpers._read_parquet_summary(path)
+
+        assert summary["rows"] == 2
+        assert summary["start"] is None
+        assert summary["end"] is None
