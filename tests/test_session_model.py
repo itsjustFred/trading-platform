@@ -1,0 +1,265 @@
+"""Characterization tests for the ``data_tools`` session-window models.
+
+These pin the behaviour that existed before the session-model refactor: the
+downloader-side policy raises on malformed clocks and uses edge-aware observed
+windows, while the validator reports malformed sessions and classifies gaps
+with its own median-of-days observed window. They must pass unchanged on both
+sides of the refactor.
+"""
+
+from __future__ import annotations
+
+from datetime import date
+
+import pandas as pd
+import pytest
+
+from data_tools import auto_download, validate
+
+
+def _ts(value: str) -> pd.Timestamp:
+    return pd.Timestamp(value)
+
+
+class TestSessionClockParsing:
+    @pytest.mark.parametrize("value", ["25:00", "9-17"])
+    def test_malformed_clock_is_none_for_validate_and_raises_for_auto_download(
+        self, value: str
+    ) -> None:
+        assert validate._parse_session_clock(value) is None
+        with pytest.raises(ValueError, match="invalid session clock"):
+            auto_download._parse_session_clock(value)
+
+    @pytest.mark.parametrize("value", [None, "", "   "])
+    def test_empty_clock_is_absent_for_validate_and_raises_for_auto_download(
+        self, value: object
+    ) -> None:
+        assert validate._parse_session_clock(value) is None
+        with pytest.raises(ValueError, match="session clock must not be empty"):
+            auto_download._parse_session_clock(value)
+
+    @pytest.mark.parametrize("value,expected", [("09:30", 570), ("24:00", 1440)])
+    def test_valid_clock_agrees(self, value: str, expected: int) -> None:
+        assert validate._parse_session_clock(value) == expected
+        assert auto_download._parse_session_clock(value) == expected
+
+
+class TestExplicitSessionWindow:
+    def test_auto_download_accepts_mapping_and_pair_and_ignores_string_config(self) -> None:
+        assert auto_download._explicit_session_window(
+            {"start": "09:30", "end": "16:00"}, None, None
+        ) == (570, 960)
+        assert auto_download._explicit_session_window(("09:30", "16:00"), None, None) == (
+            570,
+            960,
+        )
+        assert auto_download._explicit_session_window(None, None, None) is None
+        # The downloader policy has never accepted the validator's "HH:MM-HH:MM"
+        # string form; pinning that keeps the shared parser from widening it.
+        assert auto_download._explicit_session_window("09:30-16:00", None, None) is None
+
+    @pytest.mark.parametrize(
+        "session,start,end,message",
+        [
+            ({"start": "25:00", "end": "16:00"}, None, None, "invalid session clock"),
+            ({"start": "09:30", "end": "later"}, None, None, "invalid session clock"),
+            (None, "", "16:00", "session clock must not be empty"),
+            ({"start": "09:30"}, None, None, "session requires both start and end"),
+            (
+                {"start": "18:00", "end": "17:00"},
+                None,
+                None,
+                "session end must be after session start",
+            ),
+        ],
+    )
+    def test_auto_download_raises_on_malformed_window(
+        self, session: object, start: object, end: object, message: str
+    ) -> None:
+        with pytest.raises(ValueError, match=message):
+            auto_download._explicit_session_window(session, start, end)
+
+    def test_validate_distinguishes_absent_malformed_and_valid_windows(self) -> None:
+        assert validate._session_window(None) is None
+        assert validate._session_window("") is None
+        assert validate._session_window("   ") is None
+        assert validate._session_window({"start": None, "end": None}) is None
+        assert validate._session_window((None, None)) is None
+
+        for malformed in (
+            "25:00-16:00",
+            "9-17",
+            {"start": "09:30", "end": "later"},
+            ("09:30", "later"),
+            "garbage",
+        ):
+            assert validate._session_window(malformed) is validate.MALFORMED_SESSION
+
+        assert validate._session_window("09:30-16:00") == (570, 960)
+        assert validate._session_window("18:00 to 17:00") == (1080, 2460)
+        assert validate._session_window({"start": "18:00", "end": "17:00"}) == (1080, 2460)
+
+
+class TestObservedSessionWindow:
+    def test_validate_uses_median_of_days_including_partial_edges(self) -> None:
+        stamps = [
+            *pd.date_range("2024-01-02T11:00", periods=2, freq="1h", tz="UTC"),
+            *pd.date_range("2024-01-03T09:00", periods=3, freq="1h", tz="UTC"),
+            *pd.date_range("2024-01-04T09:00", periods=3, freq="1h", tz="UTC"),
+            *pd.date_range("2024-01-05T09:00", periods=2, freq="1h", tz="UTC"),
+        ]
+
+        assert validate._observed_session_window(stamps, "1h") == (540, 720)
+
+    def test_auto_download_uses_edge_aware_first_and_last_partial_days(self) -> None:
+        first_partial = [
+            *pd.date_range("2024-01-02T11:00", periods=5, freq="1h", tz="UTC"),
+            *pd.date_range("2024-01-03T09:00", periods=7, freq="1h", tz="UTC"),
+            *pd.date_range("2024-01-04T09:00", periods=7, freq="1h", tz="UTC"),
+        ]
+        last_partial = [
+            *pd.date_range("2024-01-02T09:00", periods=7, freq="1h", tz="UTC"),
+            *pd.date_range("2024-01-03T09:00", periods=7, freq="1h", tz="UTC"),
+            *pd.date_range("2024-01-04T09:00", periods=3, freq="1h", tz="UTC"),
+        ]
+
+        assert auto_download._observed_session_window(
+            first_partial,
+            60.0,
+            start_ts=_ts("2024-01-02T11:30:00Z"),
+            end_ts=_ts("2024-01-04T16:00:00Z"),
+        ) == (540, 960)
+        assert auto_download._observed_session_window(
+            last_partial,
+            60.0,
+            start_ts=_ts("2024-01-02T09:00:00Z"),
+            end_ts=_ts("2024-01-04T11:00:00Z"),
+        ) == (540, 960)
+
+    def test_auto_download_still_refuses_unbounded_mixed_windows(self) -> None:
+        stamps = [
+            *pd.date_range("2024-01-02T09:00", periods=5, freq="1h", tz="UTC"),
+            *pd.date_range("2024-01-03T10:00", periods=5, freq="1h", tz="UTC"),
+        ]
+
+        assert auto_download._observed_session_window(stamps, 60.0) is None
+
+
+class TestTradingMinutesAndBars:
+    _SESSION = (540, 1020)  # 09:00-17:00 on the timestamp's own day grid.
+
+    def test_session_trading_minutes_excludes_weekend_and_holiday(self) -> None:
+        weekday = auto_download._session_trading_minutes_between(
+            _ts("2024-01-02T12:00:00Z"), _ts("2024-01-04T10:00:00Z"), self._SESSION
+        )
+        holiday = auto_download._session_trading_minutes_between(
+            _ts("2024-01-02T12:00:00Z"),
+            _ts("2024-01-04T10:00:00Z"),
+            self._SESSION,
+            frozenset({date(2024, 1, 3)}),
+        )
+        weekend = auto_download._session_trading_minutes_between(
+            _ts("2024-01-05T12:00:00Z"), _ts("2024-01-08T10:00:00Z"), self._SESSION
+        )
+
+        assert weekday == 840.0
+        assert holiday == 360.0
+        assert weekend == 360.0
+
+    def test_expected_trading_bars_distinguishes_session_and_plain_grid(self) -> None:
+        start = _ts("2024-01-02T09:00:00Z")
+        end = _ts("2024-01-04T10:00:00Z")
+        holidays = frozenset({date(2024, 1, 3)})
+
+        assert auto_download._expected_trading_bars(start, end, 60.0, self._SESSION) == 18
+        assert (
+            auto_download._expected_trading_bars(start, end, 60.0, self._SESSION, holidays)
+            == 10
+        )
+        assert auto_download._expected_trading_bars(start, end, 60.0) == 50
+        assert auto_download._expected_trading_bars(start, end, 60.0, None, holidays) == 26
+
+    def test_wall_clock_trading_minutes_subtracts_weekend_and_holiday(self) -> None:
+        weekday = auto_download._trading_minutes_between(
+            _ts("2024-01-02T12:00:00Z"), _ts("2024-01-04T10:00:00Z")
+        )
+        holiday = auto_download._trading_minutes_between(
+            _ts("2024-01-02T12:00:00Z"),
+            _ts("2024-01-04T10:00:00Z"),
+            frozenset({date(2024, 1, 3)}),
+        )
+        weekend = auto_download._trading_minutes_between(
+            _ts("2024-01-05T12:00:00Z"), _ts("2024-01-08T10:00:00Z")
+        )
+
+        assert weekday == 2760.0
+        assert holiday == 1320.0
+        assert weekend == 1320.0
+
+
+class TestGapClassification:
+    def test_weekend_holiday_overnight_and_no_session_classifications(self) -> None:
+        assert validate._gap_classification(
+            _ts("2024-01-05T22:00:00Z"), _ts("2024-01-08T00:00:00Z"), "forex", "1h"
+        ) == "weekend"
+        assert validate._gap_classification(
+            _ts("2024-07-03T16:00:00Z"),
+            _ts("2024-07-05T09:30:00Z"),
+            "equity",
+            "1h",
+            session={"start": "09:30", "end": "16:00"},
+        ) == "holiday"
+        assert validate._gap_classification(
+            _ts("2024-07-03T16:00:00Z"), _ts("2024-07-05T09:30:00Z"), "forex", "1h"
+        ) == "data"
+        assert validate._gap_classification(
+            _ts("2024-01-09T16:00:00Z"), _ts("2024-01-10T09:30:00Z"), "forex", "1h"
+        ) == "data"
+
+    def test_overnight_session_crossing_midnight(self) -> None:
+        session = {"start": "18:00", "end": "17:00"}
+        assert validate._session_window(session) == (1080, 2460)
+        assert validate._gap_classification(
+            _ts("2024-01-09T20:00:00Z"),
+            _ts("2024-01-10T02:00:00Z"),
+            "futures",
+            "1h",
+            session=session,
+        ) == "session"
+        assert validate._gap_classification(
+            _ts("2024-01-09T17:00:00Z"),
+            _ts("2024-01-09T18:00:00Z"),
+            "futures",
+            "1h",
+            session=session,
+        ) == "overnight"
+        with pytest.raises(ValueError, match="session end must be after session start"):
+            auto_download._explicit_session_window(session, None, None)
+
+    @pytest.mark.parametrize(
+        "session",
+        ["25:00-16:00", "9-17", {"start": "09:30", "end": "later"}],
+    )
+    def test_malformed_session_is_reported_and_classifies_like_absent(
+        self, session: object
+    ) -> None:
+        validate.reset_malformed_session_warnings()
+        start = _ts("2026-09-08T15:00:00Z")
+        end = _ts("2026-09-08T15:30:00Z")
+        observed = (13 * 60 + 30, 20 * 60)
+
+        absent = validate._gap_classification(
+            start, end, "equity", "1m", observed_session=observed
+        )
+        malformed = validate._gap_classification(
+            start,
+            end,
+            "equity",
+            "1m",
+            session=session,
+            observed_session=observed,
+        )
+
+        assert validate._session_window(session) is validate.MALFORMED_SESSION
+        assert absent == "session"
+        assert malformed == absent
