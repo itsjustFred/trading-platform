@@ -128,7 +128,7 @@ import asyncio
 import contextlib
 import hashlib
 import math
-from collections.abc import AsyncIterator, Awaitable, Callable, Iterable, Mapping
+from collections.abc import AsyncIterator, Awaitable, Callable, Collection, Iterable, Mapping
 from dataclasses import dataclass
 from datetime import datetime, timezone
 from pathlib import Path
@@ -160,6 +160,7 @@ from live_runner.ledger.store import (
     list_live_deployment_open_position_lots,
     list_live_deployment_pending_entry_orders,
     list_live_deployment_unfilled_entry_order_refs,
+    list_live_deployment_unfilled_entry_orders,
 )
 from live_runner.pending_entries import (
     PENDING_ENTRY_BAR_OPEN_KEY,
@@ -1904,7 +1905,8 @@ class InternalStrategyRunner:
         working list does not cover. ``None`` fails closed — the caller
         disables entries rather than guess — and is reported once per
         deployment. Over-counts when another deployment holds the symbol:
-        that only blocks entries.
+        that only blocks entries, and on a proven-hedged account
+        :meth:`_drop_proven_foreign_symbols` removes the over-count (#593).
         """
         deployment_id = str(deployment.id)
         try:
@@ -2011,6 +2013,89 @@ class InternalStrategyRunner:
             ):
                 held.add(symbol)
         return held
+
+    async def _drop_proven_foreign_symbols(
+        self,
+        adapter: BaseLiveAdapter,
+        deployment: LiveDeploymentConfig,
+        held: set[str],
+        working_ids: Collection[str],
+    ) -> set[str]:
+        """Drop held symbols whose every position is proven another's (#593).
+
+        ``_broker_held_symbols`` counts per symbol, so on a hedged account a
+        sibling deployment's position makes this deployment's dead unfilled
+        entry look filled-but-unbooked and blocks its entries for as long as
+        the sibling holds. On a proven-hedged book each entry is its own
+        position, so ``resolve_owned_positions`` - the exclusive-opener rule
+        the scoped STOPPED sweep and the deployment cap use - can tell the
+        dead entries' own positions from foreign ones.
+
+        A symbol is dropped only when every one of its position rows carries
+        an id the resolution classified as foreign. Anything less - not a
+        proven-hedged account, no attribution capability, an unresolved
+        position, a row with no id, a position the resolution never saw, a
+        failed ledger/lock/broker read - keeps ``held`` as it is: the
+        symbol-level over-count only blocks entries, the fail-closed side.
+
+        ``resolve_owned_positions`` rewrites the adapter's position maps, so
+        it and the row read run under the account's order-placement lock
+        (the adapter contract). ``run_once`` does not hold that lock here.
+        """
+        if not adapter_implements(adapter, BaseLiveAdapter.resolve_owned_positions):
+            return held
+        if (await _adapter_account_type(adapter)) != "hedged":
+            return held
+        deployment_id = str(deployment.id)
+        working = {str(order_id) for order_id in working_ids}
+        try:
+            dead_entry_ids = {
+                order.signal_id
+                for order in await asyncio.to_thread(
+                    list_live_deployment_unfilled_entry_orders, deployment_id
+                )
+                if not working.intersection(order.refs)
+            }
+            if not dead_entry_ids:
+                return held
+            async with account_order_placement(str(deployment.account_id)):
+                resolution = await adapter.resolve_owned_positions(dead_entry_ids)
+                positions = await adapter.get_positions()
+        except Exception as exc:  # except-kind: money-decision
+            self._report_once(
+                deployment_id,
+                "dead_entry_attribution",
+                "Dead unfilled entries could not be attributed to broker "
+                "positions on this hedged account; any held symbol keeps "
+                "blocking their re-entry",
+                level="warning",
+                deployment_id=deployment_id,
+                error=str(exc),
+            )
+            return held
+        if resolution.unresolved or not isinstance(positions, list):
+            return held
+        foreign = set(resolution.foreign_position_ids)
+        unproven: set[str] = set()
+        proven: set[str] = set()
+        for row in positions:
+            if not isinstance(row, dict):
+                return held
+            symbol = str(row.get("symbol") or "").strip().upper()
+            position_id = row.get("position_id")
+            if (
+                isinstance(position_id, int)
+                and not isinstance(position_id, bool)
+                and position_id in foreign
+            ):
+                proven.add(symbol)
+            else:
+                unproven.add(symbol)
+        return {
+            symbol
+            for symbol in held
+            if symbol not in proven or symbol in unproven
+        }
 
     async def _lot_position_map_blocks_entries(
         self,
@@ -3397,6 +3482,10 @@ class InternalStrategyRunner:
                             )
                             if held is None:
                                 max_open_per_symbol = 0
+                            elif held:
+                                held_symbols = await self._drop_proven_foreign_symbols(
+                                    adapter, deployment, held, working_ids
+                                )
                             else:
                                 held_symbols = held
                 if max_open_per_symbol > 0:

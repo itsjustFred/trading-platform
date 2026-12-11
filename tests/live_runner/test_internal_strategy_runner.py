@@ -6742,3 +6742,187 @@ def test_an_executed_target_booked_between_the_reads_still_refuses(
     )
     assert adapter.cancelled, "supersede never cancelled"
     assert sent == [], f"new pending submitted beside an executed one: {sent}"
+
+
+# ── #593: hedged dead unfilled entry vs a sibling's position ─────────────────
+
+
+class _OwnedResolvingAdapter(FakeAdapter):
+    """Hedged FakeAdapter whose ``resolve_owned_positions`` classifies the
+    book from a fixed ``OwnedPositionsResolution`` (#593)."""
+
+    def __init__(
+        self,
+        *args: Any,
+        resolution: Any = None,
+        resolve_error: Exception | None = None,
+        acct_type: Any = "hedged",
+        **kwargs: Any,
+    ) -> None:
+        super().__init__(*args, **kwargs)
+        self._resolution = resolution
+        self._resolve_error = resolve_error
+        self._acct_type = acct_type
+        self.resolve_calls: list[set[str]] = []
+
+    async def account_type(self) -> Any:
+        return self._acct_type
+
+    async def resolve_owned_positions(self, owned_entry_signal_ids: Any) -> Any:
+        self.resolve_calls.append(set(owned_entry_signal_ids))
+        if self._resolve_error is not None:
+            raise self._resolve_error
+        return self._resolution
+
+
+def _dead_entry_rig(
+    tmp_path: Path,
+    monkeypatch: pytest.MonkeyPatch,
+    adapter: Any,
+) -> tuple[list[Any], list[set[str] | None]]:
+    """One dead (not working, fill-less) AAPL entry ``sig-dead`` whose order
+    ``bo-dead`` the broker no longer lists; the counts read records the
+    ``broker_held_symbols`` the runner hands it and returns the real count
+    rule's verdict for that one entry (open iff AAPL is held)."""
+    import live_runner.internal_strategy_runner as runner_mod
+    from live_runner.ledger.store import LiveUnfilledEntryOrder
+
+    monkeypatch.setattr(
+        runner_mod,
+        "list_live_deployment_unfilled_entry_order_refs",
+        lambda deployment_id: {"bo-dead", "sig-dead"},
+    )
+    monkeypatch.setattr(
+        runner_mod,
+        "list_live_deployment_unfilled_entry_orders",
+        lambda deployment_id: [
+            LiveUnfilledEntryOrder(
+                signal_id="sig-dead", symbol="AAPL", refs=("bo-dead", "sig-dead")
+            )
+        ],
+    )
+    seen_held: list[set[str] | None] = []
+
+    def fake_counts(deployment_id, working_order_ids=None, broker_held_symbols=None):
+        held = set(broker_held_symbols) if broker_held_symbols is not None else None
+        seen_held.append(held)
+        return {"AAPL": 1} if held is None or "AAPL" in held else {}
+
+    monkeypatch.setattr(
+        runner_mod, "list_live_deployment_open_entry_counts_by_symbol", fake_counts
+    )
+    adapter.working_ids = set()
+    path = _strategy_file(tmp_path, META)
+    sent, submit = _collect()
+    runner = _runner(submit, path=path, module=_module_with(_entry_strategy))
+    _guard_pass(runner, [_deployment()], adapter, BASE + timedelta(seconds=70))
+    return sent, seen_held
+
+
+def test_hedged_dead_entry_is_not_held_by_a_siblings_position(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    """#593: on a proven-hedged account, a sibling deployment's AAPL position
+    (proven foreign: its opener is not this deployment's dead entry) must not
+    make the dead entry count as open — the next entry submits."""
+    from live_runner.base_adapter import OwnedPositionsResolution
+
+    adapter = _OwnedResolvingAdapter(
+        resolution=OwnedPositionsResolution(
+            owned_position_ids=(), unresolved=(), foreign_position_ids=(77,)
+        )
+    )
+    adapter.positions = [{"symbol": "AAPL", "qty": 5.0, "position_id": 77}]
+
+    sent, seen_held = _dead_entry_rig(tmp_path, monkeypatch, adapter)
+
+    assert adapter.resolve_calls == [{"sig-dead"}]
+    assert seen_held == [set()]
+    assert len(sent) == 1
+
+
+def test_hedged_dead_entry_own_position_still_counts(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    """The #360 protection stays: when the position on AAPL was opened by the
+    dead entry itself (filled but not yet booked) the symbol stays held."""
+    from live_runner.base_adapter import OwnedPositionsResolution
+
+    adapter = _OwnedResolvingAdapter(
+        resolution=OwnedPositionsResolution(
+            owned_position_ids=(77,), unresolved=(), foreign_position_ids=(78,)
+        )
+    )
+    adapter.positions = [
+        {"symbol": "AAPL", "qty": 5.0, "position_id": 77},
+        {"symbol": "AAPL", "qty": 3.0, "position_id": 78},
+    ]
+
+    sent, seen_held = _dead_entry_rig(tmp_path, monkeypatch, adapter)
+
+    assert seen_held == [{"AAPL"}]
+    assert sent == []
+
+
+@pytest.mark.parametrize(
+    "case",
+    ["unresolved", "resolve_raises", "row_without_position_id", "new_position"],
+)
+def test_hedged_dead_entry_unproven_foreignness_keeps_the_symbol_held(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch, case: str
+) -> None:
+    """Narrowing needs positive proof per position. An unresolved position,
+    a failed resolution, a row with no position id, or a position the
+    resolution never classified all keep the symbol-level check."""
+    from live_runner.base_adapter import OwnedPositionsResolution
+
+    resolution = OwnedPositionsResolution(
+        owned_position_ids=(), unresolved=(), foreign_position_ids=(77,)
+    )
+    positions: list[dict[str, Any]] = [
+        {"symbol": "AAPL", "qty": 5.0, "position_id": 77}
+    ]
+    error: Exception | None = None
+    if case == "unresolved":
+        resolution = OwnedPositionsResolution(
+            owned_position_ids=(),
+            unresolved=("position 78:no-opening-order",),
+            foreign_position_ids=(77,),
+        )
+    elif case == "resolve_raises":
+        error = RuntimeError("order list unreadable")
+    elif case == "row_without_position_id":
+        positions.append({"symbol": "AAPL", "qty": 2.0})
+    else:
+        positions.append({"symbol": "AAPL", "qty": 2.0, "position_id": 79})
+    adapter = _OwnedResolvingAdapter(resolution=resolution, resolve_error=error)
+    adapter.positions = positions
+
+    sent, seen_held = _dead_entry_rig(tmp_path, monkeypatch, adapter)
+
+    assert seen_held == [{"AAPL"}]
+    assert sent == []
+
+
+@pytest.mark.parametrize("acct_type", ["netted", None])
+def test_non_hedged_dead_entry_keeps_the_symbol_level_check(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch, acct_type: Any
+) -> None:
+    """Netted (or unreadable) accounts keep the symbol-level check: one
+    position there can merge several deployments' entries, so foreignness
+    is never proven by position."""
+    from live_runner.base_adapter import OwnedPositionsResolution
+
+    adapter = _OwnedResolvingAdapter(
+        resolution=OwnedPositionsResolution(
+            owned_position_ids=(), unresolved=(), foreign_position_ids=(77,)
+        ),
+        acct_type=acct_type,
+    )
+    adapter.positions = [{"symbol": "AAPL", "qty": 5.0, "position_id": 77}]
+
+    sent, seen_held = _dead_entry_rig(tmp_path, monkeypatch, adapter)
+
+    assert adapter.resolve_calls == []
+    assert seen_held == [{"AAPL"}]
+    assert sent == []
