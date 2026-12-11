@@ -2090,3 +2090,62 @@ def test_every_declared_rule_lists_its_stats_keys():
     from runner.engines.native_adapter import NativeAdapter
 
     assert set(NativeAdapter.supported_rule_names) == set(RULE_STAT_KEYS)
+
+
+# ─── #431: shared rule-set helpers for the entry points ─────────────────────
+
+
+def test_normalize_rule_set_treats_an_empty_section_as_no_rules():
+    from runner.engines.rules import BacktestRuleSet, normalize_rule_set
+
+    assert normalize_rule_set(None) is None
+    assert normalize_rule_set({}) is None
+    assert normalize_rule_set(BacktestRuleSet()) is None
+    ruled = normalize_rule_set({"loss_breaker": {}})
+    assert isinstance(ruled, BacktestRuleSet)
+    assert ruled.loss_breaker is not None
+
+
+def test_canonical_rule_set_resolves_defaults_and_drops_unset_rules():
+    from runner.engines.rules import canonical_rule_set
+
+    assert canonical_rule_set({}) is None
+    canonical = canonical_rule_set({"broker_volume": {"volume_step": 0.01}})
+    assert canonical == {
+        "broker_volume": {"mode": "refuse", "min_volume": None, "volume_step": 0.01}
+    }
+    spelled_out = {"broker_volume": {"mode": "refuse", "volume_step": 0.01}}
+    assert canonical_rule_set(spelled_out) == canonical
+
+
+@pytest.mark.parametrize("raw", ["", "   ", None, "{}"])
+def test_parse_rules_arg_blank_or_empty_is_rule_free(raw):
+    from runner.engines.rules import parse_rules_arg
+
+    assert parse_rules_arg(raw) is None
+
+
+@pytest.mark.parametrize(
+    ("raw", "match"),
+    [
+        ("{not json", "--rules must be a JSON object"),
+        ('["broker_volume"]', "--rules must decode to a JSON object"),
+        ('{"broker_volum": {}}', "broker_volum"),
+        ('{"broker_volume": {"mode": "upscale"}}', "mode"),
+    ],
+)
+def test_parse_rules_arg_refuses_anything_it_cannot_apply(raw, match):
+    from runner.engines.rules import parse_rules_arg
+
+    with pytest.raises(ValueError, match=match):
+        parse_rules_arg(raw)
+
+
+def test_parse_rules_arg_round_trips_the_canonical_form():
+    import json
+
+    from runner.engines.rules import canonical_rule_set, parse_rules_arg
+
+    rules = {"loss_breaker": {"daily_loss_fraction": 0.02, "flatten_on_trip": True}}
+    canonical = canonical_rule_set(rules)
+    assert canonical_rule_set(parse_rules_arg(json.dumps(canonical))) == canonical

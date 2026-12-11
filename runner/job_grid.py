@@ -40,6 +40,7 @@ from typing import Any
 
 from runner.engines._shared import frame_has_ask_side
 from runner.engines.contract import resolve_intrabar_timeframe
+from runner.engines.rules import BacktestRuleSet
 from runner.job import (
     JobResult,
     JobSpec,
@@ -304,6 +305,7 @@ def cell_job_spec(
     modeling_resolution: str = "main_timeframe",
     warmup_start: str = "",
     data_root: str | Path = "",
+    rules: BacktestRuleSet | None = None,
 ) -> JobSpec | None:
     """Express one grid cell as a single-job spec, or ``None``.
 
@@ -326,6 +328,7 @@ def cell_job_spec(
         modeling_resolution=modeling_resolution,
         warmup_start=warmup_start,
         data_root=data_root,
+        rules=rules,
     )[0]
 
 
@@ -345,6 +348,7 @@ def probe_cell_job_spec(
     modeling_resolution: str = "main_timeframe",
     warmup_start: str = "",
     data_root: str | Path = "",
+    rules: BacktestRuleSet | None = None,
 ) -> tuple[JobSpec | None, str | None]:
     """Express one grid cell as a single-job spec, or ``None`` + reason.
 
@@ -373,6 +377,9 @@ def probe_cell_job_spec(
     ``warmup_start`` passes through to the spec verbatim; an invalid value
     fails validation and returns ``(None, "spec_invalid")`` (the cell
     keeps its legacy path, which has no warmup knob either).
+    ``rules`` (#431) rides on the spec verbatim; the legacy path forwards
+    the same rule set to ``EngineRunRequest.rules``, so a ruled cell is
+    ruled on either route.
     """
     if str(engine_name or "").strip().lower() not in _JOB_EXPRESSIBLE_ENGINES:
         return None, "engine_not_expressible"
@@ -452,6 +459,7 @@ def probe_cell_job_spec(
                     "max_leverage": max_leverage,
                     "modeling_resolution": modeling_resolution,
                     "warmup_start": warmup_start,
+                    "rules": rules,
                 }
             ),
             None,

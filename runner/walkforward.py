@@ -22,12 +22,18 @@ from runner.engines.base import (
     resolve_legacy_max_position_kwarg,
     resolve_strategy_parameters,
 )
+from runner.engines.rules import (
+    BacktestRuleSet,
+    RuleSetInput,
+    canonical_rule_set,
+    normalize_rule_set,
+)
 from runner.job_trials import RoutingLedger, route_window_config
 from runner.portfolio_optimizer import (
     MIN_OOS_DAILY_OBSERVATIONS,
     optimize_portfolio_allocation,
 )
-from runner.run_request import EngineRunRequest
+from runner.run_request import EngineRunRequest, check_engine_applies_rules
 from runner.slippage import assert_slippage_supported
 from runner.stats import merge_canonical_stats
 from shared.atomic_io import write_text_atomically
@@ -140,6 +146,7 @@ def _run_fold_backtest(
     data_dir: str,
     parameters: dict[str, Any],
     ledger: RoutingLedger | None = None,
+    rules: BacktestRuleSet | None = None,
 ) -> dict[str, Any]:
     # One definition of "spec -> engine config" (#556): a native fold is
     # expressed as a single-job spec (sub-day fold bounds use the datetime
@@ -163,6 +170,7 @@ def _run_fold_backtest(
             modeling_resolution=modeling_resolution,
             data_dir=data_dir,
             parameters=parameters,
+            rules=rules,
         ),
         strategy=strategy,
         engine=engine,
@@ -446,6 +454,7 @@ def run_walkforward(
     purge_days: int = 0,
     embargo_days: int = 0,
     min_oos_daily_observations: int = MIN_OOS_DAILY_OBSERVATIONS,
+    rules: RuleSetInput = None,
 ) -> dict[str, Any]:
     """Run generic strategy walk-forward validation.
 
@@ -456,7 +465,14 @@ def run_walkforward(
     ``max_position_exposure_pct`` caps the notional of ONE position as a fraction
     of equity. ``max_position_pct`` is a deprecated alias of
     ``max_position_exposure_pct``.
+
+    ``rules`` (#431) is the per-run rule set; every train and test fold
+    applies it (through the shared window router, job-spec and legacy
+    route alike). The portfolio-allocation mode re-weights stored backtests
+    and runs no engine, so it refuses a non-empty rule set rather than
+    report results the rules never touched.
     """
+    rule_set = normalize_rule_set(rules)
     if (
         isinstance(min_oos_daily_observations, bool)
         or not isinstance(min_oos_daily_observations, int)
@@ -464,6 +480,13 @@ def run_walkforward(
     ):
         raise ValueError("min_oos_daily_observations must be an int >= 1")
     if backtest_ids and not strategy:
+        if rule_set is not None:
+            raise ValueError(
+                "portfolio walk-forward (backtest_ids) re-weights stored "
+                "backtests and runs no engine, so it cannot apply backtest "
+                "rules; run the rules on the underlying backtests instead "
+                "(#431)"
+            )
         return _run_portfolio_walkforward(
             backtest_ids=backtest_ids,
             train_months=train_months,
@@ -489,6 +512,8 @@ def run_walkforward(
         from runner.cli import get_engine
 
         engine = get_engine(engine_name)
+    # Refuse an engine that cannot apply the rules before any fold runs.
+    check_engine_applies_rules(engine, rule_set, engine_label=engine_name)
     max_position_exposure_pct = resolve_legacy_max_position_kwarg(
         max_position_exposure_pct,
         max_position_pct,
@@ -533,6 +558,7 @@ def run_walkforward(
             "data_dir": data_dir,
             "parameters": parameters,
             "ledger": routing,
+            "rules": rule_set,
         }
         train_stats = _run_fold_backtest(
             start=window["train_start"], end=window["train_end"], **fold_kwargs
@@ -610,6 +636,12 @@ def run_walkforward(
             "modeling_resolution": modeling_resolution,
             "parameters": parameters,
             "min_oos_daily_observations": min_oos_daily_observations,
+            # Only a ruled run grows the key: a rule-free payload is unchanged.
+            **(
+                {"rules": canonical_rule_set(rule_set)}
+                if rule_set is not None
+                else {}
+            ),
         },
         # How each fold built its engine config (job spec vs legacy fallback
         # + reasons) — see runner.job_trials.

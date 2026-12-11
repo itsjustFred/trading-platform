@@ -518,6 +518,22 @@ class BacktestRunRequest(SQLModel):
         )
         return self
 
+    @model_validator(mode="before")
+    @classmethod
+    def _refuse_rules(cls, data: Any) -> Any:
+        """Refuse a ``rules`` key instead of silently running rule-free.
+
+        The model ignores unknown keys, so without this a client asking for a
+        #431 rule set would get a rule-free backtest and no error. Only
+        ``rules`` is refused (not ``extra="forbid"``): other extra keys keep
+        today's lenient behaviour. Wiring rules through the viewer is still
+        open on #431.
+        """
+        if isinstance(data, dict) and "rules" in data:
+            raise ValueError("rules are not supported by the viewer yet (#431)")
+        return data
+
+
 _safe_asset_id = legacy_viewer._safe_asset_id
 
 _contained_asset_path = legacy_viewer._contained_asset_path

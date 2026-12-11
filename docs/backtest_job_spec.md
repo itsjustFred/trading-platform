@@ -155,10 +155,8 @@ Rules that are enforced at load (`JobSpec` validation, `extra="forbid"`):
 `rules` is an optional mapping on the spec — and on `EngineRunRequest` /
 `BacktestConfig` — that switches on maintainer-decided run rules without
 changing the engine's defaults — the shape #431 chose for live-parity and
-later prop-firm rules. Today only the job-spec entry points
-(`run_job`/`run_jobs`) forward it; the optimizer, walk-forward, grid,
-matrix, grid_tester and `runner.cli` builders do not yet — that wiring is
-follow-up work on #431. The model
+later prop-firm rules. Every backtest entry point that builds an engine
+config carries it (see "Rule sets per entry point" below). The model
 is `runner/engines/rules.py::BacktestRuleSet`; unknown rule names and
 unknown keys are rejected at load, same as every other spec field.
 
@@ -420,6 +418,54 @@ exactly: entries blocked, everything else untouched.
 exactly as before this field existed — no grid floor, no minimum raise
 beyond the strategy's `min_lot`, no refusals, and no loss-breaker
 observation at all (results stay byte-identical, stats keys included).
+
+### Rule sets per entry point (#431)
+
+All of them build the engine config through
+`runner/run_request.py::build_backtest_config`, which refuses a configured
+rule the engine cannot apply
+(`runner/run_request.py::check_engine_applies_rules`). The CLI flag takes
+the same mapping as JSON, e.g. `--rules '{"broker_volume": {"mode":
+"refuse"}}'` (`runner/engines/rules.py::parse_rules_arg`). An empty
+section (`{}`) is the rule-free run (`runner/engines/rules.py::normalize_rule_set`).
+
+| entry point | how `rules` gets in |
+| --- | --- |
+| `run_job` / `run_jobs` / `python -m runner.job run` | the spec's `rules` section |
+| `python -m runner.cli run` | `--rules JSON` → `EngineRunRequest.rules` |
+| grid: `runner/backtest_grid.py::run_backtest_grid`, `python -m runner.cli grid`, `python -m runner.backtest_grid` | `rules=` / `--rules JSON`, applied on all three cell routes: the job-spec route (`runner/job_grid.py::probe_cell_job_spec` puts it on the cell spec), the legacy direct route, and `--subprocess` (forwarded to the `runner.cli run` child as the canonical JSON, `runner/engines/rules.py::canonical_rule_set`) |
+| matrix: `runner/backtest_matrix.py::run_backtest_matrix`, `python -m runner.cli matrix`, `python -m runner.backtest_matrix` | `rules=` / `--rules JSON`, handed to every strategy's grid |
+| walk-forward: `runner/walkforward.py::run_walkforward`, `python -m runner.cli walkforward` | `rules=` / `--rules JSON`, applied to every IS and OOS fold through `runner/job_trials.py::route_window_config` |
+| optimizer (`runner/optimizer.py`) | taken from the base backtest's `meta.data["rules_config"]` and applied to every trial, validation and holdout window (#595) |
+
+Refused, not ignored:
+
+- an engine that cannot apply a configured rule. The grid, matrix and
+  walk-forward runners check this for every engine **before any cell or
+  fold runs**, so a ruled request never produces rule-free rows.
+- portfolio walk-forward (`run_walkforward(backtest_ids=...)`). It
+  re-weights stored backtests and runs no engine, so it refuses a rule set.
+  Apply the rules to the underlying backtests instead.
+
+Not wired, because there is no knob that could carry a rule set: the quick
+single-strategy grids (`runner/grid_tester.py::run_strategy_grid`,
+`runner/backtest_matrix.py::run_strategy_grid`) take no strategy
+parameters at all, and the viewer's `BacktestRunRequest`
+(`POST /api/backtests/run`) has no `rules` field yet. Adding one is a
+public API change (OpenAPI snapshot, frontend form, task recovery) and is
+still open on #431.
+
+**Grid `--resume` and rules.** A ruled grid cell's identity
+(`runner/grid_identity.py::cell_identity`) carries the canonical rule set in
+its config half, so a ruled and a rule-free run of the same cell never share
+a fingerprint. `--resume` recomputes instead of reusing a result computed
+under different rules (or none). Equivalent spellings (`{"broker_volume":
+{}}` and `{"broker_volume": {"mode": "refuse"}}`) canonicalise to the same
+identity. A rule-free cell has no `rules` key in its identity, so its
+fingerprint is byte-identical to the one written before #431, and existing
+artifacts keep matching. A ruled grid/matrix summary and a ruled
+walk-forward report's `config` also record the canonical `rules`; a
+rule-free one has no such key.
 
 ## Optimizer and walk-forward windows (#556)
 
