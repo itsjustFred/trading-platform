@@ -383,6 +383,8 @@ def test_cell_request_fields_are_all_accounted_for_in_cell_job_spec():
         "intrabar_resolution": "modeling_resolution",
         "params": "params",
         "data_dir": "data_root",
+        # #431: the rule set rides on the cell spec like on the legacy request.
+        "rules": "rules",
     }
     # Fields that shape the cell artifact/run, never the engine config:
     # output path, resume/skip, sqlite persistence, indicator retention,
