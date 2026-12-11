@@ -28,7 +28,11 @@ from runner.engines.contract import (
     normalize_signal_exit_fill,
 )
 from runner.engines.registry import get_engine
-from runner.engines.rules import BacktestRuleSet
+from runner.engines.rules import (
+    BacktestRuleSet,
+    coerce_rule_set,
+    configured_rule_names,
+)
 
 
 @dataclass(frozen=True)
@@ -74,6 +78,44 @@ class EngineRunRequest:
     rules: BacktestRuleSet | Mapping[str, Any] | None = None
 
 
+def check_engine_applies_rules(
+    engine: EngineAdapter,
+    rules: BacktestRuleSet | Mapping[str, Any] | None,
+    *,
+    engine_label: str = "",
+) -> None:
+    """Raise ``ValueError`` unless ``engine`` applies every configured rule.
+
+    #431: a declared rule set must never be silently ignored — an engine that
+    cannot apply it would book results the run did not ask for. Only the
+    native engine supports rules today. :func:`build_backtest_config` calls
+    this for every config; the grid, matrix and walk-forward entry points
+    call it up front too, so an unsupported engine refuses the whole run
+    instead of failing every cell.
+    """
+    configured_rules = configured_rule_names(rules)
+    if not configured_rules:
+        return
+    label = engine_label or str(getattr(engine, "name", "") or "")
+    if not getattr(engine, "supports_rules", False):
+        raise ValueError(
+            f"engine {label!r} does not apply backtest rules "
+            f"({', '.join(sorted(configured_rules))}); only 'native' does"
+        )
+    # The coarse flag alone is not enough: ``BacktestRuleSet`` grows sibling
+    # rules (``loss_breaker`` today, drawdown and others later) before every
+    # engine implements them, and a configured-but-unimplemented rule would
+    # pass the gate above while touching no sizing or exit path. Each
+    # configured rule must be one the engine declares it applies.
+    unsupported = configured_rules - set(getattr(engine, "supported_rule_names", ()))
+    if unsupported:
+        raise ValueError(
+            f"engine {label!r} does not implement backtest rule(s) "
+            f"{', '.join(sorted(unsupported))} — refusing a run whose "
+            "declared rules would be silently ignored"
+        )
+
+
 def build_backtest_config(
     request: EngineRunRequest, *, engine: EngineAdapter | None = None
 ) -> BacktestConfig:
@@ -91,39 +133,8 @@ def build_backtest_config(
     # engine name — the same ``getattr(engine, "name", "")`` tolerance the
     # grid/matrix cell runners had inline.
     engine_label = str(getattr(engine, "name", "") or request.engine_name or "")
-    rules = (
-        BacktestRuleSet.model_validate(request.rules)
-        if isinstance(request.rules, Mapping)
-        else request.rules
-    )
-    if rules is not None:
-        configured_rules = {
-            name
-            for name in type(rules).model_fields
-            if getattr(rules, name) is not None
-        }
-        if configured_rules and not getattr(engine, "supports_rules", False):
-            # #431: a declared rule set must never be silently ignored — an
-            # engine that cannot apply it would book results the run did not
-            # ask for. Only the native engine supports rules today.
-            raise ValueError(
-                f"engine {engine_label!r} does not apply backtest rules "
-                f"({', '.join(sorted(configured_rules))}); only 'native' does"
-            )
-        # The coarse flag alone is not enough: ``BacktestRuleSet`` grows sibling
-        # rules (``loss_breaker`` today, drawdown and others later) before every
-        # engine implements them, and a configured-but-unimplemented rule would
-        # pass the gate above while touching no sizing or exit path. Each
-        # configured rule must be one the engine declares it applies.
-        unsupported = configured_rules - set(
-            getattr(engine, "supported_rule_names", ())
-        )
-        if unsupported:
-            raise ValueError(
-                f"engine {engine_label!r} does not implement backtest rule(s) "
-                f"{', '.join(sorted(unsupported))} — refusing a run whose "
-                "declared rules would be silently ignored"
-            )
+    rules = coerce_rule_set(request.rules)
+    check_engine_applies_rules(engine, rules, engine_label=engine_label)
     if request.signal_exit_fill is None:
         signal_exit_fill = default_signal_exit_fill_for_engine(engine_label)
     else:

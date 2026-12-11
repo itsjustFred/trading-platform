@@ -378,3 +378,96 @@ def test_data_staleness_reason_refuses_a_malformed_recorded_stat(tmp_path):
 )
 def test_data_staleness_reason_refuses_every_unusable_identity(identity):
     assert data_staleness_reason(identity) is not None
+
+
+# ─── #431: the rule set is part of the identity ─────────────────────────────
+
+#: A rule-free cell whose every input is a fixed string (unreadable strategy,
+#: empty data store) — so the identity is a pure function of the request and
+#: its hashes can be pinned across releases. These are the values ``main``
+#: produced BEFORE ``rules`` joined the identity: persisted rule-free
+#: artifacts must keep matching, so they must never change.
+_PINNED_RULE_FREE_REQUEST = {
+    "engine": "native",
+    "strategy": "/nonexistent/tp431/demo.py",
+    "symbol": "EURUSD",
+    "timeframe": "1h",
+    "start": "2024-01-01",
+    "end": "2024-02-01",
+    "capital": 10_000.0,
+    "risk_pct": 0.01,
+    "params": {"fast": 10},
+    "data_dir": "/nonexistent/tp431/data",
+}
+_PINNED_RULE_FREE_CONFIG_FINGERPRINT = (
+    "14503ea2466c84566998bb5fea5ac8a79d4bc81770a6095ed1b7bb10e8b8a62a"
+)
+_PINNED_RULE_FREE_FINGERPRINT = (
+    "6e82c9be828e4e64f7bfda7fbaad573eb652953e84b59588dc3f0e10c904658e"
+)
+
+
+@pytest.mark.parametrize("rules", [None, {}, {"broker_volume": None}])
+def test_a_rule_free_identity_is_byte_identical_to_the_pre_rules_one(rules):
+    """Existing persisted fingerprints must keep matching (#431)."""
+    from runner.engines.rules import BacktestRuleSet
+
+    for spelling in (rules, None if rules is None else BacktestRuleSet.model_validate(rules)):
+        identity = cell_identity(**_PINNED_RULE_FREE_REQUEST, rules=spelling)
+        assert "rules" not in identity["config"]
+        assert identity["config_fingerprint"] == _PINNED_RULE_FREE_CONFIG_FINGERPRINT
+        assert identity["fingerprint"] == _PINNED_RULE_FREE_FINGERPRINT
+
+
+@pytest.mark.parametrize(
+    "rules",
+    [
+        {"broker_volume": {"mode": "refuse"}},
+        {"broker_volume": {"mode": "round_up"}},
+        {"loss_breaker": {}},
+        {"broker_volume": {}, "loss_breaker": {"flatten_on_trip": True}},
+    ],
+)
+def test_a_ruled_cell_never_shares_the_rule_free_fingerprint(tmp_path, rules):
+    """Else ``--resume`` silently reuses a result computed under other rules."""
+    _setup(tmp_path)
+    rule_free = _identity(tmp_path)
+    ruled = _identity(tmp_path, rules=rules)
+
+    assert ruled["fingerprint"] != rule_free["fingerprint"]
+    matched, reason = identity_matches(rule_free, ruled)
+    assert not matched
+    assert reason == "config changed: rules"
+    matched, reason = identity_matches(ruled, rule_free)
+    assert not matched
+    assert reason == "config changed: rules"
+
+
+def test_different_rule_parameters_are_different_identities(tmp_path):
+    _setup(tmp_path)
+    daily_5 = _identity(tmp_path, rules={"loss_breaker": {"daily_loss_fraction": 0.05}})
+    daily_3 = _identity(tmp_path, rules={"loss_breaker": {"daily_loss_fraction": 0.03}})
+    assert daily_5["fingerprint"] != daily_3["fingerprint"]
+
+
+def test_equivalent_rule_spellings_share_one_identity(tmp_path):
+    """Defaults are resolved before hashing: the same rules are the same cell."""
+    from runner.engines.rules import BacktestRuleSet
+
+    _setup(tmp_path)
+    terse = _identity(tmp_path, rules={"broker_volume": {}})
+    explicit = _identity(
+        tmp_path, rules={"broker_volume": {"mode": "refuse", "min_volume": None}}
+    )
+    model = _identity(
+        tmp_path, rules=BacktestRuleSet.model_validate({"broker_volume": {}})
+    )
+    assert terse["fingerprint"] == explicit["fingerprint"] == model["fingerprint"]
+    matched, _ = identity_matches(terse, explicit)
+    assert matched
+
+
+def test_an_unknown_rule_is_refused_not_hashed(tmp_path):
+    _setup(tmp_path)
+    with pytest.raises(ValueError, match="broker_volum"):
+        _identity(tmp_path, rules={"broker_volum": {}})

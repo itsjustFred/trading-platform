@@ -33,6 +33,7 @@ from runner.engines.base import (
     resolve_strategy_parameters,
 )
 from runner.engines.registry import get_engine
+from runner.engines.rules import RULES_ARG_HELP, parse_rules_arg
 from runner.job import emit_progress_stdout
 from runner.promotion_cli import add_promote_parser
 from runner.run_request import EngineRunRequest, build_backtest_config
@@ -192,6 +193,9 @@ def cmd_run(args):
     if not isinstance(parameter_overrides, dict):
         raise ValueError("--params must decode to a JSON object")
     resolved_parameters = resolve_strategy_parameters(args.strategy, parameter_overrides)
+    # #431: parsed up front so a malformed/unknown rule fails before any data
+    # download; the shared builder below refuses an engine that cannot apply it.
+    rules = parse_rules_arg(getattr(args, "rules", ""))
     # #84: explicit fee declaration rides into engine params (hard error
     # downstream when absent). #130: slippage model params ride the same way.
     resolved_parameters = {
@@ -268,6 +272,7 @@ def cmd_run(args):
                 ),
                 data_dir=args.data_dir or "",
                 parameters=resolved_parameters,
+                rules=rules,
             ),
             engine=engine,
         )
@@ -469,6 +474,7 @@ def cmd_walkforward(args):
         output_dir=args.output_dir,
         purge_days=getattr(args, "purge_days", 0),
         embargo_days=getattr(args, "embargo_days", 0),
+        rules=parse_rules_arg(getattr(args, "rules", "")),
     )
     print(json.dumps(result, indent=2, ensure_ascii=False))
 
@@ -500,6 +506,7 @@ def cmd_grid(args):
         use_subprocess=args.subprocess,
         save_sqlite=not args.skip_sqlite,
         keep_indicators=args.keep_indicators,
+        rules=parse_rules_arg(getattr(args, "rules", "")),
     )
     print(json.dumps(result, indent=2, ensure_ascii=False))
     if result["failed"]:
@@ -534,6 +541,7 @@ def cmd_matrix(args):
         save_sqlite=not args.skip_sqlite,
         strategies_dir=args.strategies_dir,
         keep_indicators=args.keep_indicators,
+        rules=parse_rules_arg(getattr(args, "rules", "")),
     )
     print(json.dumps(result, indent=2, ensure_ascii=False))
     if result["failed_cells"]:
@@ -757,6 +765,7 @@ def build_parser() -> argparse.ArgumentParser:
         "--skip-sqlite", action="store_true", help="Do not persist this run to SQLite"
     )
     run_p.add_argument("--params", help="Parameters JSON, e.g. '{\"fast\": 10, \"slow\": 30}'")
+    run_p.add_argument("--rules", default="", help=RULES_ARG_HELP)
     run_p.add_argument("--data-dir", help=HELP_OVERRIDE_DATA_DIR)
     # Universe provenance (#70). Nothing here changes what is traded; the flags
     # exist so the artifact can state HOW the symbol list was determined and
@@ -844,6 +853,7 @@ def build_parser() -> argparse.ArgumentParser:
     _add_slippage_flags(wf_p)
     wf_p.add_argument("--intrabar-resolution", default="open_close")
     wf_p.add_argument("--params", default="", help="Strategy params JSON")
+    wf_p.add_argument("--rules", default="", help=RULES_ARG_HELP)
     wf_p.add_argument("--data-dir", default="", help=HELP_OVERRIDE_DATA_DIR)
     wf_p.set_defaults(func=cmd_walkforward)
 
@@ -869,6 +879,7 @@ def build_parser() -> argparse.ArgumentParser:
     _add_slippage_flags(grid_p)
     grid_p.add_argument("--intrabar-resolution", default="open_close")
     grid_p.add_argument("--params", default="", help='Strategy params JSON')
+    grid_p.add_argument("--rules", default="", help=RULES_ARG_HELP)
     grid_p.add_argument("--output-dir", type=Path, default=DEFAULT_OUTPUT_DIR)
     grid_p.add_argument("--data-dir", default="", help=HELP_OVERRIDE_DATA_DIR)
     grid_p.add_argument("--max-workers", type=int, default=1, help="Parallel grid cells")
@@ -926,6 +937,7 @@ def build_parser() -> argparse.ArgumentParser:
     _add_slippage_flags(matrix_p)
     matrix_p.add_argument("--intrabar-resolution", default="open_close")
     matrix_p.add_argument("--params", default="", help='Strategy params JSON')
+    matrix_p.add_argument("--rules", default="", help=RULES_ARG_HELP)
     matrix_p.add_argument("--output-dir", type=Path, default=MATRIX_OUTPUT_DIR)
     matrix_p.add_argument("--data-dir", default="", help=HELP_OVERRIDE_DATA_DIR)
     matrix_p.add_argument(
