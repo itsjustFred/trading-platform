@@ -71,9 +71,18 @@ from runner.engines.base import (
     resolve_strategy_parameters,
 )
 from runner.engines.rules import BacktestRuleSet
-from runner.fees import resolve_fee_model
+from runner.fees import (
+    FEE_MODEL_PARAM_KEY,
+    FEE_RATE_PARAM_KEYS,
+    FEES_PARAM_KEY,
+    resolve_fee_model,
+)
 from runner.run_request import EngineRunRequest, build_engine_run
-from runner.slippage import SLIPPAGE_CAPABLE_ENGINES, assert_slippage_supported
+from runner.slippage import (
+    SLIPPAGE_CAPABLE_ENGINES,
+    assert_slippage_supported,
+    resolve_slippage_model,
+)
 from runner.stats import merge_canonical_stats
 from runner.universe_provenance import (
     MEMBERSHIP_UNDECLARED,
@@ -124,6 +133,8 @@ _ISO_DATE_RE = re.compile(r"\d{4}-\d{2}-\d{2}")
 _SAFE_COMPONENT_RE = re.compile(r"^[A-Za-z0-9][A-Za-z0-9_.-]*$")
 
 _SLIPPAGE_SPEC_VALUES = ("none", "zero", "spread", "bps", "auto")
+#: The slippage model names a spec (and the viewer request, #635) accepts.
+SlippageModelName = Literal["none", "zero", "spread", "bps", "auto"]
 _FEE_MAPPING_KEYS = ("rate", "flat_per_trade")
 
 
@@ -406,6 +417,44 @@ def _normalize_fees_declaration(fees: Any) -> Any:
     return normalized
 
 
+def _check_slippage_declaration(
+    slippage: str | None,
+    slippage_bps: float | None,
+    slippage_default_bps: float | None = None,
+) -> None:
+    """Refuse a slippage declaration the engine would refuse at run time.
+
+    Mirrors ``runner.slippage.resolve_slippage_model`` for the spec's cost
+    fields, so a contradictory or dead declaration fails at validation
+    instead of after the job was dispatched.
+    """
+    if slippage in {"none", "zero"} and slippage_default_bps is not None:
+        raise ValueError(
+            "slippage none/zero declares a gross run; slippage_default_bps "
+            "would be silently ignored"
+        )
+    if slippage_bps is not None and slippage_default_bps is not None:
+        raise ValueError(
+            "slippage_bps fixes the bps for every asset class, so "
+            "slippage_default_bps is a dead fallback; drop one of them"
+        )
+    if slippage in {"none", "zero"} and slippage_bps is not None:
+        raise ValueError(
+            "slippage none/zero conflicts with slippage_bps: the "
+            "parity opt-out cannot carry a fixed-bps cost"
+        )
+    if slippage == "auto" and slippage_bps is not None:
+        raise ValueError(
+            "slippage auto conflicts with slippage_bps: auto picks the "
+            "per-class model; use slippage: bps to force fixed bps"
+        )
+    if slippage == "bps" and slippage_bps is None:
+        raise ValueError(
+            "slippage bps fixes the bps for every asset class, so it must "
+            "be declared together with slippage_bps"
+        )
+
+
 class JobSpec(BaseModel):
     """A validated backtest job spec (see module docstring for the shape).
 
@@ -459,7 +508,7 @@ class JobSpec(BaseModel):
     fixed_risk_max_total_exposure: float | None = Field(None, gt=0.0, le=1.0)
     fixed_risk_max_positions: int | None = Field(None, ge=1)
     fees: str | dict[str, Any] | None = None
-    slippage: Literal["none", "zero", "spread", "bps", "auto"] | None = None
+    slippage: SlippageModelName | None = None
     slippage_bps: float | None = Field(None, ge=0.0)
     slippage_default_bps: float | None = Field(None, ge=0.0)
     #: #431 configurable rule set applied by the engine — ``broker_volume``
@@ -572,16 +621,9 @@ class JobSpec(BaseModel):
     @model_validator(mode="after")
     def _cost_declarations(self) -> "JobSpec":
         self.fees = _normalize_fees_declaration(self.fees)
-        if self.slippage in {"none", "zero"} and self.slippage_bps is not None:
-            raise ValueError(
-                "slippage none/zero conflicts with slippage_bps: the "
-                "parity opt-out cannot carry a fixed-bps cost"
-            )
-        if self.slippage == "auto" and self.slippage_bps is not None:
-            raise ValueError(
-                "slippage auto conflicts with slippage_bps: auto picks the "
-                "per-class model; use slippage: bps to force fixed bps"
-            )
+        _check_slippage_declaration(
+            self.slippage, self.slippage_bps, self.slippage_default_bps
+        )
         return self
 
     @model_validator(mode="after")
@@ -966,6 +1008,84 @@ def _fee_params_from_spec(fees: Any) -> dict[str, Any]:
     raise JobSpecError(f"unsupported fees declaration: {fees!r}")
 
 
+#: Engine-param keys a ``fees`` declaration writes, plus the model key the
+#: resolver consults first (``runner.fees.resolve_fee_model``): they form
+#: ONE group, so a second declaration of any of them is a conflict even
+#: when the key names differ. Derived from the resolver's own key set so
+#: the two cannot drift apart.
+FEE_PARAM_KEYS = frozenset({FEES_PARAM_KEY, *FEE_RATE_PARAM_KEYS, FEE_MODEL_PARAM_KEY})
+
+
+def cost_engine_params(
+    *,
+    fees: Any = None,
+    slippage: str | None = None,
+    slippage_bps: float | None = None,
+    slippage_default_bps: float | None = None,
+) -> dict[str, Any]:
+    """The engine params one set of spec cost declarations resolves to.
+
+    The single definition of the spec cost fields -> engine params mapping:
+    ``_engine_parameters`` (the ``run_job`` path) and the viewer's legacy
+    ``runner.cli run`` projection (#635, ``--params``) both go through it,
+    so a declared cost reaches the engine config identically on either
+    path. Validation matches ``JobSpec``: ``fees`` is ``"zero"`` or a
+    ``{rate, flat_per_trade}`` mapping of finite non-negative numbers, and a
+    slippage model that contradicts ``slippage_bps`` is refused. Returns
+    ``{}`` when nothing is declared.
+    """
+    cost_params: dict[str, Any] = {}
+    cost_params.update(_fee_params_from_spec(_normalize_fees_declaration(fees)))
+    _check_slippage_declaration(slippage, slippage_bps, slippage_default_bps)
+    if slippage is not None:
+        cost_params["slippage"] = slippage
+    if slippage_bps is not None:
+        cost_params["slippage_bps"] = float(slippage_bps)
+    if slippage_default_bps is not None:
+        cost_params["slippage_default_bps"] = float(slippage_default_bps)
+    return cost_params
+
+
+#: Stand-in asset class for :func:`merge_cost_params`'s resolver check.
+_SLIPPAGE_CHECK_ASSET_CLASS = "fx"
+
+
+def merge_cost_params(
+    parameters: dict[str, Any] | None, cost_params: dict[str, Any]
+) -> dict[str, Any]:
+    """``parameters`` with explicit cost params laid over them (#635).
+
+    ``cost_params`` is :func:`cost_engine_params` output. A cost declared
+    both as an explicit field and inside strategy ``parameters`` is
+    ambiguous (the engine layers cost keys over parameters, so one would
+    silently win): ``ValueError`` instead, even when the values are equal.
+    Fee keys conflict as a group (a ``fees`` declaration owns all of
+    ``FEE_PARAM_KEYS``), any other key only with itself.
+    """
+    declared = dict(parameters or {})
+    conflicts = {key for key in cost_params if key in declared}
+    if cost_params.keys() & FEE_PARAM_KEYS:
+        conflicts |= declared.keys() & FEE_PARAM_KEYS
+    if conflicts:
+        raise ValueError(
+            f"cost already set in parameters: {', '.join(sorted(conflicts))}; "
+            "declare each cost either as a request field or inside "
+            "parameters, not both"
+        )
+    merged = {**declared, **cost_params}
+    if any(key.startswith("slippage") for key in cost_params):
+        # A slippage field can also clash with a DIFFERENT slippage key in
+        # ``parameters`` (a fallback a fixed bps makes dead, a gross run
+        # next to a fallback, ...). Ask the engine's own resolver, so the
+        # request is refused exactly when the run would be. Only when a
+        # slippage field is set, so a parameters-only request stays
+        # untouched. The contradiction checks do not depend on the asset
+        # class; any known class stands in for the one resolved at run time
+        # so ``auto`` does not trip the unclassified-symbol refusal here.
+        resolve_slippage_model(merged, asset_class=_SLIPPAGE_CHECK_ASSET_CLASS)
+    return merged
+
+
 def _engine_parameters(job: JobSpec, strategy_path: Path) -> dict[str, Any]:
     """Strategy defaults + spec params + explicit cost declarations.
 
@@ -978,14 +1098,12 @@ def _engine_parameters(job: JobSpec, strategy_path: Path) -> dict[str, Any]:
     parameters = resolve_strategy_parameters(
         strategy_path, dict(job.params) if isinstance(job.params, dict) else {}
     )
-    cost_params: dict[str, Any] = {}
-    cost_params.update(_fee_params_from_spec(job.fees))
-    if job.slippage is not None:
-        cost_params["slippage"] = job.slippage
-    if job.slippage_bps is not None:
-        cost_params["slippage_bps"] = float(job.slippage_bps)
-    if job.slippage_default_bps is not None:
-        cost_params["slippage_default_bps"] = float(job.slippage_default_bps)
+    cost_params = cost_engine_params(
+        fees=job.fees,
+        slippage=job.slippage,
+        slippage_bps=job.slippage_bps,
+        slippage_default_bps=job.slippage_default_bps,
+    )
     return {**parameters, **cost_params}
 
 
