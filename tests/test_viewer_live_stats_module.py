@@ -364,26 +364,26 @@ def test_known_commission_logs_rejection(caplog):
     """A corrupt stored commission warns once so the writer stays findable."""
     import logging
 
-    import viewer.utils as viewer_utils
+    import shared.money as money
 
     # A value no other test has warned about: the dedup set is module state.
-    with caplog.at_level(logging.WARNING, logger="viewer.utils"):
-        assert viewer_utils.known_commission("garbage-log-pin") is None
+    with caplog.at_level(logging.WARNING, logger="shared.money"):
+        assert money.known_commission("garbage-log-pin") is None
 
     assert "known_commission rejected unreadable value" in caplog.text
 
 
 def test_rejected_commission_warnings_are_capped():
     """The dedup set is bounded: past 1000 distinct values it stops growing."""
-    import viewer.utils as viewer_utils
+    import shared.money as money
 
-    viewer_utils._REJECTED_COMMISSIONS.clear()
+    money._REJECTED_COMMISSIONS.clear()
     try:
         for index in range(1005):
-            viewer_utils.known_commission(f"corrupt-{index}")
-        assert len(viewer_utils._REJECTED_COMMISSIONS) == 1000
+            money.known_commission(f"corrupt-{index}")
+        assert len(money._REJECTED_COMMISSIONS) == 1000
     finally:
-        viewer_utils._REJECTED_COMMISSIONS.clear()
+        money._REJECTED_COMMISSIONS.clear()
 
 
 def test_zero_closed_round_trips_keeps_win_rate_unknown(monkeypatch):

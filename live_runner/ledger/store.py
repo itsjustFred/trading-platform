@@ -86,6 +86,7 @@ from shared.models import (
     LiveSignal,
     execution_price_is_usable,
 )
+from shared.money import known_commission
 
 logger = get_logger("database")
 
@@ -4039,10 +4040,17 @@ def _optional_execution_price(execution: LiveExecutionModel | None) -> float | N
 
 
 def _optional_commission(execution: LiveExecutionModel | None) -> float | None:
-    """A row's commission, keeping NULL ("not known yet", #124) distinct from a known 0.0."""
-    if execution is None or execution.commission is None:
+    """A row's commission, keeping NULL ("not known yet", #124) distinct from a known 0.0.
+
+    A stored value that is not a finite non-negative number reads as ``None``
+    (`shared/money.py::known_commission`, the viewer's rule too).
+    """
+    if execution is None:
         return None
-    return float(execution.commission)
+    # The write guard refuses anything but a finite non-negative number, so a
+    # stored value that fails the same rule is corrupt: read it as unknown
+    # rather than raising or publishing it (#646).
+    return known_commission(execution.commission)
 
 
 def _usable_quote_price(value: Any) -> float | None:
