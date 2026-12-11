@@ -11,6 +11,7 @@ import pytest
 from pydantic import ValidationError
 
 import runner.optimizer as optimizer_module
+import shared.backtest_store as backtest_store
 from data_tools.auto_download import has_ohlcv_bars_in_range
 from shared.models import BacktestMeta, BacktestResult, EquityPoint, Trade, TradeExit
 
@@ -1665,3 +1666,39 @@ def test_run_optimization_rejects_non_native_base_engine(
                 parameter_ranges={"window": {"type": "int", "min": 2, "max": 2}},
             )
         )
+
+
+def test_load_base_backtest_finds_cli_named_artifact_by_meta_id(
+    monkeypatch, tmp_path: Path, isolated_db
+):
+    """#655: a viewer/CLI-named base backtest is refused on main.
+
+    ``runner.cli run`` and the job-spec viewer write
+    ``{strategy}_{ts}.trades.json`` while ``meta.id`` is
+    ``native-{strategy}-{ts}``, so ``artifact_path(meta.id)`` never resolves
+    the file. The SQLite row *is* keyed on ``meta.id``, so the optimizer must
+    read DB-first and only then fall back to the artifact.
+    """
+    backtests_dir = tmp_path / "backtests"
+    backtests_dir.mkdir()
+    result = BacktestResult(
+        meta=BacktestMeta(
+            id="native-demo-20240101-000000",
+            created_at="2024-01-01T00:00:00+00:00",
+            engine="native",
+            strategies=["example_sma"],
+            backtest_start="2024-01-01",
+            backtest_end="2024-01-10",
+            initial_capital=100000.0,
+            data={"symbols": ["AAPL"], "timeframes": ["1d"]},
+        ),
+        trades=[],
+    )
+    # The CLI/viewer filename contract: {strategy}_{ts}, not {meta.id}.
+    result.save(backtests_dir / "demo_20240101-000000.trades.json")
+    assert backtest_store.import_artifact(result) is True
+    monkeypatch.setattr(optimizer_module, "BACKTESTS_DIR", backtests_dir)
+
+    loaded = optimizer_module._load_base_backtest("native-demo-20240101-000000")
+
+    assert loaded.meta.id == "native-demo-20240101-000000"

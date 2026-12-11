@@ -2043,6 +2043,13 @@ def _build_diagnostics_payload(
 
 
 def _load_base_backtest(backtest_id: str) -> BacktestResult:
+    # DB first (#655): CLI/viewer-named artifacts ({strategy}_{ts}.trades.json)
+    # are not reachable by meta.id through artifact_path, but their SQLite row
+    # is keyed on meta.id. A row that exists but fails to load raises — the
+    # artifact is never substituted for a corrupt row.
+    loaded = backtest_store.load_backtest_result(backtest_id)
+    if loaded is not None:
+        return loaded
     # The id goes through the store's contained id branch — a traversal-shaped
     # id resolves to None instead of joining a path outside BACKTESTS_DIR.
     loaded = backtest_store.load(backtest_id, backtests_dir=BACKTESTS_DIR)
