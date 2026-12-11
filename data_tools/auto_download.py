@@ -155,6 +155,12 @@ def _explicit_session_window(
             raise ValueError(f"invalid session clock: {resolution.detail!r}")
         if reason is session_model.SessionWindowReason.END_NOT_AFTER_START:
             raise ValueError("session end must be after session start")
+        if reason is session_model.SessionWindowReason.NO_SEPARATOR:
+            # Unreachable while resolve_explicit_session_window ignores string
+            # session config; kept explicit so widening that input policy
+            # cannot drop a no-separator string into the generic message below
+            # (PR #670 pre-mortem).
+            raise ValueError("session string form is not accepted")
         raise ValueError("invalid session window")
     if (
         resolution.status is session_model.SessionWindowStatus.VALID

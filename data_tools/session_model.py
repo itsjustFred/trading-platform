@@ -479,6 +479,24 @@ def _is_trading_instant(
     return ts.weekday() < 5 and ts.date() not in holidays
 
 
+def _require_day_grid_window(session_window: SessionWindow) -> None:
+    """Refuse windows that are not same-day ``(start, end)`` minutes.
+
+    The trading-minute helpers below walk one calendar day at a time and add
+    ``end_minutes`` to that day's midnight. A window with ``end_minutes > 1440``
+    (the validator's overnight representation) or ``end <= start`` would spill
+    into the wrong part of the day and silently inflate session minutes and
+    expected bars (PR #670 pre-mortem), so the two conventions must not meet
+    here even though the resolvers never produce such a window.
+    """
+    start_minutes, end_minutes = session_window
+    assert 0 <= start_minutes < end_minutes <= 1440, (
+        f"session window {session_window!r} is not a same-day day-grid window "
+        "(0 <= start < end <= 1440); validator-side overnight windows "
+        "(end > 1440) must not reach the downloader grid math"
+    )
+
+
 def session_trading_minutes_between(
     start_ts: pd.Timestamp,
     end_ts: pd.Timestamp,
@@ -494,6 +512,7 @@ def session_trading_minutes_between(
     if end_ts <= start_ts:
         return 0.0
     start_minutes, end_minutes = session_window
+    _require_day_grid_window(session_window)
     total = 0.0
     cursor = start_ts.normalize()
     while cursor <= end_ts.normalize():
@@ -531,6 +550,7 @@ def expected_trading_bars(
             )
         )
     start_minutes, end_minutes = session_window
+    _require_day_grid_window(session_window)
     count = 0
     cursor = start_ts.normalize()
     while cursor <= end_ts.normalize():

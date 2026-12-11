@@ -9,7 +9,10 @@ sides of the refactor.
 
 from __future__ import annotations
 
+from collections.abc import Callable
 from datetime import date
+from enum import Enum
+from typing import cast
 
 import pandas as pd
 import pytest
@@ -19,6 +22,20 @@ from data_tools import auto_download, session_model, validate
 
 def _ts(value: str) -> pd.Timestamp:
     return pd.Timestamp(value)
+
+
+def _foreign_status_resolution() -> session_model.SessionWindowResolution:
+    """A stand-in for a future fourth ``SessionWindowStatus`` member."""
+    future = Enum("FutureSessionWindowStatus", "SOMETHING_NEW")
+    return session_model.SessionWindowResolution(
+        status=cast(session_model.SessionWindowStatus, future.SOMETHING_NEW)
+    )
+
+
+def _valid_without_window_resolution() -> session_model.SessionWindowResolution:
+    return session_model.SessionWindowResolution(
+        status=session_model.SessionWindowStatus.VALID, window=None
+    )
 
 
 class TestSessionClockParsing:
@@ -78,6 +95,26 @@ class TestExplicitSessionWindow:
     ) -> None:
         with pytest.raises(ValueError, match=message):
             auto_download._explicit_session_window(session, start, end)
+
+    def test_no_separator_reason_names_the_string_form(
+        self, monkeypatch: pytest.MonkeyPatch
+    ) -> None:
+        # NO_SEPARATOR cannot be produced by resolve_explicit_session_window
+        # today (string config resolves absent); pin the dedicated message so
+        # widening that input policy cannot drop a no-separator string into
+        # the generic error (PR #670 pre-mortem).
+        resolution = session_model.SessionWindowResolution(
+            status=session_model.SessionWindowStatus.MALFORMED,
+            reason=session_model.SessionWindowReason.NO_SEPARATOR,
+            detail="09:30 16:00",
+        )
+        monkeypatch.setattr(
+            session_model,
+            "resolve_explicit_session_window",
+            lambda *args: resolution,
+        )
+        with pytest.raises(ValueError, match="session string form is not accepted"):
+            auto_download._explicit_session_window("09:30 16:00", None, None)
 
     def test_mapping_alias_precedence_differs_between_the_two_policies(self) -> None:
         # The two tools historically resolved mapping aliases in different
@@ -330,3 +367,78 @@ class TestSharedSessionModel:
         holidays = session_model.nyse_holidays(2024)
         assert "2024-07-04" in holidays
         assert "2024-07-06" not in holidays
+
+
+class TestDownloaderDayGridInvariant:
+    """``session_trading_minutes_between``/``expected_trading_bars`` walk one
+    calendar day at a time, so a window from the validator's overnight
+    convention (``end > 1440``) would silently count next-day minutes as
+    same-day session time. The two conventions must not meet silently
+    (PR #670 pre-mortem): anything that is not a same-day day-grid window is
+    refused loudly.
+    """
+
+    @pytest.mark.parametrize(
+        "window",
+        [
+            (1080, 2460),  # the validator's 18:00->17:00 overnight wrap
+            (960, 540),  # end not after start
+            (-30, 600),  # negative start
+            (0, 1441),  # end past midnight
+        ],
+    )
+    def test_grid_math_rejects_non_day_grid_windows(
+        self, window: tuple[int, int]
+    ) -> None:
+        start = _ts("2024-01-09T20:00:00Z")
+        end = _ts("2024-01-10T02:00:00Z")
+
+        with pytest.raises(AssertionError, match="day-grid"):
+            session_model.session_trading_minutes_between(start, end, window)
+        with pytest.raises(AssertionError, match="day-grid"):
+            session_model.expected_trading_bars(start, end, 60.0, window)
+
+    def test_full_day_window_remains_accepted(self) -> None:
+        # (0, 1440) is the widest legal day-grid window and must keep working.
+        minutes = session_model.session_trading_minutes_between(
+            _ts("2024-01-09T00:00:00Z"), _ts("2024-01-09T23:59:00Z"), (0, 1440)
+        )
+        assert minutes == 1439.0
+
+
+class TestUnexpectedResolutionStatusFailsClosed:
+    """A resolution status the current callers cannot know (a future fourth
+    ``SessionWindowStatus``, or ``VALID`` without a window) must fail closed
+    on both sides: the downloader raises, and the validator reports malformed
+    rather than returning a window. The branches were made explicit in
+    f87f45f1; these tests pin them so the asymmetry stays a documented policy
+    (PR #670 pre-mortem).
+    """
+
+    @pytest.mark.parametrize(
+        "resolution_factory",
+        [_foreign_status_resolution, _valid_without_window_resolution],
+        ids=["foreign-status", "valid-without-window"],
+    )
+    def test_downloader_raises_and_validator_reports_malformed(
+        self,
+        resolution_factory: Callable[[], session_model.SessionWindowResolution],
+        monkeypatch: pytest.MonkeyPatch,
+    ) -> None:
+        resolution = resolution_factory()
+        monkeypatch.setattr(
+            session_model,
+            "resolve_session_window",
+            lambda value: resolution,
+        )
+        monkeypatch.setattr(
+            session_model,
+            "resolve_explicit_session_window",
+            lambda *args: resolution,
+        )
+
+        assert validate._session_window("09:30-16:00") is validate.MALFORMED_SESSION
+        with pytest.raises(ValueError, match="unexpected session resolution status"):
+            auto_download._explicit_session_window(
+                {"start": "09:30", "end": "16:00"}, None, None
+            )
