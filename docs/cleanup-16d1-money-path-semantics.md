@@ -118,7 +118,10 @@ loss, which only the realized basis states directly.
 `_close_partial` credits a partial leg to `_realized_pnl` (and hence to
 `_sizing_equity`) the moment it closes, while `replay_shared_equity`
 (`runner/engines/_shared.py`) credits a trade's PnL to its shared ledger only
-at that trade's **last** exit (`_release_through`, before the next entry).
+at that trade's **last** exit (`_release_through`, before the next entry;
+a trade whose entry and last exit share one stamp is credited before the
+next *strictly later* entry, so every entry at that stamp sizes from the
+pre-round-trip equity, #659).
 So a symbol's own run already books the first leg's cash into a later entry's
 basis, while the replay does not credit it until the whole trade is out: the
 per-unit coefficient `quantity / equity_at_entry` therefore stays exact only

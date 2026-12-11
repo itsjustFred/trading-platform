@@ -53,7 +53,8 @@ Regenerate it with `python scripts/sync_requirements_from_lock.py` after an
 intentional lockfile change.
 
 Dependency updates and vulnerability auditing are automated: Dependabot
-opens weekly grouped PRs for GitHub Actions and uv, and a weekly workflow
+opens weekly grouped PRs for GitHub Actions and uv (version updates paused
+since 2026-12-11), and a weekly workflow
 fails on high-severity `pip-audit`/`npm audit` findings. See
 [docs/dependency-security.md](docs/dependency-security.md) for the policy
 and the accepted-risk pins.
