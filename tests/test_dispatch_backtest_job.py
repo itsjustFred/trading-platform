@@ -506,16 +506,16 @@ def _subset_artifact(status: str) -> tuple[dict, dict[str, str]]:
     return spec, files
 
 
-@pytest.mark.parametrize("status", ["completed", "unknown"])
 def test_completed_run_missing_an_expanded_job_is_refused(
-    tmp_path, fake_gh, capsys, status
+    tmp_path, fake_gh, capsys
 ) -> None:
     # The artifact agrees with its own summary.json, yet the run claims it
     # completed while one job the dispatched spec expands to is missing
     # (e.g. --ref expands or dedups the spec differently). Every expanded
-    # job must be present before a completed run exits 0. A summary whose
-    # run_status is not "failed" is held to the same rule.
-    spec, files = _subset_artifact(status)
+    # job must be present before a completed run exits 0. An unknown
+    # run_status is refused outright (see
+    # test_unknown_run_status_over_a_complete_tree_is_refused).
+    spec, files = _subset_artifact("completed")
     fake_gh(artifact_files=files)
     out = tmp_path / "out"
     rc = dj.main(["--spec", json.dumps(spec), "--out", str(out)])
@@ -788,4 +788,58 @@ def test_nested_directory_inside_a_result_dir_is_refused(
     rc = dj.main(["--spec", _spec_json(), "--out", str(out)])
     assert rc == 1
     assert "unexpected" in capsys.readouterr().err
+    assert not out.exists() or not any(out.iterdir())
+
+
+@pytest.mark.parametrize("status", ["cancelled", "partial", None])
+def test_unknown_run_status_over_a_complete_tree_is_refused(
+    tmp_path, fake_gh, capsys, status
+) -> None:
+    # run_jobs writes only "completed" or "failed". Any other spelling (or
+    # none) is a vocabulary the dispatcher does not know, so it must not be
+    # read as success even when every expanded job directory is present.
+    files = dict(_ARTIFACT_FILES)
+    payload: dict = {"jobs": [{"directory": _ARTIFACT_DIR}]}
+    if status is not None:
+        payload["run_status"] = status
+    files["summary.json"] = json.dumps(payload) + "\n"
+    fake_gh(artifact_files=files)
+    out = tmp_path / "out"
+    rc = dj.main(["--spec", _spec_json(), "--out", str(out)])
+    assert rc == 1
+    assert "run_status" in capsys.readouterr().err
+    assert not out.exists() or not any(out.iterdir())
+
+
+def test_summary_job_dirs_reads_the_directory_run_jobs_writes(tmp_path) -> None:
+    # The dispatcher's jobs[].directory reader is pinned to the producer
+    # (runner.job::_summary_payload), not to a hand-built fixture: a rename
+    # of the key there must fail here, not on a real dispatch.
+    from types import SimpleNamespace
+
+    from runner import job as job_module
+
+    job = expand_jobs(JobSpec.model_validate(_VALID_SPEC))[0]
+    result = SimpleNamespace(
+        directory=tmp_path / _ARTIFACT_DIR,
+        spec=job,
+        stats={},
+        trade_count=0,
+    )
+    payload = json.loads(json.dumps(job_module._summary_payload([result])))
+    assert dj._summary_job_dirs(payload) == {_ARTIFACT_DIR}
+    assert payload["run_status"] in dj._RUN_STATUSES
+
+
+@pytest.mark.parametrize("body", ["not json", "[]"])
+def test_result_json_that_is_not_a_json_object_is_refused(
+    tmp_path, fake_gh, capsys, body
+) -> None:
+    files = dict(_ARTIFACT_FILES)
+    files[f"{_ARTIFACT_DIR}/result.json"] = body
+    fake_gh(artifact_files=files)
+    out = tmp_path / "out"
+    rc = dj.main(["--spec", _spec_json(), "--out", str(out)])
+    assert rc == 1
+    assert "result.json" in capsys.readouterr().err
     assert not out.exists() or not any(out.iterdir())

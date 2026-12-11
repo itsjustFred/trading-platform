@@ -95,6 +95,10 @@ _JOB_OUTPUT_NAMES = (
     "stats.json",
     "trades.parquet",
 )
+#: The ``run_status`` values ``runner.job::_summary_payload`` writes. Any
+#: other spelling (or none) is refused rather than read as success.
+_FAILED_RUN_STATUS = "failed"
+_RUN_STATUSES = frozenset({"completed", _FAILED_RUN_STATUS})
 
 
 def _gh(args: list[str]) -> str:
@@ -248,8 +252,8 @@ def _result_dirs_in(root: Path) -> set[Path]:
     The artifact is an allowlist, not a glob: ``summary.json`` at the root
     and the ``run_job`` output names one level down, nothing else. A temp
     file a killed write left behind, a nested or foreign file would
-    otherwise be copied into ``--out`` unverified (#604). Every child
-    directory is a result directory.
+    otherwise be copied into ``--out`` unverified (#604). Every
+    top-level directory is a result directory; anything deeper is refused.
     """
     result_dirs: set[Path] = set()
     for path in sorted(root.rglob("*")):
@@ -323,6 +327,19 @@ def _verify_downloaded_jobs(root: Path, spec: JobSpec) -> None:
                 "(strategy/symbol/timeframe/params differ) — refusing to "
                 "keep results that may belong to another run"
             )
+        result_json = directory / _RESULT_JSON_NAME
+        try:
+            result_payload = json.loads(result_json.read_text(encoding="utf-8"))
+        except (OSError, ValueError) as exc:
+            raise JobSpecError(
+                f"downloaded {result_json.relative_to(root)} is not valid "
+                f"JSON: {exc}"
+            ) from exc
+        if not isinstance(result_payload, dict):
+            raise JobSpecError(
+                f"downloaded {result_json.relative_to(root)} is not a JSON "
+                "object — refusing to keep an unverified result"
+            )
         found_jobs.add(canonical)
     # Every directory the run reported in summary.json must have arrived,
     # and nothing else may be present: a truncated upload that dropped a
@@ -346,7 +363,13 @@ def _verify_downloaded_jobs(root: Path, spec: JobSpec) -> None:
     run_status = (
         summary.get("run_status") if isinstance(summary, dict) else None
     )
-    if run_status != "failed" and found_jobs != expected:
+    if run_status not in _RUN_STATUSES:
+        raise JobSpecError(
+            f"downloaded {SUMMARY_JSON} reports run_status {run_status!r}, "
+            f"not one of {sorted(_RUN_STATUSES)} — refusing to read an "
+            "unknown run outcome as success"
+        )
+    if run_status != _FAILED_RUN_STATUS and found_jobs != expected:
         raise JobSpecError(
             f"downloaded artifact holds {len(found_jobs)} of "
             f"{len(expected)} jobs the dispatched spec expands to, but "
@@ -527,9 +550,14 @@ def main(argv: list[str] | None = None) -> int:
     # own run_status, so the exit code must honour it too: a workflow that
     # swallows the job step's failure concludes success, and a subset
     # result set must still never exit 0 as if it were complete.
-    summary = _read_summary(out_dir)
+    try:
+        summary = _read_summary(out_dir)
+    except JobSpecError as exc:
+        print(f"error: result download failed: {exc}", file=sys.stderr)
+        return 1
     summary_failed = (
-        isinstance(summary, dict) and summary.get("run_status") == "failed"
+        isinstance(summary, dict)
+        and summary.get("run_status") == _FAILED_RUN_STATUS
     )
     if watch_failed or summary_failed:
         _report_failed_jobs(out_dir)
