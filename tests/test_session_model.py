@@ -122,6 +122,14 @@ class TestExplicitSessionWindow:
         # carries more than one start (or end) alias therefore resolves to
         # different windows on the two sides - this test pins that divergence
         # so any change to either order is a deliberate, visible decision.
+        assert session_model.VALIDATOR_START_ALIASES == ("start", "open", "session_start")
+        assert session_model.VALIDATOR_END_ALIASES == ("end", "close", "session_end")
+        assert session_model.DOWNLOADER_START_ALIASES == (
+            "start",
+            "session_start",
+            "open",
+        )
+        assert session_model.DOWNLOADER_END_ALIASES == ("end", "session_end", "close")
         start_aliases = {"open": "10:00", "session_start": "09:30", "end": "16:00"}
         end_aliases = {"start": "09:30", "close": "15:00", "session_end": "17:00"}
 
@@ -365,6 +373,18 @@ class TestSharedSessionModel:
         assert session_model.parse_session_clock("24:00") == 1440
         assert session_model.parse_session_clock("09:30") == 570
 
+    def test_blank_and_invalid_clocks_report_distinct_reasons(self) -> None:
+        # Both resolvers must agree on the reason, so a config's diagnostic
+        # does not depend on which tool read it (PR #670 review).
+        blank = session_model.resolve_session_window({"start": "", "end": "16:00"})
+        assert blank.status is session_model.SessionWindowStatus.MALFORMED
+        assert blank.reason is session_model.SessionWindowReason.EMPTY_CLOCK
+
+        invalid = session_model.resolve_session_window({"start": "25:00", "end": "16:00"})
+        assert invalid.status is session_model.SessionWindowStatus.MALFORMED
+        assert invalid.reason is session_model.SessionWindowReason.INVALID_CLOCK
+        assert invalid.detail == "25:00"
+
     def test_nyse_holidays_delegate_to_market_calendar(self) -> None:
         holidays = session_model.nyse_holidays(2024)
         assert date(2024, 7, 4) in holidays
@@ -406,6 +426,32 @@ class TestDownloaderDayGridInvariant:
             _ts("2024-01-09T00:00:00Z"), _ts("2024-01-09T23:59:00Z"), (0, 1440)
         )
         assert minutes == 1439.0
+
+    def test_coverage_gate_fails_closed_on_non_day_grid_window(
+        self, monkeypatch: pytest.MonkeyPatch
+    ) -> None:
+        # If an explicit window outside the downloader's day-grid convention
+        # ever reaches the coverage gate (e.g. a future input policy accepts
+        # the validator's overnight form), the segment must read as unknown
+        # instead of aborting the caller's study with a traceback (PR #670
+        # pre-mortem).
+        stamps = list(pd.date_range("2024-01-02T09:00", periods=4, freq="1h", tz="UTC"))
+        monkeypatch.setattr(
+            auto_download, "_explicit_session_window", lambda *args: (1080, 2460)
+        )
+        monkeypatch.setattr(auto_download, "_expected_us_equity_holidays", lambda *a: frozenset())
+        monkeypatch.setattr(auto_download, "_segment_dataset_entries", lambda *args: [])
+        monkeypatch.setattr(auto_download, "_timestamps_in_entries", lambda *args: stamps)
+
+        assert (
+            auto_download.has_sufficient_segment_coverage(
+                symbol="EURUSD",
+                timeframe="1h",
+                start="2024-01-02T09:00:00Z",
+                end="2024-01-02T12:00:00Z",
+            )
+            is False
+        )
 
 
 class TestUnexpectedResolutionStatusFailsClosed:

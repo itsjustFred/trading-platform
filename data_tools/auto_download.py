@@ -156,10 +156,10 @@ def _explicit_session_window(
         if reason is session_model.SessionWindowReason.END_NOT_AFTER_START:
             raise ValueError("session end must be after session start")
         if reason is session_model.SessionWindowReason.NO_SEPARATOR:
-            # Unreachable while resolve_explicit_session_window ignores string
-            # session config; kept explicit so widening that input policy
-            # cannot drop a no-separator string into the generic message below
-            # (PR #670 pre-mortem).
+            # Defensive: resolve_explicit_session_window cannot produce this
+            # today because it ignores string session config. If that input
+            # policy ever widens, a no-separator string must still get a
+            # specific error instead of the generic message below.
             raise ValueError("session string form is not accepted")
         raise ValueError("invalid session window")
     if (
@@ -978,21 +978,37 @@ def has_sufficient_segment_coverage(
         holidays = _expected_us_equity_holidays(
             symbol, normalized_timeframe, data_dir, start_ts, end_ts
         )
-        expected = max(
-            _expected_trading_bars(
-                start_ts, end_ts, step_minutes, session_window, holidays
-            ),
-            1,
-        )
-        if len(stamps) / expected < min_density:
-            return False
-        limit_minutes = step_minutes * max_gap_multiplier
-        for prev, cur in pairwise(stamps):
-            gap_trading_minutes = _session_trading_minutes_between(
-                prev, cur, session_window, holidays
+        try:
+            expected = max(
+                _expected_trading_bars(
+                    start_ts, end_ts, step_minutes, session_window, holidays
+                ),
+                1,
             )
-            if gap_trading_minutes > limit_minutes:
+            if len(stamps) / expected < min_density:
                 return False
+            limit_minutes = step_minutes * max_gap_multiplier
+            for prev, cur in pairwise(stamps):
+                gap_trading_minutes = _session_trading_minutes_between(
+                    prev, cur, session_window, holidays
+                )
+                if gap_trading_minutes > limit_minutes:
+                    return False
+        except ValueError:
+            # The shared grid math refuses windows that are not same-day
+            # (end <= start or end > 1440). The resolver above cannot produce
+            # one today; fail closed instead of aborting the caller's study if
+            # that ever changes (PR #670 pre-mortem).
+            logger.warning(
+                "Session window %r is not a same-day day-grid window; "
+                "coverage for %s %s %s -> %s is unknown",
+                session_window,
+                symbol,
+                normalized_timeframe,
+                start,
+                end,
+            )
+            return False
         return True
 
     pairs = {

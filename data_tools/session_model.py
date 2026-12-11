@@ -45,10 +45,14 @@ import pandas as pd
 from shared import market_calendar
 
 __all__ = [
+    "DOWNLOADER_END_ALIASES",
+    "DOWNLOADER_START_ALIASES",
     "SessionWindow",
     "SessionWindowReason",
     "SessionWindowResolution",
     "SessionWindowStatus",
+    "VALIDATOR_END_ALIASES",
+    "VALIDATOR_START_ALIASES",
     "expected_trading_bars",
     "nyse_holidays",
     "observed_session_window_edge_aware",
@@ -167,6 +171,16 @@ def _explicit_clock(value: object) -> tuple[int | None, SessionWindowReason | No
     return minutes, None, None
 
 
+# Each tool's historical alias precedence, kept as a named declaration rather
+# than an inline tuple: the validator and the downloader resolve a mapping that
+# carries more than one alias differently on purpose, and the pinning test in
+# tests/test_session_model.py fails loudly if either order moves.
+VALIDATOR_START_ALIASES = ("start", "open", "session_start")
+VALIDATOR_END_ALIASES = ("end", "close", "session_end")
+DOWNLOADER_START_ALIASES = ("start", "session_start", "open")
+DOWNLOADER_END_ALIASES = ("end", "session_end", "close")
+
+
 def _first_mapping_value(mapping: Mapping[object, object], keys: tuple[str, ...]) -> object:
     for key in keys:
         if key in mapping:
@@ -184,8 +198,8 @@ def _session_window_values(
     """
     if isinstance(value, Mapping):
         return (
-            _first_mapping_value(value, ("start", "open", "session_start")),
-            _first_mapping_value(value, ("end", "close", "session_end")),
+            _first_mapping_value(value, VALIDATOR_START_ALIASES),
+            _first_mapping_value(value, VALIDATOR_END_ALIASES),
         )
     if isinstance(value, (tuple, list)) and len(value) == 2:
         return value[0], value[1]
@@ -220,10 +234,8 @@ def resolve_explicit_session_window(
     start_value: object = session_start
     end_value: object = session_end
     if isinstance(session, Mapping):
-        start_value = _first_mapping_value(
-            session, ("start", "session_start", "open")
-        )
-        end_value = _first_mapping_value(session, ("end", "session_end", "close"))
+        start_value = _first_mapping_value(session, DOWNLOADER_START_ALIASES)
+        end_value = _first_mapping_value(session, DOWNLOADER_END_ALIASES)
     elif isinstance(session, (tuple, list)) and len(session) == 2:
         start_value, end_value = session
 
@@ -254,6 +266,11 @@ def resolve_session_window(value: object) -> SessionWindowResolution:
     whose end is not after its start wraps by adding 1440 minutes, which is
     how overnight sessions crossing midnight are represented. Malformed input
     is reported, never substituted with an observed window.
+
+    A blank clock is reported as :attr:`SessionWindowReason.EMPTY_CLOCK` and an
+    unparseable one as :attr:`SessionWindowReason.INVALID_CLOCK`, matching the
+    downloader resolver. The validator only maps ``MALFORMED`` to its sentinel,
+    so the reason is diagnostic and never changes a gap classification.
     """
     if value is None:
         return _absent()
@@ -263,11 +280,14 @@ def resolve_session_window(value: object) -> SessionWindowResolution:
     start_value, end_value = values
     if start_value is None and end_value is None:
         return _absent()
-    start_minutes = parse_session_clock(start_value)
-    end_minutes = parse_session_clock(end_value)
-    if start_minutes is None or end_minutes is None:
-        detail = start_value if start_minutes is None else end_value
-        return _malformed(SessionWindowReason.INVALID_CLOCK, detail=detail)
+    start_minutes, reason, detail = _explicit_clock(start_value)
+    if reason is not None:
+        return _malformed(reason, detail)
+    end_minutes, reason, detail = _explicit_clock(end_value)
+    if reason is not None:
+        return _malformed(reason, detail)
+    if start_minutes is None or end_minutes is None:  # pragma: no cover - defensive
+        return _malformed(SessionWindowReason.INVALID_SESSION)
     if end_minutes <= start_minutes:
         end_minutes += 1440
     return _valid((start_minutes, end_minutes))
@@ -368,6 +388,12 @@ def _edge_aware_window_candidate(
     if interior_windows:
         start_minutes, end_minutes = next(iter(interior_windows))
     else:
+        # Only the first and last day exist. The first day can be cut at the
+        # start (its earliest bar is later than the true session start) and
+        # the last day at the end (its latest bar is earlier than the true
+        # session end), so the un-cut edges are the *last* day's start and the
+        # *first* day's end - deliberately a cross-day pairing. Swapping the
+        # indices would take both cut edges as the window.
         start_minutes = day_windows[-1][1]
         end_minutes = day_windows[0][2]
     step = pd.Timedelta(minutes=int(step_minutes))
