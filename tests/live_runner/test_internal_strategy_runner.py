@@ -7168,3 +7168,27 @@ def test_dead_entry_narrowing_unreadable_ledger_keeps_the_symbol(
 
     assert result == {"AAPL"}
     assert any("dead_entry_attribution" in key[1] for key in runner._reported)
+
+
+def test_dead_entry_narrowing_cache_is_keyed_on_the_dead_set(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    """A position proven foreign for dead set D is not reused once a NEW
+    dead entry joins: that entry may be the position's own opener (filled
+    but unbooked), so the book is attributed again for the larger set."""
+    from live_runner.base_adapter import OwnedPositionsResolution
+
+    adapter = _OwnedResolvingAdapter(resolution=_foreign(77))
+    adapter.positions = [{"symbol": "AAPL", "qty": 5.0, "position_id": 77}]
+    first_orders = [_dead_order("sig-a", "AAPL", broker_order_id="bo-a")]
+    first, runner = _narrow(monkeypatch, tmp_path, adapter, first_orders, {"AAPL"})
+    assert first == set()
+
+    adapter._resolution = OwnedPositionsResolution(
+        owned_position_ids=(77,), unresolved=(), foreign_position_ids=()
+    )
+    grown = [*first_orders, _dead_order("sig-b", "AAPL", broker_order_id="bo-b")]
+    second, _ = _narrow(monkeypatch, tmp_path, adapter, grown, {"AAPL"}, runner=runner)
+
+    assert adapter.resolve_calls == [{"sig-a"}, {"sig-a", "sig-b"}]
+    assert second == {"AAPL"}

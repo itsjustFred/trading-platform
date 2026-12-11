@@ -2136,21 +2136,30 @@ class InternalStrategyRunner:
             cached_ids, cached_foreign = self._proven_foreign_positions.get(
                 deployment_id, (frozenset(), frozenset())
             )
-            positions = await adapter.get_positions()
-            narrowed = _symbols_without_proven_foreign(
-                held,
-                dead_symbols,
-                positions,
-                cached_foreign if dead_ids <= cached_ids else frozenset(),
-            )
-            if narrowed is not None and not narrowed & dead_symbols:
-                return narrowed
-            retry_at = self._dead_entry_attribution_retry_at.get(deployment_id, 0.0)
-            if time.monotonic() < retry_at:
-                return held if narrowed is None else narrowed
+            # Every broker read here rewrites the adapter's position maps, so
+            # all of them run inside the account lock (adapter contract).
             async with account_order_placement(
                 account_id, timeout=_DEAD_ENTRY_ATTRIBUTION_LOCK_TIMEOUT_SECONDS
             ):
+                positions = await adapter.get_positions()
+                # The cache holds only for a subset of the dead set it was
+                # proven for: a new dead entry may be the opener of a
+                # "cached foreign" position's sibling, so it re-attributes.
+                narrowed = _symbols_without_proven_foreign(
+                    held,
+                    dead_symbols,
+                    positions,
+                    cached_foreign if dead_ids <= cached_ids else frozenset(),
+                )
+                if narrowed is not None and not narrowed & dead_symbols:
+                    return narrowed
+                retry_at = self._dead_entry_attribution_retry_at.get(
+                    deployment_id, 0.0
+                )
+                if time.monotonic() < retry_at:
+                    return held if narrowed is None else narrowed
+                # ``owned_entry_signal_ids`` is the DEAD subset on purpose:
+                # this deployment's booked positions classify as foreign.
                 resolution = await adapter.resolve_owned_positions(dead_ids)
                 positions = await adapter.get_positions()
         except Exception as exc:  # except-kind: money-decision
