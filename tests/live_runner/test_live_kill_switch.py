@@ -21,7 +21,7 @@ import asyncio
 import json
 import logging
 import uuid
-from datetime import datetime, timezone
+from datetime import datetime, timedelta, timezone
 from typing import Any
 
 import pytest
@@ -527,6 +527,175 @@ def test_entries_mode_touches_the_broker_not_at_all(
     assert report.unmet == ()
 
 
+def _persist_halted_pending(database, deployment, account: str) -> str:
+    """A persisted, broker-acknowledged resting pending entry row."""
+    from tests.helpers.live_ledger import persist_pending_entry
+
+    return persist_pending_entry(
+        database,
+        str(deployment.id),
+        account_id=account,
+        action="buy",
+        timestamp=datetime.now(timezone.utc) - timedelta(minutes=5),
+        broker_order_id="bo-pending",
+    )
+
+
+def persist_unacked_pending(database, deployment, account: str) -> str:
+    """A persisted resting pending the placement never got a broker ack for.
+
+    Its broker order id is empty, so a sweep narrowed to broker-acknowledged
+    rows cannot name it - the blind spot the "Working-order list unreadable"
+    warning has to list."""
+    from tests.helpers.live_ledger import persist_pending_entry
+
+    return persist_pending_entry(
+        database,
+        str(deployment.id),
+        account_id=account,
+        action="buy",
+        timestamp=datetime.now(timezone.utc) - timedelta(minutes=5),
+        broker_order_id="",
+        acknowledge=False,
+    )
+
+
+def test_entries_mode_cancels_resting_pending_entries(
+    isolated_db_sandbox, account
+) -> None:
+    """#527 review (decision b): an ``entries`` halt refuses new entries at
+    the gate, but a pending entry resting from before the halt IS new
+    exposure — the sweep cancels it by name while leaving every other
+    working order alone."""
+    from tests.helpers.adapter import PendingCancelRecordingAdapter
+
+    database, _engine, _data_dir = isolated_db_sandbox
+    deployment = _deployment(account)
+    signal_id = _persist_halted_pending(database, deployment, account)
+
+    adapter = PendingCancelRecordingAdapter(
+        {signal_id, "bo-pending", "other-working"}
+    )
+
+    set_live_kill_switch(account, "entries", actor="operator")
+
+    report = asyncio.run(
+        enforce_live_kill_switch(
+            {account: adapter},
+            [account],
+            state=read_kill_switch_state(),
+            deployments=[deployment],
+        )
+    )
+
+    assert adapter.cancelled == [{signal_id, "bo-pending"}]
+    assert "other-working" in adapter.working, "unrelated orders were touched"
+    assert report.swept == (account,)
+
+
+def test_entries_mode_unreadable_working_list_stays_unmet(
+    isolated_db_sandbox, account
+) -> None:
+    """Without the broker's working-order list a pending whose ack was lost
+    is unprovable: the sweep still cancels what it can but the halt is NOT
+    reported clean — the next tick retries the full narrowing."""
+    from tests.helpers.adapter import PendingCancelRecordingAdapter
+
+    database, _engine, _data_dir = isolated_db_sandbox
+    deployment = _deployment(account)
+    signal_id = _persist_halted_pending(database, deployment, account)
+
+    class _NoWorkingList(PendingCancelRecordingAdapter):
+        async def working_order_ids(self) -> set[str]:
+            raise RuntimeError("working orders endpoint unavailable")
+
+    adapter = _NoWorkingList({signal_id, "bo-pending"})
+
+    set_live_kill_switch(account, "entries", actor="operator")
+
+    report = asyncio.run(
+        enforce_live_kill_switch(
+            {account: adapter},
+            [account],
+            state=read_kill_switch_state(),
+            deployments=[deployment],
+        )
+    )
+
+    # The broker-acked row was still cancelled by name...
+    assert adapter.cancelled == [{signal_id, "bo-pending"}]
+    # ...but the halt is not claimed clean while the working list is down.
+    assert report.swept == ()
+    assert report.unmet == (account,)
+
+
+def test_entries_mode_unreadable_working_list_names_the_unacked_rows(
+    isolated_db_sandbox, account, caplog
+) -> None:
+    """The narrowed sweep's blind spot is named, not just reported.
+
+    A pending whose broker ack was lost is exactly the row the narrowed sweep
+    cannot target, and it can still fill while the halt looks met on the
+    acknowledged ones — so the warning carries the ids instead of leaving an
+    operator to re-read the ledger during a live incident."""
+    import logging
+
+    from tests.helpers.adapter import PendingCancelRecordingAdapter
+
+    database, _engine, _data_dir = isolated_db_sandbox
+    deployment = _deployment(account)
+    signal_id = _persist_halted_pending(database, deployment, account)
+    # A second resting pending the placement never got an ack for: the
+    # broker-side id is empty, so the narrowed sweep cannot name it.
+    unacked_id = persist_unacked_pending(database, deployment, account)
+
+    class _NoWorkingList(PendingCancelRecordingAdapter):
+        async def working_order_ids(self) -> set[str]:
+            raise RuntimeError("working orders endpoint unavailable")
+
+    adapter = _NoWorkingList({signal_id, "bo-pending", unacked_id})
+
+    set_live_kill_switch(account, "entries", actor="operator")
+
+    with caplog.at_level(logging.WARNING):
+        report = asyncio.run(
+            enforce_live_kill_switch(
+                {account: adapter},
+                [account],
+                state=read_kill_switch_state(),
+                deployments=[deployment],
+            )
+        )
+
+    assert report.unmet == (account,)
+    named = [
+        (getattr(record, "data", None) or {}).get(
+            "unacknowledged_pending_entries"
+        )
+        for record in caplog.records
+        if "Working-order list unreadable" in record.getMessage()
+    ]
+    assert named == [[{"symbol": "AAPL", "signal_id": unacked_id}]]
+
+
+def test_entries_mode_without_deployments_sweeps_nothing(
+    isolated_db_sandbox, account
+) -> None:
+    """Backward compatibility: callers that do not supply ``deployments``
+    get exactly the old entries-mode behaviour — no broker call at all."""
+    set_live_kill_switch(account, "entries", actor="operator")
+    adapter = _SweepAdapter()
+
+    report = asyncio.run(
+        enforce_live_kill_switch(
+            {account: adapter}, [account], state=read_kill_switch_state()
+        )
+    )
+
+    assert adapter.calls == []
+    assert report.swept == ()
+
+
 def test_no_halt_touches_nothing(isolated_db_sandbox, account) -> None:
     adapter = _SweepAdapter()
 
@@ -744,6 +913,38 @@ def test_a_pending_cancel_is_not_a_completed_sweep(isolated_db_sandbox, account)
     assert report.swept == ()
     # The flatten still runs: closing the positions is the money-safety action.
     assert "close_all_positions" in adapter.calls
+
+
+def test_a_partial_pending_sweep_still_reports_attempted(
+    isolated_db_sandbox, account
+) -> None:
+    """One symbol group failing must not make the sweep look unattempted.
+
+    ``attempted`` is what stops the next sweep from re-running the whole
+    narrowing: a sweep that cancelled every other symbol's pendings and failed
+    on one still tried, so the failure is escalated rather than repeated as if
+    nothing had happened."""
+    from live_runner.kill_switch import sweep_pending_entry_cancels
+
+    class _OneGroupFails(_SweepAdapter):
+        async def cancel_orders(self, order_refs, *, symbol) -> ControlOutcome:
+            self.calls.append(f"cancel_orders:{symbol}")
+            if symbol == "EURUSD":
+                raise RuntimeError("broker refused the cancel")
+            return ControlOutcome(completed=len(order_refs))
+
+    adapter = _OneGroupFails()
+
+    attempted, clean = asyncio.run(
+        sweep_pending_entry_cancels(
+            ACCOUNT, adapter, {"AAPL": {"a1"}, "EURUSD": {"e1"}}
+        )
+    )
+
+    assert attempted is True
+    # The refused group keeps the sweep unmet, so the halt stays enforced.
+    assert clean is False
+    assert "cancel_orders:AAPL" in adapter.calls
 
 
 def test_a_pending_cancel_warns_first_and_escalates_like_stopped(
@@ -1711,3 +1912,51 @@ def test_an_admitted_mutation_gate_lets_the_whole_sweep_run() -> None:
         "cancel_orphaned_protections",
     ]
     assert report.swept == (ACCOUNT,)
+
+
+def test_entries_mode_sweeps_every_halted_account_from_a_generator(
+    isolated_db_sandbox, account
+) -> None:
+    """#562 review: ``deployments`` may arrive as a lazy iterable. The
+    per-account pending sweep must see EVERY halted account's deployments —
+    a generator consumed by the first account's sweep would leave the
+    second account's resting pendings live while its halt reports clean."""
+    from tests.helpers.adapter import PendingCancelRecordingAdapter
+    from tests.helpers.live_ledger import persist_pending_entry
+
+    database, _engine, _data_dir = isolated_db_sandbox
+    other = "acc-halt-two"
+    _add_account(database, other)
+    deployment_a = _deployment(account)
+    deployment_b = _deployment(other)
+    signal_a = persist_pending_entry(
+        database, str(deployment_a.id), account_id=account, action="buy",
+        timestamp=datetime.now(timezone.utc) - timedelta(minutes=5),
+        broker_order_id="bo-a",
+    )
+    signal_b = persist_pending_entry(
+        database, str(deployment_b.id), account_id=other, action="buy",
+        timestamp=datetime.now(timezone.utc) - timedelta(minutes=5),
+        broker_order_id="bo-b",
+    )
+    adapter_a = PendingCancelRecordingAdapter({signal_a, "bo-a"})
+    adapter_b = PendingCancelRecordingAdapter({signal_b, "bo-b"})
+
+    set_live_kill_switch(account, "entries", actor="operator")
+    set_live_kill_switch(other, "entries", actor="operator")
+
+    report = asyncio.run(
+        enforce_live_kill_switch(
+            {account: adapter_a, other: adapter_b},
+            [account, other],
+            state=read_kill_switch_state(),
+            deployments=(d for d in (deployment_a, deployment_b)),
+        )
+    )
+
+    assert adapter_a.cancelled == [{signal_a, "bo-a"}]
+    assert adapter_b.cancelled == [{signal_b, "bo-b"}], (
+        "second halted account's pendings were never swept — the "
+        "deployments iterable was consumed by the first account"
+    )
+    assert set(report.swept) == {account, other}

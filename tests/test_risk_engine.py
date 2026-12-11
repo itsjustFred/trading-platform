@@ -1035,6 +1035,9 @@ def test_risk_decision_rejects_a_value_its_bool_parser_does_not_know(value) -> N
 
 @dataclass(slots=True)
 class _DummyAdapter(BaseLiveAdapter):
+
+    async def disconnect(self) -> None:
+        return None
     submitted_signal: LiveSignal | None = None
     # A double has to prove it is a demo account (`_adapter_is_demo`); without
     # the flag it is real money and the promotion gate (#165) refuses entries.

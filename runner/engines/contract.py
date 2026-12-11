@@ -29,6 +29,7 @@ from typing import Any, Mapping
 
 import pandas as pd
 
+from shared.constants import normalize_timeframe
 from shared.models import VALID_TIMEFRAMES
 from shared.money import is_bool_value
 from shared.ohlcv_store import (
@@ -46,6 +47,7 @@ __all__ = [
     "resolve_same_bar_exit",
     "normalize_intrabar_resolution",
     "resolve_intrabar_timeframe",
+    "is_plain_bar_modeling_resolution",
     "normalize_exit_order_type",
     "exit_order_type_is_present",
     "usable_exit_price",
@@ -58,6 +60,7 @@ __all__ = [
     "EngineStatsKeys",
     "TIMEFRAME_ORDER",
     "ONE_LOWER_SPELLINGS",
+    "LOSS_BREAKER_EXPAND_MULTI_SYMBOL_MESSAGE",
     "LOSS_BREAKER_SINGLE_SYMBOL_MESSAGE",
 ]
 
@@ -140,6 +143,27 @@ def resolve_intrabar_timeframe(base_timeframe: str, intrabar_resolution: str | N
     if target_index >= base_index:
         return None
     return normalized
+
+
+def is_plain_bar_modeling_resolution(resolution: Any, timeframe: str) -> bool:
+    """True only for modeling resolutions that cannot request a different data frame.
+
+    ``open_close``/``main_timeframe`` and an explicit resolution equal to the
+    run's own timeframe all leave the engine on the main bar frame. Every
+    other spelling — ``1-lower`` or any explicit finer/coarser timeframe —
+    leaves it. This is the predicate callers that must pin the bar frame
+    (the viewer's job-spec gate, #556) share with the engine contract, so a
+    future change to the resolution vocabulary updates one place. Unknown
+    spellings normalize to ``open_close`` but are NOT plain-bar here: they
+    decline rather than silently inheriting the conservative default.
+    """
+    text = str(resolution or "open_close").strip()
+    if text in {"", "open_close", "main_timeframe"}:
+        return True
+    normalized = normalize_intrabar_resolution(text)
+    if normalized == "open_close":
+        return False
+    return normalized == normalize_timeframe(timeframe)
 
 
 # ─── Explicit exit order type ───────────────────────────────────────────────
@@ -573,18 +597,39 @@ BROKER_VOLUME_DROPPED_KEY = "broker_volume_dropped"
 LOSS_BREAKER_TRIPS_KEY = "loss_breaker_trips"
 LOSS_BREAKER_REFUSED_ENTRIES_KEY = "loss_breaker_refused_entries"
 
-#: The refusal a ruled multi-symbol run raises, at EVERY seam that can carry
-#: a rule (the job spec, ``expand_jobs``, ``NativeAdapter.validate_config``,
-#: ``run()`` and the engine's ``_resolve_loss_breaker_rule``). One string
-#: lives here so the wording a caller sees cannot
-#: drift between seams — the drift is silent: each copy alone reads fine, and
-#: only a caller refusing at two seams in one run would notice.
+#: The refusal a BARE multi-symbol ``TradeEngine`` raises when handed
+#: ``rules.loss_breaker`` (#431, account scope #603). One ``TradeEngine``
+#: measures the breaker on its own equity curve against the full
+#: ``initial_capital`` — correct only when the engine IS the account
+#: (``NativeAdapter`` hands it one symbol per engine and evaluates the
+#: account scope itself on the shared-equity replay). The message lives
+#: here so the engine's wording cannot drift from the docs that quote it.
 LOSS_BREAKER_SINGLE_SYMBOL_MESSAGE = (
-    "rules.loss_breaker requires a single-symbol run: the per-symbol "
-    "engines each measure the breaker against the full initial_capital "
-    "on their own equity curve, which under-trips on a portfolio — an "
-    "account-level breaker on the shared-equity replay is #603"
+    "rules.loss_breaker requires a single-symbol TradeEngine: the engine "
+    "measures the breaker on its own equity curve against the full "
+    "initial_capital, which under-trips on a portfolio — run through "
+    "NativeAdapter, which evaluates the account scope on the "
+    "shared-equity replay (#603)"
 )
+
+
+#: ``rules.loss_breaker`` on an expand-mode (``symbols_mode`` unset or
+#: ``expand``) ``JobSpec`` with more than one symbol. Expansion splits the
+#: spec into one-symbol jobs, each measuring the breaker on its standalone
+#: curve against the full ``initial_capital``; a portfolio built from those
+#: jobs (``runner/portfolio_optimizer.py::optimize_portfolio_job_specs``)
+#: then never sees an account-level trip — the #603 under-trip. A
+#: ``together`` job is one multi-symbol run whose account scope
+#: ``NativeAdapter`` evaluates on the shared-equity replay.
+LOSS_BREAKER_EXPAND_MULTI_SYMBOL_MESSAGE = (
+    "rules.loss_breaker on a multi-symbol spec needs symbols_mode: "
+    "together: expand mode splits the spec into one-symbol jobs whose "
+    "per-symbol breakers each measure against the full initial_capital, "
+    "which under-trips once the jobs are combined into a portfolio — a "
+    "together job runs the account scope on the shared-equity replay "
+    "(#603)"
+)
+
 
 #: Stats keys each configured rule MUST publish (``NativeAdapter`` refuses
 #: a run whose engine result lacks them, so a rule that publishes nothing

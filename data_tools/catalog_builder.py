@@ -25,7 +25,11 @@ import pyarrow.parquet as pq
 from data_tools.file_fingerprint import file_fingerprint, fingerprint_to_json
 from shared.atomic_io import write_text_atomically
 from shared.constants import DATA_DIR, DATA_MERGE_SENTINEL, normalize_timeframe
-from shared.ohlcv_store import DatasetEntry, list_datasets
+from shared.ohlcv_store import (
+    DatasetEntry,
+    list_datasets,
+    timestamp_bounds_from_parquet,
+)
 
 logging.basicConfig(level=logging.INFO, format="%(levelname)s  %(message)s")
 logger = logging.getLogger(__name__)
@@ -202,27 +206,6 @@ def _should_reuse_cached_summary(
     return (cached_ns, cached_size) == fingerprint
 
 
-def _select_timestamp_column(columns: list[str]) -> str | None:
-    lowered = {column.lower(): column for column in columns}
-    for candidate in ("timestamp", "datetime", "date", "time"):
-        if candidate in lowered:
-            return lowered[candidate]
-    return None
-
-
-def _read_row_group_stat(
-    metadata: pq.FileMetaData,
-    column_index: int,
-    row_group_index: int,
-    *,
-    boundary: str,
-) -> object | None:
-    stats = metadata.row_group(row_group_index).column(column_index).statistics
-    if stats is None or not getattr(stats, "has_min_max", False):
-        return None
-    return stats.min if boundary == "min" else stats.max
-
-
 def read_parquet_summary(parquet_path: Path) -> dict:
     """Read parquet metadata and timestamp bounds without loading the full file."""
     stat = parquet_path.stat()
@@ -237,33 +220,12 @@ def read_parquet_summary(parquet_path: Path) -> dict:
         "columns": columns,
     }
 
-    timestamp_column = _select_timestamp_column(columns)
-    if not timestamp_column or metadata.num_rows == 0 or metadata.num_row_groups == 0:
-        return summary
-
-    column_index = columns.index(timestamp_column)
-    start_value = _read_row_group_stat(metadata, column_index, 0, boundary="min")
-    end_value = _read_row_group_stat(
-        metadata,
-        column_index,
-        metadata.num_row_groups - 1,
-        boundary="max",
+    bounds = timestamp_bounds_from_parquet(
+        parquet_file, timestamp_column=None, verify_edges=False
     )
-
-    if start_value is None:
-        first_group = parquet_file.read_row_group(0, columns=[timestamp_column])
-        if first_group.num_rows > 0:
-            start_value = first_group.column(0)[0].as_py()
-    if end_value is None:
-        last_group = parquet_file.read_row_group(
-            metadata.num_row_groups - 1,
-            columns=[timestamp_column],
-        )
-        if last_group.num_rows > 0:
-            end_value = last_group.column(0)[last_group.num_rows - 1].as_py()
-
-    summary["start"] = _format_catalog_date(start_value)
-    summary["end"] = _format_catalog_date(end_value)
+    if bounds is not None:
+        summary["start"] = _format_catalog_date(bounds[0])
+        summary["end"] = _format_catalog_date(bounds[1])
     return summary
 
 

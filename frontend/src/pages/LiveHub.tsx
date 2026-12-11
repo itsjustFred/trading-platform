@@ -40,6 +40,7 @@ import { useToast } from "../components/toastContext";
 import { describeError } from "../lib/errorMessage";
 import { liveAccountLabel, liveAccountOptionLabel } from "../lib/liveAccount";
 import { calculateRealizedTradeStats } from "../lib/livePositionMath";
+import { missingReasonFor } from "../lib/metricValue";
 import { stringifyUnknownValue } from "../lib/unknownValue";
 import { formatPercent, formatSignedUsd } from "../lib/statFormat";
 
@@ -81,7 +82,9 @@ type LiveHubAccountStats = {
   winRate: number;
   totalPnl: number;
   sparkline: number[];
-  openPositions: number;
+  openPositions: number | null;
+  /** Why each NaN stat is missing, keyed by payload field name (G22). */
+  missingReasons?: Record<string, string>;
 };
 
 
@@ -331,7 +334,7 @@ export function LiveHubPage() {
             const openPositions =
               positionsResult.status === "fulfilled"
                 ? positionsResult.value.positions.length
-                : 0;
+                : null;
 
             if (statsResult.status === "fulfilled") {
               return [
@@ -917,9 +920,11 @@ export function LiveHubPage() {
         <div style={telemetryCardStyle}>
           <span style={miniStatLabelStyle}>Total Equity</span>
           <strong style={telemetryValueStyle}>
-            ${Number(dashboard?.capital.total_equity ?? 0).toLocaleString("en-US", {
-              maximumFractionDigits: 2,
-            })}
+            {dashboard?.capital.total_equity == null
+              ? "—"
+              : `$${Number(dashboard.capital.total_equity).toLocaleString("en-US", {
+                  maximumFractionDigits: 2,
+                })}`}
           </strong>
         </div>
         <div style={telemetryCardStyle}>
@@ -935,14 +940,7 @@ export function LiveHubPage() {
         <div style={telemetryCardStyle}>
           <span style={miniStatLabelStyle}>Capital Allocation</span>
           <strong style={telemetryValueStyle}>
-            {dashboard?.active_strategies.length
-              ? `${Math.round(
-                  dashboard.active_strategies.reduce(
-                    (total, strategy) => total + strategy.capital_allocation,
-                    0,
-                  ) * 100,
-                )}%`
-              : "0%"}
+            {capitalAllocationLabel(dashboard)}
           </strong>
         </div>
       </div>
@@ -982,11 +980,13 @@ export function LiveHubPage() {
           {accounts.map((account) => {
             const accountCards = groupedByAccount.get(account.id) ?? [];
             const accountStats = statsByAccount[account.id];
-            const tradesCount = accountStats?.tradesCount ?? 0;
-            const winRate = accountStats?.winRate ?? 0;
-            const totalPnl = accountStats?.totalPnl ?? 0;
+            // Stats that have not loaded (or failed) are unknown, not zero:
+            // NaN renders "incomplete", never a fabricated $0.00 (G22).
+            const tradesCount = accountStats?.tradesCount ?? Number.NaN;
+            const winRate = accountStats?.winRate ?? Number.NaN;
+            const totalPnl = accountStats?.totalPnl ?? Number.NaN;
             const sparklinePoints = accountStats?.sparkline ?? [];
-            const openPositions = accountStats?.openPositions ?? 0;
+            const openPositions = accountStats?.openPositions ?? null;
             const hasNoTradeData = tradesCount === 0 && sparklinePoints.length === 0;
             const loginId = account.broker_login || account.login || null;
             const ctidId = account.ctid || null;
@@ -1049,7 +1049,7 @@ export function LiveHubPage() {
                         color: "#bfdbfe",
                       }}
                     >
-                      Open {openPositions}
+                      Open {openPositions ?? "—"}
                     </span>
                   </div>
                 </div>
@@ -1119,7 +1119,10 @@ export function LiveHubPage() {
                 >
                   <div style={miniStatStyle}>
                     <span style={miniStatLabelStyle}>Trades</span>
-                    <span style={miniStatValueStyle}>
+                    <span
+                      style={miniStatValueStyle}
+                      title={missingReasonFor(accountStats?.missingReasons, "total_trades") ?? undefined}
+                    >
                       {Number.isFinite(tradesCount) ? tradesCount : "incomplete"}
                     </span>
                   </div>
@@ -1134,13 +1137,17 @@ export function LiveHubPage() {
                             : "#fecaca"
                           : undefined,
                       }}
+                      title={missingReasonFor(accountStats?.missingReasons, "total_pnl") ?? undefined}
                     >
                       {Number.isFinite(totalPnl) ? formatSignedUsd(totalPnl) : "incomplete"}
                     </span>
                   </div>
                   <div style={miniStatStyle}>
                     <span style={miniStatLabelStyle}>Win Rate</span>
-                    <span style={winRateBadgeStyle(winRate)}>
+                    <span
+                      style={winRateBadgeStyle(winRate)}
+                      title={missingReasonFor(accountStats?.missingReasons, "win_rate") ?? undefined}
+                    >
                       {Number.isFinite(winRate) ? formatPercent(winRate) : "incomplete"}
                     </span>
                   </div>
@@ -1227,6 +1234,17 @@ export function LiveHubPage() {
       />
     </div>
   );
+}
+
+function capitalAllocationLabel(dashboard: LiveDashboardResponse | null): string {
+  const strategies = dashboard?.active_strategies ?? [];
+  if (!strategies.length) return "0%";
+  if (strategies.some((strategy) => strategy.capital_allocation == null)) return "—";
+  const total = strategies.reduce(
+    (sum, strategy) => sum + (strategy.capital_allocation ?? 0),
+    0,
+  );
+  return `${Math.round(total * 100)}%`;
 }
 
 function controlBtnStyle(
@@ -1360,22 +1378,27 @@ function winRateBadgeStyle(rate: number): React.CSSProperties {
 function normalizeLiveHubStats(
   stats: LiveAccountStats,
   balances: LiveBalanceRecord[],
-  openPositions: number,
+  openPositions: number | null,
 ): LiveHubAccountStats {
-  const pnlIncomplete = stats.pnl_complete === false || stats.total_pnl === null;
-  const tradesCount = pnlIncomplete ? Number.NaN : asFiniteNumber(stats.total_trades, 0);
+  const pnlIncomplete = !stats.pnl_complete || stats.total_pnl === null;
+  const tradesCount = pnlIncomplete
+    ? Number.NaN
+    : asFiniteNumber(stats.total_trades, Number.NaN);
   // Win rate is as incomplete as the PnL it is counted from: NaN, shown as "incomplete".
-  const winRate = pnlIncomplete ? Number.NaN : (liveWinRateToPoints(stats.win_rate) ?? 0);
+  const winRate = pnlIncomplete
+    ? Number.NaN
+    : (liveWinRateToPoints(stats.win_rate) ?? Number.NaN);
   // An incomplete server result is unknown (NaN, shown as "incomplete"), never 0 (#124).
   const totalPnl =
     stats.pnl_complete === false || stats.total_pnl === null
       ? Number.NaN
-      : asFiniteNumber(stats.total_pnl, 0);
+      : asFiniteNumber(stats.total_pnl, Number.NaN);
   return {
     tradesCount,
     winRate,
     totalPnl,
     openPositions,
+    missingReasons: stats.missing_reasons,
     sparkline: balances
       .map((item) => asFiniteNumber(item.equity, Number.NaN))
       .filter((value) => Number.isFinite(value)),
@@ -1385,7 +1408,7 @@ function normalizeLiveHubStats(
 function buildLiveHubFallbackStats(
   balances: LiveBalanceRecord[],
   trades: LiveTradeSlippage[],
-  openPositions: number,
+  openPositions: number | null,
 ): LiveHubAccountStats {
   const tradesCount = trades.length;
   const realized = calculateRealizedTradeStats(trades);

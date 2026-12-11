@@ -75,7 +75,9 @@ ALPACA_OVERRIDES = frozenset(
         "list_protective_stops",
         "list_reconciliation_orders",
         "listen_executions",
+        "pending_entry_order_types",
         "position_qty_tolerance",
+        "round_pending_entry_level",
         "round_stop_price",
         "submit_order",
         "supports_cancel_orders",
@@ -135,9 +137,11 @@ CTRADER_OVERRIDES = frozenset(
         "instrument_spec",
         "list_reconciliation_orders",
         "listen_executions",
+        "pending_entry_order_types",
         "position_qty_tolerance",
         "resolve_exit_position_target",
         "resolve_owned_positions",
+        "round_pending_entry_level",
         "submit_order",
         "supports_cancel_orders",
         "supports_flatten",
@@ -223,7 +227,6 @@ def test_real_adapter_member_matches_the_declared_default_matrix(
 @pytest.mark.parametrize(
     "call",
     [
-        lambda a: a.disconnect(),
         lambda a: a.get_positions(),
         lambda a: a.working_order_ids(),
         lambda a: a.get_market_data("AAPL", timeframe="1m"),
@@ -237,7 +240,6 @@ def test_real_adapter_member_matches_the_declared_default_matrix(
         lambda a: a.flatten_symbols(["AAPL"]),
     ],
     ids=[
-        "disconnect",
         "get_positions",
         "working_order_ids",
         "get_market_data",
@@ -290,3 +292,48 @@ def test_base_get_equity_falls_back_to_the_balance_equity_slot() -> None:
     adapter = FakeLiveAdapter(balance=100.0, equity=250.0)
 
     assert asyncio.run(adapter.get_equity()) == pytest.approx(250.0)
+
+
+def test_disconnect_is_required_lifecycle_surface() -> None:
+    """``disconnect`` is abstract like ``connect``: a subclass that skips it
+    cannot be instantiated, so no adapter can reach the daemon's disconnect
+    phase without a real implementation."""
+    assert getattr(BaseLiveAdapter.disconnect, "__isabstractmethod__", False)
+
+    class _MissingDisconnect(BaseLiveAdapter):
+        demo = True
+
+        async def connect(self) -> None:
+            return None
+
+        async def submit_order(self, signal: Any, *, qty: float | None = None) -> str:
+            return ""
+
+        async def listen_executions(self) -> None:
+            return None
+
+        async def get_balance(self) -> tuple[float, float]:
+            return (0.0, 0.0)
+
+    with pytest.raises(TypeError):
+        _MissingDisconnect()
+
+
+def test_base_disconnect_body_still_raises_not_implemented() -> None:
+    """``@abstractmethod`` stops instantiation, but a subclass that calls
+    ``super().disconnect()`` still lands on the base body - which must raise
+    ``NotImplementedError`` so the daemon counts it as a failed disconnect,
+    never a silent no-op."""
+    with pytest.raises(NotImplementedError):
+        asyncio.run(BaseLiveAdapter.disconnect(FakeLiveAdapter()))
+
+
+def test_disconnect_stays_a_coroutine_on_the_contract() -> None:
+    """``disconnect_adapter`` awaits the result only when it is awaitable; a
+    sync ``def disconnect`` would be treated as already complete and skip the
+    broker teardown it was supposed to run. Pin the coroutine shape on the
+    base and every adapter."""
+    for adapter in [BaseLiveAdapter, FakeLiveAdapter, *REAL_ADAPTERS]:
+        assert inspect.iscoroutinefunction(adapter.disconnect), (
+            f"{adapter.__name__}.disconnect must stay ``async def``"
+        )

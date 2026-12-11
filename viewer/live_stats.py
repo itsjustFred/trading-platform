@@ -2,6 +2,7 @@
 
 from __future__ import annotations
 
+import math
 from collections.abc import Iterator
 from typing import Any
 
@@ -10,7 +11,7 @@ from typing import Any
 # the ledger store would silently detach the seam.
 from live_runner.ledger.store import load_live_account_stats_inputs
 from shared.models import execution_price_is_usable
-from viewer.utils import safe_float, serialize_live_timestamp
+from viewer.utils import known_commission, safe_float, serialize_live_timestamp
 
 # Residual position size below this threshold is treated as flat. Broker
 # fills and aggregated quantities are floats; exact-zero equality (S1244)
@@ -108,22 +109,31 @@ def calculate_realized_live_pnl(
     return total_pnl, wins, losses
 
 
-def _live_commission_totals(rows: list[dict[str, Any]]) -> tuple[float | None, int]:
-    """The summed commission of ``rows`` and how many are unknown; the sum is None if any is.
+def _live_commission_totals(
+    rows: list[dict[str, Any]],
+) -> tuple[float | None, int, int]:
+    """The summed commission of ``rows``, how many are unknown, how many corrupt.
 
-    An unknown (NULL) commission is "the broker has not told us yet" - Alpaca posts crypto fees end
-    of day (#124). Netting it as zero would overstate net PnL, so one unknown row makes the total
-    unknown rather than a smaller number that looks complete.
+    An unknown (NULL or unreadable) commission is "the broker has not told us
+    yet" - Alpaca posts crypto fees end of day (#124). Netting it as zero
+    would overstate net PnL, so one unknown row makes the total unknown rather
+    than a smaller number that looks complete. A stored value that fails
+    ``known_commission`` validation is corrupt data, not an unreported fee -
+    the third count lets the reason say so instead of blaming the broker.
     """
     total = 0.0
     unknown = 0
+    corrupt = 0
     for row in rows:
-        commission = row.get("commission")
+        raw = row.get("commission")
+        commission = known_commission(raw)
         if commission is None:
             unknown += 1
+            if raw is not None:
+                corrupt += 1
             continue
-        total += safe_float(commission, 0.0)
-    return (None if unknown else total), unknown
+        total += commission
+    return (None if unknown else total), unknown, corrupt
 
 
 def closed_round_trip_commission(rows: list[dict[str, Any]]) -> float | None:
@@ -154,8 +164,7 @@ def closed_round_trip_commission(rows: list[dict[str, Any]]) -> float | None:
     closed_fees = 0.0
     fees_known = True
     for symbol, direction, quantity, _price, row in _iter_live_position_fills(rows):
-        commission = row.get("commission")
-        fee = None if commission is None else safe_float(commission, 0.0)
+        fee = known_commission(row.get("commission"))
         rate = None if fee is None else fee / quantity
         delta = quantity * direction
         st = state.setdefault(
@@ -220,11 +229,98 @@ def _live_unpriced_fill_count(rows: list[dict[str, Any]]) -> int:
     count = 0
     for row in rows:
         action = str(row.get("action") or "").strip().lower()
-        if action not in ("buy", "sell") or abs(safe_float(row.get("filled_qty"), 0.0)) <= 0.0:
+        if action not in ("buy", "sell"):
+            continue
+        qty_raw = row.get("filled_qty")
+        if qty_raw is None:
+            continue
+        qty = safe_float(qty_raw, 0.0)
+        # A quantity that cannot be read as a finite number is corrupt, not
+        # zero: safe_float would fold it to 0.0 and the fill would slip
+        # through the quantity gate uncounted while still having moved the
+        # position. A bool is corrupt data too, not 1.0/0.0 — the same rule
+        # known_commission and _optional_float apply (G22). Count either as
+        # unpriced so pnl_complete fails closed.
+        if isinstance(qty_raw, bool) or not math.isfinite(
+            safe_float(qty_raw, float("nan"))
+        ):
+            count += 1
+            continue
+        if abs(qty) <= 0.0:
             continue
         if not execution_price_is_usable(row.get("actual_price"), row.get("actual_price_observed")):
             count += 1
     return count
+
+
+def _live_missing_reasons(
+    *,
+    pnl_complete: bool,
+    price_unknown_count: int,
+    net_pnl: float | None,
+    total_commission: float | None,
+    commission_unknown_count: int,
+    commission_corrupt_count: int = 0,
+    closed_commission_known: bool = True,
+    total_trades: int = 0,
+    has_balances: bool = True,
+) -> dict[str, str]:
+    """Why each null stat in the live stats payload is missing (G22)."""
+    reasons: dict[str, str] = {}
+    if not pnl_complete:
+        reasons.update(
+            _live_price_incomplete_reasons(price_unknown_count)
+        )
+    if net_pnl is None:
+        price_reason = reasons.get("total_pnl")
+        if price_reason and not closed_commission_known:
+            # Both legs are unknown: name the commission cause too, or the
+            # corrupt-fee signal is reported as only an unpriced fill.
+            reasons["net_pnl"] = (
+                f"{price_reason}; the commission of a closed round trip is unknown"
+            )
+        else:
+            reasons["net_pnl"] = price_reason or (
+                "the commission of a closed round trip is unknown"
+            )
+    if total_commission is None:
+        reasons["total_commission"] = (
+            f"commission is unknown for {commission_unknown_count} execution(s)"
+            + (
+                f" ({commission_corrupt_count} stored value(s) rejected as unreadable)"
+                if commission_corrupt_count
+                else ""
+            )
+        )
+    if total_trades == 0 and "win_rate" not in reasons:
+        reasons["win_rate"] = "no closed round trips to measure"
+    if not has_balances:
+        for key in (
+            "current_balance",
+            "current_equity",
+            "max_drawdown",
+            "max_drawdown_pct",
+        ):
+            reasons[key] = "no balance snapshots recorded yet"
+    return reasons
+
+
+def _live_price_incomplete_reasons(price_unknown_count: int) -> dict[str, str]:
+    """The reason an unpriced fill makes each realized stat incomplete."""
+    price_reason = (
+        f"{price_unknown_count} fill(s) have an unknown price, so every "
+        "realized figure after them is incomplete"
+    )
+    return dict.fromkeys(
+        (
+            "total_pnl",
+            "total_trades",
+            "winning_trades",
+            "losing_trades",
+            "win_rate",
+        ),
+        price_reason,
+    )
 
 
 def _live_account_stats_payload_from_inputs(
@@ -250,7 +346,11 @@ def _live_account_stats_payload_from_inputs(
     # `total_commission`/`commission_unknown_count` still describe ALL
     # executions (open legs included) for transparency; they no longer
     # gate `net_pnl`, whose completeness is `closed_commission is not None`.
-    total_commission, commission_unknown_count = _live_commission_totals(execution_rows)
+    (
+        total_commission,
+        commission_unknown_count,
+        commission_corrupt_count,
+    ) = _live_commission_totals(execution_rows)
     net_pnl = (
         round(total_pnl_realized - closed_commission, 2)
         if closed_commission is not None and pnl_complete
@@ -260,6 +360,9 @@ def _live_account_stats_payload_from_inputs(
     # execution rows: partial fills would otherwise deflate the ratio.
     total_trades = wins + losses
     win_rate = (wins / total_trades * 100.0) if total_trades else 0.0
+    # Zero closed round trips is a measured count but an unmeasured ratio:
+    # publish null, not the 0.0 the empty division would give.
+    win_rate_value = round(win_rate, 2) if total_trades else None
     # The counts come from the same walk as `total_pnl`, so they are just as incomplete when a
     # fill's price is unknown: report them as unknown, never as a measured win or loss.
     win_loss_fields: dict[str, Any] = (
@@ -267,7 +370,7 @@ def _live_account_stats_payload_from_inputs(
             "total_trades": total_trades,
             "winning_trades": wins,
             "losing_trades": losses,
-            "win_rate": round(win_rate, 2),
+            "win_rate": win_rate_value,
         }
         if pnl_complete
         else {
@@ -294,9 +397,24 @@ def _live_account_stats_payload_from_inputs(
             drawdown = ((peak_balance - balance_value) / peak_balance) * 100.0
             max_drawdown_pct = max(max_drawdown_pct, drawdown)
 
+    # Every null stat carries its reason so the client can show "unknown,
+    # because …" instead of a bare dash or, worse, a coerced zero (G22).
+    missing_reasons = _live_missing_reasons(
+        pnl_complete=pnl_complete,
+        price_unknown_count=price_unknown_count,
+        net_pnl=net_pnl,
+        total_commission=total_commission,
+        commission_unknown_count=commission_unknown_count,
+        commission_corrupt_count=commission_corrupt_count,
+        closed_commission_known=closed_commission is not None,
+        total_trades=total_trades,
+        has_balances=bool(balances),
+    )
+
     return {
         "account_id": account_id,
         **win_loss_fields,
+        "missing_reasons": missing_reasons,
         "total_pnl": round(total_pnl_realized, 2) if pnl_complete else None,
         "pnl_complete": pnl_complete,
         "price_unknown_count": price_unknown_count,
@@ -304,16 +422,22 @@ def _live_account_stats_payload_from_inputs(
             round(total_commission, 2) if total_commission is not None else None
         ),
         "commission_unknown_count": commission_unknown_count,
+        # Corrupt stored values are still published as unknown; the count
+        # stays visible so the dedup-capped warning log is not the only
+        # signal that a writer is producing them (G22).
+        "commission_corrupt_count": commission_corrupt_count,
         "net_pnl": net_pnl,
         # Complete means the closed-round-trip basis is fully known: every
         # fee touching a CLOSED trade is priced. An unknown fee on a
         # still-open position does not block it (it is not netted anyway);
         # `commission_unknown_count` still reports it.
         "net_pnl_complete": net_pnl is not None,
-        "max_drawdown": round(max_drawdown, 2),
-        "max_drawdown_pct": round(max_drawdown_pct, 2),
-        "current_balance": round(current_balance, 2),
-        "current_equity": round(current_equity, 2),
+        # No balance snapshots means equity/drawdown were never measured —
+        # publish null, not the 0.0 the empty walk would fabricate (G22).
+        "max_drawdown": round(max_drawdown, 2) if balances else None,
+        "max_drawdown_pct": round(max_drawdown_pct, 2) if balances else None,
+        "current_balance": round(current_balance, 2) if balances else None,
+        "current_equity": round(current_equity, 2) if balances else None,
     }
 
 
