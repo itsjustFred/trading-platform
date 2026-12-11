@@ -8,14 +8,9 @@ B. Signal-driven exits fill at the NEXT bar's open, like entries. A signal on
    bar's close) takes the position and the trade is flagged
    ``meta["signal_exit_deferred_to_end_of_data"]``.
 
-Covered engines: native ``TradeEngine`` (the only engine under development,
-ADR ``docs/adr/0002-native-single-strategy-engine.md``), ``SignalReplayAdapter``
-(separate product, already gap-aware) and the shared ``contract`` primitives.
-The frozen pynecore/lean adapters keep their level fills and legacy
-signal-exit convention and REFUSE ``signal_exit_fill="next_open"`` outright
-(fail loud, not warn-and-run), so their gap/next-open coverage is intentionally
-absent here — their containment is pinned at the level in
-tests/test_engine_contract.py.
+Covered engines: native ``TradeEngine`` (the only engine,
+ADR ``docs/adr/0002-native-single-strategy-engine.md``) and the shared
+``contract`` primitives.
 """
 
 from __future__ import annotations
@@ -23,26 +18,8 @@ from __future__ import annotations
 import pandas as pd
 import pytest
 
-from risk.config import RiskConfig
 from runner.engine import TradeEngine
 from runner.engines import contract
-from runner.engines.base import BacktestConfig
-from runner.engines.contract import default_signal_exit_fill_for_engine
-from runner.engines.lean_adapter import (
-    LeanAdapter,
-)
-from runner.engines.lean_adapter import (
-    _frozen_signal_exit_fill as _lean_frozen_fill,
-)
-from runner.engines.pynecore_adapter import (
-    PyneCoreAdapter,
-    _normalize_trade_exits,
-)
-from runner.engines.pynecore_adapter import (
-    _frozen_signal_exit_fill as _pyne_frozen_fill,
-)
-from runner.engines.signal_replay_adapter import ReplaySignal, SignalReplayAdapter
-from shared.models import Trade, TradeExit
 from tests.builders import make_backtest_config
 
 # --------------------------------------------------------------------------- #
@@ -527,245 +504,14 @@ class TestNativeGapEdgeCases:
 
 
 # --------------------------------------------------------------------------- #
-# signal replay
-# --------------------------------------------------------------------------- #
-
-
-def _replay(
-    frame: pd.DataFrame,
-    *,
-    action: str,
-    stop: float | None,
-    tp: float | None,
-    metadata: dict | None = None,
-):
-    signal = ReplaySignal.from_payload(
-        {
-            "timestamp": "2026-01-01T00:00:00Z",
-            "symbol": "AAPL",
-            "action": action,
-            "entry_price": 100.0,
-            "stop_loss": stop,
-            "take_profit": tp,
-            "timeframe": "1m",
-            "source": "test",
-            **({"metadata": metadata} if metadata else {}),
-        },
-        default_timeframe="1m",
-    )
-    adapter = SignalReplayAdapter(
-        fee_params={"fees": "zero"},
-        slippage_params={"slippage": "none"},
-        risk_config=RiskConfig(
-            max_risk_per_trade=0.01,
-            max_total_exposure=0.5,
-            max_positions=5,
-            default_sl_atr_multiplier=2.0,
-        ),
-        initial_capital=100000.0,
-        default_timeframe="1m",
-    )
-    result = adapter.run(
-        signals=[signal],
-        ohlcv_by_symbol={"AAPL": frame},
-        timeframe="1m",
-        backtest_start="2026-01-01",
-        backtest_end="2026-01-01",
-    )
-    assert len(result.trades) == 1
-    return result.trades[0]
-
-
-def _replay_frame(opens, highs, lows, closes) -> pd.DataFrame:
-    return pd.DataFrame(
-        {
-            "timestamp": pd.date_range("2026-01-01T00:00:00Z", periods=len(opens), freq="1min"),
-            "open": opens,
-            "high": highs,
-            "low": lows,
-            "close": closes,
-            "volume": [1000] * len(opens),
-        }
-    )
-
-
-class TestSignalReplayGaps:
-    # Bar0 fills the signal at its close (100); bar1 is the first protective bar.
-    def test_long_gap_through_stop_fills_at_open(self):
-        trade = _replay(
-            _replay_frame([100, 90, 90], [100.5, 91, 90.5], [99.5, 88, 89.5], [100, 89, 90]),
-            action="buy", stop=95.0, tp=140.0,
-        )
-        assert trade.exit_reason == "stop_loss"
-        assert trade.exits[-1].price == pytest.approx(90.0)
-
-    def test_short_gap_through_stop_fills_at_open(self):
-        trade = _replay(
-            _replay_frame(
-                [100, 110, 110], [100.5, 112, 110.5], [99.5, 109, 109.5], [100, 111, 110]
-            ),
-            action="sell", stop=105.0, tp=60.0,
-        )
-        assert trade.exits[-1].price == pytest.approx(110.0)
-
-    def test_long_gap_through_target_fills_at_open(self):
-        trade = _replay(
-            _replay_frame(
-                [100, 115, 115], [100.5, 116, 115.5], [99.5, 114, 114.5], [100, 115, 115]
-            ),
-            action="buy", stop=90.0, tp=110.0,
-        )
-        assert trade.exit_reason == "take_profit"
-        assert trade.exits[-1].price == pytest.approx(115.0)
-
-    def test_short_gap_through_target_fills_at_open(self):
-        trade = _replay(
-            _replay_frame([100, 85, 85], [100.5, 86, 85.5], [99.5, 84, 84.5], [100, 85, 85]),
-            action="sell", stop=120.0, tp=90.0,
-        )
-        assert trade.exits[-1].price == pytest.approx(85.0)
-
-    @pytest.mark.parametrize(
-        ("action", "stop", "tp", "bar", "expected"),
-        [
-            ("buy", 95.0, 140.0, (99.0, 99.5, 94.0, 96.0), 95.0),
-            ("sell", 105.0, 60.0, (101.0, 106.0, 100.5, 104.0), 105.0),
-            ("buy", 90.0, 110.0, (105.0, 112.0, 104.0, 111.0), 110.0),
-            ("sell", 120.0, 90.0, (95.0, 96.0, 88.0, 89.0), 90.0),
-        ],
-    )
-    def test_intrabar_touch_still_fills_at_the_level(self, action, stop, tp, bar, expected):
-        o, h, lo, c = bar
-        trade = _replay(
-            _replay_frame([100, o, c], [100.5, h, c + 0.2], [99.5, lo, c - 0.2], [100, c, c]),
-            action=action, stop=stop, tp=tp,
-        )
-        assert trade.exits[-1].price == pytest.approx(expected)
-
-    def test_gapped_trailing_stop_fills_at_the_open(self):
-        # Bar1's close (103) trails the 98 stop up to ~101.97; bar2 then OPENS
-        # at 100.5, beyond the trailed stop — a gap, so the fill is the open,
-        # and the reason stays trailing_stop.
-        trade = _replay(
-            _replay_frame(
-                [100.0, 100.5, 100.5],
-                [100.8, 103.5, 100.8],
-                [99.8, 100.2, 100.0],
-                [100.0, 103.0, 100.6],
-            ),
-            action="buy",
-            stop=98.0,
-            tp=140.0,
-            metadata={"trailing_sl_config": {"mode": "percent", "percent": 0.01}},
-        )
-        assert trade.exit_reason == "trailing_stop"
-        assert trade.exits[-1].price == pytest.approx(100.5)
-        assert trade.meta["trailing_stop_updates"] >= 1
-
-
-# --------------------------------------------------------------------------- #
-# PyneCore exit containment
-# --------------------------------------------------------------------------- #
-
-
-def _pyne_trade(
-    direction: str,
-    exit_price: float,
-    *,
-    sl=None,
-    tp=None,
-    exit_time="2024-01-01T02:00:00+00:00",
-) -> Trade:
-    return Trade(
-        id=1,
-        symbol="T",
-        direction=direction,
-        entry_time="2024-01-01T01:00:00+00:00",
-        entry_price=100.0,
-        quantity=1.0,
-        exits=[TradeExit(time=exit_time, price=exit_price, quantity=1.0, pnl=0.0, reason="signal")],
-        pnl=0.0,
-        meta={"sl_price": sl, "tp_price": tp},
-    )
-
-
-class TestPyneCoreContainment:
-    """Frozen engine: containment restates to the recorded LEVEL only — the
-    2026-11-13 gap→open restatement was reverted (frozen engines get no
-    behaviour changes)."""
-
-    def test_violating_exit_is_restated_to_the_level_even_on_a_gap_bar(self):
-        # The exit bar opens below the 95 stop (a gap), but the frozen
-        # containment still restates to the level, not the open.
-        trade = _pyne_trade("LONG", 93.0, sl=95.0)
-        _normalize_trade_exits([trade])
-        assert trade.exits[-1].price == pytest.approx(95.0)
-        assert trade.exits[-1].reason == "stop_loss"
-
-    def test_short_target_violation_is_restated_to_the_level(self):
-        trade = _pyne_trade("SHORT", 84.0, tp=90.0)
-        _normalize_trade_exits([trade])
-        assert trade.exits[-1].price == pytest.approx(90.0)
-        assert trade.exits[-1].reason == "take_profit"
-
-    def test_exit_inside_the_levels_is_untouched(self):
-        trade = _pyne_trade("LONG", 97.0, sl=95.0, tp=105.0)
-        _normalize_trade_exits([trade])
-        assert trade.exits[-1].price == pytest.approx(97.0)
-        assert trade.exits[-1].reason == "signal"
-
-
-# --------------------------------------------------------------------------- #
-# frozen engines refuse next_open (fail loud, not warn-and-run)
-# --------------------------------------------------------------------------- #
-
-
-class TestFrozenEnginesRefuseNextOpen:
-    def _config(self, fill: str) -> BacktestConfig:
-        return make_backtest_config(
-            strategy_name="frozen",
-            symbols=["T"],
-            timeframe="1h",
-            start_date="2024-01-01",
-            end_date="2024-01-02",
-            signal_exit_fill=fill,
-        )
-
-    @pytest.mark.parametrize("guard", [_pyne_frozen_fill, _lean_frozen_fill])
-    def test_next_open_is_refused(self, guard):
-        with pytest.raises(ValueError, match="next_open"):
-            guard(self._config("next_open"))
-
-    @pytest.mark.parametrize("guard", [_pyne_frozen_fill, _lean_frozen_fill])
-    def test_legacy_close_fill_passes_through(self, guard):
-        # "open" was removed (issue #153): BacktestConfig rejects it before the
-        # guard runs, so only the legacy "close" fill remains to pass through.
-        config = self._config("close")
-        assert guard(config) is config
-
-    @pytest.mark.parametrize("adapter", [PyneCoreAdapter, LeanAdapter])
-    def test_run_refuses_next_open_before_touching_data(self, adapter, tmp_path):
-        # The guard runs before data loading, so a next_open config fails loud
-        # even with no OHLCV on disk.
-        strategy = tmp_path / "strat.py"
-        strategy.write_text("def generate_signals(df, params):\n    pass\n")
-        with pytest.raises(ValueError, match="next_open"):
-            adapter().run(self._config("next_open"), str(strategy))
-
-    def test_default_signal_exit_fill_for_engine(self):
-        assert default_signal_exit_fill_for_engine("native") == "next_open"
-        assert default_signal_exit_fill_for_engine("pynecore") == "close"
-        assert default_signal_exit_fill_for_engine("lean") == "close"
-
-
 # --------------------------------------------------------------------------- #
 # cross-engine: the gap is the bar's first event (review of #208, P2)
 # --------------------------------------------------------------------------- #
 
 # (direction, stop, tp, gap bar OHLC, expected fill, expected kind). Each bar
 # OPENS beyond one level and later trades through the other: the open came
-# first, so the gapped level wins at the open in every covered engine - also when the
-# gap is the favourable one (target) and the later touch is the stop, where a
+# first, so the gapped level wins at the open - also when the gap is the
+# favourable one (target) and the later touch is the stop, where a
 # stop-first range test would book a loss at the stop instead.
 _GAP_FIRST_CASES = [
     ("LONG", 95.0, 110.0, (120.0, 125.0, 90.0, 100.0), 120.0, "tp"),
@@ -802,19 +548,6 @@ class TestGapIsTheFirstEvent:
         (trade,) = result.trades
         assert trade.exits[-1].price == pytest.approx(fill)
         assert trade.exits[-1].reason in _REASONS[kind]
-
-
-    @pytest.mark.parametrize(("direction", "stop", "tp", "bar", "fill", "kind"), _GAP_FIRST_CASES)
-    def test_signal_replay(self, direction, stop, tp, bar, fill, kind):
-        o, h, lo, c = bar
-        trade = _replay(
-            _replay_frame([100, o, c], [100.5, h, c + 0.2], [99.5, lo, c - 0.2], [100, c, c]),
-            action="buy" if direction == "LONG" else "sell",
-            stop=stop,
-            tp=tp,
-        )
-        assert trade.exits[-1].price == pytest.approx(fill)
-        assert trade.exit_reason in _REASONS[kind]
 
 
 # --------------------------------------------------------------------------- #

@@ -92,10 +92,6 @@ python -m runner.cli run \
   --timeframe 1h \
   --start 2024-01-01 --end 2025-12-31
 
-# Convert existing results
-python -m runner.converters.cli stockkit path/to/trades.csv -o output.trades.json
-python -m runner.converters.cli lean path/to/lean_result.json -o output.trades.json
-
 # Use the Strategy Lab auto-conversion agent from the web UI
 # 1. Export NVIDIA_API_KEY
 # 2. Start the viewer
@@ -131,11 +127,9 @@ Documentation: See `docs/backtest_grid.md`, `docs/portfolio_optimizer.md`, `docs
 runner/              — Backtest runner
   cli.py             — Runner CLI (python -m runner.cli run ...)
   stats.py           — Stats computation (Sharpe, Sortino, Win-Rate, etc.)
-  engines/           — Engine adapters
+  engines/           — Engine adapters (native only, #318)
     base.py          — EngineAdapter ABC + BacktestConfig
-    lean_adapter     — QuantConnect LEAN bridge
-    pynecore_adapter — PyneCore Pine-style bridge
-  converters/        — Result format converters
+    native_adapter   — Event-based bar-by-bar engine
 
 viewer/              — Trade viewer web app
   main.py            — FastAPI backend (python -m uvicorn viewer.main:app ...)

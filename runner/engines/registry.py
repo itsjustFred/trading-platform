@@ -14,23 +14,14 @@ is where the existing monkeypatch sites already point.
 
 from __future__ import annotations
 
-from runner.engines.base import EngineAdapter, warn_if_engine_frozen
+from runner.engines.base import EngineAdapter
 
 
 def get_engine(name: str) -> EngineAdapter:
     """Get an engine adapter by name."""
-    warn_if_engine_frozen(name, stacklevel=2)
     if name == "native":
         from runner.engines.native_adapter import NativeAdapter
 
         return NativeAdapter()
-    elif name == "lean":
-        from runner.engines.lean_adapter import LeanAdapter
-
-        return LeanAdapter()
-    elif name == "pynecore":
-        from runner.engines.pynecore_adapter import PyneCoreAdapter
-
-        return PyneCoreAdapter()
     else:
-        raise ValueError(f"Unknown engine: {name}. Available: native, lean, pynecore")
+        raise ValueError(f"Unknown engine: {name}. Available: native")

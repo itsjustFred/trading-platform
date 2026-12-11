@@ -1535,7 +1535,7 @@ def _legacy_cli_style_run(data_root: Path, strategy_path: Path):
         BacktestConfig,
         resolve_strategy_parameters,
     )
-    from runner.engines.contract import default_signal_exit_fill_for_engine
+    from runner.engines.contract import SIGNAL_EXIT_FILL_NEXT_OPEN
     from runner.engines.registry import get_engine
     from runner.stats import merge_canonical_stats
 
@@ -1553,7 +1553,7 @@ def _legacy_cli_style_run(data_root: Path, strategy_path: Path):
         initial_capital=100_000.0,
         risk_per_trade_pct=0.01,
         modeling_resolution="open_close",
-        signal_exit_fill=default_signal_exit_fill_for_engine(engine.name),
+        signal_exit_fill=SIGNAL_EXIT_FILL_NEXT_OPEN,
         data_dir=str(data_root),
         parameters=parameters,
     )

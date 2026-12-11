@@ -7,7 +7,6 @@ from typing import Any
 
 import pandas as pd
 
-from risk.config import DEFAULT_MAX_NOTIONAL_PER_TRADE
 from shared.lot_grid import floor_qty_to_step
 from shared.models import EquityPoint, Trade
 from shared.money import MoneyParseError, is_bool_value, parse_money
@@ -52,37 +51,11 @@ def serialize_meta_value(value: Any) -> Any | None:
     return str(value)
 
 
-def resolve_max_position_exposure_pct(explicit: float | None, asset_class: str) -> float:
-    """Cap on notional as a fraction of equity; default 100% on every asset class.
-
-    Frozen-engine rule (vectorbt/pynecore, removed by #490): unset defaults
-    to ``DEFAULT_MAX_NOTIONAL_PER_TRADE`` (1.0) regardless of asset class —
-    the old equities-100%/other-20% differentiation is gone. The native
-    engine and signal replay resolve unset to the ``max_leverage`` bound
-    instead, and live deployments resolve it to 1.0 via
-    ``effective_max_notional_per_trade``. An explicit positive value passes
-    through unchanged. Values above 1 are leverage: the frozen adapters
-    still reject per-position caps above 1 (pre-existing).
-    ``asset_class`` is retained for call-site compatibility; the default no
-    longer differentiates by class.
-    """
-    if explicit is not None and explicit > 0:
-        return float(explicit)
-    return DEFAULT_MAX_NOTIONAL_PER_TRADE
-
-
-def resolve_max_leverage(explicit: float | None) -> float:
-    """Leverage ceiling applied to risk-sized notional; default 2.0x."""
-    if explicit is not None and explicit > 0:
-        return float(explicit)
-    return 2.0
-
-
 def resolve_bar_spread(row: pd.Series, raw_col: Any) -> float:
     """Per-bar spread surcharge in price units (shared D3 helper).
 
-    Byte-identical consolidation of ``TradeEngine._bar_spread``,
-    ``_vbt_bar_spread`` and ``_pyne_bar_spread``: opt-in via a strategy
+    Byte-identical consolidation of ``TradeEngine._bar_spread`` and the
+    removed adapters' copies: opt-in via a strategy
     parameter naming a data column with the spread in PRICE units. Default
     off (0.0). The configured name is normalized (strip + lowercase) the
     same way data columns are lowercased on load, so an uppercase config

@@ -26,11 +26,11 @@ UNIT_QUANTITY = "account_currency_units_of_symbol"
 
 #: Default per-trade notional ceiling: position notional as a fraction of
 #: balance/equity. Maintainer decision 2026-11-29 (improvement-run N01 +
-#: follow-up): 1.0 (100 %) is the unset resolution on the paths whose unset
+#: follow-up): 1.0 (100 %) is the unset resolution on the path whose unset
 #: cap is a fixed fraction — live deployments (via
-#: ``effective_max_notional_per_trade``) and the frozen vectorbt/pynecore
-#: resolver. The native engine and signal replay instead resolve unset to
-#: the ``max_leverage`` bound. ``RiskConfig.max_notional_per_trade`` stays
+#: ``effective_max_notional_per_trade``). The native engine instead resolves
+#: unset to the ``max_leverage`` bound. ``RiskConfig.max_notional_per_trade``
+#: stays
 #: ``None`` for unset so each path can apply its own rule; this constant is
 #: the single source for the 1.0 paths and must not drift.
 DEFAULT_MAX_NOTIONAL_PER_TRADE: float = 1.0
@@ -86,9 +86,8 @@ class RiskConfig:
     fallback_stop_pct: float = 0.02
     # ``None`` means UNSET — each sizing path resolves it: live deployments
     # take ``DEFAULT_MAX_NOTIONAL_PER_TRADE`` (1.0) via
-    # ``effective_max_notional_per_trade``; the native engine and signal
-    # replay take the ``max_leverage`` bound; the frozen vectorbt/pynecore
-    # resolver takes ``DEFAULT_MAX_NOTIONAL_PER_TRADE`` too. Maintainer
+    # ``effective_max_notional_per_trade``; the native engine takes the
+    # ``max_leverage`` bound. Maintainer
     # decision 2026-11-29 (improvement-run N01 follow-up): every strategy
     # may take as much as it needs, even above 100% with leverage.
     max_notional_per_trade: float | None = None

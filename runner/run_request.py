@@ -24,7 +24,7 @@ from typing import Any, Mapping
 
 from runner.engines.base import BacktestConfig, EngineAdapter
 from runner.engines.contract import (
-    default_signal_exit_fill_for_engine,
+    SIGNAL_EXIT_FILL_NEXT_OPEN,
     normalize_signal_exit_fill,
 )
 from runner.engines.registry import get_engine
@@ -39,9 +39,8 @@ class EngineRunRequest:
     (``"main_timeframe"``) so callers that historically omitted the field —
     ``runner.grid_tester`` and ``runner.backtest_matrix`` — keep their exact
     semantics when they adopt the builder. ``signal_exit_fill=None`` means
-    "the engine's declared default" (``next_open`` on native, the legacy
-    ``close`` on the frozen engines), resolved against the *adapter's* name
-    exactly like the inline call sites did.
+    "the engine's declared default" (``next_open`` on native), resolved
+    against the *adapter's* name exactly like the inline call sites did.
     """
 
     engine_name: str = "native"
@@ -125,7 +124,7 @@ def build_backtest_config(
                 "declared rules would be silently ignored"
             )
     if request.signal_exit_fill is None:
-        signal_exit_fill = default_signal_exit_fill_for_engine(engine_label)
+        signal_exit_fill = SIGNAL_EXIT_FILL_NEXT_OPEN
     else:
         # Only ``None`` means "the engine's declared default": a blank or
         # non-string value must fail loudly (the optimizer's snapshot guard

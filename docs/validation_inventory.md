@@ -1,5 +1,11 @@
 # Strategy Validation Framework — Modell-Inventur
 
+> **Historical inventory (Phase 1, 2026-06-24).** Describes the repository
+> as it stood then: the `runner/converters/` importers and the non-native
+> engine adapters it lists were removed in #318, and `BacktestMeta.engine`
+> is `"native"` for every new run. Read `validation/` and
+> `docs/cross-engine-backtest-contract.md` for the current state.
+
 **Datum:** 2026-06-24
 **Phase:** 1 — Repository Analysis & Scoping
 **Ziel:** Bestehende Modelle, Converter, Stats und Risk-Engine analysieren, um Mapping und Lücken für das Strategy Validation Framework zu identifizieren.

@@ -98,8 +98,6 @@ class EngineHint(str, Enum):
     """Preferred target engine for deterministic codegen."""
 
     NATIVE = "native"
-    PYNECORE = "pynecore"
-    LEAN = "lean"
     UNKNOWN = "unknown"
 
 

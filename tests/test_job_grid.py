@@ -165,7 +165,7 @@ def test_cell_job_spec_none_on_strategy_slug_collision(
     assert spec.strategy == "foo"
 
 
-@pytest.mark.parametrize("engine_name", ["lean", "pynecore", "fake_engine", ""])
+@pytest.mark.parametrize("engine_name", ["fake_engine", ""])
 def test_cell_job_spec_none_for_non_native_engine(store, engine_name):
     data_root, _sha = store
     assert cell_job_spec(**_cell_kwargs(data_root, engine_name=engine_name)) is None
@@ -453,7 +453,7 @@ def test_probe_cell_job_spec_returns_spec_and_no_reason(store):
 @pytest.mark.parametrize(
     "overrides,expected",
     [
-        ({"engine_name": "lean"}, "engine_not_expressible"),
+        ({"engine_name": "fake_engine"}, "engine_not_expressible"),
         ({"strategy": "no_such_strategy"}, "strategy_unresolvable"),
         ({"symbol": "NOSUCH"}, "data_shape"),
         # A timeframe the store cannot resolve is a DATA verdict

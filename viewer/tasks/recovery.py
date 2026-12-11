@@ -50,7 +50,7 @@ def _backtests() -> Any:
 
 
 RECOVERY_SPEC_VERSION = 1
-RECOVERY_BACKTEST_ENGINES = {"native", "lean", "pynecore"}
+RECOVERY_BACKTEST_ENGINES = {"native"}
 RECOVERY_DOWNLOAD_SOURCES = {"yfinance", "huggingface", "alpaca", "dolthub", "dukascopy", "jforex"}
 RECOVERY_OPERATIONS = {"download", "resample", "harvest", "validate", "calibrate"}
 RECOVERY_SYMBOL_RE = re.compile(r"^[A-Za-z0-9][A-Za-z0-9._/+:-]{0,63}$")

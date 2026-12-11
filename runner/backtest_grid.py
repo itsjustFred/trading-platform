@@ -771,7 +771,7 @@ def _stamp_cell_provenance(
                 "models": {},
                 "note": (
                     f"engine '{engine}' does not apply a slippage "
-                    "model (#130 scope: native + signal replay)"
+                    "model (#130 scope: native)"
                 ),
             },
         )

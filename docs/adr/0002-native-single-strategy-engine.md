@@ -139,3 +139,15 @@ entries remain a separate follow-up (cTrader/Alpaca paths unchanged).
   to native + replay in phase L).
 - `docs/mt5-backtest-alignment-plan.md` — native is the MT5 alignment engine.
 - Related: #317 (numba idea for native speed).
+
+## Status update (#318, 2026-12-11): done
+
+Phase L is complete: `vectorbt`, `pynecore`, the LEAN run path and the
+signal-replay adapter are all removed, along with `runner/converters/`
+(the LEAN and StockKit result importers) and the two pynecore demo
+strategies. `native` is the only selectable engine
+(`VALID_ENGINES == ("native",)`); stored artifacts carrying the removed
+engine names still deserialize for the viewer, optimizer and validation
+consumers. The QC/MT5 importers under `validation/importers/` and the
+parity goldens are unchanged oracles.
+

@@ -737,6 +737,7 @@ def test_grid_tasks_carry_keep_indicators(tmp_path, monkeypatch):
 def _write_frame(data_dir, source: str = "yfinance", *, periods: int = 5):
     """One AAPL/1d dataset under ``data_dir`` via the manifest store."""
     import pandas as pd
+
     from shared import ohlcv_store
 
     closes = [float(index + 1) for index in range(periods)]
@@ -1082,7 +1083,7 @@ def test_in_process_out_of_scope_engine_stamps_not_modeled_slippage(
     from shared.models import BacktestMeta, BacktestResult
 
     request, artifact, _parquet = _identity_fixture(tmp_path, stamp=False)
-    request = replace(request, engine="pynecore")
+    request = replace(request, engine="stub_engine")
     artifact.unlink()
     monkeypatch.setattr(bg, "require_generated_strategy_approval", lambda strategy: None)
     monkeypatch.setattr(bg, "detect_strategy_type", lambda path: bg.StrategyType.MARKET_DATA)
@@ -1102,7 +1103,7 @@ def test_in_process_out_of_scope_engine_stamps_not_modeled_slippage(
                 meta=BacktestMeta(
                     id=bg.build_run_id(strategy, "AAPL", "1d"),
                     created_at="2024-01-06T00:00:00+00:00",
-                    engine="pynecore",
+                    engine="stub_engine",
                     strategies=["demo"],
                     backtest_start="2024-01-01",
                     backtest_end="2024-01-05",

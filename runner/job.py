@@ -1168,7 +1168,7 @@ def _annotate_result(
             "models": {},
             "note": (
                 f"engine '{engine_name}' does not apply a slippage model "
-                "(#130 scope: native + signal replay)"
+                "(#130 scope: native)"
             ),
         },
     )

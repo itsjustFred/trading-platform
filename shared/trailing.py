@@ -65,12 +65,6 @@ REMOVED_SUPERTREND_FLIP_OPT_IN_KEY = "live_supertrend_flip"
 
 _TRUE_OPT_IN_TOKENS = frozenset({"1", "true", "yes", "on"})
 
-#: Modes the replay backtest adapter (`runner/engines/signal_replay_adapter.py`)
-#: executes.
-REPLAY_SUPPORTED_TRAILING_MODES: frozenset[str] = frozenset(
-    {TRAILING_MODE_NONE, TRAILING_MODE_PERCENT}
-)
-
 #: Modes a live adapter runs when it cannot amend a broker-side stop, and the
 #: fail-closed answer for an unknown broker: the explicit "no trailing" only.
 LIVE_BASELINE_TRAILING_MODES: frozenset[str] = frozenset({TRAILING_MODE_NONE})

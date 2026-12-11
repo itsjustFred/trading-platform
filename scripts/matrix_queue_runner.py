@@ -29,7 +29,7 @@ LOCK_PATH = MATRIX_DIR / "queue.lock"
 MAX_WORKERS = os.environ.get("MATRIX_MAX_WORKERS", "2")
 TIMEOUT_SECONDS = os.environ.get("MATRIX_TIMEOUT_SECONDS", "3600")
 # #318 / ADR 0001 + #484: the native engine is the single strategy engine;
-# MATRIX_ENGINE remains as an explicit override for the frozen adapters.
+# MATRIX_ENGINE remains as an explicit override.
 ENGINE = os.environ.get("MATRIX_ENGINE", "native").strip().lower()
 
 _LOCK_HANDLE = None
