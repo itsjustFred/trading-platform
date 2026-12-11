@@ -447,11 +447,19 @@ async def _multi_lot_cap_refusal(
     return None
 
 
+#: Report bucket for chronic per-pass conditions: one report per window.
+_CHRONIC_REPORT_BUCKET_SECONDS = 900
+
 #: Bound on the order-placement lock wait of the optional #593 narrowing:
 #: it must give way to submissions rather than queue for the full
 #: ``ACCOUNT_ORDER_LOCK_TIMEOUT_SECONDS``; a timeout keeps the symbol held.
 _DEAD_ENTRY_ATTRIBUTION_LOCK_TIMEOUT_SECONDS = 5.0
-#: Back-off after a #593 attribution that left a candidate symbol held.
+#: Back-off after a #593 attribution that left a candidate symbol held or
+#: failed: the whole-book read holds the account lock, and what keeps a
+#: symbol held (this deployment's own unbooked fill, an unattributable
+#: position, a broken order-list read) does not clear within a 15 s tick.
+#: Four runner ticks: a sibling's position still frees the entry within a
+#: minute once it is proven foreign.
 _DEAD_ENTRY_ATTRIBUTION_RETRY_SECONDS = 60.0
 
 
@@ -2001,7 +2009,9 @@ class InternalStrategyRunner:
         # One bucket per pass, computed before the loop: a clock crossing
         # the 900s boundary mid-loop must not split the report keys and
         # warn twice for one chronic row (pre-mortem on #601).
-        qty_report_bucket = int(datetime.now(timezone.utc).timestamp() // 900)
+        qty_report_bucket = int(
+            datetime.now(timezone.utc).timestamp() // _CHRONIC_REPORT_BUCKET_SECONDS
+        )
         for position in positions:
             if not isinstance(position, dict):
                 self._report_once(
@@ -2084,11 +2094,13 @@ class InternalStrategyRunner:
 
         Only the symbols this can change are looked at: held symbols that
         carry a dead entry with a broker order id (the only entries the
-        ledger's held check counts). A symbol is dropped only when every one
-        of its position rows carries an id classified foreign. Anything less
-        - not a proven-hedged account, no attribution capability, an
-        unresolved position, a row with no id, a position the resolution
-        never saw, a failed ledger/lock/broker read - keeps the symbol held:
+        ledger's held check counts). The owned set handed to the resolver is
+        every non-working unfilled entry. A symbol is dropped only when every
+        one of its position rows carries an id classified foreign. Anything
+        less - not a proven-hedged account, no attribution capability, an
+        unresolved position on that symbol, a row with no id, a position the
+        resolution never saw, a failed ledger/lock/broker read - keeps the
+        symbol held:
         the symbol-level over-count only blocks entries, the fail-closed
         side. A held symbol with no row in this read is kept too.
 
@@ -2116,7 +2128,9 @@ class InternalStrategyRunner:
         deployment_id = str(deployment.id)
         account_id = str(deployment.account_id)
         working = {str(order_id) for order_id in working_ids}
-        bucket = int(datetime.now(timezone.utc).timestamp() // 900)
+        bucket = int(
+            datetime.now(timezone.utc).timestamp() // _CHRONIC_REPORT_BUCKET_SECONDS
+        )
         try:
             dead = [
                 order
@@ -2124,15 +2138,23 @@ class InternalStrategyRunner:
                     list_live_deployment_unfilled_entry_orders, deployment_id
                 )
                 if not working.intersection(order.refs)
-                # Only an entry that carries a broker order id is counted
-                # through the held check (``list_live_deployment_open_entry_counts_by_symbol``).
-                and any(ref != order.signal_id for ref in order.refs)
-                and str(order.symbol or "").strip().upper() in held
             ]
-            if not dead:
+            # Candidates: held symbols carrying a dead entry with a broker
+            # order id - the only entries the ledger counts through the held
+            # check (``list_live_deployment_open_entry_counts_by_symbol``).
+            dead_symbols = {
+                str(order.symbol or "").strip().upper()
+                for order in dead
+                if any(ref != order.signal_id for ref in order.refs)
+            } & held
+            if not dead_symbols:
                 return held
+            # The owned set is EVERY non-working unfilled entry, also one
+            # with no broker order id (an outcome-unknown submission the
+            # broker accepted under ``clientOrderId = signal.id``) or a
+            # differently spelled symbol: its own fill must classify as
+            # owned, never as a foreign position that frees a candidate.
             dead_ids = frozenset(order.signal_id for order in dead)
-            dead_symbols = {str(order.symbol).strip().upper() for order in dead}
             cached_ids, cached_foreign = self._proven_foreign_positions.get(
                 deployment_id, (frozenset(), frozenset())
             )
@@ -2163,6 +2185,12 @@ class InternalStrategyRunner:
                 resolution = await adapter.resolve_owned_positions(dead_ids)
                 positions = await adapter.get_positions()
         except Exception as exc:  # except-kind: money-decision
+            if not isinstance(exc, AccountOrderLockTimeoutError):
+                # A broken broker or ledger read does not heal within a
+                # tick; do not re-run a whole-book read under the lock.
+                self._dead_entry_attribution_retry_at[deployment_id] = (
+                    time.monotonic() + _DEAD_ENTRY_ATTRIBUTION_RETRY_SECONDS
+                )
             self._report_once(
                 deployment_id,
                 f"dead_entry_attribution:{bucket}",
@@ -2174,13 +2202,13 @@ class InternalStrategyRunner:
                 error=str(exc),
             )
             return held
+        # ``foreign`` is positive per-position proof: it holds whether or not
+        # OTHER positions resolved. An unresolved position is never in it,
+        # so its symbol stays held while an all-foreign candidate is freed.
         foreign = frozenset(resolution.foreign_position_ids)
-        if not resolution.unresolved:
-            self._proven_foreign_positions[deployment_id] = (dead_ids, foreign)
-        narrowed = (
-            None
-            if resolution.unresolved
-            else _symbols_without_proven_foreign(held, dead_symbols, positions, foreign)
+        self._proven_foreign_positions[deployment_id] = (dead_ids, foreign)
+        narrowed = _symbols_without_proven_foreign(
+            held, dead_symbols, positions, foreign
         )
         if narrowed is None or narrowed & dead_symbols:
             # Not every candidate was proven foreign: the book may hold this
