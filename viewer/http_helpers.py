@@ -44,7 +44,7 @@ import pandas as pd
 import pyarrow.parquet as pq
 from fastapi import HTTPException
 from pydantic import Field as PydanticField
-from pydantic import model_validator
+from pydantic import field_validator, model_validator
 from sqlmodel import SQLModel
 
 from data_tools import (
@@ -73,6 +73,11 @@ from live_runner.ledger.store import (
     list_live_signals_for_deployments,
 )
 from live_runner.market_data_stream import LiveMarketDataStreamService
+from runner.job import (
+    SlippageModelName,
+    cost_engine_params,
+    merge_cost_params,
+)
 from shared import backtest_store, ohlcv_store
 from shared.atomic_io import write_text_atomically
 from shared.backtest_store import (
@@ -473,6 +478,45 @@ class BacktestRunRequest(SQLModel):
     modeling_resolution: str | None = "open_close"
     intrabar_resolution: str | None = None
     parameters: dict[str, Any] = {}
+    # #635: explicit cost declarations, named and shaped exactly like the
+    # ``runner.job.JobSpec`` fields of the same name (no second cost model).
+    # Omitted (``None``) keeps today's behaviour: costs, if any, ride inside
+    # ``parameters``. ``fees`` is ``"zero"`` or ``{rate, flat_per_trade}``
+    # (fraction of notional per side / flat amount per closed trade);
+    # ``slippage_bps`` / ``slippage_default_bps`` are basis points per fill
+    # side. A cost declared both here and in ``parameters`` is refused.
+    fees: str | dict[str, Any] | None = None
+    slippage: SlippageModelName | None = None
+    slippage_bps: float | None = PydanticField(default=None, ge=0.0, allow_inf_nan=False)
+    slippage_default_bps: float | None = PydanticField(
+        default=None, ge=0.0, allow_inf_nan=False
+    )
+
+    @field_validator("slippage_bps", "slippage_default_bps", mode="before")
+    @classmethod
+    def _reject_bool_cost(cls, value: Any) -> Any:
+        # Pydantic lax mode coerces True to 1.0; a bool is never a real cost.
+        if isinstance(value, bool):
+            raise ValueError("a boolean is not a valid slippage value")
+        return value
+
+    @model_validator(mode="after")
+    def _validate_cost_declarations(self) -> "BacktestRunRequest":
+        """Same checks ``JobSpec`` applies, plus the ``parameters`` conflict.
+
+        Raised as ``ValueError`` so FastAPI answers 422 and a recovered task
+        spec is refused the same way.
+        """
+        merge_cost_params(
+            self.parameters,
+            cost_engine_params(
+                fees=self.fees,
+                slippage=self.slippage,
+                slippage_bps=self.slippage_bps,
+                slippage_default_bps=self.slippage_default_bps,
+            ),
+        )
+        return self
 
     @model_validator(mode="before")
     @classmethod
@@ -488,6 +532,7 @@ class BacktestRunRequest(SQLModel):
         if isinstance(data, dict) and "rules" in data:
             raise ValueError("rules are not supported by the viewer yet (#431)")
         return data
+
 
 _safe_asset_id = legacy_viewer._safe_asset_id
 

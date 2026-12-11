@@ -17,6 +17,7 @@ equity curve and stats must be identical.
 
 from __future__ import annotations
 
+import dataclasses
 import json
 import logging
 from contextlib import contextmanager
@@ -29,6 +30,7 @@ import pytest
 
 from runner.cli import cmd_run
 from runner.engines.registry import get_engine
+from runner.fees import ZeroFeeModel
 from runner.job import (
     JobSpec,
     expand_jobs,
@@ -351,9 +353,19 @@ def test_spec_payload_reflects_every_request_field(store):
         max_leverage=3.0,
         modeling_resolution="main_timeframe",
         parameters={"fast_length": 7, "slow_length": 33, "extra": "x"},
+        fees={"rate": 0.002},
+        slippage="spread",
+        slippage_default_bps=1.5,
     )
     spec = viewer_job_spec(request, data_dir=data_root)
     assert spec is not None
+    # One declaration cannot carry both bps fields (the fixed bps makes the
+    # fallback dead), so the fixed-bps field is checked on a second request.
+    fixed_bps_spec = viewer_job_spec(
+        dataclasses.replace(request, slippage="bps", slippage_bps=4.0, slippage_default_bps=None),
+        data_dir=data_root,
+    )
+    assert fixed_bps_spec is not None
 
     checks = {
         # strategy_path resolves to the registry slug, not a path.
@@ -371,6 +383,11 @@ def test_spec_payload_reflects_every_request_field(store):
         "modeling_resolution": spec.modeling_resolution == "main_timeframe",
         "parameters": spec.params
         == {"fast_length": 7, "slow_length": 33, "extra": "x"},
+        # #635: costs map onto the spec's own cost fields.
+        "fees": spec.fees == {"rate": 0.002},
+        "slippage": spec.slippage == "spread",
+        "slippage_bps": fixed_bps_spec.slippage_bps == 4.0,
+        "slippage_default_bps": spec.slippage_default_bps == 1.5,
     }
     fields = set(ViewerJobSpecRequest.__dataclass_fields__)
     assert set(checks) == fields, (
@@ -1083,6 +1100,268 @@ def test_job_viewer_main_cli(store, tmp_path, monkeypatch, capsys):
     assert any(
         record.getMessage().startswith("Saved to: ") for record in records
     )
+
+
+# ─── Explicit cost fields on the request (#635) ─────────────────────────────
+
+#: A cost declaration with the spread model and its fallback bps. A single
+#: declaration cannot set both ``slippage_bps`` and ``slippage_default_bps``
+#: (the fixed bps makes the fallback dead, which the spec refuses), so the
+#: fixed-bps field is covered by ``_RUNNABLE_COSTS`` below.
+_COSTS: dict[str, Any] = {
+    "fees": {"rate": 0.001, "flat_per_trade": 0.5},
+    "slippage": "spread",
+    "slippage_default_bps": 2.0,
+}
+#: A fixed-bps declaration the native engine accepts end to end.
+_RUNNABLE_COSTS: dict[str, Any] = {
+    "fees": {"rate": 0.001, "flat_per_trade": 0.5},
+    "slippage": "bps",
+    "slippage_bps": 5.0,
+}
+#: The engine params ``_COSTS`` produces — the keys ``runner.cli run`` reads
+#: out of ``--params`` (and ``_engine_parameters`` lays over the strategy
+#: defaults on the spec path).
+_COST_ENGINE_PARAMS: dict[str, Any] = {
+    "fee_rate": 0.001,
+    "fee_flat_per_trade": 0.5,
+    "slippage": "spread",
+    "slippage_default_bps": 2.0,
+}
+
+
+def test_omitted_cost_fields_keep_the_emitted_spec_byte_identical(store):
+    """Differential for the default: a request that never mentions the cost
+    fields emits exactly the spec the pre-#635 gate emitted (the literal
+    payload below is the old ``_spec_payload`` output), and passing the
+    fields explicitly as ``None`` is the same request."""
+    from runner.job_viewer import viewer_job_spec
+
+    data_root, sha = store
+    baseline = JobSpec.model_validate(
+        {
+            "version": 1,
+            "strategy": STRATEGY_SLUG,
+            "engine": "platform",
+            "params": dict(_VIEWER_PARAMS),
+            "symbols": ["PARITY"],
+            "timeframes": ["1h"],
+            "range": {"from": "2024-01-01", "to": "2024-03-01"},
+            "data": {"source": "testsrc", "manifest_sha": sha},
+            "fills": "bid_ask",
+            "initial_capital": 50_000.0,
+            "modeling_resolution": "open_close",
+            "risk_per_trade_pct": 0.005,
+            "max_position_exposure_pct": 0.5,
+            "max_leverage": 2.0,
+        }
+    )
+    omitted = viewer_job_spec(_request(), data_dir=data_root)
+    explicit_none = viewer_job_spec(
+        _request(fees=None, slippage=None, slippage_bps=None, slippage_default_bps=None),
+        data_dir=data_root,
+    )
+    assert omitted is not None and explicit_none is not None
+    expected = baseline.model_dump_json(by_alias=True)
+    assert omitted.model_dump_json(by_alias=True) == expected
+    assert explicit_none.model_dump_json(by_alias=True) == expected
+
+
+def test_cost_fields_map_one_to_one_onto_the_spec_cost_fields(store):
+    from runner.job_viewer import viewer_job_spec
+
+    data_root, _sha = store
+    for costs in (_COSTS, _RUNNABLE_COSTS):
+        spec = viewer_job_spec(_request(**costs), data_dir=data_root)
+        assert spec is not None
+        for key in ("fees", "slippage", "slippage_bps", "slippage_default_bps"):
+            assert getattr(spec, key) == costs.get(key)
+        # The costs ride the dedicated spec fields, not ``params``.
+        assert spec.params == _VIEWER_PARAMS
+
+
+def test_cost_fields_declining_request_still_declines(store):
+    """A cost field never turns a declined request into an expressible one."""
+    from runner.job_viewer import viewer_job_spec
+
+    data_root, _sha = store
+    assert (
+        viewer_job_spec(
+            _request(engine="lean", **_COSTS), data_dir=data_root
+        )
+        is None
+    )
+
+
+@pytest.mark.parametrize(
+    "costs",
+    [
+        {"fees": "zero", "slippage": "none"},
+        {"fees": {"rate": 0.001}, "slippage": "bps", "slippage_bps": 5.0},
+        {"fees": {"flat_per_trade": 1.0}, "slippage": "spread", "slippage_default_bps": 3.0},
+        dict(_COSTS),
+    ],
+)
+def test_cost_fields_build_identical_engine_config_on_both_paths(store, costs):
+    """A declared cost reaches the engine config identically whether the
+    request dispatches through ``runner.job_viewer`` (spec fields →
+    ``_engine_parameters``) or the legacy ``runner.cli run`` (``--params``
+    keys → ``resolve_strategy_parameters``)."""
+    from runner import job as job_module
+    from runner.engines.base import resolve_strategy_parameters
+    from runner.job_viewer import legacy_cost_parameters, viewer_job_spec
+
+    data_root, _sha = store
+    spec = viewer_job_spec(_request(**costs), data_dir=data_root)
+    assert spec is not None
+    job = expand_jobs(spec)[0]
+    strategy_path = resolve_strategy_path(job.strategy)
+    spec_request = job_module._engine_run_request(
+        job, Path(data_root), job_module._engine_parameters(job, strategy_path)
+    )
+
+    legacy_params = legacy_cost_parameters(dict(_VIEWER_PARAMS), **costs)
+    cli_request = EngineRunRequest(
+        engine_name="native",
+        strategy_name=Path(STRATEGY_PATH).stem,
+        symbols=("PARITY",),
+        timeframe="1h",
+        start_date="2024-01-01",
+        end_date="2024-03-01",
+        initial_capital=50_000.0,
+        risk_per_trade_pct=0.005,
+        max_position_exposure_pct=0.5,
+        max_leverage=2.0,
+        modeling_resolution="open_close",
+        signal_exit_fill=None,
+        data_dir="",
+        parameters=resolve_strategy_parameters(STRATEGY_PATH, legacy_params),
+    )
+    engine = get_engine("native")
+    spec_dump = build_backtest_config(spec_request, engine=engine).model_dump()
+    cli_dump = build_backtest_config(cli_request, engine=engine).model_dump()
+    for key in ("data_dir", "data_source"):
+        spec_dump.pop(key)
+        cli_dump.pop(key)
+    assert spec_dump == cli_dump
+    # The declared cost is really in the config (not a vacuous equality).
+    assert spec_dump["parameters"]["slippage"] == costs["slippage"]
+
+
+def test_cost_fields_money_path_identical_on_both_paths(store, tmp_path):
+    """Trades, equity and stats of a costed request match between the
+    ``cmd_run`` projection and the ``run_job`` projection — and the cost is
+    actually applied (the gross run differs)."""
+    from runner.job_viewer import legacy_cost_parameters, viewer_job_spec
+
+    data_root, _sha = store
+    legacy_params = legacy_cost_parameters(dict(_VIEWER_PARAMS), **_RUNNABLE_COSTS)
+    old_out = tmp_path / "old.trades.json"
+    cmd_run(
+        _cli_namespace(
+            data_dir=str(data_root),
+            output=str(old_out),
+            fee_rate=None,
+            params=json.dumps(legacy_params),
+        )
+    )
+    old = BacktestResult.load(old_out)
+    assert old.trades
+
+    spec = viewer_job_spec(_request(**_RUNNABLE_COSTS), data_dir=data_root)
+    assert spec is not None
+    new = BacktestResult.load(
+        run_job(spec, tmp_path / "job-out", data_dir=data_root).result_path
+    )
+    assert _trade_signature(old) == _trade_signature(new)
+    assert _equity_signature(old) == _equity_signature(new)
+    assert {k: v for k, v in new.stats.items() if k != "price_basis"} == old.stats
+
+    gross_out = tmp_path / "gross.trades.json"
+    cmd_run(
+        _cli_namespace(
+            data_dir=str(data_root),
+            output=str(gross_out),
+            fee_rate=None,
+            params=json.dumps({**_VIEWER_PARAMS, "fees": "zero", "slippage": "none"}),
+        )
+    )
+    assert _trade_signature(BacktestResult.load(gross_out)) != _trade_signature(old)
+
+
+def test_legacy_cost_parameters_without_costs_is_the_parameters_unchanged():
+    from runner.job_viewer import legacy_cost_parameters
+
+    params = {"fast_length": 5, "fee_rate": 0.001}
+    merged = legacy_cost_parameters(params)
+    assert merged == params
+    assert merged is not params
+
+
+def test_legacy_cost_parameters_translates_like_the_spec():
+    from runner.job_viewer import legacy_cost_parameters
+
+    assert legacy_cost_parameters({"a": 1}, **_COSTS) == {"a": 1, **_COST_ENGINE_PARAMS}
+    assert legacy_cost_parameters({}, fees="ZERO") == {"fees": "zero"}
+
+
+@pytest.mark.parametrize(
+    ("parameters", "costs"),
+    [
+        ({"fee_rate": 0.001}, {"fees": {"rate": 0.002}}),
+        ({"fee_rate": 0.001}, {"fees": {"rate": 0.001}}),  # equal still refused
+        ({"fee_rate": 0.001}, {"fees": "zero"}),
+        ({"fees": "zero"}, {"fees": {"rate": 0.001}}),
+        ({"fee_flat_per_trade": 1.0}, {"fees": {"rate": 0.001}}),
+        ({"slippage": "none"}, {"slippage": "bps", "slippage_bps": 5.0}),
+        ({"slippage_bps": 3.0}, {"slippage_bps": 5.0}),
+        ({"slippage_default_bps": 3.0}, {"slippage_default_bps": 5.0}),
+        # an explicit ``fees`` declaration next to ``fee_model`` in
+        # ``parameters``: the resolver consults ``fee_model`` first, so the
+        # declared cost would be silently discarded without a conflict.
+        ({"fee_model": ZeroFeeModel()}, {"fees": {"rate": 0.001}}),
+    ],
+)
+def test_legacy_cost_parameters_refuses_conflicting_parameters(parameters, costs):
+    from runner.job_viewer import legacy_cost_parameters
+
+    with pytest.raises(ValueError, match="already set in parameters"):
+        legacy_cost_parameters(parameters, **costs)
+
+
+def test_legacy_cost_parameters_allows_distinct_slippage_keys():
+    """Only the SAME key conflicts: a cost field next to an unrelated,
+    compatible slippage key in ``parameters`` is not a conflict."""
+    from runner.job_viewer import legacy_cost_parameters
+
+    merged = legacy_cost_parameters({"slippage_default_bps": 3.0}, slippage="spread")
+    assert merged == {"slippage_default_bps": 3.0, "slippage": "spread"}
+
+
+@pytest.mark.parametrize(
+    ("parameters", "costs"),
+    [
+        # slippage_bps makes a fallback in parameters dead
+        ({"slippage_default_bps": 3.0}, {"slippage_bps": 5.0}),
+        ({"slippage_defaults": {"fx": 1.0}}, {"slippage_bps": 5.0}),
+        # a gross run declared next to a fallback in parameters
+        ({"slippage_default_bps": 3.0}, {"slippage": "none"}),
+        # auto/none cannot consume a fixed bps from parameters
+        ({"slippage_bps": 3.0}, {"slippage": "auto"}),
+        # a numeric slippage in parameters already fixes the bps
+        ({"slippage": 2.0}, {"slippage_bps": 5.0}),
+    ],
+)
+def test_legacy_cost_parameters_refuses_cross_key_combinations_the_engine_refuses(
+    parameters, costs
+):
+    """A cost field combined with a DIFFERENT slippage key in ``parameters``
+    that the engine's own resolver refuses is refused up front (422 on the
+    request) instead of failing after dispatch."""
+    from runner.job_viewer import legacy_cost_parameters
+
+    with pytest.raises(ValueError, match="slippage"):
+        legacy_cost_parameters(parameters, **costs)
 
 
 def test_job_viewer_persists_through_the_store(store, tmp_path, monkeypatch):

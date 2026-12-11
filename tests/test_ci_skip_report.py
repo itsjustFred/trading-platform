@@ -1180,6 +1180,13 @@ _NON_MONEY_PATH_MODULES = {
         "order/risk math"
     ),
     "tests.test_venue_calendar": "venue calendar helpers",
+    "tests.test_viewer_features": (
+        "#635 viewer dispatch (differential) tests: the backtest engine "
+        "runs in a subprocess via runner.job_viewer / runner.cli, and the "
+        "in-process runner.engines.base import only resolves strategy "
+        "parameters for the params-untouched assertion — no order/risk "
+        "math runs in-process"
+    ),
 }
 
 # The dataset-gated strategy suite (#289): every skip it emits is the data

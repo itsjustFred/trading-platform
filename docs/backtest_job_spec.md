@@ -682,9 +682,31 @@ now chosen per request:
   engines, empty/auto-detected dates, a non-empty `data_source` (the `run`
   subcommand has no such flag), single-price feeds (`fills: bid_ask` is
   enforced, never degraded), non-registry strategy paths, signal
-  processors, and any value `JobSpec` validation rejects. Cost
-  declarations keep riding inside `parameters` verbatim on both paths —
-  `BacktestRunRequest` carries no dedicated fee/slippage fields.
+  processors, and any value `JobSpec` validation rejects.
+- Costs (#635): `BacktestRunRequest` carries optional `fees`, `slippage`,
+  `slippage_bps` and `slippage_default_bps` — the spec's own cost fields
+  with the same names, shapes and units (`fees` is `"zero"` or
+  `{rate, flat_per_trade}`; `slippage` is one of `none`/`zero`/`spread`/
+  `bps`/`auto`; the bps fields are basis points per fill side). On the spec
+  path they become the spec's cost fields; on the legacy path they are laid
+  into `--params` as the engine cost keys (`fee_rate`,
+  `fee_flat_per_trade`, `fees`, `slippage*`) by
+  `runner/job_viewer.py::legacy_cost_parameters` via the same
+  `runner/job.py::cost_engine_params` mapping `run_job` uses, so both paths
+  hand the engine identical parameters. The request is refused with 422 for
+  a negative or non-finite value, an unknown `slippage` model or `fees`
+  shape, a contradictory pair (`slippage: none`/`zero`/`auto` with
+  `slippage_bps`; `slippage: none`/`zero` with `slippage_default_bps`;
+  `slippage_bps` with `slippage_default_bps`, whose fallback the fixed bps
+  makes dead — the same declarations the engine refuses at run time, and
+  `JobSpec` refuses them too; a slippage field is also checked together with
+  the slippage keys in `parameters` through the engine's own
+  `runner/slippage.py::resolve_slippage_model`), or a cost also declared in
+  `parameters` (fee keys
+  conflict as a group; every other key only with itself; refused even when
+  the values are equal — neither side silently wins). Omitting every cost
+  field leaves the spec and the legacy command byte-identical to before,
+  and a cost placed in `parameters` keeps riding there verbatim.
 
 ## CLI
 
