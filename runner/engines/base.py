@@ -1,8 +1,8 @@
 """
 Engine Adapter Interface — abstract base for all backtest engines.
 
-Every engine (native, LEAN, etc.) implements this interface
-so the Runner CLI can invoke any of them uniformly.
+Every engine implements this interface so the Runner CLI can invoke
+any of them uniformly. ``native`` is the only engine today (#318).
 """
 
 from __future__ import annotations

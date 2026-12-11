@@ -340,22 +340,6 @@
   "APIRoute"
  ],
  [
-  "/api/backtests/run-signals",
-  [
-   "POST"
-  ],
-  "run_backtest_signals",
-  "APIRoute"
- ],
- [
-  "/api/backtests/run-from-signals",
-  [
-   "POST"
-  ],
-  "run_backtest_from_signals",
-  "APIRoute"
- ],
- [
   "/api/backtests/run/{job_id}/status",
   [
    "GET"

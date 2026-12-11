@@ -137,6 +137,10 @@ MUST_NOT_SKIP_PATTERNS: tuple[re.Pattern[str], ...] = tuple(
         r"^tests\.test_viewer_live_stats_module",
         r"^tests\.test_market_data_stream",
         r"^tests\.test_shutdown_budget",
+        # StockKit Discord-bot deployment routing (live_runner.stockkit_routing)
+        # — kept with the live signal path; the removed StockKit importer tests
+        # are gone with it.
+        r"^tests\.test_stockkit_rout",
         # Live signal-level resolution shared by the broker adapters
         # (risk.signal_levels / risk.live).
         r"^tests\.test_signal_levels",
