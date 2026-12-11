@@ -2102,8 +2102,9 @@ def _load_base_backtest(backtest_id: str) -> BacktestResult:
     # DB first (#655): CLI/viewer-named artifacts ({strategy}_{ts}.trades.json)
     # are not reachable by meta.id through artifact_path, but their SQLite row
     # is keyed on meta.id. A row that exists but fails to load raises — the
-    # artifact is never substituted for a corrupt row. A DB error also fails
-    # closed on purpose: do not turn it into a silent artifact fallback.
+    # artifact is never substituted for a corrupt row. Exceptions from the DB
+    # lookup propagate on purpose (fail closed): do not catch them into a
+    # silent artifact fallback.
     loaded = backtest_store.load_backtest_result(safe_id)
     if loaded is not None:
         return loaded

@@ -1770,6 +1770,24 @@ def test_optimization_config_rejects_overlong_base_backtest_id():
     assert config.base_backtest_id == boundary_id
 
 
+def test_max_base_backtest_id_length_fits_the_filename_budget():
+    """Pin the constant's value: it is a NAME_MAX budget, not a preference.
+
+    The longest prefix, a max-length id and ``write_text_atomically``'s
+    staged suffix must all fit in one 255-byte filename component. A silent
+    change to 64 rejects valid ids; 256 lets the multi-hour study fail at its
+    only persistence step.
+    """
+    assert optimizer_module.MAX_BASE_BACKTEST_ID_LENGTH == 128
+
+    now = datetime(2026, 3, 11, 10, 0, 0, tzinfo=timezone.utc)
+    longest_id = "a" * optimizer_module.MAX_BASE_BACKTEST_ID_LENGTH
+    stem = optimizer_module._output_run_id("rp_cov", longest_id, now)
+    # The staged temp name is "<name>.tmp-<pid>-<uuid8>"; Linux pid_max is 7
+    # digits, so 21 bytes is the worst case.
+    assert len(f"{stem}.json".encode()) + len(".tmp-1234567-12345678") <= 255
+
+
 def test_load_base_backtest_refuses_unsafe_id_even_with_db_row():
     """#666 review: the SQLite lookup is a primary-key read with no charset
     check, so the safe-segment refusal must run before it — the id is
