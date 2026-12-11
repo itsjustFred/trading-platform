@@ -1795,12 +1795,15 @@ ERROR with `data.alert = "loss_breaker_pnl_unmeasurable"` and a `reason`:
   value or a two-sided quote for a symbol with an open ledger position.
   Usually transient (market closed, symbol halted); if it persists, check the
   symbol's market-data classification and the adapter's quote/pip path.
-  `unusable_quote` pages only once the gap has lasted
+  On the daemon's balance poll (no entry is refused there), `unusable_quote`
+  pages only once the account's gap has lasted
   `live_runner/loss_breaker.py::UNUSABLE_QUOTE_PAGE_GRACE_SECONDS` (45 s, i.e.
-  it survived the next minute poll; the alert carries `gap_seconds`). Entries
-  are refused from the first failed quote, and each failure still logs a
-  WARNING. A cTrader quote timeout at a busy bar boundary (the US cash open)
-  usually recovers before it pages (#663).
+  it survived the next minute poll), so a cTrader quote timeout at a busy bar
+  boundary (the US cash open) that recovers by the next poll does not page
+  (#663). The gap is per account: the alert carries `account_gap_seconds`
+  and the `first_failed_symbol` that opened it next to the current `symbol`.
+  A measurement on the entry path refuses an entry and pages at once, and
+  every failure still logs a WARNING.
 - `flows_unreadable` — the ledger query itself raised; check the database.
 
 Pip values are cached per account+symbol per UTC day (a pip value is in the

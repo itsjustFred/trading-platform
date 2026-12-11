@@ -4646,7 +4646,11 @@ async def _poll_adapter_balance(
                 breaker_equity,
                 now=snapshot_time,
             )
-            deployment_pnls = await account_deployment_trading_pnls(adapter, account_id)
+            # #663: the poll refuses no entry, so a transient quote gap
+            # pages only once it survives the next poll.
+            deployment_pnls = await account_deployment_trading_pnls(
+                adapter, account_id, page_grace=True
+            )
             await asyncio.to_thread(
                 observe_account_loss_breaker_equity,
                 account_id,
