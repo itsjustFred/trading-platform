@@ -228,22 +228,27 @@ class BacktestRuleSet(BaseModel):
     loss_breaker: LossBreakerRule | None = None
 
 
+#: The ``rules`` input shape every entry point accepts (grid, matrix,
+#: walk-forward, ``EngineRunRequest``, ``cell_identity``): a validated rule
+#: set, a plain mapping in the spec's ``rules`` shape, or ``None``.
 RuleSetInput = BacktestRuleSet | Mapping[str, Any] | None
 
 
-def configured_rule_names(rules: RuleSetInput) -> frozenset[str]:
-    """The rule blocks ``rules`` actually configures (non-``None`` fields).
+def coerce_rule_set(rules: RuleSetInput) -> BacktestRuleSet | None:
+    """Validate a mapping into :class:`BacktestRuleSet`; pass a model/``None`` through.
 
-    A mapping is validated first, so an unknown rule name fails here like it
-    does at spec load.
+    An unknown rule name or field fails here, like it does at spec load.
     """
-    if rules is None:
+    if isinstance(rules, Mapping):
+        return BacktestRuleSet.model_validate(rules)
+    return rules
+
+
+def configured_rule_names(rules: RuleSetInput) -> frozenset[str]:
+    """The rule blocks ``rules`` actually configures (non-``None`` fields)."""
+    rule_set = coerce_rule_set(rules)
+    if rule_set is None:
         return frozenset()
-    rule_set = (
-        BacktestRuleSet.model_validate(rules)
-        if isinstance(rules, Mapping)
-        else rules
-    )
     return frozenset(
         name
         for name in type(rule_set).model_fields
@@ -259,13 +264,9 @@ def normalize_rule_set(rules: RuleSetInput) -> BacktestRuleSet | None:
     section (``{}``) is the same run as no section at all — byte-identical
     results, the same ``cell_identity`` and no ``rules`` key on the job spec.
     """
-    if rules is None:
+    rule_set = coerce_rule_set(rules)
+    if rule_set is None:
         return None
-    rule_set = (
-        BacktestRuleSet.model_validate(rules)
-        if isinstance(rules, Mapping)
-        else rules
-    )
     return rule_set if configured_rule_names(rule_set) else None
 
 

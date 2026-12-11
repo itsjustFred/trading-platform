@@ -35,6 +35,10 @@ python -m runner.backtest_grid --strategy strategies/example_sma/example_sma.py 
 cell route (job spec, legacy, `--subprocess`), and an engine that cannot
 apply it refuses the whole grid before any cell runs. See
 `docs/backtest_job_spec.md` "Rule sets per entry point".
+A ruled and a rule-free run into the same `--output-dir` write the same
+artifact path per cell (`--resume` still recomputes correctly, because the
+rules are part of the cell identity), so use a separate `--output-dir` per
+rule set if you want to keep both results.
 
 ## Output
 

@@ -28,7 +28,11 @@ from runner.engines.contract import (
     normalize_signal_exit_fill,
 )
 from runner.engines.registry import get_engine
-from runner.engines.rules import BacktestRuleSet, configured_rule_names
+from runner.engines.rules import (
+    BacktestRuleSet,
+    coerce_rule_set,
+    configured_rule_names,
+)
 
 
 @dataclass(frozen=True)
@@ -129,11 +133,7 @@ def build_backtest_config(
     # engine name — the same ``getattr(engine, "name", "")`` tolerance the
     # grid/matrix cell runners had inline.
     engine_label = str(getattr(engine, "name", "") or request.engine_name or "")
-    rules = (
-        BacktestRuleSet.model_validate(request.rules)
-        if isinstance(request.rules, Mapping)
-        else request.rules
-    )
+    rules = coerce_rule_set(request.rules)
     check_engine_applies_rules(engine, rules, engine_label=engine_label)
     if request.signal_exit_fill is None:
         signal_exit_fill = default_signal_exit_fill_for_engine(engine_label)

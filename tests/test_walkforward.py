@@ -826,10 +826,26 @@ def test_a_rule_free_walkforward_is_unchanged(tmp_path: Path, rules: Any) -> Non
     assert "rules" not in result["config"]
 
 
-def test_walkforward_refuses_rules_its_engine_cannot_apply(tmp_path: Path) -> None:
+def test_walkforward_refuses_rules_its_engine_cannot_apply(
+    tmp_path: Path, monkeypatch
+) -> None:
+    """Refused up front: not a single fold is even routed.
+
+    Spying on the router (not only on the engine) pins the up-front check
+    itself — the per-fold builder would also raise, but only after a fold
+    started, and a later change making fold failures non-fatal would turn
+    that into silent rule-free folds.
+    """
+    routed: list = []
+    monkeypatch.setattr(
+        wf_module,
+        "route_window_config",
+        lambda *args, **kwargs: routed.append(kwargs) or pytest.fail("a fold was routed"),
+    )
     engine = _FakeEngine()  # no ``supports_rules``
     with pytest.raises(ValueError, match="does not apply backtest rules"):
         _ruled_walkforward(tmp_path, engine, _WF_RULES)
+    assert routed == [], "no fold may be routed under a refused rule set"
     assert engine.configs == [], "no fold may run rule-free under a ruled request"
 
 

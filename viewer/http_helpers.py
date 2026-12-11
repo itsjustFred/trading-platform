@@ -44,6 +44,7 @@ import pandas as pd
 import pyarrow.parquet as pq
 from fastapi import HTTPException
 from pydantic import Field as PydanticField
+from pydantic import model_validator
 from sqlmodel import SQLModel
 
 from data_tools import (
@@ -472,6 +473,21 @@ class BacktestRunRequest(SQLModel):
     modeling_resolution: str | None = "open_close"
     intrabar_resolution: str | None = None
     parameters: dict[str, Any] = {}
+
+    @model_validator(mode="before")
+    @classmethod
+    def _refuse_rules(cls, data: Any) -> Any:
+        """Refuse a ``rules`` key instead of silently running rule-free.
+
+        The model ignores unknown keys, so without this a client asking for a
+        #431 rule set would get a rule-free backtest and no error. Only
+        ``rules`` is refused (not ``extra="forbid"``): other extra keys keep
+        today's lenient behaviour. Wiring rules through the viewer is still
+        open on #431.
+        """
+        if isinstance(data, dict) and "rules" in data:
+            raise ValueError("rules are not supported by the viewer yet (#431)")
+        return data
 
 _safe_asset_id = legacy_viewer._safe_asset_id
 

@@ -1347,51 +1347,30 @@ def test_resume_reuses_a_ruled_artifact_only_under_the_same_rules(tmp_path):
     assert _cell_record(replace(rule_free, rules=other_rules))["status"] == "pending"
 
 
-def test_ruled_in_process_cell_hands_its_rules_to_the_engine(monkeypatch, tmp_path):
-    """The legacy direct route builds the engine config with the cell's rules."""
+def _demo_cell_result(strategy: str):
+    """The minimal AAPL/1d artifact the fake engine or child writes."""
     from shared.models import BacktestMeta, BacktestResult
 
-    request, artifact, _parquet = _identity_fixture(tmp_path, stamp=False)
-    artifact.unlink()
-    monkeypatch.setattr(bg, "require_generated_strategy_approval", lambda strategy: None)
-    monkeypatch.setattr(bg, "detect_strategy_type", lambda path: bg.StrategyType.MARKET_DATA)
-    monkeypatch.setattr(
-        bg, "resolve_strategy_parameters", lambda strategy, params: dict(params or {})
+    return BacktestResult(
+        meta=BacktestMeta(
+            id=bg.build_run_id(strategy, "AAPL", "1d"),
+            created_at="2024-01-06T00:00:00+00:00",
+            engine="native",
+            strategies=["demo"],
+            backtest_start="2024-01-01",
+            backtest_end="2024-01-05",
+            initial_capital=10_000.0,
+            data={"symbols": ["AAPL"], "timeframes": ["1d"]},
+        ),
+        trades=[],
+        equity_curve=[],
+        stats={},
     )
-    monkeypatch.setattr(bg, "ensure_backtest_data", lambda **kwargs: [])
-    monkeypatch.setattr(bg, "attach_daily_equity", lambda result, **kwargs: result)
-    monkeypatch.setattr(bg, "merge_canonical_stats", lambda result: None)
-    seen = {}
 
-    class RuledEngine:
-        name = "native"
-        supports_rules = True
-        supported_rule_names = frozenset({"broker_volume", "loss_breaker"})
 
-        def validate_config(self, config):
-            return []
-
-        def run(self, config, strategy):
-            seen["rules"] = config.rules
-            return BacktestResult(
-                meta=BacktestMeta(
-                    id=bg.build_run_id(strategy, "AAPL", "1d"),
-                    created_at="2024-01-06T00:00:00+00:00",
-                    engine="native",
-                    strategies=["demo"],
-                    backtest_start="2024-01-01",
-                    backtest_end="2024-01-05",
-                    initial_capital=10_000.0,
-                    data={"symbols": ["AAPL"], "timeframes": ["1d"]},
-                ),
-                trades=[],
-                equity_curve=[],
-                stats={},
-            )
-
-    monkeypatch.setattr(bg, "get_engine", lambda engine: RuledEngine())
-
-    result = run_one_backtest(
+def _run_ruled_cell(request, *, use_subprocess: bool) -> dict:
+    """One ``run_one_backtest`` call for the identity fixture's cell, ruled."""
+    return run_one_backtest(
         strategy=request.strategy,
         symbol="AAPL",
         timeframe="1d",
@@ -1408,70 +1387,64 @@ def test_ruled_in_process_cell_hands_its_rules_to_the_engine(monkeypatch, tmp_pa
         data_dir=request.data_dir,
         timeout_seconds=10,
         skip_existing=False,
+        use_subprocess=use_subprocess,
         save_sqlite=False,
         rules=_GRID_RULES,
     )
+
+
+@pytest.mark.parametrize("use_subprocess", [False, True])
+def test_a_ruled_cell_applies_and_stamps_its_rules_on_every_route(
+    monkeypatch, tmp_path, use_subprocess
+):
+    """Legacy direct route: the engine config carries the rules. Subprocess
+    route: the child gets ``--rules``. Both stamp them into the identity."""
+    request, artifact, _parquet = _identity_fixture(tmp_path, stamp=False)
+    artifact.unlink()
+    monkeypatch.setattr(bg, "require_generated_strategy_approval", lambda strategy: None)
+    seen = {}
+
+    if use_subprocess:
+
+        def fake_run(cmd, **kwargs):
+            seen["cmd"] = cmd
+            _demo_cell_result(request.strategy).save(artifact)
+            return subprocess.CompletedProcess(cmd, 0, stdout="ok")
+
+        monkeypatch.setattr(bg.subprocess, "run", fake_run)
+    else:
+        monkeypatch.setattr(
+            bg, "detect_strategy_type", lambda path: bg.StrategyType.MARKET_DATA
+        )
+        monkeypatch.setattr(
+            bg, "resolve_strategy_parameters", lambda strategy, params: dict(params or {})
+        )
+        monkeypatch.setattr(bg, "ensure_backtest_data", lambda **kwargs: [])
+        monkeypatch.setattr(bg, "attach_daily_equity", lambda result, **kwargs: result)
+        monkeypatch.setattr(bg, "merge_canonical_stats", lambda result: None)
+
+        class RuledEngine:
+            name = "native"
+            supports_rules = True
+            supported_rule_names = frozenset({"broker_volume", "loss_breaker"})
+
+            def validate_config(self, config):
+                return []
+
+            def run(self, config, strategy):
+                seen["rules"] = config.rules
+                return _demo_cell_result(strategy)
+
+        monkeypatch.setattr(bg, "get_engine", lambda engine: RuledEngine())
+
+    result = _run_ruled_cell(request, use_subprocess=use_subprocess)
 
     assert result["status"] == "ok", result.get("error")
-    assert seen["rules"] is not None
-    assert seen["rules"].broker_volume.volume_step == 1.0
-    stamped = json.loads(artifact.read_text(encoding="utf-8"))["meta"]["data"]["grid_identity"]
-    assert "rules" in stamped["config"]
-
-
-def test_ruled_subprocess_cell_forwards_rules_and_stamps_them(monkeypatch, tmp_path):
-    from shared.models import BacktestMeta, BacktestResult
-
-    request, artifact, _parquet = _identity_fixture(tmp_path, stamp=False)
-    artifact.unlink()
-    monkeypatch.setattr(bg, "require_generated_strategy_approval", lambda strategy: None)
-    seen = {}
-
-    def fake_run(cmd, **kwargs):
-        seen["cmd"] = cmd
-        BacktestResult(
-            meta=BacktestMeta(
-                id="grid_demo_aapl_1d",
-                created_at="2024-01-06T00:00:00+00:00",
-                engine="native",
-                strategies=["demo"],
-                backtest_start="2024-01-01",
-                backtest_end="2024-01-05",
-                initial_capital=10_000.0,
-                data={"symbols": ["AAPL"], "timeframes": ["1d"]},
-            ),
-            trades=[],
-            equity_curve=[],
-            stats={},
-        ).save(artifact)
-        return subprocess.CompletedProcess(cmd, 0, stdout="ok")
-
-    monkeypatch.setattr(bg.subprocess, "run", fake_run)
-
-    result = run_one_backtest(
-        strategy=request.strategy,
-        symbol="AAPL",
-        timeframe="1d",
-        start="2024-01-01",
-        end="2024-01-05",
-        engine="native",
-        capital=10_000.0,
-        risk_pct=0.01,
-        max_position_exposure_pct=None,
-        max_leverage=None,
-        intrabar_resolution="open_close",
-        params=None,
-        output_dir=request.output_dir,
-        data_dir=request.data_dir,
-        timeout_seconds=10,
-        skip_existing=False,
-        use_subprocess=True,
-        save_sqlite=False,
-        rules=_GRID_RULES,
-    )
-
-    assert result["status"] == "ok"
-    assert "--rules" in seen["cmd"]
+    if use_subprocess:
+        assert "--rules" in seen["cmd"]
+    else:
+        assert seen["rules"] is not None
+        assert seen["rules"].broker_volume.volume_step == 1.0
     stamped = json.loads(artifact.read_text(encoding="utf-8"))["meta"]["data"]["grid_identity"]
     assert "rules" in stamped["config"]
 
