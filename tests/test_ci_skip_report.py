@@ -1128,7 +1128,7 @@ def test_main_fails_loudly_when_a_junit_input_is_missing(tmp_path: Path) -> None
 # math — engine(s), fees, slippage, and the backtest runners/optimizers that
 # MUST_NOT_SKIP_PATTERNS classifies. Both ``runner.x`` and ``from runner
 # import x`` forms are matched. Deliberately out of scope, matching the
-# MUST_NOT_SKIP_PATTERNS boundary: runner.stats/strategy_ir/converters/grid/
+# MUST_NOT_SKIP_PATTERNS boundary: runner.stats/strategy_ir/grid/
 # cli/agent_*/llm_* (reporting, codegen, plumbing), shared.* (data models —
 # the math lives in runner/risk), data_tools, validation.*, signal_bots,
 # scheduler.

@@ -100,4 +100,4 @@ Begründung:
 - kompatibel mit Optuna-/Frontend-Parameter-UI
 - liefert `indicators_dict` / `drawings` im aktuellen Adapter-Contract
 
-**Für eine vollständige 1:1-Parität der Pine-Quelle wäre perspektivisch `lean` besser geeignet**, weil die Originalstrategie stark zustandsbehaftete MTF-/Order-Management-Logik enthält.
+**Eine vollständige 1:1-Parität der Pine-Quelle muss über die native Engine erreicht werden**, weil die Originalstrategie stark zustandsbehaftete MTF-/Order-Management-Logik enthält; die früher erwähnte `lean`-Alternative wurde mit #318 entfernt.

@@ -480,7 +480,7 @@ export function StrategyLabPage() {
               <textarea
                 value={rawCode}
                 onChange={(event) => setRawCode(event.target.value)}
-                placeholder="Paste Pine Script, LEAN C#, or raw strategy logic..."
+                placeholder="Paste Pine Script or raw strategy logic..."
                 spellCheck={false}
                 style={{
                   minHeight: "560px",
