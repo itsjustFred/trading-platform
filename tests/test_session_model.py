@@ -79,6 +79,26 @@ class TestExplicitSessionWindow:
         with pytest.raises(ValueError, match=message):
             auto_download._explicit_session_window(session, start, end)
 
+    def test_mapping_alias_precedence_differs_between_the_two_policies(self) -> None:
+        # The two tools historically resolved mapping aliases in different
+        # orders; the shared module keeps both so one config cannot silently
+        # mean different windows to the validator and the downloader.
+        start_aliases = {"open": "10:00", "session_start": "09:30", "end": "16:00"}
+        end_aliases = {"start": "09:30", "close": "15:00", "session_end": "17:00"}
+
+        # validate: start > open > session_start, end > close > session_end.
+        assert validate._session_window(start_aliases) == (600, 960)
+        assert validate._session_window(end_aliases) == (570, 900)
+        # auto_download: start > session_start > open, end > session_end > close.
+        assert auto_download._explicit_session_window(start_aliases, None, None) == (
+            570,
+            960,
+        )
+        assert auto_download._explicit_session_window(end_aliases, None, None) == (
+            570,
+            1020,
+        )
+
     def test_validate_distinguishes_absent_malformed_and_valid_windows(self) -> None:
         assert validate._session_window(None) is None
         assert validate._session_window("") is None
