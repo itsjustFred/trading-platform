@@ -1330,3 +1330,47 @@ def test_replay_credits_end_of_bar_exits_after_same_stamp_entries():
     # By 09:00 every loss is credited and every position released.
     assert by_symbol["EEE"]["equity_at_entry"] == 95_500.0
     assert by_symbol["EEE"]["open_positions"] == 0
+
+
+def test_replay_credits_a_same_stamp_round_trip_and_releases_its_exposure():
+    # #659: a trade whose entry and last exit share one stamp (a fill-bar
+    # stop) used to be released before it was booked - its loss never
+    # reached shared equity and its notional stayed open for the rest of
+    # the run.
+    from runner.engines._shared import replay_shared_equity
+
+    t = "2024-01-01T01:00:00+00:00"
+    trades = [
+        _fixed_trade(1, "AAA", t, t, -10_000.0, "stop_loss"),
+        _fixed_trade(
+            2, "BBB", "2024-01-01T05:00:00+00:00", "2024-01-01T06:00:00+00:00", 0.0, "signal"
+        ),
+    ]
+    replayed, _, _ = replay_shared_equity(trades, 100_000.0)
+    by_symbol = {trade.symbol: trade.meta["portfolio"] for trade in replayed}
+    assert by_symbol["BBB"]["equity_at_entry"] == 90_000.0
+    assert by_symbol["BBB"]["open_positions"] == 0
+    assert by_symbol["BBB"]["open_notional_usd"] == 0.0
+
+
+@pytest.mark.parametrize("round_trip_id", [1, 3])
+def test_replay_same_stamp_entries_size_before_a_same_stamp_round_trip(round_trip_id):
+    # #659: every entry at stamp T filled at T's open, before a round trip
+    # that opened and closed during T could realize anything - so they all
+    # size from the pre-round-trip equity, whatever their id order.
+    from runner.engines._shared import replay_shared_equity
+
+    t = "2024-01-01T01:00:00+00:00"
+    other_id = 2 if round_trip_id == 1 else 1
+    trades = [
+        _fixed_trade(round_trip_id, "AAA", t, t, -10_000.0, "stop_loss"),
+        _fixed_trade(other_id, "CCC", t, "2024-01-01T03:00:00+00:00", 0.0, "signal"),
+        _fixed_trade(
+            4, "BBB", "2024-01-01T05:00:00+00:00", "2024-01-01T06:00:00+00:00", 0.0, "signal"
+        ),
+    ]
+    replayed, _, _ = replay_shared_equity(trades, 100_000.0)
+    by_symbol = {trade.symbol: trade.meta["portfolio"] for trade in replayed}
+    assert by_symbol["CCC"]["equity_at_entry"] == 100_000.0
+    assert by_symbol["BBB"]["equity_at_entry"] == 90_000.0
+    assert by_symbol["BBB"]["open_positions"] == 0
