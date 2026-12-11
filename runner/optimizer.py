@@ -49,6 +49,7 @@ from shared.atomic_io import write_text_atomically
 from shared.backtest_store import BACKTESTS_DIR
 from shared.constants import DATA_DIR, OPTIMIZATIONS_DIR, normalize_timeframe
 from shared.models import LEGACY_SIGNAL_EXIT_FILL, BacktestResult, resolve_defined_stat
+from shared.paths import safe_path_segment
 from shared.strategy_registry import find_strategy_entry
 
 logger = logging.getLogger(__name__)
@@ -384,6 +385,19 @@ class OptimizationConfig(BaseModel):
         if not cleaned:
             raise ValueError("Value must not be empty")
         return cleaned
+
+    @field_validator("base_backtest_id")
+    @classmethod
+    def _require_safe_backtest_id_segment(cls, value: str) -> str:
+        # The id is interpolated into the optimization output filename, so it
+        # must be a single safe path segment — the same check
+        # ``_load_base_backtest`` applies for non-API callers.
+        if not safe_path_segment(value):
+            raise ValueError(
+                "base_backtest_id must be a single path segment of "
+                "[A-Za-z0-9._-] (no separators or traversal)"
+            )
+        return value
 
     @field_validator("target_metric")
     @classmethod
@@ -2043,10 +2057,20 @@ def _build_diagnostics_payload(
 
 
 def _load_base_backtest(backtest_id: str) -> BacktestResult:
+    # The id is interpolated into the optimization output filename, so refuse
+    # anything that is not a single safe path segment BEFORE any lookup — the
+    # DB row is a primary-key lookup with no charset check of its own, and the
+    # store's artifact_path applies this same check.
+    if not safe_path_segment(backtest_id):
+        raise FileNotFoundError(
+            f"Base backtest id {backtest_id!r} is not a valid artifact id "
+            "(expected a single segment of [A-Za-z0-9._-])"
+        )
     # DB first (#655): CLI/viewer-named artifacts ({strategy}_{ts}.trades.json)
     # are not reachable by meta.id through artifact_path, but their SQLite row
     # is keyed on meta.id. A row that exists but fails to load raises — the
-    # artifact is never substituted for a corrupt row.
+    # artifact is never substituted for a corrupt row. A DB error also fails
+    # closed on purpose: do not turn it into a silent artifact fallback.
     loaded = backtest_store.load_backtest_result(backtest_id)
     if loaded is not None:
         return loaded
@@ -2055,17 +2079,13 @@ def _load_base_backtest(backtest_id: str) -> BacktestResult:
     loaded = backtest_store.load(backtest_id, backtests_dir=BACKTESTS_DIR)
     if loaded is None:
         resolved = backtest_store.artifact_path(backtest_id, backtests_dir=BACKTESTS_DIR)
-        if resolved is None:
-            # No candidate exists: the id is outside the segment charset, so it
-            # was never loadable even before the store confined these reads.
-            # Say that rather than reporting a missing file, because the fix
-            # is at the boundary that accepted the id (the CLI's --result-id),
-            # not in the corpus.
-            raise FileNotFoundError(
-                f"Base backtest id {backtest_id!r} is not a valid artifact id "
-                "(expected a single segment of [A-Za-z0-9._-])"
-            )
-        raise FileNotFoundError(f"Base backtest {backtest_id!r} not found (looked at {resolved})")
+        looked = f" at {resolved}" if resolved is not None else ""
+        raise FileNotFoundError(
+            f"Base backtest {backtest_id!r} not found: no SQLite row for this "
+            f"id and no artifact{looked}. A CLI-named {{strategy}}_{{ts}}"
+            ".trades.json artifact without a row is only found after the "
+            "startup migrate_json_to_sqlite back-fill (#665)."
+        )
     return loaded
 
 
