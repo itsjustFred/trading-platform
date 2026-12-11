@@ -137,6 +137,10 @@ MUST_NOT_SKIP_PATTERNS: tuple[re.Pattern[str], ...] = tuple(
         r"^tests\.test_viewer_live_stats_module",
         r"^tests\.test_market_data_stream",
         r"^tests\.test_shutdown_budget",
+        # StockKit Discord-bot deployment routing (live_runner.stockkit_routing)
+        # — kept with the live signal path; the removed StockKit importer tests
+        # are gone with it.
+        r"^tests\.test_stockkit_rout",
         # Live signal-level resolution shared by the broker adapters
         # (risk.signal_levels / risk.live).
         r"^tests\.test_signal_levels",
@@ -157,12 +161,10 @@ MUST_NOT_SKIP_PATTERNS: tuple[re.Pattern[str], ...] = tuple(
         r"^tests\.test_risk",
         r"^tests\.validation\.test_.*risk",
         r"^tests\.test_risk_parity",
-        # Backtest engines (native, pynecore, lean, signal replay) and their
-        # contract/parity/sizing semantics.
+        # Backtest engines (native) and their contract/parity/sizing
+        # semantics.
         r"^tests\.test_engine",
         r"^tests\.test_native_",
-        r"^tests\.test_pynecore",
-        r"^tests\.test_lean_adapter",
         r"^tests\.test_trade_engine",
         r"^tests\.test_direction_strictness",
         r"^tests\.test_adapter_curve",
@@ -182,13 +184,11 @@ MUST_NOT_SKIP_PATTERNS: tuple[re.Pattern[str], ...] = tuple(
         r"^tests\.test_execution_timing",
         r"^tests\.test_fill_dedupe",
         r"^tests\.test_trailing_modes",
-        r"^tests\.test_signal_replay_adapter",
-        r"^tests\.test_stockkit",
-        # The N01 notional-cap default across live sizing, the backtest
-        # engines, signal replay and the optimizer.
+        # The N01 notional-cap default across live sizing, the native
+        # engine and the optimizer.
         r"^tests\.test_notional_cap_default",
-        # The #601 non-finite/bool coercion refusals across risk, both
-        # engines and the live runner — a silent skip would hide the
+        # The #601 non-finite/bool coercion refusals across risk, the
+        # engine and the live runner — a silent skip would hide the
         # money-path guards this module exists to pin.
         r"^tests\.test_nonfinite_coercions",
         # Backtest runners/reporting and portfolio-level money metrics.

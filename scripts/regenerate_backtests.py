@@ -616,7 +616,7 @@ def plan_regeneration(
             plan.skipped.append(f"{strategy_path.name}: could not determine date range ({exc})")
             continue
 
-        engine_name = "pynecore" if strategy_path.stem.startswith("pynecore_") else "native"
+        engine_name = "native"
         plan.entries.append(
             {
                 "strategy": strategy_path.stem,
@@ -657,8 +657,8 @@ def _engine_declares_sizing(engine_name: str, parameters: dict[str, Any]) -> boo
     positive ``fixed_risk_amount`` counts — ``0.0``/absent is the documented
     "off" idiom. ``risk_per_trade_pct`` inside ``parameters`` is intentionally
     ignored by the engine (strategy parameters must not rewrite engine risk
-    policy), and the frozen engines size solely from
-    ``config.risk_per_trade_pct``, so neither declares sizing here.
+    policy); any non-native engine name sizes solely from
+    ``config.risk_per_trade_pct``, so it declares no sizing here.
     """
     if engine_name != "native":
         return False
@@ -766,8 +766,7 @@ def _run_strategy(
     try:
         # Shared request->config builder (#556): ``signal_exit_fill`` stays
         # unset so the builder declares the engine's fill — next_open on
-        # native, the legacy close fill the frozen engines (pynecore here)
-        # simulate and refuse to deviate from, so meta stays truthful.
+        # native — so meta stays truthful.
         config = build_backtest_config(
             EngineRunRequest(
                 engine_name=engine_name,

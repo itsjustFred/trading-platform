@@ -29,7 +29,6 @@ from starlette.middleware.gzip import GZipMiddleware
 
 PROJECT_ROOT = Path(__file__).resolve().parent.parent
 load_dotenv(PROJECT_ROOT / ".env")
-os.environ.setdefault("PYNE_SAVE_SCRIPT_TOML", "0")
 from shared.constants import (
     DATA_DIR as RESOLVED_DATA_DIR,
 )

@@ -24,7 +24,7 @@ from typing import Any, Mapping
 
 from runner.engines.base import BacktestConfig, EngineAdapter
 from runner.engines.contract import (
-    default_signal_exit_fill_for_engine,
+    SIGNAL_EXIT_FILL_NEXT_OPEN,
     normalize_signal_exit_fill,
 )
 from runner.engines.registry import get_engine
@@ -39,9 +39,9 @@ class EngineRunRequest:
     (``"main_timeframe"``) so callers that historically omitted the field —
     ``runner.grid_tester`` and ``runner.backtest_matrix`` — keep their exact
     semantics when they adopt the builder. ``signal_exit_fill=None`` means
-    "the engine's declared default" (``next_open`` on native, the legacy
-    ``close`` on the frozen engines), resolved against the *adapter's* name
-    exactly like the inline call sites did.
+    "the engine's declared default" — ``next_open``, the native engine's —
+    and is refused for any other adapter (#318: native is the only engine;
+    a new adapter must declare its own fill instead of inheriting it).
     """
 
     engine_name: str = "native"
@@ -81,15 +81,15 @@ def build_backtest_config(
 
     ``engine`` may be supplied when the caller already resolved it (the grid
     and walk-forward runners hold the adapter); otherwise it is looked up by
-    ``request.engine_name`` — which is also what decides the
-    ``signal_exit_fill`` default.
+    ``request.engine_name``.
     """
     if engine is None:
         engine = get_engine(request.engine_name)
-    # The fill default keys off the engine's declared name; test doubles and
-    # exotic adapters may not expose ``.name``, so fall back to the requested
-    # engine name — the same ``getattr(engine, "name", "")`` tolerance the
-    # grid/matrix cell runners had inline.
+    # The adapter's declared name labels the run in refusals and persisted
+    # meta; test doubles and exotic adapters may not expose ``.name``, so
+    # fall back to the requested engine name — the same
+    # ``getattr(engine, "name", "")`` tolerance the grid/matrix cell runners
+    # had inline.
     engine_label = str(getattr(engine, "name", "") or request.engine_name or "")
     rules = (
         BacktestRuleSet.model_validate(request.rules)
@@ -125,7 +125,18 @@ def build_backtest_config(
                 "declared rules would be silently ignored"
             )
     if request.signal_exit_fill is None:
-        signal_exit_fill = default_signal_exit_fill_for_engine(engine_label)
+        if engine_label != "native":
+            # #318/pre-mortem: the per-engine resolver is gone; ``next_open``
+            # is the native engine's declared default, not a portable one. A
+            # future adapter must declare its own fill at the call site —
+            # silently inheriting ``next_open`` would persist fill meta for
+            # fills the adapter never simulated.
+            raise ValueError(
+                f"engine {engine_label!r} must declare signal_exit_fill "
+                "explicitly — 'next_open' is the native engine's default, "
+                "not a portable one"
+            )
+        signal_exit_fill = SIGNAL_EXIT_FILL_NEXT_OPEN
     else:
         # Only ``None`` means "the engine's declared default": a blank or
         # non-string value must fail loudly (the optimizer's snapshot guard

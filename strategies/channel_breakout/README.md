@@ -55,4 +55,4 @@ Keine Partial Exits implementiert (Original hat keine).
 - Empfohlenes `--risk-pct`: 0.01 (1 % pro Trade)
 
 ## Framework-Empfehlung
-vectorbt — Channel-, EMA- und ATR-Berechnung ist voll vektorisierbar und benoetigt keine Pine- oder LEAN-spezifische Laufzeit. Shorts laufen ueber das `direction`-Signal des Adapters.
+native — Channel-, EMA- und ATR-Berechnung laufen in der nativen Engine; die frueher empfohlenen Frameworks `vectorbt` und LEAN wurden mit #318 entfernt. Shorts laufen ueber das `direction`-Signal des Adapters.

@@ -668,10 +668,9 @@ class RiskEngine:
         # #150 fail closed: an unknown or removed mode, a malformed config, or
         # a mode the engine cannot execute raises — the
         # old warned no-op traded signals without the trailing they requested.
-        # Executing paths must gate their own supported set BEFORE calling this
-        # (replay: shared.trailing.REPLAY_SUPPORTED_TRAILING_MODES) so the
-        # signal is refused instead of traded untrailed; this check is the
-        # engine's own last line of defence.
+        # Executing paths must gate their own supported set BEFORE calling
+        # this so the signal is refused instead of traded untrailed; this
+        # check is the engine's own last line of defence.
         mode = validate_trailing_sl_config(
             signal.metadata.get("trailing_sl_config"),
             supported=RISK_ENGINE_SUPPORTED_TRAILING_MODES,

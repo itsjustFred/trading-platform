@@ -149,9 +149,9 @@ def test_matrix_rejects_declared_slippage_before_any_cell_runs(
         "{'name': 'native_alpha', 'engine': 'native'}",
     )
     _write_strategy_with_meta(
-        strategies_dir / "frozen_beta",
-        "frozen_beta",
-        "{'name': 'frozen_beta', 'engine': 'pynecore'}",
+        strategies_dir / "legacy_beta",
+        "legacy_beta",
+        "{'name': 'legacy_beta', 'engine': 'legacy_engine'}",
     )
     calls = []
 
@@ -171,7 +171,7 @@ def test_matrix_rejects_declared_slippage_before_any_cell_runs(
 
     with pytest.raises(ValueError, match="does not model slippage"):
         run_backtest_matrix(
-            strategy_identifiers=["native_alpha", "frozen_beta"],
+            strategy_identifiers=["native_alpha", "legacy_beta"],
             strategies_dir=strategies_dir,
             symbols=["XAUUSD"],
             timeframes=["1h"],

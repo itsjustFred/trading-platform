@@ -28,6 +28,7 @@ from typing import Any
 import pandas as pd
 import pytest
 
+import shared.backtest_store
 from runner.cli import cmd_run
 from runner.engines.registry import get_engine
 from runner.fees import ZeroFeeModel
@@ -40,7 +41,6 @@ from runner.job import (
 )
 from runner.run_request import EngineRunRequest, build_backtest_config
 from shared import ohlcv_store
-import shared.backtest_store
 from shared.models import BacktestResult, IndicatorSeries
 from shared.strategy_registry import DEFAULT_STRATEGIES_DIR
 from tests.helpers import deterministic_ohlcv_frame, two_sided_ohlcv_frame
@@ -518,8 +518,7 @@ def test_manifest_rules_out_ask_side(store):
 @pytest.mark.parametrize(
     "overrides",
     [
-        {"engine": "lean"},
-        {"engine": "pynecore"},
+        {"engine": "legacy_engine"},
         {"symbols": ["PARITY", "OTHER"]},
         {"symbols": []},
         {"start": ""},

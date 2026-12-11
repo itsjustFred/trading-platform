@@ -55,8 +55,8 @@ from runner.job import (
     load_spec,
     run_job,
 )
-from shared import ohlcv_store
 from shared import backtest_store as _backtest_store
+from shared import ohlcv_store
 from shared.backtest_store import BACKTESTS_DIR
 from shared.constants import DATA_DIR
 from shared.logging import get_logger
@@ -368,7 +368,7 @@ def viewer_job_spec(
         return None
 
     # engine: only the platform's native engine maps onto spec engine
-    # "platform"; lean/pynecore are frozen and stay on the legacy command.
+    # "platform"; anything else stays on the legacy command.
     if str(request.engine or "").strip().casefold() != "native":
         return _decline(f"engine {request.engine!r} is not native")
     # data_source: ``runner.cli run`` has no --data-source flag (the viewer's

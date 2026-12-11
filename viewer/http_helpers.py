@@ -5,9 +5,9 @@ as a pure move — no behaviour change. Consumer modules resolve these names
 through ``_vh.<name>`` attribute access so monkeypatching keeps propagating
 exactly as it did when everything lived in ``viewer.main``.
 
-Import-order caveat: the ``PYNE_SAVE_SCRIPT_TOML``/``DATA_DIR``/``LOG_DIR``
-environment bootstrap lives in ``viewer/main.py`` and runs only when that
-module is imported first. Importing this module (or a router) standalone —
+Import-order caveat: the ``DATA_DIR``/``LOG_DIR`` environment bootstrap lives
+in ``viewer/main.py`` and runs only when that module is imported first.
+Importing this module (or a router) standalone —
 e.g. from a test or a future CLI — skips that bootstrap; production enters via
 ``viewer.main:app``.
 """

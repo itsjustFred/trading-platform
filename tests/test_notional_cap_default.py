@@ -11,11 +11,8 @@ every path:
   the leverage-only bound the engine applied before N01 (restored): 1.0x
   equity when leverage is unset/1, up to ``max_leverage``x when set.
   An explicit ``max_position_exposure_pct`` always wins.
-- **Signal replay / portfolio backtests:** unset ``max_notional_per_trade``
-  means the same leverage bound — ``effective_max_leverage`` (1.0 when the
-  declared ``max_leverage`` is unset/unknown).
-- **vectorbt / pynecore (frozen, removed by #490):** unset resolves to 1.0
-  for every asset class via ``resolve_max_position_exposure_pct``.
+- **Live sizing resolver:** ``effective_max_notional_per_trade`` bounds an
+  explicit ceiling by the broker's max leverage, failing closed to 1x.
 
 ``RiskConfig.max_notional_per_trade`` is ``None`` when unset; each path
 resolves it. The pre-submit notional cap
@@ -39,9 +36,7 @@ from runner.engine_pkg.trading_engine import (
     BACKTEST_MAX_NOTIONAL_PER_TRADE,
     TradeEngine,
 )
-from runner.engines._shared import resolve_max_position_exposure_pct
 from runner.engines.base import BacktestConfig
-from runner.engines.signal_replay_adapter import SignalReplayAdapter
 from shared.models import (
     BacktestMeta,
     BacktestResult,
@@ -49,10 +44,6 @@ from shared.models import (
     LiveSignal,
 )
 from tests.builders import make_live_signal
-from tests.test_signal_replay_adapter import (
-    _one_bar_frame,
-    _tight_stop_replay_signal,
-)
 
 
 def _deployment(**settings: object) -> LiveDeploymentConfig:
@@ -299,129 +290,6 @@ def test_native_backtest_cap_above_leverage_is_bounded() -> None:
     assert _native_size(_engine(max_position_exposure_pct=3.0)) == pytest.approx(
         1_000.0
     )
-
-
-# ─── vectorbt / pynecore family (shared resolver; optimizer runs vectorbt) ──
-
-
-def test_shared_resolver_default_notional_is_100pct_for_every_asset_class() -> None:
-    for asset_class in ("equity", "equities", "stock", "forex", "crypto", "unknown", ""):
-        assert resolve_max_position_exposure_pct(None, asset_class) == 1.0, asset_class
-
-
-def test_shared_resolver_explicit_values_pass_through() -> None:
-    assert resolve_max_position_exposure_pct(0.5, "forex") == 0.5
-    assert resolve_max_position_exposure_pct(3.0, "forex") == 3.0
-
-
-# ─── Signal-replay portfolio backtests ───────────────────────────────────────
-
-
-def _run_unset_replay(*, max_leverage: float | None):
-    adapter = SignalReplayAdapter(
-        max_leverage=max_leverage,
-        initial_capital=100_000.0,
-        default_timeframe="1m",
-        fee_params={"fees": "zero"},
-        slippage_params={"slippage": "none"},
-    )
-    return adapter.run(
-        signals=[_tight_stop_replay_signal()],
-        ohlcv_by_symbol={"AAPL": _one_bar_frame()},
-        timeframe="1m",
-        backtest_start="2026-01-01",
-        backtest_end="2026-01-01",
-    )
-
-
-def test_signal_replay_unset_is_bounded_by_leverage() -> None:
-    """Unset ``max_notional_per_trade`` in replay means the leverage bound:
-    the tight-stop signal wants ~10x equity notional, so the sized quantity
-    shows the effective ceiling — ``max_leverage``x equity when declared,
-    1.0x when unknown (fail-closed)."""
-    adapter = SignalReplayAdapter()
-    assert adapter.risk_config.max_notional_per_trade is None
-
-    bounded = _run_unset_replay(max_leverage=3.0)
-    # ceiling = 3.0 -> qty = 3 * 100_000 / 100.5 (fill at bar-1 open).
-    assert bounded.trades[0].quantity == pytest.approx(300_000.0 / 100.5, rel=0.01)
-    assert bounded.meta.max_leverage == 3.0
-    assert bounded.meta.parameters["effective_max_notional_per_trade"] == pytest.approx(3.0)
-
-    unknown = _run_unset_replay(max_leverage=None)
-    # Undeclared leverage fails closed to 1x — and stays recorded as unset
-    # (None), not silently rewritten to 1.0.
-    assert unknown.trades[0].quantity == pytest.approx(100_000.0 / 100.5, rel=0.01)
-    assert unknown.meta.max_leverage is None
-    assert unknown.meta.parameters["effective_max_notional_per_trade"] == pytest.approx(1.0)
-
-
-def test_signal_replay_explicit_notional_cap_wins() -> None:
-    """An explicit ``max_notional_per_trade`` always wins over the leverage
-    bound: 0.5 caps below the 3x leverage ceiling."""
-    adapter = SignalReplayAdapter(
-        risk_config=RiskConfig(max_notional_per_trade=0.5),
-        max_leverage=3.0,
-        initial_capital=100_000.0,
-        default_timeframe="1m",
-        fee_params={"fees": "zero"},
-        slippage_params={"slippage": "none"},
-    )
-    result = adapter.run(
-        signals=[_tight_stop_replay_signal()],
-        ohlcv_by_symbol={"AAPL": _one_bar_frame()},
-        timeframe="1m",
-        backtest_start="2026-01-01",
-        backtest_end="2026-01-01",
-    )
-    assert result.trades[0].quantity == pytest.approx(50_000.0 / 100.5, rel=0.01)
-
-
-def test_run_signals_api_default_notional_is_unset(viewer_client, monkeypatch) -> None:
-    """``POST /api/backtests/run-signals`` without ``max_notional_per_trade``
-    leaves the cap unset — replay resolves it to the leverage bound."""
-    import viewer.main as viewer_app_module
-    from tests.test_viewer_features import (
-        _leverage_replay_payload,
-        _stub_signal_replay_pipeline,
-        _wait_for_viewer_task,
-    )
-
-    adapter_init_kwargs: dict[str, object] = {}
-    _stub_signal_replay_pipeline(viewer_app_module, monkeypatch, adapter_init_kwargs)
-
-    response = viewer_client.post(
-        "/api/backtests/run-signals", json=_leverage_replay_payload()
-    )
-    assert response.status_code == 202
-    task = _wait_for_viewer_task(viewer_app_module, response.json()["task_id"])
-    assert task["status"] == "completed"
-    assert adapter_init_kwargs["risk_config"].max_notional_per_trade is None  # type: ignore[union-attr]
-
-
-def test_run_signals_api_explicit_notional_reaches_risk_config(
-    viewer_client, monkeypatch
-) -> None:
-    """``max_notional_per_trade: 0.5`` on the request reaches the adapter's
-    ``RiskConfig`` — the request path, not just construction."""
-    import viewer.main as viewer_app_module
-    from tests.test_viewer_features import (
-        _leverage_replay_payload,
-        _stub_signal_replay_pipeline,
-        _wait_for_viewer_task,
-    )
-
-    adapter_init_kwargs: dict[str, object] = {}
-    _stub_signal_replay_pipeline(viewer_app_module, monkeypatch, adapter_init_kwargs)
-
-    response = viewer_client.post(
-        "/api/backtests/run-signals",
-        json=_leverage_replay_payload(max_notional_per_trade=0.5),
-    )
-    assert response.status_code == 202
-    task = _wait_for_viewer_task(viewer_app_module, response.json()["task_id"])
-    assert task["status"] == "completed"
-    assert adapter_init_kwargs["risk_config"].max_notional_per_trade == 0.5  # type: ignore[union-attr]
 
 
 # ─── Optimization runs ───────────────────────────────────────────────────────

@@ -23,7 +23,6 @@ from pathlib import Path
 import pytest
 from pydantic import ValidationError
 
-from runner.engines._shared import resolve_max_position_exposure_pct
 from runner.engines.base import BacktestConfig
 from tests.builders import make_backtest_config
 from tests.helpers import with_zero_fees
@@ -86,27 +85,6 @@ class TestBacktestConfigField:
         assert isinstance(BacktestConfig.max_position_pct, property)
         assert "max_position_exposure_pct" in BacktestConfig.model_fields
         assert "max_position_pct" not in BacktestConfig.model_fields
-
-
-# ─── Shared sizing-cap helper ──────────────────────────────────────────────
-
-
-class TestResolveHelperRename:
-    def test_new_helper_name_is_canonical(self):
-        assert resolve_max_position_exposure_pct(None, "unknown") == 1.0
-        assert resolve_max_position_exposure_pct(None, "equities") == 1.0
-        assert resolve_max_position_exposure_pct(0.3, "equities") == 0.3
-
-    def test_every_equity_spelling_sizes_at_full_exposure(self):
-        """The exposure cap must recognise the same spellings slippage does.
-
-        ``"stock"`` is a canonical manifest spelling
-        (``shared.venue_calendar.US_EQUITY_ASSET_CLASSES``); missing it here
-        silently sized equity positions at the 20% non-equity cap — a 5x
-        undersize on the money path.
-        """
-        for spelling in ("equity", "equities", "stock", "stocks", "etf", "etfs"):
-            assert resolve_max_position_exposure_pct(None, spelling) == 1.0, spelling
 
 
 # ─── CLI flag alias ─────────────────────────────────────────────────────────

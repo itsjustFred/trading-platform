@@ -172,8 +172,8 @@ def _run_grid_cell(
                 trade_count=job_result.trade_count,
             )
         # Shared request->config builder (#556); ``signal_exit_fill`` stays
-        # unset so the builder declares the engine default — the legacy
-        # close fill on frozen engines, next_open on native.
+        # unset so the builder applies the engine's declared default —
+        # next_open on native, the only engine since #318.
         config = build_backtest_config(
             EngineRunRequest(
                 engine_name=str(getattr(engine, "name", "") or "native"),

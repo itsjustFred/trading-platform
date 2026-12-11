@@ -301,9 +301,6 @@ _ALLOWED: dict[str, dict[str, int]] = {
         "ewm@_wilder_rsi": 2,
         "rolling@generate_signals": 1,
     },
-    "strategies/pynecore_sma_crossover/pynecore_sma_crossover_context.py": {
-        "rolling@build_trade_context": 3,
-    },
     "strategies/qg_30min_es_breakout_strategy/qg_30min_es_breakout_strategy.py": {
         "def:_calc_adx": 1,
         "def:_wilder_rma": 1,

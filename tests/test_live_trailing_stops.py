@@ -35,8 +35,6 @@ from live_runner.trailing_stops import (
     LiveTrailingStopManager,
     adapter_live_trailing_modes,
 )
-from risk.config import RiskConfig
-from runner.engines.signal_replay_adapter import ReplaySignal, SignalReplayAdapter
 from shared.models import LiveDeploymentConfig, LiveExecution, LiveSignal
 from shared.trailing import LIVE_SUPPORTED_TRAILING_MODES_BY_BROKER
 from tests.test_alpaca_adapter import (
@@ -283,59 +281,6 @@ def test_percent_trailing_moves_the_broker_side_stop(live: _Live, surfaced) -> N
     assert [order.id for order in live.client.orders] == ["stop-1++", "tp-1"]
     assert live.client.cancelled == []
     assert surfaced == []
-
-
-def test_live_trail_matches_the_replay_adapter_on_the_same_price_series(live: _Live) -> None:
-    closes = [100.0, 100.6, 103.0, 104.4, 104.1, 103.9]
-    # Replay: the same closes, then a bar that falls through the trailed stop,
-    # so the replay exit price *is* the stop the replay trailed to.
-    frame = _bars([*closes, 90.0])
-    frame.loc[len(closes), ["open", "high"]] = [103.9, 103.9]
-    frame["volume"] = 1000
-    replay = SignalReplayAdapter(
-        fee_params={"fees": "zero"},
-        slippage_params={"slippage": "none"},
-        risk_config=RiskConfig(
-            max_risk_per_trade=0.01,
-            max_total_exposure=0.05,
-            max_positions=5,
-            default_sl_atr_multiplier=2.0,
-        ),
-        initial_capital=100000.0,
-        default_timeframe="1m",
-    ).run(
-        signals=[
-            ReplaySignal.from_payload(
-                {
-                    "timestamp": T0.isoformat(),
-                    "symbol": "AAPL",
-                    "action": "buy",
-                    "entry_price": 100.0,
-                    "stop_loss": 98.0,
-                    "take_profit": 140.0,
-                    "timeframe": "1m",
-                    "metadata": {"trailing_sl_config": {"mode": "percent", "percent": 0.01}},
-                },
-                default_timeframe="1m",
-            )
-        ],
-        ohlcv_by_symbol={"AAPL": frame},
-        timeframe="1m",
-        backtest_start="2026-01-05",
-        backtest_end="2026-01-05",
-    )
-    assert len(replay.trades) == 1
-    assert replay.trades[0].exit_reason == "trailing_stop"
-    replay_stop = float(replay.trades[0].meta["final_stop_loss"])
-
-    live.feed(LiveTrailingStopManager(), closes)
-
-    (live_stop,) = live.client.stop_prices()
-    # Same arithmetic; the broker stop is the replay stop rounded down to the
-    # cent (never tighter), so it is at most one tick below.
-    assert replay_stop == pytest.approx(104.4 * 0.99)
-    assert live_stop == 103.35
-    assert 0.0 <= replay_stop - live_stop < 0.01
 
 
 def test_stop_never_moves_backwards(live: _Live, surfaced) -> None:

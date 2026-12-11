@@ -1245,9 +1245,8 @@ class TestAssetClassNormalization:
         self, tmp_path: Path
     ) -> None:
         """A "Forex"/"Equity" manifest value must reach consumers lowercase:
-        ``resolve_max_position_exposure_pct`` compares asset classes without
-        lowercasing, so a leaked "Equity" would size like an unknown class."""
-        from runner.engines._shared import resolve_max_position_exposure_pct
+        ``resolve_slippage_model`` compares asset classes without
+        lowercasing, so a leaked "Equity" would price like an unknown class."""
         from runner.slippage import resolve_slippage_model
 
         ohlcv_store.write_manifest(
@@ -1269,12 +1268,12 @@ class TestAssetClassNormalization:
         assert forex is not None and equity is not None
         assert forex.asset_class == "forex"
         assert equity.asset_class == "equity"
-        assert resolve_max_position_exposure_pct(
-            None, equity.asset_class
-        ) == resolve_max_position_exposure_pct(None, "equity")
         assert resolve_slippage_model(
             {}, asset_class=forex.asset_class
         ).describe() == resolve_slippage_model({}, asset_class="forex").describe()
+        assert resolve_slippage_model(
+            {}, asset_class=equity.asset_class
+        ).describe() == resolve_slippage_model({}, asset_class="equity").describe()
 
 
 class TestSharedManifestPayload:

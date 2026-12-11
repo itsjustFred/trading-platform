@@ -1,50 +1,32 @@
-# Cross-Engine Backtest Contract
+# Backtest Contract (native engine)
 
-> **Engine status (#484, 2026-11-29).** Per
+> **Engine status (#318, 2026-12-11).** Per
 > `docs/adr/0002-native-single-strategy-engine.md`, `native` is the single
-> strategy engine: every backtest path — single runs, grid / walk-forward /
-> matrix optimization, portfolio, the API and the viewer — runs on it, and
-> the `vectorbt` adapter has been removed. `pynecore` and the LEAN *run*
-> path remain frozen (bug fixes only, no new features); LEAN becomes
-> import-only. This contract covers native + signal replay (which serves
-> recorded live/external signals, not strategy backtests) plus the frozen
-> engines where they still exist. Selecting a frozen engine emits a
-> `DeprecationWarning`.
+> backtest engine: every backtest path — single runs, grid / walk-forward /
+> matrix optimization, portfolio, the API and the viewer — runs on it.
+> The `vectorbt`, `pynecore`, `lean` and `signal_replay` adapters and the
+> LEAN/StockKit result converters have all been removed; stored artifacts
+> carrying those engine names remain readable but nothing can select or run
+> them. This contract describes the native engine's semantics. It was
+> previously the cross-engine contract; engine-comparison sections were
+> dropped with the engines they compared.
 
-Status: contract for the backtest engine adapters (`runner/engines/`), shared
+Status: contract for the native backtest engine (`runner/engines/`), shared
 primitives in `runner/engines/contract.py`, conformance tests in
-`tests/test_engine_contract.py`; the 2026-11-13 fill semantics are pinned per
-engine in `tests/test_realistic_fills.py`. The versioned job spec and the
-`run_job` entry point that selects these adapters sit one level above this
-contract — see `docs/backtest_job_spec.md`.
-
-Every engine adapter — `NativeAdapter` (+ `TradeEngine`),
-`PyneCoreAdapter`, `SignalReplayAdapter`, `LeanAdapter` — must satisfy the
-facets below. The conformance suite pins them on a deterministic bundled
-fixture, so a divergence shows up as a failing test, not as a silent parity
-drift between engines.
-
-### Removed engines
-
-`VectorbtAdapter` was removed in #484: `native` is now the only strategy
-backtest engine, so every backtest path produces native fills (including
-ask-side fills on two-sided data, #483). Mentions of "vectorbt" below are
-historical: they document semantics of stored `engine="vectorbt"` artifacts
-that remain readable, and divergences that explain why consumers must still
-accept the key spellings and curve shapes those artifacts carry. No code
-path can select or run the vectorbt engine anymore.
+`tests/test_engine_contract.py`; the 2026-11-13 fill semantics are pinned in
+`tests/test_realistic_fills.py`. The versioned job spec and the `run_job`
+entry point that selects the engine sit one level above this contract — see
+`docs/backtest_job_spec.md`.
 
 Decision Records referenced below are from Cleanup 16-A (2026-08-31) and the
 parent Cleanup 16 record.
 
-> **Owner decision 2026-11-13 (realism / parity with MT5 and live brokers)
-> supersedes two earlier fill rules.** (A) A stop-loss/take-profit fills at the
-> *level* only when the bar touches it intrabar; a bar that **opens beyond** the
-> level (a gap) fills at the bar's **open**. (B) A signal exit fills at the
-> **next bar's open**, like an entry — not at the signal bar's close
-> (D4 / A-M1 "Fill-zum-Trigger-Close" is superseded). Wherever the old text
-> below is marked *superseded*, this decision wins. See §1 (Protective exits,
-> Signal exits) and §5.
+> **Owner decision 2026-11-13 (realism / parity with MT5 and live brokers).**
+> (A) A stop-loss/take-profit fills at the *level* only when the bar touches
+> it intrabar; a bar that **opens beyond** the level (a gap) fills at the
+> bar's **open**. (B) A signal exit fills at the **next bar's open**, like an
+> entry — not at the signal bar's close (D4 / A-M1 "Fill-zum-Trigger-Close"
+> is superseded). See §1 (Protective exits, Signal exits) and §2.
 
 ## 1. Fills
 
@@ -52,34 +34,24 @@ parent Cleanup 16 record.
 
 - **Convention: next-bar-open.** A signal produced on bar *N* executes on bar
   *N+1*, filling at bar *N+1*'s **open**.
-- Native: orders created on the signal bar are filled by
-  `_fill_pending_orders` only on a later bar (`i > created_index`), at
-  `bar_open`. The same creation-index guard applies to the native engine's
-  LIMIT/STOP/STOP_LIMIT pending-order branches (#288): a pending order may
-  never fill on the bar whose close produced its signal. Pending STOP orders
-  follow the 2026-11-13 gap rule: a bar that opens through the stop fills at
-  the open (`max(open, stop)` LONG / `min(open, stop)` SHORT), while an
-  intrabar touch keeps the stop price. STOP_LIMIT applies the open fill only
-  when the bar opens through the stop AND the resulting limit is marketable
-  at that open; a plain LIMIT keeps the conservative level fill (no
-  favourable-gap price improvement). A gap-through open fill is marketable,
-  so it fills at the open on the side the order trades on (#472): a LONG
-  buys the ask (the bar's `ask_open`, or `open + spread`/`spread_price_col`
-  on a one-sided frame), a SHORT sells the bid open — symmetric with
-  MARKET entries; intrabar level fills and fills at a resting limit price
-  carry no spread on top (the level is already denominated on the order's
-  side).
-  `ExecutionModelSettings.market_order_timing = "next_bar_open"` and
-  `entry_price_side = "open"` document this on every native trade
-  (`trade.meta["execution_model"]`, `trade.meta["entry_fill"]`).
-- Vectorbt: strategy output is shifted one bar by
-  `_prepare_next_open_execution_data` and entries fill at the execution bar's
-  open (`_resolve_entry_price`).
-- Signal replay (documented exception, see §5): signals from external bots
-  fill **same-bar at the signal bar's close**, because the replay works from
-  signal payloads that arrive with a bar already closed. `trade.meta`
-  records `signal_timestamp`, `fill_timestamp`, `fill_delay_seconds` and
-  `slippage_bps` so the difference stays auditable.
+- Orders created on the signal bar are filled by `_fill_pending_orders` only
+  on a later bar (`i > created_index`), at `bar_open`. The same
+  creation-index guard applies to the LIMIT/STOP/STOP_LIMIT pending-order
+  branches (#288): a pending order may never fill on the bar whose close
+  produced its signal. Pending STOP orders follow the 2026-11-13 gap rule: a
+  bar that opens through the stop fills at the open (`max(open, stop)` LONG /
+  `min(open, stop)` SHORT), while an intrabar touch keeps the stop price.
+  STOP_LIMIT applies the open fill only when the bar opens through the stop
+  AND the resulting limit is marketable at that open; a plain LIMIT keeps
+  the conservative level fill (no favourable-gap price improvement). A
+  gap-through open fill is marketable, so it fills at the open on the side
+  the order trades on (#472): a LONG buys the ask (the bar's `ask_open`, or
+  `open + spread`/`spread_price_col` on a one-sided frame), a SHORT sells
+  the bid open — symmetric with MARKET entries; intrabar level fills and
+  fills at a resting limit price carry no spread on top (the level is already
+  denominated on the order's side). `ExecutionModelSettings.market_order_timing
+  = "next_bar_open"` and `entry_price_side = "open"` document this on every
+  trade (`trade.meta["execution_model"]`, `trade.meta["entry_fill"]`).
 
 ### Pending entry orders (stop/limit entries, #525)
 
@@ -89,9 +61,8 @@ next open. The signal contract, all optional except `entries`:
 - `entry_order_type`: `"market"` (default), `"stop"` or `"limit"`,
   case-insensitive (`OrderType.STOP_LIMIT` exists engine-side but is not
   requestable from a signal). An explicit `entry_stop` level with no
-  explicit type implies `"stop"` — the vectorbt-era spelling `entry_stop`
-  maps to a stop entry at that level (maintainer decision on #511: MT5
-  parity).
+  explicit type implies `"stop"` — the `entry_stop` spelling maps to a stop
+  entry at that level (maintainer decision on #511: MT5 parity).
 - `entry_price`: the pending level for `stop`/`limit`. `entry_stop` is the
   stop-only legacy alias; `entry_price` wins when both are usable. A pending
   type without a usable level refuses loudly.
@@ -219,13 +190,12 @@ refs like any other working order.
 
 - Trigger sides: a LONG stop triggers when `low <= stop`; a LONG take-profit
   triggers when `high >= take_profit`; mirrored for SHORT — except that on
-  a two-sided frame (`ask_*` columns present) the native engine triggers
+  a two-sided frame (`ask_*` columns present) the engine triggers
   SHORT stops/TPs on the ASK range and buy-side pending orders on the ask
-  range too (#472; the removed vectorbt adapter had an `ask_ohlc`
-  opt-in). Native records this
+  range too (#472). The engine records this
   as `stop_trigger_side = "bar_low_high"` and
   `take_profit_trigger_side = "bar_high_low"`.
-- Fill price (owner decision 2026-11-13, supersedes "always the level"): the
+- Fill price (owner decision 2026-11-13): the
   protective **level ± the resolved slippage model** (#130 — with
   `slippage="none"` the level is exact; on a two-sided frame the level is
   already denominated on the exit's side — bid for LONG, ask for SHORT —
@@ -240,32 +210,22 @@ refs like any other working order.
   Shared primitives: `contract.level_gapped_at_open` /
   `contract.level_fill_price` / `contract.resolve_protective_exit`; the
   gap-first ordering (gap through the stop, then gap through the target, then
-  the stop-first range test) is implemented in native `_check_stops` and in
-  signal replay's `_check_protective_exit_bar` (#287). The frozen vectorbt
-  intrabar walk keeps level fills for protective exits (documented divergence;
-  its `exit_order_type="level"` signal exits do honour gap → open, §2). PyneCore
-  is frozen: its `_normalize_trade_exits` containment restates a
-  level-violating leg to the recorded level only — no gap→open restatement
-  (frozen engines get fail-loud guards only, ADR 0002).
+  the stop-first range test) is implemented in `_check_stops` (#287).
   SHORT exits buy the ask (#472): on a two-sided frame the level is
   ask-denominated, so the gap fill is the bar's `ask_open` — no spread is
   added on top, it is already inside the ask price. A gap fill is a market
   fill, so a SHORT target gapped through fills at the ask open, which can
   be worse than the target level — realistic. When a
-  trailing stop is active, native reports reason `trailing_stop`; otherwise
-  `stop_loss`. Native names take-profit exits after the level name (`tp`,
-  `tp1`, …); vectorbt and signal replay use `take_profit`. Consumers must
-  treat both spellings as the same event class.
+  trailing stop is active, the engine reports reason `trailing_stop`;
+  otherwise `stop_loss`. The engine names take-profit exits after the level
+  name (`tp`, `tp1`, …).
 - Level aliases: `take_profit` and `tp_price` are two spellings of the SAME
-  plain take-profit level (as `stop_loss`/`sl_price` are one stop). Both engines
-  resolve the pair once, and both use the canonical-first order
-  `risk.live.resolve_live_levels`, the validation comparison and the engine
-  resolvers use (#237): when a row carries both, `take_profit` wins and
-  `tp_price` is the fallback when it is absent, null or unusable. Native
-  resolves it inside `TradeEngine._extract_levels`; vectorbt resolves it in
-  `_find_indicator_series` (which alias series to read) and
-  `_resolve_take_profit_price` (the entry-bar value), canonical spelling first,
-  so the winner never depends on the order the strategy published them in.
+  plain take-profit level (as `stop_loss`/`sl_price` are one stop). The
+  engine resolves the pair once through the canonical-first order
+  `risk.live.resolve_live_levels` and the engine resolvers use (#237): when
+  a row carries both, `take_profit` wins and `tp_price` is the fallback when
+  it is absent, null or unusable. The engine resolves it inside
+  `TradeEngine._extract_levels`.
   One alias pair must never become two levels: both would
   be named `tp`, so the row's single intended level filled as two take-profit
   legs that shared the `tp_pct` fraction, and the phantom candidate also took
@@ -273,9 +233,9 @@ refs like any other working order.
   by level name, so only the default denominator of the numbered levels
   changes).
 - Unusable take-profit price: a level whose price is non-numeric, non-finite
-  or `<= 0` arms no level in either engine. Live refuses the whole signal
+  or `<= 0` arms no level. Live refuses the whole signal
   instead (`resolve_live_levels` raises, see `docs/live-risk-consistency.md`),
-  so neither engine books a take-profit the market cannot price: a LONG level
+  so neither path books a take-profit the market cannot price: a LONG level
   of `0` is reached by every bar. The stop pair is validated only by live —
   the stop feeds position sizing, so an engine-side refusal would change risk,
   not just exits.
@@ -285,19 +245,6 @@ refs like any other working order.
   outcome a single live bracket order produces). A `fraction` below 1 on the
   last level therefore does not keep part of the position open; a strategy
   that wants a remainder held past its last level needs a later signal exit.
-- Vectorbt has no bar-loop position model: protective levels are resolved on
-  the entry bar and enforced through the intrabar walk (§3), where the gap rule
-  applies per **sub-bar** (a sub-bar that opens beyond the level fills at its
-  open; the entry bar's first sub-bar is exempt). Without intrabar data, exits
-  happen on the scheduled signal exit and the levels are recorded in
-  `trade.meta` (`sl_price`, `tp_price`) — vectorbt therefore cannot express the
-  gap rule without intrabar data; it does not enforce the levels at all there
-  (pre-existing, documented limitation).
-- Signal replay applies the gap rule in `_check_protective_exit_bar`
-  (bar open beyond the level → fill at the open). PyneCore is frozen: its
-  broker emulator may fill gaps at the open internally, but the adapter's
-  containment (`_normalize_trade_exits`, §5) restates a level-violating leg
-  to the recorded level only — frozen engines get no behaviour changes.
 
 ### Unsupported native strategy parameters
 
@@ -325,7 +272,7 @@ never as a separate cost line, so `pnl`, `net_pnl`, the equity curve and
 sizing equity all carry the same cost. For the fixed-bps models that
 means buys fill higher and sells fill lower. The quoted spread itself is
 priced by the **fill**, not the model (#472): canonical OHLC is the bid
-series, and on a frame that carries `ask_*` columns the native engine
+series, and on a frame that carries `ask_*` columns the engine
 always fills and triggers on the side a real order would hit — buys at
 the ask (ask open for market/next-open fills, the ask level for
 ask-side stops/limits), sells at the bid, LONG SL/TP on the bid range,
@@ -339,10 +286,6 @@ fill and trigger on it, sells stay on the bid, SHORT SL/TP trigger on it).
 This is a deliberate #472 semantics change on `spread_price_col` frames —
 the MT5-parity path — where previously a SHORT stop triggered on the bid
 and filled at level + spread; it is not "unchanged" behaviour.
-Scope per the maintainer decision: the **native** engine and **signal
-replay** only (the engines #318 keeps; LEAN stays import-only; pynecore
-does not model slippage and records that fact in
-`meta.data["slippage"]` when run through the CLI).
 
 - `runner.slippage.resolve_slippage_model` resolves one model per run (per
   symbol where asset classes differ) from engine params:
@@ -367,7 +310,7 @@ does not model slippage and records that fact in
   the auto model degrades to fixed bps so the quoted spread is not
   charged twice — but ONLY on one-sided frames. On a frame with usable
   `ask_*` quote values the ask is stated exactly, so `spread_price_col`
-  is not consulted for those rows AND the native engine re-resolves the
+  is not consulted for those rows AND the engine re-resolves the
   slippage model without it (`TradeEngine._resolve_two_sided_slippage`),
   so the model cannot switch to fixed bps on top of the ask (#472). Two
   boundaries keep this honest: a frame whose `ask_*` columns are entirely
@@ -394,17 +337,15 @@ full day.**
   interpreted as UTC.
 
 The rules are implemented once in
-`runner.engines.contract.parse_date_bound` / `contract.apply_date_filter` and
-consumed by the adapters (native, pynecore, vectorbt and signal-replay all
-filter through the shared helper). A date-only end bound must never drop the
+`runner.engines.contract.parse_date_bound` / `contract.apply_date_filter`,
+which the native adapter consumes. A date-only end bound must never drop the
 bars of the end date itself.
 
 **Warmup gate (A-M11, A-H4/D3).** `warmup_start` (default `""`) names a
-period whose bars feed indicator warm-up but must produce NO trades. All
-adapters gate trades before the warm-up boundary; an explicit `start_date`
+period whose bars feed indicator warm-up but must produce NO trades. The
+engine gates trades before the warm-up boundary; an explicit `start_date`
 inside the warm-up span is a hard error (`ValueError`), never a silent
-no-gate. Engines agree on the boundary semantics (pinned by cross-engine
-conformance tests).
+no-gate.
 
 **Signal exit fill convention (owner decision 2026-11-13; supersedes
 A-M1/D4 "Fill-zum-Trigger-Close").** A signal exit (not a protective level
@@ -419,41 +360,26 @@ under `next_open` (e.g. `intraday_volatility_breakout` 1.2.0). `BacktestConfig`
 validation rejects `open` with a `ValueError` carrying that migration message
 (`contract.normalize_signal_exit_fill`).
 
-Per engine (ADR `docs/adr/0002-native-single-strategy-engine.md` — only native
-is under active development):
-
-- native: the exit signal is parked and executed at the next bar's open inside
+- The exit signal is parked and executed at the next bar's open inside
   `_check_stops`, **after** open-gap exits (which keep their stop/target reason)
   and **before** the bar's intrabar walk and before pending entries fill, so a
   reversal (exit + entry on one bar) closes the old position and opens the new
   one at the same open. SHORT exits buy the ask — on a two-sided frame
   that is the bar's own ask price (#472), so the quoted spread is inside
   the fill rather than added by the slippage model.
-- pynecore / lean (frozen): do **not** implement `next_open` and **refuse**
-  a `next_open` config outright (`_frozen_signal_exit_fill` raises) — frozen
-  engines get fail-loud guards, not silent re-interpretation. Entry points
-  that select a frozen engine declare the legacy `close` fill explicitly
-  (`contract.default_signal_exit_fill_for_engine`), so the persisted meta
-  records the model actually simulated; explicit `close` keeps working and
-  the removed `open` mode fails loudly via `normalize_signal_exit_fill`.
 - **Clock exits (strategy authors).** A strategy that must be flat *at* a clock time
   T (end-of-day flatten, session close, forced exit) raises its exit signal on the
   bar BEFORE the one that opens at T - the first bar whose end reaches T - so the
   next-open fill lands at T's open. Derive it from the bar spacing plus the clock
   schedule only, never from a later bar (`shared.bar_timing.modal_bar_minutes` /
-  `clock_exit_signal_mask`; PyneCore scripts use `timeframe.in_seconds()`), and add a
+  `clock_exit_signal_mask`; `timeframe.in_seconds()` for the bar spacing), and add a
   first-bar-of-the-next-session safeguard for data gaps. Do not write a market
   `exit_price` for these exits.
-- signal replay: external signals — entries and flip/exit-only exits alike — are
-  executed when they arrive at the fill bar's close (§5), so "exits like
-  entries" already holds; there is no separate next-open exit.
 
-**A signal exit on the last bar** has no next bar to fill at. On native the
+**A signal exit on the last bar** has no next bar to fill at. The
 position is closed by the forced **end-of-data** close at that bar's close
 with reason `end_of_data`, and the trade is flagged
-`trade.meta["signal_exit_deferred_to_end_of_data"] = True` (PyneCore's ledger
-drops a trade that never closes, signal replay closes end-of-data at the last
-close). Stop/TP exits fill at the level or, on a gap, the open (§1).
+`trade.meta["signal_exit_deferred_to_end_of_data"] = True`. Stop/TP exits fill at the level or, on a gap, the open (§1).
 
 **Records without `signal_exit_fill`** predate this decision: the old default
 was `close` and the key was omitted when it held that default. Every reader —
@@ -466,19 +392,19 @@ re-run (or re-optimised) under a different exit model than its stored stats.
 exit-when `exit_order_type` series (signal column or indicator) taking `market`
 or `level` (case-insensitive):
 
-- `market` — the exit follows the `signal_exit_fill` convention (on native,
-  the next bar's open); any `exit_price` on that bar is ignored for pricing.
+- `market` — the exit follows the `signal_exit_fill` convention (the next
+  bar's open); any `exit_price` on that bar is ignored for pricing.
 - `level` — the exit is a resting-price order, **not** a market signal exit:
   it fills at the strategy's `exit_price` on the signal bar under the §1
-  reachability/gap rules, in every engine that consumes the series, and is
+  reachability/gap rules, and is
   *not* deferred to the next open even when `signal_exit_fill="next_open"`.
   A `level` exit without a usable (positive, finite) `exit_price` falls back
   to the market fill, logs a warning once and flags the trade
   `meta["exit_level_missing_price"]`.
 - a `level` outside the exit bar's traded range is never booked at the
   level (`contract.exit_level_disposition`, evaluated on the ask range for
-  a SHORT exit whenever the frame carries `ask_*` columns — always on
-  native since #472). On the *untraded* side —
+  a SHORT exit whenever the frame carries `ask_*` columns — always, since
+  #472). On the *untraded* side —
   above the bar's high for a LONG exit, below the low for a SHORT exit —
   the order could never have filled: it falls back to the market fill,
   warns once and flags `meta["exit_level_unreachable"]`. On the
@@ -494,47 +420,22 @@ or `level` (case-insensitive):
   A strategy whose `exit_price` is really a *stop* (e.g. a sell stop
   above the whole bar after a gap down) should express it through the
   `stop_loss` legs instead — a stop leg fills at its level whenever the
-  bar trades through it, including on a gap-through for native (§1),
+  bar trades through it, including on a gap-through (§1),
   which is the per-bar trigger/fill-at-level behaviour `level` deliberately
   does not reproduce.
-- absent or unrecognized — the **legacy fallback** applies per engine:
-  native fills at the
-  convention price and ignores `exit_price` (an unrecognized non-empty value
-  warns once). PyneCore does not consume the series — its exits are
-  Pine-native orders, re-priced by `_apply_fill_parity` (§5).
+- absent or unrecognized — the market fill at the
+  convention price applies and `exit_price` is ignored (an unrecognized
+  non-empty value warns once).
 
-Per-engine support for `exit_order_type` / `exit_price` on signal exits:
+Live parity note: `live_runner/` does **not** consume `exit_order_type` —
+every live signal exit is a market order, so a strategy emitting `level`
+diverges between backtest and live.
 
-| engine | `exit_order_type` | `exit_price` without it |
-|---|---|---|
-| native (`TradeEngine`) | `market`/`level` honored; absent/unrecognized → market fill (next-open under the default) | ignored |
-| pynecore | not consumed — Pine-native orders, `_apply_fill_parity` (§5) | n/a |
-| signal_replay | not consumed — replays recorded fills | n/a |
-| lean | not consumed | n/a |
-| live (`live_runner/`) | **not consumed** — every signal exit is a market order, so a strategy emitting `level` diverges between backtest and live | n/a |
-
-The order type is evaluated only on a real exit signal in every consumer: the
+The order type is evaluated only on a real exit signal: the
 forced end-of-data close fills at the convention price and ignores
-`exit_price`/`exit_order_type` entirely, matching native's `end_of_data`
+`exit_price`/`exit_order_type` entirely, matching the engine's `end_of_data`
 close. The parsing lives in `runner.engines.contract`
-(`normalize_exit_order_type`, `usable_exit_price`, `exit_level_disposition`) —
-native reads the spelling table; the other engines listed
-above do not consume the series at all.
-
-**Pynecore CLI bounds.** Pynecore additionally hands each symbol's frame to
-the external `pyne` CLI (`--from`/`--to`). The CLI parses those values with
-`datetime.fromisoformat` and resolves a NAIVE result through `timestamp()` —
-i.e. in the **host timezone** — and a date-only `--to` lands on that day's
-midnight (verified against pynesys-pynecore 6.8.14: `--to 2024-01-01` replays
-only the `00:00` bar; under `TZ=America/New_York` a date-only `--from
-2024-01-01` lands on `05:00Z` and drops the first five UTC bars of the day).
-The adapter therefore translates BOTH bounds to timezone-aware UTC instants
-before dispatch — `_pyne_cli_end_bound` (date-only end → inclusive
-end-of-day) and `_pyne_cli_start_bound` (date-only start → UTC start-of-day) —
-so pyne replays the same window as the other engines **regardless of the host
-timezone**. Both translations live in `runner/engines/pynecore_adapter.py`
-and are pinned by `TestPyneCoreCliEndOfDayBoundary`, including a real-CLI run
-under `TZ=America/New_York`.
+(`normalize_exit_order_type`, `usable_exit_price`, `exit_level_disposition`).
 
 ## 3. Same-bar stop/take-profit priority
 
@@ -553,12 +454,12 @@ Decision Record (Cleanup 16-A):
 Implementation:
 
 - `runner.engines.contract.resolve_same_bar_exit()` is the single
-  classification point. Callers that walk intrabar data invoke it per
+  classification point. The intrabar walk invokes it per
   sub-bar in chronological order, so the first event seen is the event that
   happened; within one bar/step that hits both levels, the helper's
-  stop-first tie-break applies. It only accepts the engine-wide direction
+  stop-first tie-break applies. It only accepts the direction
   spelling `"LONG"`/`"SHORT"`.
-- Native: `_check_stops` uses the intrabar walk when
+- `_check_stops` uses the intrabar walk when
   `modeling_resolution` requests a finer timeframe; otherwise (and whenever
   the walk cannot order the events) it applies stop-first and sets
   `trade.meta["same_bar_priority"]` via `flag_missing_intrabar`:
@@ -567,72 +468,54 @@ Implementation:
   fallback was used (never a `null` placeholder), and `reason` distinguishes
   `"intrabar_data_missing"` (no sub-bars for the bar) from
   `"intrabar_unresolved"` (sub-bars exist but touch neither level).
-- (removed) vectorbt routed through the same helper per sub-bar. The intrabar resolution itself is honored as requested (`5m`,
+- The intrabar resolution itself is honored as requested (`5m`,
   `15m`, `1h`, `1-lower`, `m1`, …); only unknown spellings fall back to
   open/close modeling. The spelling convention lives in exactly ONE place —
   `runner.engines.contract.normalize_intrabar_resolution` /
-  `resolve_intrabar_timeframe` — and native resolves through
+  `resolve_intrabar_timeframe` — and the engine resolves through
   it (`BacktestConfig` additionally canonicalizes alias spellings such as
-  `m1`/`M1` at the config boundary, so no adapter can receive a spelling it
-  might interpret differently). The same configuration therefore yields the
-  same intrabar frame — and the same exits (pinned by
-  `test_spellings_pinned_against_one_shared_table`).
-  intrabar walk covers the trigger bar's own sub-bars (window through the
+  `m1`/`M1` at the config boundary).
+  The intrabar walk covers the trigger bar's own sub-bars (window through the
   trigger bar's close) and a trigger-bar stop/TP therefore fills at the
-  level in both engines — except on a gap, where the bar's open is the fill
+  level — except on a gap, where the bar's open is the fill
   (see the gap rule in §1).
-- Signal replay: `_process_protective_exits` walks bars chronologically and
-  classifies each through the shared helper.
 - Configuring `same_bar_order = "take_profit_first"` is **not** part of the
-  shared contract: the shared helper has no tp-first mode, and the native
-  setting is audit metadata only — stop-first is contractual and no engine
-  implements a tp-first mode (`trade.meta["execution_model"]["same_bar_order"]`
+  contract: the shared helper has no tp-first mode, and the engine setting is
+  audit metadata only — stop-first is contractual
+  (`trade.meta["execution_model"]["same_bar_order"]`
   stays `"stop_first"` regardless of the configuration).
 
 ## 4. Sizing
 
-- **Sizing basis (native, vectorbt, pynecore):** the `equity` every sizing
-  rule below denominates is **realized cash** — `initial_capital` plus the net
+- **Sizing basis:** the `equity` every sizing rule below denominates is
+  **realized cash** — `initial_capital` plus the net
   PnL of closed trade legs. The mark-to-market equity that feeds the equity
   curve is never a sizing input: an open position's paper profit is not
   spendable and an unrealized drawdown is not a realized loss. The one
   documented exception is the native free-margin leverage check (#347),
   which reads mark-to-market equity and used margin by design (MT5-style
-  margin) — see `docs/sizing-semantics.md`. Native holds it
+  margin) — see `docs/sizing-semantics.md`. The engine holds it
   in `TradeEngine._sizing_equity` (decision record D2,
-  `docs/cleanup-16d1-money-path-semantics.md`); vectorbt accumulates it inline
-  and records it as `trade.meta["risk_math"]["equity_at_entry"]`; pynecore walks
-  the same realized ledger. A partial exit's proceeds enter the basis as soon
+  `docs/cleanup-16d1-money-path-semantics.md`). A partial exit's proceeds enter the basis as soon
   as the leg closes, less the fee model's cost for the legs that position has
   already incurred (entry leg on its original quantity, plus each closed exit
   leg) — never the exit leg its still-open remainder has not taken. The basis
   is therefore *net realized cash*, not "`initial_capital` until the whole
   trade closes" and not gross proceeds. MT5 is consistent with this basis but
   cannot decide it: its EA risks a fixed cash amount and reads no account value
-  at all, and the repo's MT5 sizing code and the vectorbt runner each hold at
-  most one position, so they never size while a position is open.
-  **Documented per-engine divergence:** signal replay sizes on realized cash
-  *plus* the mark-to-market PnL of open positions (decision record D9 / F39,
-  pinned by `tests/test_portfolio_sharpe_annualization.py::TestReplaySizingEquity`)
-  — that engine's entries must react to an open drawdown, and its divergence
-  from the realized-only engines is a recorded decision, not an oversight.
-  Do not "align" one side without revisiting the corresponding decision record.
+  at all, and the repo's MT5 sizing code holds at
+  most one position, so it never sizes while a position is open.
 - **Risk-based sizing** (`risk_per_trade_pct` set): position quantity is
   derived from the *actual* stop distance,
   `qty = (equity × risk_per_trade_pct) / |entry − stop|`, capped by the
   max-position notional (`equity × max_position_pct`) and the max-leverage
   notional (`equity × max_leverage`). When the risk target cannot be met
   inside the caps, the position is filled up to the cap (never beyond) —
-  vectorbt records the decision in `trade.meta["risk_math"]`
+  the engine records the decision in `trade.meta["risk_math"]`
   (`sizing_mode`, `risk_target_usd`, `stop_distance`, `required_notional`,
   `final_notional`, `capped_by_max_position`, `capped_by_max_leverage`).
-  **Leverage-cap basis divergence (#347):** vectorbt holds at most one
-  position, so its free margin always equals equity and its
-  `equity × max_leverage` cap already *is* the MT5 rule. PyneCore keeps
-  overlapping trades (`open_ledger`) and caps
-  `equity × max_leverage − open_notional` on *realized* equity — a
-  different rule; it is frozen and slated for deletion (#318). The native
-  engine sizes against **free margin** — mark-to-market equity minus the
+  **Leverage-cap basis (#347):** the engine sizes against **free margin** —
+  mark-to-market equity minus the
   margin open positions already use — and clamps the quantity (floored to
   `lot_step` when the leverage cap binds) instead of refusing; an unknown
   broker maximum means 1x.
@@ -647,23 +530,21 @@ Implementation:
   the position: because the caps are evaluated against the fill price, a
   quantity derived from the signal bar's close sizes a position *beyond* the
   cap whenever the next open gaps (repro: 103.4k notional on 100k equity at a
-  1x cap). Native's `_fill_pending_orders` re-sizes at the fill for every
+  1x cap). `_fill_pending_orders` re-sizes at the fill for every
   order type, the no-explicit-stop fallback included.
-- **The sizing `equity` is realized cash in the native engine** (`initial_capital
+- **The sizing `equity` is realized cash** (`initial_capital
   +` realized PnL, net of fees — Cleanup 16-D1 F21/D2; cash from a partial exit
   is reduced by the round-trip fees the open position still owes), never the
   mark-to-market reporting equity of the curve: an open position's paper profit
-  is not spendable and a paper drawdown must not deflate new sizes. The native
-  engine records that same figure as `equity_at_entry`. **Exception:**
-  `SignalReplayAdapter` deliberately marks open positions to market when sizing
-  (D9, `docs/cleanup-16d1-money-path-semantics.md`).
-- Native additionally supports `fixed_risk_amount` sizing with MT5 tick
+  is not spendable and a paper drawdown must not deflate new sizes. The engine
+  records that same figure as `equity_at_entry`.
+- The engine additionally supports `fixed_risk_amount` sizing with MT5 tick
   metadata (`tick_size`, `tick_value`, `lot_step`, `min_lot`, `max_lot`);
   the result is still capped by `max_leverage` (free margin, #347) unless
   `cap_fixed_risk_by_leverage = false`. With `lot_step > 0`, `max_lot` is
   floored to `lot_step` once, so an off-grid `max_lot` cannot yield an
   off-grid size; the documented exception is no grid at all — with
-  `lot_step` absent, null or zero the native engine has no grid, so
+  `lot_step` absent, null or zero the engine has no grid, so
   `max_lot` applies raw and an off-grid maximum stays off-grid. Because the
   leverage/exposure cap is a raw equity/price ratio, a size that the cap
   reduces is re-floored to `lot_step` afterwards (Issue #151). Every grid
@@ -738,26 +619,23 @@ Implementation:
   exposure clamp exactly as on the pct path.
 - **Equity sizing** (no risk config): `qty = equity / entry_price`, capped by
   `max_leverage`.
-- Without an explicit stop, engines fall back to a documented default stop
-  distance — **2% of the fill price** (native/risk engine:
-  `fallback_stop_pct = 2%`, applied to the entry the risk engine is handed;
-  vectorbt: `entry_price * 0.02`) — the fallback must be visible in the trade
+- Without an explicit stop, the engine falls back to a documented default stop
+  distance — **2% of the fill price**
+  (`fallback_stop_pct = 2%`, applied to the entry the risk engine is handed) —
+  the fallback must be visible in the trade
   meta, not silent. It is a real fill-time risk input, so a stopless order is
   sized from it like any other order (this supersedes the 16-D1 stopless-MARKET
   exception recorded in `docs/cleanup-16d1-money-path-semantics.md` D4).
-- **Multi-symbol shared equity (D5, A-M4):** per-symbol engines size each
-  trade from the full starting capital; on multi-symbol runs the adapters
-  replay all trades onto ONE running portfolio equity
-  (`runner.engines._shared.replay_shared_equity`, wired in the native and
-  vectorbt adapters): quantities are re-scaled onto the shared equity,
+- **Multi-symbol shared equity (D5, A-M4):** per-symbol sizing uses each
+  trade's own equity; on multi-symbol runs the adapter
+  replays all trades onto ONE running portfolio equity
+  (`runner.engines._shared.replay_shared_equity`, wired in the native
+  adapter): quantities are re-scaled onto the shared equity,
   PnL/fees re-priced from the scaled quantities, and open exposure is summed
   across symbols into `trade.meta["portfolio"]`. Trades flagged
   `equity_proportional_sizing=False` (native fixed-amount sizing is
   absolute-$) keep their quantity; exposure is still summed. Single-symbol
-  runs skip the replay (identity). PyneCore performs the equivalent merged
-  sizing pass after parsing all symbols: entries are processed in timestamp
-  order against one realized-equity ledger, and the aggregate open notional
-  is capped by shared `max_leverage`. **#347 exception:** a trade whose
+  runs skip the replay (identity). **#347 exception:** a trade whose
   quantity was clamped by the free-margin leverage rule is rescaled by
   `shared_equity / equity_at_entry` like every other trade — an
   approximation that is not flagged in the trade meta.
@@ -766,11 +644,11 @@ Implementation:
 
 Drawdown, Sharpe, Sortino, volatility and Calmar are computed from the
 persisted `equity_curve`, so that curve must show the paper PnL of open
-positions. **The native engine persists a mark-to-market (MTM) portfolio
-curve** (`runner/engines/mtm_equity.py`, single- and multi-symbol). The frozen
-vectorbt / pynecore / signal-replay adapters keep their realized-only curves
-until they are removed (ADR `docs/adr/0002-native-single-strategy-engine.md`),
-so cross-engine stat comparisons must account for the different curve basis:
+positions. **The engine persists a mark-to-market (MTM) portfolio
+curve** (`runner/engines/mtm_equity.py`, single- and multi-symbol).
+Artifacts produced by the removed engines keep their realized-only curves —
+consumers must account for the different curve basis of stored
+`engine!="native"` results:
 
 - one observation per bar of the traded symbols plus every entry / exit-leg
   time, starting at `start_date` with the initial capital; the observation at
@@ -807,69 +685,16 @@ unrealized gain. Consumers must not assume an ordering between the two.
 **Sizing is unaffected.** The MTM curve is reporting only: sizing keeps
 drawing on realized cash (§4, `TradeEngine._sizing_equity`).
 
-## 5. Execution-timing models (documented divergence)
+## 5. Execution-timing model
 
-Three execution-timing models coexist. They are **documented, per-engine
-behavior**, not a bug to be fixed by silently changing one engine:
-
-| Engine | Model | Meaning |
-|---|---|---|
-| native | next-bar-open | Signal on bar *N* — entry **and** market signal exit — fills at bar *N+1* open (2026-11-13); `stop`/`limit` entry signals instead rest as pending orders that fill at their level (or the open on a gap / better open) from bar *N+1* on, per the pending-entry contract (§1, #525). Protective exits evaluated per bar, filling at the level on a touch and at the open on a gap. `exit_order_type="level"` exits fill at their level on the signal bar (§2). |
-| signal-replay | same-bar-close | External signal payloads fill at the signal bar's close (entries and signal exits alike); slippage/delay recorded in `trade.meta`. Protective exits fill at the level on a touch and at the open on a gap. |
-| pynecore | post-hoc restatement | Pine execution produces exit prices that are then *recontained* to the recorded protective levels. |
-
-**Signal-replay payload strictness (#601).** `ReplaySignal.from_payload`
-refuses a present-but-unusable `entry_price`, `stop_loss` or `take_profit`:
-booleans (`float(True)` is `1.0`), non-finite values and unparseable
-spelling all raise `ValueError`, and a NaN level raises too — it does NOT
-map to "absent". Only `None` means no level; a refused payload fails the
-run loudly instead of trading on a guessed stop.
-
-The `supertrend_flip` workflow was removed (2026-11-26): the replay leg that
-filled at the next bar's open is gone along with the live workflow. A
-`trailing_mode: supertrend_flip` signal is refused before it reaches the
-replay engine.
-
-The workflow's level exits — the stop before and after TP1, and the TP1
-tranche — follow the §1 gap rule (#287): a bar
-that opens beyond the level fills at the open (`contract.resolve_protective_exit`,
-gap checked before the stop-first same-bar policy), an intrabar touch at the
-level. One qualification inside the TP1 bar: a bar that gaps through TP1
-fills the tranche at the open, but the remainder's pre-TP1 stop — still
-working live until the breakeven amendment takes effect on the next bar —
-is checked against the rest of that bar's range, so a later same-bar trade
-through it stops the remainder at the stop level. The entry bar is never
-evaluated (the fill bar's close is the entry and
-`last_checked_at` starts there), so no `allow_gap=False` exemption is needed.
-
-**Pynecore restatement containment.** `_normalize_trade_exits` tightens a
-level-violating exit leg to the recorded protective level (frozen engine —
-no gap→open restatement):
-
-- a LONG exit below `sl_price` is restated to `sl_price` with reason
-  `stop_loss` (mirrored for SHORT);
-- a LONG exit above `tp_price` is restated to `tp_price` with reason
-  `take_profit` (mirrored for SHORT);
-- an exit inside the levels is left untouched.
-
-Since A-H4 (D3) the adapter additionally runs `_apply_fill_parity` before
-sizing: non-level exit legs (signal/time exits) are re-priced to the fill
-convention the other engines use — the configured `signal_exit_fill`
-(`close`: the recorded leg bar's close — the only mode this frozen adapter
-accepts; `next_open` is refused and the `open` mode was removed, #153) —
-when the recorded Pine price disagrees with that convention. Level exits
-(`stop_loss`/`take_profit`) keep their recorded price. This re-pricing is a
-documented divergence from the raw Pine ledger, applied so cross-engine
-comparisons measure strategy edge instead of engine artifacts.
-
-The restatement never invents prices beyond the recorded levels and never
-rewrites entry legs. Conformance tests pin the containment as a property:
-for any exit price, the restated price is either the original price or
-exactly the violated level.
+There is exactly one execution-timing model: **next-bar-open** for market
+entries and market signal exits, resting-price fills for `level` exits
+(§2) and pending stop/limit entries (§1). Protective exits evaluate per bar
+and fill at the level on a touch and at the open on a gap (§1).
 
 ## 6. Stats keys
 
-Every engine's `BacktestResult.stats` must be able to expose the canonical
+The engine's `BacktestResult.stats` must be able to expose the canonical
 `BacktestStats` key set (see `EngineStatsKeys.REQUIRED` in
 `runner/engines/contract.py`): `total_trades`, `winners`, `losers`,
 `win_rate`, `profit_factor`, `total_pnl`, `avg_winner`, `avg_loser`,
@@ -877,9 +702,8 @@ Every engine's `BacktestResult.stats` must be able to expose the canonical
 `sharpe_ratio`, `sortino_ratio`, `calmar_ratio`, `total_return`, `p_value`
 (plus the optional `avg_holding_bars`, `psr`, `max_drawdown_duration`).
 
-Engines satisfy this by routing through `runner.stats.compute_stats` (derived
-from trades + equity curve) rather than emitting a bespoke key set. Engine-
-specific stats (pynecore strategy stats) are merged **on top of** the
+The engine satisfies this by routing through `runner.stats.compute_stats` (derived
+from trades + equity curve). Engine-specific stats are merged **on top of** the
 canonical ones via `EngineStatsKeys.merge_over_canonical`; they may add keys
 but never remove or overwrite them — a same-named engine key loses the
 collision, so consumers always read the canonical value.
@@ -906,7 +730,7 @@ formula on the same curve shape, identical trade lists give identical
 parity Sharpes; the trade list remains the primary parity evidence.
 
 Engine-specific extras ride on top of the canonical set (never replacing
-it): native additionally publishes `stats["pending_entry_orders"]` with
+it): the engine additionally publishes `stats["pending_entry_orders"]` with
 `filled` / `expired` / `cancelled` counts for pending stop/limit entries
 (§1, #525).
 
@@ -917,21 +741,16 @@ of market data loaded for the backtest, summed across symbols — it is not the
 trade count.**
 
 - native: `total_loaded_bars` (sum of `len(data)` per symbol).
-- pynecore: `total_bars` (sum of `len(df)` per symbol).
-- signal-replay: no parquet-driven bar count is loaded by the adapter itself
-  (frames are provided by the caller); `total_bars` stays `0` there, which is
-  honest — it must not be repurposed as a trade count.
 
 ## 8. Conformance tests
 
 `tests/test_engine_contract.py` pins the facets above on a deterministic
 bundled fixture (module `tests/strategies/contract_sma.py`, no network, no
 `DATA_DIR` dependence). The suite covers: the shared policy helpers, the
-end-date boundary per engine, stop-first fallback (with flag), chronological
-intrabar resolution (native), sizing from the actual stop (including
-cap behavior), the canonical stats key set per engine, `total_bars` semantics,
-market-entry fill parity, signal-replay's documented same-bar-close exception,
-and the pynecore restatement containment property.
+end-date boundary, stop-first fallback (with flag), chronological
+intrabar resolution, sizing from the actual stop (including
+cap behavior), the canonical stats key set, `total_bars` semantics,
+and market-entry fill semantics.
 
 `tests/test_differential_reference_strategies.py` complements the conformance
 suite with differential tests: three textbook strategies (SMA crossover with

@@ -1,4 +1,4 @@
-"""#123: every engine/importer rejects an unknown per-entry direction instead of trading LONG."""
+"""#123: the engine rejects an unknown per-entry direction instead of trading LONG."""
 
 from __future__ import annotations
 
@@ -13,7 +13,6 @@ import shared.backtest_store
 import viewer.http_helpers
 import viewer.routers.backtests
 from runner.engine import TradeEngine
-from runner.engines.pynecore_adapter import _csv_trade_direction
 from shared.backtest_store import _build_backtest_trades
 from shared.models import (
     BacktestMeta,
@@ -83,14 +82,6 @@ def test_native_rejects_unknown_direction_values(tmp_path) -> None:
     for value in [math.nan, 0, "BUY"]:
         with pytest.raises(ValueError):
             _engine(tmp_path)._resolve_direction(pd.Series({"direction": value}))
-
-
-def test_pynecore_csv_direction() -> None:
-    assert _csv_trade_direction("entry long") == "LONG"
-    assert _csv_trade_direction("entry short") == "SHORT"
-    for bad in ["entry", "entry flat", "entry long short"]:
-        with pytest.raises(ValueError, match="direction"):
-            _csv_trade_direction(bad)
 
 
 def test_stored_legacy_row_with_bad_direction_raises_valueerror() -> None:

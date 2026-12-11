@@ -30,7 +30,7 @@ except ImportError:  # pragma: no cover - Windows
 # mistaken for the execution vocabulary by a same-named import (#488).
 STORE_TIMEFRAMES = ("tick", "s1", "1m", "5m", "15m", "30m", "1h", "4h", "1d", "1w", "mn1")
 VALID_DIRECTIONS = ("LONG", "SHORT")
-VALID_ENGINES = ("native", "lean", "pynecore")
+VALID_ENGINES = ("native",)
 TIMEFRAME_ALIASES: dict[str, str] = {
     "m1": "1m",
     "h1": "1h",

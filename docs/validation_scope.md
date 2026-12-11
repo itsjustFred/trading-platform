@@ -4,8 +4,9 @@
 > scoping of the validation framework as it stood then, so several statements no longer match
 > the repository: the branch `kimchi-kimi-continue` it names no longer exists; `runner/engine.py`
 > and `live_runner/` have changed many times since (execution logic is no longer out of
-> bounds); and the external frameworks once listed as later extensions now have engine
-> adapters (`runner/engines/lean_adapter.py`, `runner/engines/pynecore_adapter.py`). Read
+> bounds); and the external backtest engines it lists as later extensions were removed in #318,
+> leaving `native` as the only engine (`lean`/`pynecore`/`signal_replay` survive only as
+> deserialization values on stored artifacts). Read
 > the `validation/` package, `docs/validation_inventory.md` and
 > `docs/mt5_html_report.md` for the current state.
 

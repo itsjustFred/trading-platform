@@ -467,19 +467,17 @@ def test_normalize_strategy_output_does_not_refuse_dead_signal_keys():
     assert norm_exits is not None
 
 
-def test_valid_engines_excludes_vectorbt_and_registry_refuses_it():
-    """#484: 'vectorbt' is not selectable anywhere anymore."""
+def test_valid_engines_is_native_only_and_registry_refuses_the_rest():
+    """#318: 'native' is the only selectable engine; removed engines refuse."""
     from shared.constants import VALID_ENGINES
 
-    assert "vectorbt" not in VALID_ENGINES
-    assert set(VALID_ENGINES) == {"native", "lean", "pynecore"}
+    assert set(VALID_ENGINES) == {"native"}
 
     from runner.engines.registry import get_engine
 
-    with pytest.raises(ValueError, match="vectorbt") as exc_info:
-        get_engine("vectorbt")
-    # The error must name the valid engines, not claim vectorbt is available.
-    assert str(exc_info.value).count("vectorbt") == 1
+    for removed in ("vectorbt", "lean", "pynecore", "signal_replay"):
+        with pytest.raises(ValueError, match=removed):
+            get_engine(removed)
 
 
 def test_grid_record_defaults_to_native_engine():
@@ -512,22 +510,6 @@ def test_stored_vectorbt_artifact_still_deserializes(tmp_path: Path):
     loaded = BacktestResult.load(path)
     assert loaded.meta.engine == "vectorbt"
     assert loaded.meta.id == "legacy-vectorbt"
-
-
-def test_removed_engine_is_not_frozen_or_signal_exit_special():
-    """'vectorbt' is gone, not frozen: no deprecation warning, and the
-    signal-exit fill default treats it like any unknown engine."""
-    import warnings
-
-    from runner.engines.base import warn_if_engine_frozen
-    from runner.engines.contract import default_signal_exit_fill_for_engine
-
-    with warnings.catch_warnings(record=True) as caught:
-        warnings.simplefilter("always")
-        warn_if_engine_frozen("vectorbt")
-    assert not [w for w in caught if issubclass(w.category, DeprecationWarning)]
-
-    assert default_signal_exit_fill_for_engine("vectorbt") == "next_open"
 
 
 def test_agent_step_one_prompt_recommends_native_first():

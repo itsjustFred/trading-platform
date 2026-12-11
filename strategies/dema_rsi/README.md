@@ -108,4 +108,4 @@ Begründung: Die Strategie basiert auf einer Kombination von vektorisierten Indi
 - Dynamische Stop-Loss- und Take-Profit-Logik mit `from_signals` oder `from_orders`
 - Trailing-Stop-Mechanismen über iterative oder vektorisierte Anpassungen
 
-Alternative: Für Produktiv-Trading mit automatisiertem Order-Routing wäre **lean** (QuantConnect Engine) aufgrund der robusten HTF-Daten-Handling und Live-Trading-Infrastruktur präferierbar, erfordert jedoch C# oder Python-OOP-Wrapper.
+Alternative: Für Produktiv-Trading mit automatisiertem Order-Routing ist die native Engine der einzige Laufzeitpfad im Repo; die früher erwogene QuantConnect-Engine (LEAN) wurde mit #318 entfernt.

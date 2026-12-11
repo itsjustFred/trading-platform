@@ -180,6 +180,7 @@ class TestCanonicalStats:
         # scale; every other importer normalises to fractions.
         assert PERCENT_SCALE_FRAMEWORKS == {"mt5_html", "mt5_xlsx"}
         assert FRACTION_SCALE_FRAMEWORKS == {
+            "native",
             "lean",
             "stockkit",
             "vectorbt",

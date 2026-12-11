@@ -93,21 +93,30 @@ def test_minimal_request_matches_legacy_grid_cell_kwargs():
     assert config.model_dump() == legacy.model_dump()
 
 
-def test_signal_exit_fill_defaults_per_engine_and_explicit_wins():
+def test_signal_exit_fill_defaults_to_next_open_and_explicit_wins():
     """``signal_exit_fill=None`` resolves to the engine's declared default —
-    ``next_open`` on native, the legacy ``close`` on the frozen engines —
-    and an explicit spelling always passes through."""
+    ``next_open`` on native, the only engine — and an explicit spelling
+    always passes through."""
     _, native_config = build_engine_run(_minimal_request())
     assert native_config.signal_exit_fill == "next_open"
 
-    class _FrozenEngine:
-        name = "pynecore"
-
-    frozen_config = build_backtest_config(_minimal_request(), engine=_FrozenEngine())  # type: ignore[arg-type]
-    assert frozen_config.signal_exit_fill == "close"
-
     _, explicit = build_engine_run(_minimal_request(signal_exit_fill="close"))
     assert explicit.signal_exit_fill == "close"
+
+
+def test_signal_exit_fill_default_is_native_only():
+    """#318/pre-mortem: ``signal_exit_fill=None`` is the native engine's
+    declared default (``next_open``) — and nobody else's. A non-native
+    adapter reaching the builder must declare its fill explicitly; silently
+    inheriting ``next_open`` would persist fill meta for fills the adapter
+    never simulated."""
+    class _NonNativeEngine:
+        name = "mt5"
+
+    with pytest.raises(ValueError, match="signal_exit_fill"):
+        build_backtest_config(
+            _minimal_request(), engine=_NonNativeEngine()  # type: ignore[arg-type]
+        )
 
 
 def test_optimizer_base_runtime_maps_onto_request():
@@ -202,12 +211,12 @@ def test_ruled_request_is_refused_on_an_engine_without_rule_support():
     """#431 fail-closed: an engine that cannot apply ``rules`` (anything
     but native today) must not silently size without the declared broker
     grid — the shared builder raises instead."""
-    class _FrozenEngine:
-        name = "pynecore"
+    class _RulelessEngine:
+        name = "stub_engine"
 
     request = _minimal_request(rules={"broker_volume": {"mode": "refuse"}})
     with pytest.raises(ValueError, match="does not apply backtest rules"):
-        build_backtest_config(request, engine=_FrozenEngine())  # type: ignore[arg-type]
+        build_backtest_config(request, engine=_RulelessEngine())  # type: ignore[arg-type]
 
 
 def test_configured_rule_the_engine_does_not_implement_is_refused():
@@ -225,9 +234,11 @@ def test_configured_rule_the_engine_does_not_implement_is_refused():
     with pytest.raises(ValueError, match="does not implement backtest rule"):
         build_backtest_config(request, engine=_PartialEngine())  # type: ignore[arg-type]
 
-    # An empty rule set configures nothing and stays accepted.
+    # An empty rule set configures nothing and stays accepted. The fill is
+    # declared explicitly because ``signal_exit_fill=None`` resolves to the
+    # native engine's default only (#318) — this double is not native.
     config = build_backtest_config(
-        _minimal_request(rules={}),
+        _minimal_request(rules={}, signal_exit_fill="close"),
         engine=_PartialEngine(),  # type: ignore[arg-type]
     )
     assert config.rules is not None
@@ -242,11 +253,11 @@ def test_configured_rule_the_engine_does_not_implement_is_refused():
 
 
 def test_regenerate_backtests_config_matches_legacy_kwargs():
-    """``scripts/regenerate_backtests.py::_run_strategy`` passed an explicit
-    ``default_signal_exit_fill_for_engine(engine_name)``; the builder must
-    resolve the same fill from the engine's declared name."""
+    """``scripts/regenerate_backtests.py::_run_strategy`` leaves
+    ``signal_exit_fill`` unset; the builder must resolve the engine's
+    declared default (``next_open`` on native)."""
     parameters = {"fees": "zero", "fast": 5}
-    for engine_name, expected_fill in (("native", "next_open"), ("pynecore", "close")):
+    for engine_name, expected_fill in (("native", "next_open"),):
         class _Engine:
             name = engine_name
 

@@ -618,7 +618,6 @@ def test_window_and_run_job_share_one_spec_to_request_definition(
 @pytest.mark.parametrize(
     ("overrides", "reason"),
     [
-        ({"engine_name": "lean"}, "engine_not_expressible"),
         ({"symbols": (SYMBOL, "OTHER")}, "symbols_not_single"),
         ({"allow_fallback_stop": False}, "engine_knob_not_in_spec"),
         ({"reject_missing_stop": True}, "engine_knob_not_in_spec"),

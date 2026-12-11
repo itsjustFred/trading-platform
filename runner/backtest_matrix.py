@@ -158,8 +158,8 @@ def run_strategy_grid(
                 else:
                     # Shared request->config builder (#556);
                     # ``signal_exit_fill`` stays unset so the builder
-                    # declares the engine default — the legacy close fill on
-                    # frozen engines, next_open on native — same as the
+                    # applies the engine's declared default — next_open on
+                    # native, the only engine since #318 — same as the
                     # inline construction did.
                     config = build_backtest_config(
                         EngineRunRequest(

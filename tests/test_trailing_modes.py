@@ -23,7 +23,6 @@ from shared.trailing import (
     LIVE_SUPPORTED_TRAILING_MODES_BY_BROKER,
     REMOVED_SUPERTREND_FLIP_OPT_IN_KEY,
     REMOVED_TRAILING_MODES,
-    REPLAY_SUPPORTED_TRAILING_MODES,
     RISK_ENGINE_SUPPORTED_TRAILING_MODES,
     live_supported_trailing_modes,
     validate_live_deployment_trailing_mode,
@@ -59,7 +58,6 @@ def _deployment(signal_config: dict | None = None) -> LiveDeploymentConfig:
 
 def test_support_sets_are_what_the_paths_can_execute() -> None:
     assert KNOWN_TRAILING_MODES == {"none", "percent"}
-    assert REPLAY_SUPPORTED_TRAILING_MODES == {"none", "percent"}
     assert RISK_ENGINE_SUPPORTED_TRAILING_MODES == {"none", "percent"}
     # Live support is per broker (#167): percent on Alpaca only; cTrader
     # trails nothing now that the supertrend_flip workflow is removed.
@@ -91,7 +89,7 @@ def test_live_modes_are_resolved_per_broker_and_fail_closed() -> None:
 
 def test_mode_is_normalised() -> None:
     mode = validate_trailing_mode(
-        "  Percent ", supported=REPLAY_SUPPORTED_TRAILING_MODES, context="test"
+        "  Percent ", supported=RISK_ENGINE_SUPPORTED_TRAILING_MODES, context="test"
     )
     assert mode == "percent"
 
@@ -115,8 +113,7 @@ def test_known_but_unsupported_mode_is_rejected_with_its_own_message() -> None:
     "supported",
     [
         KNOWN_TRAILING_MODES,
-        REPLAY_SUPPORTED_TRAILING_MODES,
-        RISK_ENGINE_SUPPORTED_TRAILING_MODES,
+            RISK_ENGINE_SUPPORTED_TRAILING_MODES,
         LIVE_ANY_BROKER_TRAILING_MODES,
         LIVE_SUPPORTED_TRAILING_MODES_BY_BROKER["alpaca"],
         LIVE_SUPPORTED_TRAILING_MODES_BY_BROKER["ctrader"],
@@ -163,7 +160,7 @@ def test_percent_mode_requires_a_finite_percent_in_open_unit_interval(percent) -
     with pytest.raises(ValueError, match="percent"):
         validate_trailing_sl_config(
             {"mode": "percent", "percent": percent},
-            supported=REPLAY_SUPPORTED_TRAILING_MODES,
+            supported=RISK_ENGINE_SUPPORTED_TRAILING_MODES,
             context="test",
         )
 
@@ -172,7 +169,7 @@ def test_percent_mode_without_percent_key_is_rejected() -> None:
     with pytest.raises(ValueError, match="percent"):
         validate_trailing_sl_config(
             {"mode": "percent"},
-            supported=REPLAY_SUPPORTED_TRAILING_MODES,
+            supported=RISK_ENGINE_SUPPORTED_TRAILING_MODES,
             context="test",
         )
 
@@ -180,7 +177,7 @@ def test_percent_mode_without_percent_key_is_rejected() -> None:
 def test_sl_config_returns_the_supported_mode() -> None:
     mode = validate_trailing_sl_config(
         {"mode": "percent", "percent": 0.02},
-        supported=REPLAY_SUPPORTED_TRAILING_MODES,
+        supported=RISK_ENGINE_SUPPORTED_TRAILING_MODES,
         context="test",
     )
     assert mode == "percent"

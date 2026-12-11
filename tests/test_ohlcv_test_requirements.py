@@ -26,8 +26,6 @@ EXPECTED_UNCOVERED = {
     "tests/strategies/test_cross_asset_momentum.py": "AAPL:1d",
     "tests/strategies/test_pine_supertrend_dema.py": "US500:1h",
     "tests/strategies/test_post_vix_dip_buy.py": "SPY:1d",
-    "tests/strategies/test_pynecore_orb.py": "US500:30m",
-    "tests/strategies/test_pynecore_sma_crossover.py": "SPY:1h",
     "tests/strategies/test_sector_rotation.py": "AAPL:1d",
     "tests/strategies/test_short_term_reversal.py": "AAPL:1d",
     "tests/strategies/test_stat_arb_pairs.py": "AAPL:1d",

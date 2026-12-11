@@ -19,7 +19,6 @@ import json
 import tempfile
 import uuid
 from pathlib import Path
-from types import SimpleNamespace
 
 import pandas as pd
 import pytest
@@ -797,109 +796,6 @@ def test_portfolio_rename_unsafe_id_with_db_record_returns_404(
 
     assert exc_info.value.status_code == 404
     assert saved == []
-
-
-# ---------------------------------------------------------------------------
-# Seam 6: CSV signal replay containment
-# ---------------------------------------------------------------------------
-
-
-def test_signal_replay_rejects_csv_outside_data_dir(security_client, tmp_path):
-    outside = Path(tempfile.mkdtemp()) / "signals.csv"
-    outside.write_text("Symbol;Action\nAAPL;buy\n", encoding="utf-8")
-
-    response = security_client.post(
-        "/api/backtests/run-from-signals",
-        json={
-            "signal_source": "csv",
-            "filepath": str(outside),
-            "start_date": "2024-01-01",
-            "end_date": "2024-01-31",
-        },
-    )
-
-    assert response.status_code == 403
-
-
-def test_signal_replay_accepts_csv_inside_data_dir(
-    security_client, tmp_path, monkeypatch
-):
-
-    csv_path = tmp_path / "signals" / "signals_demo.csv"
-    csv_path.parent.mkdir(parents=True, exist_ok=True)
-    csv_path.write_text(
-        "Symbol;Signal Price;Datum;Zeit;Signal Type\n"
-        "AAPL;173,79;2026-02-23;09:32:00-05:00;BUY\n"
-        "AAPL;175,10;2026-02-23;10:07:00-05:00;SELL\n",
-        encoding="utf-8",
-    )
-
-    captured: dict[str, object] = {}
-
-    class _FakeAdapter:
-        def __init__(self, **kwargs):
-            captured["adapter_kwargs"] = kwargs
-
-        def run(self, **kwargs):
-            from shared.models import (
-                BacktestMeta,
-                BacktestResult,
-                EquityPoint,
-            )
-
-            meta = BacktestMeta(
-                id=f"replay-{uuid.uuid4().hex[:8]}",
-                created_at="2026-03-11T10:00:00Z",
-                engine="native",
-                strategies=["CSV signals"],
-                backtest_start="2024-01-01",
-                backtest_end="2024-01-31",
-                initial_capital=100000.0,
-                duration_days=30,
-                data={"symbols": ["AAPL"], "timeframes": ["1h"]},
-            )
-            result = BacktestResult(
-                meta=meta,
-                trades=[],
-                equity_curve=[EquityPoint(time="2024-01-02T00:00:00Z", equity=100000.0)],
-            )
-            captured["run_kwargs"] = kwargs
-            return result
-
-    monkeypatch.setattr(viewer.routers.backtests, "SignalReplayAdapter", _FakeAdapter)
-    monkeypatch.setattr(shared.backtest_store, "save_result_to_sqlite", lambda _r: None)
-    monkeypatch.setattr(viewer.http_helpers, "_upsert_backtest_meta_cache", lambda _i: None)
-    monkeypatch.setattr(
-        viewer.http_helpers,
-        "legacy_viewer",
-        SimpleNamespace(
-            _load_ohlcv_df=lambda symbol, timeframe: pd.DataFrame(
-                {
-                    "timestamp": pd.date_range("2024-01-01T00:00:00Z", periods=4, freq="1h"),
-                    "open": [1.0] * 4,
-                    "high": [1.1] * 4,
-                    "low": [0.9] * 4,
-                    "close": [1.05] * 4,
-                    "volume": [10] * 4,
-                }
-            ),
-            BARS_BEFORE=60,
-            BARS_AFTER=25,
-        ),
-    )
-
-    response = security_client.post(
-        "/api/backtests/run-from-signals",
-        json={
-            "signal_source": "csv",
-            "filepath": str(csv_path),
-            "start_date": "2026-02-23",
-            "end_date": "2026-02-24",
-            "fees_zero": True,
-        },
-    )
-
-    assert response.status_code == 202, response.text
 
 
 # ---------------------------------------------------------------------------

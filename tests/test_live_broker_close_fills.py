@@ -334,9 +334,12 @@ def test_the_close_signal_is_the_parents_own_deployment_and_reducing_side(databa
     assert row.action == "sell"
     assert row.symbol == "AAPL"
     assert row.source == "broker_close"
-    assert [signal["signal_id"] for signal in database.list_live_signals_for_replay(
-        deployment_ids=[DEP_ENTRY], source="internal"
-    )] == [parent]
+    internal_ids = [
+        signal["signal_id"]
+        for signal in database.list_live_signals_for_deployments([DEP_ENTRY])
+        if signal["source"] == "internal"
+    ]
+    assert internal_ids == [parent]
 
 
 def test_a_redelivered_close_fill_is_stored_once(database) -> None:

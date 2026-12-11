@@ -13,9 +13,9 @@ A cell is only expressible as a job spec when ALL of these hold; otherwise
 engine path (the spec contract must never degrade a run the legacy path
 could execute without an explicit, logged fallback):
 
-- the engine is ``native`` — the spec's ``platform`` engine (#490). Frozen
-  engines (``lean``/``pynecore``) and test doubles stay on the legacy path
-  until the spec grows engine coverage.
+- the engine is ``native`` — the spec's ``platform`` engine (#490). Other
+  engines and test doubles stay on the legacy path until the spec grows
+  engine coverage.
 - the strategy resolves through the registry (slug/alias or the
   ``strategies/<slug>/<slug>.py`` convention) — arbitrary ``.py`` paths are
   refused by design (#541).
