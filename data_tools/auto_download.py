@@ -116,29 +116,6 @@ def is_us_equity_holiday(value: object) -> bool:
     )
 
 
-def _trading_minutes_between(
-    start_ts: pd.Timestamp,
-    end_ts: pd.Timestamp,
-    holidays: frozenset[date] = frozenset(),
-) -> float:
-    """Wall-clock minutes minus full-weekend overlap (CodeRabbit round)."""
-    return session_model.wall_clock_trading_minutes_between(start_ts, end_ts, holidays)
-
-
-def _parse_session_clock(value: object) -> int:
-    # Blank gets its own message: the shared parser folds blank and
-    # unparseable into None, so this pre-check is the only place that can
-    # distinguish them for the downloader's error. It must stay in sync with
-    # session_model._clock_is_blank.
-    text = str(value or "").strip()
-    if not text:
-        raise ValueError("session clock must not be empty")
-    minutes = session_model.parse_session_clock(value)
-    if minutes is None:
-        raise ValueError(f"invalid session clock: {value!r}")
-    return minutes
-
-
 def _explicit_session_window(
     session: Mapping[str, object] | tuple[str, str] | None,
     session_start: str | None,

@@ -41,20 +41,23 @@ def _valid_without_window_resolution() -> session_model.SessionWindowResolution:
 
 class TestSessionClockParsing:
     @pytest.mark.parametrize("value", ["25:00", "9-17"])
-    def test_malformed_clock_is_none_for_validate_and_raises_for_auto_download(
+    def test_malformed_clock_is_none_and_raises_for_the_downloader(
         self, value: str
     ) -> None:
-        assert validate._parse_session_clock(value) is None
+        assert session_model.parse_session_clock(value) is None
         with pytest.raises(ValueError, match="invalid session clock"):
-            auto_download._parse_session_clock(value)
+            auto_download._explicit_session_window(
+                {"start": value, "end": "16:00"}, None, None
+            )
 
     @pytest.mark.parametrize("value", [None, "", "   "])
-    def test_empty_clock_is_absent_for_validate_and_raises_for_auto_download(
-        self, value: object
-    ) -> None:
-        assert validate._parse_session_clock(value) is None
+    def test_empty_clock_is_none(self, value: object) -> None:
+        assert session_model.parse_session_clock(value) is None
+
+    @pytest.mark.parametrize("value", ["", "   "])
+    def test_empty_clock_raises_for_the_downloader(self, value: object) -> None:
         with pytest.raises(ValueError, match="session clock must not be empty"):
-            auto_download._parse_session_clock(value)
+            auto_download._explicit_session_window(None, value, "16:00")
 
     def test_numeric_zero_clock_stays_malformed_on_both_sides(self) -> None:
         # `0 or ""` folds a numeric zero to blank. Pin that both sides still
@@ -71,8 +74,7 @@ class TestSessionClockParsing:
 
     @pytest.mark.parametrize("value,expected", [("09:30", 570), ("24:00", 1440)])
     def test_valid_clock_agrees(self, value: str, expected: int) -> None:
-        assert validate._parse_session_clock(value) == expected
-        assert auto_download._parse_session_clock(value) == expected
+        assert session_model.parse_session_clock(value) == expected
 
 
 class TestExplicitSessionWindow:
@@ -285,15 +287,15 @@ class TestTradingMinutesAndBars:
         assert auto_download._expected_trading_bars(start, end, 60.0, None, holidays) == 26
 
     def test_wall_clock_trading_minutes_subtracts_weekend_and_holiday(self) -> None:
-        weekday = auto_download._trading_minutes_between(
+        weekday = session_model.wall_clock_trading_minutes_between(
             _ts("2024-01-02T12:00:00Z"), _ts("2024-01-04T10:00:00Z")
         )
-        holiday = auto_download._trading_minutes_between(
+        holiday = session_model.wall_clock_trading_minutes_between(
             _ts("2024-01-02T12:00:00Z"),
             _ts("2024-01-04T10:00:00Z"),
             frozenset({date(2024, 1, 3)}),
         )
-        weekend = auto_download._trading_minutes_between(
+        weekend = session_model.wall_clock_trading_minutes_between(
             _ts("2024-01-05T12:00:00Z"), _ts("2024-01-08T10:00:00Z")
         )
 

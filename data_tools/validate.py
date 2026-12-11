@@ -90,7 +90,7 @@ class _MalformedSession:
     configured, the value had no `start`/`end` separator, or a clock would not parse. The caller
     could not tell them apart - and for equity-like assets it does not merely shrug, it substitutes
     an *observed* window, so a configured session that never parsed was being silently replaced by
-    a guess. `data_tools/auto_download.py::_parse_session_clock` raises for the same inputs, so the
+    a guess. The downloader's resolver raises for the same inputs, so the
     two copies disagreed about what malformed means.
 
     This sentinel separates them without deciding anything: the caller below still maps malformed
@@ -106,10 +106,6 @@ class _MalformedSession:
 
 
 MALFORMED_SESSION = _MalformedSession()
-
-
-def _parse_session_clock(value: object) -> int | None:
-    return session_model.parse_session_clock(value)
 
 
 def _session_window(value: object) -> tuple[int, int] | _MalformedSession | None:
