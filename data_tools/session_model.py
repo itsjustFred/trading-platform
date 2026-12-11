@@ -168,6 +168,34 @@ def _first_mapping_value(mapping: Mapping[object, object], keys: tuple[str, ...]
     return None
 
 
+def _session_window_values(
+    value: object,
+) -> tuple[object, object] | SessionWindowResolution:
+    """Extract raw ``(start, end)`` values from a configured session.
+
+    Returns an absent/malformed resolution for inputs rejected before clock
+    parsing (an empty string, or a string with no ``-``/`` to `` separator).
+    """
+    if isinstance(value, Mapping):
+        return (
+            _first_mapping_value(value, ("start", "open", "session_start")),
+            _first_mapping_value(value, ("end", "close", "session_end")),
+        )
+    if isinstance(value, (tuple, list)) and len(value) == 2:
+        return value[0], value[1]
+    text = str(value).strip()
+    if not text:
+        return _absent()
+    if "-" in text:
+        separator = "-"
+    elif " to " in text:
+        separator = " to "
+    else:
+        return _malformed(SessionWindowReason.NO_SEPARATOR, detail=value)
+    start_value, end_value = text.split(separator, 1)
+    return start_value, end_value
+
+
 def resolve_explicit_session_window(
     session: object,
     session_start: object = None,
@@ -223,23 +251,10 @@ def resolve_session_window(value: object) -> SessionWindowResolution:
     """
     if value is None:
         return _absent()
-
-    start_value: object
-    end_value: object
-    if isinstance(value, Mapping):
-        start_value = _first_mapping_value(value, ("start", "open", "session_start"))
-        end_value = _first_mapping_value(value, ("end", "close", "session_end"))
-    elif isinstance(value, (tuple, list)) and len(value) == 2:
-        start_value, end_value = value
-    else:
-        text = str(value).strip()
-        if not text:
-            return _absent()
-        separator = "-" if "-" in text else (" to " if " to " in text else None)
-        if separator is None:
-            return _malformed(SessionWindowReason.NO_SEPARATOR, detail=value)
-        start_value, end_value = text.split(separator, 1)
-
+    values = _session_window_values(value)
+    if isinstance(values, SessionWindowResolution):
+        return values
+    start_value, end_value = values
     if start_value is None and end_value is None:
         return _absent()
     start_minutes = parse_session_clock(start_value)
@@ -282,6 +297,86 @@ def observed_session_window_median_of_days(
     return start_minutes, end_minutes
 
 
+def _start_edge_cut_explains(
+    day: pd.Timestamp,
+    window_start: int,
+    start_minutes: int,
+    start_ts: pd.Timestamp,
+    step: pd.Timedelta,
+    first_day: pd.Timestamp,
+) -> bool:
+    return (
+        day == first_day
+        and start_ts.normalize() == first_day
+        and start_ts > day + pd.Timedelta(minutes=start_minutes)
+        and day + pd.Timedelta(minutes=window_start)
+        <= start_ts
+        <= day + pd.Timedelta(minutes=window_start) + step
+    )
+
+
+def _end_edge_cut_explains(
+    day: pd.Timestamp,
+    window_end: int,
+    end_minutes: int,
+    end_ts: pd.Timestamp,
+    step_minutes: float,
+    last_day: pd.Timestamp,
+) -> bool:
+    return (
+        day == last_day
+        and end_ts.normalize() == last_day
+        and end_ts < day + pd.Timedelta(minutes=end_minutes)
+        and day + pd.Timedelta(minutes=window_end - int(step_minutes))
+        <= end_ts
+        <= day + pd.Timedelta(minutes=window_end)
+    )
+
+
+def _edge_aware_window_candidate(
+    day_windows: list[tuple[pd.Timestamp, int, int]],
+    step_minutes: float,
+    start_ts: pd.Timestamp | None,
+    end_ts: pd.Timestamp | None,
+) -> SessionWindow | None:
+    """Pick the session window when per-day windows differ, or ``None``.
+
+    Interior days must agree on one window; a differing first or last day is
+    accepted only when ``start_ts``/``end_ts`` show the requested range cut
+    that day inside the observed bars.
+    """
+    windows = {(start, end) for _, start, end in day_windows}
+    if len(windows) == 1:
+        return next(iter(windows))
+    if start_ts is None or end_ts is None or len(day_windows) < 2:
+        return None
+    first_day = day_windows[0][0]
+    last_day = day_windows[-1][0]
+    interior_windows = {
+        (start, end)
+        for day, start, end in day_windows
+        if first_day < day < last_day
+    }
+    if len(interior_windows) > 1:
+        return None
+    if interior_windows:
+        start_minutes, end_minutes = next(iter(interior_windows))
+    else:
+        start_minutes = day_windows[-1][1]
+        end_minutes = day_windows[0][2]
+    step = pd.Timedelta(minutes=int(step_minutes))
+    for day, window_start, window_end in day_windows:
+        if window_start != start_minutes and not _start_edge_cut_explains(
+            day, window_start, start_minutes, start_ts, step, first_day
+        ):
+            return None
+        if window_end != end_minutes and not _end_edge_cut_explains(
+            day, window_end, end_minutes, end_ts, step_minutes, last_day
+        ):
+            return None
+    return start_minutes, end_minutes
+
+
 def observed_session_window_edge_aware(
     stamps: list[pd.Timestamp],
     step_minutes: float,
@@ -313,46 +408,10 @@ def observed_session_window_edge_aware(
         )
         for day, rows in sorted(by_day.items())
     ]
-    windows = {(start, end) for _, start, end in day_windows}
-    if len(windows) == 1:
-        start_minutes, end_minutes = next(iter(windows))
-    else:
-        if start_ts is None or end_ts is None or len(day_windows) < 2:
-            return None
-        first_day = day_windows[0][0]
-        last_day = day_windows[-1][0]
-        interior_windows = {
-            (start, end)
-            for day, start, end in day_windows
-            if first_day < day < last_day
-        }
-        if len(interior_windows) > 1:
-            return None
-        if interior_windows:
-            start_minutes, end_minutes = next(iter(interior_windows))
-        else:
-            start_minutes = day_windows[-1][1]
-            end_minutes = day_windows[0][2]
-        step = pd.Timedelta(minutes=int(step_minutes))
-        for day, window_start, window_end in day_windows:
-            if window_start != start_minutes and not (
-                day == first_day
-                and start_ts.normalize() == first_day
-                and start_ts > day + pd.Timedelta(minutes=start_minutes)
-                and day + pd.Timedelta(minutes=window_start)
-                <= start_ts
-                <= day + pd.Timedelta(minutes=window_start) + step
-            ):
-                return None
-            if window_end != end_minutes and not (
-                day == last_day
-                and end_ts.normalize() == last_day
-                and end_ts < day + pd.Timedelta(minutes=end_minutes)
-                and day + pd.Timedelta(minutes=window_end - int(step_minutes))
-                <= end_ts
-                <= day + pd.Timedelta(minutes=window_end)
-            ):
-                return None
+    window = _edge_aware_window_candidate(day_windows, step_minutes, start_ts, end_ts)
+    if window is None:
+        return None
+    start_minutes, end_minutes = window
     if end_minutes - start_minutes < step_minutes * 3:
         return None
     return start_minutes, end_minutes
