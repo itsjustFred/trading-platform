@@ -254,3 +254,68 @@ def test_backtests_dir_follows_redirected_data_dir(
     assert backtests_dir() == data_dir / "backtests"
     # The import-time constant cannot follow the per-test redirect.
     assert backtests_dir() != backtest_store.BACKTESTS_DIR
+
+
+def test_sqlite_row_round_trips_every_runtime_meta_field(
+    isolated_db, tmp_path: Path
+) -> None:
+    """A new runtime field on ``BacktestMeta`` must reach BOTH stores.
+
+    The optimizer loads the base DB-first (#655/#666), so a field added to
+    the meta but missed in the ``_backtest_config`` snapshot (``save``) and
+    in ``_backtest_meta_from_record`` would silently serve the restore
+    default where the artifact still carries the real value — trials
+    replayed under a different fill/stop/sizing model than the base ran
+    with. Enumerating the dataclass fields makes the NEXT such field fail
+    here instead of in a live optimization.
+    """
+    import dataclasses
+
+    written = _result("bt-runtime-roundtrip")
+    written.meta.risk_per_trade_pct = 0.02
+    written.meta.max_position_exposure_pct = 0.05
+    written.meta.max_leverage = 3.0
+    written.meta.modeling_resolution = "open_close"
+    written.meta.signal_exit_fill = "next_open"
+    written.meta.allow_fallback_stop = False
+    written.meta.reject_missing_stop = True
+    written.meta.require_explicit_column_roles = True
+    written.meta.currency = "EUR"
+    written.meta.duration_days = 69
+    written.meta.total_bars = 500
+    written.meta.notes = "round-trip"
+    written.meta.tags = ["tag-a"]
+    written.meta.parameters = {"window": 10}
+
+    save(written, backtests_dir=tmp_path)
+    row_loaded = backtest_store.load_backtest_result("bt-runtime-roundtrip")
+    artifact_loaded = load("bt-runtime-roundtrip", backtests_dir=tmp_path)
+    assert row_loaded is not None
+    assert artifact_loaded is not None
+
+    # Not persisted in the row schema today; a row restores the defaults.
+    # The optimizer reads none of them (see the #666 equivalence check).
+    not_persisted = {"currency", "duration_days", "total_bars"}
+
+    for field in dataclasses.fields(BacktestMeta):
+        name = field.name
+        if name in not_persisted:
+            continue
+        row_value = getattr(row_loaded.meta, name)
+        artifact_value = getattr(artifact_loaded.meta, name)
+        written_value = getattr(written.meta, name)
+        if name == "data":
+            # The row adds the `_backtest_config` runtime snapshot under
+            # meta.data; everything else must come back verbatim.
+            assert artifact_value == {
+                key: value for key, value in row_value.items() if key != "_backtest_config"
+            }, name
+            continue
+        if name == "created_at":
+            # The row normalizes the timestamp through a SQL column —
+            # compare instants, not spellings.
+            assert datetime.fromisoformat(str(row_value)) == datetime.fromisoformat(
+                str(artifact_value)
+            ) == datetime.fromisoformat(str(written_value)), name
+            continue
+        assert row_value == artifact_value == written_value, name

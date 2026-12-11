@@ -228,6 +228,13 @@ def save_result_to_sqlite(
         session.exec(delete(IndicatorRecord).where(IndicatorRecord.backtest_id == backtest_id))
 
         stored_data = dict(result.meta.data or {})
+        # Runtime snapshot the DB-first read (#655) rebuilds meta from. When
+        # you add a runtime field to ``BacktestMeta``, add it HERE and to
+        # ``_backtest_meta_from_record`` below — or the row silently serves
+        # the restore default where the artifact carries the real value.
+        # tests/test_backtest_store.py::
+        # test_sqlite_row_round_trips_every_runtime_meta_field fails until
+        # both land.
         stored_data["_backtest_config"] = {
             "risk_per_trade_pct": result.meta.risk_per_trade_pct,
             "max_position_exposure_pct": result.meta.max_position_exposure_pct,
@@ -1184,6 +1191,12 @@ def _build_backtest_equity_curve(equity_rows: list[Any]) -> list[EquityPointMode
 
 
 def _backtest_meta_from_record(backtest: BacktestRecord) -> BacktestMeta:
+    # Mirror of the `_backtest_config` snapshot written by `save` above: a
+    # runtime field added to ``BacktestMeta`` must land in BOTH places, or a
+    # DB-first read restores the default where the artifact carries the real
+    # value. tests/test_backtest_store.py::
+    # test_sqlite_row_round_trips_every_runtime_meta_field fails until both
+    # land.
     data = backtest.data or {}
     runtime = data.get("_backtest_config", {}) if isinstance(data, dict) else {}
     return BacktestMeta(
