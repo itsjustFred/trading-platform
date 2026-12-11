@@ -124,8 +124,24 @@ def _repo_args(repo: str) -> list[str]:
     return ["-R", repo] if repo else []
 
 
+def _check_runner_label(runner: str) -> None:
+    """Refuse a value that is not a plain runner label.
+
+    The rejected value is unvalidated operator input and the message can end
+    up in CI logs and terminal scrollback, so it reports the shape, never the
+    value (a pasted secret must not be echoed). The regex requires at least
+    one character, so it also refuses the empty string.
+    """
+    if not _RUNNER_LABEL_RE.fullmatch(runner):
+        raise JobSpecError(
+            f"invalid --runner value ({len(runner)} chars): expected a runner "
+            "label (letters, digits, '.', '_' or '-', no whitespace)"
+        )
+
+
 def _dispatch(
     spec_input: str,
+    *,
     ref: str,
     repo: str,
     correlation_id: str,
@@ -146,6 +162,7 @@ def _dispatch(
     # override — an absent input lets the workflow fall back to
     # vars.BACKTEST_RUNNER || 'ubuntu-latest'.
     if runner is not None:
+        _check_runner_label(runner)
         args += ["-f", f"runner={runner}"]
     _gh([*args, *_repo_args(repo)])
 
@@ -551,19 +568,14 @@ def _run_outcome_exit(out_dir: Path, run_id: int, watch_failed: bool) -> int:
 def main(argv: list[str] | None = None) -> int:
     args = _build_parser().parse_args(argv)
     runner = args.runner
-    # The regex requires at least one character, so fullmatch alone also
-    # refuses the empty string — no separate emptiness check is needed.
-    if runner is not None and not _RUNNER_LABEL_RE.fullmatch(runner):
-        # The rejected value is unvalidated operator input and this line can
-        # end up in CI logs and terminal scrollback — report the shape,
-        # never the value (a pasted secret must not be echoed).
-        print(
-            f"error: invalid --runner value ({len(runner)} chars): expected "
-            "a runner label (letters, digits, '.', '_' or '-', no "
-            "whitespace)",
-            file=sys.stderr,
-        )
-        return 1
+    if runner is not None:
+        # Checked again in _dispatch; failing here first means an invalid
+        # label never costs a spec validation or a gh call.
+        try:
+            _check_runner_label(runner)
+        except JobSpecError as exc:
+            print(f"error: {exc}", file=sys.stderr)
+            return 1
     try:
         spec, spec_path = _inputs.resolve_spec_input(args.spec)
     except JobSpecError as exc:
@@ -597,7 +609,13 @@ def main(argv: list[str] | None = None) -> int:
         return 1
     correlation_id = secrets.token_hex(8)
     try:
-        _dispatch(dispatch_input, args.ref, args.repo, correlation_id, runner)
+        _dispatch(
+            dispatch_input,
+            ref=args.ref,
+            repo=args.repo,
+            correlation_id=correlation_id,
+            runner=runner,
+        )
         print(f"dispatched {WORKFLOW} on {args.ref} (correlation {correlation_id})")
         run_id = _wait_for_run(correlation_id, args.ref, args.repo)
         print(f"run {run_id} started; watching")

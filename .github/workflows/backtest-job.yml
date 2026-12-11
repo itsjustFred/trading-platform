@@ -52,9 +52,12 @@ on:
         type: string
         default: ""
 
+# The resolved runner label is part of the title, so every run shows which
+# machine it ran on; the dispatcher matches on the correlation id substring.
 run-name: >-
   backtest-job${{ inputs.correlation_id != '' &&
   format(' [{0}]', inputs.correlation_id) || '' }}
+  on ${{ inputs.runner || vars.BACKTEST_RUNNER || 'ubuntu-latest' }}
 
 permissions:
   contents: read

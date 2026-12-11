@@ -228,6 +228,20 @@ def test_backtest_job_runner_override_matches_platform_pattern() -> None:
                     f"step {step.get('name', '?')!r} interpolates the runner "
                     "input into run: — pass it via env: instead"
                 )
+            # with: values reach actions (cache keys, composite inputs) just
+            # as unfiltered; only runs-on and run-name may read the label.
+            for value in (step.get("with") or {}).values():
+                assert "inputs.runner" not in str(value), (
+                    f"step {step.get('name', '?')!r} passes the runner input "
+                    "into with:"
+                )
+
+    # Provenance: the resolved label is stamped into the run title next to
+    # the correlation id, so every dispatched run shows where it ran.
+    assert (
+        "inputs.runner || vars.BACKTEST_RUNNER || 'ubuntu-latest'"
+        in str(job["run-name"])
+    )
 
 
 def test_ci_cancels_only_superseded_pr_runs() -> None:

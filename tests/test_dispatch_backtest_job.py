@@ -966,3 +966,25 @@ def test_result_json_that_is_not_a_json_object_is_refused(
     assert rc == 1
     assert "result.json" in capsys.readouterr().err
     assert not out.exists() or not any(out.iterdir())
+
+
+@pytest.mark.parametrize("bad_runner", ["has space", "", "a;b", "x" * 200])
+def test_dispatch_itself_refuses_an_invalid_runner_label(fake_gh, bad_runner) -> None:
+    # The label check sits at the boundary the value crosses, not only in
+    # main(): a direct caller of _dispatch must not reach `gh workflow run`
+    # with an unchecked label, and the error must not echo the value.
+    fake = fake_gh()
+    with pytest.raises(dj.JobSpecError) as excinfo:
+        dj._dispatch(
+            "spec", ref="main", repo="", correlation_id="cid", runner=bad_runner
+        )
+    assert fake.calls == []
+    if bad_runner:
+        assert bad_runner not in str(excinfo.value)
+
+
+def test_dispatch_arguments_are_keyword_only() -> None:
+    # ref and repo are both str: a positional reorder would type-check and
+    # send the repo as --ref. Keyword-only parameters make that a TypeError.
+    with pytest.raises(TypeError):
+        dj._dispatch("spec", "main", "", "cid", None)  # type: ignore[misc]

@@ -734,8 +734,13 @@ overrides everything for a single dispatch, the repository variable
 to a self-hosted runner with no workflow edit, and `ubuntu-latest` stays
 the default until then. `scripts/dispatch_backtest_job.py --runner
 <label>` sends the input through `gh workflow run`; the value is
-validated as a runner label (non-empty, no whitespace) before dispatch
-and the input is omitted entirely when the flag is unset.
+validated as a runner label before dispatch (`scripts/dispatch_backtest_job.py::_RUNNER_LABEL_RE`:
+1–128 characters, letters, digits, `.`, `_` or `-`; a rejected value is
+never echoed) and the input is omitted entirely when the flag is unset.
+The resolved label is part of the run's `run-name`
+(`backtest-job [<correlation id>] on <label>`), so every run shows which
+runner it used. A label no runner carries leaves the run queued until
+GitHub cancels it; the script keeps watching until then.
 
 **Dispatching from a checkout** — `scripts/dispatch_backtest_job.py`
 validates the spec locally first (a spec that would fail on the runner
