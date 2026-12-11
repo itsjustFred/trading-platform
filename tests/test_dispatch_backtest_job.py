@@ -344,17 +344,26 @@ def test_runner_label_regex_accepts_valid_labels(good_label) -> None:
     assert dj._RUNNER_LABEL_RE.fullmatch(good_label)
 
 
-def test_wait_for_run_matches_the_bracketed_id_not_a_label_substring(
-    monkeypatch,
+@pytest.mark.parametrize(
+    "decoy_title",
+    [
+        # The label spells the id without brackets: a bare substring match
+        # would adopt this run.
+        "backtest-job [cafebabecafebabe] on deadbeefdeadbeef",
+        # A UI dispatch skips _RUNNER_LABEL_RE, so its label can carry
+        # brackets of its own; the id must still match only as the first
+        # bracketed field, not anywhere in the title.
+        "backtest-job [cafebabecafebabe] on x [deadbeefdeadbeef] y",
+    ],
+)
+def test_wait_for_run_matches_only_the_bracketed_id_field(
+    monkeypatch, decoy_title
 ) -> None:
-    # The run-name now ends with "on <label>", and the label is operator
-    # input: a label that spells another dispatch's correlation id must not
-    # make this dispatcher adopt that run and download its results.
+    # The run-name ends with "on <label>", and the label is operator input:
+    # it must never make this dispatcher adopt another dispatch's run and
+    # download its results.
     cid = "deadbeefdeadbeef"
-    titles = {
-        999: f"backtest-job [cafebabecafebabe] on {cid}",
-        1001: f"backtest-job [{cid}] on ubuntu-latest",
-    }
+    titles = {999: decoy_title, 1001: f"backtest-job [{cid}] on ubuntu-latest"}
     monkeypatch.setattr(dj, "_run_titles", lambda ref, repo: titles)
     assert dj._wait_for_run(cid, "main", "") == 1001
 
@@ -1003,3 +1012,16 @@ def test_dispatch_arguments_are_keyword_only() -> None:
     # send the repo as --ref. Keyword-only parameters make that a TypeError.
     with pytest.raises(TypeError):
         dj._dispatch("spec", "main", "", "cid", None)  # type: ignore[misc]
+
+
+def test_job_spec_error_from_dispatch_exits_cleanly(tmp_path, monkeypatch, capsys) -> None:
+    # _dispatch's label check is the backstop behind main's pre-check; if the
+    # pre-check ever goes away the raise must still surface as `error: ...`
+    # plus exit 1, not as a traceback out of the CLI.
+    def boom(*args, **kwargs):
+        raise dj.JobSpecError("invalid --runner value")
+
+    monkeypatch.setattr(dj, "_dispatch", boom)
+    rc = dj.main(["--spec", _spec_json(), "--out", str(tmp_path / "out")])
+    assert rc == 1
+    assert "invalid --runner" in capsys.readouterr().err

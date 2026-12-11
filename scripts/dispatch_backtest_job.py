@@ -74,6 +74,9 @@ WORKFLOW = "backtest-job.yml"
 ARTIFACT_NAME = "backtest-job-results"
 SUMMARY_JSON = "summary.json"
 DEFAULT_REF = "main"
+#: The workflow's ``run-name`` starts with this; the dispatcher matches the
+#: correlation id as the field right after it (``backtest-job [<id>] on ...``).
+RUN_NAME_PREFIX = "backtest-job"
 
 #: How long to wait for the dispatched run to appear in `gh run list`, and
 #: how often to ask. GitHub registers a workflow_dispatch run within seconds;
@@ -211,16 +214,17 @@ def _wait_for_run(
 ) -> int:
     """Poll ``gh run list`` until the run stamped with ``correlation_id`` appears.
 
-    The workflow's ``run-name`` carries the id bracketed, so the match is on
-    that field in ``displayTitle`` — never "the newest run that was not there
-    before", which a concurrent dispatch of the same workflow would win, and
-    never a bare substring of the title, which now also holds the
-    operator-supplied runner label (``backtest-job [<id>] on <label>``).
+    The workflow's ``run-name`` is ``backtest-job [<id>] on <label>``, so the
+    match is on the id as the leading bracketed field — never "the newest run
+    that was not there before", which a concurrent dispatch of the same
+    workflow would win, and never a substring anywhere in the title: the
+    label is operator input (a UI dispatch skips the label check) and could
+    otherwise spell an id of its own.
     """
-    marker = f"[{correlation_id}]"
+    marker = f"{RUN_NAME_PREFIX} [{correlation_id}]"
     for _ in range(polls):
         for run_id, title in _run_titles(ref, repo).items():
-            if marker in title:
+            if title.startswith(marker):
                 return run_id
         _sleep(interval)
     raise TimeoutError(
@@ -629,7 +633,7 @@ def main(argv: list[str] | None = None) -> int:
         print(f"dispatched {WORKFLOW} on {args.ref} (correlation {correlation_id})")
         run_id = _wait_for_run(correlation_id, args.ref, args.repo)
         print(f"run {run_id} started; watching")
-    except (subprocess.CalledProcessError, OSError) as exc:
+    except (subprocess.CalledProcessError, OSError, JobSpecError) as exc:
         print(f"error: dispatch/run lookup failed: {exc}", file=sys.stderr)
         return 1
 

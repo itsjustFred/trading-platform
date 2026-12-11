@@ -247,9 +247,24 @@ def test_backtest_job_runner_override_matches_platform_pattern() -> None:
                     f"step {step.get('name', '?')!r} passes the runner input "
                     "into with:"
                 )
+            # env: and uses: are the other two ways into a step: an env var
+            # holding the label reaches an unquoted `$VAR` in run:, and a
+            # composite action gets it as an input.
+            for value in (step.get("env") or {}).values():
+                assert "inputs.runner" not in str(value), (
+                    f"step {step.get('name', '?')!r} puts the runner input "
+                    "into env:"
+                )
+            assert "inputs.runner" not in str(step.get("uses", "")), (
+                f"step {step.get('name', '?')!r} passes the runner input to uses:"
+            )
 
     # Provenance: the resolved label is stamped into the run title next to
-    # the correlation id, so every dispatched run shows where it ran.
+    # the correlation id, so every dispatched run shows where it ran. The
+    # prefix is what dispatch_backtest_job matches on, so pin it too.
+    assert str(job["run-name"]).startswith("backtest-job"), (
+        "the dispatcher matches run-name by its 'backtest-job [<id>]' prefix"
+    )
     assert (
         "inputs.runner || vars.BACKTEST_RUNNER || 'ubuntu-latest'"
         in str(job["run-name"])
