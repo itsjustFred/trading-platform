@@ -109,6 +109,16 @@ def test_parse_recovery_spec_rejects_bool_sizing_on_typed_path():
     assert recovery.parse_recovery_spec(spec, "backtest") is None
 
 
+@pytest.mark.parametrize("field", ["slippage_bps", "slippage_default_bps"])
+def test_recovery_parameters_reject_bool_slippage(field):
+    from viewer.tasks import recovery
+
+    with pytest.raises(ValueError, match="bool is not a valid sizing value"):
+        recovery.BacktestRecoveryParameters(
+            strategy="demo", engine="native", symbols=["AAPL"], **{field: True}
+        )
+
+
 def test_download_request_rejects_bool_list_items():
     from viewer.tasks import recovery
 
@@ -368,3 +378,67 @@ def test_every_helpers_lookup_resolves_on_http_helpers():
 
     missing = sorted(name for name in looked_up if not hasattr(http_helpers, name))
     assert missing == []
+
+
+@pytest.mark.parametrize(
+    "costs",
+    [
+        {"fees": {"rate": 0.001, "flat_per_trade": 0.5}, "slippage": "bps", "slippage_bps": 5.0},
+        {"fees": {"rate": 0.001}, "slippage": "spread", "slippage_default_bps": 2.0},
+    ],
+)
+def test_backtest_recovery_spec_round_trips_cost_fields(costs):
+    """#635: a recovered/restarted backtest keeps its explicit cost fields."""
+    from viewer.tasks import recovery
+
+    spec = {
+        "version": 1,
+        "kind": "backtest",
+        "operation": "run",
+        "parameters": {"strategy": "demo", "symbols": ["AAPL"], **costs},
+    }
+    parsed = recovery.parse_recovery_spec({"task_spec": spec}, "backtest")
+    assert parsed is not None
+    request = recovery.backtest_request_from_recovery_spec(parsed)
+    for key in ("fees", "slippage", "slippage_bps", "slippage_default_bps"):
+        assert getattr(request, key) == costs.get(key)
+
+
+def test_backtest_recovery_spec_without_cost_fields_has_none():
+    from viewer.tasks import recovery
+
+    parsed = recovery.parse_recovery_spec(
+        {
+            "task_spec": {
+                "version": 1,
+                "kind": "backtest",
+                "operation": "run",
+                "parameters": {"strategy": "demo", "symbols": ["AAPL"]},
+            }
+        },
+        "backtest",
+    )
+    assert parsed is not None
+    request = recovery.backtest_request_from_recovery_spec(parsed)
+    assert request.fees is None
+    assert request.slippage is None
+    assert request.slippage_bps is None
+    assert request.slippage_default_bps is None
+
+
+@pytest.mark.parametrize("field", ["slippage_bps", "slippage_default_bps"])
+@pytest.mark.parametrize("bad", [float("nan"), float("inf"), -1.0, True, "x"])
+def test_backtest_request_rejects_invalid_cost_fields(field, bad):
+    from viewer.tasks import recovery
+
+    with pytest.raises(ValueError):
+        recovery.backtest_request_from_recovery_spec(
+            {
+                "parameters": {
+                    "strategy": "demo",
+                    "engine": "native",
+                    "symbols": ["AAPL"],
+                    field: bad,
+                }
+            }
+        )

@@ -318,6 +318,21 @@
       "title": "Engine",
       "type": "string"
      },
+     "fees": {
+      "anyOf": [
+       {
+        "type": "string"
+       },
+       {
+        "additionalProperties": true,
+        "type": "object"
+       },
+       {
+        "type": "null"
+       }
+      ],
+      "title": "Fees"
+     },
      "intrabar_resolution": {
       "anyOf": [
        {
@@ -383,6 +398,48 @@
        }
       ],
       "title": "Risk Per Trade Pct"
+     },
+     "slippage": {
+      "anyOf": [
+       {
+        "enum": [
+         "none",
+         "zero",
+         "spread",
+         "bps",
+         "auto"
+        ],
+        "type": "string"
+       },
+       {
+        "type": "null"
+       }
+      ],
+      "title": "Slippage"
+     },
+     "slippage_bps": {
+      "anyOf": [
+       {
+        "minimum": 0.0,
+        "type": "number"
+       },
+       {
+        "type": "null"
+       }
+      ],
+      "title": "Slippage Bps"
+     },
+     "slippage_default_bps": {
+      "anyOf": [
+       {
+        "minimum": 0.0,
+        "type": "number"
+       },
+       {
+        "type": "null"
+       }
+      ],
+      "title": "Slippage Default Bps"
      },
      "start": {
       "default": "",
