@@ -63,6 +63,7 @@ from __future__ import annotations
 import asyncio
 import math
 import re
+import time
 from collections.abc import Callable, Iterable, Mapping
 from datetime import datetime, timezone
 from pathlib import Path
@@ -696,6 +697,17 @@ def _gate_scope(
 #: when the P&L becomes measurable again - is the surface an operator needs.
 _PNL_UNMEASURABLE_ALERTED: set[tuple[str, str]] = set()
 
+#: Grace before an ``unusable_quote`` episode pages (#663). A cTrader quote
+#: request that times out at a busy bar boundary (the US cash open) recovers
+#: on the next poll; paging each one trains operators to ignore this alert.
+#: The measurement still returns ``None`` at once - entries are refused from
+#: the first failed quote - only the ERROR waits until the gap has lasted
+#: this long, i.e. survived the next minute poll.
+UNUSABLE_QUOTE_PAGE_GRACE_SECONDS = 45.0
+
+#: ``account_id`` -> monotonic time its current ``unusable_quote`` gap began.
+_UNUSABLE_QUOTE_SINCE: dict[str, float] = {}
+
 #: Pip values cached per ``(account_id, symbol, UTC day)``: the poll resolves
 #: the pip value of EVERY symbol the account ever traded, once a minute. The
 #: account id is part of the key because a pip value is in the ACCOUNT's
@@ -742,6 +754,7 @@ def _alert_pnl_unmeasurable(
 
 def _clear_pnl_unmeasurable(account_id: str) -> None:
     """End every unmeasurable-P&L episode on ``account_id`` (P&L measured)."""
+    _UNUSABLE_QUOTE_SINCE.pop(str(account_id), None)
     _PNL_UNMEASURABLE_ALERTED.difference_update(
         {
             key
@@ -820,7 +833,9 @@ async def account_deployment_trading_pnls(
     ledger may be missing fills, #277/#330), or an unreadable ledger. Callers
     treat ``None`` as "deployment scopes cannot be evaluated" and fail
     closed: an unmeasurable P&L is never "no loss". Every ``None`` also raises
-    one ERROR ``loss_breaker_pnl_unmeasurable`` alert per episode.
+    one ERROR ``loss_breaker_pnl_unmeasurable`` alert per episode - for
+    ``unusable_quote`` only once the gap outlasts
+    :data:`UNUSABLE_QUOTE_PAGE_GRACE_SECONDS` (#663).
     """
     try:
         unresolved_flags = await asyncio.to_thread(
@@ -890,9 +905,14 @@ async def account_deployment_trading_pnls(
                 exc,
                 extra={"data": {"account_id": account_id, "symbol": symbol}},
             )
-            _alert_pnl_unmeasurable(
-                account_id, "unusable_quote", {"symbol": symbol}
-            )
+            now = time.monotonic()
+            since = _UNUSABLE_QUOTE_SINCE.setdefault(str(account_id), now)
+            if now - since >= UNUSABLE_QUOTE_PAGE_GRACE_SECONDS:
+                _alert_pnl_unmeasurable(
+                    account_id,
+                    "unusable_quote",
+                    {"symbol": symbol, "gap_seconds": round(now - since, 1)},
+                )
             return None
         marks[symbol] = (bid, ask)
     pnls: dict[str, float] = {}

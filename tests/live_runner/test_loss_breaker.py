@@ -3449,3 +3449,75 @@ def test_tripped_loss_breaker_pending_cancel_runs_on_the_shutdown_ledger(
         f"the pending-entry cancel ran outside the shutdown ledger: "
         f"inflight={inflight_during_cancel}"
     )
+
+
+# ─── #663: a transient quote gap fails closed at once but pages only if it persists ──
+
+
+def _unmeasurable_alerts(caplog) -> list:
+    return [
+        r for r in caplog.records
+        if getattr(r, "data", {}).get("alert") == "loss_breaker_pnl_unmeasurable"
+    ]
+
+
+def test_transient_quote_gap_fails_closed_without_paging(caplog, monkeypatch):
+    """#663: one unusable quote (a cTrader timeout at the US open) refuses at
+    once - the measurement is ``None`` - but raises no ERROR page while the
+    gap is younger than the grace; a measurable P&L ends the episode."""
+    import logging
+
+    from live_runner.loss_breaker import account_deployment_trading_pnls
+
+    clock = [1000.0]
+    monkeypatch.setattr(loss_breaker.time, "monotonic", lambda: clock[0])
+    dep_id = str(uuid4())
+    _persist_fill("acc-gap", dep_id, "AAPL", "buy", 10.0, 100.0)
+    with caplog.at_level(logging.WARNING, logger=loss_breaker.logger.name):
+        assert asyncio.run(
+            account_deployment_trading_pnls(_PnlAdapter(quote_fails=True), "acc-gap")
+        ) is None
+        clock[0] += 5.0
+        assert asyncio.run(
+            account_deployment_trading_pnls(_PnlAdapter(quote_fails=True), "acc-gap")
+        ) is None
+        clock[0] += 60.0
+        assert asyncio.run(
+            account_deployment_trading_pnls(_PnlAdapter(100.0), "acc-gap")
+        ) is not None
+        clock[0] += 60.0
+        assert asyncio.run(
+            account_deployment_trading_pnls(_PnlAdapter(quote_fails=True), "acc-gap")
+        ) is None
+    assert _unmeasurable_alerts(caplog) == []
+    # The refusal itself stays visible below ERROR.
+    assert any(
+        "no usable quote" in r.getMessage() and r.levelno == logging.WARNING
+        for r in caplog.records
+    )
+
+
+def test_persistent_quote_gap_pages_once(caplog, monkeypatch):
+    """#663: a gap still there after the grace pages exactly one ERROR."""
+    import logging
+
+    from live_runner.loss_breaker import (
+        UNUSABLE_QUOTE_PAGE_GRACE_SECONDS,
+        account_deployment_trading_pnls,
+    )
+
+    clock = [1000.0]
+    monkeypatch.setattr(loss_breaker.time, "monotonic", lambda: clock[0])
+    dep_id = str(uuid4())
+    _persist_fill("acc-gap2", dep_id, "AAPL", "buy", 10.0, 100.0)
+    with caplog.at_level(logging.ERROR, logger=loss_breaker.logger.name):
+        for _ in range(4):
+            assert asyncio.run(
+                account_deployment_trading_pnls(_PnlAdapter(quote_fails=True), "acc-gap2")
+            ) is None
+            clock[0] += UNUSABLE_QUOTE_PAGE_GRACE_SECONDS
+    alerts = _unmeasurable_alerts(caplog)
+    assert len(alerts) == 1
+    assert alerts[0].data["reason"] == "unusable_quote"
+    assert alerts[0].data["symbol"] == "AAPL"
+    assert alerts[0].data["gap_seconds"] >= UNUSABLE_QUOTE_PAGE_GRACE_SECONDS
