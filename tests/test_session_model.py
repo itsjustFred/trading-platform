@@ -14,7 +14,7 @@ from datetime import date
 import pandas as pd
 import pytest
 
-from data_tools import auto_download, validate
+from data_tools import auto_download, session_model, validate
 
 
 def _ts(value: str) -> pd.Timestamp:
@@ -263,3 +263,50 @@ class TestGapClassification:
         assert validate._session_window(session) is validate.MALFORMED_SESSION
         assert absent == "session"
         assert malformed == absent
+
+
+class TestSharedSessionModel:
+    def test_resolve_session_window_returns_explicit_states(self) -> None:
+        assert (
+            session_model.resolve_session_window(None).status
+            is session_model.SessionWindowStatus.ABSENT
+        )
+        malformed = session_model.resolve_session_window("25:00-16:00")
+        assert malformed.status is session_model.SessionWindowStatus.MALFORMED
+        assert malformed.window is None
+        valid = session_model.resolve_session_window("18:00 to 17:00")
+        assert valid.status is session_model.SessionWindowStatus.VALID
+        assert valid.window == (1080, 2460)
+
+    def test_resolve_explicit_session_window_returns_explicit_states(self) -> None:
+        assert (
+            session_model.resolve_explicit_session_window(None, None, None).status
+            is session_model.SessionWindowStatus.ABSENT
+        )
+        # The downloader policy does not accept the validator's string form.
+        assert (
+            session_model.resolve_explicit_session_window("09:30-16:00", None, None).status
+            is session_model.SessionWindowStatus.ABSENT
+        )
+        malformed = session_model.resolve_explicit_session_window(
+            {"start": "18:00", "end": "17:00"}, None, None
+        )
+        assert malformed.status is session_model.SessionWindowStatus.MALFORMED
+        assert malformed.reason is session_model.SessionWindowReason.END_NOT_AFTER_START
+        valid = session_model.resolve_explicit_session_window(
+            {"start": "09:30", "end": "16:00"}, None, None
+        )
+        assert valid.status is session_model.SessionWindowStatus.VALID
+        assert valid.window == (570, 960)
+
+    def test_parse_session_clock_never_raises(self) -> None:
+        assert session_model.parse_session_clock("25:00") is None
+        assert session_model.parse_session_clock("9-17") is None
+        assert session_model.parse_session_clock("") is None
+        assert session_model.parse_session_clock("24:00") == 1440
+        assert session_model.parse_session_clock("09:30") == 570
+
+    def test_nyse_holidays_delegate_to_market_calendar(self) -> None:
+        holidays = session_model.nyse_holidays(2024)
+        assert "2024-07-04" in holidays
+        assert "2024-07-06" not in holidays

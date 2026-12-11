@@ -27,7 +27,8 @@ from pathlib import Path
 
 import pandas as pd
 
-from data_tools.auto_download import TIMEFRAME_MINUTES, _nyse_holidays
+from data_tools import session_model
+from data_tools.auto_download import TIMEFRAME_MINUTES
 from data_tools.path_safety import ensure_dataset_path_within
 from shared import venue_calendar
 from shared.constants import DATA_DIR, normalize_timeframe
@@ -108,50 +109,23 @@ MALFORMED_SESSION = _MalformedSession()
 
 
 def _parse_session_clock(value: object) -> int | None:
-    if value is None:
-        return None
-    text = str(value).strip()
-    if not text:
-        return None
-    if text in {"24:00", "24:00:00"}:
-        return 1440
-    parsed = pd.to_datetime(f"2000-01-01 {text}", errors="coerce")
-    if pd.isna(parsed):
-        return None
-    return int(parsed.hour * 60 + parsed.minute)
+    return session_model.parse_session_clock(value)
 
 
 def _session_window(value: object) -> tuple[int, int] | _MalformedSession | None:
     """Resolve a session to `(start_minutes, end_minutes)`.
 
     Returns `None` when **no** session was configured, `MALFORMED_SESSION` when one was configured
-    but could not be parsed, and the window otherwise. The three cases used to share `None`.
+    but could not be parsed, and the window otherwise. The shared resolver distinguishes the same
+    three states; this wrapper keeps the validator's sentinel/reporting policy.
     """
-    if value is None:
-        return None
-    if isinstance(value, Mapping):
-        start = value.get("start", value.get("open", value.get("session_start")))
-        end = value.get("end", value.get("close", value.get("session_end")))
-    elif isinstance(value, (tuple, list)) and len(value) == 2:
-        start, end = value
-    else:
-        text = str(value).strip()
-        if not text:
-            # An empty string is an *empty* configuration, not a broken one.
-            return None
-        separator = "-" if "-" in text else (" to " if " to " in text else None)
-        if separator is None:
-            return MALFORMED_SESSION
-        start, end = text.split(separator, 1)
-    if start is None and end is None:
-        return None
-    start_minutes = _parse_session_clock(start)
-    end_minutes = _parse_session_clock(end)
-    if start_minutes is None or end_minutes is None:
+    resolution = session_model.resolve_session_window(value)
+    if resolution.status is session_model.SessionWindowStatus.MALFORMED:
         return MALFORMED_SESSION
-    if end_minutes <= start_minutes:
-        end_minutes += 1440
-    return start_minutes, end_minutes
+    if resolution.status is session_model.SessionWindowStatus.ABSENT:
+        return None
+    assert resolution.window is not None
+    return resolution.window
 
 
 def _holiday_dates(
@@ -175,7 +149,7 @@ def _holiday_dates(
                 dates.add(pd.Timestamp(parsed).date().isoformat())
     if include_nyse:
         for year in range(start_year - 1, end_year + 2):
-            dates |= _nyse_holidays(year)
+            dates |= session_model.nyse_holidays(year)
     return dates
 
 
@@ -184,25 +158,9 @@ def _observed_session_window(
 ) -> tuple[int, int] | None:
     normalized = normalize_timeframe(str(timeframe).strip())
     step_minutes = TIMEFRAME_MINUTES.get(normalized)
-    if step_minutes is None or step_minutes >= 1440.0 or len(timestamps) < 2:
+    if step_minutes is None:
         return None
-    by_day: dict[pd.Timestamp, list[pd.Timestamp]] = {}
-    for timestamp in timestamps:
-        by_day.setdefault(timestamp.normalize(), []).append(timestamp)
-    starts = [
-        min(int(point.hour * 60 + point.minute) for point in points)
-        for points in by_day.values()
-    ]
-    ends = [
-        max(int(point.hour * 60 + point.minute) for point in points)
-        + int(step_minutes)
-        for points in by_day.values()
-    ]
-    start_minutes = round(float(sorted(starts)[len(starts) // 2]))
-    end_minutes = round(float(sorted(ends)[len(ends) // 2]))
-    if end_minutes <= start_minutes or end_minutes - start_minutes < step_minutes * 2:
-        return None
-    return start_minutes, end_minutes
+    return session_model.observed_session_window_median_of_days(timestamps, step_minutes)
 
 
 def _session_overlap(

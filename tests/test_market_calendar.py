@@ -382,12 +382,12 @@ def _reference_nyse_holidays(year: int) -> frozenset[str]:
 
 
 @pytest.mark.parametrize("year", range(2000, 2031))
-def test_auto_download_holidays_equal_the_old_table_plus_special_closures(year):
-    from data_tools.auto_download import _nyse_holidays
+def test_nyse_holidays_equal_the_old_table_plus_special_closures(year):
+    from data_tools.session_model import nyse_holidays
 
     special = {
         day.isoformat()
         for day in market_calendar.SPECIAL_CLOSURES
         if day.year == year
     }
-    assert _nyse_holidays(year) == _reference_nyse_holidays(year) | special
+    assert nyse_holidays(year) == _reference_nyse_holidays(year) | special

@@ -1,0 +1,492 @@
+"""Session-window parsing and trading-minute math for ``data_tools``.
+
+This module owns the mechanics that used to be copied between
+``data_tools.auto_download`` and ``data_tools.validate``: session-clock
+parsing, explicit/observed session-window inference, and trading-minute/bar
+math. It deliberately does **not** choose a malformed-session policy. Parsing
+returns an explicit :class:`SessionWindowResolution` distinguishing absent,
+malformed and valid input; each caller decides whether malformed input raises
+(``auto_download``) or is reported (``validate``). Nothing here substitutes an
+observed window for a configured one.
+
+The two observed-window inferences are intentionally separate, explicitly
+named functions because they are not the same algorithm:
+
+* :func:`observed_session_window_median_of_days` is the validator's
+  median-of-days window. It is simple and stable, but a truncated first or
+  last day still participates in the median.
+* :func:`observed_session_window_edge_aware` is the downloader's edge-aware
+  window. Interior days must agree, while differing first/last days are only
+  accepted when the requested ``start_ts``/``end_ts`` explains the cut.
+
+The trading-minute helpers below keep the downloader's session-grid semantics:
+a session window is ``(start_minutes, end_minutes)`` on each timestamp's own
+day and does not wrap midnight. Overnight sessions that cross midnight are a
+validator-side policy and are represented there as ``end_minutes > 1440``.
+"""
+
+from __future__ import annotations
+
+import datetime as dt
+import math
+from collections.abc import Mapping
+from dataclasses import dataclass
+from enum import Enum
+from functools import lru_cache
+
+import pandas as pd
+
+from shared import market_calendar
+
+__all__ = [
+    "SessionWindow",
+    "SessionWindowReason",
+    "SessionWindowResolution",
+    "SessionWindowStatus",
+    "expected_trading_bars",
+    "nyse_holidays",
+    "observed_session_window_edge_aware",
+    "observed_session_window_median_of_days",
+    "parse_session_clock",
+    "resolve_explicit_session_window",
+    "resolve_session_window",
+    "session_trading_minutes_between",
+    "wall_clock_trading_minutes_between",
+]
+
+SessionWindow = tuple[int, int]
+
+
+class SessionWindowStatus(Enum):
+    """Explicit parse outcome; callers map it to their own policy."""
+
+    ABSENT = "absent"
+    MALFORMED = "malformed"
+    VALID = "valid"
+
+
+class SessionWindowReason(Enum):
+    """Why a session window was rejected, for callers that raise distinct errors."""
+
+    MISSING_END = "missing_end"
+    EMPTY_CLOCK = "empty_clock"
+    INVALID_CLOCK = "invalid_clock"
+    END_NOT_AFTER_START = "end_not_after_start"
+    NO_SEPARATOR = "no_separator"
+    INVALID_SESSION = "invalid_session"
+
+
+@dataclass(frozen=True)
+class SessionWindowResolution:
+    """Result of resolving a configured session window.
+
+    ``window`` is only set for :attr:`SessionWindowStatus.VALID`. ``detail``
+    carries the offending clock value for :attr:`SessionWindowReason.INVALID_CLOCK`
+    so a caller can reproduce its historical error message.
+    """
+
+    status: SessionWindowStatus
+    window: SessionWindow | None = None
+    reason: SessionWindowReason | None = None
+    detail: object = None
+
+
+def _resolution(
+    status: SessionWindowStatus,
+    *,
+    window: SessionWindow | None = None,
+    reason: SessionWindowReason | None = None,
+    detail: object = None,
+) -> SessionWindowResolution:
+    return SessionWindowResolution(
+        status=status, window=window, reason=reason, detail=detail
+    )
+
+
+def _absent() -> SessionWindowResolution:
+    return _resolution(SessionWindowStatus.ABSENT)
+
+
+def _malformed(
+    reason: SessionWindowReason, detail: object = None
+) -> SessionWindowResolution:
+    return _resolution(SessionWindowStatus.MALFORMED, reason=reason, detail=detail)
+
+
+def _valid(window: SessionWindow) -> SessionWindowResolution:
+    return _resolution(SessionWindowStatus.VALID, window=window)
+
+
+@lru_cache(maxsize=None)
+def nyse_holidays(year: int) -> frozenset[str]:
+    """ISO dates of the NYSE closures in ``year``.
+
+    Delegates to :mod:`shared.market_calendar`, the single holiday model in this
+    repo, so the coverage gate, the validator and the walk-forward runner cannot
+    disagree about which days were closed.
+    """
+    return frozenset(
+        day.isoformat()
+        for day in market_calendar.holidays(dt.date(year, 1, 1), dt.date(year, 12, 31))
+    )
+
+
+def parse_session_clock(value: object) -> int | None:
+    """Parse a session clock to minutes after midnight, or ``None``.
+
+    Never raises. ``None`` covers absent, blank and unparseable input alike;
+    callers that need the distinction use the window resolvers below.
+    """
+    text = str(value or "").strip()
+    if not text:
+        return None
+    if text in {"24:00", "24:00:00"}:
+        return 1440
+    parsed = pd.to_datetime(f"2000-01-01 {text}", errors="coerce")
+    if pd.isna(parsed):
+        return None
+    return int(parsed.hour * 60 + parsed.minute)
+
+
+def _clock_is_blank(value: object) -> bool:
+    return not str(value or "").strip()
+
+
+def _explicit_clock(value: object) -> tuple[int | None, SessionWindowReason | None, object]:
+    if _clock_is_blank(value):
+        return None, SessionWindowReason.EMPTY_CLOCK, value
+    minutes = parse_session_clock(value)
+    if minutes is None:
+        return None, SessionWindowReason.INVALID_CLOCK, value
+    return minutes, None, None
+
+
+def _first_mapping_value(mapping: Mapping[object, object], keys: tuple[str, ...]) -> object:
+    for key in keys:
+        if key in mapping:
+            return mapping[key]
+    return None
+
+
+def resolve_explicit_session_window(
+    session: object,
+    session_start: object = None,
+    session_end: object = None,
+) -> SessionWindowResolution:
+    """Resolve the downloader's explicit session window without raising.
+
+    This is the ``auto_download`` input policy: a mapping (``start`` /
+    ``session_start`` / ``open`` and ``end`` / ``session_end`` / ``close``), a
+    two-item tuple/list, or separate ``session_start``/``session_end`` values.
+    String session config is not part of this policy and resolves as absent
+    unless separate start/end values are supplied. The window must end after
+    it starts on the same day; overnight wrap-around is rejected here and is
+    only a validator-side representation.
+    """
+    start_value: object = session_start
+    end_value: object = session_end
+    if isinstance(session, Mapping):
+        start_value = _first_mapping_value(
+            session, ("start", "session_start", "open")
+        )
+        end_value = _first_mapping_value(session, ("end", "session_end", "close"))
+    elif isinstance(session, (tuple, list)) and len(session) == 2:
+        start_value, end_value = session
+
+    if start_value is None and end_value is None:
+        return _absent()
+    if start_value is None or end_value is None:
+        return _malformed(SessionWindowReason.MISSING_END)
+
+    start_minutes, reason, detail = _explicit_clock(start_value)
+    if reason is not None:
+        return _malformed(reason, detail)
+    end_minutes, reason, detail = _explicit_clock(end_value)
+    if reason is not None:
+        return _malformed(reason, detail)
+    if start_minutes is None or end_minutes is None:  # pragma: no cover - defensive
+        return _malformed(SessionWindowReason.INVALID_SESSION)
+    if end_minutes <= start_minutes:
+        return _malformed(SessionWindowReason.END_NOT_AFTER_START)
+    return _valid((start_minutes, end_minutes))
+
+
+def resolve_session_window(value: object) -> SessionWindowResolution:
+    """Resolve the validator's single session value without raising.
+
+    Accepts ``None``/empty (absent), a mapping (``start`` / ``open`` /
+    ``session_start`` and ``end`` / ``close`` / ``session_end``), a two-item
+    tuple/list, or a string using ``-`` or `` to `` as the separator. A window
+    whose end is not after its start wraps by adding 1440 minutes, which is
+    how overnight sessions crossing midnight are represented. Malformed input
+    is reported, never substituted with an observed window.
+    """
+    if value is None:
+        return _absent()
+
+    start_value: object
+    end_value: object
+    if isinstance(value, Mapping):
+        start_value = _first_mapping_value(value, ("start", "open", "session_start"))
+        end_value = _first_mapping_value(value, ("end", "close", "session_end"))
+    elif isinstance(value, (tuple, list)) and len(value) == 2:
+        start_value, end_value = value
+    else:
+        text = str(value).strip()
+        if not text:
+            return _absent()
+        separator = "-" if "-" in text else (" to " if " to " in text else None)
+        if separator is None:
+            return _malformed(SessionWindowReason.NO_SEPARATOR, detail=value)
+        start_value, end_value = text.split(separator, 1)
+
+    if start_value is None and end_value is None:
+        return _absent()
+    start_minutes = parse_session_clock(start_value)
+    end_minutes = parse_session_clock(end_value)
+    if start_minutes is None or end_minutes is None:
+        detail = start_value if start_minutes is None else end_value
+        return _malformed(SessionWindowReason.INVALID_CLOCK, detail=detail)
+    if end_minutes <= start_minutes:
+        end_minutes += 1440
+    return _valid((start_minutes, end_minutes))
+
+
+def observed_session_window_median_of_days(
+    timestamps: list[pd.Timestamp], step_minutes: float
+) -> SessionWindow | None:
+    """Infer a session window from the median of per-day observed windows.
+
+    This is the validator's algorithm: every observed day contributes one
+    start/end pair and the median start/end are returned. Partial first or
+    last days are not treated specially.
+    """
+    if step_minutes >= 1440.0 or len(timestamps) < 2:
+        return None
+    by_day: dict[pd.Timestamp, list[pd.Timestamp]] = {}
+    for timestamp in timestamps:
+        by_day.setdefault(timestamp.normalize(), []).append(timestamp)
+    starts = [
+        min(int(point.hour * 60 + point.minute) for point in points)
+        for points in by_day.values()
+    ]
+    ends = [
+        max(int(point.hour * 60 + point.minute) for point in points)
+        + int(step_minutes)
+        for points in by_day.values()
+    ]
+    start_minutes = round(float(sorted(starts)[len(starts) // 2]))
+    end_minutes = round(float(sorted(ends)[len(ends) // 2]))
+    if end_minutes <= start_minutes or end_minutes - start_minutes < step_minutes * 2:
+        return None
+    return start_minutes, end_minutes
+
+
+def observed_session_window_edge_aware(
+    stamps: list[pd.Timestamp],
+    step_minutes: float,
+    *,
+    start_ts: pd.Timestamp | None = None,
+    end_ts: pd.Timestamp | None = None,
+) -> SessionWindow | None:
+    """Infer a session window using interior days and explained edge cuts.
+
+    This is the downloader's algorithm, kept separate from the validator's
+    median-of-days rule on purpose. When daily windows differ, interior days
+    must agree on one window; a differing first or last day is accepted only
+    when ``start_ts``/``end_ts`` show the requested range cut that day inside
+    the observed bars.
+    """
+    if step_minutes >= 1440.0 or len(stamps) < 4:
+        return None
+    by_day: dict[pd.Timestamp, list[pd.Timestamp]] = {}
+    for stamp in stamps:
+        by_day.setdefault(stamp.normalize(), []).append(stamp)
+    if len(by_day) < 2 or max(len(rows) for rows in by_day.values()) < 2:
+        return None
+    day_windows = [
+        (
+            day,
+            min(int(stamp.hour * 60 + stamp.minute) for stamp in rows),
+            max(int(stamp.hour * 60 + stamp.minute) for stamp in rows)
+            + int(step_minutes),
+        )
+        for day, rows in sorted(by_day.items())
+    ]
+    windows = {(start, end) for _, start, end in day_windows}
+    if len(windows) == 1:
+        start_minutes, end_minutes = next(iter(windows))
+    else:
+        if start_ts is None or end_ts is None or len(day_windows) < 2:
+            return None
+        first_day = day_windows[0][0]
+        last_day = day_windows[-1][0]
+        interior_windows = {
+            (start, end)
+            for day, start, end in day_windows
+            if first_day < day < last_day
+        }
+        if len(interior_windows) > 1:
+            return None
+        if interior_windows:
+            start_minutes, end_minutes = next(iter(interior_windows))
+        else:
+            start_minutes = day_windows[-1][1]
+            end_minutes = day_windows[0][2]
+        step = pd.Timedelta(minutes=int(step_minutes))
+        for day, window_start, window_end in day_windows:
+            if window_start != start_minutes and not (
+                day == first_day
+                and start_ts.normalize() == first_day
+                and start_ts > day + pd.Timedelta(minutes=start_minutes)
+                and day + pd.Timedelta(minutes=window_start)
+                <= start_ts
+                <= day + pd.Timedelta(minutes=window_start) + step
+            ):
+                return None
+            if window_end != end_minutes and not (
+                day == last_day
+                and end_ts.normalize() == last_day
+                and end_ts < day + pd.Timedelta(minutes=end_minutes)
+                and day + pd.Timedelta(minutes=window_end - int(step_minutes))
+                <= end_ts
+                <= day + pd.Timedelta(minutes=window_end)
+            ):
+                return None
+    if end_minutes - start_minutes < step_minutes * 3:
+        return None
+    return start_minutes, end_minutes
+
+
+def _weekend_overlap_minutes(start_ts: pd.Timestamp, end_ts: pd.Timestamp) -> float:
+    """Minutes of ``[start_ts, end_ts]`` falling on Saturday/Sunday (UTC)."""
+    if end_ts <= start_ts:
+        return 0.0
+    total = 0.0
+    cursor = start_ts.normalize()
+    while cursor <= end_ts:
+        if cursor.weekday() >= 5:
+            day_start = max(start_ts, cursor)
+            day_end = min(end_ts, cursor + pd.Timedelta(days=1))
+            if day_end > day_start:
+                total += (day_end - day_start).total_seconds() / 60.0
+        cursor += pd.Timedelta(days=1)
+    return total
+
+
+def _holiday_overlap_minutes(
+    start_ts: pd.Timestamp,
+    end_ts: pd.Timestamp,
+    holidays: frozenset[dt.date],
+) -> float:
+    if end_ts <= start_ts:
+        return 0.0
+    total = 0.0
+    cursor = start_ts.normalize()
+    while cursor <= end_ts.normalize():
+        if cursor.weekday() < 5 and cursor.date() in holidays:
+            day_start = max(start_ts, cursor)
+            day_end = min(end_ts, cursor + pd.Timedelta(days=1))
+            if day_end > day_start:
+                total += (day_end - day_start).total_seconds() / 60.0
+        cursor += pd.Timedelta(days=1)
+    return total
+
+
+def wall_clock_trading_minutes_between(
+    start_ts: pd.Timestamp,
+    end_ts: pd.Timestamp,
+    holidays: frozenset[dt.date] = frozenset(),
+) -> float:
+    """Wall-clock minutes minus full-weekend and holiday overlap.
+
+    This is not session-window aware; it is the downloader's generic
+    trading-minutes measure used when no session grid is configured.
+    """
+    total = max((end_ts - start_ts).total_seconds() / 60.0, 0.0)
+    weekend = _weekend_overlap_minutes(start_ts, end_ts)
+    holiday = _holiday_overlap_minutes(start_ts, end_ts, holidays)
+    return max(total - weekend - holiday, 0.0)
+
+
+def _is_trading_instant(
+    ts: pd.Timestamp,
+    step_minutes: float,
+    holidays: frozenset[dt.date] = frozenset(),
+) -> bool:
+    """Whether a bar grid instant falls in trading time."""
+    if step_minutes >= 10080.0:
+        return True
+    return ts.weekday() < 5 and ts.date() not in holidays
+
+
+def session_trading_minutes_between(
+    start_ts: pd.Timestamp,
+    end_ts: pd.Timestamp,
+    session_window: SessionWindow,
+    holidays: frozenset[dt.date] = frozenset(),
+) -> float:
+    """Minutes of ``[start_ts, end_ts]`` inside the session grid.
+
+    ``session_window`` is ``(start_minutes, end_minutes)`` applied to each
+    timestamp's normalized day; the window must end after it starts and does
+    not wrap midnight.
+    """
+    if end_ts <= start_ts:
+        return 0.0
+    start_minutes, end_minutes = session_window
+    total = 0.0
+    cursor = start_ts.normalize()
+    while cursor <= end_ts.normalize():
+        if cursor.weekday() < 5 and cursor.date() not in holidays:
+            session_start = cursor + pd.Timedelta(minutes=start_minutes)
+            session_end = cursor + pd.Timedelta(minutes=end_minutes)
+            overlap_start = max(start_ts, session_start)
+            overlap_end = min(end_ts, session_end)
+            if overlap_end > overlap_start:
+                total += (overlap_end - overlap_start).total_seconds() / 60.0
+        cursor += pd.Timedelta(days=1)
+    return total
+
+
+def expected_trading_bars(
+    start_ts: pd.Timestamp,
+    end_ts: pd.Timestamp,
+    step_minutes: float,
+    session_window: SessionWindow | None = None,
+    holidays: frozenset[dt.date] = frozenset(),
+) -> int:
+    """Count expected bars on the venue/session grid when it is known."""
+    if step_minutes <= 0:
+        return 0
+    if session_window is None:
+        span_minutes = (end_ts - start_ts).total_seconds() / 60.0
+        steps = int(span_minutes // step_minutes)
+        return sum(
+            1
+            for k in range(steps + 1)
+            if _is_trading_instant(
+                start_ts + pd.Timedelta(minutes=k * step_minutes),
+                step_minutes,
+                holidays,
+            )
+        )
+    start_minutes, end_minutes = session_window
+    count = 0
+    cursor = start_ts.normalize()
+    while cursor <= end_ts.normalize():
+        if cursor.weekday() < 5 and cursor.date() not in holidays:
+            day_start = cursor + pd.Timedelta(minutes=start_minutes)
+            day_end = cursor + pd.Timedelta(minutes=end_minutes)
+            first = max(start_ts, day_start)
+            last = min(end_ts, day_end)
+            if last >= first:
+                offset = math.ceil(
+                    (first - day_start).total_seconds() / (step_minutes * 60)
+                )
+                instant = day_start + pd.Timedelta(minutes=offset * step_minutes)
+                while instant <= last and instant < day_end:
+                    count += 1
+                    instant += pd.Timedelta(minutes=step_minutes)
+        cursor += pd.Timedelta(days=1)
+    return count
