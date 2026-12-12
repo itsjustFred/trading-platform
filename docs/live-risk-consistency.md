@@ -638,7 +638,7 @@ The three cases this file used to list as a wish list are pinned on main as foll
 | Case (former wish list) | Pinned by |
 |---|---|
 | Identical inputs → identical output between `RiskEngine.calculate_position_size` and the live path `size_live_signal_for_submission` | `tests/test_risk_consistency.py::test_risk_engine_and_live_size_match_for_valid_signals` (parametrized buy/sell) |
-| Both paths use the same `RiskConfig` dataclass defaults | `tests/test_risk_consistency.py::test_risk_engine_and_live_share_riskconfig_dataclass_defaults` |
+| Both paths use the same `RiskConfig` dataclass defaults | Structural, not a test: there is one `risk/config.py::RiskConfig`, and `RiskEngine()` falls back to `RiskConfig()` itself, so the two paths cannot hold different defaults |
 | Strict stop-direction check enforced in the live path | `tests/test_risk_consistency.py::test_live_size_rejects_wrong_stop_direction`; the backtest side of the same divergence: `tests/test_risk_consistency.py::test_backtest_engine_allows_wrong_stop_direction` |
 | Fallback stop used for sizing (percent fallback, no ATR in metadata) | `tests/test_live_sizing_single_resolver.py::test_daemon_fallback_stop_is_submitted_and_used_for_sizing` and `tests/test_live_sizing_single_resolver.py::test_gate_measures_against_the_fallback_stop_sizing_used` |
 
