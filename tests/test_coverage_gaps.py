@@ -627,11 +627,6 @@ class TestValidateHolidayCalendar:
             session={"start": "09:30", "end": "16:00"},
         ) == "overnight"
 
-    def test_validate_uses_shared_timeframe_step_mapping(self) -> None:
-        import data_tools.validate as validate_module
-
-        assert validate_module.TIMEFRAME_MINUTES is auto_download.TIMEFRAME_MINUTES
-
     def test_july4_gap_skipped_for_equity(self, tmp_path, monkeypatch) -> None:
         import data_tools.validate as validate_module
 

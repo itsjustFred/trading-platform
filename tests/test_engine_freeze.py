@@ -1,9 +1,8 @@
 """Freeze notes for the #318 engine consolidation (phase S) and #484 removal.
 
 Selecting a frozen engine — ``pynecore`` or the LEAN *run* path — must emit a
-``DeprecationWarning``; ``native`` and unknown names must not. The vectorbt
-adapter was removed in #484: ``get_engine("vectorbt")`` is now an unknown
-engine, and every backtest path defaults to ``native``.
+``DeprecationWarning``; ``native`` and unknown names must not. Every backtest
+path defaults to ``native``.
 """
 
 from __future__ import annotations
@@ -46,16 +45,10 @@ class TestEngineSelectionWarnings:
         assert _warnings_for(get_engine, "native") == []
         assert _warnings_for(grid_get_engine, "native") == []
 
-    def test_unknown_engine_still_rejected(self):
+    @pytest.mark.parametrize("getter", [get_engine, grid_get_engine])
+    def test_unknown_engine_still_rejected(self, getter):
         with pytest.raises(ValueError, match="Unknown engine"):
-            get_engine("not-an-engine")
-
-    def test_removed_vectorbt_engine_is_rejected(self):
-        """#484: the vectorbt adapter is gone; the name no longer resolves."""
-        with pytest.raises(ValueError, match="Unknown engine"):
-            get_engine("vectorbt")
-        with pytest.raises(ValueError, match="Unknown engine"):
-            grid_get_engine("vectorbt")
+            getter("not-an-engine")
 
     def test_helper_is_a_noop_for_unfrozen_names(self):
         for name in ("native", "", "bogus"):

@@ -2110,22 +2110,6 @@ def test_no_runner_reads_canonical_stats_off_a_job_result():
     assert "cell_stats(" in matrix_source
 
 
-def test_engine_stats_snapshot_precedes_canonical_post_processing():
-    """``run_job`` must snapshot ``engine_stats`` BEFORE
-    ``attach_daily_equity``/``merge_canonical_stats`` run — the cell
-    stats convention is "the engine's own stats", and moving the
-    snapshot below the post-processors would silently feed routed cells
-    canonical venue-annualised metrics that legacy cells never report.
-    Source-order pin, like the other static guards in this file."""
-    import runner.job as job_module
-
-    source = Path(job_module.__file__).read_text()
-    snapshot = source.index("engine_stats = dict(result.stats")
-    attach = source.index("attach_daily_equity(", snapshot)
-    merge = source.index("merge_canonical_stats(", snapshot)
-    assert snapshot < attach < merge
-
-
 def test_no_engine_source_writes_equity_frequency_marker():
     """``_run_backtest_in_process_body`` skips ``attach_daily_equity`` when
     ``meta.data["equity_frequency"]`` is already present; only

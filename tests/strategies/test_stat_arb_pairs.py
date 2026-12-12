@@ -83,6 +83,23 @@ class TestStrategyRegression:
             equity += trade.pnl
 
 
+def _random_walk_frame():
+    import numpy as np
+    import pandas as pd
+
+    rng = np.random.default_rng(5)
+    close = pd.Series(100 * np.exp(np.cumsum(rng.normal(0, 0.02, 500))))
+    return pd.DataFrame(
+        {
+            "close": close,
+            "high": close * 1.005,
+            "low": close * 0.995,
+            "open": close.shift(1).fillna(close.iloc[0]),
+            "volume": 1_000_000.0,
+        }
+    )
+
+
 def _load_strategy():
     import importlib.util
     from pathlib import Path
@@ -97,21 +114,8 @@ def _load_strategy():
 
 class TestSourceFidelity:
     def test_no_atr_stop_by_default_opt_in_emits_stop(self):
-        import numpy as np
-        import pandas as pd
-
         mod = _load_strategy()
-        rng = np.random.default_rng(5)
-        close = pd.Series(100 * np.exp(np.cumsum(rng.normal(0, 0.02, 500))))
-        df = pd.DataFrame(
-            {
-                "close": close,
-                "high": close * 1.005,
-                "low": close * 0.995,
-                "open": close.shift(1).fillna(close.iloc[0]),
-                "volume": 1_000_000.0,
-            }
-        )
+        df = _random_walk_frame()
         _, _, ind_default, _ = mod.generate_signals(df, {})
         assert "ATR" not in ind_default
         assert ind_default["sl_price"].dropna().empty
@@ -120,11 +124,17 @@ class TestSourceFidelity:
         assert not ind_stop["sl_price"].dropna().empty
 
     def test_threshold_defaults_match_source(self):
-        import inspect
-
+        """Empty params trade exactly like the source's thresholds spelled out."""
         mod = _load_strategy()
-        src = inspect.getsource(mod.generate_signals)
-        assert 'params.get("lookback", 60)' in src
-        assert 'params.get("entry_zscore", 2.0)' in src
-        assert 'params.get("exit_zscore", 0.5)' in src
-        assert 'params.get("stop_zscore", 4.0)' in src
+        df = _random_walk_frame()
+        source_defaults = {
+            "lookback": 60,
+            "entry_zscore": 2.0,
+            "exit_zscore": 0.5,
+            "stop_zscore": 4.0,
+        }
+        entries, exits, _, _ = mod.generate_signals(df, {})
+        assert entries.any() and exits.any(), "the frame must exercise both thresholds"
+        explicit_entries, explicit_exits, _, _ = mod.generate_signals(df, source_defaults)
+        assert entries.equals(explicit_entries)
+        assert exits.equals(explicit_exits)
