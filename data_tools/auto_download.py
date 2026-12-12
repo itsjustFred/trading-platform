@@ -2,14 +2,12 @@
 from __future__ import annotations
 
 import logging
-import math
 import os
 import re
 from bisect import bisect_left, bisect_right
 from collections.abc import Mapping
 from dataclasses import dataclass
 from datetime import date
-from functools import lru_cache
 from itertools import pairwise
 from pathlib import Path
 from typing import Any, Callable
@@ -17,6 +15,7 @@ from typing import Any, Callable
 import pandas as pd
 import pyarrow.parquet as pq
 
+from data_tools import session_model
 from data_tools.path_safety import validate_dataset_component
 from shared import market_calendar, venue_calendar
 from shared.constants import DATA_DIR, STORE_TIMEFRAMES, normalize_timeframe
@@ -109,98 +108,12 @@ US_EQUITY_CALENDAR_SOURCES = frozenset(
 )
 
 
-@lru_cache(maxsize=None)
-def _nyse_holidays(year: int) -> frozenset[str]:
-    """ISO dates of the NYSE closures in ``year``.
-
-    Delegates to :mod:`shared.market_calendar`, the single holiday model in this
-    repo, so the coverage gate, the validator and the walk-forward runner cannot
-    disagree about which days were closed. A hand-written second copy used to live
-    here; it matched the calendar's scheduled holidays for 2000-2030 but did not
-    know the special closures (September 2001, Sandy, the 2025 Carter day).
-    """
-    return frozenset(
-        day.isoformat()
-        for day in market_calendar.holidays(date(year, 1, 1), date(year, 12, 31))
-    )
-
-
 def is_us_equity_holiday(value: object) -> bool:
     day = pd.Timestamp(value).date()
     return any(
-        day.isoformat() in _nyse_holidays(adjacent_year)
+        day in session_model.nyse_holidays(adjacent_year)
         for adjacent_year in (day.year - 1, day.year, day.year + 1)
     )
-
-
-def _weekend_overlap_minutes(start_ts: pd.Timestamp, end_ts: pd.Timestamp) -> float:
-    """Minutes of ``[start_ts, end_ts]`` falling on Saturday/Sunday (UTC)."""
-    if end_ts <= start_ts:
-        return 0.0
-    total = 0.0
-    cursor = start_ts.normalize()
-    while cursor <= end_ts:
-        if cursor.weekday() >= 5:
-            day_start = max(start_ts, cursor)
-            day_end = min(end_ts, cursor + pd.Timedelta(days=1))
-            if day_end > day_start:
-                total += (day_end - day_start).total_seconds() / 60.0
-        cursor += pd.Timedelta(days=1)
-    return total
-
-
-def _holiday_overlap_minutes(
-    start_ts: pd.Timestamp,
-    end_ts: pd.Timestamp,
-    holidays: frozenset[date],
-) -> float:
-    if end_ts <= start_ts:
-        return 0.0
-    total = 0.0
-    cursor = start_ts.normalize()
-    while cursor <= end_ts.normalize():
-        if cursor.weekday() < 5 and cursor.date() in holidays:
-            day_start = max(start_ts, cursor)
-            day_end = min(end_ts, cursor + pd.Timedelta(days=1))
-            if day_end > day_start:
-                total += (day_end - day_start).total_seconds() / 60.0
-        cursor += pd.Timedelta(days=1)
-    return total
-
-
-def _trading_minutes_between(
-    start_ts: pd.Timestamp,
-    end_ts: pd.Timestamp,
-    holidays: frozenset[date] = frozenset(),
-) -> float:
-    """Wall-clock minutes minus full-weekend overlap (CodeRabbit round)."""
-    total = max((end_ts - start_ts).total_seconds() / 60.0, 0.0)
-    weekend = _weekend_overlap_minutes(start_ts, end_ts)
-    holiday = _holiday_overlap_minutes(start_ts, end_ts, holidays)
-    return max(total - weekend - holiday, 0.0)
-
-
-def _is_trading_instant(
-    ts: pd.Timestamp,
-    step_minutes: float,
-    holidays: frozenset[date] = frozenset(),
-) -> bool:
-    """Whether a bar grid instant falls in trading time."""
-    if step_minutes >= 10080.0:
-        return True
-    return ts.weekday() < 5 and ts.date() not in holidays
-
-
-def _parse_session_clock(value: object) -> int:
-    text = str(value or "").strip()
-    if not text:
-        raise ValueError("session clock must not be empty")
-    if text in {"24:00", "24:00:00"}:
-        return 1440
-    parsed = pd.to_datetime(f"2000-01-01 {text}", errors="coerce")
-    if pd.isna(parsed):
-        raise ValueError(f"invalid session clock: {value!r}")
-    return int(parsed.hour * 60 + parsed.minute)
 
 
 def _explicit_session_window(
@@ -208,22 +121,35 @@ def _explicit_session_window(
     session_start: str | None,
     session_end: str | None,
 ) -> tuple[int, int] | None:
-    start_value: object = session_start
-    end_value: object = session_end
-    if isinstance(session, Mapping):
-        start_value = session.get("start", session.get("session_start", session.get("open")))
-        end_value = session.get("end", session.get("session_end", session.get("close")))
-    elif isinstance(session, (tuple, list)) and len(session) == 2:
-        start_value, end_value = session
-    if start_value is None and end_value is None:
+    resolution = session_model.resolve_explicit_session_window(
+        session, session_start, session_end
+    )
+    if resolution.status is session_model.SessionWindowStatus.ABSENT:
         return None
-    if start_value is None or end_value is None:
-        raise ValueError("session requires both start and end")
-    start_minutes = _parse_session_clock(start_value)
-    end_minutes = _parse_session_clock(end_value)
-    if end_minutes <= start_minutes:
-        raise ValueError("session end must be after session start")
-    return start_minutes, end_minutes
+    if resolution.status is session_model.SessionWindowStatus.MALFORMED:
+        reason = resolution.reason
+        if reason is session_model.SessionWindowReason.MISSING_END:
+            raise ValueError("session requires both start and end")
+        if reason is session_model.SessionWindowReason.EMPTY_CLOCK:
+            raise ValueError("session clock must not be empty")
+        if reason is session_model.SessionWindowReason.INVALID_CLOCK:
+            raise ValueError(f"invalid session clock: {resolution.detail!r}")
+        if reason is session_model.SessionWindowReason.END_NOT_AFTER_START:
+            raise ValueError("session end must be after session start")
+        if reason is session_model.SessionWindowReason.NO_SEPARATOR:
+            # Defensive: resolve_explicit_session_window cannot produce this
+            # today because it ignores string session config; the test
+            # monkeypatches the resolver to pin this branch. If that input
+            # policy ever widens, a no-separator string must still get a
+            # specific error instead of the generic message below.
+            raise ValueError("session string form is not accepted")
+        raise ValueError("invalid session window")
+    if (
+        resolution.status is session_model.SessionWindowStatus.VALID
+        and resolution.window is not None
+    ):
+        return resolution.window
+    raise ValueError(f"unexpected session resolution status: {resolution.status}")
 
 
 def _observed_session_window(
@@ -233,65 +159,12 @@ def _observed_session_window(
     start_ts: pd.Timestamp | None = None,
     end_ts: pd.Timestamp | None = None,
 ) -> tuple[int, int] | None:
-    if step_minutes >= 1440.0 or len(stamps) < 4:
-        return None
-    by_day: dict[pd.Timestamp, list[pd.Timestamp]] = {}
-    for stamp in stamps:
-        by_day.setdefault(stamp.normalize(), []).append(stamp)
-    if len(by_day) < 2 or max(len(rows) for rows in by_day.values()) < 2:
-        return None
-    day_windows = [
-        (
-            day,
-            min(int(stamp.hour * 60 + stamp.minute) for stamp in rows),
-            max(int(stamp.hour * 60 + stamp.minute) for stamp in rows)
-            + int(step_minutes),
-        )
-        for day, rows in sorted(by_day.items())
-    ]
-    windows = {(start, end) for _, start, end in day_windows}
-    if len(windows) == 1:
-        start_minutes, end_minutes = next(iter(windows))
-    else:
-        if start_ts is None or end_ts is None or len(day_windows) < 2:
-            return None
-        first_day = day_windows[0][0]
-        last_day = day_windows[-1][0]
-        interior_windows = {
-            (start, end)
-            for day, start, end in day_windows
-            if first_day < day < last_day
-        }
-        if len(interior_windows) > 1:
-            return None
-        if interior_windows:
-            start_minutes, end_minutes = next(iter(interior_windows))
-        else:
-            start_minutes = day_windows[-1][1]
-            end_minutes = day_windows[0][2]
-        step = pd.Timedelta(minutes=int(step_minutes))
-        for day, window_start, window_end in day_windows:
-            if window_start != start_minutes and not (
-                day == first_day
-                and start_ts.normalize() == first_day
-                and start_ts > day + pd.Timedelta(minutes=start_minutes)
-                and day + pd.Timedelta(minutes=window_start)
-                <= start_ts
-                <= day + pd.Timedelta(minutes=window_start) + step
-            ):
-                return None
-            if window_end != end_minutes and not (
-                day == last_day
-                and end_ts.normalize() == last_day
-                and end_ts < day + pd.Timedelta(minutes=end_minutes)
-                and day + pd.Timedelta(minutes=window_end - int(step_minutes))
-                <= end_ts
-                <= day + pd.Timedelta(minutes=window_end)
-            ):
-                return None
-    if end_minutes - start_minutes < step_minutes * 3:
-        return None
-    return start_minutes, end_minutes
+    return session_model.observed_session_window_edge_aware(
+        stamps,
+        step_minutes,
+        start_ts=start_ts,
+        end_ts=end_ts,
+    )
 
 
 def _session_trading_minutes_between(
@@ -300,21 +173,9 @@ def _session_trading_minutes_between(
     session_window: tuple[int, int],
     holidays: frozenset[date] = frozenset(),
 ) -> float:
-    if end_ts <= start_ts:
-        return 0.0
-    start_minutes, end_minutes = session_window
-    total = 0.0
-    cursor = start_ts.normalize()
-    while cursor <= end_ts.normalize():
-        if cursor.weekday() < 5 and cursor.date() not in holidays:
-            session_start = cursor + pd.Timedelta(minutes=start_minutes)
-            session_end = cursor + pd.Timedelta(minutes=end_minutes)
-            overlap_start = max(start_ts, session_start)
-            overlap_end = min(end_ts, session_end)
-            if overlap_end > overlap_start:
-                total += (overlap_end - overlap_start).total_seconds() / 60.0
-        cursor += pd.Timedelta(days=1)
-    return total
+    return session_model.session_trading_minutes_between(
+        start_ts, end_ts, session_window, holidays
+    )
 
 
 def _expected_trading_bars(
@@ -325,39 +186,9 @@ def _expected_trading_bars(
     holidays: frozenset[date] = frozenset(),
 ) -> int:
     """Count expected bars on the venue/session grid when it is known."""
-    if step_minutes <= 0:
-        return 0
-    if session_window is None:
-        span_minutes = (end_ts - start_ts).total_seconds() / 60.0
-        steps = int(span_minutes // step_minutes)
-        return sum(
-            1
-            for k in range(steps + 1)
-            if _is_trading_instant(
-                start_ts + pd.Timedelta(minutes=k * step_minutes),
-                step_minutes,
-                holidays,
-            )
-        )
-    start_minutes, end_minutes = session_window
-    count = 0
-    cursor = start_ts.normalize()
-    while cursor <= end_ts.normalize():
-        if cursor.weekday() < 5 and cursor.date() not in holidays:
-            day_start = cursor + pd.Timedelta(minutes=start_minutes)
-            day_end = cursor + pd.Timedelta(minutes=end_minutes)
-            first = max(start_ts, day_start)
-            last = min(end_ts, day_end)
-            if last >= first:
-                offset = math.ceil(
-                    (first - day_start).total_seconds() / (step_minutes * 60)
-                )
-                instant = day_start + pd.Timedelta(minutes=offset * step_minutes)
-                while instant <= last and instant < day_end:
-                    count += 1
-                    instant += pd.Timedelta(minutes=step_minutes)
-        cursor += pd.Timedelta(days=1)
-    return count
+    return session_model.expected_trading_bars(
+        start_ts, end_ts, step_minutes, session_window, holidays
+    )
 
 
 @dataclass
@@ -1073,9 +904,9 @@ def _expected_us_equity_holidays(
     values: set[date] = set()
     for year in range(start_ts.year - 1, end_ts.year + 2):
         values.update(
-            pd.Timestamp(value).date()
-            for value in _nyse_holidays(year)
-            if start_ts.date() <= pd.Timestamp(value).date() <= end_ts.date()
+            day
+            for day in session_model.nyse_holidays(year)
+            if start_ts.date() <= day <= end_ts.date()
         )
     return frozenset(values)
 
@@ -1117,7 +948,18 @@ def has_sufficient_segment_coverage(
         return False
     try:
         explicit_session = _explicit_session_window(session, session_start, session_end)
-    except ValueError:
+    except ValueError as exc:
+        # The gate's contract is a bool, but the resolver's six reasons would
+        # otherwise vanish: a session typo must not read as missing market
+        # data at the optimizer (PR #670 pre-mortem).
+        logger.warning(
+            "Session config rejected for %s %s %s -> %s: %s",
+            symbol,
+            normalized_timeframe,
+            start,
+            end,
+            exc,
+        )
         return False
     entries = _segment_dataset_entries(symbol, normalized_timeframe, data_dir)
     stamps = _timestamps_in_entries(entries, start_ts, end_ts)
@@ -1129,21 +971,38 @@ def has_sufficient_segment_coverage(
         holidays = _expected_us_equity_holidays(
             symbol, normalized_timeframe, data_dir, start_ts, end_ts
         )
-        expected = max(
-            _expected_trading_bars(
-                start_ts, end_ts, step_minutes, session_window, holidays
-            ),
-            1,
-        )
-        if len(stamps) / expected < min_density:
-            return False
-        limit_minutes = step_minutes * max_gap_multiplier
-        for prev, cur in pairwise(stamps):
-            gap_trading_minutes = _session_trading_minutes_between(
-                prev, cur, session_window, holidays
+        try:
+            expected = max(
+                _expected_trading_bars(
+                    start_ts, end_ts, step_minutes, session_window, holidays
+                ),
+                1,
             )
-            if gap_trading_minutes > limit_minutes:
+            if len(stamps) / expected < min_density:
                 return False
+            limit_minutes = step_minutes * max_gap_multiplier
+            for prev, cur in pairwise(stamps):
+                gap_trading_minutes = _session_trading_minutes_between(
+                    prev, cur, session_window, holidays
+                )
+                if gap_trading_minutes > limit_minutes:
+                    return False
+        except session_model.SessionGridWindowError:
+            # The shared grid math refuses windows that are not same-day
+            # (end <= start or end > 1440). The resolver above cannot produce
+            # one today; fail closed instead of aborting the caller's study if
+            # that ever changes (PR #670 pre-mortem). Catching the dedicated
+            # type keeps an unrelated ValueError visible.
+            logger.warning(
+                "Session window %r is not a same-day day-grid window; "
+                "coverage for %s %s %s -> %s is unknown",
+                session_window,
+                symbol,
+                normalized_timeframe,
+                start,
+                end,
+            )
+            return False
         return True
 
     pairs = {
