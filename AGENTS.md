@@ -27,6 +27,7 @@ Before creating a PR, make sure to have a complete, review-ready change. This in
 Include test coverage for the change.
 Treat the project CI as a confirmation of the locally validated change, do not rely on an open PR as the primary development loop.
 After you're done with the work and have added it to the PR, run the skill in `.agents/skills/platform-pr-verify` as a verification pipeline, unless instructed otherwise.
+A PR that changes anything a user sees in the frontend carries screenshots of what is new or changed, in the PR description, so the reviewer can judge it without checking out the branch. Take them from a local `vite preview` build of the branch (mock the API if needed and say so), push the images to the `pr-assets` branch under `<PR number>/`, and embed them with their `raw.githubusercontent.com` URL. Never show account ids, balances or other private data in a screenshot.
 When your work on a PR is done and a human needs to review it because an agent's review is not enough (e.g. a behaviour change on the live-trading path, a judgement call the issue leaves open, or something a human directly touches like the frontend), add the `ready-for-human` label and say in a comment what the human should look at.
 When referencing an issue, include it in the PR description, but not in the title.
 After merging a PR that fully solves an issue, close the issue unless told otherwise. If it only partly solves it, leave it open and comment remaining scope with PR link.
