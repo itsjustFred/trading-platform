@@ -460,7 +460,7 @@ export function CreateBacktestModal({
             placeholder="e.g. 1 for 1% — leave empty for all-in"
             step="0.1"
             min="0.1"
-            max="99.99"
+            max="100"
             style={inputStyle}
           />
           <div
@@ -650,7 +650,6 @@ export function CreateBacktestModal({
                     type="number"
                     step="any"
                     min="0"
-                    max="99.99"
                     id="rules-daily-loss"
                     value={rulesForm.dailyLossPct}
                     onChange={(e) => updateRules({ dailyLossPct: e.target.value })}
@@ -665,7 +664,6 @@ export function CreateBacktestModal({
                     type="number"
                     step="any"
                     min="0"
-                    max="99.99"
                     id="rules-max-drawdown"
                     value={rulesForm.maxDrawdownPct}
                     onChange={(e) => updateRules({ maxDrawdownPct: e.target.value })}
