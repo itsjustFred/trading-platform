@@ -31,6 +31,8 @@ Run from the repository root::
     python -m scripts.dispatch_backtest_job --spec specs/my_job.yaml
     python -m scripts.dispatch_backtest_job --spec specs/my_job.yaml --ref main
     python -m scripts.dispatch_backtest_job --spec '{"version": 1, ...}'
+    python -m scripts.dispatch_backtest_job --spec specs/my_job.yaml \
+        --runner self-hosted-linux
 """
 
 from __future__ import annotations
@@ -72,6 +74,9 @@ WORKFLOW = "backtest-job.yml"
 ARTIFACT_NAME = "backtest-job-results"
 SUMMARY_JSON = "summary.json"
 DEFAULT_REF = "main"
+#: The workflow's ``run-name`` starts with this; the dispatcher matches the
+#: correlation id as the field right after it (``backtest-job [<id>] on ...``).
+RUN_NAME_PREFIX = "backtest-job"
 
 #: How long to wait for the dispatched run to appear in `gh run list`, and
 #: how often to ask. GitHub registers a workflow_dispatch run within seconds;
@@ -80,6 +85,11 @@ _RUN_APPEAR_POLLS = 60
 _RUN_APPEAR_INTERVAL = 3.0
 
 _SAFE_NAME_RE = re.compile(r"[^A-Za-z0-9_.-]+")
+
+#: A GitHub runner label: non-empty, no whitespace, a sane charset.
+#: Validated here because the value is forwarded verbatim as a workflow
+#: input — anything else is a typo or an injection attempt.
+_RUNNER_LABEL_RE = re.compile(r"[A-Za-z0-9][A-Za-z0-9._-]{0,127}")
 
 #: The four files ``run_job`` writes into each job directory. Verification
 #: requires exactly this SET of names — the write order carries no weight
@@ -117,23 +127,51 @@ def _repo_args(repo: str) -> list[str]:
     return ["-R", repo] if repo else []
 
 
+def _check_runner_label(runner: str) -> None:
+    """Refuse a value that is not a plain runner label.
+
+    The rejected value is unvalidated operator input and the message can end
+    up in CI logs and terminal scrollback, so it reports the shape, never the
+    value (a pasted secret must not be echoed). The regex requires at least
+    one character, so it also refuses the empty string.
+    """
+    if not _RUNNER_LABEL_RE.fullmatch(runner):
+        # Never interpolate the value into this message, not even with !r:
+        # it reaches stderr and archived CI logs verbatim.
+        raise JobSpecError(
+            f"invalid --runner value ({len(runner)} chars): expected a runner "
+            "label (letters, digits, '.', '_' or '-', no whitespace)"
+        )
+
+
 def _dispatch(
-    spec_input: str, ref: str, repo: str, correlation_id: str
+    spec_input: str,
+    *,
+    ref: str,
+    repo: str,
+    correlation_id: str,
+    runner: str | None,
 ) -> None:
-    _gh(
-        [
-            "workflow",
-            "run",
-            WORKFLOW,
-            "--ref",
-            ref,
-            "-f",
-            f"spec={spec_input}",
-            "-f",
-            f"correlation_id={correlation_id}",
-            *_repo_args(repo),
-        ]
-    )
+    args = [
+        "workflow",
+        "run",
+        WORKFLOW,
+        "--ref",
+        ref,
+        "-f",
+        f"spec={spec_input}",
+        "-f",
+        f"correlation_id={correlation_id}",
+    ]
+    # The runner input is only sent when the operator asked for an
+    # override — an absent input lets the workflow fall back to
+    # vars.BACKTEST_RUNNER || 'ubuntu-latest'. `None` is that "unset"
+    # sentinel; "" is a (rejected) value, so argparse must keep
+    # `default=None` and a wrapper must pass None, never "".
+    if runner is not None:
+        _check_runner_label(runner)
+        args += ["-f", f"runner={runner}"]
+    _gh([*args, *_repo_args(repo)])
 
 
 def _run_titles(ref: str, repo: str) -> dict[int, str]:
@@ -176,13 +214,17 @@ def _wait_for_run(
 ) -> int:
     """Poll ``gh run list`` until the run stamped with ``correlation_id`` appears.
 
-    The workflow's ``run-name`` carries the id, so the match is on
-    ``displayTitle`` — never "the newest run that was not there before",
-    which a concurrent dispatch of the same workflow would win.
+    The workflow's ``run-name`` is ``backtest-job [<id>] on <label>``, so the
+    match is on the id as the leading bracketed field — never "the newest run
+    that was not there before", which a concurrent dispatch of the same
+    workflow would win, and never a substring anywhere in the title: the
+    label is operator input (a UI dispatch skips the label check) and could
+    otherwise spell an id of its own.
     """
+    marker = f"{RUN_NAME_PREFIX} [{correlation_id}]"
     for _ in range(polls):
         for run_id, title in _run_titles(ref, repo).items():
-            if correlation_id in title:
+            if title.startswith(marker):
                 return run_id
         _sleep(interval)
     raise TimeoutError(
@@ -484,6 +526,16 @@ def _build_parser() -> argparse.ArgumentParser:
         help="GitHub repository (owner/name); default: the current checkout's",
     )
     parser.add_argument(
+        "--runner",
+        # None, not "": unset must omit the input entirely, while "" is a
+        # value the label check rejects — keep this default when editing.
+        default=None,
+        help="Runner label override for this dispatch (e.g. a self-hosted "
+        "runner); default: the workflow's vars.BACKTEST_RUNNER or "
+        "ubuntu-latest. Unset means the input is not sent; an empty value "
+        "is refused",
+    )
+    parser.add_argument(
         "--out",
         type=Path,
         default=None,
@@ -529,6 +581,15 @@ def _run_outcome_exit(out_dir: Path, run_id: int, watch_failed: bool) -> int:
 
 def main(argv: list[str] | None = None) -> int:
     args = _build_parser().parse_args(argv)
+    runner = args.runner
+    if runner is not None:
+        # Checked again in _dispatch; failing here first means an invalid
+        # label never costs a spec validation or a gh call.
+        try:
+            _check_runner_label(runner)
+        except JobSpecError as exc:
+            print(f"error: {exc}", file=sys.stderr)
+            return 1
     try:
         spec, spec_path = _inputs.resolve_spec_input(args.spec)
     except JobSpecError as exc:
@@ -562,11 +623,17 @@ def main(argv: list[str] | None = None) -> int:
         return 1
     correlation_id = secrets.token_hex(8)
     try:
-        _dispatch(dispatch_input, args.ref, args.repo, correlation_id)
+        _dispatch(
+            dispatch_input,
+            ref=args.ref,
+            repo=args.repo,
+            correlation_id=correlation_id,
+            runner=runner,
+        )
         print(f"dispatched {WORKFLOW} on {args.ref} (correlation {correlation_id})")
         run_id = _wait_for_run(correlation_id, args.ref, args.repo)
         print(f"run {run_id} started; watching")
-    except (subprocess.CalledProcessError, OSError) as exc:
+    except (subprocess.CalledProcessError, OSError, JobSpecError) as exc:
         print(f"error: dispatch/run lookup failed: {exc}", file=sys.stderr)
         return 1
 

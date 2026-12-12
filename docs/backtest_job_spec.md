@@ -679,10 +679,14 @@ now chosen per request:
 - Everything else keeps `python -m runner.cli run`. The gate declines
   *closed*: multi-symbol requests (a spec expands symbols into separate
   single-capital jobs — not the shared-capital run requested), non-native
-  engines, empty/auto-detected dates, a non-empty `data_source` (the `run`
-  subcommand has no such flag), single-price feeds (`fills: bid_ask` is
-  enforced, never degraded), non-registry strategy paths, signal
-  processors, and any value `JobSpec` validation rejects.
+  engines, empty/auto-detected dates, a range the spec range refuses (naive
+  or non-UTC datetimes, compact dates; `YYYY-MM-DD` dates and UTC datetimes
+  are accepted, #650), single-price feeds (`fills: bid_ask` is enforced,
+  never degraded), non-registry strategy paths, signal processors, and any
+  value `JobSpec` validation rejects. A non-empty `data_source` never
+  reaches the gate: `POST /api/backtests/run` refuses it with a 400 (the
+  `run` subcommand has no such flag), in
+  `viewer/routers/backtests.py::run_backtest`.
 - Costs (#635): `BacktestRunRequest` carries optional `fees`, `slippage`,
   `slippage_bps` and `slippage_default_bps` — the spec's own cost fields
   with the same names, shapes and units (`fees` is `"zero"` or
@@ -772,18 +776,30 @@ dropped by default until reviewed. Exactly what ships:
 
 **Runner selection** follows the maintainer decision on #556: hosted
 runners for now, self-hosted later. The job runs on
-`${{ vars.BACKTEST_RUNNER || 'ubuntu-latest' }}` — to move to a
-self-hosted runner, set the repository variable `BACKTEST_RUNNER`
-(Settings → Secrets and variables → Actions → Variables) to the runner
-label; no workflow edit needed. `ubuntu-latest` stays the default until
-then.
+`${{ inputs.runner || vars.BACKTEST_RUNNER || 'ubuntu-latest' }}` — the
+`runner` workflow_dispatch input (same shape as `backtest-platform.yml`)
+overrides everything for a single dispatch, the repository variable
+`BACKTEST_RUNNER`
+(Settings → Secrets and variables → Actions → Variables) moves every run
+to a self-hosted runner with no workflow edit, and `ubuntu-latest` stays
+the default until then. `scripts/dispatch_backtest_job.py --runner
+<label>` sends the input through `gh workflow run`; the value is
+validated as a runner label before dispatch (`scripts/dispatch_backtest_job.py::_RUNNER_LABEL_RE`:
+1–128 characters, letters, digits, `.`, `_` or `-`; a rejected value is
+never echoed) and the input is omitted entirely when the flag is unset.
+The resolved label is part of the run's `run-name`
+(`backtest-job [<correlation id>] on <label>`), so every run shows which
+runner it used. A label no runner carries leaves the run queued until
+GitHub cancels it; the script keeps watching until then.
 
 **Dispatching from a checkout** — `scripts/dispatch_backtest_job.py`
 validates the spec locally first (a spec that would fail on the runner
 fails here for free), then runs `gh workflow run` with a random
-`correlation_id`, waits for the run whose `run-name` carries that id —
-never "the newest unseen run", so a concurrent dispatch of the same
-workflow cannot be mistaken for ours — watches it and downloads the
+`correlation_id`, waits for the run whose `run-name` carries that id as
+its bracketed `[<id>]` field — never "the newest unseen run", so a
+concurrent dispatch of the same workflow cannot be mistaken for ours, and
+never a bare substring of the title, which also holds the runner label —
+watches it and downloads the
 artifact into the same layout `run_job` writes locally
 (`<DATA_DIR>/backtest_jobs/<spec-name>` by default — inline specs get an
 `inline-spec-<hash>` name so different specs never share a directory — or
@@ -810,6 +826,7 @@ all inside the download temp dir — before anything is copied into
 ```bash
 python -m scripts.dispatch_backtest_job --spec specs/my_job.yaml
 python -m scripts.dispatch_backtest_job --spec '{"version": 1, ...}' --ref my-branch
+python -m scripts.dispatch_backtest_job --spec specs/my_job.yaml --runner self-hosted-linux
 ```
 
 A `--spec` file is read and dispatched *inline*, so it does not need to be
