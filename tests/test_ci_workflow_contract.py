@@ -200,6 +200,77 @@ def test_backtest_job_workflow_stamps_correlation_id_and_sanitizes_upload() -> N
     )
 
 
+def test_backtest_job_runner_override_matches_platform_pattern() -> None:
+    """#556: the runner must be switchable per dispatch. backtest-job.yml
+    takes the same `runner` input as backtest-platform.yml and resolves it
+    the same way — input, then vars.BACKTEST_RUNNER, then ubuntu-latest.
+    The value feeds runs-on only; a run: block must never see an inline
+    `${{ inputs.runner }}` (env var or nothing)."""
+    job = _workflow("backtest-job.yml")
+    platform = _workflow("backtest-platform.yml")
+
+    inputs = _on_block(job)["workflow_dispatch"]["inputs"]
+    assert "runner" in inputs, "backtest-job.yml needs the runner input"
+    platform_runner = _on_block(platform)["workflow_call"]["inputs"]["runner"]
+    runner_input = inputs["runner"]
+    assert runner_input["description"] == platform_runner["description"]
+    assert runner_input.get("default") == platform_runner.get("default") == ""
+
+    resolved_runner = "${{ inputs.runner || vars.BACKTEST_RUNNER || 'ubuntu-latest' }}"
+    assert str(job["jobs"]["run"]["runs-on"]) == resolved_runner
+    # The comment above and the docs both claim the same resolution chain as
+    # backtest-platform.yml; only the expression string holds that claim —
+    # pinning the input block alone stays green if the platform workflow's
+    # own runs-on drifts.
+    assert str(platform["jobs"]["platform"]["runs-on"]) == resolved_runner
+
+    for job_def in job["jobs"].values():
+        # Job-level env/defaults/container/services reach a shell the same
+        # way step-level values do; only runs-on may read the label.
+        for key, value in job_def.items():
+            if key in ("runs-on", "steps"):
+                continue
+            assert "inputs.runner" not in str(value), (
+                f"job-level {key}: reads the runner input — only runs-on may"
+            )
+        for step in job_def.get("steps") or []:
+            run = step.get("run")
+            if isinstance(run, str):
+                assert "inputs.runner" not in run, (
+                    f"step {step.get('name', '?')!r} interpolates the runner "
+                    "input into run: — pass it via env: instead"
+                )
+            # with: values reach actions (cache keys, composite inputs) just
+            # as unfiltered; only runs-on and run-name may read the label.
+            for value in (step.get("with") or {}).values():
+                assert "inputs.runner" not in str(value), (
+                    f"step {step.get('name', '?')!r} passes the runner input "
+                    "into with:"
+                )
+            # env: and uses: are the other two ways into a step: an env var
+            # holding the label reaches an unquoted `$VAR` in run:, and a
+            # composite action gets it as an input.
+            for value in (step.get("env") or {}).values():
+                assert "inputs.runner" not in str(value), (
+                    f"step {step.get('name', '?')!r} puts the runner input "
+                    "into env:"
+                )
+            assert "inputs.runner" not in str(step.get("uses", "")), (
+                f"step {step.get('name', '?')!r} passes the runner input to uses:"
+            )
+
+    # Provenance: the resolved label is stamped into the run title next to
+    # the correlation id, so every dispatched run shows where it ran. The
+    # prefix is what dispatch_backtest_job matches on, so pin it too.
+    assert str(job["run-name"]).startswith("backtest-job"), (
+        "the dispatcher matches run-name by its 'backtest-job [<id>]' prefix"
+    )
+    assert (
+        "inputs.runner || vars.BACKTEST_RUNNER || 'ubuntu-latest'"
+        in str(job["run-name"])
+    )
+
+
 def test_ci_cancels_only_superseded_pr_runs() -> None:
     workflow = _workflow("ci.yml")
     concurrency = workflow.get("concurrency")
