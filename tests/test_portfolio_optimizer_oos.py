@@ -1222,6 +1222,9 @@ def test_period_percentage_returns_empty_on_single_row() -> None:
     ("value", "expected"),
     [
         ("2024-01-01", True),
+        # Compact ISO date: parsed as 2024-01-31 by the time parser, so it
+        # is a bare date and keeps its inclusive end-of-day (#650 item 8).
+        ("20240131", True),
         ("2024-01-01T00:00:00Z", False),
         ("2024-01-01 00:00:00", False),
         ("1704067200", False),
@@ -1308,3 +1311,76 @@ def test_objective_applies_weighted_correlation_penalty() -> None:
     diversified = objective(_FixedTrial([0.5, 0.5]))
     # The objective returns -score: a larger value means a worse trial.
     assert diversified > concentrated
+
+
+
+def test_compact_date_end_includes_its_whole_day() -> None:
+    """``20240131`` as an end bound keeps the points on 31 January (#650)."""
+    from runner.portfolio_optimizer import _equity_window_bounds
+
+    compact = _equity_window_bounds("20240101", "20240131")
+    dashed = _equity_window_bounds("2024-01-01", "2024-01-31")
+
+    assert compact == dashed
+
+
+@pytest.mark.parametrize("bad", ["nan", "inf", "-inf"])
+@pytest.mark.parametrize("label", ["start_date", "end_date"])
+def test_non_finite_equity_window_bound_is_refused(bad, label) -> None:
+    from runner.portfolio_optimizer import _equity_window_bounds
+
+    bounds = {"start_date": None, "end_date": None, label: bad}
+    with pytest.raises(ValueError, match=f"Invalid portfolio {label}"):
+        _equity_window_bounds(bounds["start_date"], bounds["end_date"])
+
+
+@pytest.mark.parametrize("bad", ["nan", "inf"])
+def test_non_finite_explicit_boundary_is_refused(bad) -> None:
+    from runner.portfolio_optimizer import _explicit_boundary
+
+    with pytest.raises(ValueError, match="Invalid portfolio boundary"):
+        _explicit_boundary(bad)
+
+
+@pytest.mark.parametrize(
+    "dates",
+    [
+        {"start_date": "not-a-date"},
+        {"end_date": "nan"},
+        {"train_start": "2024-01-01", "train_end": "garbage",
+         "test_start": "2024-03-01", "test_end": "2024-04-01"},
+    ],
+    ids=["start", "end", "explicit"],
+)
+def test_job_spec_portfolio_refuses_bad_dates_before_running_jobs(
+    monkeypatch, tmp_path, dates
+) -> None:
+    """A bad date is refused before any job runs, not after the whole set."""
+    import runner.portfolio_optimizer as po_module
+
+    def _no_run_jobs(*_args, **_kwargs):
+        raise AssertionError("run_jobs must not run with an invalid date")
+
+    monkeypatch.setattr(po_module, "run_jobs", _no_run_jobs)
+    with pytest.raises(ValueError, match="Invalid portfolio"):
+        po_module.optimize_portfolio_job_specs(
+            [_job_spec(1)], out_dir=tmp_path, **dates
+        )
+
+
+def test_unparseable_equity_point_error_names_the_backtest() -> None:
+    result = BacktestResult(
+        meta=BacktestMeta(
+            id="bt-bad-point",
+            created_at="2026-01-01T00:00:00+00:00",
+            engine="native",
+            strategies=["s"],
+            backtest_start="2024-01-01",
+            backtest_end="2024-01-02",
+        ),
+        trades=[],
+        equity_curve=[EquityPoint(time="not-a-time", equity=1.0)],
+    )
+
+    with pytest.raises(ValueError, match="bt-bad-point"):
+        _equity_points_from_result(result)

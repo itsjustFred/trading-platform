@@ -14,7 +14,7 @@ import logging
 import math
 from collections.abc import Iterable
 from dataclasses import dataclass
-from datetime import datetime, timezone
+from datetime import date, datetime, timezone
 from pathlib import Path
 from typing import Any, Callable
 from uuid import uuid4
@@ -229,7 +229,10 @@ def _equity_points_from_result(
     for point in result.equity_curve:
         time_ts = _try_parse_time_to_ts(point.time)
         if time_ts is None or not math.isfinite(time_ts):
-            raise ValueError(f"unparseable equity point time: {point.time!r}")
+            raise ValueError(
+                f"unparseable equity point time {point.time!r} in backtest "
+                f"{result.meta.id!r}"
+            )
         if start_ts is not None and time_ts < start_ts:
             continue
         if end_ts is not None and time_ts > end_ts:
@@ -717,19 +720,27 @@ def _equity_window_boundary(value: str | None, label: str) -> float | None:
     if not value:
         return None
     parsed = _try_parse_time_to_ts(value)
-    if parsed is None:
+    if parsed is None or not math.isfinite(parsed):
         raise ValueError(f"Invalid portfolio {label}: {value!r}")
     return parsed
 
 
 def _is_date_only_end(value: Any) -> bool:
-    """True when ``value`` spells a bare date (``YYYY-MM-DD``), not a
-    timestamp — only these get the inclusive end-of-day nudge. Anything
-    that parses as a number is a Unix timestamp, including a negative
-    (pre-1970) one: ``"-1704067200"`` must not be read as a date."""
+    """True when ``value`` spells a bare date, not a timestamp — only these
+    get the inclusive end-of-day nudge. A bare date is anything
+    ``date.fromisoformat`` accepts (``YYYY-MM-DD`` and the compact
+    ``YYYYMMDD``, which ``_try_parse_time_to_ts`` also reads as a date,
+    #650). Any other numeric string is a Unix timestamp, including a
+    negative (pre-1970) one: ``"-1704067200"`` must not be read as a date."""
     if isinstance(value, (int, float)):
         return False
     raw = str(value).strip()
+    try:
+        date.fromisoformat(raw)
+    except ValueError:
+        pass
+    else:
+        return True
     try:
         float(raw)
     except ValueError:
@@ -741,7 +752,7 @@ def _is_date_only_end(value: Any) -> bool:
 
 def _explicit_boundary(value: str, *, is_end: bool = False) -> float:
     timestamp = _parse_time_to_ts(value)
-    if timestamp <= 0:
+    if not math.isfinite(timestamp) or timestamp <= 0:
         raise ValueError(f"Invalid portfolio boundary: {value!r}")
     if is_end and _is_date_only_end(value):
         timestamp += 86_400.0 - 1e-6
@@ -1051,6 +1062,16 @@ def optimize_portfolio_job_specs(
     ]
     if not spec_list:
         raise ValueError("optimize_portfolio_job_specs requires at least one spec")
+    # Refuse a bad date before the job set runs, not after every job (#650).
+    _equity_window_bounds(start_date, end_date)
+    for boundary, is_end in (
+        (train_start, False),
+        (train_end, True),
+        (test_start, False),
+        (test_end, True),
+    ):
+        if boundary is not None:
+            _explicit_boundary(boundary, is_end=is_end)
 
     job_results = list(
         run_jobs(
