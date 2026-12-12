@@ -3264,6 +3264,43 @@ def test_plan_refuses_a_zero_quantity_local_order_without_aborting_the_pass():
     assert plan.commissions == {}
 
 
+def test_plan_refuses_an_order_with_a_corrupt_stored_commission_by_name():
+    """A corrupt stored commission reads as None with ``commission_corrupt``
+    (#646). The order is refused by name, not planned and then rolled back by
+    the all-or-nothing write as if its rows had gone stale."""
+    from live_runner.alpaca_fees import plan_commission_backfill
+
+    order = _order_id("corrupt-commission")
+
+    def row(execution_id: str, *, corrupt: bool) -> dict[str, Any]:
+        return {
+            "execution_id": execution_id,
+            "broker_order_id": order,
+            "symbol": "BTC/USD",
+            "action": "buy",
+            "filled_qty": 0.25,
+            "commission": None,
+            "commission_corrupt": corrupt,
+            "timestamp": FILL_AT,
+        }
+
+    rows = [row("ex-corrupt", corrupt=True), row("ex-unknown", corrupt=False)]
+    plans, _unplaced, _pending = plan_commission_backfill(
+        candidates=rows,
+        fill_activities=[
+            _fill_activity(order_id=order, side="buy", qty="0.5", price="60000", at=FILL_AT)
+        ],
+        cfee_activities=[_cfee(qty="-0.00125")],
+        fee_activities=[],
+        local_rows=rows,
+        now=NOW,
+    )
+
+    (plan,) = plans
+    assert plan.problem is not None and "unreadable stored commission" in plan.problem
+    assert plan.commissions == {}
+
+
 def test_group_problem_refuses_a_broken_pair_that_carries_no_reason():
     """A broken pair must never read as clean: a reason-less entry fails closed.
 

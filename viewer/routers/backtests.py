@@ -3572,7 +3572,15 @@ async def run_backtest_signals(payload: BacktestRunSignalsRequest) -> dict[str, 
                 _vh.BACKTESTS_DIR.mkdir(parents=True, exist_ok=True)
                 output_path = backtest_store.artifact_path(
                     result.meta.id, backtests_dir=_vh.BACKTESTS_DIR
-                ) or (_vh.BACKTESTS_DIR / f"{result.meta.id}.trades.json")
+                )
+                if output_path is None:
+                    # Containment refused the path (e.g. a symlink at that
+                    # name): re-joining it by hand would write exactly where
+                    # the check said not to (#656).
+                    raise RuntimeError(
+                        f"Refusing to save signal replay {result.meta.id}: "
+                        "no contained artifact path (unsafe id or a symlink at that name)"
+                    )
                 try:
                     backtest_store.save(result, path=output_path)
                 except backtest_store.BacktestSqlitePersistError as exc:
@@ -3587,12 +3595,9 @@ async def run_backtest_signals(payload: BacktestRunSignalsRequest) -> dict[str, 
                         exc,
                         exc_info=True,
                     )
-                else:
                     # Best-effort back-fill, exactly like the run task's finish
-                    # path: if the row write above failed, retry the import so
-                    # the replay is not absent from the list and the equity
-                    # preview until the next restart. Idempotent, so a run that
-                    # wrote its row correctly is untouched.
+                    # path, so the replay is not absent from the list and the
+                    # equity preview until the next restart (#656).
                     _vh._import_artifact_row(result)
                 _vh._upsert_backtest_meta_cache(result.meta.id)
                 compact_result = {
