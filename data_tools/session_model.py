@@ -172,14 +172,21 @@ def parse_session_clock(value: object) -> int | None:
     return int(parsed.hour * 60 + parsed.minute)
 
 
-def _clock_is_blank(value: object) -> bool:
-    # Explicit None check, not `value or ""`: a numeric 0 (a plausible typo
-    # for "00:00") is invalid, not blank, and must report INVALID_CLOCK.
+def _clock_is_blank(value: object, *, falsy_is_blank: bool = False) -> bool:
+    # The validator checks None explicitly, so a numeric 0 (YAML parses an
+    # unquoted `00:00` as the int 0) is INVALID_CLOCK there. The downloader
+    # has always used `value or ""`, so any falsy value is EMPTY_CLOCK on its
+    # side; `falsy_is_blank` keeps that message unchanged. Both tools reject
+    # the value either way.
+    if falsy_is_blank:
+        return not str(value or "").strip()
     return value is None or not str(value).strip()
 
 
-def _explicit_clock(value: object) -> tuple[int | None, SessionWindowReason | None, object]:
-    if _clock_is_blank(value):
+def _explicit_clock(
+    value: object, *, falsy_is_blank: bool = False
+) -> tuple[int | None, SessionWindowReason | None, object]:
+    if _clock_is_blank(value, falsy_is_blank=falsy_is_blank):
         return None, SessionWindowReason.EMPTY_CLOCK, value
     minutes = parse_session_clock(value)
     if minutes is None:
@@ -260,10 +267,10 @@ def resolve_explicit_session_window(
     if start_value is None or end_value is None:
         return _malformed(SessionWindowReason.MISSING_END)
 
-    start_minutes, reason, detail = _explicit_clock(start_value)
+    start_minutes, reason, detail = _explicit_clock(start_value, falsy_is_blank=True)
     if reason is not None:
         return _malformed(reason, detail)
-    end_minutes, reason, detail = _explicit_clock(end_value)
+    end_minutes, reason, detail = _explicit_clock(end_value, falsy_is_blank=True)
     if reason is not None:
         return _malformed(reason, detail)
     if start_minutes is None or end_minutes is None:  # pragma: no cover - defensive
@@ -435,7 +442,9 @@ def observed_session_window_edge_aware(
     """Infer a session window using interior days and explained edge cuts.
 
     This is the downloader's algorithm, kept separate from the validator's
-    median-of-days rule on purpose. When daily windows differ, interior days
+    median-of-days rule on purpose. It has no production caller today (none
+    on main either); it is kept, with its tests, as the downloader-side
+    semantics of issue #640 option b, not as live code. When daily windows differ, interior days
     must agree on one window; a differing first or last day is accepted only
     when ``start_ts``/``end_ts`` show the requested range cut that day inside
     the observed bars.

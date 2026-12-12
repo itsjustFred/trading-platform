@@ -59,10 +59,11 @@ class TestSessionClockParsing:
         with pytest.raises(ValueError, match="session clock must not be empty"):
             auto_download._explicit_session_window(None, value, "16:00")
 
-    def test_numeric_zero_clock_is_invalid_not_blank(self) -> None:
-        # A numeric 0 is a plausible typo for "00:00". Pandas parses "0" to
-        # NaT, so it is invalid rather than blank; both tools still reject it
-        # (PR #670 code review and pre-mortem).
+    def test_numeric_zero_clock_keeps_each_tools_pre_refactor_reason(self) -> None:
+        # YAML parses an unquoted `00:00` as the int 0. Both tools reject it,
+        # each with its pre-refactor reason: the validator parsed `str(0)` to
+        # NaT (INVALID_CLOCK, then its MALFORMED sentinel), the downloader used
+        # `value or ""` and so reports an empty clock (PR #670 review).
         assert pd.isna(pd.to_datetime("2000-01-01 0", errors="coerce"))
         assert session_model.parse_session_clock(0) is None
         resolution = session_model.resolve_session_window({"start": 0, "end": "24:00"})
@@ -70,7 +71,7 @@ class TestSessionClockParsing:
         assert validate._session_window({"start": 0, "end": "24:00"}) is (
             validate.MALFORMED_SESSION
         )
-        with pytest.raises(ValueError, match="invalid session clock"):
+        with pytest.raises(ValueError, match="session clock must not be empty"):
             auto_download._explicit_session_window(
                 {"start": 0, "end": "24:00"}, None, None
             )
@@ -609,3 +610,45 @@ class TestUnexpectedResolutionStatusFailsClosed:
             auto_download._explicit_session_window(
                 {"start": "09:30", "end": "16:00"}, None, None
             )
+
+
+class TestCharacterizationBoundaries:
+    """Boundaries the mutation run found unpinned on PR #670 (each assertion is
+    main's behaviour; a moved comparison or precedence fails one of them)."""
+
+    def test_downloader_refuses_equal_clocks(self) -> None:
+        with pytest.raises(ValueError, match="session end must be after session start"):
+            auto_download._explicit_session_window(None, "09:30", "09:30")
+
+    def test_edge_aware_window_two_steps_wide_is_too_narrow(self) -> None:
+        stamps = [
+            pd.Timestamp(f"2024-01-0{day} {clock}")
+            for day in (2, 3)
+            for clock in ("09:00", "09:30")
+        ]
+        assert session_model.observed_session_window_edge_aware(stamps, 30.0) is None
+
+    def test_dash_separator_wins_over_to(self) -> None:
+        # Split on "-": "09:30 to 16:00" is not a clock, so the session is
+        # malformed. Splitting on " to " first would accept "16:00-05:00".
+        resolution = session_model.resolve_session_window("09:30 to 16:00-05:00")
+        assert resolution.status is session_model.SessionWindowStatus.MALFORMED
+        assert validate._session_window("09:30 to 16:00-05:00") is (
+            validate.MALFORMED_SESSION
+        )
+
+    def test_daily_bars_skip_weekends_without_a_session(self) -> None:
+        friday, monday = pd.Timestamp("2024-01-05"), pd.Timestamp("2024-01-08")
+        assert session_model.expected_trading_bars(friday, monday, 1440.0) == 2
+
+    def test_weekly_bars_count_every_instant_without_a_session(self) -> None:
+        saturday = pd.Timestamp("2024-01-06")
+        end = saturday + pd.Timedelta(weeks=2)
+        assert session_model.expected_trading_bars(saturday, end, 10080.0) == 3
+
+    def test_median_of_days_needs_only_two_stamps(self) -> None:
+        stamps = [pd.Timestamp("2024-01-02 09:00"), pd.Timestamp("2024-01-02 10:00")]
+        assert session_model.observed_session_window_median_of_days(stamps, 60.0) == (
+            540,
+            660,
+        )
