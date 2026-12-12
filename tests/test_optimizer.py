@@ -17,14 +17,17 @@ from shared.models import BacktestMeta, BacktestResult, EquityPoint, Trade, Trad
 
 
 @pytest.fixture(autouse=True)
-def _isolated_optimizer_db(isolated_db):
-    """Every test here gets a throwaway SQLite DB.
+def _isolated_optimizer_db(isolated_db, monkeypatch):
+    """Every test here gets a throwaway SQLite DB and artifact tree.
 
     ``_load_base_backtest`` consults the DB before the artifact, so a row
     another test (or the session-shared sandbox) happens to hold would
     silently win over the artifact a test wrote — results would depend on
-    test order.
+    test order. The artifact half is pinned at the sandbox tree for the same
+    reason: a test that forgets its own ``BACKTESTS_DIR`` patch must not read
+    the checkout's real corpus.
     """
+    monkeypatch.setattr(optimizer_module, "BACKTESTS_DIR", backtest_store.backtests_dir())
 
 
 def _optimization_config(*, train_split_pct: float) -> optimizer_module.OptimizationConfig:
@@ -1853,6 +1856,27 @@ def test_load_base_backtest_not_found_message_names_row_and_artifact(
     # f-string with doubled braces that a later edit could break).
     assert "{strategy}_{ts}.trades.json" in message
     assert "migrate_json_to_sqlite" in message
+
+
+def test_load_base_backtest_not_found_message_names_a_refused_candidate(
+    monkeypatch, tmp_path: Path
+):
+    """``artifact_path`` also refuses a symlinked candidate (#230); the
+    message must still name the intended file and say the candidate was
+    refused, not leave the path out."""
+    backtests_dir = tmp_path / "backtests"
+    backtests_dir.mkdir()
+    outside = tmp_path / "outside.trades.json"
+    outside.write_text("{}")
+    (backtests_dir / "symlink-base.trades.json").symlink_to(outside)
+    monkeypatch.setattr(optimizer_module, "BACKTESTS_DIR", backtests_dir)
+
+    with pytest.raises(FileNotFoundError) as exc_info:
+        optimizer_module._load_base_backtest("symlink-base")
+
+    message = str(exc_info.value)
+    assert "symlink-base.trades.json" in message
+    assert "candidate missing, symlinked or uncontained" in message
 
 
 def test_db_and_artifact_loads_agree_on_optimizer_runtime_config(

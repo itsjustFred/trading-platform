@@ -79,9 +79,10 @@ MAX_CANDIDATE_SYMBOL_UNIVERSES = 256
 # it at config validation instead — every optimization entry point goes
 # through OptimizationConfig.
 # tests/test_optimizer.py::test_max_base_backtest_id_length_fits_the_filename_budget
-# is the authoritative budget check; it keeps this value honest against
-# len(prefix) + len(id) + 15 (timestamp) + 32 (uuid) + 5 (.json) + 21 (staged
-# temp suffix) <= 255.
+# is the authoritative budget check. That arithmetic (255 - 21 staged suffix
+# - 5 ".json" - 15 timestamp - 32 uuid - 7 for the longest "rp_cov_" prefix)
+# allows 175; 128 is a deliberately rounder, stricter cap so a study never
+# fails at its only persistence step.
 MAX_BASE_BACKTEST_ID_LENGTH = 128
 
 # One filename component's limit and the worst-case suffix
@@ -2140,7 +2141,16 @@ def _load_base_backtest(backtest_id: str) -> BacktestResult:
     loaded = backtest_store.load(safe_id, backtests_dir=BACKTESTS_DIR)
     if loaded is None:
         resolved = backtest_store.artifact_path(safe_id, backtests_dir=BACKTESTS_DIR)
-        looked = f" at {resolved}" if resolved is not None else ""
+        if resolved is not None:
+            looked = f" at {resolved}"
+        else:
+            # artifact_path also returns None when the candidate would be a
+            # symlink or leave the tree (#230). Name the intended path so the
+            # message covers the refused-candidate case too.
+            looked = (
+                f" at {BACKTESTS_DIR / f'{safe_id}{backtest_store.BACKTEST_TRADES_SUFFIX}'}"
+                " (candidate missing, symlinked or uncontained)"
+            )
         raise FileNotFoundError(
             f"Base backtest {safe_id!r} not found: no SQLite row for this "
             f"id and no artifact{looked}. A CLI-named "
