@@ -718,9 +718,12 @@ def test_cancel_open_orders_accepts_enum_valued_pending_cancel() -> None:
     assert outcome.failed == ()
 
 
-def test_cancel_open_orders_still_reports_a_cancel_the_broker_dropped() -> None:
+def test_cancel_open_orders_still_reports_a_cancel_the_broker_dropped(
+    monkeypatch,
+) -> None:
     # A cancel that was "accepted" but left the order live (status still new) is a
-    # real failure and must keep being reported.
+    # real failure and must keep being reported - once the settle bound is over.
+    monkeypatch.setattr(alpaca_module, "_CANCEL_VERIFY_INTERVAL_SECONDS", 0.001)
     client = _FakeTradingClient(orders=[_FakeOrder("entry-1", "AAPL", "buy")])
     client.cancel_order_by_id = lambda order_id: client.cancelled.append(order_id)  # type: ignore[method-assign]
 
@@ -728,6 +731,47 @@ def test_cancel_open_orders_still_reports_a_cancel_the_broker_dropped() -> None:
 
     assert outcome.failed == ("entry-1",)
     assert outcome.complete is False
+    assert outcome.pending_cancel == ()
+    # The verdict comes after the whole settle window, not after one read.
+    assert _open_listing_count(client) >= alpaca_module._CANCEL_VERIFY_ATTEMPTS
+
+
+def test_cancel_open_orders_waits_out_an_accepted_cancel_still_listed_as_new(
+    monkeypatch,
+) -> None:
+    """#622: paper keeps an accepted cancel listed as ``new`` until it settles.
+
+    The order is still ``new`` on the first re-read and gone on the next one.
+    One read alone reported it as ``failed``; the sweep now re-reads inside
+    the same settle bound the flatten and ``cancel_orders`` verifies use.
+    """
+    monkeypatch.setattr(alpaca_module, "_CANCEL_VERIFY_INTERVAL_SECONDS", 0.001)
+    client = _FakeTradingClient(orders=[_FakeOrder("entry-1", "AAPL", "buy")])
+    state = {"accepted": False, "reads": 0}
+
+    def accept(order_id: str) -> None:
+        client.cancelled.append(order_id)
+        state["accepted"] = True
+
+    original_get = client.get_orders
+
+    def get_orders(filter=None):  # noqa: A002 - mirrors alpaca-py
+        if state["accepted"]:
+            state["reads"] += 1
+            if state["reads"] == 2:
+                client._mark_cancelled(client.orders[0])
+        return original_get(filter)
+
+    client.cancel_order_by_id = accept  # type: ignore[method-assign]
+    client.get_orders = get_orders  # type: ignore[method-assign]
+
+    outcome = asyncio.run(_adapter(client).cancel_open_orders())
+
+    assert client.cancelled == ["entry-1"]
+    assert outcome.failed == ()
+    assert outcome.pending_cancel == ()
+    assert outcome.complete is True
+    assert state["reads"] == 2
 
 
 def test_cancel_open_orders_reports_an_uncancelled_pending_cancel_order() -> None:
@@ -952,6 +996,76 @@ def test_a_reducing_side_stop_is_not_duplicated() -> None:
     adapter = _adapter(client)
 
     assert asyncio.run(adapter._restore_stop(client, "AAPL", 190.0)) is True
+    assert client.submitted == []
+
+
+def test_a_stop_whose_cancel_is_settling_is_not_counted_as_protection() -> None:
+    """#621: the only listed stop is the one the flatten just cancelled.
+
+    Alpaca keeps an accepted cancel listed as ``new``/``pending_cancel`` until
+    it settles. That stop is on its way out, so the position is not reported
+    protected - and no second stop is placed next to it either, because the
+    cancel can still lose a race with a fill and two stops leave an orphan.
+    """
+    client = _FakeTradingClient(
+        orders=[
+            _FakeOrder(
+                "sl-1", "AAPL", "sell", order_type="stop", qty=10.0, stop_price=190.0
+            )
+        ],
+        positions=[_FakePosition("AAPL", 10.0)],
+    )
+    adapter = _adapter(client)
+
+    restored = asyncio.run(
+        adapter._restore_stop(client, "AAPL", 190.0, settling={"sl-1"})
+    )
+
+    assert restored is False
+    assert client.submitted == []
+
+
+def test_a_settling_bracket_parent_takes_its_stop_leg_with_it() -> None:
+    """Cancelling a bracket's parent cancels its legs: a listed leg is settling too."""
+    parent = _FakeOrder("parent-1", "AAPL", "buy", order_type="limit", qty=10.0)
+    parent.legs = [
+        _FakeOrder(
+            "sl-leg", "AAPL", "sell", order_type="stop", qty=10.0, stop_price=190.0
+        )
+    ]
+    client = _FakeTradingClient(
+        orders=[parent], positions=[_FakePosition("AAPL", 10.0)]
+    )
+    adapter = _adapter(client)
+
+    restored = asyncio.run(
+        adapter._restore_stop(client, "AAPL", 190.0, settling={"parent-1"})
+    )
+
+    assert restored is False
+    assert client.submitted == []
+
+
+def test_a_stop_not_named_as_settling_still_counts_as_protection() -> None:
+    """Only the named cancels are discounted; another working stop still protects."""
+    client = _FakeTradingClient(
+        orders=[
+            _FakeOrder(
+                "sl-1", "AAPL", "sell", order_type="stop", qty=10.0, stop_price=190.0
+            ),
+            _FakeOrder(
+                "sl-2", "AAPL", "sell", order_type="stop", qty=10.0, stop_price=185.0
+            ),
+        ],
+        positions=[_FakePosition("AAPL", 10.0)],
+    )
+    adapter = _adapter(client)
+
+    restored = asyncio.run(
+        adapter._restore_stop(client, "AAPL", 190.0, settling={"sl-1"})
+    )
+
+    assert restored is True
     assert client.submitted == []
 
 
@@ -1410,7 +1524,10 @@ def test_a_held_leg_left_working_is_reported_as_still_working(
     # a resting leg, and a double entry would hide which orders actually remain.
     assert problem.count("tp-leg") == 1
     assert client.close_calls == []
-    # The leg still protects the position, so no second stop is placed on it.
+    # The still-listed leg is one this flatten cancelled: it is on its way out and
+    # does not count as protection (#621), so the reason says NO-STOP-RESTORED...
+    assert problem.endswith(";NO-STOP-RESTORED")
+    # ...but no second stop is placed next to it while its cancel settles.
     assert client.submitted == []
 
 

@@ -6413,9 +6413,26 @@ class AlpacaLiveAdapter(BaseLiveAdapter):
 
         # A cancel the broker accepted must actually disappear from the working
         # book. Re-reading also catches an order whose cancel was silently
-        # dropped, which a count alone would report as done.
+        # dropped, which a count alone would report as done. Alpaca paper keeps
+        # an accepted cancel listed as ``new`` for ~0.5-1.0 s (#569, #622), so the
+        # book is re-read inside the shared settle bound
+        # (``_reread_book_until_clear``) while any accepted cancel is still
+        # listed under a status other than ``pending_cancel``, the same window
+        # the flatten and ``cancel_orders`` verifies use. An order still listed
+        # as ``new`` after the bound is a dropped cancel and stays ``failed``.
+        def _unsettled(listing: list[Any]) -> list[Any]:
+            return [
+                order
+                for order in listing
+                if _control_order_id(_order_attr(order, "id")) in cancel_accepted
+                and _order_status(order) != "pending_cancel"
+            ]
+
+        async def _read() -> list[Any]:
+            return list(await self._list_open_orders(client))
+
         try:
-            remaining = await self._list_open_orders(client)
+            remaining, _settled = await _reread_book_until_clear(_read, _unsettled)
         except Exception as exc:  # except-kind: money-decision
             return ControlOutcome(
                 completed=completed,
@@ -7121,7 +7138,13 @@ class AlpacaLiveAdapter(BaseLiveAdapter):
         return OrderSide, TimeInForce, StopOrderRequest
 
     @staticmethod
-    def _has_working_stop(orders: list[Any], symbol: str, side: str) -> bool:
+    def _has_working_stop(
+        orders: list[Any],
+        symbol: str,
+        side: str,
+        *,
+        ignore: Collection[str] = (),
+    ) -> bool:
         """Whether a stop that actually protects this position is still working.
 
         The side matters. A buy stop on a long is an entry for a different intent,
@@ -7133,13 +7156,25 @@ class AlpacaLiveAdapter(BaseLiveAdapter):
         symbol of its own - so an empty top-level symbol is this symbol's order,
         not another symbol's. The comparison runs on ``crypto_pair_key``, the
         same spelling reconciliation ``_working_book_on_symbol`` applies.
+
+        ``ignore`` names orders whose cancel was already accepted (#621): such
+        an order can still be listed while the cancel settles, but it is on its
+        way out and protects nothing. A leg counts as ignored when its own id
+        or its parent's id is named, because cancelling a bracket's parent
+        takes its legs with it.
         """
         wanted = "buy" if str(side).strip().lower() == "buy" else "sell"
         wanted_key = crypto_pair_key(symbol)
+        ignored = set(ignore)
         for order in orders:
             if not _book_symbol_matches(_order_symbol(order), wanted_key):
                 continue
+            parent_ignored = _control_order_id(_order_attr(order, "id")) in ignored
             for candidate in (order, *_order_legs(order)):
+                if parent_ignored or (
+                    _control_order_id(_order_attr(candidate, "id")) in ignored
+                ):
+                    continue
                 candidate_symbol = _order_symbol(candidate)
                 if not _book_symbol_matches(candidate_symbol, wanted_key):
                     continue
@@ -7184,7 +7219,12 @@ class AlpacaLiveAdapter(BaseLiveAdapter):
         return _LivePosition(flat=True)
 
     async def _restore_stop(
-        self, client: Any, symbol: str, stop_price: float | None
+        self,
+        client: Any,
+        symbol: str,
+        stop_price: float | None,
+        *,
+        settling: Collection[str] = (),
     ) -> bool:
         """Put a stop back on a position whose close was refused.
 
@@ -7209,6 +7249,15 @@ class AlpacaLiveAdapter(BaseLiveAdapter):
         triggers. A position the broker will not report is not sized either: the
         restore refuses and says so rather than placing an order for a quantity
         nobody read.
+
+        ``settling`` names the orders the caller just cancelled (#621). Alpaca
+        keeps an accepted cancel listed as ``new``/``pending_cancel`` until it
+        settles, so such a stop can still look like it works. It is not
+        counted as protection: the restore returns False so the caller reports
+        ``NO-STOP-RESTORED``. It does not place a second stop next to it
+        either, because the cancel can still lose a race with a fill and two
+        stops on one position leave an orphan. The next enforcement retry
+        restores the stop once the cancel has settled.
         """
         live = await self._live_position(symbol)
         # The position may already be flat: the stop that was cancelled to unblock the
@@ -7246,12 +7295,20 @@ class AlpacaLiveAdapter(BaseLiveAdapter):
                 extra={"data": {"symbol": symbol, "error": repr(exc)}},
             )
             return False
-        if self._has_working_stop(working, symbol, live.stop_side):
+        if self._has_working_stop(working, symbol, live.stop_side, ignore=settling):
             logger.warning(
                 "Not restoring a stop: one still works at the broker",
                 extra={"data": {"symbol": symbol}},
             )
             return True
+        if settling and self._has_working_stop(working, symbol, live.stop_side):
+            logger.critical(
+                "Not restoring a stop yet: the only stop still listed is one this "
+                "flatten just cancelled and its cancel has not settled, so the "
+                "position is unprotected until the next retry",
+                extra={"data": {"symbol": symbol, "settling": sorted(settling)}},
+            )
+            return False
         if stop_price is None:
             logger.critical(
                 "Cannot restore a stop: the cancelled orders carried no stop price, "
@@ -7306,16 +7363,19 @@ class AlpacaLiveAdapter(BaseLiveAdapter):
         stop_price: float | None,
         reason: str,
         *,
-        removed_protection: bool,
+        cancelled: Collection[str],
     ) -> str:
         """Report why a flatten stopped, restoring the stop if one was removed.
 
         Once a protection has been cancelled the position is unprotected, so
         every early exit after that point has to put a stop back before the
-        failure is reported.
+        failure is reported. ``cancelled`` names the orders this flatten
+        cancelled; any of them still listed is not counted as a working stop.
         """
-        if removed_protection:
-            if not await self._restore_stop(client, symbol, stop_price):
+        if cancelled:
+            if not await self._restore_stop(
+                client, symbol, stop_price, settling=cancelled
+            ):
                 return f"{reason};NO-STOP-RESTORED"
         return reason
 
@@ -7335,14 +7395,15 @@ class AlpacaLiveAdapter(BaseLiveAdapter):
 
     async def _disarm_symbol_orders(
         self, client: Any, symbol: str
-    ) -> tuple[str | None, float | None, bool]:
+    ) -> tuple[str | None, float | None, frozenset[str]]:
         """Cancel this symbol's working orders, confirm the book is clear.
 
-        Returns ``(problem, stop_price, cancelled_any)``. ``problem`` is
+        Returns ``(problem, stop_price, cancelled)``. ``problem`` is
         ``None`` when nothing rests on the symbol afterwards and a short
         reason when it does; ``stop_price`` is the best stop the cancelled
         book had, so the caller can restore it if its close fails; and
-        ``cancelled_any`` says a protection was cancelled, which is what
+        ``cancelled`` names the orders whose cancel was accepted. A non-empty
+        set says a protection was cancelled, which is what
         makes restoring it the caller's job - an unprotected position must
         never be left behind by a sweep that failed next.
 
@@ -7361,14 +7422,14 @@ class AlpacaLiveAdapter(BaseLiveAdapter):
         on_symbol = await self._working_book_on_symbol(client, symbol)
         stop_price = self._best_stop_price(on_symbol, symbol)
 
-        cancelled_any = False
+        cancelled: set[str] = set()
         for order in on_symbol:
             order_id = _control_order_id(_order_attr(order, "id"))
             if order_id is None:
                 return (
                     f"unreadable-order:{_order_attr(order, 'id', None)!r}",
                     stop_price,
-                    cancelled_any,
+                    frozenset(cancelled),
                 )
             try:
                 await self._cancel_one(client, order_id)
@@ -7378,14 +7439,14 @@ class AlpacaLiveAdapter(BaseLiveAdapter):
                 # longer resting is not a dropped cancel; treating it as one
                 # would fail - and restore a stop on - every bracket flatten.
                 if await self._cancel_already_gone(client, order_id):
-                    cancelled_any = True
+                    cancelled.add(order_id)
                     continue
                 return (
                     f"cancel:{order_id}:{exc}",
                     stop_price,
-                    cancelled_any,
+                    frozenset(cancelled),
                 )
-            cancelled_any = True
+            cancelled.add(order_id)
 
         # A cancel the broker accepted but did not apply still reserves the
         # quantity, and the close would then be refused. Confirm by re-read,
@@ -7400,7 +7461,7 @@ class AlpacaLiveAdapter(BaseLiveAdapter):
                 lambda orders: bool(orders),
             )
         except Exception as exc:  # except-kind: money-decision
-            return f"verify:{exc}", stop_price, cancelled_any
+            return f"verify:{exc}", stop_price, frozenset(cancelled)
         still_working = [
             _control_order_id(_order_attr(order, "id"))
             for order in remaining_orders
@@ -7410,9 +7471,9 @@ class AlpacaLiveAdapter(BaseLiveAdapter):
                 "orders-still-working:"
                 + ",".join(str(order_id) for order_id in still_working),
                 stop_price,
-                cancelled_any,
+                frozenset(cancelled),
             )
-        return None, stop_price, cancelled_any
+        return None, stop_price, frozenset(cancelled)
 
     async def _flatten_symbol_locked(
         self,
@@ -7432,7 +7493,7 @@ class AlpacaLiveAdapter(BaseLiveAdapter):
         the order cancel alone, and ``close_position`` on a flat symbol would
         only report a failure that can never resolve.
         """
-        problem, stop_price, cancelled_any = await self._disarm_symbol_orders(
+        problem, stop_price, cancelled = await self._disarm_symbol_orders(
             client, symbol
         )
         if problem is not None:
@@ -7441,7 +7502,7 @@ class AlpacaLiveAdapter(BaseLiveAdapter):
                 symbol,
                 stop_price,
                 problem,
-                removed_protection=cancelled_any,
+                cancelled=cancelled,
             )
 
         # ``skip_close`` is the flat-symbol half of ``flatten_symbols``: the
@@ -7474,7 +7535,7 @@ class AlpacaLiveAdapter(BaseLiveAdapter):
                 symbol,
                 stop_price,
                 f"close:{exc}",
-                removed_protection=cancelled_any,
+                cancelled=cancelled,
             )
         self._remember_flatten_order(close_order, symbol=symbol)
         # The marker is deliberately NOT popped here: the stream may have
