@@ -1804,6 +1804,24 @@ def test_max_base_backtest_id_length_fits_the_filename_budget():
     assert len(f"{stem}.json".encode()) + len(".tmp-1234567-12345678") <= 255
 
 
+def test_output_run_id_refuses_an_over_budget_stem():
+    """The interpolation site enforces the length half as well as the charset
+    half: a config that never met ``OptimizationConfig`` (``model_construct``,
+    or a future unvalidated caller) must fail before the study runs, not at
+    its only persistence step."""
+    now = datetime(2026, 3, 11, 10, 0, 0, tzinfo=timezone.utc)
+    overlong_id = "a" * 300
+
+    with pytest.raises(ValueError, match="too long"):
+        optimizer_module._output_run_id("rp_cov", overlong_id, now)
+
+    # The configured maximum is still accepted at the site.
+    accepted = optimizer_module._output_run_id(
+        "rp_cov", "a" * optimizer_module.MAX_BASE_BACKTEST_ID_LENGTH, now
+    )
+    assert accepted.startswith("rp_cov_")
+
+
 def test_load_base_backtest_refuses_unsafe_id_even_with_db_row():
     """#666 review: the SQLite lookup is a primary-key read with no charset
     check, so the safe-segment refusal must run before it — the id is

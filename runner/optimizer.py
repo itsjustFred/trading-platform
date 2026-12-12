@@ -84,6 +84,14 @@ MAX_CANDIDATE_SYMBOL_UNIVERSES = 256
 # temp suffix) <= 255.
 MAX_BASE_BACKTEST_ID_LENGTH = 128
 
+# One filename component's limit and the worst-case suffix
+# ``shared.atomic_io.write_text_atomically`` stages next to it
+# (".tmp-<pid up to 7 digits>-<8 hex>"). ``_output_run_id`` guards its stem
+# against both, so a config that bypassed ``OptimizationConfig`` still cannot
+# build a name the write cannot stage.
+_FILENAME_COMPONENT_MAX = 255
+_STAGED_TEMP_SUFFIX_MAX = len(".tmp-1234567-12345678")
+
 # No-trade trials must rank below every honest trial (including losing ones),
 # otherwise Optuna is steered toward parameter regions that avoid trading.
 # A finite, very negative floor keeps maximize-studies steerable while making
@@ -571,10 +579,18 @@ def _output_run_id(prefix: str, base_backtest_id: str, now: datetime) -> str:
     so the stem visibly marks the problem instead of collapsing to ``opt__…``.
     """
     segment = safe_path_segment(base_backtest_id) or "invalid"
-    return (
-        f"{prefix}_{segment}_"
-        f"{now.strftime('%Y%m%d_%H%M%S')}_{uuid4().hex}"
-    )
+    stem = f"{prefix}_{segment}_{now.strftime('%Y%m%d_%H%M%S')}_{uuid4().hex}"
+    # The length half has the same bypass path as the charset half: enforce
+    # the filename budget AT the interpolation site too, so a config that
+    # never met ``OptimizationConfig`` fails before the study runs instead of
+    # at its only persistence step (ENAMETOOLONG). Keep the arithmetic in
+    # sync with tests/test_optimizer.py::test_max_base_backtest_id_length_fits_the_filename_budget.
+    if len(f"{stem}.json") + _STAGED_TEMP_SUFFIX_MAX > _FILENAME_COMPONENT_MAX:
+        raise ValueError(
+            "Base backtest id is too long for the optimization output "
+            f"filename (at most {MAX_BASE_BACKTEST_ID_LENGTH} characters)"
+        )
+    return stem
 
 
 def run_optimization(

@@ -319,14 +319,8 @@ def test_sqlite_row_round_trips_every_runtime_meta_field(
     assert row_loaded is not None
     assert artifact_loaded is not None
 
-    # Not persisted in the row schema today; a row restores the defaults.
-    # The optimizer reads none of them (see the #666 equivalence check).
-    not_persisted = {"currency", "duration_days", "total_bars"}
-
     for field in dataclasses.fields(BacktestMeta):
         name = field.name
-        if name in not_persisted:
-            continue
         row_value = getattr(row_loaded.meta, name)
         artifact_value = getattr(artifact_loaded.meta, name)
         written_value = getattr(written.meta, name)
@@ -346,13 +340,11 @@ def test_sqlite_row_round_trips_every_runtime_meta_field(
             continue
         assert row_value == artifact_value == written_value, name
 
-    # The skip-list is an escape hatch: an excluded field that the optimizer's
-    # runtime config READS would let a DB-first load silently differ from the
-    # artifact. Keep the two in step (the reader is the only consumer of the
-    # runtime snapshot; `rules` comes from `meta.data`).
+    # Every field the optimizer's runtime config READS must be in the
+    # snapshot `save` writes (the reader is the snapshot's consumer; `rules`
+    # comes from `meta.data`). A runtime read added without a snapshot key
+    # fails here instead of silently serving a restore default.
     import runner.optimizer as optimizer_module
 
     runtime = optimizer_module._runtime_config_from_base_result(row_loaded)
-    assert not_persisted.isdisjoint(runtime)
-    # And the snapshot `save` writes must cover exactly what it reads.
-    assert set(row_loaded.meta.data["_backtest_config"]) == set(runtime) - {"rules"}
+    assert set(runtime) - {"rules"} <= set(row_loaded.meta.data["_backtest_config"])
