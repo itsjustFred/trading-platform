@@ -49,6 +49,7 @@ from shared.atomic_io import write_text_atomically
 from shared.backtest_store import BACKTESTS_DIR
 from shared.constants import DATA_DIR, OPTIMIZATIONS_DIR, normalize_timeframe
 from shared.models import LEGACY_SIGNAL_EXIT_FILL, BacktestResult, resolve_defined_stat
+from shared.paths import safe_path_segment
 from shared.strategy_registry import find_strategy_entry
 
 logger = logging.getLogger(__name__)
@@ -71,6 +72,26 @@ _INTERNAL_PARAM_PREFIX = "__internal_"
 # cap the candidate set grows as 2**n and both memory and the Optuna categorical
 # search space explode for large symbol lists.
 MAX_CANDIDATE_SYMBOL_UNIVERSES = 256
+
+# The base id becomes part of the optimization output filename
+# ("{prefix}_{id}_{ts}_{uuid}.json"); NAME_MAX is 255 bytes, so a longer id
+# would let the study run for hours and then fail at the final write. Refuse
+# it at config validation instead — every optimization entry point goes
+# through OptimizationConfig.
+# tests/test_optimizer.py::test_max_base_backtest_id_length_fits_the_filename_budget
+# is the authoritative budget check. That arithmetic (255 - 21 staged suffix
+# - 5 ".json" - 15 timestamp - 32 uuid - 7 for the longest "rp_cov_" prefix)
+# allows 175; 128 is a deliberately rounder, stricter cap so a study never
+# fails at its only persistence step.
+MAX_BASE_BACKTEST_ID_LENGTH = 128
+
+# One filename component's limit and the worst-case suffix
+# ``shared.atomic_io.write_text_atomically`` stages next to it
+# (".tmp-<pid up to 7 digits>-<8 hex>"). ``_output_run_id`` guards its stem
+# against both, so a config that bypassed ``OptimizationConfig`` still cannot
+# build a name the write cannot stage.
+_FILENAME_COMPONENT_MAX = 255
+_STAGED_TEMP_SUFFIX_MAX = len(".tmp-1234567-12345678")
 
 # No-trade trials must rank below every honest trial (including losing ones),
 # otherwise Optuna is steered toward parameter regions that avoid trading.
@@ -385,6 +406,30 @@ class OptimizationConfig(BaseModel):
             raise ValueError("Value must not be empty")
         return cleaned
 
+    @field_validator("base_backtest_id")
+    @classmethod
+    def _require_safe_backtest_id_segment(cls, value: str) -> str:
+        # The id is interpolated into the optimization output filename, so it
+        # must be a single safe path segment — the same check
+        # ``_load_base_backtest`` applies for non-API callers. Validating and
+        # RETURNING the normalized segment means the config, the DB lookup,
+        # the artifact lookup, the payload and the output stem all carry one
+        # spelling, and the length budget is measured on the form that is
+        # actually written.
+        segment = safe_path_segment(value)
+        if not segment:
+            raise ValueError(
+                "base_backtest_id must be a single path segment of "
+                "[A-Za-z0-9._-] (no separators or traversal)"
+            )
+        if len(segment) > MAX_BASE_BACKTEST_ID_LENGTH:
+            raise ValueError(
+                "base_backtest_id must be at most "
+                f"{MAX_BASE_BACKTEST_ID_LENGTH} characters (it becomes part "
+                "of the optimization output filename)"
+            )
+        return segment
+
     @field_validator("target_metric")
     @classmethod
     def _normalize_target_metric(cls, value: str) -> str:
@@ -521,6 +566,32 @@ def _coverage_session_from_result(result: BacktestResult) -> Mapping[str, object
     if start is not None and end is not None:
         return {"start": start, "end": end}
     return None
+
+
+def _output_run_id(prefix: str, base_backtest_id: str, now: datetime) -> str:
+    """A new optimization's id and file stem: ``{prefix}_{base}_{ts}_{uuid}``.
+
+    The base id is re-normalized through :func:`safe_path_segment` here rather
+    than only validated on the config: for a validated config it is the id
+    unchanged, and it keeps a validator-bypassing config (``model_construct``
+    / ``model_copy``) — or a future call path that reaches the filename before
+    ``_load_base_backtest``'s refusal — from carrying separators into
+    ``OPTIMIZATIONS_DIR``. A refused segment becomes the literal ``invalid``
+    so the stem visibly marks the problem instead of collapsing to ``opt__…``.
+    """
+    segment = safe_path_segment(base_backtest_id) or "invalid"
+    stem = f"{prefix}_{segment}_{now.strftime('%Y%m%d_%H%M%S')}_{uuid4().hex}"
+    # The length half has the same bypass path as the charset half: enforce
+    # the filename budget AT the interpolation site too, so a config that
+    # never met ``OptimizationConfig`` fails before the study runs instead of
+    # at its only persistence step (ENAMETOOLONG). Keep the arithmetic in
+    # sync with tests/test_optimizer.py::test_max_base_backtest_id_length_fits_the_filename_budget.
+    if len(f"{stem}.json") + _STAGED_TEMP_SUFFIX_MAX > _FILENAME_COMPONENT_MAX:
+        raise ValueError(
+            "Base backtest id is too long for the optimization output "
+            f"filename (at most {MAX_BASE_BACKTEST_ID_LENGTH} characters)"
+        )
+    return stem
 
 
 def run_optimization(
@@ -993,9 +1064,7 @@ def _run_optimization(
     )
 
     now = datetime.now(timezone.utc)
-    optimization_id = (
-        f"opt_{config.base_backtest_id}_{now.strftime('%Y%m%d_%H%M%S')}_{uuid4().hex}"
-    )
+    optimization_id = _output_run_id("opt", config.base_backtest_id, now)
     output_path = OPTIMIZATIONS_DIR / f"{optimization_id}.json"
     payload = {
         "id": optimization_id,
@@ -2043,22 +2112,51 @@ def _build_diagnostics_payload(
 
 
 def _load_base_backtest(backtest_id: str) -> BacktestResult:
+    # The id is interpolated into the optimization output filename, so refuse
+    # anything that is not a single safe path segment BEFORE any lookup — the
+    # DB row is a primary-key lookup with no charset check of its own, and the
+    # store's artifact_path applies this same check. safe_path_segment also
+    # strips, and normalizing ONCE here keeps the DB lookup and the artifact
+    # branch below on the same spelling of the id: the artifact branch
+    # resolves ids through safe_path_segment either way, so a raw id that
+    # only differs by surrounding whitespace would otherwise miss a row the
+    # store of record holds.
+    safe_id = safe_path_segment(backtest_id)
+    if not safe_id:
+        raise FileNotFoundError(
+            f"Base backtest id {backtest_id!r} is not a valid artifact id "
+            "(expected a single segment of [A-Za-z0-9._-])"
+        )
+    # DB first (#655): CLI/viewer-named artifacts ({strategy}_{ts}.trades.json)
+    # are not reachable by meta.id through artifact_path, but their SQLite row
+    # is keyed on meta.id. A row that exists but fails to load raises — the
+    # artifact is never substituted for a corrupt row. Exceptions from the DB
+    # lookup propagate on purpose (fail closed): do not catch them into a
+    # silent artifact fallback.
+    loaded = backtest_store.load_backtest_result(safe_id)
+    if loaded is not None:
+        return loaded
     # The id goes through the store's contained id branch — a traversal-shaped
     # id resolves to None instead of joining a path outside BACKTESTS_DIR.
-    loaded = backtest_store.load(backtest_id, backtests_dir=BACKTESTS_DIR)
+    loaded = backtest_store.load(safe_id, backtests_dir=BACKTESTS_DIR)
     if loaded is None:
-        resolved = backtest_store.artifact_path(backtest_id, backtests_dir=BACKTESTS_DIR)
-        if resolved is None:
-            # No candidate exists: the id is outside the segment charset, so it
-            # was never loadable even before the store confined these reads.
-            # Say that rather than reporting a missing file, because the fix
-            # is at the boundary that accepted the id (the CLI's --result-id),
-            # not in the corpus.
-            raise FileNotFoundError(
-                f"Base backtest id {backtest_id!r} is not a valid artifact id "
-                "(expected a single segment of [A-Za-z0-9._-])"
+        resolved = backtest_store.artifact_path(safe_id, backtests_dir=BACKTESTS_DIR)
+        if resolved is not None:
+            looked = f" at {resolved}"
+        else:
+            # artifact_path also returns None when the candidate would be a
+            # symlink or leave the tree (#230). Name the intended path so the
+            # message covers the refused-candidate case too.
+            looked = (
+                f" at {BACKTESTS_DIR / f'{safe_id}{backtest_store.BACKTEST_TRADES_SUFFIX}'}"
+                " (candidate missing, symlinked or uncontained)"
             )
-        raise FileNotFoundError(f"Base backtest {backtest_id!r} not found (looked at {resolved})")
+        raise FileNotFoundError(
+            f"Base backtest {safe_id!r} not found: no SQLite row for this "
+            f"id and no artifact{looked}. A CLI-named "
+            "{strategy}_{ts}.trades.json artifact without a row is only "
+            "found after the startup migrate_json_to_sqlite back-fill (#665)."
+        )
     return loaded
 
 
@@ -2499,9 +2597,7 @@ def _run_risk_parity_covariance_optimization(
     )
 
     now = datetime.now(timezone.utc)
-    optimization_id = (
-        f"rp_cov_{config.base_backtest_id}_{now.strftime('%Y%m%d_%H%M%S')}_{uuid4().hex}"
-    )
+    optimization_id = _output_run_id("rp_cov", config.base_backtest_id, now)
     output_path = OPTIMIZATIONS_DIR / f"{optimization_id}.json"
     payload = {
         "id": optimization_id,

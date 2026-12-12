@@ -190,7 +190,8 @@ def test_dispatch_sends_spec_contents_and_downloads(tmp_path, fake_gh, capsys) -
     dispatch = fake.calls_matching("workflow", "run")
     assert len(dispatch) == 1
     argv = dispatch[0]
-    assert argv[2] == dj.WORKFLOW
+    # Literal, not dj.WORKFLOW: the constant itself is part of the contract.
+    assert argv[2] == "backtest-job.yml"
     assert "--ref" in argv
     assert "main" in argv
     spec_arg = argv[argv.index("-f") + 1]
@@ -212,7 +213,8 @@ def test_dispatch_sends_spec_contents_and_downloads(tmp_path, fake_gh, capsys) -
     download = fake.calls_matching("run", "download")
     assert download
     assert "--name" in download[0]
-    assert download[0][download[0].index("--name") + 1] == dj.ARTIFACT_NAME
+    # Literal, not dj.ARTIFACT_NAME: the artifact name is the contract.
+    assert download[0][download[0].index("--name") + 1] == "backtest-job-results"
 
     # The artifact lands in the same layout run_job writes locally.
     assert (out / "summary.json").is_file()
@@ -233,6 +235,137 @@ def test_file_spec_is_read_and_sent_inline(tmp_path, fake_gh, monkeypatch) -> No
     payload = spec_arg[spec_arg.index("-f") + 1][len("spec="):]
     # Contents, not the path: the file need not exist on the dispatched ref.
     assert yaml.safe_load(payload)["strategy"] == "gold_momentum"
+
+
+@pytest.mark.parametrize(
+    "runner_label", ["self-hosted-linux", "ubuntu-22.04", "runner_1"]
+)
+def test_runner_flag_is_passed_through_to_gh(tmp_path, fake_gh, runner_label) -> None:
+    fake = fake_gh()
+    rc = dj.main(
+        [
+            "--spec",
+            _spec_json(),
+            "--runner",
+            runner_label,
+            "--out",
+            str(tmp_path / "out"),
+        ]
+    )
+    assert rc == 0
+    argv = fake.calls_matching("workflow", "run")[0]
+    assert f"runner={runner_label}" in argv
+
+
+def test_runner_flag_unset_omits_the_input(tmp_path, fake_gh) -> None:
+    # No --runner: the workflow_dispatch `runner` input must not be sent at
+    # all so the workflow falls back to vars.BACKTEST_RUNNER || ubuntu-latest.
+    fake = fake_gh()
+    rc = dj.main(["--spec", _spec_json(), "--out", str(tmp_path / "out")])
+    assert rc == 0
+    argv = fake.calls_matching("workflow", "run")[0]
+    assert not any(arg.startswith("runner=") for arg in argv)
+
+
+@pytest.mark.parametrize(
+    "bad_runner",
+    ["", "has space", "tab\there", "new\nline", "semi;colon", " lead"],
+)
+def test_invalid_runner_is_refused_before_dispatch(
+    tmp_path, fake_gh, capsys, bad_runner
+) -> None:
+    fake = fake_gh()
+    rc = dj.main(
+        [
+            "--spec",
+            _spec_json(),
+            "--runner",
+            bad_runner,
+            "--out",
+            str(tmp_path / "out"),
+        ]
+    )
+    assert rc == 1
+    assert fake.calls == [], "runner validation must precede any gh call"
+    assert "invalid --runner" in capsys.readouterr().err
+
+
+def test_invalid_runner_error_never_echoes_the_value(
+    tmp_path, fake_gh, capsys
+) -> None:
+    # The rejected --runner value is unvalidated operator input: a pasted
+    # secret must not reach stderr (CI logs, terminal scrollback) — report
+    # the shape, never the value.
+    secret = "postgres://bob:hunter2@example.com/db"
+    fake = fake_gh()
+    rc = dj.main(
+        [
+            "--spec",
+            _spec_json(),
+            "--runner",
+            secret,
+            "--out",
+            str(tmp_path / "out"),
+        ]
+    )
+    assert rc == 1
+    assert fake.calls == [], "runner validation must precede any gh call"
+    err = capsys.readouterr().err
+    assert secret not in err, "the rejected --runner value must not be echoed"
+    assert "invalid --runner" in err
+
+
+@pytest.mark.parametrize(
+    "bad_label",
+    [
+        "has space",
+        "tab\there",
+        "new\nline",
+        "semi;colon",
+        " lead",
+        "trail ",
+        "a,b",
+        "a[b]",
+        "-leading-dash",
+        "a" * 129,
+        "",
+    ],
+)
+def test_runner_label_regex_rejects_bad_labels(bad_label) -> None:
+    # The regex is the whole guard: whitespace, punctuation and
+    # over-length labels must never reach `gh workflow run -f runner=`.
+    assert dj._RUNNER_LABEL_RE.fullmatch(bad_label) is None
+
+
+@pytest.mark.parametrize("good_label", ["ubuntu-latest", "ubuntu-22.04", "a" * 128])
+def test_runner_label_regex_accepts_valid_labels(good_label) -> None:
+    # Digits, dots, underscores and dashes are all legitimate in runner
+    # labels (ubuntu-22.04, self-hosted_01, ...).
+    assert dj._RUNNER_LABEL_RE.fullmatch(good_label)
+
+
+@pytest.mark.parametrize(
+    "decoy_title",
+    [
+        # The label spells the id without brackets: a bare substring match
+        # would adopt this run.
+        "backtest-job [cafebabecafebabe] on deadbeefdeadbeef",
+        # A UI dispatch skips _RUNNER_LABEL_RE, so its label can carry
+        # brackets of its own; the id must still match only as the first
+        # bracketed field, not anywhere in the title.
+        "backtest-job [cafebabecafebabe] on x [deadbeefdeadbeef] y",
+    ],
+)
+def test_wait_for_run_matches_only_the_bracketed_id_field(
+    monkeypatch, decoy_title
+) -> None:
+    # The run-name ends with "on <label>", and the label is operator input:
+    # it must never make this dispatcher adopt another dispatch's run and
+    # download its results.
+    cid = "deadbeefdeadbeef"
+    titles = {999: decoy_title, 1001: f"backtest-job [{cid}] on ubuntu-latest"}
+    monkeypatch.setattr(dj, "_run_titles", lambda ref, repo: titles)
+    assert dj._wait_for_run(cid, "main", "") == 1001
 
 
 def test_run_list_queries_display_titles(tmp_path, fake_gh) -> None:
@@ -743,6 +876,8 @@ def test_default_out_inline_spec() -> None:
     # Content-hashed so different inline specs never share the default dir.
     assert out.name.startswith("inline-spec-")
     assert out.name != "inline-spec"
+    # 8 hex chars of sha256 — enough to keep distinct specs apart.
+    assert len(out.name.rsplit("-", 1)[-1]) == 8
     other = dict(_VALID_SPEC)
     other["params"] = {"lookback": 99}
     assert dj._default_out(json.dumps(other)).name != out.name
@@ -855,3 +990,38 @@ def test_result_json_that_is_not_a_json_object_is_refused(
     assert rc == 1
     assert "result.json" in capsys.readouterr().err
     assert not out.exists() or not any(out.iterdir())
+
+
+@pytest.mark.parametrize("bad_runner", ["has space", "", "a;b", "x" * 200])
+def test_dispatch_itself_refuses_an_invalid_runner_label(fake_gh, bad_runner) -> None:
+    # The label check sits at the boundary the value crosses, not only in
+    # main(): a direct caller of _dispatch must not reach `gh workflow run`
+    # with an unchecked label, and the error must not echo the value.
+    fake = fake_gh()
+    with pytest.raises(dj.JobSpecError) as excinfo:
+        dj._dispatch(
+            "spec", ref="main", repo="", correlation_id="cid", runner=bad_runner
+        )
+    assert fake.calls == []
+    if bad_runner:
+        assert bad_runner not in str(excinfo.value)
+
+
+def test_dispatch_arguments_are_keyword_only() -> None:
+    # ref and repo are both str: a positional reorder would type-check and
+    # send the repo as --ref. Keyword-only parameters make that a TypeError.
+    with pytest.raises(TypeError):
+        dj._dispatch("spec", "main", "", "cid", None)  # type: ignore[misc]
+
+
+def test_job_spec_error_from_dispatch_exits_cleanly(tmp_path, monkeypatch, capsys) -> None:
+    # _dispatch's label check is the backstop behind main's pre-check; if the
+    # pre-check ever goes away the raise must still surface as `error: ...`
+    # plus exit 1, not as a traceback out of the CLI.
+    def boom(*args, **kwargs):
+        raise dj.JobSpecError("invalid --runner value")
+
+    monkeypatch.setattr(dj, "_dispatch", boom)
+    rc = dj.main(["--spec", _spec_json(), "--out", str(tmp_path / "out")])
+    assert rc == 1
+    assert "invalid --runner" in capsys.readouterr().err

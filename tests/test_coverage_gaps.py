@@ -13,7 +13,7 @@ from pathlib import Path
 import pandas as pd
 import pytest
 
-from data_tools import auto_download
+from data_tools import auto_download, session_model
 from data_tools.auto_download import (
     DataRequirement,
     analyze_ohlcv_coverage,
@@ -576,8 +576,8 @@ class TestValidateHolidayCalendar:
     def test_weekend_holiday_is_not_double_subtracted(self) -> None:
         start = pd.Timestamp("2024-07-05T22:00:00Z")
         end = pd.Timestamp("2024-07-07T01:00:00Z")
-        baseline = auto_download._trading_minutes_between(start, end)
-        minutes = auto_download._trading_minutes_between(
+        baseline = session_model.wall_clock_trading_minutes_between(start, end)
+        minutes = session_model.wall_clock_trading_minutes_between(
             start,
             end,
             frozenset({pd.Timestamp("2024-07-06").date()}),

@@ -1448,13 +1448,19 @@ def _require_two_sided_frames(
             # ``ManifestMismatchError`` (a ``JobSpecError``) so grid cells
             # fall back to the legacy path on this data-shape race too —
             # the spec contract is unhonourable for THIS data, not wrong.
+            # The two causes get their own message (#650): an empty window
+            # is missing data, a frame without ask_* is a single-price feed.
+            cause = (
+                "the probed window has no bars (missing data for this range)"
+                if probe.empty
+                else "the probed window carries no usable ask_* quote "
+                "columns (single-price feed)"
+            )
             raise ManifestMismatchError(
                 f"fills: bid_ask requires a two-sided frame for "
                 f"{symbol}/{timeframe} under source {job.data.source!r}, but "
-                "the probed window is empty or carries no usable ask_* quote "
-                "columns (single-price feed or missing data). Point "
-                "data.source at a two-sided store or fix the dataset; "
-                "run_job does not degrade fills silently."
+                f"{cause}. Point data.source at a two-sided store or fix the "
+                "dataset; run_job does not degrade fills silently."
             )
 
 
