@@ -110,6 +110,34 @@
     "title": "AgentConvertRequest",
     "type": "object"
    },
+   "BacktestRuleSet": {
+    "additionalProperties": false,
+    "description": "The ``rules`` section: named rule blocks a run applies.\n\n``extra=\"forbid\"`` so an unknown rule name fails loudly at spec load —\na typo must never silently drop a rule the run meant to apply.",
+    "properties": {
+     "broker_volume": {
+      "anyOf": [
+       {
+        "$ref": "#/components/schemas/BrokerVolumeRule"
+       },
+       {
+        "type": "null"
+       }
+      ]
+     },
+     "loss_breaker": {
+      "anyOf": [
+       {
+        "$ref": "#/components/schemas/LossBreakerRule"
+       },
+       {
+        "type": "null"
+       }
+      ]
+     }
+    },
+    "title": "BacktestRuleSet",
+    "type": "object"
+   },
    "BacktestRunFromSignalsRequest": {
     "properties": {
      "account_id": {
@@ -398,6 +426,16 @@
        }
       ],
       "title": "Risk Per Trade Pct"
+     },
+     "rules": {
+      "anyOf": [
+       {
+        "$ref": "#/components/schemas/BacktestRuleSet"
+       },
+       {
+        "type": "null"
+       }
+      ]
      },
      "slippage": {
       "anyOf": [
@@ -891,6 +929,47 @@
      "equity"
     ],
     "title": "BenchmarkResponse",
+    "type": "object"
+   },
+   "BrokerVolumeRule": {
+    "additionalProperties": false,
+    "description": "The ``rules.broker_volume`` block of a run/job spec.",
+    "properties": {
+     "min_volume": {
+      "anyOf": [
+       {
+        "exclusiveMinimum": 0.0,
+        "type": "number"
+       },
+       {
+        "type": "null"
+       }
+      ],
+      "title": "Min Volume"
+     },
+     "mode": {
+      "default": "refuse",
+      "enum": [
+       "refuse",
+       "round_up"
+      ],
+      "title": "Mode",
+      "type": "string"
+     },
+     "volume_step": {
+      "anyOf": [
+       {
+        "exclusiveMinimum": 0.0,
+        "type": "number"
+       },
+       {
+        "type": "null"
+       }
+      ],
+      "title": "Volume Step"
+     }
+    },
+    "title": "BrokerVolumeRule",
     "type": "object"
    },
    "CTraderTopDeployRequest": {
@@ -1543,6 +1622,38 @@
      "size_bytes"
     ],
     "title": "LogFileModel",
+    "type": "object"
+   },
+   "LossBreakerRule": {
+    "additionalProperties": false,
+    "description": "The ``rules.loss_breaker`` block of a run/job spec (#431).\n\nLive parity with ``live_runner/loss_breaker.py``: the engine observes\nits mark-to-market equity once per bar (the same equity the equity\ncurve reports — realized P&L plus unrealized, fees included) and\napplies the shared ``shared.loss_breaker`` state machine:\n\n- ``daily_loss_fraction`` — equity down this fraction of the\n  start-of-day equity. \"Start of day\" is the last equity observed\n  before the UTC day boundary; the first observation of the new day\n  re-bases to it and clears the daily latch (live default 0.05).\n- ``max_drawdown_fraction`` — equity down this fraction from the peak\n  equity ever observed. The latch never resets inside a run — live\n  clears it only via the operator ``reset-drawdown`` command, which a\n  backtest has no equivalent of (live default 0.20).\n- A breach refuses NEW entries only — exits are never blocked. On a\n  NEW latch every working pending entry order still resting is\n  cancelled (live now cancels resting pending entries on a breaker\n  trip and on PAUSED) while positions stay open. The observation\n  runs AFTER the bar's fills\n  and fill-bar stop check but BEFORE new entries are decided, so a\n  resting order that triggered on the trip bar keeps its fill —\n  live's fills likewise precede the poll that trips — and only what\n  is still resting is dropped. Entries are gated on the breaker\n  state observed through the CURRENT bar's post-fill mark-to-market\n  — the entry bar's own close-marked equity is observed before its\n  signal is processed, matching live's freshest-equity read at bar\n  close. What stays approximate is intrabar: live polls inside the\n  bar, so a loss that develops and recovers within one bar is never\n  seen — the approximation can be lenient there.\n- ``flatten_on_trip`` is the prop-firm extension live does not have:\n  on a NEW breach latch every open position is closed at that bar's\n  close (``exit_reason=\"loss_breaker\"``) and resting entry orders are\n  cancelled. Default ``False`` keeps live semantics exactly.\n\nA bare multi-symbol ``TradeEngine`` is refused by its own\n``_resolve_loss_breaker_rule``: without the adapter there is no\nshared-equity replay, and the engine would measure the breaker on its\nown equity curve against the full capital, which under-trips on a\nportfolio. ``NativeAdapter`` runs the account scope on that replay\n(#603). A ``JobSpec`` with ``symbols_mode: together`` is such a\nmulti-symbol adapter run and gets the account scope; an expand-mode\nspec with more than one symbol is refused (its one-symbol jobs would\neach measure against the full capital and under-trip once combined\ninto a portfolio).\n\n``enabled: false`` observes but never refuses — the stats keys are\nstill published so a ruled run always reports its counters.",
+    "properties": {
+     "daily_loss_fraction": {
+      "default": 0.05,
+      "exclusiveMinimum": 0.0,
+      "maximum": 1.0,
+      "title": "Daily Loss Fraction",
+      "type": "number"
+     },
+     "enabled": {
+      "default": true,
+      "title": "Enabled",
+      "type": "boolean"
+     },
+     "flatten_on_trip": {
+      "default": false,
+      "title": "Flatten On Trip",
+      "type": "boolean"
+     },
+     "max_drawdown_fraction": {
+      "default": 0.2,
+      "exclusiveMinimum": 0.0,
+      "maximum": 1.0,
+      "title": "Max Drawdown Fraction",
+      "type": "number"
+     }
+    },
+    "title": "LossBreakerRule",
     "type": "object"
    },
    "NameUpdateRequest": {
@@ -3312,7 +3423,7 @@
   },
   "/api/backtests/deduplicate": {
    "post": {
-    "description": "Two-phase bulk delete of duplicate backtests (dry-run + confirm).\n\nPhase 1 (default, ``dry_run=True``): returns ``candidate_ids`` \u2014 exactly\nthe ids that would be deleted (every duplicate-group member except the\nkept newest entry) \u2014 plus per-candidate display info in ``items``. Nothing\nis deleted.\n\nPhase 2 (``dry_run=False``): requires ``ids``, the candidate id list from\nphase 1. Only submitted ids are deleted, and each id is re-checked against\nthe criterion first: a member that is no longer in a duplicate group, is\nnow the kept newest entry, or no longer exists is reported per item with\nstatus ``skipped`` and a ``reason`` and is not deleted. If the re-check\nitself raises, that id is skipped with reason ``recheck_failed`` and the\nrest of the request continues. ``kept_ids`` is the group snapshot taken\nwhen the request starts; the per-item reasons are authoritative. A\nphase-2 call without ``ids`` deletes nothing and returns HTTP 400.\n\nDeletion is journaled per item, so a failure in the middle leaves earlier\nitems deleted; ``items`` reports every item (``deleted`` / ``skipped`` /\n``failed``) and retrying with the same id list is safe (an id that is no\nlonger a duplicate comes back as ``no_longer_duplicate``). Nothing outside\nthe submitted list is ever touched.",
+    "description": "Two-phase bulk delete of duplicate backtests (dry-run + confirm).\n\nPhase 1 (default, ``dry_run=True``): returns ``candidate_ids`` — exactly\nthe ids that would be deleted (every duplicate-group member except the\nkept newest entry) — plus per-candidate display info in ``items``. Nothing\nis deleted.\n\nPhase 2 (``dry_run=False``): requires ``ids``, the candidate id list from\nphase 1. Only submitted ids are deleted, and each id is re-checked against\nthe criterion first: a member that is no longer in a duplicate group, is\nnow the kept newest entry, or no longer exists is reported per item with\nstatus ``skipped`` and a ``reason`` and is not deleted. If the re-check\nitself raises, that id is skipped with reason ``recheck_failed`` and the\nrest of the request continues. ``kept_ids`` is the group snapshot taken\nwhen the request starts; the per-item reasons are authoritative. A\nphase-2 call without ``ids`` deletes nothing and returns HTTP 400.\n\nDeletion is journaled per item, so a failure in the middle leaves earlier\nitems deleted; ``items`` reports every item (``deleted`` / ``skipped`` /\n``failed``) and retrying with the same id list is safe (an id that is no\nlonger a duplicate comes back as ``no_longer_duplicate``). Nothing outside\nthe submitted list is ever touched.",
     "operationId": "deduplicate_backtests_api_backtests_deduplicate_post",
     "requestBody": {
      "content": {
@@ -3531,7 +3642,7 @@
   },
   "/api/backtests/remove-empty": {
    "post": {
-    "description": "Two-phase bulk delete of backtests with zero trades (dry-run + confirm).\n\nPhase 1 (default, ``dry_run=True``): returns ``candidates`` (id, name,\nstrategy, symbols, timeframe, trade count) and ``candidate_ids`` \u2014 exactly\nthe backtests that would be deleted. Nothing is deleted.\n\nPhase 2 (``dry_run=False``): requires ``ids``, the candidate id list from\nphase 1. Only submitted ids are deleted, and each id is re-checked against\nthe zero-trades criterion first (fresh database read, not the cache): a\nbacktest that gained trades or no longer exists is reported per item with\nstatus ``skipped`` and a ``reason`` and is not deleted. A phase-2 call\nwithout ``ids`` deletes nothing and returns HTTP 400.\n\nDeletion is journaled per item, so a failure in the middle leaves earlier\nitems deleted; ``items`` reports every item (``deleted`` / ``skipped`` /\n``failed`` / ``cleanup_pending``) and retrying with the same id list is\nsafe. Nothing outside the submitted list is ever touched.",
+    "description": "Two-phase bulk delete of backtests with zero trades (dry-run + confirm).\n\nPhase 1 (default, ``dry_run=True``): returns ``candidates`` (id, name,\nstrategy, symbols, timeframe, trade count) and ``candidate_ids`` — exactly\nthe backtests that would be deleted. Nothing is deleted.\n\nPhase 2 (``dry_run=False``): requires ``ids``, the candidate id list from\nphase 1. Only submitted ids are deleted, and each id is re-checked against\nthe zero-trades criterion first (fresh database read, not the cache): a\nbacktest that gained trades or no longer exists is reported per item with\nstatus ``skipped`` and a ``reason`` and is not deleted. A phase-2 call\nwithout ``ids`` deletes nothing and returns HTTP 400.\n\nDeletion is journaled per item, so a failure in the middle leaves earlier\nitems deleted; ``items`` reports every item (``deleted`` / ``skipped`` /\n``failed`` / ``cleanup_pending``) and retrying with the same id list is\nsafe. Nothing outside the submitted list is ever touched.",
     "operationId": "remove_empty_backtests_api_backtests_remove_empty_post",
     "requestBody": {
      "content": {
@@ -6425,7 +6536,7 @@
   },
   "/api/portfolios/deduplicate": {
    "post": {
-    "description": "Two-phase bulk delete of duplicate portfolios (dry-run + confirm).\n\nPhase 1 (default, ``dry_run=True``): returns ``candidate_ids`` \u2014 exactly\nthe ids that would be deleted (every duplicate-group member except the\nkept newest entry) \u2014 plus per-candidate display info in ``items``. Nothing\nis deleted.\n\nPhase 2 (``dry_run=False``): requires ``ids``, the candidate id list from\nphase 1. Only submitted ids are deleted, and each id is re-checked against\nthe criterion first: a portfolio that is no longer in a duplicate group,\nis now the kept newest entry, or no longer exists is reported per item\nwith status ``skipped`` and a ``reason`` and is not deleted. If the\nre-check itself raises, that id is skipped with reason ``recheck_failed``\nand the rest of the request continues. ``kept_ids`` is the group snapshot\ntaken when the request starts; the per-item reasons are authoritative. A\nphase-2 call without ``ids`` deletes nothing and returns HTTP 400.\n\nDeletion is journaled per item, so a failure in the middle leaves earlier\nitems deleted; ``items`` reports every item (``deleted`` / ``skipped`` /\n``failed``) and retrying with the same id list is safe (an id that is no\nlonger a duplicate comes back as ``no_longer_duplicate``). Nothing outside\nthe submitted list is ever touched.",
+    "description": "Two-phase bulk delete of duplicate portfolios (dry-run + confirm).\n\nPhase 1 (default, ``dry_run=True``): returns ``candidate_ids`` — exactly\nthe ids that would be deleted (every duplicate-group member except the\nkept newest entry) — plus per-candidate display info in ``items``. Nothing\nis deleted.\n\nPhase 2 (``dry_run=False``): requires ``ids``, the candidate id list from\nphase 1. Only submitted ids are deleted, and each id is re-checked against\nthe criterion first: a portfolio that is no longer in a duplicate group,\nis now the kept newest entry, or no longer exists is reported per item\nwith status ``skipped`` and a ``reason`` and is not deleted. If the\nre-check itself raises, that id is skipped with reason ``recheck_failed``\nand the rest of the request continues. ``kept_ids`` is the group snapshot\ntaken when the request starts; the per-item reasons are authoritative. A\nphase-2 call without ``ids`` deletes nothing and returns HTTP 400.\n\nDeletion is journaled per item, so a failure in the middle leaves earlier\nitems deleted; ``items`` reports every item (``deleted`` / ``skipped`` /\n``failed``) and retrying with the same id list is safe (an id that is no\nlonger a duplicate comes back as ``no_longer_duplicate``). Nothing outside\nthe submitted list is ever touched.",
     "operationId": "deduplicate_portfolios_api_portfolios_deduplicate_post",
     "requestBody": {
      "content": {
@@ -6529,7 +6640,7 @@
   },
   "/api/portfolios/remove-empty": {
    "post": {
-    "description": "Two-phase bulk delete of portfolios without components (dry-run + confirm).\n\nPhase 1 (default, ``dry_run=True``): returns ``candidates`` (id, name,\ncomponent count) and ``candidate_ids`` \u2014 exactly the portfolios that\nwould be deleted. Nothing is deleted.\n\nPhase 2 (``dry_run=False``): requires ``ids``, the candidate id list from\nphase 1. Only submitted ids are deleted, and each id is re-checked against\nthe no-components criterion first: a portfolio that gained components or\nno longer exists is reported per item with status ``skipped`` and a\n``reason`` and is not deleted. A phase-2 call without ``ids`` deletes\nnothing and returns HTTP 400.\n\nDeletion is journaled per item, so a failure in the middle leaves earlier\nitems deleted; ``items`` reports every item (``deleted`` / ``skipped`` /\n``failed`` / ``cleanup_pending``) and retrying with the same id list is\nsafe. Nothing outside the submitted list is ever touched.",
+    "description": "Two-phase bulk delete of portfolios without components (dry-run + confirm).\n\nPhase 1 (default, ``dry_run=True``): returns ``candidates`` (id, name,\ncomponent count) and ``candidate_ids`` — exactly the portfolios that\nwould be deleted. Nothing is deleted.\n\nPhase 2 (``dry_run=False``): requires ``ids``, the candidate id list from\nphase 1. Only submitted ids are deleted, and each id is re-checked against\nthe no-components criterion first: a portfolio that gained components or\nno longer exists is reported per item with status ``skipped`` and a\n``reason`` and is not deleted. A phase-2 call without ``ids`` deletes\nnothing and returns HTTP 400.\n\nDeletion is journaled per item, so a failure in the middle leaves earlier\nitems deleted; ``items`` reports every item (``deleted`` / ``skipped`` /\n``failed`` / ``cleanup_pending``) and retrying with the same id list is\nsafe. Nothing outside the submitted list is ever touched.",
     "operationId": "remove_empty_portfolios_api_portfolios_remove_empty_post",
     "requestBody": {
      "content": {

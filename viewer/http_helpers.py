@@ -73,6 +73,7 @@ from live_runner.ledger.store import (
     list_live_signals_for_deployments,
 )
 from live_runner.market_data_stream import LiveMarketDataStreamService
+from runner.engines.rules import BacktestRuleSet, normalize_rule_set
 from runner.job import (
     SlippageModelName,
     cost_engine_params,
@@ -491,6 +492,11 @@ class BacktestRunRequest(SQLModel):
     slippage_default_bps: float | None = PydanticField(
         default=None, ge=0.0, allow_inf_nan=False
     )
+    # #431: the backtest rule set, the same ``runner.engines.rules.BacktestRuleSet``
+    # the CLI ``--rules`` flag and the job spec's ``rules`` section validate
+    # against (``extra="forbid"``: an unknown rule or field is a 422, never a
+    # silently rule-free run). Omitted (``None``) runs rule-free as before.
+    rules: BacktestRuleSet | None = None
 
     @field_validator("slippage_bps", "slippage_default_bps", mode="before")
     @classmethod
@@ -518,20 +524,15 @@ class BacktestRunRequest(SQLModel):
         )
         return self
 
-    @model_validator(mode="before")
+    @field_validator("rules", mode="after")
     @classmethod
-    def _refuse_rules(cls, data: Any) -> Any:
-        """Refuse a ``rules`` key instead of silently running rule-free.
+    def _normalize_rules(cls, value: BacktestRuleSet | None) -> BacktestRuleSet | None:
+        """The rule set the CLI's ``parse_rules_arg`` would hand the engine.
 
-        The model ignores unknown keys, so without this a client asking for a
-        #431 rule set would get a rule-free backtest and no error. Only
-        ``rules`` is refused (not ``extra="forbid"``): other extra keys keep
-        today's lenient behaviour. Wiring rules through the viewer is still
-        open on #431.
+        ``normalize_rule_set`` collapses an empty ``{}`` to ``None`` so the
+        viewer, the CLI and the job spec name the same run identically.
         """
-        if isinstance(data, dict) and "rules" in data:
-            raise ValueError("rules are not supported by the viewer yet (#431)")
-        return data
+        return normalize_rule_set(value)
 
 
 _safe_asset_id = legacy_viewer._safe_asset_id

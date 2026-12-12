@@ -392,6 +392,7 @@ def test_spec_payload_reflects_every_request_field(store):
         fees={"rate": 0.002},
         slippage="spread",
         slippage_default_bps=1.5,
+        rules={"loss_breaker": {"daily_loss_fraction": 0.03}},
     )
     spec = viewer_job_spec(request, data_dir=data_root)
     assert spec is not None
@@ -424,6 +425,10 @@ def test_spec_payload_reflects_every_request_field(store):
         "slippage": spec.slippage == "spread",
         "slippage_bps": fixed_bps_spec.slippage_bps == 4.0,
         "slippage_default_bps": spec.slippage_default_bps == 1.5,
+        # #431: the rule set lands on the spec's ``rules`` section.
+        "rules": spec.rules is not None
+        and spec.rules.loss_breaker is not None
+        and spec.rules.loss_breaker.daily_loss_fraction == 0.03,
     }
     fields = set(ViewerJobSpecRequest.__dataclass_fields__)
     assert set(checks) == fields, (

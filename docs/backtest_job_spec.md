@@ -436,6 +436,7 @@ section (`{}`) is the rule-free run (`runner/engines/rules.py::normalize_rule_se
 | grid: `runner/backtest_grid.py::run_backtest_grid`, `python -m runner.cli grid`, `python -m runner.backtest_grid` | `rules=` / `--rules JSON`, applied on all three cell routes: the job-spec route (`runner/job_grid.py::probe_cell_job_spec` puts it on the cell spec), the legacy direct route, and `--subprocess` (forwarded to the `runner.cli run` child as the canonical JSON, `runner/engines/rules.py::canonical_rule_set`) |
 | matrix: `runner/backtest_matrix.py::run_backtest_matrix`, `python -m runner.cli matrix`, `python -m runner.backtest_matrix` | `rules=` / `--rules JSON`, handed to every strategy's grid |
 | walk-forward: `runner/walkforward.py::run_walkforward`, `python -m runner.cli walkforward` | `rules=` / `--rules JSON`, applied to every IS and OOS fold through `runner/job_trials.py::route_window_config` |
+| viewer: `POST /api/backtests/run` (`viewer/routers/backtests.py::run_backtest`) | the request's `rules` field, validated as `runner/engines/rules.py::BacktestRuleSet` (422 on an unknown rule or field), then the spec's `rules` section on the `runner.job_viewer` route (`runner/job_viewer.py::ViewerJobSpecRequest`) or `--rules JSON` on the legacy `runner.cli run` route; kept in the task's recovery spec. The Create Backtest form has an optional JSON field for it |
 | optimizer (`runner/optimizer.py`) | taken from the base backtest's `meta.data["rules_config"]` and applied to every trial, validation and holdout window (#595) |
 
 Refused, not ignored:

@@ -10,6 +10,7 @@ import { useToast } from "./toastContext";
 import { useStrategiesCache } from "./strategiesContext";
 import { useStrategyDetail } from "../api/queries";
 import { describeError } from "../lib/errorMessage";
+import { parseBacktestRules } from "../lib/backtestRules";
 import { useDebouncedValue } from "../hooks/useDebouncedValue";
 
 // Canonical timeframe order from smallest to largest (matches shared/constants.py)
@@ -70,6 +71,7 @@ export function CreateBacktestModal({
   const [maxPositionPct, setMaxPositionPct] = useState("");
   const [maxLeverage, setMaxLeverage] = useState("1.0");
   const [modelingResolution, setModelingResolution] = useState<string>("1d");
+  const [rulesText, setRulesText] = useState("");
   const [strategyParameters, setStrategyParameters] = useState<Record<string, string>>({});
   // Track original type to decide input type and payload conversion
   const [parameterTypes, setParameterTypes] = useState<Record<string, "number" | "string">>({});
@@ -242,6 +244,13 @@ export function CreateBacktestModal({
         }
       }
 
+      const parsedRules = parseBacktestRules(rulesText);
+      if (!parsedRules.ok) {
+        setError(parsedRules.error);
+        setRunning(false);
+        return;
+      }
+
       const res = await runBacktest({
         strategy,
         engine,
@@ -255,6 +264,7 @@ export function CreateBacktestModal({
         max_leverage: leverageValue,
         modeling_resolution: modelingResolution,
         parameters: parameterPayload,
+        rules: parsedRules.rules,
       });
       const taskId = res.task_id || res.job_id;
       onTaskStarted?.(taskId);
@@ -564,6 +574,28 @@ export function CreateBacktestModal({
             ))}
           </div>
         )}
+
+        {/* Rule set (#431) */}
+        <div>
+          <label style={labelStyle}>Rules (JSON, optional)</label>
+          <textarea
+            value={rulesText}
+            onChange={(e) => setRulesText(e.target.value)}
+            placeholder='e.g. {"broker_volume": {"mode": "refuse"}} or {"loss_breaker": {}}'
+            rows={3}
+            spellCheck={false}
+            style={{ ...inputStyle, fontFamily: '"SFMono-Regular", "Cascadia Code", ui-monospace, monospace', resize: "vertical" }}
+          />
+          <div
+            style={{
+              fontSize: "0.7rem",
+              color: "var(--color-text-muted)",
+              marginTop: "2px",
+            }}
+          >
+            Empty = no rules. Unknown rules or fields are refused, never ignored.
+          </div>
+        </div>
 
         {/* Error */}
         {error && (
