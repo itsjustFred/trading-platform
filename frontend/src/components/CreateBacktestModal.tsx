@@ -289,6 +289,21 @@ export function CreateBacktestModal({
   const activeRules = activeRuleCount(rulesForm);
   const updateRules = (patch: Partial<BacktestRulesForm>) =>
     setRulesForm((current) => ({ ...current, ...patch }));
+  // Switching the loss breaker on with both limits blank pre-fills the live
+  // defaults (5 % daily, 20 % drawdown) so it does something out of the box.
+  const toggleLossBreaker = (enabled: boolean) =>
+    setRulesForm((current) => ({
+      ...current,
+      lossBreakerEnabled: enabled,
+      ...(enabled && current.dailyLossPct.trim() === "" && current.maxDrawdownPct.trim() === ""
+        ? { dailyLossPct: "5", maxDrawdownPct: "20" }
+        : {}),
+    }));
+  const hintStyle: React.CSSProperties = {
+    fontSize: "0.7rem",
+    color: "var(--color-text-muted)",
+    lineHeight: 1.4,
+  };
 
   const inputStyle: React.CSSProperties = {
     background: "var(--color-surface2)",
@@ -620,11 +635,20 @@ export function CreateBacktestModal({
           </button>
           {showAdditional && (
             <div style={{ display: "flex", flexDirection: "column", gap: "12px", padding: "0 12px 12px" }}>
-              <div style={{ fontSize: "0.7rem", color: "var(--color-text-muted)" }}>
-                Leave a field empty to switch it off.
+              <label style={{ ...labelStyle, display: "flex", alignItems: "center", gap: "8px", marginBottom: 0, cursor: "pointer" }}>
+                <input
+                  type="checkbox"
+                  checked={rulesForm.lossBreakerEnabled}
+                  onChange={(e) => toggleLossBreaker(e.target.checked)}
+                />
+                Loss breaker
+              </label>
+              <div style={hintStyle}>
+                Daily loss limit: once equity is down this much from the start of the day, no new
+                positions until the next day (UTC). Max drawdown: once equity is down this much from
+                its peak, no new positions for the rest of the backtest. Open positions keep their
+                stop loss and take profit and can still close; pending entry orders are cancelled.
               </div>
-
-              <div style={{ ...labelStyle, marginBottom: 0 }}>Loss breaker</div>
               <div style={{ display: "grid", gridTemplateColumns: "1fr 1fr", gap: "10px" }}>
                 <div>
                   <label style={labelStyle}>Daily loss limit (%)</label>
@@ -635,12 +659,13 @@ export function CreateBacktestModal({
                     max="100"
                     value={rulesForm.dailyLossPct}
                     onChange={(e) => updateRules({ dailyLossPct: e.target.value })}
-                    placeholder="off (live: 5)"
+                    disabled={!rulesForm.lossBreakerEnabled}
+                    placeholder="empty = no daily limit"
                     style={inputStyle}
                   />
                 </div>
                 <div>
-                  <label style={labelStyle}>Max drawdown limit (%)</label>
+                  <label style={labelStyle}>Max drawdown (%)</label>
                   <input
                     type="number"
                     step="any"
@@ -648,7 +673,8 @@ export function CreateBacktestModal({
                     max="100"
                     value={rulesForm.maxDrawdownPct}
                     onChange={(e) => updateRules({ maxDrawdownPct: e.target.value })}
-                    placeholder="off (live: 20)"
+                    disabled={!rulesForm.lossBreakerEnabled}
+                    placeholder="empty = no drawdown limit"
                     style={inputStyle}
                   />
                 </div>
@@ -658,11 +684,16 @@ export function CreateBacktestModal({
                   type="checkbox"
                   checked={rulesForm.flattenOnTrip}
                   onChange={(e) => updateRules({ flattenOnTrip: e.target.checked })}
+                  disabled={!rulesForm.lossBreakerEnabled}
                 />
-                Close all positions when a limit trips (prop-firm style; live only blocks new entries)
+                Also close all open positions when a limit is hit (prop-firm style; live does not)
               </label>
 
               <div style={{ ...labelStyle, marginBottom: 0 }}>Broker minimum volume</div>
+              <div style={hintStyle}>
+                What happens when a computed position size is below the broker&apos;s minimum lot size.
+                Empty min volume or step = the symbol&apos;s known broker spec.
+              </div>
               <div style={{ display: "grid", gridTemplateColumns: "1fr 1fr 1fr", gap: "10px" }}>
                 <div>
                   <label style={labelStyle}>Below minimum</label>

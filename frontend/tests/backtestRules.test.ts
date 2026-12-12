@@ -18,14 +18,20 @@ function errorOf(overrides: Partial<BacktestRulesForm>): string {
   return result.ok ? "" : result.error;
 }
 
-test("all fields blank means a rule-free run", () => {
+test("an untouched section means a rule-free run", () => {
   assert.deepEqual(buildBacktestRules(EMPTY_RULES_FORM), { ok: true, rules: undefined });
-  assert.deepEqual(buildBacktestRules(form({ dailyLossPct: "  " })), { ok: true, rules: undefined });
   assert.equal(activeRuleCount(EMPTY_RULES_FORM), 0);
 });
 
+test("loss breaker fields are not sent while it is switched off", () => {
+  assert.deepEqual(
+    buildBacktestRules(form({ dailyLossPct: "5", maxDrawdownPct: "x", flattenOnTrip: true })),
+    { ok: true, rules: undefined },
+  );
+});
+
 test("both loss limits are sent as fractions", () => {
-  assert.deepEqual(buildBacktestRules(form({ dailyLossPct: "5", maxDrawdownPct: "10" })), {
+  assert.deepEqual(buildBacktestRules(form({ lossBreakerEnabled: true, dailyLossPct: "5", maxDrawdownPct: "10" })), {
     ok: true,
     rules: {
       loss_breaker: { daily_loss_fraction: 0.05, max_drawdown_fraction: 0.1, flatten_on_trip: false },
@@ -34,13 +40,13 @@ test("both loss limits are sent as fractions", () => {
 });
 
 test("a blank limit next to a set one is off, not the backend default", () => {
-  assert.deepEqual(buildBacktestRules(form({ maxDrawdownPct: "10", flattenOnTrip: true })), {
+  assert.deepEqual(buildBacktestRules(form({ lossBreakerEnabled: true, maxDrawdownPct: "10", flattenOnTrip: true })), {
     ok: true,
     rules: {
       loss_breaker: { daily_loss_fraction: 1, max_drawdown_fraction: 0.1, flatten_on_trip: true },
     },
   });
-  assert.deepEqual(buildBacktestRules(form({ dailyLossPct: "4" })), {
+  assert.deepEqual(buildBacktestRules(form({ lossBreakerEnabled: true, dailyLossPct: "4" })), {
     ok: true,
     rules: {
       loss_breaker: { daily_loss_fraction: 0.04, max_drawdown_fraction: 1, flatten_on_trip: false },
@@ -48,19 +54,20 @@ test("a blank limit next to a set one is off, not the backend default", () => {
   });
 });
 
-test("close on trip without a limit is refused instead of ignored", () => {
-  assert.match(errorOf({ flattenOnTrip: true }), /needs a daily loss or max drawdown limit/);
+test("an enabled loss breaker without a limit is refused instead of sent empty", () => {
+  assert.match(errorOf({ lossBreakerEnabled: true }), /needs a daily loss or max drawdown limit/);
+  assert.match(errorOf({ lossBreakerEnabled: true, flattenOnTrip: true }), /needs a daily loss/);
 });
 
 for (const text of ["0", "-5", "abc", "5abc", "Infinity", "1e999"]) {
   test(`a loss limit of ${JSON.stringify(text)} is refused`, () => {
-    assert.match(errorOf({ dailyLossPct: text }), /Daily loss limit must be a positive number/);
+    assert.match(errorOf({ lossBreakerEnabled: true, dailyLossPct: text }), /Daily loss limit must be a positive number/);
   });
 }
 
 test("a loss limit above 100 % is refused", () => {
-  assert.match(errorOf({ maxDrawdownPct: "100.5" }), /at most 100 %/);
-  assert.equal(buildBacktestRules(form({ maxDrawdownPct: "100" })).ok, true);
+  assert.match(errorOf({ lossBreakerEnabled: true, maxDrawdownPct: "100.5" }), /at most 100 %/);
+  assert.equal(buildBacktestRules(form({ lossBreakerEnabled: true, maxDrawdownPct: "100" })).ok, true);
 });
 
 test("broker volume mode alone resolves min and step from the symbol spec", () => {
@@ -90,10 +97,10 @@ test("broker volume fields are not sent while the rule is off", () => {
 });
 
 test("both rules together, and the active count reflects them", () => {
-  const both = form({ dailyLossPct: "5", volumeMode: "refuse" });
+  const both = form({ lossBreakerEnabled: true, dailyLossPct: "5", volumeMode: "refuse" });
   const result = buildBacktestRules(both);
   assert.equal(result.ok, true);
   assert.deepEqual(Object.keys(result.ok ? (result.rules ?? {}) : {}).sort(), ["broker_volume", "loss_breaker"]);
   assert.equal(activeRuleCount(both), 2);
-  assert.equal(activeRuleCount(form({ flattenOnTrip: true })), 0);
+  assert.equal(activeRuleCount(form({ dailyLossPct: "5", flattenOnTrip: true })), 0);
 });

@@ -3,14 +3,17 @@
  * "Additional settings" section.
  *
  * The backend validates the shape (`runner/engines/rules.py::BacktestRuleSet`).
- * This turns the form fields into the JSON object the API takes. A blank field
- * means "off": with every field blank the run sends no rules at all, exactly as
+ * This turns the form fields into the JSON object the API takes. A rule that is
+ * not switched on is not sent, and a blank limit is off: with the section
+ * untouched the run sends no rules at all, exactly as
  * before the section existed. A value that is not a valid number is refused here
  * so the run never starts without a rule the operator typed in.
  */
 export type BrokerVolumeMode = "" | "refuse" | "round_up";
 
 export interface BacktestRulesForm {
+  /** Loss breaker switched on; while off its fields are disabled and not sent. */
+  lossBreakerEnabled: boolean;
   /** Daily loss limit in percent of start-of-day equity; blank = no daily limit. */
   dailyLossPct: string;
   /** Max drawdown limit in percent of peak equity; blank = no drawdown limit. */
@@ -26,6 +29,7 @@ export interface BacktestRulesForm {
 }
 
 export const EMPTY_RULES_FORM: BacktestRulesForm = {
+  lossBreakerEnabled: false,
   dailyLossPct: "",
   maxDrawdownPct: "",
   flattenOnTrip: false,
@@ -73,27 +77,26 @@ function parsePercent(text: string, label: string): Parsed {
 }
 
 export function activeRuleCount(form: BacktestRulesForm): number {
-  const lossBreaker = form.dailyLossPct.trim() !== "" || form.maxDrawdownPct.trim() !== "";
-  return (lossBreaker ? 1 : 0) + (form.volumeMode === "" ? 0 : 1);
+  return (form.lossBreakerEnabled ? 1 : 0) + (form.volumeMode === "" ? 0 : 1);
 }
 
 export function buildBacktestRules(form: BacktestRulesForm): BacktestRulesInput {
   const rules: Record<string, unknown> = {};
 
-  const daily = parsePercent(form.dailyLossPct, "Daily loss limit");
-  if (!daily.ok) return daily;
-  const drawdown = parsePercent(form.maxDrawdownPct, "Max drawdown limit");
-  if (!drawdown.ok) return drawdown;
-  if (daily.value !== undefined || drawdown.value !== undefined) {
+  // With the loss breaker off its inputs are disabled; leftover values in
+  // them are not sent.
+  if (form.lossBreakerEnabled) {
+    const daily = parsePercent(form.dailyLossPct, "Daily loss limit");
+    if (!daily.ok) return daily;
+    const drawdown = parsePercent(form.maxDrawdownPct, "Max drawdown limit");
+    if (!drawdown.ok) return drawdown;
+    if (daily.value === undefined && drawdown.value === undefined) {
+      return { ok: false, error: "Loss breaker needs a daily loss or max drawdown limit" };
+    }
     rules.loss_breaker = {
       daily_loss_fraction: daily.value ?? LIMIT_OFF_FRACTION,
       max_drawdown_fraction: drawdown.value ?? LIMIT_OFF_FRACTION,
       flatten_on_trip: form.flattenOnTrip,
-    };
-  } else if (form.flattenOnTrip) {
-    return {
-      ok: false,
-      error: "Close positions on trip needs a daily loss or max drawdown limit",
     };
   }
 
