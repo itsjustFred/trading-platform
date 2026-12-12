@@ -1772,6 +1772,20 @@ def test_optimization_config_rejects_overlong_base_backtest_id():
     assert config.base_backtest_id == boundary_id
 
 
+def test_optimization_config_normalizes_padded_base_backtest_id():
+    """The validator RETURNS the safe segment, so the config, the DB lookup,
+    the artifact lookup, the payload and the output stem share one spelling —
+    and the name-length budget is measured on the form actually written."""
+    config = optimizer_module.OptimizationConfig(
+        base_backtest_id="  base-demo  ",
+        target_metric="sharpe",
+        n_trials=1,
+        parameter_ranges={"window": {"type": "int", "min": 2, "max": 2}},
+    )
+
+    assert config.base_backtest_id == "base-demo"
+
+
 def test_max_base_backtest_id_length_fits_the_filename_budget():
     """Pin the constant's value: it is a NAME_MAX budget, not a preference.
 
@@ -1817,6 +1831,9 @@ def test_load_base_backtest_not_found_message_names_row_and_artifact(
     assert "no SQLite row" in message
     assert "missing-base.trades.json" in message
     assert str(backtests_dir) in message
+    # The CLI/viewer filename template is displayed literally (not as an
+    # f-string with doubled braces that a later edit could break).
+    assert "{strategy}_{ts}.trades.json" in message
     assert "migrate_json_to_sqlite" in message
 
 
@@ -1918,6 +1935,46 @@ def test_load_base_backtest_raises_on_corrupt_row_despite_valid_artifact(
 
     with pytest.raises(ValueError, match="direction must be one of"):
         optimizer_module._load_base_backtest("corrupt-base")
+
+
+def test_load_base_backtest_legacy_row_without_runtime_snapshot_raises(
+    monkeypatch, tmp_path: Path
+):
+    """A row written before the ``_backtest_config`` snapshot (#104) must not
+    silently serve restore defaults: ``risk_per_trade_pct`` has no safe
+    default, so the optimizer refuses it exactly as it refuses the artifact of
+    that era — no divergence, no defaulted sizing model."""
+    from shared.db.core import get_session
+    from shared.db.models import BacktestRecord
+
+    backtests_dir = tmp_path / "backtests"
+    backtests_dir.mkdir()
+    result = _base_backtest_result("legacy-base", risk_per_trade_pct=None)
+    backtest_store.save(result, backtests_dir=backtests_dir)
+    # Strip only the runtime snapshot, leaving the pre-#104 row shape.
+    with get_session() as session:
+        row = session.get(BacktestRecord, "legacy-base")
+        assert row is not None
+        data = dict(row.data or {})
+        assert "_backtest_config" in data
+        data.pop("_backtest_config")
+        row.data = data
+        session.add(row)
+        session.commit()
+    monkeypatch.setattr(optimizer_module, "BACKTESTS_DIR", backtests_dir)
+
+    # `_load_base_backtest` returns the row; the runtime config — built for
+    # every trial — is what refuses the missing snapshot. The artifact of the
+    # same era is refused identically, so neither store silently defaults a
+    # sizing model.
+    row_loaded = optimizer_module._load_base_backtest("legacy-base")
+    with pytest.raises(ValueError, match="risk_per_trade_pct"):
+        optimizer_module._runtime_config_from_base_result(row_loaded)
+
+    artifact_loaded = backtest_store.load("legacy-base", backtests_dir=backtests_dir)
+    assert artifact_loaded is not None
+    with pytest.raises(ValueError, match="risk_per_trade_pct"):
+        optimizer_module._runtime_config_from_base_result(artifact_loaded)
 
 
 def test_load_base_backtest_loads_row_without_artifact(monkeypatch, tmp_path: Path):
@@ -2026,4 +2083,5 @@ def test_output_run_id_never_carries_separators():
 
     traversal_id = optimizer_module._output_run_id("opt", "a/b", now)
     assert "/" not in traversal_id
-    assert traversal_id.startswith("opt__20260311_100000_")
+    # A refused id is marked, not silently collapsed to ``opt__…``.
+    assert traversal_id.startswith("opt_invalid_20260311_100000_")
