@@ -138,7 +138,8 @@ def _explicit_session_window(
             raise ValueError("session end must be after session start")
         if reason is session_model.SessionWindowReason.NO_SEPARATOR:
             # Defensive: resolve_explicit_session_window cannot produce this
-            # today because it ignores string session config. If that input
+            # today because it ignores string session config; the test
+            # monkeypatches the resolver to pin this branch. If that input
             # policy ever widens, a no-separator string must still get a
             # specific error instead of the generic message below.
             raise ValueError("session string form is not accepted")

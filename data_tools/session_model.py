@@ -157,7 +157,9 @@ def parse_session_clock(value: object) -> int | None:
     """Parse a session clock to minutes after midnight, or ``None``.
 
     Never raises. ``None`` covers absent, blank and unparseable input alike;
-    callers that need the distinction use the window resolvers below.
+    this is a validity check only. The resolvers distinguish the cases with
+    :func:`_clock_is_blank` and :func:`_explicit_clock`, which report
+    ``EMPTY_CLOCK`` versus ``INVALID_CLOCK``.
     """
     text = "" if value is None else str(value).strip()
     if not text:
