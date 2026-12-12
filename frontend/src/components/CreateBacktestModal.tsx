@@ -5,12 +5,18 @@ import {
   runBacktest,
 } from "../api/client";
 import { SymbolInput } from "./SymbolInput";
-import { Play, Loader2 } from "lucide-react";
+import { Play, Loader2, ChevronDown, ChevronRight } from "lucide-react";
 import { useToast } from "./toastContext";
 import { useStrategiesCache } from "./strategiesContext";
 import { useStrategyDetail } from "../api/queries";
 import { describeError } from "../lib/errorMessage";
-import { parseBacktestRules } from "../lib/backtestRules";
+import {
+  activeRuleCount,
+  buildBacktestRules,
+  EMPTY_RULES_FORM,
+  type BacktestRulesForm,
+  type BrokerVolumeMode,
+} from "../lib/backtestRules";
 import { useDebouncedValue } from "../hooks/useDebouncedValue";
 
 // Canonical timeframe order from smallest to largest (matches shared/constants.py)
@@ -71,7 +77,8 @@ export function CreateBacktestModal({
   const [maxPositionPct, setMaxPositionPct] = useState("");
   const [maxLeverage, setMaxLeverage] = useState("1.0");
   const [modelingResolution, setModelingResolution] = useState<string>("1d");
-  const [rulesText, setRulesText] = useState("");
+  const [rulesForm, setRulesForm] = useState<BacktestRulesForm>(EMPTY_RULES_FORM);
+  const [showAdditional, setShowAdditional] = useState(false);
   const [strategyParameters, setStrategyParameters] = useState<Record<string, string>>({});
   // Track original type to decide input type and payload conversion
   const [parameterTypes, setParameterTypes] = useState<Record<string, "number" | "string">>({});
@@ -244,7 +251,7 @@ export function CreateBacktestModal({
         }
       }
 
-      const parsedRules = parseBacktestRules(rulesText);
+      const parsedRules = buildBacktestRules(rulesForm);
       if (!parsedRules.ok) {
         setError(parsedRules.error);
         setRunning(false);
@@ -278,6 +285,10 @@ export function CreateBacktestModal({
   };
 
   const parameterEntries = Object.entries(strategyParameters);
+
+  const activeRules = activeRuleCount(rulesForm);
+  const updateRules = (patch: Partial<BacktestRulesForm>) =>
+    setRulesForm((current) => ({ ...current, ...patch }));
 
   const inputStyle: React.CSSProperties = {
     background: "var(--color-surface2)",
@@ -575,26 +586,125 @@ export function CreateBacktestModal({
           </div>
         )}
 
-        {/* Rule set (#431) */}
-        <div>
-          <label style={labelStyle}>Rules (JSON, optional)</label>
-          <textarea
-            value={rulesText}
-            onChange={(e) => setRulesText(e.target.value)}
-            placeholder='e.g. {"broker_volume": {"mode": "refuse"}} or {"loss_breaker": {}}'
-            rows={3}
-            spellCheck={false}
-            style={{ ...inputStyle, fontFamily: '"SFMono-Regular", "Cascadia Code", ui-monospace, monospace', resize: "vertical" }}
-          />
-          <div
+        {/* Additional settings: the backtest rule set (#431). Blank = off. */}
+        <div
+          style={{
+            border: "1px solid var(--color-border)",
+            borderRadius: "8px",
+            background: "var(--color-surface2)",
+          }}
+        >
+          <button
+            type="button"
+            onClick={() => setShowAdditional((open) => !open)}
+            aria-expanded={showAdditional}
             style={{
-              fontSize: "0.7rem",
-              color: "var(--color-text-muted)",
-              marginTop: "2px",
+              display: "flex",
+              alignItems: "center",
+              gap: "6px",
+              width: "100%",
+              padding: "10px 12px",
+              background: "none",
+              border: "none",
+              color: "var(--color-text)",
+              cursor: "pointer",
+              fontSize: "0.8rem",
+              fontWeight: 600,
             }}
           >
-            Empty = no rules. Unknown rules or fields are refused, never ignored.
-          </div>
+            {showAdditional ? <ChevronDown size={14} /> : <ChevronRight size={14} />}
+            Additional settings
+            <span style={{ fontWeight: 400, color: "var(--color-text-muted)" }}>
+              {activeRules === 0 ? "(all off)" : `(${activeRules} active)`}
+            </span>
+          </button>
+          {showAdditional && (
+            <div style={{ display: "flex", flexDirection: "column", gap: "12px", padding: "0 12px 12px" }}>
+              <div style={{ fontSize: "0.7rem", color: "var(--color-text-muted)" }}>
+                Leave a field empty to switch it off.
+              </div>
+
+              <div style={{ ...labelStyle, marginBottom: 0 }}>Loss breaker</div>
+              <div style={{ display: "grid", gridTemplateColumns: "1fr 1fr", gap: "10px" }}>
+                <div>
+                  <label style={labelStyle}>Daily loss limit (%)</label>
+                  <input
+                    type="number"
+                    step="any"
+                    min="0"
+                    max="100"
+                    value={rulesForm.dailyLossPct}
+                    onChange={(e) => updateRules({ dailyLossPct: e.target.value })}
+                    placeholder="off (live: 5)"
+                    style={inputStyle}
+                  />
+                </div>
+                <div>
+                  <label style={labelStyle}>Max drawdown limit (%)</label>
+                  <input
+                    type="number"
+                    step="any"
+                    min="0"
+                    max="100"
+                    value={rulesForm.maxDrawdownPct}
+                    onChange={(e) => updateRules({ maxDrawdownPct: e.target.value })}
+                    placeholder="off (live: 20)"
+                    style={inputStyle}
+                  />
+                </div>
+              </div>
+              <label style={{ display: "flex", alignItems: "center", gap: "8px", fontSize: "0.8rem", color: "var(--color-text)" }}>
+                <input
+                  type="checkbox"
+                  checked={rulesForm.flattenOnTrip}
+                  onChange={(e) => updateRules({ flattenOnTrip: e.target.checked })}
+                />
+                Close all positions when a limit trips (prop-firm style; live only blocks new entries)
+              </label>
+
+              <div style={{ ...labelStyle, marginBottom: 0 }}>Broker minimum volume</div>
+              <div style={{ display: "grid", gridTemplateColumns: "1fr 1fr 1fr", gap: "10px" }}>
+                <div>
+                  <label style={labelStyle}>Below minimum</label>
+                  <select
+                    value={rulesForm.volumeMode}
+                    onChange={(e) => updateRules({ volumeMode: e.target.value as BrokerVolumeMode })}
+                    style={inputStyle}
+                  >
+                    <option value="">off</option>
+                    <option value="refuse">skip trade (live)</option>
+                    <option value="round_up">round up</option>
+                  </select>
+                </div>
+                <div>
+                  <label style={labelStyle}>Min volume</label>
+                  <input
+                    type="number"
+                    step="any"
+                    min="0"
+                    value={rulesForm.minVolume}
+                    onChange={(e) => updateRules({ minVolume: e.target.value })}
+                    disabled={rulesForm.volumeMode === ""}
+                    placeholder="symbol spec"
+                    style={inputStyle}
+                  />
+                </div>
+                <div>
+                  <label style={labelStyle}>Volume step</label>
+                  <input
+                    type="number"
+                    step="any"
+                    min="0"
+                    value={rulesForm.volumeStep}
+                    onChange={(e) => updateRules({ volumeStep: e.target.value })}
+                    disabled={rulesForm.volumeMode === ""}
+                    placeholder="symbol spec"
+                    style={inputStyle}
+                  />
+                </div>
+              </div>
+            </div>
+          )}
         </div>
 
         {/* Error */}

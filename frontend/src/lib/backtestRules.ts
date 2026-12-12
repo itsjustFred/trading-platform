@@ -1,48 +1,114 @@
 /**
- * The optional backtest rule set (#431) typed into the Create Backtest form.
+ * The optional backtest rule set (#431) set in the Create Backtest form's
+ * "Additional settings" section.
  *
- * The backend validates the shape (`runner/engines/rules.py::BacktestRuleSet`,
- * unknown rules or fields are a 422). This only turns the text into the JSON
- * object the API takes: blank means "no rules", and anything that is not a
- * JSON object is refused here so the run never starts rule-free by accident.
+ * The backend validates the shape (`runner/engines/rules.py::BacktestRuleSet`).
+ * This turns the form fields into the JSON object the API takes. A blank field
+ * means "off": with every field blank the run sends no rules at all, exactly as
+ * before the section existed. A value that is not a valid number is refused here
+ * so the run never starts without a rule the operator typed in.
  */
+export type BrokerVolumeMode = "" | "refuse" | "round_up";
+
+export interface BacktestRulesForm {
+  /** Daily loss limit in percent of start-of-day equity; blank = no daily limit. */
+  dailyLossPct: string;
+  /** Max drawdown limit in percent of peak equity; blank = no drawdown limit. */
+  maxDrawdownPct: string;
+  /** Close every open position when a limit trips (prop-firm style). */
+  flattenOnTrip: boolean;
+  /** Broker minimum-volume handling; "" = rule off. */
+  volumeMode: BrokerVolumeMode;
+  /** Broker minimum volume; blank = the symbol's known spec. */
+  minVolume: string;
+  /** Broker volume step; blank = the symbol's known spec. */
+  volumeStep: string;
+}
+
+export const EMPTY_RULES_FORM: BacktestRulesForm = {
+  dailyLossPct: "",
+  maxDrawdownPct: "",
+  flattenOnTrip: false,
+  volumeMode: "",
+  minVolume: "",
+  volumeStep: "",
+};
+
 export type BacktestRulesInput =
   | { ok: true; rules: Record<string, unknown> | undefined }
   | { ok: false; error: string };
 
-export function parseBacktestRules(text: string): BacktestRulesInput {
+/**
+ * A breaker fraction of 1 (100 %) is never reached by a run that still has
+ * equity, so a blank limit next to a set one is sent as 1 - "off" - instead of
+ * being left to the backend default (5 % daily / 20 % drawdown), which would
+ * switch on a limit the operator left empty.
+ */
+const LIMIT_OFF_FRACTION = 1;
+
+type Parsed = { ok: true; value: number | undefined } | { ok: false; error: string };
+
+function parseOptionalNumber(text: string, label: string): Parsed {
   const trimmed = text.trim();
   if (trimmed === "") {
-    return { ok: true, rules: undefined };
+    return { ok: true, value: undefined };
   }
-  let parsed: unknown;
-  try {
-    parsed = JSON.parse(trimmed);
-  } catch (err: unknown) {
-    const detail = err instanceof Error && err.message ? `: ${err.message}` : "";
-    return { ok: false, error: `Rules must be valid JSON${detail}` };
+  // Number(), not parseFloat(): "5abc" must be refused, not read as 5.
+  const value = Number(trimmed);
+  if (!Number.isFinite(value) || value <= 0) {
+    return { ok: false, error: `${label} must be a positive number` };
   }
-  if (parsed === null || typeof parsed !== "object" || Array.isArray(parsed)) {
-    return { ok: false, error: "Rules must be a JSON object, e.g. {\"loss_breaker\": {}}" };
-  }
-  // JSON.parse reads an overflowing number such as 1e999 as Infinity, which
-  // JSON.stringify then sends as null - silently unsetting the field instead of
-  // refusing it.
-  if (!allNumbersFinite(parsed)) {
-    return { ok: false, error: "Rules must not contain a number that overflows (e.g. 1e999)" };
-  }
-  return { ok: true, rules: parsed as Record<string, unknown> };
+  return { ok: true, value };
 }
 
-function allNumbersFinite(value: unknown): boolean {
-  if (typeof value === "number") {
-    return Number.isFinite(value);
+function parsePercent(text: string, label: string): Parsed {
+  const parsed = parseOptionalNumber(text, label);
+  if (!parsed.ok || parsed.value === undefined) {
+    return parsed;
   }
-  if (Array.isArray(value)) {
-    return value.every(allNumbersFinite);
+  if (parsed.value > 100) {
+    return { ok: false, error: `${label} must be at most 100 %` };
   }
-  if (value !== null && typeof value === "object") {
-    return Object.values(value).every(allNumbersFinite);
+  return { ok: true, value: parsed.value / 100 };
+}
+
+export function activeRuleCount(form: BacktestRulesForm): number {
+  const lossBreaker = form.dailyLossPct.trim() !== "" || form.maxDrawdownPct.trim() !== "";
+  return (lossBreaker ? 1 : 0) + (form.volumeMode === "" ? 0 : 1);
+}
+
+export function buildBacktestRules(form: BacktestRulesForm): BacktestRulesInput {
+  const rules: Record<string, unknown> = {};
+
+  const daily = parsePercent(form.dailyLossPct, "Daily loss limit");
+  if (!daily.ok) return daily;
+  const drawdown = parsePercent(form.maxDrawdownPct, "Max drawdown limit");
+  if (!drawdown.ok) return drawdown;
+  if (daily.value !== undefined || drawdown.value !== undefined) {
+    rules.loss_breaker = {
+      daily_loss_fraction: daily.value ?? LIMIT_OFF_FRACTION,
+      max_drawdown_fraction: drawdown.value ?? LIMIT_OFF_FRACTION,
+      flatten_on_trip: form.flattenOnTrip,
+    };
+  } else if (form.flattenOnTrip) {
+    return {
+      ok: false,
+      error: "Close positions on trip needs a daily loss or max drawdown limit",
+    };
   }
-  return true;
+
+  // With the broker volume rule off its inputs are disabled; leftover values
+  // in them are not sent.
+  if (form.volumeMode !== "") {
+    const minVolume = parseOptionalNumber(form.minVolume, "Min volume");
+    if (!minVolume.ok) return minVolume;
+    const volumeStep = parseOptionalNumber(form.volumeStep, "Volume step");
+    if (!volumeStep.ok) return volumeStep;
+    const brokerVolume: Record<string, unknown> = { mode: form.volumeMode };
+    if (minVolume.value !== undefined) brokerVolume.min_volume = minVolume.value;
+    if (volumeStep.value !== undefined) brokerVolume.volume_step = volumeStep.value;
+    rules.broker_volume = brokerVolume;
+  }
+
+  return { ok: true, rules: Object.keys(rules).length > 0 ? rules : undefined };
 }
