@@ -185,6 +185,15 @@ class TestExplicitSessionWindow:
         assert validate._session_window("18:00 to 17:00") == (1080, 2460)
         assert validate._session_window({"start": "18:00", "end": "17:00"}) == (1080, 2460)
 
+    def test_validate_wraps_inverted_or_equal_clocks_as_preexisting_behavior(self) -> None:
+        # Pre-refactor validate wrapped end <= start by adding 1440 minutes
+        # (overnight-session convention). This is preserved as-is for
+        # no-behavior-change; a transposed/equal clock therefore resolves to a
+        # wrapped window rather than MALFORMED_SESSION. Pinning the current
+        # output makes the (debatable) behavior explicit.
+        assert validate._session_window("16:00 to 09:30") == (960, 2010)
+        assert validate._session_window("16:00 to 16:00") == (960, 2400)
+
 
 class TestObservedSessionWindow:
     def test_validate_uses_median_of_days_including_partial_edges(self) -> None:

@@ -139,7 +139,7 @@ def _valid(window: SessionWindow) -> SessionWindowResolution:
     return _resolution(SessionWindowStatus.VALID, window=window)
 
 
-@lru_cache(maxsize=None)
+@lru_cache(maxsize=64)
 def nyse_holidays(year: int) -> frozenset[dt.date]:
     """Dates of the NYSE closures in ``year``.
 
@@ -556,8 +556,9 @@ def session_trading_minutes_between(
     """Minutes of ``[start_ts, end_ts]`` inside the session grid.
 
     ``session_window`` is ``(start_minutes, end_minutes)`` applied to each
-    timestamp's normalized day; the window must end after it starts and does
-    not wrap midnight.
+    timestamp's normalized day. The window must be a same-day window
+    (0 <= start < end <= 1440); overnight wrapping is rejected by
+    :func:`_require_day_grid_window`.
     """
     if end_ts <= start_ts:
         return 0.0
