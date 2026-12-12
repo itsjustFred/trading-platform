@@ -1225,6 +1225,11 @@ def test_period_percentage_returns_empty_on_single_row() -> None:
         # Compact ISO date: parsed as 2024-01-31 by the time parser, so it
         # is a bare date and keeps its inclusive end-of-day (#650 item 8).
         ("20240131", True),
+        # Padded or fractional compact forms parse as Unix time, so they
+        # must not get the date nudge (#678 review).
+        (" 20240131 ", False),
+        ("20240131.0", False),
+        ("20241301", False),
         ("2024-01-01T00:00:00Z", False),
         ("2024-01-01 00:00:00", False),
         ("1704067200", False),
@@ -1349,8 +1354,11 @@ def test_non_finite_explicit_boundary_is_refused(bad) -> None:
         {"end_date": "nan"},
         {"train_start": "2024-01-01", "train_end": "garbage",
          "test_start": "2024-03-01", "test_end": "2024-04-01"},
+        {"train_start": "2024-01-01", "train_end": "2024-02-01"},
+        {"train_start": "2024-03-01", "train_end": "2024-02-01",
+         "test_start": "2024-04-01", "test_end": "2024-05-01"},
     ],
-    ids=["start", "end", "explicit"],
+    ids=["start", "end", "explicit", "partial", "unordered"],
 )
 def test_job_spec_portfolio_refuses_bad_dates_before_running_jobs(
     monkeypatch, tmp_path, dates
@@ -1362,7 +1370,7 @@ def test_job_spec_portfolio_refuses_bad_dates_before_running_jobs(
         raise AssertionError("run_jobs must not run with an invalid date")
 
     monkeypatch.setattr(po_module, "run_jobs", _no_run_jobs)
-    with pytest.raises(ValueError, match="Invalid portfolio"):
+    with pytest.raises(ValueError, match=r"Invalid portfolio|[Ee]xplicit portfolio"):
         po_module.optimize_portfolio_job_specs(
             [_job_spec(1)], out_dir=tmp_path, **dates
         )

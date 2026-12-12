@@ -12,6 +12,7 @@ import argparse
 import json
 import logging
 import math
+import re
 from collections.abc import Iterable
 from dataclasses import dataclass
 from datetime import date, datetime, timezone
@@ -713,6 +714,10 @@ def _build_optimization_result(
     return result, output_path
 
 
+#: The compact ISO date the time parser reads as a date, not a Unix time.
+_COMPACT_DATE_RE = re.compile(r"\d{8}")
+
+
 def _equity_window_boundary(value: str | None, label: str) -> float | None:
     """Strict parse for equity-window bounds: an unparseable date must
     raise, not silently become epoch (0.0) and filter the wrong side of
@@ -727,20 +732,21 @@ def _equity_window_boundary(value: str | None, label: str) -> float | None:
 
 def _is_date_only_end(value: Any) -> bool:
     """True when ``value`` spells a bare date, not a timestamp — only these
-    get the inclusive end-of-day nudge. A bare date is anything
-    ``date.fromisoformat`` accepts (``YYYY-MM-DD`` and the compact
-    ``YYYYMMDD``, which ``_try_parse_time_to_ts`` also reads as a date,
-    #650). Any other numeric string is a Unix timestamp, including a
-    negative (pre-1970) one: ``"-1704067200"`` must not be read as a date."""
+    get the inclusive end-of-day nudge. A compact ``YYYYMMDD`` counts too
+    (#650): ``_try_parse_time_to_ts`` reads exactly that unpadded spelling
+    as a date. A padded or fractional variant (``" 20240131 "``,
+    ``"20240131.0"``) is read there as a Unix timestamp, so it is one here
+    too. Any other numeric string is a Unix timestamp, including a negative
+    (pre-1970) one: ``"-1704067200"`` must not be read as a date."""
     if isinstance(value, (int, float)):
         return False
-    raw = str(value).strip()
-    try:
-        date.fromisoformat(raw)
-    except ValueError:
-        pass
-    else:
+    if isinstance(value, str) and _COMPACT_DATE_RE.fullmatch(value):
+        try:
+            date.fromisoformat(value)
+        except ValueError:
+            return False
         return True
+    raw = str(value).strip()
     try:
         float(raw)
     except ValueError:
@@ -759,6 +765,34 @@ def _explicit_boundary(value: str, *, is_end: bool = False) -> float:
     return timestamp
 
 
+def _explicit_boundary_timestamps(
+    train_start: str | None,
+    train_end: str | None,
+    test_start: str | None,
+    test_end: str | None,
+) -> tuple[float, float, float, float] | None:
+    """The parsed, ordered explicit train/test boundaries, or ``None`` if unset.
+
+    All four or none: a partial set, an unparseable or non-finite value, or
+    an unordered set raises ``ValueError``.
+    """
+    boundaries = (train_start, train_end, test_start, test_end)
+    if all(value is None for value in boundaries):
+        return None
+    if any(value is None for value in boundaries):
+        raise ValueError("All explicit portfolio train/test boundaries are required")
+    train_start_ts = _explicit_boundary(str(train_start))
+    train_end_ts = _explicit_boundary(str(train_end), is_end=True)
+    test_start_ts = _explicit_boundary(str(test_start))
+    test_end_ts = _explicit_boundary(str(test_end), is_end=True)
+    if not train_start_ts < train_end_ts < test_start_ts <= test_end_ts:
+        raise ValueError(
+            "Explicit portfolio boundaries must be ordered train_start < train_end "
+            "< test_start <= test_end"
+        )
+    return train_start_ts, train_end_ts, test_start_ts, test_end_ts
+
+
 def _split_equity_curves_by_boundaries(
     curves: list[list[StrategyEquityPoint]],
     *,
@@ -767,15 +801,9 @@ def _split_equity_curves_by_boundaries(
     test_start: str,
     test_end: str,
 ) -> tuple[list[list[StrategyEquityPoint]], list[list[StrategyEquityPoint]]]:
-    train_start_ts = _explicit_boundary(train_start)
-    train_end_ts = _explicit_boundary(train_end, is_end=True)
-    test_start_ts = _explicit_boundary(test_start)
-    test_end_ts = _explicit_boundary(test_end, is_end=True)
-    if not train_start_ts < train_end_ts < test_start_ts <= test_end_ts:
-        raise ValueError(
-            "Explicit portfolio boundaries must be ordered train_start < train_end "
-            "< test_start <= test_end"
-        )
+    bounds = _explicit_boundary_timestamps(train_start, train_end, test_start, test_end)
+    assert bounds is not None  # all four are typed str here
+    train_start_ts, train_end_ts, test_start_ts, test_end_ts = bounds
 
     train_curves: list[list[StrategyEquityPoint]] = []
     test_curves: list[list[StrategyEquityPoint]] = []
@@ -850,10 +878,10 @@ def _optimize_portfolio_curves(
     # Load equity curves
     curves = [loader() for loader in curve_loaders]
 
-    explicit_boundaries = (train_start, train_end, test_start, test_end)
-    has_explicit_boundaries = all(value is not None for value in explicit_boundaries)
-    if any(value is not None for value in explicit_boundaries) and not has_explicit_boundaries:
-        raise ValueError("All explicit portfolio train/test boundaries are required")
+    has_explicit_boundaries = (
+        _explicit_boundary_timestamps(train_start, train_end, test_start, test_end)
+        is not None
+    )
     if has_explicit_boundaries:
         train_curves, test_curves = _split_equity_curves_by_boundaries(
             curves,
@@ -1064,14 +1092,7 @@ def optimize_portfolio_job_specs(
         raise ValueError("optimize_portfolio_job_specs requires at least one spec")
     # Refuse a bad date before the job set runs, not after every job (#650).
     _equity_window_bounds(start_date, end_date)
-    for boundary, is_end in (
-        (train_start, False),
-        (train_end, True),
-        (test_start, False),
-        (test_end, True),
-    ):
-        if boundary is not None:
-            _explicit_boundary(boundary, is_end=is_end)
+    _explicit_boundary_timestamps(train_start, train_end, test_start, test_end)
 
     job_results = list(
         run_jobs(
