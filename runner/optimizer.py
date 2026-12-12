@@ -74,10 +74,14 @@ _INTERNAL_PARAM_PREFIX = "__internal_"
 MAX_CANDIDATE_SYMBOL_UNIVERSES = 256
 
 # The base id becomes part of the optimization output filename
-# ("{prefix}_{id}_{ts}_{uuid}.json"); NAME_MAX is 255 bytes and the fixed
-# parts take ~60, so a longer id would let the study run for hours and then
-# fail at the final write. Refuse it at config validation instead — every
-# optimization entry point goes through OptimizationConfig.
+# ("{prefix}_{id}_{ts}_{uuid}.json"); NAME_MAX is 255 bytes, so a longer id
+# would let the study run for hours and then fail at the final write. Refuse
+# it at config validation instead — every optimization entry point goes
+# through OptimizationConfig.
+# tests/test_optimizer.py::test_max_base_backtest_id_length_fits_the_filename_budget
+# is the authoritative budget check; it keeps this value honest against
+# len(prefix) + len(id) + 15 (timestamp) + 32 (uuid) + 5 (.json) + 21 (staged
+# temp suffix) <= 255.
 MAX_BASE_BACKTEST_ID_LENGTH = 128
 
 # No-trade trials must rank below every honest trial (including losing ones),
@@ -398,19 +402,24 @@ class OptimizationConfig(BaseModel):
     def _require_safe_backtest_id_segment(cls, value: str) -> str:
         # The id is interpolated into the optimization output filename, so it
         # must be a single safe path segment — the same check
-        # ``_load_base_backtest`` applies for non-API callers.
-        if not safe_path_segment(value):
+        # ``_load_base_backtest`` applies for non-API callers. Validating and
+        # RETURNING the normalized segment means the config, the DB lookup,
+        # the artifact lookup, the payload and the output stem all carry one
+        # spelling, and the length budget is measured on the form that is
+        # actually written.
+        segment = safe_path_segment(value)
+        if not segment:
             raise ValueError(
                 "base_backtest_id must be a single path segment of "
                 "[A-Za-z0-9._-] (no separators or traversal)"
             )
-        if len(value) > MAX_BASE_BACKTEST_ID_LENGTH:
+        if len(segment) > MAX_BASE_BACKTEST_ID_LENGTH:
             raise ValueError(
                 "base_backtest_id must be at most "
                 f"{MAX_BASE_BACKTEST_ID_LENGTH} characters (it becomes part "
                 "of the optimization output filename)"
             )
-        return value
+        return segment
 
     @field_validator("target_metric")
     @classmethod
@@ -558,10 +567,12 @@ def _output_run_id(prefix: str, base_backtest_id: str, now: datetime) -> str:
     unchanged, and it keeps a validator-bypassing config (``model_construct``
     / ``model_copy``) — or a future call path that reaches the filename before
     ``_load_base_backtest``'s refusal — from carrying separators into
-    ``OPTIMIZATIONS_DIR``.
+    ``OPTIMIZATIONS_DIR``. A refused segment becomes the literal ``invalid``
+    so the stem visibly marks the problem instead of collapsing to ``opt__…``.
     """
+    segment = safe_path_segment(base_backtest_id) or "invalid"
     return (
-        f"{prefix}_{safe_path_segment(base_backtest_id)}_"
+        f"{prefix}_{segment}_"
         f"{now.strftime('%Y%m%d_%H%M%S')}_{uuid4().hex}"
     )
 
@@ -2116,9 +2127,9 @@ def _load_base_backtest(backtest_id: str) -> BacktestResult:
         looked = f" at {resolved}" if resolved is not None else ""
         raise FileNotFoundError(
             f"Base backtest {safe_id!r} not found: no SQLite row for this "
-            f"id and no artifact{looked}. A CLI-named {{strategy}}_{{ts}}"
-            ".trades.json artifact without a row is only found after the "
-            "startup migrate_json_to_sqlite back-fill (#665)."
+            f"id and no artifact{looked}. A CLI-named "
+            "{strategy}_{ts}.trades.json artifact without a row is only "
+            "found after the startup migrate_json_to_sqlite back-fill (#665)."
         )
     return loaded
 
