@@ -336,6 +336,42 @@ def test_viewer_job_spec_expressible_request(store):
     assert spec.is_single_job
 
 
+def test_viewer_job_spec_accepts_utc_datetime_bounds(store):
+    """#650 item 5: a UTC datetime range (viewer requests may carry one
+    since #637) is what the spec range accepts, so it no longer declines to
+    the legacy path."""
+    from runner.job_viewer import viewer_job_spec
+
+    data_root, _sha = store
+    spec = viewer_job_spec(
+        _request(start="2024-01-01T00:00:00Z", end="2024-02-15T12:00:00+00:00"),
+        data_dir=data_root,
+    )
+
+    assert spec is not None
+    assert spec.range.start.isoformat() == "2024-01-01T00:00:00+00:00"
+    assert spec.range.end.isoformat() == "2024-02-15T12:00:00+00:00"
+
+
+@pytest.mark.parametrize(
+    ("start", "end"),
+    [
+        # Naive: the legacy path reads it as UTC, the spec refuses to guess.
+        ("2024-01-01T00:00:00", "2024-03-01"),
+        # Non-UTC offset.
+        ("2024-01-01T00:00:00+02:00", "2024-03-01"),
+        # Compact date: not part of the spec grammar.
+        ("20240101", "2024-03-01"),
+    ],
+    ids=["naive", "non-utc", "compact"],
+)
+def test_viewer_job_spec_declines_bounds_the_spec_range_refuses(store, start, end):
+    from runner.job_viewer import viewer_job_spec
+
+    data_root, _sha = store
+    assert viewer_job_spec(_request(start=start, end=end), data_dir=data_root) is None
+
+
 def test_spec_payload_reflects_every_request_field(store):
     """#556: every ``ViewerJobSpecRequest`` field must reach the emitted
     ``JobSpec`` (directly or through the gate). The two dispatch
