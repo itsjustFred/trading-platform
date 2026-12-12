@@ -679,10 +679,14 @@ now chosen per request:
 - Everything else keeps `python -m runner.cli run`. The gate declines
   *closed*: multi-symbol requests (a spec expands symbols into separate
   single-capital jobs — not the shared-capital run requested), non-native
-  engines, empty/auto-detected dates, a non-empty `data_source` (the `run`
-  subcommand has no such flag), single-price feeds (`fills: bid_ask` is
-  enforced, never degraded), non-registry strategy paths, signal
-  processors, and any value `JobSpec` validation rejects.
+  engines, empty/auto-detected dates, a range the spec range refuses (naive
+  or non-UTC datetimes, compact dates; `YYYY-MM-DD` dates and UTC datetimes
+  are accepted, #650), single-price feeds (`fills: bid_ask` is enforced,
+  never degraded), non-registry strategy paths, signal processors, and any
+  value `JobSpec` validation rejects. A non-empty `data_source` never
+  reaches the gate: `POST /api/backtests/run` refuses it with a 400 (the
+  `run` subcommand has no such flag), in
+  `viewer/routers/backtests.py::run_backtest`.
 - Costs (#635): `BacktestRunRequest` carries optional `fees`, `slippage`,
   `slippage_bps` and `slippage_default_bps` — the spec's own cost fields
   with the same names, shapes and units (`fees` is `"zero"` or
