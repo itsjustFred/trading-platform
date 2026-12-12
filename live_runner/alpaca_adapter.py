@@ -823,6 +823,18 @@ async def _reread_exit_order_until_terminal(
     return fresh, False
 
 
+def _is_reducing_stop(candidate: Any, wanted_key: str, wanted_side: str) -> bool:
+    """Whether *candidate* is a stop on *wanted_side* of the *wanted_key* book.
+
+    The per-order test of ``AlpacaLiveAdapter._has_working_stop``: an empty
+    symbol on a held leg is the caller's symbol, so it matches.
+    """
+    if not _book_symbol_matches(_order_symbol(candidate), wanted_key):
+        return False
+    order_type = str(_order_attr(candidate, "order_type", "") or "").lower()
+    return "stop" in order_type and _order_side(candidate) == wanted_side
+
+
 async def _reread_book_until_clear(
     read: Any,
     still_listed: Any,
@@ -7169,19 +7181,12 @@ class AlpacaLiveAdapter(BaseLiveAdapter):
         for order in orders:
             if not _book_symbol_matches(_order_symbol(order), wanted_key):
                 continue
-            parent_ignored = _control_order_id(_order_attr(order, "id")) in ignored
+            if _control_order_id(_order_attr(order, "id")) in ignored:
+                continue
             for candidate in (order, *_order_legs(order)):
-                if parent_ignored or (
-                    _control_order_id(_order_attr(candidate, "id")) in ignored
-                ):
-                    continue
-                candidate_symbol = _order_symbol(candidate)
-                if not _book_symbol_matches(candidate_symbol, wanted_key):
-                    continue
-                order_type = str(_order_attr(candidate, "order_type", "") or "").lower()
-                if "stop" not in order_type:
-                    continue
-                if _order_side(candidate) == wanted:
+                if _control_order_id(
+                    _order_attr(candidate, "id")
+                ) not in ignored and _is_reducing_stop(candidate, wanted_key, wanted):
                     return True
         return False
 
@@ -7372,11 +7377,10 @@ class AlpacaLiveAdapter(BaseLiveAdapter):
         failure is reported. ``cancelled`` names the orders this flatten
         cancelled; any of them still listed is not counted as a working stop.
         """
-        if cancelled:
-            if not await self._restore_stop(
-                client, symbol, stop_price, settling=cancelled
-            ):
-                return f"{reason};NO-STOP-RESTORED"
+        if cancelled and not await self._restore_stop(
+            client, symbol, stop_price, settling=cancelled
+        ):
+            return f"{reason};NO-STOP-RESTORED"
         return reason
 
     async def _flatten_symbol(
