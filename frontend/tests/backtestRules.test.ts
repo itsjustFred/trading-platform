@@ -28,3 +28,9 @@ for (const text of ["[]", "null", "\"refuse\"", "5", "true"]) {
     assert.match(result.ok ? "" : result.error, /JSON object/);
   });
 }
+
+test("an overflowing number is refused instead of being sent as null", () => {
+  const result = parseBacktestRules('{"broker_volume": {"min_volume": 1e999}}');
+  assert.equal(result.ok, false);
+  assert.match(result.ok ? "" : result.error, /overflows/);
+});

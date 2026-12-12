@@ -25,5 +25,24 @@ export function parseBacktestRules(text: string): BacktestRulesInput {
   if (parsed === null || typeof parsed !== "object" || Array.isArray(parsed)) {
     return { ok: false, error: "Rules must be a JSON object, e.g. {\"loss_breaker\": {}}" };
   }
+  // JSON.parse reads an overflowing number such as 1e999 as Infinity, which
+  // JSON.stringify then sends as null - silently unsetting the field instead of
+  // refusing it.
+  if (!allNumbersFinite(parsed)) {
+    return { ok: false, error: "Rules must not contain a number that overflows (e.g. 1e999)" };
+  }
   return { ok: true, rules: parsed as Record<string, unknown> };
+}
+
+function allNumbersFinite(value: unknown): boolean {
+  if (typeof value === "number") {
+    return Number.isFinite(value);
+  }
+  if (Array.isArray(value)) {
+    return value.every(allNumbersFinite);
+  }
+  if (value !== null && typeof value === "object") {
+    return Object.values(value).every(allNumbersFinite);
+  }
+  return true;
 }
