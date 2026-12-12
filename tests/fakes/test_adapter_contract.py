@@ -337,3 +337,74 @@ def test_disconnect_stays_a_coroutine_on_the_contract() -> None:
         assert inspect.iscoroutinefunction(adapter.disconnect), (
             f"{adapter.__name__}.disconnect must stay ``async def``"
         )
+
+
+# ── Pending entries: a declared type needs a real rounding hook (#643) ──────
+
+
+def _live_runner_adapter_classes() -> list[type[BaseLiveAdapter]]:
+    """Every ``BaseLiveAdapter`` subclass defined in a ``live_runner`` module.
+
+    Imports each ``live_runner/*_adapter.py`` first, so a new broker adapter
+    is covered without being added to a list here.
+    """
+    import importlib
+    import pkgutil
+
+    import live_runner
+
+    for module in pkgutil.iter_modules(live_runner.__path__):
+        if module.name.endswith("_adapter"):
+            importlib.import_module(f"live_runner.{module.name}")
+    found: list[type[BaseLiveAdapter]] = []
+    pending = list(BaseLiveAdapter.__subclasses__())
+    while pending:
+        klass = pending.pop()
+        pending.extend(klass.__subclasses__())
+        if klass.__module__.startswith("live_runner."):
+            found.append(klass)
+    return sorted(set(found), key=lambda klass: klass.__qualname__)
+
+
+def _declared_pending_types(adapter_cls: type[BaseLiveAdapter]) -> frozenset[str]:
+    prop = inspect.getattr_static(adapter_cls, "pending_entry_order_types")
+    return frozenset(prop.fget(object.__new__(adapter_cls)))
+
+
+def _keeps_identity_rounding(adapter_cls: type[BaseLiveAdapter]) -> bool:
+    return inspect.getattr_static(
+        adapter_cls, "round_pending_entry_level"
+    ) is inspect.getattr_static(BaseLiveAdapter, "round_pending_entry_level")
+
+
+def test_live_runner_adapter_discovery_finds_the_real_adapters() -> None:
+    assert set(REAL_ADAPTERS) <= set(_live_runner_adapter_classes())
+
+
+@pytest.mark.parametrize(
+    "adapter_cls", _live_runner_adapter_classes(), ids=lambda c: c.__name__
+)
+def test_declared_pending_entry_types_override_the_rounding_hook(
+    adapter_cls: type[BaseLiveAdapter],
+) -> None:
+    """An adapter that declares a pending entry type but keeps the identity
+    ``round_pending_entry_level`` would send unrounded trigger levels."""
+    if _declared_pending_types(adapter_cls):
+        assert not _keeps_identity_rounding(adapter_cls), (
+            f"{adapter_cls.__name__} declares pending entry types "
+            f"{sorted(_declared_pending_types(adapter_cls))} but keeps the "
+            "identity round_pending_entry_level"
+        )
+
+
+def test_pending_rounding_rule_flags_an_identity_hook() -> None:
+    """The rule above has teeth: a type declared over the identity hook trips it."""
+
+    class _UnroundedPending(FakeLiveAdapter):
+        @property
+        def pending_entry_order_types(self) -> frozenset[str]:
+            return frozenset({"stop"})
+
+    assert _declared_pending_types(_UnroundedPending) == {"stop"}
+    assert _keeps_identity_rounding(_UnroundedPending)
+    assert not _keeps_identity_rounding(AlpacaLiveAdapter)

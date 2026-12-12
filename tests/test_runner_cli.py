@@ -938,3 +938,63 @@ def test_default_signal_exit_fill_for_engine_covers_frozen_and_native():
     assert default_signal_exit_fill_for_engine("pynecore") == "close"
     assert default_signal_exit_fill_for_engine("lean") == "close"
     assert default_signal_exit_fill_for_engine("something-else") == "next_open"
+
+
+# ─── #431: --rules on every backtest subcommand ─────────────────────────────
+
+_CLI_RULES = '{"broker_volume": {"mode": "round_up", "min_volume": 1, "volume_step": 1}}'
+
+
+@pytest.mark.parametrize(
+    ("argv", "target"),
+    [
+        (["grid", "--strategy", "strategies/demo.py"], "run_backtest_grid"),
+        (["matrix", "--strategy", "demo"], "run_backtest_matrix"),
+        (
+            [
+                "walkforward", "--strategy", "strategies/demo.py", "--symbols", "SPY",
+                "--start", "2020-01-01", "--end", "2022-01-01",
+            ],
+            "run_walkforward",
+        ),
+    ],
+)
+def test_rules_flag_reaches_the_runner(monkeypatch, argv, target):
+    captured: dict[str, object] = {}
+
+    def fake_runner(**kwargs):
+        captured.update(kwargs)
+        return {"runs": [], "failed": 0, "failed_cells": 0}
+
+    monkeypatch.setattr(runner_cli, target, fake_runner)
+
+    args = runner_cli.build_parser().parse_args([*argv, "--rules", _CLI_RULES])
+    args.func(args)
+    assert captured["rules"].broker_volume.mode == "round_up"
+
+    captured.clear()
+    args = runner_cli.build_parser().parse_args(argv)
+    args.func(args)
+    assert captured["rules"] is None, "no --rules flag is the rule-free run"
+
+
+@pytest.mark.parametrize(
+    "raw",
+    ['{"broker_volum": {}}', "[1, 2]", "{not json", '{"loss_breaker": {"daily": 0.1}}'],
+)
+def test_run_refuses_a_malformed_rule_set_before_touching_data(monkeypatch, raw):
+    """A typo must fail loudly, never run the backtest rule-free."""
+
+    def fail_if_called(**_kwargs):
+        raise AssertionError("no data download for a refused rule set")
+
+    monkeypatch.setattr(runner_cli, "ensure_backtest_data", fail_if_called)
+    monkeypatch.setattr(runner_cli, "require_generated_strategy_approval", lambda _s: None)
+    args = runner_cli.build_parser().parse_args(
+        [
+            "run", "--strategy", "strategies/example_sma/example_sma.py",
+            "--symbols", "SPY", "--rules", raw,
+        ]
+    )
+    with pytest.raises(ValueError, match=r"--rules|broker_volum|daily"):
+        runner_cli.cmd_run(args)

@@ -206,6 +206,11 @@ MUST_NOT_SKIP_PATTERNS: tuple[re.Pattern[str], ...] = tuple(
         # builder against each legacy call site's kwargs; a silent skip would
         # hide config drift on the money path.
         r"^tests\.test_run_request",
+        # test_grid_identity pins grid --resume reuse safety, including that a
+        # ruled and a rule-free cell never share a fingerprint (#431); a
+        # silent skip would let --resume serve a result computed under other
+        # rules.
+        r"^tests\.test_grid_identity",
         r"^tests\.test_backtest",
         r"^tests\.test_walkforward",
         r"^tests\.test_portfolio",

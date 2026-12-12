@@ -42,6 +42,7 @@ Useful options:
 - `--start` / `--end` cap the backtest period.
 - `--resume` rehydrates an existing cell JSON file, attaches daily equity/returns, recomputes stats, and skips rerunning the cell — but only when the cell's recorded **grid identity** still holds (see below). A cell that fails the check is recomputed, never reused.
 - `--subprocess` runs each grid cell through `runner.cli run` for isolation.
+- `--rules JSON` applies a #431 rule set (the job spec's `rules` mapping) to every strategy's cells; a strategy whose engine cannot apply it refuses the matrix before any cell runs. See `docs/backtest_job_spec.md` "Rule sets per entry point".
 - `--skip-sqlite` is recommended for large matrices to avoid SQLite write contention.
 
 ## Queue runner
@@ -64,6 +65,10 @@ of the request as it stands now. It refuses — and recomputes — when:
   (a legacy artifact promises nothing about what it was computed from);
 - any config field differs, including a strategy file edited after the run and
   a risk knob the artifact schema cannot express;
+- the rule set differs (#431): a ruled cell's config half carries its
+  canonical `rules`, so a ruled and a rule-free run of the same cell never
+  share a fingerprint. A rule-free cell carries no `rules` key, so its
+  fingerprint is unchanged from before rules joined the identity;
 - the underlying frame was re-downloaded or rewritten, even though not one
   artifact field changed;
 - either data half could not be resolved (missing = unknown, and unknown is a
