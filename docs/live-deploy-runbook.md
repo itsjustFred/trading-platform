@@ -1784,6 +1784,13 @@ ERROR with `data.alert = "loss_breaker_pnl_unmeasurable"` and a `reason`:
   re-derive the fill's price through the normal reconciliation path (the same
   one that writes `actual_price_observed`), or correct the ledger row by hand
   only with an audit entry. Until then the scope stays refused.
+- `corrupt_commission` — a fill's stored commission is not NULL and not a
+  finite non-negative number (negative, infinite or text). The write guard
+  refuses such values, so the row is corrupt (a legacy row or a manual write).
+  The alert names the deployment, symbol and `corrupt_commission_count`.
+  Repair: correct the row's `commission` by hand with an audit entry, or set
+  it to NULL (fee unknown) so the normal commission back-fill can price it.
+  Until then the scope stays refused (#676).
 - `ledger_reconciliation` — an unresolved `ledger_reconciliation_required`
   audit row exists for the account (#277/#330 merge-order dependency: the
   ledger may be missing broker-side closes). The alert's
