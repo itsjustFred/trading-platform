@@ -6819,3 +6819,603 @@ def test_an_executed_target_booked_between_the_reads_still_refuses(
     )
     assert adapter.cancelled, "supersede never cancelled"
     assert sent == [], f"new pending submitted beside an executed one: {sent}"
+
+
+# ── #593: hedged dead unfilled entry vs a sibling's position ─────────────────
+
+
+class _OwnedResolvingAdapter(FakeAdapter):
+    """Hedged FakeAdapter whose ``resolve_owned_positions`` classifies the
+    book from a fixed ``OwnedPositionsResolution`` (#593)."""
+
+    def __init__(
+        self,
+        *args: Any,
+        resolution: Any = None,
+        resolve_error: Exception | None = None,
+        acct_type: Any = "hedged",
+        **kwargs: Any,
+    ) -> None:
+        super().__init__(*args, **kwargs)
+        self._resolution = resolution
+        self._resolve_error = resolve_error
+        self._acct_type = acct_type
+        self.resolve_calls: list[set[str]] = []
+
+    async def account_type(self) -> Any:
+        return self._acct_type
+
+    resolve_attempts = 0
+    positions_reads = 0
+    require_lock_for_positions = False
+
+    async def get_positions(self) -> Any:
+        from live_runner.account_order_lock import account_lock_held_by_current_task
+
+        self.positions_reads += 1
+        if self.require_lock_for_positions:
+            # The narrowing's reads rewrite the position maps too.
+            assert account_lock_held_by_current_task("acct-1")
+        return await super().get_positions()
+
+    async def resolve_owned_positions(self, owned_entry_signal_ids: Any) -> Any:
+        from live_runner.account_order_lock import account_lock_held_by_current_task
+
+        # The adapter contract: the caller holds the account's
+        # order-placement lock (the call rewrites the position maps).
+        assert account_lock_held_by_current_task("acct-1")
+        self.resolve_attempts += 1
+        self.resolve_calls.append(set(owned_entry_signal_ids))
+        if self._resolve_error is not None:
+            raise self._resolve_error
+        return self._resolution
+
+
+def _dead_entry_rig(
+    tmp_path: Path,
+    monkeypatch: pytest.MonkeyPatch,
+    adapter: Any,
+) -> tuple[list[Any], list[set[str] | None]]:
+    """One dead (not working, fill-less) AAPL entry ``sig-dead`` whose order
+    ``bo-dead`` the broker no longer lists; the counts read records the
+    ``broker_held_symbols`` the runner hands it and returns the real count
+    rule's verdict for that one entry (open iff AAPL is held)."""
+    import live_runner.internal_strategy_runner as runner_mod
+    from live_runner.ledger.store import LiveUnfilledEntryOrder
+
+    monkeypatch.setattr(
+        runner_mod,
+        "list_live_deployment_unfilled_entry_order_refs",
+        lambda deployment_id: {"bo-dead", "sig-dead"},
+    )
+    monkeypatch.setattr(
+        runner_mod,
+        "list_live_deployment_unfilled_entry_orders",
+        lambda deployment_id: [
+            LiveUnfilledEntryOrder(
+                signal_id="sig-dead", symbol="AAPL", refs=("bo-dead", "sig-dead")
+            )
+        ],
+    )
+    seen_held: list[set[str] | None] = []
+
+    def fake_counts(deployment_id, working_order_ids=None, broker_held_symbols=None):
+        held = set(broker_held_symbols) if broker_held_symbols is not None else None
+        seen_held.append(held)
+        return {"AAPL": 1} if held is None or "AAPL" in held else {}
+
+    monkeypatch.setattr(
+        runner_mod, "list_live_deployment_open_entry_counts_by_symbol", fake_counts
+    )
+    adapter.working_ids = set()
+    path = _strategy_file(tmp_path, META)
+    sent, submit = _collect()
+    runner = _runner(submit, path=path, module=_module_with(_entry_strategy))
+    _guard_pass(runner, [_deployment()], adapter, BASE + timedelta(seconds=70))
+    return sent, seen_held
+
+
+def test_hedged_dead_entry_is_not_held_by_a_siblings_position(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    """#593: on a proven-hedged account, a sibling deployment's AAPL position
+    (proven foreign: its opener is not this deployment's dead entry) must not
+    make the dead entry count as open — the next entry submits."""
+    from live_runner.base_adapter import OwnedPositionsResolution
+
+    adapter = _OwnedResolvingAdapter(
+        resolution=OwnedPositionsResolution(
+            owned_position_ids=(), unresolved=(), foreign_position_ids=(77,)
+        )
+    )
+    adapter.positions = [{"symbol": "AAPL", "qty": 5.0, "position_id": 77}]
+
+    sent, seen_held = _dead_entry_rig(tmp_path, monkeypatch, adapter)
+
+    assert adapter.resolve_calls == [{"sig-dead"}]
+    assert seen_held == [set()]
+    assert len(sent) == 1
+
+
+def test_hedged_dead_entry_own_position_still_counts(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    """The #360 protection stays: when the position on AAPL was opened by the
+    dead entry itself (filled but not yet booked) the symbol stays held."""
+    from live_runner.base_adapter import OwnedPositionsResolution
+
+    adapter = _OwnedResolvingAdapter(
+        resolution=OwnedPositionsResolution(
+            owned_position_ids=(77,), unresolved=(), foreign_position_ids=(78,)
+        )
+    )
+    adapter.positions = [
+        {"symbol": "AAPL", "qty": 5.0, "position_id": 77},
+        {"symbol": "AAPL", "qty": 3.0, "position_id": 78},
+    ]
+
+    sent, seen_held = _dead_entry_rig(tmp_path, monkeypatch, adapter)
+
+    assert seen_held == [{"AAPL"}]
+    assert sent == []
+
+
+@pytest.mark.parametrize(
+    "case",
+    ["unresolved", "resolve_raises", "row_without_position_id", "new_position"],
+)
+def test_hedged_dead_entry_unproven_foreignness_keeps_the_symbol_held(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch, case: str
+) -> None:
+    """Narrowing needs positive proof per position. An unresolved position,
+    a failed resolution, a row with no position id, or a position the
+    resolution never classified all keep the symbol-level check."""
+    from live_runner.base_adapter import OwnedPositionsResolution
+
+    resolution = OwnedPositionsResolution(
+        owned_position_ids=(), unresolved=(), foreign_position_ids=(77,)
+    )
+    positions: list[dict[str, Any]] = [
+        {"symbol": "AAPL", "qty": 5.0, "position_id": 77}
+    ]
+    error: Exception | None = None
+    if case == "unresolved":
+        # An unresolved position ON the candidate symbol is never proven
+        # foreign, so the symbol stays held.
+        resolution = OwnedPositionsResolution(
+            owned_position_ids=(),
+            unresolved=("position 78:no-opening-order",),
+            foreign_position_ids=(77,),
+        )
+        positions.append({"symbol": "AAPL", "qty": 2.0, "position_id": 78})
+    elif case == "resolve_raises":
+        error = RuntimeError("order list unreadable")
+    elif case == "row_without_position_id":
+        positions.append({"symbol": "AAPL", "qty": 2.0})
+    else:
+        positions.append({"symbol": "AAPL", "qty": 2.0, "position_id": 79})
+    adapter = _OwnedResolvingAdapter(resolution=resolution, resolve_error=error)
+    adapter.positions = positions
+
+    sent, seen_held = _dead_entry_rig(tmp_path, monkeypatch, adapter)
+
+    assert seen_held == [{"AAPL"}]
+    assert sent == []
+
+
+@pytest.mark.parametrize("acct_type", ["netted", None])
+def test_non_hedged_dead_entry_keeps_the_symbol_level_check(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch, acct_type: Any
+) -> None:
+    """Netted (or unreadable) accounts keep the symbol-level check: one
+    position there can merge several deployments' entries, so foreignness
+    is never proven by position."""
+    from live_runner.base_adapter import OwnedPositionsResolution
+
+    adapter = _OwnedResolvingAdapter(
+        resolution=OwnedPositionsResolution(
+            owned_position_ids=(), unresolved=(), foreign_position_ids=(77,)
+        ),
+        acct_type=acct_type,
+    )
+    adapter.positions = [{"symbol": "AAPL", "qty": 5.0, "position_id": 77}]
+
+    sent, seen_held = _dead_entry_rig(tmp_path, monkeypatch, adapter)
+
+    assert adapter.resolve_calls == []
+    assert seen_held == [{"AAPL"}]
+    assert sent == []
+
+
+def _dead_order(signal_id: str, symbol: str, *, broker_order_id: str | None = None):
+    from live_runner.ledger.store import LiveUnfilledEntryOrder
+
+    refs = (signal_id,) if broker_order_id is None else (broker_order_id, signal_id)
+    return LiveUnfilledEntryOrder(signal_id=signal_id, symbol=symbol, refs=refs)
+
+
+def _narrow(
+    monkeypatch: pytest.MonkeyPatch,
+    tmp_path: Path,
+    adapter: Any,
+    orders: list[Any],
+    held: set[str],
+    working: set[str] = frozenset(),  # type: ignore[assignment]
+    runner: InternalStrategyRunner | None = None,
+) -> tuple[set[str], InternalStrategyRunner]:
+    """Call ``_drop_proven_foreign_symbols`` directly over ``orders``."""
+    import live_runner.internal_strategy_runner as runner_mod
+
+    monkeypatch.setattr(
+        runner_mod, "list_live_deployment_unfilled_entry_orders", lambda _d: orders
+    )
+    if runner is None:
+        _, submit = _collect()
+        runner = _runner(
+            submit,
+            path=_strategy_file(tmp_path, META),
+            module=_module_with(_entry_strategy),
+        )
+    deployment = _deployment()
+    deployment.id = uuid.UUID(int=593)
+    adapter.require_lock_for_positions = True
+    result = asyncio.run(
+        runner._drop_proven_foreign_symbols(adapter, deployment, set(held), working)
+    )
+    return result, runner
+
+
+def _foreign(*position_ids: int) -> Any:
+    from live_runner.base_adapter import OwnedPositionsResolution
+
+    return OwnedPositionsResolution(
+        owned_position_ids=(), unresolved=(), foreign_position_ids=position_ids
+    )
+
+
+def test_dead_entry_narrowing_owns_every_non_working_unfilled_entry(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    """The owned set is every non-working unfilled entry - also one with no
+    broker order id, whose fill would otherwise classify foreign. A working
+    entry is not dead and is not attributed."""
+    adapter = _OwnedResolvingAdapter(resolution=_foreign(77))
+    adapter.positions = [{"symbol": "AAPL", "qty": 5.0, "position_id": 77}]
+    orders = [
+        _dead_order("sig-dead", "AAPL", broker_order_id="bo-dead"),
+        _dead_order("sig-working", "AAPL", broker_order_id="bo-working"),
+        _dead_order("sig-unsent", "AAPL"),
+    ]
+
+    result, _ = _narrow(
+        monkeypatch, tmp_path, adapter, orders, {"AAPL"}, working={"bo-working"}
+    )
+
+    assert adapter.resolve_calls == [{"sig-dead", "sig-unsent"}]
+    assert result == set()
+
+
+def test_dead_entry_narrowing_keeps_a_symbol_an_unsent_entry_filled(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    """A dead entry without a broker order id is not a candidate itself, but
+    its own position is owned: it never frees a sibling dead entry's
+    candidate symbol."""
+    from live_runner.base_adapter import OwnedPositionsResolution
+
+    adapter = _OwnedResolvingAdapter(
+        resolution=OwnedPositionsResolution(
+            owned_position_ids=(77,), unresolved=(), foreign_position_ids=()
+        )
+    )
+    adapter.positions = [{"symbol": "AAPL", "qty": 5.0, "position_id": 77}]
+    orders = [
+        _dead_order("sig-dead", "AAPL", broker_order_id="bo-dead"),
+        _dead_order("sig-unsent", "AAPL"),
+    ]
+
+    result, _ = _narrow(monkeypatch, tmp_path, adapter, orders, {"AAPL"})
+
+    assert adapter.resolve_calls == [{"sig-dead", "sig-unsent"}]
+    assert result == {"AAPL"}
+
+
+def test_dead_entry_narrowing_unresolved_elsewhere_still_frees_a_foreign_symbol(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    """Foreignness is per-position proof: an unresolvable position on AAPL
+    keeps AAPL held but does not stop an all-foreign MSFT from being freed,
+    and the proof is cached (no whole-book read every minute because of one
+    unattributable manual position)."""
+    from live_runner.base_adapter import OwnedPositionsResolution
+
+    adapter = _OwnedResolvingAdapter(
+        resolution=OwnedPositionsResolution(
+            owned_position_ids=(),
+            unresolved=("position 78:no-opening-order",),
+            foreign_position_ids=(77,),
+        )
+    )
+    adapter.positions = [
+        {"symbol": "MSFT", "qty": 5.0, "position_id": 77},
+        {"symbol": "AAPL", "qty": 1.0, "position_id": 78},
+    ]
+    orders = [
+        _dead_order("sig-m", "MSFT", broker_order_id="bo-m"),
+        _dead_order("sig-a", "AAPL", broker_order_id="bo-a"),
+    ]
+
+    result, runner = _narrow(monkeypatch, tmp_path, adapter, orders, {"AAPL", "MSFT"})
+    assert result == {"AAPL"}
+    assert runner._proven_foreign_positions[str(uuid.UUID(int=593))][2] == {77}
+
+
+def test_dead_entry_narrowing_backs_off_after_a_failed_attribution(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    """A raising resolve keeps the symbol and is not retried every tick."""
+    import live_runner.internal_strategy_runner as runner_mod
+
+    clock = [1000.0]
+    monkeypatch.setattr(runner_mod, "_monotonic", lambda: clock[0])
+    adapter = _OwnedResolvingAdapter(resolve_error=RuntimeError("order list unreadable"))
+    adapter.positions = [{"symbol": "AAPL", "qty": 5.0, "position_id": 77}]
+    orders = [_dead_order("sig-dead", "AAPL", broker_order_id="bo-dead")]
+
+    first, runner = _narrow(monkeypatch, tmp_path, adapter, orders, {"AAPL"})
+    clock[0] += 15.0
+    second, _ = _narrow(monkeypatch, tmp_path, adapter, orders, {"AAPL"}, runner=runner)
+
+    assert first == second == {"AAPL"}
+    # The resolve raised before recording its call; count attempts instead.
+    assert adapter.resolve_attempts == 1
+
+
+def test_dead_entry_narrowing_skips_attribution_off_the_held_symbols(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    """A dead entry on a symbol nobody holds cannot change the count: no
+    whole-book attribution runs for it."""
+    adapter = _OwnedResolvingAdapter(resolution=_foreign(77))
+    adapter.positions = [{"symbol": "AAPL", "qty": 5.0, "position_id": 77}]
+    orders = [_dead_order("sig-dead", "MSFT", broker_order_id="bo-dead")]
+
+    result, _ = _narrow(monkeypatch, tmp_path, adapter, orders, {"AAPL"})
+
+    assert adapter.resolve_calls == []
+    assert adapter.positions_reads == 0
+    assert result == {"AAPL"}
+
+
+def test_dead_entry_narrowing_mixed_book_drops_only_the_all_foreign_symbol(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    from live_runner.base_adapter import OwnedPositionsResolution
+
+    adapter = _OwnedResolvingAdapter(
+        resolution=OwnedPositionsResolution(
+            owned_position_ids=(78,), unresolved=(), foreign_position_ids=(77,)
+        )
+    )
+    adapter.positions = [
+        {"symbol": "AAPL", "qty": 5.0, "position_id": 77},
+        {"symbol": "MSFT", "qty": 1.0, "position_id": 78},
+    ]
+    orders = [
+        _dead_order("sig-a", "AAPL", broker_order_id="bo-a"),
+        _dead_order("sig-m", "MSFT", broker_order_id="bo-m"),
+    ]
+
+    result, _ = _narrow(monkeypatch, tmp_path, adapter, orders, {"AAPL", "MSFT"})
+
+    assert result == {"MSFT"}
+
+
+@pytest.mark.parametrize(
+    "positions",
+    [
+        [{"symbol": "AAPL", "qty": 5.0, "position_id": True}],
+        [{"symbol": "AAPL", "qty": 5.0, "position_id": "1"}],
+        [["AAPL", 5.0, 1]],
+        {"AAPL": 5.0},
+    ],
+)
+def test_dead_entry_narrowing_unusable_rows_keep_the_symbol(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch, positions: Any
+) -> None:
+    """A ``bool``/string id, a non-dict row or a non-list read proves
+    nothing foreign."""
+    adapter = _OwnedResolvingAdapter(resolution=_foreign(1))
+    adapter.positions = positions
+    orders = [_dead_order("sig-dead", "AAPL", broker_order_id="bo-dead")]
+
+    result, _ = _narrow(monkeypatch, tmp_path, adapter, orders, {"AAPL"})
+
+    assert result == {"AAPL"}
+
+
+def test_dead_entry_narrowing_gives_way_on_a_busy_account_lock(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    """The narrowing is optional: a lock that stays busy beyond its short
+    bound keeps the symbol held instead of queuing submissions behind it."""
+    import live_runner.internal_strategy_runner as runner_mod
+    from live_runner.account_order_lock import account_order_placement
+
+    monkeypatch.setattr(
+        runner_mod, "_DEAD_ENTRY_ATTRIBUTION_LOCK_TIMEOUT_SECONDS", 0.05
+    )
+    adapter = _OwnedResolvingAdapter(resolution=_foreign(77))
+    adapter.positions = [{"symbol": "AAPL", "qty": 5.0, "position_id": 77}]
+    orders = [_dead_order("sig-dead", "AAPL", broker_order_id="bo-dead")]
+    monkeypatch.setattr(
+        runner_mod, "list_live_deployment_unfilled_entry_orders", lambda _d: orders
+    )
+    _, submit = _collect()
+    runner = _runner(
+        submit, path=_strategy_file(tmp_path, META), module=_module_with(_entry_strategy)
+    )
+    deployment = _deployment()
+
+    async def scenario() -> set[str]:
+        async with account_order_placement("acct-1"):
+            return await runner._drop_proven_foreign_symbols(
+                adapter, deployment, {"AAPL"}, set()
+            )
+
+    assert asyncio.run(scenario()) == {"AAPL"}
+    assert adapter.resolve_calls == []
+    # A busy lock is not a broken read: no back-off, so the next tick may
+    # attribute again and free the symbol.
+    assert str(deployment.id) not in runner._dead_entry_attribution_retry_at
+    freed = asyncio.run(
+        runner._drop_proven_foreign_symbols(adapter, deployment, {"AAPL"}, set())
+    )
+    assert freed == set()
+
+
+def test_dead_entry_narrowing_reuses_proven_foreign_positions(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    """A position's opener never changes: once proven foreign for the dead
+    set, the next pass drops the symbol from one position read, without a
+    second whole-book attribution. A new position on the symbol is not
+    covered by the cache and re-attributes."""
+    adapter = _OwnedResolvingAdapter(resolution=_foreign(77))
+    adapter.positions = [{"symbol": "AAPL", "qty": 5.0, "position_id": 77}]
+    orders = [_dead_order("sig-dead", "AAPL", broker_order_id="bo-dead")]
+
+    first, runner = _narrow(monkeypatch, tmp_path, adapter, orders, {"AAPL"})
+    second, _ = _narrow(monkeypatch, tmp_path, adapter, orders, {"AAPL"}, runner=runner)
+    assert first == second == set()
+    assert len(adapter.resolve_calls) == 1
+
+    adapter.positions.append({"symbol": "AAPL", "qty": 1.0, "position_id": 79})
+    adapter._resolution = _foreign(77, 79)
+    third, _ = _narrow(monkeypatch, tmp_path, adapter, orders, {"AAPL"}, runner=runner)
+    assert third == set()
+    assert len(adapter.resolve_calls) == 2
+
+
+def test_dead_entry_narrowing_backs_off_after_an_unproven_attribution(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    """When the attribution leaves the symbol held (here: the dead entry's
+    own unbooked fill), the whole-book read is not repeated every tick."""
+    import live_runner.internal_strategy_runner as runner_mod
+    from live_runner.base_adapter import OwnedPositionsResolution
+
+    clock = [1000.0]
+    monkeypatch.setattr(runner_mod, "_monotonic", lambda: clock[0])
+    adapter = _OwnedResolvingAdapter(
+        resolution=OwnedPositionsResolution(
+            owned_position_ids=(77,), unresolved=(), foreign_position_ids=()
+        )
+    )
+    adapter.positions = [{"symbol": "AAPL", "qty": 5.0, "position_id": 77}]
+    orders = [_dead_order("sig-dead", "AAPL", broker_order_id="bo-dead")]
+
+    first, runner = _narrow(monkeypatch, tmp_path, adapter, orders, {"AAPL"})
+    clock[0] += 15.0
+    second, _ = _narrow(monkeypatch, tmp_path, adapter, orders, {"AAPL"}, runner=runner)
+    assert first == second == {"AAPL"}
+    assert len(adapter.resolve_calls) == 1
+
+    clock[0] += runner_mod._DEAD_ENTRY_ATTRIBUTION_RETRY_SECONDS
+    _narrow(monkeypatch, tmp_path, adapter, orders, {"AAPL"}, runner=runner)
+    assert len(adapter.resolve_calls) == 2
+
+
+def test_dead_entry_narrowing_unreadable_ledger_keeps_the_symbol(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    import live_runner.internal_strategy_runner as runner_mod
+
+    def boom(_deployment_id: str) -> list[Any]:
+        raise RuntimeError("db locked")
+
+    adapter = _OwnedResolvingAdapter(resolution=_foreign(77))
+    adapter.positions = [{"symbol": "AAPL", "qty": 5.0, "position_id": 77}]
+    _, submit = _collect()
+    runner = _runner(
+        submit, path=_strategy_file(tmp_path, META), module=_module_with(_entry_strategy)
+    )
+    monkeypatch.setattr(runner_mod, "list_live_deployment_unfilled_entry_orders", boom)
+
+    result = asyncio.run(
+        runner._drop_proven_foreign_symbols(adapter, _deployment(), {"AAPL"}, set())
+    )
+
+    assert result == {"AAPL"}
+    assert any("dead_entry_attribution" in key[1] for key in runner._reported)
+
+
+def test_dead_entry_narrowing_cache_is_keyed_on_the_dead_set(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    """A position proven foreign for dead set D is not reused once a NEW
+    dead entry joins: that entry may be the position's own opener (filled
+    but unbooked), so the book is attributed again for the larger set."""
+    from live_runner.base_adapter import OwnedPositionsResolution
+
+    adapter = _OwnedResolvingAdapter(resolution=_foreign(77))
+    adapter.positions = [{"symbol": "AAPL", "qty": 5.0, "position_id": 77}]
+    first_orders = [_dead_order("sig-a", "AAPL", broker_order_id="bo-a")]
+    first, runner = _narrow(monkeypatch, tmp_path, adapter, first_orders, {"AAPL"})
+    assert first == set()
+
+    adapter._resolution = OwnedPositionsResolution(
+        owned_position_ids=(77,), unresolved=(), foreign_position_ids=()
+    )
+    grown = [*first_orders, _dead_order("sig-b", "AAPL", broker_order_id="bo-b")]
+    second, _ = _narrow(monkeypatch, tmp_path, adapter, grown, {"AAPL"}, runner=runner)
+
+    assert adapter.resolve_calls == [{"sig-a"}, {"sig-a", "sig-b"}]
+    assert second == {"AAPL"}
+
+
+
+def test_dead_entry_narrowing_cache_is_scoped_to_the_account(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    """Position ids are per-account sequences: after a deployment is
+    re-pointed to another account, a position id proven foreign on the old
+    account must not free a symbol on the new one."""
+    from live_runner.base_adapter import OwnedPositionsResolution
+
+    adapter = _OwnedResolvingAdapter(resolution=_foreign(77))
+    adapter.positions = [{"symbol": "AAPL", "qty": 5.0, "position_id": 77}]
+    orders = [_dead_order("sig-dead", "AAPL", broker_order_id="bo-dead")]
+    first, runner = _narrow(monkeypatch, tmp_path, adapter, orders, {"AAPL"})
+    assert first == set()
+
+    cache = runner._proven_foreign_positions
+    (key,) = cache
+    _acct, dead_ids, foreign = cache[key]
+    cache[key] = ("acct-old", dead_ids, foreign)
+    adapter._resolution = OwnedPositionsResolution(
+        owned_position_ids=(77,), unresolved=(), foreign_position_ids=()
+    )
+    second, _ = _narrow(monkeypatch, tmp_path, adapter, orders, {"AAPL"}, runner=runner)
+
+    assert len(adapter.resolve_calls) == 2
+    assert second == {"AAPL"}
+
+
+def test_dead_entry_narrowing_matches_crypto_pairs_across_spellings(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    """The ledger may store ``BTC/USD`` while the broker reports ``BTCUSD``
+    (the ledger cap read and the cTrader adapter compare through
+    ``crypto_pair_key``): a sibling's proven-foreign position must still free
+    the symbol, and the caller keeps the broker's spelling."""
+    adapter = _OwnedResolvingAdapter(resolution=_foreign(77))
+    adapter.positions = [{"symbol": "BTCUSD", "qty": 1.0, "position_id": 77}]
+    orders = [_dead_order("sig-dead", "BTC/USD", broker_order_id="bo-dead")]
+
+    narrowed, _ = _narrow(
+        monkeypatch, tmp_path, adapter, orders, {"BTCUSD", "ETHUSD"}
+    )
+
+    assert len(adapter.resolve_calls) == 1
+    assert narrowed == {"ETHUSD"}
