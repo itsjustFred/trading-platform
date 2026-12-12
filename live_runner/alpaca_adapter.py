@@ -7620,6 +7620,16 @@ class AlpacaLiveAdapter(BaseLiveAdapter):
             for position in await self.get_positions()
             if not _is_flat(_position_qty(position))
         ]
+        # A pending restore (#621) belongs to the position it was carried for.
+        # A symbol the broker now reports flat - the settling stop can itself
+        # have filled and closed it - has nothing left to protect, and keeping
+        # the entry would put its old stop level on a later, unrelated position.
+        open_keys = {
+            _flatten_marker_key(str(position.get("symbol") or ""))
+            for position in positions
+        }
+        for key in [key for key in self._pending_stop_restores if key not in open_keys]:
+            self._pending_stop_restores.pop(key, None)
         if not positions:
             return ControlOutcome(completed=0)
 

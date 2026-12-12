@@ -1619,6 +1619,41 @@ def test_an_accepted_close_drops_the_pending_restore(monkeypatch) -> None:
     assert client.submitted == []
 
 
+def test_a_pending_restore_is_dropped_once_the_position_is_flat(monkeypatch) -> None:
+    """The settling stop can fill and close the position itself. The next sweep
+    then has no position to flatten, and the carried restore must not survive to
+    put its old level on a later position of the same symbol."""
+    monkeypatch.setattr(alpaca_module, "_CANCEL_VERIFY_INTERVAL_SECONDS", 0.001)
+    client = _settling_stop_client()
+    adapter = _adapter(client)
+
+    asyncio.run(adapter.close_all_positions())
+    assert adapter._pending_stop_restores
+    _settle_cancels(client)
+    client.positions = []
+
+    asyncio.run(adapter.close_all_positions())
+
+    assert adapter._pending_stop_restores == {}
+    client.positions = [_FakePosition("AAPL", 5.0)]
+    asyncio.run(adapter.close_all_positions())
+    assert client.submitted == []
+
+
+def test_flatten_symbols_on_a_flat_symbol_drops_the_pending_restore(monkeypatch) -> None:
+    monkeypatch.setattr(alpaca_module, "_CANCEL_VERIFY_INTERVAL_SECONDS", 0.001)
+    client = _settling_stop_client()
+    adapter = _adapter(client)
+
+    asyncio.run(adapter.close_all_positions())
+    _settle_cancels(client)
+    client.positions = []
+
+    asyncio.run(adapter.flatten_symbols(["AAPL"]))
+
+    assert adapter._pending_stop_restores == {}
+
+
 def test_a_symbol_less_leg_left_working_is_reported_as_still_working(
     monkeypatch,
 ) -> None:
