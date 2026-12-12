@@ -250,6 +250,9 @@ class ViewerJobSpecRequest:
     slippage: str | None = None
     slippage_bps: float | None = None
     slippage_default_bps: float | None = None
+    #: #431 rule set in the ``JobSpec.rules`` shape (already validated by
+    #: ``BacktestRunRequest``). ``None`` = rule-free: no ``rules`` key.
+    rules: dict[str, Any] | None = None
 
 
 def legacy_cost_parameters(
@@ -350,6 +353,8 @@ def _spec_payload(
         payload["slippage_bps"] = request.slippage_bps
     if request.slippage_default_bps is not None:
         payload["slippage_default_bps"] = request.slippage_default_bps
+    if request.rules is not None:
+        payload["rules"] = request.rules
     return payload
 
 

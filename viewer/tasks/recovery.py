@@ -122,6 +122,9 @@ class BacktestRecoveryParameters(BaseModel):
     slippage: str | None = None
     slippage_bps: float | None = None
     slippage_default_bps: float | None = None
+    # #431: the request's rule set in the ``BacktestRuleSet`` shape
+    # (``BacktestRunRequest`` re-validates it on recovery).
+    rules: dict[str, Any] | None = None
 
     @field_validator(
         "capital",
@@ -362,6 +365,7 @@ def backtest_request_from_recovery_spec(
         slippage_default_bps=_recovery_require_finite_if_present(
             payload, "slippage_default_bps"
         ),
+        rules=payload.get("rules"),
     )
 
 

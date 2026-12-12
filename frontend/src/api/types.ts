@@ -60,6 +60,10 @@ export interface RunBacktestRequest {
   slippage?: "none" | "zero" | "spread" | "bps" | "auto";
   slippage_bps?: number;
   slippage_default_bps?: number;
+  /** Backtest rule set (#431), e.g. `{"broker_volume": {"mode": "refuse"}}`
+   * or `{"loss_breaker": {}}`. Omit (or `{}`) for a rule-free run; an unknown
+   * rule or field is refused with a 422. */
+  rules?: Record<string, unknown>;
 }
 
 export interface RunBacktestResponse {
