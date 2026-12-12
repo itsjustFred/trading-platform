@@ -1834,6 +1834,15 @@ class AlpacaLiveAdapter(BaseLiveAdapter):
         # consults this marker first (#350 review). Written/read across
         # threads; dict ops are atomic under the GIL.
         self._flatten_in_flight: dict[str, tuple[float, str | None]] = {}
+        # Stops a flatten cancelled and could not put back yet (#621):
+        # flatten-marker key -> (stop price, ids of the cancelled orders). The
+        # next flatten's book no longer lists the cancelled stop once its
+        # cancel has settled, so without this the retry would neither know a
+        # protection was removed nor at which level to restore it, and the
+        # naked position would go unreported. Kept until a restore succeeds or
+        # the position is closed or flat. In memory only: a daemon restart
+        # loses it.
+        self._pending_stop_restores: dict[str, tuple[float | None, frozenset[str]]] = {}
         # The earliest crypto fill is fixed history once found: the FILL-history scan behind
         # ``backfill_commissions`` runs once and later passes answer from this cache
         # instead of re-paging up to ``MAX_ACTIVITY_PAGES`` requests every pass. Only a found
@@ -7309,8 +7318,8 @@ class AlpacaLiveAdapter(BaseLiveAdapter):
         if settling and self._has_working_stop(working, symbol, live.stop_side):
             logger.critical(
                 "Not restoring a stop yet: the only stop still listed is one this "
-                "flatten just cancelled and its cancel has not settled, so the "
-                "position is unprotected until the next retry",
+                "flatten cancelled and its cancel has not settled, so the position "
+                "may be unprotected; the restore is retried on the next flatten",
                 extra={"data": {"symbol": symbol, "settling": sorted(settling)}},
             )
             return False
@@ -7376,12 +7385,28 @@ class AlpacaLiveAdapter(BaseLiveAdapter):
         every early exit after that point has to put a stop back before the
         failure is reported. ``cancelled`` names the orders this flatten
         cancelled; any of them still listed is not counted as a working stop.
+
+        A restore that is refused is remembered (``_pending_stop_restores``)
+        with the stop price and the cancelled ids, and every later abandoned
+        flatten of the symbol retries it (#621): by then the cancelled stop has
+        usually left the book, so this attempt would otherwise see nothing it
+        removed and nothing to restore at.
         """
-        if cancelled and not await self._restore_stop(
-            client, symbol, stop_price, settling=cancelled
-        ):
-            return f"{reason};NO-STOP-RESTORED"
-        return reason
+        key = _flatten_marker_key(symbol)
+        carried = self._pending_stop_restores.get(key)
+        if not cancelled and carried is None:
+            return reason
+        settling = frozenset(cancelled)
+        if carried is not None:
+            carried_price, carried_ids = carried
+            settling |= carried_ids
+            if stop_price is None:
+                stop_price = carried_price
+        if await self._restore_stop(client, symbol, stop_price, settling=settling):
+            self._pending_stop_restores.pop(key, None)
+            return reason
+        self._pending_stop_restores[key] = (stop_price, settling)
+        return f"{reason};NO-STOP-RESTORED"
 
     async def _flatten_symbol(
         self,
@@ -7516,6 +7541,8 @@ class AlpacaLiveAdapter(BaseLiveAdapter):
         # opens in the read-to-cancel window is still caught by
         # ``flatten_symbols``' closing re-read.
         if skip_close:
+            # The caller verified the symbol flat: nothing is left to protect.
+            self._pending_stop_restores.pop(_flatten_marker_key(symbol), None)
             return None
 
         # Mark the flatten in flight BEFORE the submit: the stream runs on
@@ -7542,6 +7569,9 @@ class AlpacaLiveAdapter(BaseLiveAdapter):
                 cancelled=cancelled,
             )
         self._remember_flatten_order(close_order, symbol=symbol)
+        # The close was accepted: the position is on its way out, and a stop
+        # restored next to it would be an orphan once the close fills.
+        self._pending_stop_restores.pop(_flatten_marker_key(symbol), None)
         # The marker is deliberately NOT popped here: the stream may have
         # checked ``_flatten_order_ids`` (miss) and be about to consult the
         # marker on its own thread; it expires by TTL instead.

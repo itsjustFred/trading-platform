@@ -319,9 +319,12 @@ clean-up.
   dropped cancel.
 - A flatten whose close is refused restores the stop it cancelled. A stop the flatten itself just
   cancelled can still be listed while that cancel settles; it is not counted as protection (#621):
-  the reason ends in `NO-STOP-RESTORED` and no second stop is placed beside it, so the next
-  enforcement retry restores the stop once the cancel has settled
-  (`live_runner/alpaca_adapter.py::AlpacaLiveAdapter._restore_stop`). The entry-cancel sweep
+  the reason ends in `NO-STOP-RESTORED` and no second stop is placed beside it. The adapter keeps
+  the removed stop's price and ids, and every later abandoned flatten of the symbol retries the
+  restore until it succeeds or the position is closed or flat
+  (`live_runner/alpaca_adapter.py::AlpacaLiveAdapter._abandon_flatten`). This memory is
+  in-process: after a daemon restart a still-open position whose stop was cancelled is not
+  restored automatically - check `NO-STOP-RESTORED` in the logs before restarting. The entry-cancel sweep
   (`live_runner/alpaca_adapter.py::AlpacaLiveAdapter.cancel_open_orders`) re-reads an accepted
   cancel still listed as `new` inside the same settle window before it reports it as failed (#622).
 - The `status=all` listing is newest-500-rows at a time, and a mature account fills that page

@@ -1531,6 +1531,94 @@ def test_a_held_leg_left_working_is_reported_as_still_working(
     assert client.submitted == []
 
 
+def _settling_stop_client() -> _FakeTradingClient:
+    """A long whose stop's cancel stays listed past the flatten's verify window."""
+    return _FakeTradingClient(
+        orders=[
+            _FakeOrder(
+                "sl-1", "AAPL", "sell", order_type="stop", qty=10.0, stop_price=190.0
+            )
+        ],
+        positions=[_FakePosition("AAPL", 10.0)],
+        close_error=RuntimeError("broker refused to close"),
+        cancel_settles=False,
+    )
+
+
+def _settle_cancels(client: _FakeTradingClient) -> None:
+    """The broker finishes the cancels it accepted: they leave the book."""
+    for order in [o for o in client.orders if o.status == "pending_cancel"]:
+        order.status = "canceled"
+        client.orders.remove(order)
+        client.history[order.id] = order
+
+
+def test_a_later_flatten_restores_the_stop_an_earlier_one_could_not(monkeypatch) -> None:
+    """#621 pre-mortem: the retry sees an empty book once the cancel settled.
+
+    The first flatten cancels the stop, the cancel is still settling, so no stop
+    is restored (and none is placed beside it). By the next attempt the cancel
+    has settled and the book is empty: that attempt cancelled nothing and read
+    no stop price, yet the position is still naked. It must restore the stop
+    the first attempt removed, at the first attempt's level.
+    """
+    monkeypatch.setattr(alpaca_module, "_CANCEL_VERIFY_INTERVAL_SECONDS", 0.001)
+    client = _settling_stop_client()
+    adapter = _adapter(client)
+
+    first = asyncio.run(adapter.close_all_positions())
+    assert any(item.endswith(";NO-STOP-RESTORED") for item in first.failed)
+    assert client.submitted == []
+
+    _settle_cancels(client)
+    second = asyncio.run(adapter.close_all_positions())
+
+    assert any(item.startswith("AAPL:close:") for item in second.failed)
+    assert not any("NO-STOP-RESTORED" in item for item in second.failed)
+    restored = [order for order in client.submitted if order.stop_price == 190.0]
+    assert len(restored) == 1, client.submitted
+    assert str(getattr(restored[0].side, "value", restored[0].side)).lower() == "sell"
+
+    # Restored once: a third refused attempt sees the restored stop working and
+    # does not stack a second one on the position.
+    third = asyncio.run(adapter.close_all_positions())
+    assert len([o for o in client.submitted if o.stop_price == 190.0]) == 1
+    assert third.complete is False
+
+
+def test_a_carried_restore_keeps_ignoring_the_stop_still_settling(monkeypatch) -> None:
+    """A retry while the first cancel still settles must not count that stop as
+    protection and drop the pending restore."""
+    monkeypatch.setattr(alpaca_module, "_CANCEL_VERIFY_INTERVAL_SECONDS", 0.001)
+    client = _settling_stop_client()
+    adapter = _adapter(client)
+
+    asyncio.run(adapter.close_all_positions())
+    second = asyncio.run(adapter.close_all_positions())
+
+    assert any("NO-STOP-RESTORED" in item for item in second.failed)
+    assert client.submitted == []
+    _settle_cancels(client)
+    asyncio.run(adapter.close_all_positions())
+    assert [o.stop_price for o in client.submitted] == [190.0]
+
+
+def test_an_accepted_close_drops_the_pending_restore(monkeypatch) -> None:
+    """Once the close goes through there is nothing to protect: a later refused
+    flatten must not put the old stop back next to a closing position."""
+    monkeypatch.setattr(alpaca_module, "_CANCEL_VERIFY_INTERVAL_SECONDS", 0.001)
+    client = _settling_stop_client()
+    adapter = _adapter(client)
+
+    asyncio.run(adapter.close_all_positions())
+    _settle_cancels(client)
+    client.close_error = None
+    asyncio.run(adapter.close_all_positions())
+
+    assert adapter._pending_stop_restores == {}
+    assert client.submitted == []
+
+
 def test_a_symbol_less_leg_left_working_is_reported_as_still_working(
     monkeypatch,
 ) -> None:
