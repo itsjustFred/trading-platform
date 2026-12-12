@@ -345,3 +345,14 @@ def test_sqlite_row_round_trips_every_runtime_meta_field(
             ) == datetime.fromisoformat(str(written_value)), name
             continue
         assert row_value == artifact_value == written_value, name
+
+    # The skip-list is an escape hatch: an excluded field that the optimizer's
+    # runtime config READS would let a DB-first load silently differ from the
+    # artifact. Keep the two in step (the reader is the only consumer of the
+    # runtime snapshot; `rules` comes from `meta.data`).
+    import runner.optimizer as optimizer_module
+
+    runtime = optimizer_module._runtime_config_from_base_result(row_loaded)
+    assert not_persisted.isdisjoint(runtime)
+    # And the snapshot `save` writes must cover exactly what it reads.
+    assert set(row_loaded.meta.data["_backtest_config"]) == set(runtime) - {"rules"}
