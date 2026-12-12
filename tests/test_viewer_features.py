@@ -4068,6 +4068,33 @@ def test_optimization_run_rejects_train_split_above_max_before_queueing(viewer_c
     assert viewer.http_helpers.DATA_TASKS == {}
 
 
+def test_optimization_run_rejects_unsafe_base_backtest_id(viewer_client, monkeypatch):
+    """#666: the id lands in the optimization output filename, so a
+    traversal-shaped id is a 400 at the API, not a task that fails later."""
+
+    monkeypatch.setattr(
+        viewer.http_helpers.threading,
+        "Thread",
+        lambda *args, **kwargs: SimpleNamespace(start=lambda: None),
+    )
+
+    response = viewer_client.post(
+        "/api/optimizations/run",
+        json={
+            "base_backtest_id": "a/b",
+            "target_metric": "sharpe",
+            "n_trials": 2,
+            "parameter_ranges": {
+                "window": {"type": "int", "min": 5, "max": 10, "step": 1},
+            },
+        },
+    )
+
+    assert response.status_code == 400
+    assert response.json()["detail"]["error"] == "Invalid optimization payload"
+    assert viewer.http_helpers.DATA_TASKS == {}
+
+
 def test_backtest_run_registers_task_manager_progress(viewer_client, monkeypatch, tmp_path):
     import viewer.main as viewer_app_module
 
