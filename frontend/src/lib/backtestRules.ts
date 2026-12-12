@@ -22,9 +22,13 @@ export interface BacktestRulesForm {
   flattenOnTrip: boolean;
   /** Broker minimum-volume handling; "" = rule off. */
   volumeMode: BrokerVolumeMode;
-  /** Broker minimum volume; blank = the symbol's known spec. */
+  /**
+   * Broker minimum volume; blank = resolved by the backend from the strategy's
+   * lot parameters or the verified symbol spec, and the run fails if neither
+   * exists (`runner/engines/rules.py::BrokerVolumeRule`).
+   */
   minVolume: string;
-  /** Broker volume step; blank = the symbol's known spec. */
+  /** Broker volume step; blank resolves like `minVolume`. */
   volumeStep: string;
 }
 
@@ -52,13 +56,15 @@ const LIMIT_OFF_FRACTION = 1;
 
 type Parsed = { ok: true; value: number | undefined } | { ok: false; error: string };
 
+/** Plain decimal only: Number() alone would also read "0x10" as 16. */
+const DECIMAL = /^\+?(\d+\.?\d*|\.\d+)(e[+-]?\d+)?$/i;
+
 function parseOptionalNumber(text: string, label: string): Parsed {
   const trimmed = text.trim();
   if (trimmed === "") {
     return { ok: true, value: undefined };
   }
-  // Number(), not parseFloat(): "5abc" must be refused, not read as 5.
-  const value = Number(trimmed);
+  const value = DECIMAL.test(trimmed) ? Number(trimmed) : Number.NaN;
   if (!Number.isFinite(value) || value <= 0) {
     return { ok: false, error: `${label} must be a positive number` };
   }
@@ -70,14 +76,32 @@ function parsePercent(text: string, label: string): Parsed {
   if (!parsed.ok || parsed.value === undefined) {
     return parsed;
   }
-  if (parsed.value > 100) {
-    return { ok: false, error: `${label} must be at most 100 %` };
+  // 100 % is the "off" value a blank limit is sent as, so a typed limit must
+  // stay below it; a value so small that /100 underflows to 0 is refused too.
+  const fraction = parsed.value / 100;
+  if (fraction >= LIMIT_OFF_FRACTION || fraction <= 0) {
+    return { ok: false, error: `${label} must be above 0 % and below 100 %` };
   }
-  return { ok: true, value: parsed.value / 100 };
+  return { ok: true, value: fraction };
 }
 
 export function activeRuleCount(form: BacktestRulesForm): number {
   return (form.lossBreakerEnabled ? 1 : 0) + (form.volumeMode === "" ? 0 : 1);
+}
+
+/**
+ * Ticking the loss breaker with both limits blank pre-fills the live defaults
+ * (`shared/loss_breaker.py::DEFAULT_DAILY_LOSS_FRACTION` 5 % and
+ * `DEFAULT_MAX_DRAWDOWN_FRACTION` 20 %) so it does something out of the box; a
+ * limit already typed in is kept.
+ */
+export function withLossBreakerEnabled(form: BacktestRulesForm, enabled: boolean): BacktestRulesForm {
+  const bothBlank = form.dailyLossPct.trim() === "" && form.maxDrawdownPct.trim() === "";
+  return {
+    ...form,
+    lossBreakerEnabled: enabled,
+    ...(enabled && bothBlank ? { dailyLossPct: "5", maxDrawdownPct: "20" } : {}),
+  };
 }
 
 export function buildBacktestRules(form: BacktestRulesForm): BacktestRulesInput {

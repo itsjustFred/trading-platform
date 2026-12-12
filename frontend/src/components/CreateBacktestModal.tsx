@@ -16,6 +16,7 @@ import {
   EMPTY_RULES_FORM,
   type BacktestRulesForm,
   type BrokerVolumeMode,
+  withLossBreakerEnabled,
 } from "../lib/backtestRules";
 import { useDebouncedValue } from "../hooks/useDebouncedValue";
 
@@ -289,16 +290,8 @@ export function CreateBacktestModal({
   const activeRules = activeRuleCount(rulesForm);
   const updateRules = (patch: Partial<BacktestRulesForm>) =>
     setRulesForm((current) => ({ ...current, ...patch }));
-  // Switching the loss breaker on with both limits blank pre-fills the live
-  // defaults (5 % daily, 20 % drawdown) so it does something out of the box.
   const toggleLossBreaker = (enabled: boolean) =>
-    setRulesForm((current) => ({
-      ...current,
-      lossBreakerEnabled: enabled,
-      ...(enabled && current.dailyLossPct.trim() === "" && current.maxDrawdownPct.trim() === ""
-        ? { dailyLossPct: "5", maxDrawdownPct: "20" }
-        : {}),
-    }));
+    setRulesForm((current) => withLossBreakerEnabled(current, enabled));
   const hintStyle: React.CSSProperties = {
     fontSize: "0.7rem",
     color: "var(--color-text-muted)",
@@ -467,7 +460,7 @@ export function CreateBacktestModal({
             placeholder="e.g. 1 for 1% — leave empty for all-in"
             step="0.1"
             min="0.1"
-            max="100"
+            max="99.99"
             style={inputStyle}
           />
           <div
@@ -613,6 +606,7 @@ export function CreateBacktestModal({
             type="button"
             onClick={() => setShowAdditional((open) => !open)}
             aria-expanded={showAdditional}
+            aria-controls="additional-settings"
             style={{
               display: "flex",
               alignItems: "center",
@@ -634,7 +628,7 @@ export function CreateBacktestModal({
             </span>
           </button>
           {showAdditional && (
-            <div style={{ display: "flex", flexDirection: "column", gap: "12px", padding: "0 12px 12px" }}>
+            <div id="additional-settings" style={{ display: "flex", flexDirection: "column", gap: "12px", padding: "0 12px 12px" }}>
               <label style={{ ...labelStyle, display: "flex", alignItems: "center", gap: "8px", marginBottom: 0, cursor: "pointer" }}>
                 <input
                   type="checkbox"
@@ -651,12 +645,13 @@ export function CreateBacktestModal({
               </div>
               <div style={{ display: "grid", gridTemplateColumns: "1fr 1fr", gap: "10px" }}>
                 <div>
-                  <label style={labelStyle}>Daily loss limit (%)</label>
+                  <label htmlFor="rules-daily-loss" style={labelStyle}>Daily loss limit (%)</label>
                   <input
                     type="number"
                     step="any"
                     min="0"
-                    max="100"
+                    max="99.99"
+                    id="rules-daily-loss"
                     value={rulesForm.dailyLossPct}
                     onChange={(e) => updateRules({ dailyLossPct: e.target.value })}
                     disabled={!rulesForm.lossBreakerEnabled}
@@ -665,12 +660,13 @@ export function CreateBacktestModal({
                   />
                 </div>
                 <div>
-                  <label style={labelStyle}>Max drawdown (%)</label>
+                  <label htmlFor="rules-max-drawdown" style={labelStyle}>Max drawdown (%)</label>
                   <input
                     type="number"
                     step="any"
                     min="0"
-                    max="100"
+                    max="99.99"
+                    id="rules-max-drawdown"
                     value={rulesForm.maxDrawdownPct}
                     onChange={(e) => updateRules({ maxDrawdownPct: e.target.value })}
                     disabled={!rulesForm.lossBreakerEnabled}
@@ -692,12 +688,15 @@ export function CreateBacktestModal({
               <div style={{ ...labelStyle, marginBottom: 0 }}>Broker minimum volume</div>
               <div style={hintStyle}>
                 What happens when a computed position size is below the broker&apos;s minimum lot size.
-                Empty min volume or step = the symbol&apos;s known broker spec.
+                Empty min volume or step: taken from the strategy&apos;s lot settings, or the verified
+                broker spec (EURUSD, USATECH.IDX, USA500.IDX on lot-sized runs); the backtest fails
+                if neither exists.
               </div>
               <div style={{ display: "grid", gridTemplateColumns: "1fr 1fr 1fr", gap: "10px" }}>
                 <div>
-                  <label style={labelStyle}>Below minimum</label>
+                  <label htmlFor="rules-volume-mode" style={labelStyle}>Below minimum</label>
                   <select
+                    id="rules-volume-mode"
                     value={rulesForm.volumeMode}
                     onChange={(e) => updateRules({ volumeMode: e.target.value as BrokerVolumeMode })}
                     style={inputStyle}
@@ -708,28 +707,30 @@ export function CreateBacktestModal({
                   </select>
                 </div>
                 <div>
-                  <label style={labelStyle}>Min volume</label>
+                  <label htmlFor="rules-min-volume" style={labelStyle}>Min volume</label>
                   <input
                     type="number"
                     step="any"
                     min="0"
+                    id="rules-min-volume"
                     value={rulesForm.minVolume}
                     onChange={(e) => updateRules({ minVolume: e.target.value })}
                     disabled={rulesForm.volumeMode === ""}
-                    placeholder="symbol spec"
+                    placeholder="from strategy / spec"
                     style={inputStyle}
                   />
                 </div>
                 <div>
-                  <label style={labelStyle}>Volume step</label>
+                  <label htmlFor="rules-volume-step" style={labelStyle}>Volume step</label>
                   <input
                     type="number"
                     step="any"
                     min="0"
+                    id="rules-volume-step"
                     value={rulesForm.volumeStep}
                     onChange={(e) => updateRules({ volumeStep: e.target.value })}
                     disabled={rulesForm.volumeMode === ""}
-                    placeholder="symbol spec"
+                    placeholder="from strategy / spec"
                     style={inputStyle}
                   />
                 </div>

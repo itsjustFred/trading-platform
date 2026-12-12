@@ -6,6 +6,7 @@ import {
   buildBacktestRules,
   EMPTY_RULES_FORM,
   type BacktestRulesForm,
+  withLossBreakerEnabled,
 } from "../src/lib/backtestRules.ts";
 
 function form(overrides: Partial<BacktestRulesForm>): BacktestRulesForm {
@@ -59,18 +60,45 @@ test("an enabled loss breaker without a limit is refused instead of sent empty",
   assert.match(errorOf({ lossBreakerEnabled: true, flattenOnTrip: true }), /needs a daily loss/);
 });
 
-for (const text of ["0", "-5", "abc", "5abc", "Infinity", "1e999"]) {
+for (const text of ["0", "-5", "abc", "5abc", "Infinity", "1e999", "0x10", "0b101", "0o10"]) {
   test(`a loss limit of ${JSON.stringify(text)} is refused`, () => {
     assert.match(errorOf({ lossBreakerEnabled: true, dailyLossPct: text }), /Daily loss limit must be a positive number/);
   });
 }
 
-test("a loss limit above 100 % is refused", () => {
-  assert.match(errorOf({ lossBreakerEnabled: true, maxDrawdownPct: "100.5" }), /at most 100 %/);
-  assert.equal(buildBacktestRules(form({ lossBreakerEnabled: true, maxDrawdownPct: "100" })).ok, true);
+test("a loss limit of 100 % or more is refused, since 100 % is the off value", () => {
+  assert.match(errorOf({ lossBreakerEnabled: true, maxDrawdownPct: "100" }), /below 100 %/);
+  assert.match(errorOf({ lossBreakerEnabled: true, maxDrawdownPct: "100.5" }), /below 100 %/);
+  assert.equal(buildBacktestRules(form({ lossBreakerEnabled: true, maxDrawdownPct: "99.9" })).ok, true);
 });
 
-test("broker volume mode alone resolves min and step from the symbol spec", () => {
+test("a loss limit that underflows to a zero fraction is refused", () => {
+  assert.match(errorOf({ lossBreakerEnabled: true, dailyLossPct: "5e-324" }), /above 0 %/);
+});
+
+test("ticking the loss breaker with both limits blank pre-fills the live defaults", () => {
+  assert.deepEqual(withLossBreakerEnabled(EMPTY_RULES_FORM, true), {
+    ...EMPTY_RULES_FORM,
+    lossBreakerEnabled: true,
+    dailyLossPct: "5",
+    maxDrawdownPct: "20",
+  });
+});
+
+test("ticking the loss breaker keeps a limit already typed in", () => {
+  assert.deepEqual(withLossBreakerEnabled(form({ maxDrawdownPct: "10" }), true), {
+    ...EMPTY_RULES_FORM,
+    lossBreakerEnabled: true,
+    maxDrawdownPct: "10",
+  });
+});
+
+test("unticking the loss breaker keeps the values but switches it off", () => {
+  const on = form({ lossBreakerEnabled: true, dailyLossPct: "5" });
+  assert.deepEqual(withLossBreakerEnabled(on, false), { ...on, lossBreakerEnabled: false });
+});
+
+test("broker volume mode alone leaves min and step to the backend", () => {
   assert.deepEqual(buildBacktestRules(form({ volumeMode: "refuse" })), {
     ok: true,
     rules: { broker_volume: { mode: "refuse" } },
@@ -87,6 +115,7 @@ test("broker volume min and step are sent when set", () => {
 test("an invalid broker volume field is refused", () => {
   assert.match(errorOf({ volumeMode: "refuse", minVolume: "0" }), /Min volume must be a positive number/);
   assert.match(errorOf({ volumeMode: "refuse", volumeStep: "x" }), /Volume step must be a positive number/);
+  assert.match(errorOf({ volumeMode: "refuse", minVolume: "0x10" }), /Min volume must be a positive number/);
 });
 
 test("broker volume fields are not sent while the rule is off", () => {
