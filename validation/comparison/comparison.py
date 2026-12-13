@@ -8,30 +8,14 @@ from __future__ import annotations
 
 import math
 from dataclasses import dataclass, field
-from datetime import datetime, timezone
 from typing import Any
 
 from shared.models import Trade
-from validation.comparison.matcher import MatchKey
+from validation.comparison.matcher import MatchKey, parse_utc_timestamp
 from validation.comparison.tolerances import finite_tolerance, relative_difference
-
-
-def _normalize_timestamp(ts: str) -> datetime:
-    """Parse an ISO-8601 timestamp and return a timezone-aware UTC datetime."""
-    normalized = ts.replace("Z", "+00:00")
-    dt = datetime.fromisoformat(normalized)
-    if dt.tzinfo is None:
-        dt = dt.replace(tzinfo=timezone.utc)
-    return dt.astimezone(timezone.utc)
-
 
 _MATCH_SUFFIX = " (match)"
 _MISMATCH_SUFFIX = " (mismatch)"
-
-
-def _pct_diff(a: float, b: float) -> float:
-    """Return relative drift using the expected value as the denominator."""
-    return relative_difference(a, b)
 
 
 def _abs_diff(a: float, b: float) -> float:
@@ -40,7 +24,7 @@ def _abs_diff(a: float, b: float) -> float:
 
 def _time_diff_seconds(a: str, b: str) -> float:
     """Absolute difference between two ISO-8601 timestamps in seconds."""
-    return abs((_normalize_timestamp(a) - _normalize_timestamp(b)).total_seconds())
+    return abs((parse_utc_timestamp(a) - parse_utc_timestamp(b)).total_seconds())
 
 
 @dataclass
@@ -260,7 +244,7 @@ class TradeComparator:
     def _compare_pct(
         self, expected: float, actual: float, tolerance: float, field_name: str
     ) -> FieldComparisonResult:
-        diff = _pct_diff(expected, actual)
+        diff = relative_difference(expected, actual)
         passed = diff <= tolerance
         return FieldComparisonResult(
             field=field_name,
@@ -344,7 +328,7 @@ class TradeComparator:
         tolerance_pct: float,
         tolerance_abs: float,
     ) -> FieldComparisonResult:
-        diff_pct = _pct_diff(expected, actual)
+        diff_pct = relative_difference(expected, actual)
         diff_abs = _abs_diff(expected, actual)
         # Both bands must hold (DV-B35): a relative diff of 1.0 (one side
         # exactly zero) is never rescued by the absolute band and vice versa.

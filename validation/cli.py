@@ -69,10 +69,7 @@ def _load_validation_reference(
         )
 
     if suffix == ".json" and importer_name == "quantconnect":
-        importer = QuantConnectResultImporter()
-        if timeframe:
-            return importer.load(path, timeframe=timeframe)
-        return importer.load(path)
+        return QuantConnectResultImporter().load(path, timeframe=timeframe or None)
     if suffix == ".json":
         text = path.read_text(encoding="utf-8")
         try:
@@ -81,10 +78,7 @@ def _load_validation_reference(
             if importer_name != "auto":
                 raise
             try:
-                importer = QuantConnectResultImporter()
-                if timeframe:
-                    return importer.load(path, timeframe=timeframe)
-                return importer.load(path)
+                return QuantConnectResultImporter().load(path, timeframe=timeframe or None)
             except Exception as fallback_error:
                 raise ValueError(
                     f"Failed to load '{path}' as canonical ValidationReference "

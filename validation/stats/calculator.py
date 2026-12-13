@@ -6,16 +6,13 @@ framework (the parallel ``validation/statistics/`` module was removed).
 Mathematical conventions (kept explicit so results are reproducible):
 
 * **Standard deviation:** *population* std (divide by ``n``), risk-free rate 0.
-* **Sharpe:** ``mean(returns) / population_std(returns) * sqrt(P)`` where the
-  "returns" series is the per-trade realized PnL sequence and ``P`` is the
-  number of trades per year derived from the trade timestamps
-  (``n_trades / span_years``) — ``runner/stats.py`` uses a different
-  convention (daily equity returns, calendar-filled non-trading rows
-  dropped, annualized at 252 equities/FX/CFDs or 365 crypto — #229). When the timestamps
-  cannot support a trade-frequency annualization (fewer than 2 dated
-  trades, zero span, or more than one trade per day on average — e.g.
-  intraday or synthetic fixtures), it falls back to ``sqrt(252)``.
-* **Sortino:** ``mean(returns) / downside_deviation * sqrt(P)`` where the
+* **Sharpe:** ``mean(returns) / population_std(returns) * sqrt(252)`` where
+  "returns" is the daily-resampled net PnL series over the trades' calendar
+  span (#84), or the per-trade realized PnL sequence when fewer than two
+  dated days exist — ``runner/stats.py`` uses a different convention (daily
+  equity returns, calendar-filled non-trading rows dropped, annualized at 252
+  equities/FX/CFDs or 365 crypto — #229).
+* **Sortino:** ``mean(returns) / downside_deviation * sqrt(252)`` where the
   downside deviation divides the sum of squared *negative* returns by the count
   of *negative* returns only (same negatives-only convention as
   ``runner/stats.py`` ``_sortino_manual``).
@@ -152,38 +149,6 @@ def _compute_drawdowns(
     return max_dd, max_dd_pct
 
 
-def _trade_span_years(trades: List[Trade]) -> float | None:
-    """Calendar span covered by the trades, in years (None when undatable)."""
-    stamps: list[pd.Timestamp] = []
-    dated_trades = 0
-    try:
-        import pandas as pd
-    except ImportError:  # pragma: no cover
-        return None
-    for trade in trades:
-        trade_dated = False
-        # #123: a trade without exits has no exit time (``last_exit_time``
-        # raises); it is dated by its entry alone.
-        for raw in (trade.entry_time, trade.last_exit_time if trade.exits else None):
-            if raw is None:
-                continue
-            ts = pd.to_datetime(str(raw), utc=True, errors="coerce")
-            if not pd.isna(ts):
-                stamps.append(ts)
-                # One trade = one dated trade even when it contributes
-                # both an entry and an exit timestamp (A-L4 annualizes
-                # per TRADE, n_trades / span_years).
-                trade_dated = True
-        if trade_dated:
-            dated_trades += 1
-    if dated_trades < 2:
-        return None
-    span_days = (max(stamps) - min(stamps)).total_seconds() / 86400.0
-    if span_days <= 0:
-        return None
-    return span_days / 365.25
-
-
 def _daily_net_series(
     trades: List[Trade], initial_capital: float | None = None
 ) -> List[float] | None:
@@ -244,17 +209,11 @@ def _daily_net_series(
     return series
 
 
-def _annualize_factor(trades: List[Trade]) -> float:
-    """Daily annualization factor (#84).
-
-    This module's convention: daily-resampled observations annualized with
-    sqrt(252). ``runner/stats.py`` no longer shares it — since #229 it drops
-    calendar-filled non-trading rows and annualizes at 252 (equities/FX/CFDs)
-    or 365 (crypto). The old trades-per-year factor
-    (A-L4) made the same strategy's Sharpe depend on trade count instead of
-    calendar time.
-    """
-    return math.sqrt(252)
+#: Daily annualization factor (#84): daily-resampled observations annualized with sqrt(252).
+#: ``runner/stats.py`` no longer shares it - since #229 it drops calendar-filled non-trading
+#: rows and annualizes at 252 (equities/FX/CFDs) or 365 (crypto). The old trades-per-year
+#: factor (A-L4) made the same strategy's Sharpe depend on trade count instead of calendar time.
+_DAILY_ANNUALIZE_FACTOR = math.sqrt(252)
 
 
 def _sharpe(
@@ -343,7 +302,7 @@ def compute_trade_statistics(
     # module's sqrt(252) annualization (runner/stats.py uses the asset-class
     # convention since #229 — the conventions intentionally differ).
     daily_series = _daily_net_series(trades, initial_capital=initial_capital)
-    annualize = _annualize_factor(trades)
+    annualize = _DAILY_ANNUALIZE_FACTOR
     ratio_observations = (
         daily_series
         if daily_series is not None and len(daily_series) >= 2
