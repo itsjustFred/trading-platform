@@ -396,7 +396,7 @@ def _active_deployment_warning(
     # deployment that will never place an order.
     # The reason and the source test are the daemon's own definitions, so
     # this preflight cannot call a row clean that the daemon then ignores.
-    reason = untradeable_signal_source_reason(deployment.signal_source)
+    reason: str | None = untradeable_signal_source_reason(deployment.signal_source)
     if normalize_signal_source(deployment.signal_source) == DEFAULT_SIGNAL_SOURCE:
         # #429: this preflight sees the deployment's settings, so the
         # runner's own answer replaces the source-level one - an
