@@ -381,6 +381,25 @@ clean-up.
   is reported `unidentified` (the sweep stays incomplete), exactly like cTrader's
   `live_runner/ctrader_adapter.py::CTraderLiveAdapter.cancel_orders_by_symbol`; the `BTC/USD`
   and `BTCUSD` spellings of one crypto pair count as the same symbol (#642).
+  A bracket/OTO entry whose accepted cancel has not
+  settled by then (still listed, or its read failed) is logged at ERROR ("did not settle inside
+  the verify bound"; repeats on later passes log at WARNING) and remembered: the next
+  `cancel_orders` on that symbol reads it by id again, and if it filled partly before settling
+  `canceled` or `expired` - the cancel cascades onto its bracket legs - those shares get the
+  same reducing OCO as a fill during the cancel, and the refs read `executed`
+  (`live_runner/alpaca_adapter.py::AlpacaLiveAdapter._follow_up_unsettled_entry_cancels`,
+  #649). Any other terminal status is logged at ERROR for a manual stop check. A pass that
+  cancels the order again and settles it itself drops it from memory, and a parent's fill gets
+  at most one completed re-protection per process even while the open-order listing still shows
+  the settled parent (`live_runner/alpaca_adapter.py::AlpacaLiveAdapter._entry_already_reprotected`);
+  an attempt that placed nothing (a failed position read, a refused submit) - on any of the three
+  routes: the pre-cancel plan, a fill during the cancel, or this follow-up - is reported as a
+  `reprotect:` failure, so the caller keeps retrying, logged at WARNING with its attempt count,
+  and tried again on the next pass, up to 3 attempts before a CRITICAL gives up. A position
+  that reads flat or opposite-sided counts as nothing left to protect (WARNING with the fill
+  quantity). The memory holds at most 500 orders (past that, an
+  ERROR names the one not followed up) and does not survive a restart; after one, the protective-stop maintenance
+  scan's canceled-leg alert is what flags a bare position.
 - That verification is scoped to the symbols the sweep cancelled, and the scope is those
   symbols however many cancels it took to clear them - both legs of one orphaned bracket, or two
   brackets on one symbol, do not widen it, because the daemon runs this sweep every sync tick
