@@ -1477,6 +1477,20 @@ class _RestingLeg(NamedTuple):
     parent: Any
 
 
+class _UnsettledEntryCancel(NamedTuple):
+    """An accepted entry-parent cancel that did not settle inside the bound (#649).
+
+    ``order`` is the pre-cancel listing (it carries the bracket legs the
+    re-protection reads its levels from), ``refs`` the cancel refs that named
+    it - so the follow-up can report them ``executed`` instead of letting a
+    retried sweep read the vanished order as "already gone".
+    """
+
+    symbol: str
+    order: Any
+    refs: frozenset[str]
+
+
 class _LivePosition(NamedTuple):
     """The broker's current position on a symbol.
 
@@ -1864,6 +1878,14 @@ class AlpacaLiveAdapter(BaseLiveAdapter):
         # literal ``0.0`` would read as "just ran" and throttle the first
         # periodic pass forever.
         self._expired_stop_heal_last_run = float("-inf")
+        # Entry-parent cancels the broker accepted but that had not settled
+        # when ``cancel_orders`` returned (still listed, or unreadable). The
+        # parent can still fill partly and then settle ``canceled``, which
+        # cascades onto its bracket legs; the next ``cancel_orders`` on the
+        # symbol reads each one by id again and re-protects such a fill
+        # (#649). In memory only: after a restart the protective-stop
+        # maintenance scan's canceled-leg alert is the backstop.
+        self._unsettled_entry_cancels: dict[str, _UnsettledEntryCancel] = {}
         # A persistent scan failure (for example an order history that
         # outgrows the page budget) would otherwise log an ERROR every tick;
         # the ERROR is throttled to one per heal interval, repeats log at
@@ -6518,16 +6540,20 @@ class AlpacaLiveAdapter(BaseLiveAdapter):
             return ControlOutcome()
         async with self._order_book_lock():
             client = await self._require_trading_client()
+            named, executed = await self._follow_up_unsettled_entry_cancels(
+                client, wanted_symbol, refs
+            )
             orders = await self._list_open_orders(client)
             completed = 0
             unidentified: list[str] = []
             failed: list[str] = []
-            named: set[str] = set()
             cancel_accepted: set[str] = set()
             refs_by_order: dict[str, set[str]] = {}
             listed_by_id: dict[str, Any] = {}
             planned: set[str] = set()
-            executed: set[str] = set()
+            # Accepted cancels proven settled (cancelled, expired or filled);
+            # the rest are followed up on the next call (#649).
+            settled_ids: set[str] = set()
             for order in orders:
                 if _order_symbol(order) != wanted_symbol:
                     continue
@@ -6640,6 +6666,7 @@ class AlpacaLiveAdapter(BaseLiveAdapter):
                         if _order_has_executed_qty(settled) or (
                             settled_status == "filled"
                         ):
+                            settled_ids.add(cleared_id)
                             executed |= refs_by_order.get(cleared_id, set())
                             if (
                                 settled_status in {"canceled", "expired"}
@@ -6656,11 +6683,19 @@ class AlpacaLiveAdapter(BaseLiveAdapter):
                                 )
                             continue
                         if settled_status in {"canceled", "expired"}:
+                            settled_ids.add(cleared_id)
                             continue
                         if settled_status == "pending_cancel":
                             pending_cancel.append(cleared_id)
                         else:
                             failed.append(f"verify:{cleared_id}:{settled_status}")
+            self._remember_unsettled_entry_cancels(
+                wanted_symbol,
+                {
+                    order_id: (listed_by_id[order_id], refs_by_order[order_id])
+                    for order_id in sorted(cancel_accepted - settled_ids - planned)
+                },
+            )
         return ControlOutcome(
             completed=completed,
             unidentified=tuple(unidentified),
@@ -6669,6 +6704,107 @@ class AlpacaLiveAdapter(BaseLiveAdapter):
             unmatched=tuple(sorted(refs - named)),
             executed=tuple(sorted(executed)),
         )
+
+    def _remember_unsettled_entry_cancels(
+        self, symbol: str, unsettled: Mapping[str, tuple[Any, set[str]]]
+    ) -> None:
+        """Remember accepted entry-parent cancels that have not settled (#649).
+
+        Only bracket/OTO parents: their cancel cascades onto the legs that
+        protect a fill, so a partial fill that lands after the settle bound
+        is unprotected. A parent with a pre-cancel re-protection plan is
+        left to that plan's own stuck-parent alert. Each is named at ERROR
+        so an operator can tie a later bare position to it.
+        """
+        for order_id, (order, order_refs) in unsettled.items():
+            if _order_class_text(order) not in _ENTRY_ORDER_CLASSES:
+                continue
+            self._unsettled_entry_cancels[order_id] = _UnsettledEntryCancel(
+                symbol=symbol, order=order, refs=frozenset(order_refs)
+            )
+            logger.error(
+                "Alpaca entry cancel %s on %s did not settle inside the verify "
+                "bound; a fill that lands before it settles loses its bracket "
+                "stop. The next cancel pass on %s re-reads it and re-protects "
+                "such a fill",
+                order_id,
+                symbol,
+                symbol,
+                extra={
+                    "data": {
+                        "account_id": self.account_id,
+                        "symbol": symbol,
+                        "order_id": order_id,
+                    }
+                },
+            )
+
+    async def _follow_up_unsettled_entry_cancels(
+        self, client: Any, symbol: str, refs: set[str]
+    ) -> tuple[set[str], set[str]]:
+        """Settle the remembered entry cancels on ``symbol``; ``(named, executed)``.
+
+        Each remembered parent is read by id. One still working stays
+        remembered. One that settled ``canceled``/``expired`` with executed
+        quantity filled in the race and its legs were cancelled with it: it
+        is re-protected through ``_reprotect_fill_during_cancel`` (which
+        alerts CRITICAL when it cannot be). ``filled`` kept its live bracket
+        legs, and fill-less ``canceled``/``expired`` is a plain retirement.
+        The refs of a settled parent that this call was handed are returned
+        as named - and as executed when it filled - so a retry reports them
+        the way the first call would have, never as "already gone". Any
+        other terminal status (``replaced``, ``rejected``, ``done_for_day``)
+        cannot be followed and is an ERROR; its refs stay unmatched.
+        """
+        named: set[str] = set()
+        executed: set[str] = set()
+        for order_id, pending in list(self._unsettled_entry_cancels.items()):
+            if pending.symbol != symbol:
+                continue
+            try:
+                settled = await asyncio.to_thread(client.get_order_by_id, order_id)
+            except Exception as exc:  # except-kind: money-decision
+                logger.warning(
+                    "Alpaca unsettled entry cancel %s on %s is still "
+                    "unreadable (%s); retried on the next cancel pass",
+                    order_id,
+                    symbol,
+                    exc,
+                )
+                continue
+            status = _order_status(settled)
+            if status not in _TERMINAL_ORDER_STATUSES:
+                continue
+            del self._unsettled_entry_cancels[order_id]
+            order_refs = set(pending.refs & refs)
+            if _order_has_executed_qty(settled) or status == "filled":
+                named |= order_refs
+                executed |= order_refs
+                if status in {"canceled", "expired"}:
+                    await self._reprotect_fill_during_cancel(
+                        client, pending.order, symbol
+                    )
+                continue
+            if status in {"canceled", "expired"}:
+                named |= order_refs
+                continue
+            logger.error(
+                "Alpaca unsettled entry cancel %s on %s settled %s; whether "
+                "its shares are protected cannot be followed up - check the "
+                "position's stop",
+                order_id,
+                symbol,
+                status,
+                extra={
+                    "data": {
+                        "account_id": self.account_id,
+                        "symbol": symbol,
+                        "order_id": order_id,
+                        "status": status,
+                    }
+                },
+            )
+        return named, executed
 
     @staticmethod
     def _partial_entry_filled_qty(order: Any, symbol: str) -> float | None:

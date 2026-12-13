@@ -14038,3 +14038,142 @@ def test_a_simple_order_filling_during_the_cancel_raises_no_reprotect_alert(
         for record in caplog.records
     )
 
+
+
+# ── #649: follow up an entry cancel that did not settle inside the bound ─────
+
+
+class _UnsettledThenFilledCancel(_FakeTradingClient):
+    """The accepted cancel of a bracket parent stays listed (``pending_cancel``)
+    past the settle bound; ``settle(filled)`` then lets it settle ``canceled``
+    with ``filled`` shares and cascade the cancel onto its legs."""
+
+    def cancel_order_by_id(self, order_id: str) -> None:
+        self.cancelled.append(order_id)
+        for order in self.orders:
+            if order.id == order_id:
+                order.status = "pending_cancel"
+
+    def settle(self, filled: float, status: str = "canceled") -> None:
+        for order in list(self.orders):
+            order.status = status
+            order.filled_qty = filled
+            if status == "canceled":
+                for leg in getattr(order, "legs", None) or []:
+                    leg.status = "canceled"
+            self.orders = [o for o in self.orders if o is not order]
+            self.history[order.id] = order
+
+
+def _unsettled_cancel_client(entry_id: str, positions):
+    parent = _pending_bracket_parent(filled=0.0, client_order_id=entry_id)
+    return _UnsettledThenFilledCancel(
+        orders=[parent], positions=positions, faithful_leg_nesting=True
+    )
+
+
+def test_an_unsettled_entry_cancel_that_later_fills_is_reprotected(
+    monkeypatch, caplog
+) -> None:
+    """#649 (a): the cancel is still listed after the bound, so the first call
+    reports it ``pending_cancel`` and names the order at ERROR. The parent then
+    fills 40 and settles ``canceled``, which cascades onto its legs. The
+    sweep's retry follows the remembered cancel up by id: the 40 shares get an
+    OCO and the ref is ``executed``, never an unmatched "already gone"."""
+    import logging
+
+    monkeypatch.setattr(alpaca_module, "_CANCEL_VERIFY_INTERVAL_SECONDS", 0.0)
+    entry_id = str(uuid4())
+    client = _unsettled_cancel_client(entry_id, [])
+    adapter = _adapter(client)
+
+    with caplog.at_level(logging.ERROR):
+        first = asyncio.run(adapter.cancel_orders({entry_id}, symbol="NVDA"))
+    assert first.outstanding, first
+    assert client.submitted == []
+    assert any(
+        record.levelno == logging.ERROR
+        and "did not settle" in record.getMessage()
+        for record in caplog.records
+    ), [record.getMessage() for record in caplog.records]
+
+    client.settle(40.0)
+    client.positions = [_FakePosition("NVDA", 40.0)]
+    second = asyncio.run(adapter.cancel_orders({entry_id}, symbol="NVDA"))
+
+    assert entry_id in second.executed, second
+    assert entry_id not in second.unmatched, second
+    assert len(client.submitted) == 1, client.submitted
+    request = client.submitted[0]
+    assert _class_text(request) == "oco"
+    assert request.qty == pytest.approx(40.0)
+    # Followed up once: a third pass places nothing more.
+    asyncio.run(adapter.cancel_orders({entry_id}, symbol="NVDA"))
+    assert len(client.submitted) == 1, client.submitted
+
+
+@pytest.mark.parametrize("status", ["canceled", "filled"])
+def test_an_unsettled_entry_cancel_settling_without_a_naked_fill_places_nothing(
+    monkeypatch, status
+) -> None:
+    """#649: a remembered cancel that settles ``canceled`` with nothing filled
+    is a plain retirement, and one that ``filled`` outright kept its live
+    bracket legs - neither is re-protected, and neither is followed up again."""
+    monkeypatch.setattr(alpaca_module, "_CANCEL_VERIFY_INTERVAL_SECONDS", 0.0)
+    entry_id = str(uuid4())
+    client = _unsettled_cancel_client(entry_id, [])
+    adapter = _adapter(client)
+    asyncio.run(adapter.cancel_orders({entry_id}, symbol="NVDA"))
+
+    client.settle(0.0 if status == "canceled" else 100.0, status=status)
+    asyncio.run(adapter.cancel_orders({entry_id}, symbol="NVDA"))
+
+    assert client.submitted == []
+    assert adapter._unsettled_entry_cancels == {}
+
+
+def test_an_entry_cancel_whose_verify_read_failed_is_followed_up(
+    monkeypatch,
+) -> None:
+    """#649 (b): the by-id read of a cleared cancel raised, so whether the
+    parent filled in the race is unknown (``verify:`` failure). The retry
+    reads it again and re-protects the shares that did fill."""
+    monkeypatch.setattr(alpaca_module, "_CANCEL_VERIFY_INTERVAL_SECONDS", 0.0)
+    entry_id = str(uuid4())
+    parent = _pending_bracket_parent(filled=0.0, client_order_id=entry_id)
+
+    class _UnreadableOnce(_FakeTradingClient):
+        reads_fail = True
+
+        def cancel_order_by_id(self, order_id: str) -> None:
+            self.cancelled.append(order_id)
+            for order in list(self.orders):
+                if order.id == order_id:
+                    order.status = "canceled"
+                    order.filled_qty = 40.0
+                    for leg in getattr(order, "legs", None) or []:
+                        leg.status = "canceled"
+                    self.orders = [o for o in self.orders if o is not order]
+                    self.history[order.id] = order
+
+        def get_order_by_id(self, order_id: str, request: object = None):
+            if self.reads_fail:
+                raise RuntimeError("503")
+            return super().get_order_by_id(order_id, request)
+
+    client = _UnreadableOnce(
+        orders=[parent],
+        positions=[_FakePosition("NVDA", 40.0)],
+        faithful_leg_nesting=True,
+    )
+    adapter = _adapter(client)
+    first = asyncio.run(adapter.cancel_orders({entry_id}, symbol="NVDA"))
+    assert any(item.startswith("verify:") for item in first.failed), first
+    assert client.submitted == []
+
+    client.reads_fail = False
+    second = asyncio.run(adapter.cancel_orders({entry_id}, symbol="NVDA"))
+
+    assert entry_id in second.executed, second
+    assert len(client.submitted) == 1, client.submitted
+    assert client.submitted[0].qty == pytest.approx(40.0)
