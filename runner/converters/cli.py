@@ -17,7 +17,6 @@ from pathlib import Path
 from runner.converters.lean_converter import convert_lean_result
 from runner.converters.stockkit_converter import convert_stockkit_trades
 
-logging.basicConfig(level=logging.INFO, format="%(levelname)s  %(message)s")
 logger = logging.getLogger(__name__)
 
 CONVERTERS = {
@@ -82,6 +81,7 @@ def cmd_list(args):
 
 
 def main():
+    logging.basicConfig(level=logging.INFO, format="%(levelname)s  %(message)s")
     parser = argparse.ArgumentParser(
         description="Convert backtest results to the universal trade format",
     )

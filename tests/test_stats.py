@@ -1534,12 +1534,12 @@ def test_psr_formula_rejects_non_finite_inputs():
     """NaN skew/kurtosis must yield None, not a published NaN PSR."""
     import math
 
-    from runner.stats import _psr_formula
+    from runner.stats import psr_formula
 
-    assert _psr_formula(0.5, 0.0, 100, math.nan, 3.0) is None
-    assert _psr_formula(0.5, 0.0, 100, 0.0, math.inf) is None
-    assert _psr_formula(math.nan, 0.0, 100, 0.0, 3.0) is None
-    assert _psr_formula(0.5, 0.0, 100, 0.0, 3.0) is not None
+    assert psr_formula(0.5, 0.0, 100, math.nan, 3.0) is None
+    assert psr_formula(0.5, 0.0, 100, 0.0, math.inf) is None
+    assert psr_formula(math.nan, 0.0, 100, 0.0, 3.0) is None
+    assert psr_formula(0.5, 0.0, 100, 0.0, 3.0) is not None
 
 
 def test_psr_formula_rejects_non_finite_inputs_at_entry():
@@ -1551,10 +1551,10 @@ def test_psr_formula_rejects_non_finite_inputs_at_entry():
     """
     import math
 
-    from runner.stats import _psr_formula
+    from runner.stats import psr_formula
 
-    assert _psr_formula(0.0, 0.0, 100, math.inf, math.inf) is None
-    assert _psr_formula(math.inf, 0.0, 100, 0.0, 3.0) is None
+    assert psr_formula(0.0, 0.0, 100, math.inf, math.inf) is None
+    assert psr_formula(math.inf, 0.0, 100, 0.0, 3.0) is None
 
 
 def test_one_sided_p_value_empty_input_is_conservative_one():

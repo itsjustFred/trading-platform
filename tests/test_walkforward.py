@@ -777,6 +777,46 @@ def test_walkforward_marks_short_oos_window_insufficient(tmp_path: Path) -> None
     assert result["summary"]["n_profitable_folds"] == 0
 
 
+class _SparseOosEngineWithPsr(_SparseOosEngine):
+    """Sparse OOS engine whose stats also carry the probabilistic Sharpe ratios."""
+
+    def run(
+        self, config: BacktestConfig, strategy_path: str, progress_callback=None
+    ) -> BacktestResult:
+        result = super().run(config, strategy_path, progress_callback)
+        result.stats = {**result.stats, "psr": 0.97, "deflated_sharpe_ratio": 0.91}
+        return result
+
+
+def test_walkforward_withholds_every_risk_metric_the_optimizer_withholds(
+    tmp_path: Path,
+) -> None:
+    """#133: an undersized OOS fold must not leak PSR/DSR through ``oos_stats``.
+
+    The walk-forward fold and the optimizer's final holdout drop the same
+    risk-adjusted ratios: a PSR measured on five daily observations reads as a
+    measured verdict while it is noise.
+    """
+    result = wf_module.run_walkforward(
+        strategy="strategies/example.py",
+        engine=_SparseOosEngineWithPsr(),
+        symbols=["SPY"],
+        timeframe="1d",
+        start="2020-01-01",
+        end="2021-06-30",
+        train_months=12,
+        test_months=1,
+        step_months=6,
+        output_dir=tmp_path / "walkforward_results",
+    )
+
+    for fold in result["folds"]:
+        assert fold["oos_status"] == "insufficient_oos_bars"
+        assert "psr" not in fold["oos_stats"]
+        assert "deflated_sharpe_ratio" not in fold["oos_stats"]
+        assert "total_trades" in fold["oos_stats"]
+
+
 # ─── #431: per-run rule sets ────────────────────────────────────────────────
 
 _WF_RULES = {"loss_breaker": {"daily_loss_fraction": 0.03}}

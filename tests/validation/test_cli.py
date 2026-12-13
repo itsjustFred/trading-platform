@@ -150,7 +150,7 @@ class TestCliAutoImporterFallback:
             raw_metadata={"parsed_meta": {"initial_capital": 67_890}},
         )
 
-        assert validation_cli._initial_capital(reference) == pytest.approx(12_345.0)
+        assert validation_cli.resolve_initial_capital(reference) == pytest.approx(12_345.0)
 
 
 class TestCliJsonOutput:

@@ -149,8 +149,7 @@ def test_generated_draft_cannot_be_imported_before_approval(tmp_path, monkeypatc
     result = _run_conversion(monkeypatch, tmp_path, strategy_name="Import Gate")
     strategy_file = Path(result["strategy_file"])
 
-    from runner.approval_gate import StrategyNotApprovedError
-    from shared.strategy_registry import load_strategy_module
+    from runner.approval_gate import StrategyNotApprovedError, load_strategy_module
 
     with pytest.raises(StrategyNotApprovedError):
         load_strategy_module(strategy_file, tmp_path / "strategies")

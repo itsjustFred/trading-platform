@@ -620,7 +620,7 @@ def test_published_signal_keys_still_catches_subscript_writes(
 
 def test_load_strategy_module_remains_explicit(tmp_path: Path) -> None:
     """The explicit load entry point still exists for real backtest runs."""
-    from shared.strategy_registry import load_strategy_module
+    from runner.approval_gate import load_strategy_module
 
     strategy_dir = tmp_path / "explicit_strategy"
     strategy_dir.mkdir()

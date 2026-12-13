@@ -190,24 +190,6 @@ def parquet_rows(path: Path) -> int:
     return len(pd.read_parquet(path, columns=["timestamp"]))
 
 
-def symbol_asset_class(canonical_symbol: str) -> str:
-    # Resolve Dukascopy aliases/codes to the pipeline's canonical name so the
-    # store's asset-class table applies; this tool's own legacy spellings
-    # (US500/USTEC/USOIL/UKOIL) are the fallback (#488).
-    from data_tools.dukascopy.convert import canonical_symbol as _dukascopy_name
-    from shared import ohlcv_store
-
-    resolved_name = _dukascopy_name(canonical_symbol) or canonical_symbol
-    resolved = ohlcv_store.default_asset_class("dukascopy", resolved_name)
-    if resolved:
-        return resolved
-    if canonical_symbol in {"US500", "USTEC"}:
-        return "indices"
-    if canonical_symbol in {"USOIL", "UKOIL"}:
-        return "energy"
-    return "forex"
-
-
 def ensure_alias_copy(
     canonical_path: Path,
     requested_symbol: str,
@@ -332,7 +314,7 @@ def download_symbol(
     from data_tools.dukascopy import pipeline as dukascopy_pipeline
 
     pipeline_symbol = _pipeline_symbol(canonical_symbol)
-    asset_class = symbol_asset_class(pipeline_symbol or canonical_symbol)
+    asset_class = dukascopy_pipeline.asset_class_for(pipeline_symbol or canonical_symbol)
     requested_timeframes = sorted(set(timeframes), key=_timeframe_sort_key)
     known_timeframes = [tf for tf in requested_timeframes if tf in SUPPORTED_TIMEFRAMES]
     timeframe_errors: dict[str, str] = {

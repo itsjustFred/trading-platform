@@ -242,25 +242,6 @@ class LiveSignalModel(SQLModel, table=True):
             metadata_json=metadata,
         )
 
-    def to_live_signal(self) -> LiveSignal:
-        return LiveSignal(
-            id=self.id,
-            deployment_id=self.deployment_id,
-            symbol=self.symbol,
-            action=self.action,
-            theoretical_price=self.theoretical_price,
-            timestamp=self.timestamp,
-            metadata={
-                **(self.metadata_json or {}),
-                "source": self.source or "internal",
-                **(
-                    {"discord_message_id": self.discord_message_id}
-                    if self.discord_message_id
-                    else {}
-                ),
-            },
-        )
-
 
 class LiveExecutionModel(SQLModel, table=True):
     __tablename__ = "live_executions"
@@ -467,22 +448,6 @@ class LiveLossBreakerStateModel(SQLModel, table=True):
         default=None, sa_column=Column(JSON, nullable=True)
     )
     updated_at: datetime = Field(default_factory=_utcnow_naive)
-
-    @classmethod
-    def from_record(cls, record: LiveLossBreakerRecord) -> "LiveLossBreakerStateModel":
-        return cls(
-            scope=record.scope,
-            account_id=record.account_id,
-            utc_day=record.utc_day,
-            day_start_equity=record.day_start_equity,
-            peak_equity=record.peak_equity,
-            daily_breached=record.daily_breached,
-            drawdown_breached=record.drawdown_breached,
-            last_equity=record.last_equity,
-            last_observed_at=record.last_observed_at,
-            equity_anchor=record.equity_anchor,
-            breach_detail_json=record.breach_detail,
-        )
 
     def to_record(self) -> LiveLossBreakerRecord:
         return LiveLossBreakerRecord(

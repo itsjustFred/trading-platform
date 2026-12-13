@@ -33,8 +33,8 @@ from data_tools.path_safety import ensure_dataset_path_within
 from shared import venue_calendar
 from shared.constants import DATA_DIR, normalize_timeframe
 from shared.ohlcv_store import DatasetEntry, entry_for_path, list_datasets
+from shared.timestamps import as_utc_timestamp
 
-logging.basicConfig(level=logging.INFO, format="%(levelname)s  %(message)s")
 logger = logging.getLogger(__name__)
 
 # Expected bars per timeframe per trading day (forex ~24h, equities ~7h)
@@ -74,13 +74,6 @@ _EQUITY_LIKE_ASSET_CLASSES = (
     venue_calendar.US_EQUITY_ASSET_CLASSES | venue_calendar.INDEX_ASSET_CLASSES
 )
 _EXPECTED_GAP_CLASSIFICATIONS = frozenset({"overnight", "weekend", "holiday"})
-
-
-def _utc_timestamp(value: object) -> pd.Timestamp:
-    timestamp = pd.Timestamp(value)
-    if timestamp.tzinfo is None:
-        return timestamp.tz_localize("UTC")
-    return timestamp.tz_convert("UTC")
 
 
 class _MalformedSession:
@@ -281,8 +274,8 @@ def _gap_classification(
         session = {"start": session_start, "end": session_end}
     if gap_end <= gap_start:
         return "data"
-    start = _utc_timestamp(gap_start)
-    end = _utc_timestamp(gap_end)
+    start = as_utc_timestamp(gap_start)
+    end = as_utc_timestamp(gap_end)
     intraday = _is_intraday_timeframe(timeframe)
     normalized_timeframe = normalize_timeframe(str(timeframe).strip())
     step_minutes = TIMEFRAME_MINUTES.get(normalized_timeframe)
@@ -557,7 +550,7 @@ def validate_parquet(
 
     ts = ts.dropna()
     observed_session = _observed_session_window(
-        [_utc_timestamp(value) for value in ts.tolist()], timeframe
+        [as_utc_timestamp(value) for value in ts.tolist()], timeframe
     )
     if len(ts) > 0:
         result.date_range_start = str(ts.iloc[0])
@@ -782,6 +775,7 @@ def _report_path(raw: str, data_dir: Path) -> Path:
 
 
 def main() -> int:
+    logging.basicConfig(level=logging.INFO, format="%(levelname)s  %(message)s")
     import argparse
 
     parser = argparse.ArgumentParser(description="Validate OHLCV data quality")

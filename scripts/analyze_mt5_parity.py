@@ -58,6 +58,7 @@ from scripts.regenerate_mt5_parity_artifacts import (
     opposite_side_series,
 )
 from shared.broker_clock import BrokerClock, resolve_broker_clock
+from shared.timestamps import as_utc_timestamp
 from strategies.intraday_volatility_breakout.intraday_volatility_breakout import generate_signals
 from validation.importers.mt5_html import MT5HTMLImporter
 from validation.reference import resolve_initial_capital
@@ -116,13 +117,6 @@ def _load_reference(label: str, path: Path) -> Any:
 
 def _load_platform(path: Path) -> dict[str, Any]:
     return json.loads(path.read_text(encoding="utf-8"))
-
-
-def _utc_timestamp(value: Any) -> pd.Timestamp:
-    ts = pd.Timestamp(value)
-    if ts.tzinfo is None:
-        return ts.tz_localize("UTC")
-    return ts.tz_convert("UTC")
 
 
 def _trade_exit(trade: Any) -> Any | None:
@@ -189,13 +183,13 @@ def _split_by_entry_and_direction(
 ) -> tuple[list[tuple[Any, dict[str, Any]]], list[Any], list[dict[str, Any]]]:
     platform_by_key: dict[tuple[pd.Timestamp, str], deque[dict[str, Any]]] = defaultdict(deque)
     for trade in platform_trades:
-        key = (_utc_timestamp(trade["entry_time"]), str(trade.get("direction", "")).upper())
+        key = (as_utc_timestamp(trade["entry_time"]), str(trade.get("direction", "")).upper())
         platform_by_key[key].append(trade)
 
     matched: list[tuple[Any, dict[str, Any]]] = []
     unmatched_reference: list[Any] = []
     for trade in reference_trades:
-        key = (_utc_timestamp(trade.entry_time), str(trade.direction).upper())
+        key = (as_utc_timestamp(trade.entry_time), str(trade.direction).upper())
         if platform_by_key[key]:
             matched.append((trade, platform_by_key[key].popleft()))
         else:
@@ -205,8 +199,8 @@ def _split_by_entry_and_direction(
 
 
 def _timestamp_only_overlap_count(reference_trades: list[Any], platform_trades: list[dict[str, Any]]) -> int:
-    reference_counts = Counter(_utc_timestamp(trade.entry_time) for trade in reference_trades)
-    platform_counts = Counter(_utc_timestamp(trade["entry_time"]) for trade in platform_trades)
+    reference_counts = Counter(as_utc_timestamp(trade.entry_time) for trade in reference_trades)
+    platform_counts = Counter(as_utc_timestamp(trade["entry_time"]) for trade in platform_trades)
     return sum(min(count, platform_counts.get(timestamp, 0)) for timestamp, count in reference_counts.items())
 
 
@@ -223,8 +217,8 @@ def _direction_counts(trades: list[Any]) -> dict[str, int]:
 
 def _entry_timestamp(trade: Any) -> pd.Timestamp:
     if isinstance(trade, dict):
-        return _utc_timestamp(trade["entry_time"])
-    return _utc_timestamp(trade.entry_time)
+        return as_utc_timestamp(trade["entry_time"])
+    return as_utc_timestamp(trade.entry_time)
 
 
 def _server_time(timestamp: pd.Timestamp, clock: BrokerClock) -> pd.Timestamp:
@@ -312,7 +306,7 @@ def _trade_return_frame(reference: Any) -> pd.DataFrame:
         equity += pnl
         rows.append(
             {
-                "time": _utc_timestamp(exit_time),
+                "time": as_utc_timestamp(exit_time),
                 "pnl": pnl,
                 "equity_before": before,
                 "equity_after": equity,
@@ -404,8 +398,8 @@ def _local_stop_touch_counts(
         if mt5_stop is None or platform_stop is None or reference_exit_time is None:
             continue
 
-        start = timestamps.searchsorted(_utc_timestamp(platform_trade["entry_time"]), side="right")
-        end = timestamps.searchsorted(_utc_timestamp(reference_exit_time), side="right")
+        start = timestamps.searchsorted(as_utc_timestamp(platform_trade["entry_time"]), side="right")
+        end = timestamps.searchsorted(as_utc_timestamp(reference_exit_time), side="right")
         if end <= start:
             continue
 
@@ -606,8 +600,8 @@ def matched_stop_path(args: argparse.Namespace) -> None:
                 if reference_exit_time and platform_exit_time:
                     exit_time_diffs.append(
                         (
-                            _utc_timestamp(platform_exit_time)
-                            - _utc_timestamp(reference_exit_time)
+                            as_utc_timestamp(platform_exit_time)
+                            - as_utc_timestamp(reference_exit_time)
                         ).total_seconds()
                     )
 

@@ -51,7 +51,6 @@ def test_validation_stats_helpers_tolerate_trade_without_exits() -> None:
         _trade(2, "2024-01-05T10:00:00Z", "2024-01-06T10:00:00Z"),
         _trade(3, "2024-02-01T10:00:00Z", None),
     ]
-    assert calculator._trade_span_years(trades) is not None
     series = calculator._daily_net_series(trades)
     assert series is not None
     # Only the two closed trades book PnL; the open one adds nothing.

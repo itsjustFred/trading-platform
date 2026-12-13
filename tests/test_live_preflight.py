@@ -5,8 +5,8 @@ from textwrap import dedent
 
 import pytest
 
-from live_runner.accounts_env import parse_bool_env
 from live_runner.preflight import _resolve_ctrader_credentials, run_live_preflight
+from shared.booleans import parse_bool_env
 
 _CTRADER_CREDENTIALS = {
     "CTRADER_APP_ID": "app",

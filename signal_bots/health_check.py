@@ -21,8 +21,6 @@ from signal_bots.registry import (
     get_signal_processor_config_path,
 )
 
-_BOT_CONFIG_FILE = "config.yaml"
-
 
 def _probe_market_data(rows: int = 80) -> pd.DataFrame:
     timestamps = pd.date_range("2026-01-01T00:00:00Z", periods=rows, freq="5min", tz="UTC")

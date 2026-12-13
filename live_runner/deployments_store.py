@@ -4,18 +4,12 @@ Split out of ``shared/database.py`` by owner (S01).
 """
 from __future__ import annotations
 
-from collections.abc import (
-    Mapping,
-)
 from dataclasses import (
     dataclass,
 )
 from datetime import (
     datetime,
     timedelta,
-)
-from typing import (
-    Any,
 )
 
 from sqlalchemy import (
@@ -30,6 +24,7 @@ from sqlmodel import (
     select,
 )
 
+from live_runner.deployment_validation import validate_deployment
 from shared.constants import (
     normalize_symbols,
 )
@@ -52,9 +47,6 @@ from shared.deployment_source import (
 from shared.logging import get_logger
 from shared.models import (
     LiveDeploymentConfig,
-)
-from shared.trailing import (
-    validate_live_deployment_trailing_mode,
 )
 
 logger = get_logger("database")
@@ -87,14 +79,6 @@ ENTRIES_HALT_SETTINGS_KEY = "broker_reconciliation_entries_halted"
 
 ENTRIES_HALT_ACTOR = "broker_reconciliation"
 
-
-
-
-
-
-def _deployment_trailing_timeframe(deployment: Any) -> str:
-    """The timeframe a deployment signals on (signal_config override, else its own)."""
-    return deployment.signal_timeframe
 
 
 
@@ -165,129 +149,29 @@ def _stockkit_route_env() -> dict[str, str]:
 
 
 
-def _validate_deployment_settings_rules(
-    deployment: LiveDeploymentConfig,
-    *,
-    account_id: str | None = None,
-    env_values: Mapping[str, str] | None = None,
-) -> None:
-    """The deployment-validity rules that need no account row.
+def _validated_write_status(deployment: LiveDeploymentConfig) -> str:
+    """The status a deployment write persists, refused unless it is a known one.
 
-    G05: create and account re-point run these before the account lookup,
-    exactly where create has always run them - a malformed settings value is
-    refused before an unknown account is even looked up.
-
-    ``account_id`` overrides which account's env-scoped limits apply: on a
-    re-point the deployment still carries its source ``account_id`` until the
-    write lands, but the breaker limits that will govern it are the target's.
-    ``env_values`` is the caller's accounts-env view so the loss-breaker
-    lookup does not re-read the file the route check already loaded.
+    Defensive only: ``LiveDeploymentConfig.status`` is a ``Literal`` the model
+    already enforces, so this cannot fire for a model-validated row. It stays at
+    the write boundary - the last check before a status is persisted (G05
+    review N1).
     """
-    from live_runner.broker_reconciliation import validate_broker_reconciliation_settings
-    from live_runner.loss_breaker import deployment_loss_breaker_limits
-    from live_runner.pre_submit_caps import validate_pre_submit_cap_settings
-    from risk.live import (
-        deployment_position_limits,
-        entry_gate_settings,
-        warn_when_deployment_cap_resolves_to_the_account_cap,
-    )
-
-    # Entry-gate settings (#125) are refused at creation, not first at
-    # dispatch: a value such as max_entry_deviation_sl_fraction=25 would
-    # otherwise sit in the database until the first signal is rejected.
-    entry_gate_settings(deployment.settings)
-    # Same for the position caps (#422): a malformed max_positions or
-    # max_deployment_positions must not sit in the database until the first
-    # entry is refused by it.
-    deployment_position_limits(deployment.settings)
-    warn_when_deployment_cap_resolves_to_the_account_cap(deployment.settings)
-    # Same for the broker-reconciliation settings (#303): a typo'd boolean
-    # or out-of-range interval is refused here, not silently defaulted later.
-    validate_broker_reconciliation_settings(deployment.settings)
-    # Same for the pre-submit hard caps (#302): a malformed cap must not sit
-    # in the database until the first order is refused by it.
-    validate_pre_submit_cap_settings(deployment.settings)
-    # Loss breaker settings (#301) get the same treatment: a malformed
-    # threshold would otherwise refuse every entry at dispatch.
-    deployment_loss_breaker_limits(
-        deployment, env_values=env_values, account_id=account_id
-    )
-
-
-
-
-
-def _validate_deployment_write_rules(
-    deployment: LiveDeploymentConfig,
-    account: LiveAccountModel,
-    route_env: Mapping[str, str],
-) -> None:
-    """The deployment-validity rules that need the account row.
-
-    G05: create and account re-point run this after
-    :func:`_validate_deployment_settings_rules`, in the same order, so a
-    deployment that one write path accepts the other cannot refuse for.
-    ``live_runner.deployment_validation.validate_deployment`` composes the
-    same rule functions for the non-DB entry points (YAML load, daemon load,
-    the viewer endpoints); this layer cannot import it (``shared`` must not
-    depend on ``live_runner``), so the rule *functions* are the shared
-    vocabulary and these two helpers are their DB-write composition.
-    """
-    from live_runner.stockkit_routing import validate_stockkit_deployment_route
-
-    # Validate routing against the account's broker-reported identity, not
-    # the local account id, which is a different identifier space. The
-    # accounts-env is supplied so route resolution follows the configured
-    # account labels rather than a hardcoded table.
-    validate_stockkit_deployment_route(
-        deployment,
-        account_broker_login=account.broker_login or account.ctid or "",
-        accounts_env_values=route_env,
-    )
-    # #150/#167 fail closed: live trailing support is per broker, and this
-    # is where the deployment's broker is first known. Both the mode the
-    # deployment sets explicitly and the one its signal processor emits by
-    # default are checked (the bot's own config is where #150's defect came
-    # from), so a deployment that could never run its trail is refused here
-    # instead of signal by signal.
-    validate_live_deployment_trailing_mode(
-        deployment,
-        context=f"live deployment '{deployment.strategy_name}'",
-        broker=account.broker,
-        timeframe=_deployment_trailing_timeframe(deployment),
-    )
-    # Defensive only: ``LiveDeploymentConfig.status`` is a ``Literal`` the
-    # model already enforces, so this cannot fire for a model-validated row.
-    # It stays as the single copy at the write boundary - the last check
-    # before a status is persisted (G05 review N1).
     deployment_status = str(deployment.status or "ACTIVE").upper()
     if deployment_status not in {"ACTIVE", "PAUSED", "STOPPED"}:
         raise ValueError(f"Invalid deployment status '{deployment.status}'")
-    if not normalize_symbols(deployment.symbols):
-        raise ValueError(
-            f"Live deployment '{deployment.strategy_name}' has no symbols configured"
-        )
-    if not str(deployment.timeframe or "").strip():
-        raise ValueError(
-            f"Live deployment '{deployment.strategy_name}' has no timeframe configured"
-        )
-
-
-
+    return deployment_status
 
 
 def create_live_deployment(deployment: LiveDeploymentConfig) -> LiveDeploymentConfig:
-    # One accounts-env read feeds both rule layers: the loss-breaker env
-    # lookup and the StockKit route resolution see the same values.
+    # One accounts-env read feeds every rule: the loss-breaker env lookup and
+    # the StockKit route resolution see the same values.
     route_env = _stockkit_route_env()
-    _validate_deployment_settings_rules(deployment, env_values=route_env)
     init_db()
     with get_session() as session:
         account = session.get(LiveAccountModel, deployment.account_id)
-        if account is None:
-            raise ValueError(f"Unknown live account '{deployment.account_id}'")
-        _validate_deployment_write_rules(deployment, account, route_env)
-        deployment_status = str(deployment.status or "ACTIVE").upper()
+        validate_deployment(deployment, account, accounts_env_values=route_env)
+        deployment_status = _validated_write_status(deployment)
         signal_source_type, signal_source = _resolve_deployment_signal_source(deployment)
         signal_source_id = str(deployment.signal_source_id or "").strip()
         symbol_filter = normalize_symbols(deployment.symbol_filter)
@@ -684,14 +568,10 @@ def update_live_deployment_account(
             # only the trailing check ran here, so a deployment that create
             # would refuse could still be moved onto another account.
             re_pointed = record.to_live_deployment()
-            route_env = _stockkit_route_env()
-            # ``re_pointed.account_id`` is still the source account until the
-            # write below lands, so the account-scoped env limits are resolved
-            # against the target explicitly.
-            _validate_deployment_settings_rules(
-                re_pointed, account_id=normalized_account, env_values=route_env
+            validate_deployment(
+                re_pointed, account, accounts_env_values=_stockkit_route_env()
             )
-            _validate_deployment_write_rules(re_pointed, account, route_env)
+            _validated_write_status(re_pointed)
 
             current_status = str(record.status or "").strip().upper()
             if current_status == "ACTIVE":
