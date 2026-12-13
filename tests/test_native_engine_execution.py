@@ -2235,3 +2235,65 @@ def test_parked_signal_exit_on_unpriced_bar_fails_closed(direction):
 
     with pytest.raises(ValueError, match="not finite"):
         _fallback_engine(0.01).run(frame, strategy)
+
+
+@pytest.mark.parametrize("direction", ["LONG", "SHORT"])
+@pytest.mark.parametrize("last_bar", ["close_nan", "all_nan"])
+def test_end_of_data_close_on_unpriced_last_bar_fails_closed(direction, last_bar):
+    # #647: the forced end-of-data close of a still-open position read the
+    # last bar's NaN close and booked price=NaN / pnl=NaN. It is refused like
+    # the reference does (tests/test_differential_reference_strategies.py::
+    # test_reference_refuses_to_mark_an_open_position_on_an_unpriced_last_bar).
+    nan = float("nan")
+    frame = pd.DataFrame(
+        {
+            "timestamp": pd.to_datetime(
+                ["2024-01-01 00:00", "2024-01-01 00:01", "2024-01-01 00:02"],
+                utc=True,
+            ),
+            "open": [100.0, 100.0, nan if last_bar == "all_nan" else 100.0],
+            "high": [100.5, 100.5, nan if last_bar == "all_nan" else 100.5],
+            "low": [99.5, 99.5, nan if last_bar == "all_nan" else 99.5],
+            "close": [100.0, 100.0, nan],
+        }
+    )
+
+    def strategy(df, params):
+        entries = pd.Series([True, False, False], index=df.index)
+        exits = pd.Series([False, False, False], index=df.index)
+        side = pd.Series([direction, None, None], index=df.index, dtype=object)
+        return entries, exits, {"direction": side}, []
+
+    with pytest.raises(ValueError, match=r"end_of_data.*not finite and > 0"):
+        _fallback_engine(0.01).run(frame, strategy)
+
+
+def test_parked_signal_exit_on_a_zero_print_open_fails_closed():
+    # #647: the guard's "> 0" half - a zero-print (halted / delisted) open is
+    # finite but no fill price either.
+    frame = pd.DataFrame(
+        {
+            "timestamp": pd.to_datetime(
+                [
+                    "2024-01-01 00:00",
+                    "2024-01-01 00:01",
+                    "2024-01-01 00:02",
+                    "2024-01-01 00:03",
+                ],
+                utc=True,
+            ),
+            "open": [100.0, 100.0, 0.0, 100.0],
+            "high": [100.5, 100.5, 100.5, 100.5],
+            "low": [99.5, 99.5, 0.0, 99.5],
+            "close": [100.0, 100.0, 100.0, 100.0],
+        }
+    )
+
+    def strategy(df, params):
+        entries = pd.Series([True, False, False, False], index=df.index)
+        exits = pd.Series([False, True, False, False], index=df.index)
+        side = pd.Series(["LONG", None, None, None], index=df.index, dtype=object)
+        return entries, exits, {"direction": side}, []
+
+    with pytest.raises(ValueError, match=r"fill price 0\.0 is not finite and > 0"):
+        _fallback_engine(0.01).run(frame, strategy)

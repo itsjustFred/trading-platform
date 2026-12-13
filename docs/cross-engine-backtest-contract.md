@@ -84,10 +84,12 @@ parent Cleanup 16 record.
 ### Unpriced fill bars (native)
 
 A NaN OHLC cell is the missing-bar convention (`runner/engines/_shared.py::bar_price`):
-comparisons against it stay False, so no stop, target or pending level
-triggers on an unpriced bar. A fill that would *price* on such a bar is
-refused with a `ValueError` naming the bar, instead of booking a NaN entry
-or exit:
+comparisons against it stay False, so a level checked against that cell does
+not trigger. That is per cell and per side: on a two-sided frame a level the
+order trades on the ask is checked against the `ask_*` columns, so a NaN bid
+cell does not suppress it while the ask is priced. A fill price that comes out
+non-finite or not > 0 - an all-NaN bar, or a zero print - is refused with a
+`ValueError` naming the bar, instead of booking a NaN entry or exit:
 
 - an entry fill (`runner/engine_pkg/trading_engine.py::TradeEngine._fill_pending_orders`);
 - any exit leg (`runner/engine_pkg/trading_engine.py::TradeEngine._close_partial`,
