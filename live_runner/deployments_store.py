@@ -16,9 +16,11 @@ from datetime import (
 )
 from typing import (
     Any,
+    cast,
 )
 
 from sqlalchemy import (
+    CursorResult,
     delete,
     func,
     text,
@@ -27,6 +29,7 @@ from sqlalchemy.exc import (
     IntegrityError,
 )
 from sqlmodel import (
+    col,
     select,
 )
 
@@ -105,8 +108,8 @@ def list_live_deployments() -> list[LiveDeploymentConfig]:
     with get_session() as session:
         rows = session.exec(
             select(LiveDeploymentModel).order_by(
-                LiveDeploymentModel.created_at.desc(),
-                LiveDeploymentModel.id.desc(),
+                col(LiveDeploymentModel.created_at).desc(),
+                col(LiveDeploymentModel.id).desc(),
             )
         ).all()
     return [row.to_live_deployment() for row in rows]
@@ -444,7 +447,7 @@ def claim_live_deployment_submission(
     with get_session() as session:
         session.exec(
             delete(LiveDeploymentSubmissionClaimModel).where(
-                (LiveDeploymentSubmissionClaimModel.deployment_id == normalized_id)
+                (col(LiveDeploymentSubmissionClaimModel.deployment_id) == normalized_id)
                 & (LiveDeploymentSubmissionClaimModel.expires_at <= now)
             )
         )
@@ -467,7 +470,7 @@ def claim_live_deployment_submission(
                 },
             )
             session.commit()
-            return int(result.rowcount or 0) == 1
+            return int(cast(CursorResult[Any], result).rowcount or 0) == 1
         except IntegrityError:
             # The UNIQUE(deployment_id) lease is held: another dispatcher is
             # already submitting for this deployment. Refusing is the point.
@@ -514,7 +517,7 @@ def renew_live_deployment_submission(
             {"expires_at": expires_at, "token": normalized_token},
         )
         session.commit()
-        return int(result.rowcount or 0) == 1
+        return int(cast(CursorResult[Any], result).rowcount or 0) == 1
 
 
 
@@ -534,11 +537,11 @@ def release_live_deployment_submission(token: str) -> bool:
     with get_session() as session:
         result = session.exec(
             delete(LiveDeploymentSubmissionClaimModel).where(
-                LiveDeploymentSubmissionClaimModel.token == normalized_token
+                col(LiveDeploymentSubmissionClaimModel.token) == normalized_token
             )
         )
         session.commit()
-        return int(result.rowcount or 0) > 0
+        return int(cast(CursorResult[Any], result).rowcount or 0) > 0
 
 
 
@@ -733,7 +736,7 @@ def update_live_deployment_account(
                 session.exec(
                     delete(LiveDeploymentSubmissionClaimModel).where(
                         (
-                            LiveDeploymentSubmissionClaimModel.deployment_id
+                            col(LiveDeploymentSubmissionClaimModel.deployment_id)
                             == normalized_deployment
                         )
                         & (LiveDeploymentSubmissionClaimModel.expires_at <= now)
@@ -779,7 +782,7 @@ def delete_live_deployment(deployment_id: str) -> bool:
                 return False
             signal_count = int(
                 session.exec(
-                    select(func.count(LiveSignalModel.id)).where(
+                    select(func.count(col(LiveSignalModel.id))).where(
                         LiveSignalModel.deployment_id == normalized_id
                     )
                 ).one()
@@ -787,10 +790,10 @@ def delete_live_deployment(deployment_id: str) -> bool:
             )
             execution_count = int(
                 session.exec(
-                    select(func.count(LiveExecutionModel.id))
+                    select(func.count(col(LiveExecutionModel.id)))
                     .join(
                         LiveSignalModel,
-                        LiveExecutionModel.signal_id == LiveSignalModel.id,
+                        col(LiveExecutionModel.signal_id) == col(LiveSignalModel.id),
                     )
                     .where(LiveSignalModel.deployment_id == normalized_id)
                 ).one()
@@ -827,7 +830,10 @@ def list_live_deployments_for_account(account_id: str) -> list[LiveDeploymentCon
         rows = session.exec(
             select(LiveDeploymentModel)
             .where(LiveDeploymentModel.account_id == account_id)
-            .order_by(LiveDeploymentModel.created_at.desc(), LiveDeploymentModel.id.desc())
+            .order_by(
+                col(LiveDeploymentModel.created_at).desc(),
+                col(LiveDeploymentModel.id).desc(),
+            )
         ).all()
     return [row.to_live_deployment() for row in rows]
 
