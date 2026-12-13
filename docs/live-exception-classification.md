@@ -11,6 +11,8 @@ Every `except Exception`, bare `except`, and `except BaseException` in `live_run
 
 `tests/test_except_kind_gate.py` fails when a broad handler in a gated package lacks a valid marker, and a `propagate` marker whose handler never raises or hands the exception to the caller also fails.
 
+`with contextlib.suppress(Exception):` (or `BaseException`, a bare `suppress`, or a tuple containing either) swallows exactly like a broad `except`, so it carries the same marker on its `with` line (#466). It can never be `propagate`, since a suppress never re-raises. The existing uses are all `loop-survival`: telemetry sends after the failure was already logged, teardown, and exit-path flushes that must still reach `os._exit`.
+
 Handlers in files owned by open PRs #192, #271, #272, #274, #277, #313, #316, and #323 are classified here but intentionally left unchanged; the `Current behavior` column marks them `no — after PR #N` (#274, #277).
 
 | Ref | Kind | Current behavior |

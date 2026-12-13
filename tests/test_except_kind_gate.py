@@ -56,6 +56,37 @@ def _broad_handlers(path: Path) -> list[ast.ExceptHandler]:
     ]
 
 
+def _is_broad_suppress(item: ast.withitem) -> bool:
+    """``contextlib.suppress(...)`` / ``suppress(...)`` with a broad argument (#466)."""
+    call = item.context_expr
+    if not isinstance(call, ast.Call):
+        return False
+    func = call.func
+    name = func.attr if isinstance(func, ast.Attribute) else getattr(func, "id", None)
+    if name != "suppress":
+        return False
+    return any(
+        (isinstance(arg, ast.Name) and arg.id in {"Exception", "BaseException"})
+        or (isinstance(arg, ast.Attribute) and arg.attr in {"Exception", "BaseException"})
+        for arg in call.args
+    )
+
+
+def _broad_suppresses(path: Path) -> list[ast.With | ast.AsyncWith]:
+    """``with`` statements that swallow broadly through ``contextlib.suppress``.
+
+    They swallow exactly like a broad ``except`` and carry the same marker on
+    the ``with`` line - but never ``propagate``: a suppress cannot re-raise.
+    """
+    tree = ast.parse(path.read_text(encoding="utf-8"))
+    return [
+        node
+        for node in ast.walk(tree)
+        if isinstance(node, (ast.With, ast.AsyncWith))
+        and any(_is_broad_suppress(item) for item in node.items)
+    ]
+
+
 def _name_is_loaded(node: ast.AST, name: str) -> bool:
     return any(
         isinstance(inner, ast.Name) and inner.id == name and isinstance(inner.ctx, ast.Load)
@@ -139,7 +170,8 @@ def _violations(root: Path, valid_kinds: set[str] | None = None) -> tuple[
     for path in sorted(root.rglob("*.py")):
         lines = path.read_text(encoding="utf-8").splitlines()
         handlers = _broad_handlers(path)
-        handler_lines = {node.lineno for node in handlers}
+        suppresses = _broad_suppresses(path)
+        handler_lines = {node.lineno for node in (*handlers, *suppresses)}
 
         for node in handlers:
             line = lines[node.lineno - 1]
@@ -153,6 +185,18 @@ def _violations(root: Path, valid_kinds: set[str] | None = None) -> tuple[
                 invalid.append(f"{rel} ({kind})")
             elif kind == "propagate" and not _handler_propagates(node):
                 invalid.append(f"{rel} (propagate but body never raises or uses the exception)")
+
+        for node in suppresses:
+            match = MARKER_RE.search(lines[node.lineno - 1])
+            rel = f"{path.relative_to(root)}:{node.lineno}"
+            if match is None:
+                missing.append(rel)
+                continue
+            kind = match.group(1)
+            if kind not in valid_kinds:
+                invalid.append(f"{rel} ({kind})")
+            elif kind == "propagate":
+                invalid.append(f"{rel} (propagate on a suppress, which never re-raises)")
 
         for lineno, line in enumerate(lines, start=1):
             if "except-kind:" in line and lineno not in handler_lines:
@@ -306,3 +350,33 @@ def test_gate_flags_invalid_kind_and_stray_marker(tmp_path: Path) -> None:
     assert missing == []
     assert invalid == ["runner/bad.py:4 (vibes)"]
     assert stray == ["runner/bad.py:6"]
+
+
+def test_gate_flags_a_broad_contextlib_suppress(tmp_path: Path) -> None:
+    """#466: ``with contextlib.suppress(Exception):`` swallows exactly like a
+    broad ``except``, so it needs the same marker on its ``with`` line - in any
+    spelling (``contextlib.suppress``, a bare ``suppress``, a tuple argument,
+    ``BaseException``). A narrow suppress stays out of scope, and
+    ``propagate`` is a lie on a suppress, which never re-raises."""
+    pkg = tmp_path / "runner"
+    pkg.mkdir()
+    (pkg / "bad.py").write_text(
+        "import contextlib\n"
+        "from contextlib import suppress\n"
+        "def f():\n"
+        "    with contextlib.suppress(Exception):\n"
+        "        risky()\n"
+        "    with suppress(ValueError, BaseException):\n"
+        "        risky()\n"
+        "    with contextlib.suppress(KeyError):\n"
+        "        risky()\n"
+        "    with contextlib.suppress(Exception):  # except-kind: loop-survival - flush\n"
+        "        risky()\n"
+        "    with contextlib.suppress(Exception):  # except-kind: propagate - no\n"
+        "        risky()\n",
+        encoding="utf-8",
+    )
+    missing, invalid, stray = _violations(tmp_path)
+    assert missing == ["runner/bad.py:4", "runner/bad.py:6"]
+    assert invalid == ["runner/bad.py:12 (propagate on a suppress, which never re-raises)"]
+    assert stray == []
