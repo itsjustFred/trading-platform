@@ -507,18 +507,21 @@ supplied from outside, so it documents the run rather than gating it.
 block (`{"job_spec": n, "legacy": m, "fallback_reasons": {reason: count}}`,
 on the optimizer result and the walk-forward report) and logged once per
 reason at WARNING; a fallback caused by a routing or builder bug logs at
-ERROR with its traceback every time it happens. Reasons (`runner/job_trials.py`):
+ERROR with its traceback every time it happens. A window whose legacy build
+the builder then refuses is counted before the refusal propagates to the
+caller with its `__cause__` intact, and both the routing error that sent it
+there and the builder's refusal are logged. Reasons (`runner/job_trials.py`):
 
 | reason | when |
 | --- | --- |
 | `routing_disabled` | `ROUTING_ENABLED` is off (differential tests, escape hatch) |
 | `engine_not_expressible` | anything but the native adapter |
 | `symbols_not_single` | a multi-symbol window (a spec expands to one-symbol jobs; the shared-account `symbols_mode: together` form is #608) |
-| `engine_knob_not_in_spec` | `allow_fallback_stop` off, `reject_missing_stop`, `require_explicit_column_roles`, `fixed_risk_*`, or a `data_source` the spec has no field for |
+| `engine_knob_not_in_spec` | a knob the spec cannot express: a caller-chosen `data_source` (the spec pins the source itself) or a `signal_exit_fill` outside the spec's two values. `allow_fallback_stop`, `reject_missing_stop`, `require_explicit_column_roles` and `fixed_risk_*` are carried in the window spec payload (`runner/job_trials.py::_route`), not gated |
 | `strategy_unresolvable` | the strategy file is not a registered strategy under `strategies/` (or its slug resolves to another file) |
 | `data_shape` | no dataset, datasets under several sources, the pinned source selecting a different file than the unfiltered lookup (base or intrabar timeframe), or a single-price frame (`fills: bid_ask` cannot be honoured) |
 | `store_fault` | a store/manifest/frame read raised (`OSError`/`ValueError`); the legacy path reports its own error. Any other exception type is a routing bug: still marked, but logged at ERROR with its traceback |
-| `spec_invalid` | the assembled spec failed validation (e.g. a naive or non-UTC window bound). A valid spec the shared builder then refuses is a builder bug: logged at ERROR with its traceback |
+| `spec_invalid` | the assembled spec failed validation (e.g. a naive or non-UTC window bound, a `modeling_resolution` the spec refuses). A valid spec the shared builder then refuses, or an engine-config build the spec's own request fails, is a routing bug: the window keeps the legacy build and the error is logged at ERROR with its traceback |
 | `request_not_canonical` | the spec cannot reproduce the request's own spelling of a carried field (`eurusd` symbol, a `...Z` window bound, a `strategy_name` that is not the registry slug), or drops one — `runner/job_trials.py::_not_echoed` compares every `EngineRunRequest` field the spec carries, so the routed config can never differ from the legacy one by spelling or by a dropped field |
 
 `tests/test_job_spec_window_routing.py::test_every_engine_run_request_field_is_carried_or_falls_back`
