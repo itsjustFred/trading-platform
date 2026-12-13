@@ -215,7 +215,7 @@ def validate_live_deployment_trailing_mode(
         processor_config = {}
     try:
         processor = get_signal_processor(processor_name, dict(processor_config))
-    except Exception as exc:
+    except Exception as exc:  # except-kind: propagate - re-raised as the ValueError below
         # An unregistered id or a bot config that no longer loads is a client
         # error (the API answers 400 with this detail), not a 500; at the
         # daemon's load path it is a configuration error that must not cost the
