@@ -317,6 +317,16 @@ clean-up.
   could survive a stop). Cancelling one leg cancels the other at the broker, so the second cancel
   of a pair is refused for an order the broker has already removed - that is the OCO, not a
   dropped cancel.
+- A flatten whose close is refused restores the stop it cancelled. A stop the flatten itself just
+  cancelled can still be listed while that cancel settles; it is not counted as protection (#621):
+  the reason ends in `NO-STOP-RESTORED` and no second stop is placed beside it. The adapter keeps
+  the removed stop's price and ids, and every later abandoned flatten of the symbol retries the
+  restore until it succeeds or the position is closed or flat
+  (`live_runner/alpaca_adapter.py::AlpacaLiveAdapter._abandon_flatten`). This memory is
+  in-process: after a daemon restart a still-open position whose stop was cancelled is not
+  restored automatically - check `NO-STOP-RESTORED` in the logs before restarting. The entry-cancel sweep
+  (`live_runner/alpaca_adapter.py::AlpacaLiveAdapter.cancel_open_orders`) re-reads an accepted
+  cancel still listed as `new` inside the same settle window before it reports it as failed (#622).
 - The `status=all` listing is newest-500-rows at a time, and a mature account fills that page
   with terminal orders, so a full page pages back through the history (bounded at 20 pages)
   instead of failing: an account trading one bracket a day reaches 500 orders within two
@@ -1774,6 +1784,13 @@ ERROR with `data.alert = "loss_breaker_pnl_unmeasurable"` and a `reason`:
   re-derive the fill's price through the normal reconciliation path (the same
   one that writes `actual_price_observed`), or correct the ledger row by hand
   only with an audit entry. Until then the scope stays refused.
+- `corrupt_commission` — a fill's stored commission is not NULL and not a
+  finite non-negative number (negative, infinite or text). The write guard
+  refuses such values, so the row is corrupt (a legacy row or a manual write).
+  The alert names the deployment, symbol and `corrupt_commission_count`.
+  Repair: correct the row's `commission` by hand with an audit entry, or set
+  it to NULL (fee unknown) so the normal commission back-fill can price it.
+  Until then the scope stays refused (#676).
 - `ledger_reconciliation` — an unresolved `ledger_reconciliation_required`
   audit row exists for the account (#277/#330 merge-order dependency: the
   ledger may be missing broker-side closes). The alert's

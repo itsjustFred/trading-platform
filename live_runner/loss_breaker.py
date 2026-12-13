@@ -740,8 +740,8 @@ def _alert_pnl_unmeasurable(
     The deployment breaker is enabled by default, so an unmeasurable P&L
     refuses every deployment-scoped entry on the account - a silent,
     indefinite stop without this alert. ``reason`` distinguishes the cause
-    (``ledger_reconciliation``, ``unpriced_fills``, ``missing_pip_value``,
-    ``unusable_quote``, ``flows_unreadable``).
+    (``ledger_reconciliation``, ``unpriced_fills``, ``corrupt_commission``,
+    ``missing_pip_value``, ``unusable_quote``, ``flows_unreadable``).
     """
     if reason != UNUSABLE_QUOTE_REASON:
         # Another cause took over: a later quote gap is a new gap, so its
@@ -954,6 +954,19 @@ async def account_deployment_trading_pnls(
     for deployment_id, dep_flows in flows.items():
         total = 0.0
         for symbol, flow in dep_flows.items():
+            if flow.get("corrupt_commissions"):
+                # A stored fee the write guard would refuse (#676): summing
+                # it would judge the deployment on a wrong number.
+                _alert_pnl_unmeasurable(
+                    account_id,
+                    "corrupt_commission",
+                    {
+                        "symbol": symbol,
+                        "deployment_id": deployment_id,
+                        "corrupt_commission_count": int(flow["corrupt_commissions"]),
+                    },
+                )
+                return None
             if flow["unpriced_fills"]:
                 # The untrusted-fill query runs only when this episode has not
                 # alerted yet: the poll reaches this branch every minute, and

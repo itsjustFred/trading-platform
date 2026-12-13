@@ -10,6 +10,7 @@ from __future__ import annotations
 
 import hashlib
 import math
+import sys
 from collections.abc import (
     Collection,
     Iterable,
@@ -41,6 +42,7 @@ from sqlalchemy.exc import (
 )
 from sqlmodel import (
     Session,
+    col,
     select,
 )
 from sqlmodel.sql.expression import (
@@ -3536,6 +3538,12 @@ def get_account_deployment_trading_flows(
       crypto deployment's P&L is overstated by those fees until then.
       Failing closed instead would stop crypto deployments for days after
       each fill, so the runbook documents this as accepted;
+    * ``corrupt_commissions`` - fills whose stored commission is not NULL and
+      not a finite non-negative number (the write guard
+      ``shared.models.validate_commission_cost`` refuses those, so the row is
+      corrupt: negative, infinite, or text that SQLite's ``sum()`` would read
+      as 0). Any non-zero count makes the deployment's P&L unmeasurable, like
+      ``unpriced_fills`` (#676);
     * ``unpriced_fills`` - fills whose ``actual_price`` cannot be trusted
       (see ``_TRUSTED_FILL_PRICE_OBSERVED``). Any non-zero count means the
       deployment's P&L cannot be computed exactly and the caller must fail
@@ -3558,6 +3566,13 @@ def get_account_deployment_trading_flows(
         trusted,
     )
     unpriced = ~priced
+    # SQLite orders text above every number, so the upper bound also catches
+    # a text value; NaN is stored as NULL and reads as unknown.
+    stored_commission = col(LiveExecutionModel.commission)
+    corrupt_commission = or_(
+        stored_commission < 0,
+        stored_commission > sys.float_info.max,
+    )
     init_db()
     with get_session() as session:
         rows = session.exec(
@@ -3569,6 +3584,7 @@ def get_account_deployment_trading_flows(
                 func.sum(LiveExecutionModel.filled_qty * LiveExecutionModel.actual_price),
                 func.sum(func.coalesce(LiveExecutionModel.commission, 0.0)),
                 func.sum(case((unpriced, 1), else_=0)),
+                func.sum(case((corrupt_commission, 1), else_=0)),
             )
             .join(LiveExecutionModel, LiveExecutionModel.signal_id == LiveSignalModel.id)
             .join(LiveDeploymentModel, LiveDeploymentModel.id == LiveSignalModel.deployment_id)
@@ -3580,7 +3596,16 @@ def get_account_deployment_trading_flows(
             )
         ).all()
     flows: dict[str, dict[str, dict[str, Any]]] = {}
-    for deployment_id, symbol, action, qty, qty_price, commission, unpriced_count in rows:
+    for (
+        deployment_id,
+        symbol,
+        action,
+        qty,
+        qty_price,
+        commission,
+        unpriced_count,
+        corrupt_count,
+    ) in rows:
         normalized_action = str(action or "").strip().lower()
         quantity = float(qty or 0.0)
         qty_at_price = float(qty_price or 0.0)
@@ -3597,12 +3622,23 @@ def get_account_deployment_trading_flows(
         dep = flows.setdefault(str(deployment_id), {})
         flow = dep.setdefault(
             str(symbol),
-            {"net_qty": 0.0, "cash": 0.0, "commission": 0.0, "unpriced_fills": 0},
+            {
+                "net_qty": 0.0,
+                "cash": 0.0,
+                "commission": 0.0,
+                "unpriced_fills": 0,
+                "corrupt_commissions": 0,
+            },
         )
         flow["net_qty"] += sign * quantity
         flow["cash"] += -sign * qty_at_price
-        flow["commission"] += float(commission or 0.0)
         flow["unpriced_fills"] += int(unpriced_count or 0)
+        flow["corrupt_commissions"] += int(corrupt_count or 0)
+        if flow["corrupt_commissions"]:
+            # The sum is meaningless (and float() of a text sum may raise);
+            # the caller fails closed on the count, never on this value.
+            continue
+        flow["commission"] += float(commission or 0.0)
     return flows
 
 
