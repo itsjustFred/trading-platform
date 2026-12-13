@@ -284,7 +284,9 @@ def _signal_retires_resting_pending(
 ) -> bool:
     """Whether an entry signal supersedes the resting pending ``order`` (#525 parity).
 
-    The ONE copy of the supersede side rule (#582/#630): a new *pending* entry
+    The live runner's one copy of the supersede side rule (#582/#630; the
+    backtest engine's ``_retire_superseded_pending_entries`` is the #525
+    parity reference it mirrors): a new *pending* entry
     replaces every resting pending entry for the symbol (same side: replace;
     opposite side: the new direction supersedes), while a market entry
     retires only opposite-side pendings - the engine never lets a MARKET
