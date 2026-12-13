@@ -6518,9 +6518,11 @@ class AlpacaLiveAdapter(BaseLiveAdapter):
         refs = {str(ref).strip() for ref in order_refs if str(ref or "").strip()}
         if not refs or not wanted_symbol:
             return ControlOutcome()
-        # Crypto orders are listed as ``BTC/USD`` while the store says
-        # ``BTCUSD``: either spelling is this symbol, never "another" one.
-        wanted_spellings = _order_lookup_symbols(wanted_symbol)
+        # Compared on ``crypto_pair_key`` like every other book reader here
+        # (``_book_symbol_matches``): crypto orders are listed as ``BTC/USD``
+        # while the store says ``BTCUSD``, and an order listed without a
+        # symbol is this symbol's, never "another" one.
+        wanted_key = crypto_pair_key(wanted_symbol)
         async with self._order_book_lock():
             client = await self._require_trading_client()
             orders = await self._list_open_orders(client)
@@ -6543,7 +6545,7 @@ class AlpacaLiveAdapter(BaseLiveAdapter):
                 )
                 if not matched:
                     continue
-                if _order_symbol(order) not in wanted_spellings:
+                if not _book_symbol_matches(_order_symbol(order), wanted_key):
                     # A ref naming a working order on ANOTHER symbol is a
                     # cross-symbol collision: it cannot be proven this
                     # cancel's to act on, and skipping it silently would let

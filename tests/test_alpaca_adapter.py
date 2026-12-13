@@ -6895,6 +6895,36 @@ def test_cancel_orders_a_crypto_pair_spelling_is_the_same_symbol() -> None:
     assert client.cancelled == ["o1"]
 
 
+def test_cancel_orders_a_symbol_less_or_hyphenated_listing_is_the_same_symbol() -> None:
+    """An order listed without a symbol, or as ``BTC-USD``, is the wanted
+    symbol's - read through ``_book_symbol_matches`` like every other book
+    reader - never a cross-symbol collision that blocks the sweep (#642)."""
+    client = _FakeTradingClient(
+        orders=[_FakeOrder("o1", "", "buy"), _FakeOrder("o2", "BTC-USD", "buy")]
+    )
+
+    outcome = asyncio.run(
+        _adapter(client).cancel_orders({"o1", "o2"}, symbol="BTCUSD")
+    )
+
+    assert outcome.unidentified == ()
+    assert sorted(client.cancelled) == ["o1", "o2"]
+
+
+def test_cancel_orders_a_terminal_order_on_another_symbol_is_not_a_collision() -> None:
+    """Only WORKING orders are listed: a filled order a ref names on another
+    symbol never reaches the cross-symbol branch, so it cannot block the
+    sweep forever (#642 review)."""
+    client = _FakeTradingClient(orders=[])
+    filled = _FakeOrder("o1", "MSFT", "buy", status="filled")
+    client.history[filled.id] = filled
+
+    outcome = asyncio.run(_adapter(client).cancel_orders({"o1"}, symbol="AAPL"))
+
+    assert outcome.unidentified == ()
+    assert outcome.complete is True
+
+
 def test_cancel_orders_reports_a_cross_symbol_client_id_match_as_unidentified() -> None:
     """A ref matching only the clientOrderId of an order on another symbol is
     the same collision (#642)."""
