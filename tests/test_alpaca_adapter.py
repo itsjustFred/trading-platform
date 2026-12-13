@@ -14194,11 +14194,7 @@ def test_a_cancel_unsettled_on_every_pass_logs_error_once_then_warning(
         if "did not settle" in record.getMessage()
     ]
     assert levels == [logging.ERROR, logging.WARNING, logging.WARNING], levels
-    assert list(adapter._unsettled_entry_cancels) == [parent_id(client)]
-
-
-def parent_id(client) -> str:
-    return str(client.orders[0].id)
+    assert list(adapter._unsettled_entry_cancels) == [str(client.orders[0].id)]
 
 
 def test_unsettled_entry_cancels_past_the_cap_are_not_remembered(
@@ -14247,6 +14243,54 @@ def test_a_remembered_cancel_settling_done_for_day_after_a_fill_is_an_error(
     assert any(
         "cannot be followed up" in record.getMessage() for record in caplog.records
     ), [record.getMessage() for record in caplog.records]
+
+
+def test_a_followed_up_cancel_the_open_listing_still_shows_is_reprotected_once(
+    monkeypatch,
+) -> None:
+    """#699 re-check: the parent of a remembered cancel has settled
+    ``canceled`` after a 40-share fill, but the open-order listing still
+    shows it (the listing lags the by-id read, #569). The follow-up
+    re-protects the 40 shares. The same pass must not plan and place a
+    second OCO for the stale listing, and neither may any later pass while
+    the listing still lags."""
+    import copy
+
+    monkeypatch.setattr(alpaca_module, "_CANCEL_VERIFY_INTERVAL_SECONDS", 0.0)
+    entry_id = str(uuid4())
+
+    class _LaggingListing(_UnsettledThenFilledCancel):
+        settled_copy = None
+
+        def get_order_by_id(self, order_id: str, request: object = None):
+            if self.settled_copy is not None and order_id == self.settled_copy.id:
+                return self.settled_copy
+            return super().get_order_by_id(order_id, request)
+
+    parent = _pending_bracket_parent(filled=0.0, client_order_id=entry_id)
+    client = _LaggingListing(
+        orders=[parent], positions=[], faithful_leg_nesting=True
+    )
+    adapter = _adapter(client)
+    first = asyncio.run(adapter.cancel_orders({entry_id}, symbol="NVDA"))
+    assert first.outstanding, first
+
+    settled = copy.deepcopy(parent)
+    settled.status = "canceled"
+    settled.filled_qty = 40.0
+    for leg in getattr(settled, "legs", None) or []:
+        leg.status = "canceled"
+    client.settled_copy = settled
+    parent.filled_qty = 40.0
+    client.positions = [_FakePosition("NVDA", 40.0)]
+
+    second = asyncio.run(adapter.cancel_orders({entry_id}, symbol="NVDA"))
+    assert entry_id in second.executed, second
+    assert len(client.submitted) == 1, client.submitted
+
+    for _ in range(2):
+        asyncio.run(adapter.cancel_orders({entry_id}, symbol="NVDA"))
+    assert len(client.submitted) == 1, client.submitted
 
 
 def test_an_entry_cancel_whose_verify_read_failed_is_followed_up(
