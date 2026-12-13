@@ -768,30 +768,6 @@ _INDEX_SYMBOLS = frozenset(
     }
 )
 
-#: Crypto bases that form 6-letter pairs (BTCUSD, ETHUSD, ...). Their lotSize
-#: varies per coin and broker (BTC 1, altcoins differ), so no static fallback
-#: is safe — they are UNKNOWN by design (broker props or no trade). Without
-#: this guard they would fall into the currency-code FX branch at up to
-#: 100000x the intended size.
-_CRYPTO_BASES = frozenset(
-    {
-        "BTC", "ETH", "XRP", "LTC", "BCH", "DOT", "LINK", "XLM", "ADA",
-        "DOGE", "SOL", "AVAX", "MATIC", "TRX", "ETC", "FIL", "ATOM",
-        "NEAR", "ARB", "OP", "INJ", "SUI", "UNI", "APT", "HBAR", "VET",
-        "ALGO", "SAND", "MANA", "XTZ", "EOS", "AAVE", "SNX", "ZEC",
-        "DASH", "XMR", "BNB",
-    }
-)
-
-_FX_CURRENCY_CODES = frozenset(
-    {
-        "AUD", "BRL", "CAD", "CHF", "CNH", "CNY", "CZK", "DKK", "EUR",
-        "GBP", "HKD", "HUF", "IDR", "ILS", "INR", "JPY", "KRW", "MXN",
-        "MYR", "NOK", "NZD", "PHP", "PLN", "RON", "RUB", "SAR", "SEK",
-        "SGD", "THB", "TRY", "USD", "ZAR",
-    }
-)
-
 
 def _fallback_scale_class(symbol: str) -> str | None:
     """Classify *symbol* into a fallback scale class, or None when unknown."""
@@ -803,9 +779,13 @@ def _fallback_scale_class(symbol: str) -> str | None:
     if upper.startswith("XAG"):
         return "xag"
     if len(upper) == 6 and upper.isalpha():
-        if upper[:3] in _CRYPTO_BASES:
+        # A crypto pair's lotSize varies per coin and broker (BTC 1, altcoins
+        # differ), so no static fallback is safe: UNKNOWN by design (broker
+        # props or no trade), never the FX branch at up to 100000x the size.
+        if upper[:3] in venue_calendar.CRYPTO_BASES:
             return None
-        if upper[:3] not in _FX_CURRENCY_CODES or upper[3:] not in _FX_CURRENCY_CODES:
+        codes = venue_calendar.FX_CURRENCY_CODES
+        if upper[:3] not in codes or upper[3:] not in codes:
             return None
         if upper.endswith("JPY"):
             return "jpy"

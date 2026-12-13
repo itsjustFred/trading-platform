@@ -24,7 +24,6 @@ import datetime as dt
 import json
 import logging
 import math
-import re
 from dataclasses import dataclass
 from pathlib import Path
 from typing import Any, Iterable, Mapping, Sequence
@@ -33,6 +32,7 @@ from zoneinfo import ZoneInfo
 import pandas as pd
 
 from shared import market_calendar
+from shared.alpaca_symbols import ALPACA_CRYPTO_BASES, US_EQUITY_TICKER_RE, split_crypto_pair
 from shared.dukascopy_symbols import SYMBOL_CONFIG
 
 logger = logging.getLogger(__name__)
@@ -927,10 +927,9 @@ BROKER_CFD_ASSET_CLASSES = frozenset(
     | {"energy", "volatility", "commodity", "commodities"}
 )
 
-#: ISO-4217-style currency codes for strict FX pair shapes.  Mirrors the
-#: cTrader fallback table in ``live_runner/ctrader_adapter.py``; a six-letter
-#: symbol is FX only when BOTH halves are currency codes, so ``NVIDIA`` or
-#: ``GOLD`` can never pass.
+#: ISO-4217-style currency codes for strict FX pair shapes, also the cTrader
+#: adapter's fallback scale table; a six-letter symbol is FX only when BOTH
+#: halves are currency codes, so ``NVIDIA`` or ``GOLD`` can never pass.
 FX_CURRENCY_CODES = frozenset(
     {
         "AUD", "BRL", "CAD", "CHF", "CNH", "CNY", "CZK", "DKK", "EUR",
@@ -940,22 +939,21 @@ FX_CURRENCY_CODES = frozenset(
     }
 )
 
-#: Known crypto bases for strict crypto-pair shapes: the union of the Alpaca
-#: allowlist (``live_runner/symbol_class.py``) and the cTrader fallback bases.
-#: ``split_crypto_pair`` alone accepts ANY ``XXX/USD`` shape, which would
-#: classify ``EUR/USD`` and ``XAUUSD`` as crypto.
-CRYPTO_BASES = frozenset(
+#: Crypto bases cTrader brokers list as six-letter pairs (``BTCUSD``, ``ETHUSD``).
+CTRADER_CRYPTO_BASES = frozenset(
     {
-        "AAVE", "ADA", "ALGO", "APT", "ARB", "ATOM", "AVAX", "BAT", "BCH",
-        "BNB", "BTC", "CRV", "DASH", "DOGE", "DOT", "EOS", "ETC", "ETH",
-        "FIL", "GRT", "HBAR", "INJ", "LTC", "LINK", "MANA", "MATIC", "MKR",
-        "NEAR", "OP", "PEPE", "SHIB", "SNX", "SOL", "SUI", "SUSHI", "SAND",
-        "TRUMP", "TRX", "UNI", "USDT", "VET", "XLM", "XMR", "XRP", "XTZ",
-        "YFI", "ZEC",
+        "BTC", "ETH", "XRP", "LTC", "BCH", "DOT", "LINK", "XLM", "ADA",
+        "DOGE", "SOL", "AVAX", "MATIC", "TRX", "ETC", "FIL", "ATOM",
+        "NEAR", "ARB", "OP", "INJ", "SUI", "UNI", "APT", "HBAR", "VET",
+        "ALGO", "SAND", "MANA", "XTZ", "EOS", "AAVE", "SNX", "ZEC",
+        "DASH", "XMR", "BNB",
     }
 )
 
-_US_EQUITY_TICKER_RE = re.compile(r"^[A-Z]{1,5}(?:[.\-][A-Z]{1,2})?$")
+#: Known crypto bases for strict crypto-pair shapes: every base a broker adapter
+#: trades, plus ``USDT``. ``split_crypto_pair`` alone accepts ANY ``XXX/USD``
+#: shape, which would classify ``EUR/USD`` and ``XAUUSD`` as crypto.
+CRYPTO_BASES = ALPACA_CRYPTO_BASES | CTRADER_CRYPTO_BASES | {"USDT"}
 
 
 def _config_asset_class(symbol: str) -> str:
@@ -965,8 +963,6 @@ def _config_asset_class(symbol: str) -> str:
 
 
 def _is_crypto_symbol(symbol: str) -> bool:
-    from shared.alpaca_symbols import split_crypto_pair
-
     pair = split_crypto_pair(symbol)
     return pair is not None and pair[0] in CRYPTO_BASES
 
@@ -988,7 +984,7 @@ def is_fx_pair(symbol: str) -> bool:
 
 
 def _is_us_equity_symbol(symbol: str) -> bool:
-    return _US_EQUITY_TICKER_RE.fullmatch(str(symbol or "").strip().upper()) is not None
+    return US_EQUITY_TICKER_RE.fullmatch(str(symbol or "").strip().upper()) is not None
 
 
 #: Only broker sources with a cache writer may appear in cache paths; the
