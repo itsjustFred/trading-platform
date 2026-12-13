@@ -6874,7 +6874,44 @@ def test_cancel_orders_leaves_other_symbols_and_unmatched_orders() -> None:
     # None of the refs named a listed working order on AAPL: each is
     # ``unmatched`` - "already gone", which proves no retirement (#562 B2).
     assert outcome.unmatched == ("missing", "o1", "sig-1")
-    assert outcome.outstanding is False
+    # But o1 is a working order the refs DO name, on another symbol: a
+    # cross-symbol collision this cancel cannot prove its own, so it is
+    # reported ``unidentified`` instead of resting silently while the
+    # outcome reads complete - mirroring cTrader's cancel_orders_by_symbol
+    # (#642).
+    assert outcome.unidentified == ("order:o1",)
+    assert outcome.complete is False
+
+
+def test_cancel_orders_a_crypto_pair_spelling_is_the_same_symbol() -> None:
+    """Alpaca lists crypto orders as ``BTC/USD`` while the store says
+    ``BTCUSD``: that is the wanted symbol, not a cross-symbol collision
+    (#642) - reporting it ``unidentified`` would block the stamp forever."""
+    client = _FakeTradingClient(orders=[_FakeOrder("o1", "BTC/USD", "buy")])
+
+    outcome = asyncio.run(_adapter(client).cancel_orders({"o1"}, symbol="BTCUSD"))
+
+    assert outcome.unidentified == ()
+    assert client.cancelled == ["o1"]
+
+
+def test_cancel_orders_reports_a_cross_symbol_client_id_match_as_unidentified() -> None:
+    """A ref matching only the clientOrderId of an order on another symbol is
+    the same collision (#642)."""
+    client = _FakeTradingClient(
+        orders=[
+            _FakeOrder("o1", "MSFT", "buy"),
+            _FakeOrder("o2", "MSFT", "buy"),  # no ref names it: not ours
+        ]
+    )
+    client.orders[0].client_order_id = "sig-1"
+
+    outcome = asyncio.run(_adapter(client).cancel_orders({"sig-1"}, symbol="AAPL"))
+
+    assert client.cancelled == []
+    assert outcome.unidentified == ("order:o1",)
+    assert outcome.unmatched == ("sig-1",)
+    assert outcome.complete is False
 
 
 def test_cancel_orders_reports_only_refs_that_named_nothing_as_unmatched() -> None:

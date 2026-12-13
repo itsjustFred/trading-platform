@@ -6508,7 +6508,9 @@ class AlpacaLiveAdapter(BaseLiveAdapter):
 
         Matches a working order on its broker ``id`` or ``client_order_id``
         (the persisted signal id) and only when the order's symbol is
-        ``symbol``. Only top-level orders are considered - never nested
+        ``symbol`` (in any of its spellings). A ref naming a working order on
+        another symbol is reported ``unidentified``, never cancelled and never
+        skipped silently (#642). Only top-level orders are considered - never nested
         bracket legs, which are position protection, not entries. The order
         book lock is held so the read and the cancels see one snapshot.
         """
@@ -6516,6 +6518,9 @@ class AlpacaLiveAdapter(BaseLiveAdapter):
         refs = {str(ref).strip() for ref in order_refs if str(ref or "").strip()}
         if not refs or not wanted_symbol:
             return ControlOutcome()
+        # Crypto orders are listed as ``BTC/USD`` while the store says
+        # ``BTCUSD``: either spelling is this symbol, never "another" one.
+        wanted_spellings = _order_lookup_symbols(wanted_symbol)
         async with self._order_book_lock():
             client = await self._require_trading_client()
             orders = await self._list_open_orders(client)
@@ -6529,8 +6534,6 @@ class AlpacaLiveAdapter(BaseLiveAdapter):
             planned: set[str] = set()
             executed: set[str] = set()
             for order in orders:
-                if _order_symbol(order) != wanted_symbol:
-                    continue
                 order_id = _control_order_id(_order_attr(order, "id"))
                 client_order_id = _control_order_id(
                     _order_attr(order, "client_order_id")
@@ -6539,6 +6542,16 @@ class AlpacaLiveAdapter(BaseLiveAdapter):
                     client_order_id is not None and client_order_id in refs
                 )
                 if not matched:
+                    continue
+                if _order_symbol(order) not in wanted_spellings:
+                    # A ref naming a working order on ANOTHER symbol is a
+                    # cross-symbol collision: it cannot be proven this
+                    # cancel's to act on, and skipping it silently would let
+                    # a still-working order rest while the outcome reads
+                    # complete. Reported like cTrader's
+                    # ``cancel_orders_by_symbol`` does (#642); its refs stay
+                    # ``unmatched`` since they named nothing on ``symbol``.
+                    unidentified.append(f"order:{order_id or client_order_id}")
                     continue
                 order_refs = {
                     ref for ref in (order_id, client_order_id) if ref in refs
