@@ -34,7 +34,6 @@ from shared import venue_calendar
 from shared.constants import DATA_DIR, normalize_timeframe
 from shared.ohlcv_store import DatasetEntry, entry_for_path, list_datasets
 
-logging.basicConfig(level=logging.INFO, format="%(levelname)s  %(message)s")
 logger = logging.getLogger(__name__)
 
 # Expected bars per timeframe per trading day (forex ~24h, equities ~7h)
@@ -782,6 +781,7 @@ def _report_path(raw: str, data_dir: Path) -> Path:
 
 
 def main() -> int:
+    logging.basicConfig(level=logging.INFO, format="%(levelname)s  %(message)s")
     import argparse
 
     parser = argparse.ArgumentParser(description="Validate OHLCV data quality")

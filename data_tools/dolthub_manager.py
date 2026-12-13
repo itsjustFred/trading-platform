@@ -13,10 +13,6 @@ from shared.atomic_io import atomic_replace, write_parquet_atomically
 from shared.constants import DATA_DIR
 from shared.sql import quote_identifier, quote_literal
 
-# Setup logging
-logging.basicConfig(
-    level=logging.INFO, format="%(asctime)s - %(name)s - %(levelname)s - %(message)s"
-)
 logger = logging.getLogger("dolthub_manager")
 
 DOLT_DIR = DATA_DIR / "dolthub"
@@ -431,6 +427,9 @@ def export_data():
 
 
 def main():
+    logging.basicConfig(
+        level=logging.INFO, format="%(asctime)s - %(name)s - %(levelname)s - %(message)s"
+    )
     parser = argparse.ArgumentParser()
     parser.add_argument("action", choices=["update", "export"], help="Action to perform")
     args = parser.parse_args()

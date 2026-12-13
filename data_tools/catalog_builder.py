@@ -31,7 +31,6 @@ from shared.ohlcv_store import (
     timestamp_bounds_from_parquet,
 )
 
-logging.basicConfig(level=logging.INFO, format="%(levelname)s  %(message)s")
 logger = logging.getLogger(__name__)
 
 CATALOG_FILE = "catalog.json"
@@ -895,6 +894,7 @@ def build_catalog(data_dir: Path | None = None, include_validation: bool = False
 
 
 def main():
+    logging.basicConfig(level=logging.INFO, format="%(levelname)s  %(message)s")
     parser = argparse.ArgumentParser(description="Build data catalog for ~/data/")
     parser.add_argument("--output", "-o", type=str, help="Write catalog to file (default: stdout)")
     parser.add_argument("--data-dir", type=str, help="Override data directory")
