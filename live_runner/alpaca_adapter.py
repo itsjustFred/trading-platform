@@ -163,6 +163,9 @@ _ALPACA_ORDER_LOOKUP_MAX_PAGES = 25
 _ORDER_SCAN_AFTER_MARGIN = timedelta(minutes=5)
 #: ``live_adapter_state`` key holding the re-protect reconcile ``after`` bound.
 _REPROTECT_RECONCILE_STATE_KEY = "alpaca_reprotect_reconcile_after"
+#: ``live_adapter_state`` key holding the stop restores a flatten could not
+#: complete yet (#686), so a daemon restart does not forget a naked position.
+_PENDING_STOP_RESTORE_STATE_KEY = "alpaca_pending_stop_restores"
 #: Bound on remembered ``close_position`` order ids used to classify flatten
 #: fills (#350 review); flattens are rare events, so this only guards leaks.
 _FLATTEN_ORDER_ID_LIMIT = 500
@@ -1493,6 +1496,78 @@ class _LivePosition(NamedTuple):
     stop_side: str | None = None
 
 
+class _PendingStopRestore(NamedTuple):
+    """A stop a flatten cancelled and could not put back yet (#621, #686).
+
+    ``stop_side`` is the reducing side of the position the stop was cut from
+    (``"sell"`` for a long), or ``None`` when that position could not be read.
+    A carried level is only valid for a position on the same side: the symbol
+    can have been closed and reopened the other way in between.
+    """
+
+    stop_price: float | None
+    settling: frozenset[str]
+    stop_side: str | None = None
+
+
+def _merge_carried_restore(
+    symbol: str,
+    carried: _PendingStopRestore | None,
+    stop_price: float | None,
+    cancelled: frozenset[str],
+) -> tuple[float | None, frozenset[str], float | None]:
+    """Fold a carried restore into this flatten's: ``(stop_price, settling, unsided_level)``.
+
+    The carried ids stay settling. A carried level fills in only when this
+    flatten read none. A level carried without a side came from a position
+    nobody could read, so nothing can tell whether it belongs to the position
+    now open - a long's level on a short is a buy stop below the market. It is
+    returned as ``unsided_level`` (kept, never placed) instead.
+    """
+    if carried is None:
+        return stop_price, cancelled, None
+    settling = cancelled | carried.settling
+    if carried.stop_side is not None or carried.stop_price is None:
+        return (
+            stop_price if stop_price is not None else carried.stop_price,
+            settling,
+            None,
+        )
+    if stop_price is None:
+        logger.critical(
+            "Not placing a carried stop level: the side is unknown, so it may belong "
+            "to a position on the other side; the position is unprotected until a "
+            "stop is placed",
+            extra={"data": {"symbol": symbol, "carried_stop_price": carried.stop_price}},
+        )
+    return stop_price, settling, carried.stop_price
+
+
+def _parse_pending_stop_restore(raw: Any) -> _PendingStopRestore | None:
+    """A stored pending restore, or ``None`` when the row is not one."""
+    if not isinstance(raw, dict):
+        return None
+    price = raw.get("stop_price")
+    settling = raw.get("settling")
+    side = raw.get("stop_side")
+    if price is not None:
+        if isinstance(price, bool) or not isinstance(price, (int, float)):
+            return None
+        try:
+            # A JSON integer can be larger than any float: float() raises then,
+            # and so would math.isfinite on the int itself.
+            price = float(price)
+        except OverflowError:
+            return None
+        if not math.isfinite(price) or price <= 0:
+            return None
+    if not isinstance(settling, list) or not all(isinstance(i, str) for i in settling):
+        return None
+    if side not in (None, "buy", "sell"):
+        return None
+    return _PendingStopRestore(price, frozenset(settling), side)
+
+
 def _is_flat(qty: float) -> bool:
     """Whether a broker quantity means "no position".
 
@@ -1835,14 +1910,15 @@ class AlpacaLiveAdapter(BaseLiveAdapter):
         # threads; dict ops are atomic under the GIL.
         self._flatten_in_flight: dict[str, tuple[float, str | None]] = {}
         # Stops a flatten cancelled and could not put back yet (#621):
-        # flatten-marker key -> (stop price, ids of the cancelled orders). The
-        # next flatten's book no longer lists the cancelled stop once its
-        # cancel has settled, so without this the retry would neither know a
-        # protection was removed nor at which level to restore it, and the
-        # naked position would go unreported. Kept until a restore succeeds or
-        # the position is closed or flat. In memory only: a daemon restart
-        # loses it.
-        self._pending_stop_restores: dict[str, tuple[float | None, frozenset[str]]] = {}
+        # flatten-marker key -> _PendingStopRestore. The next flatten's book no
+        # longer lists the cancelled stop once its cancel has settled, so
+        # without this the retry would neither know a protection was removed
+        # nor at which level to restore it, and the naked position would go
+        # unreported. Kept until a restore succeeds or the position is closed,
+        # flat or on the other side. Written through to ``live_adapter_state``
+        # and read back on first use, so a daemon restart keeps it (#686).
+        self._pending_stop_restores: dict[str, _PendingStopRestore] = {}
+        self._pending_stop_restores_loaded = False
         # The earliest crypto fill is fixed history once found: the FILL-history scan behind
         # ``backfill_commissions`` runs once and later passes answer from this cache
         # instead of re-paging up to ``MAX_ACTIVITY_PAGES`` requests every pass. Only a found
@@ -7406,22 +7482,163 @@ class AlpacaLiveAdapter(BaseLiveAdapter):
         flatten of the symbol retries it (#621): by then the cancelled stop has
         usually left the book, so this attempt would otherwise see nothing it
         removed and nothing to restore at.
+
+        The entry is stored durably (#686) with the side of the position the
+        stop was cut from. It is dropped when the position is now on the other
+        side, and a level stored without a side (the position was unreadable)
+        is never placed - it is reported ``NO-STOP-RESTORED`` with a CRITICAL.
         """
+        await self._load_pending_stop_restores()
         key = _flatten_marker_key(symbol)
         carried = self._pending_stop_restores.get(key)
         if not cancelled and carried is None:
             return reason
-        settling = frozenset(cancelled)
-        if carried is not None:
-            carried_price, carried_ids = carried
-            settling |= carried_ids
-            if stop_price is None:
-                stop_price = carried_price
-        if await self._restore_stop(client, symbol, stop_price, settling=settling):
-            self._pending_stop_restores.pop(key, None)
+        carried, live_side = await self._side_checked_carry(symbol, key, carried)
+        if not cancelled and carried is None:
             return reason
-        self._pending_stop_restores[key] = (stop_price, settling)
+        stop_price, settling, unsided_level = _merge_carried_restore(
+            symbol, carried, stop_price, frozenset(cancelled)
+        )
+        if await self._restore_stop(client, symbol, stop_price, settling=settling):
+            await self._drop_pending_stop_restore(key)
+            return reason
+        if stop_price is None and unsided_level is not None:
+            # Still only the unsided level: store it unsided again, so no later
+            # attempt takes the side of whatever position is open then.
+            restore = _PendingStopRestore(unsided_level, settling, None)
+        else:
+            if live_side is None and carried is not None:
+                live_side = carried.stop_side
+            if live_side is None:
+                live_side = (await self._live_position(symbol)).stop_side
+            restore = _PendingStopRestore(stop_price, settling, live_side)
+        self._pending_stop_restores[key] = restore
+        await self._persist_pending_stop_restores()
         return f"{reason};NO-STOP-RESTORED"
+
+    async def _side_checked_carry(
+        self, symbol: str, key: str, carried: _PendingStopRestore | None
+    ) -> tuple[_PendingStopRestore | None, str | None]:
+        """The carried restore if it still belongs to the open position, and the live side read.
+
+        A sided entry whose position is now on the other side was closed and
+        reopened since the stop was cut: its level would sit on the wrong side
+        of the market and fill at once, so the entry is dropped. An unsided or
+        missing entry is returned as is, with no position read.
+        """
+        if carried is None or carried.stop_side is None:
+            return carried, None
+        live_side = (await self._live_position(symbol)).stop_side
+        if live_side is None or live_side == carried.stop_side:
+            return carried, live_side
+        logger.warning(
+            "Dropping a pending stop restore: the position is now on the other side",
+            extra={
+                "data": {
+                    "symbol": symbol,
+                    "carried_stop_side": carried.stop_side,
+                    "live_stop_side": live_side,
+                }
+            },
+        )
+        await self._drop_pending_stop_restore(key)
+        return None, live_side
+
+    async def _load_pending_stop_restores(self) -> None:
+        """Read the durable pending restores back once per adapter (#686).
+
+        An unreadable store is logged and retried on the next call; until it
+        has been read, nothing is written back, so a partial in-memory set can
+        never overwrite entries an earlier process stored.
+        """
+        if self._pending_stop_restores_loaded:
+            return
+        if not self.account_id:
+            # No account id, no durable row to name: in-memory only.
+            self._pending_stop_restores_loaded = True
+            return
+        try:
+            state = await asyncio.to_thread(
+                get_live_adapter_state,
+                self.account_id,
+                _PENDING_STOP_RESTORE_STATE_KEY,
+            )
+        except Exception as exc:  # except-kind: money-decision
+            logger.critical(
+                "Pending stop restores could not be read back; a stop a flatten "
+                "removed before a restart is not restored until they can be",
+                extra={"data": {"account_id": self.account_id, "error": repr(exc)}},
+            )
+            return
+        raw_restores = state.get("restores") if isinstance(state, dict) else None
+        if raw_restores is not None and not isinstance(raw_restores, dict):
+            # Not the shape this file writes. Raising here would escape into
+            # close_all_positions and leave the account unflattenable for as long
+            # as the row stays corrupt; ignoring it loudly keeps flattens working.
+            logger.critical(
+                "Ignoring an unreadable pending stop restore row; a stop a flatten "
+                "removed before a restart may not be restored",
+                extra={
+                    "data": {
+                        "account_id": self.account_id,
+                        "type": type(raw_restores).__name__,
+                    }
+                },
+            )
+            raw_restores = None
+        for key, raw in (raw_restores or {}).items():
+            restore = _parse_pending_stop_restore(raw)
+            if restore is None:
+                logger.critical(
+                    "Ignoring an unreadable pending stop restore; the position may "
+                    "be unprotected",
+                    extra={"data": {"account_id": self.account_id, "key": key}},
+                )
+                continue
+            # An entry this process already made is newer than the stored one.
+            self._pending_stop_restores.setdefault(str(key), restore)
+        self._pending_stop_restores_loaded = True
+
+    async def _persist_pending_stop_restores(self) -> None:
+        """Write the pending restores through to ``live_adapter_state`` (#686)."""
+        if not self.account_id:
+            return
+        if not self._pending_stop_restores_loaded:
+            logger.critical(
+                "Pending stop restores not persisted: the stored ones could not be "
+                "read, and writing now would drop them; a restart loses this one",
+                extra={"data": {"account_id": self.account_id}},
+            )
+            return
+        value = {
+            "restores": {
+                key: {
+                    "stop_price": restore.stop_price,
+                    "settling": sorted(restore.settling),
+                    "stop_side": restore.stop_side,
+                }
+                for key, restore in self._pending_stop_restores.items()
+            }
+        }
+        try:
+            await asyncio.to_thread(
+                set_live_adapter_state,
+                self.account_id,
+                _PENDING_STOP_RESTORE_STATE_KEY,
+                value,
+            )
+        except Exception as exc:  # except-kind: money-decision
+            logger.critical(
+                "Pending stop restores could not be persisted; a daemon restart "
+                "now forgets a position whose stop was not put back",
+                extra={"data": {"account_id": self.account_id, "error": repr(exc)}},
+            )
+
+    async def _drop_pending_stop_restore(self, key: str) -> None:
+        """Forget the pending restore for *key*, durably."""
+        await self._load_pending_stop_restores()
+        if self._pending_stop_restores.pop(key, None) is not None:
+            await self._persist_pending_stop_restores()
 
     async def _flatten_symbol(
         self,
@@ -7557,7 +7774,7 @@ class AlpacaLiveAdapter(BaseLiveAdapter):
         # ``flatten_symbols``' closing re-read.
         if skip_close:
             # The caller verified the symbol flat: nothing is left to protect.
-            self._pending_stop_restores.pop(_flatten_marker_key(symbol), None)
+            await self._drop_pending_stop_restore(_flatten_marker_key(symbol))
             return None
 
         # Mark the flatten in flight BEFORE the submit: the stream runs on
@@ -7586,7 +7803,7 @@ class AlpacaLiveAdapter(BaseLiveAdapter):
         self._remember_flatten_order(close_order, symbol=symbol)
         # The close was accepted: the position is on its way out, and a stop
         # restored next to it would be an orphan once the close fills.
-        self._pending_stop_restores.pop(_flatten_marker_key(symbol), None)
+        await self._drop_pending_stop_restore(_flatten_marker_key(symbol))
         # The marker is deliberately NOT popped here: the stream may have
         # checked ``_flatten_order_ids`` (miss) and be about to consult the
         # marker on its own thread; it expires by TTL instead.
@@ -7643,8 +7860,9 @@ class AlpacaLiveAdapter(BaseLiveAdapter):
             _flatten_marker_key(str(position.get("symbol") or ""))
             for position in positions
         }
+        await self._load_pending_stop_restores()
         for key in [key for key in self._pending_stop_restores if key not in open_keys]:
-            self._pending_stop_restores.pop(key, None)
+            await self._drop_pending_stop_restore(key)
         if not positions:
             return ControlOutcome(completed=0)
 
