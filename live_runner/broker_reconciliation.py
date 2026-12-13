@@ -47,7 +47,7 @@ import hashlib
 import json
 import math
 import os
-from collections.abc import Awaitable, Callable, Iterable, Mapping
+from collections.abc import Awaitable, Callable, Iterable, Mapping, Sequence
 from dataclasses import dataclass, field
 from datetime import datetime, timedelta, timezone
 from pathlib import Path
@@ -1177,8 +1177,11 @@ class _LotClaimPass:
 
     A return value rather than a context the helper mutates: the caller owns
     the finding order and the later cross-claim / orphan stages read ``claims``
-    and ``unverified_lots`` from here, so nothing is shared by reference. The
-    counters feed only the pass's shape log line.
+    and ``unverified_lots`` from here. The lists and dict are the helper's own
+    fresh objects, handed over (``frozen`` only blocks rebinding); the caller
+    reads them and must not mutate them. The one input the helper does mutate
+    on purpose is the caller's ``pending`` set. The counters feed only the
+    pass's shape log line.
     """
 
     findings: list[ReconciliationFinding]
@@ -1487,7 +1490,7 @@ class BrokerReconciliationManager:
         *,
         account_id: str,
         adapter: BaseLiveAdapter,
-        lots: Iterable[Mapping[str, Any]],
+        lots: Sequence[Mapping[str, Any]],
         persisted_by_signal: Mapping[str, set[int]],
         positions_by_id: Mapping[int, Mapping[str, Any]],
         open_position_symbols: set[str],

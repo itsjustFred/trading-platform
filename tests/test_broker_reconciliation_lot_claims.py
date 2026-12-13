@@ -288,3 +288,63 @@ def test_a_position_of_another_symbol_is_never_claimed(tmp_path) -> None:
     assert "MSFT" in finding.detail["reason"]
     assert result.claims == {}
     assert result.claims_via_persisted == 0
+
+
+def test_a_hung_resolver_read_stays_registered_in_the_callers_pending_set(
+    tmp_path,
+) -> None:
+    """#708 verify: the helper registers its shielded reads in the caller's
+    own ``pending`` set, never a copy. A read that outlives the phase must
+    stay visible there, so the next pass fails closed instead of stacking
+    another thread on a wedged executor."""
+
+    class _HungAdapter(_ResolverAdapter):
+        async def resolve_exit_position_target(self, symbol: str, signal_id: str) -> Any:
+            self.calls.append((symbol, signal_id))
+            await asyncio.Event().wait()
+
+    pending: set[asyncio.Task[Any]] = set()
+
+    async def run() -> _LotClaimPass:
+        manager = BrokerReconciliationManager(report_path=tmp_path / "report.json")
+        try:
+            return await manager._resolve_lot_claims(
+                account_id=ACCOUNT_ID,
+                adapter=_HungAdapter(),  # type: ignore[arg-type]
+                lots=[_lot("s1")],
+                persisted_by_signal={},
+                positions_by_id={101: _position(101)},
+                open_position_symbols={"AAPL"},
+                pending=pending,
+                resolver_deadline=asyncio.get_running_loop().time() + 0.05,
+                tolerance_for=lambda _symbol: 1e-9,
+            )
+        finally:
+            assert any(not task.done() for task in pending), pending
+            for task in pending:
+                task.cancel()
+
+    result = asyncio.run(run())
+    assert result.unverified_lots, result
+
+
+def test_the_quantity_tolerance_is_read_for_the_lots_symbol(tmp_path) -> None:
+    """#708 verify: ``tolerance_for`` is asked for the lot's own symbol."""
+    asked: list[str] = []
+    manager = BrokerReconciliationManager(report_path=tmp_path / "report.json")
+
+    async def run() -> _LotClaimPass:
+        return await manager._resolve_lot_claims(
+            account_id=ACCOUNT_ID,
+            adapter=_ResolverAdapter(),  # type: ignore[arg-type]
+            lots=[_lot("s1", symbol="MSFT")],
+            persisted_by_signal={"s1": {101}},
+            positions_by_id={101: _position(101, symbol="MSFT")},
+            open_position_symbols={"MSFT"},
+            pending=set(),
+            resolver_deadline=asyncio.get_running_loop().time() + 60.0,
+            tolerance_for=lambda symbol: asked.append(symbol) or 1e-9,
+        )
+
+    asyncio.run(run())
+    assert asked == ["MSFT"]
