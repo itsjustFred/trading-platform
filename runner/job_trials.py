@@ -542,7 +542,7 @@ def _is_two_sided(
 
     Same predicate ``run_job`` enforces (``frame_has_ask_side`` over the
     window's frame), except for an EMPTY window: ``run_job`` refuses one
-    (#608, ``attach_daily_equity`` needs a populated window), but a window run
+    (``attach_daily_equity`` needs a populated window), but a window run
     builds only the engine config and the engine reports no-data itself, so an
     empty window is not a routing refusal here (``True``). Only a populated
     verdict is cached. The window bounds are
