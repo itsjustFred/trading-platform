@@ -94,11 +94,6 @@ def _stats_from_values(
     return TradeStatistics(**filtered)
 
 
-def _stats_from_reference(reference: ValidationReference) -> TradeStatistics:
-    """Build canonical TradeStatistics from reference stats when trades are absent."""
-    return _stats_from_values(reference.stats, reference.source_framework)
-
-
 # Statistics fields compared when no pre-computed stats_delta is provided.
 _STATS_FIELDS = [
     "risk_free_rate",

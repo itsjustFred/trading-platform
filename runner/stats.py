@@ -28,7 +28,6 @@ logger = logging.getLogger(__name__)
 
 MIN_CALMAR_DRAWDOWN = 0.001
 SECONDS_PER_DAY = 24 * 60 * 60
-DAYS_PER_YEAR = 365.25
 #: Fallback annualisation density when the return series carries no readable
 #: clock. The asset-class convention (``_resolve_return_convention``) is what
 #: ``compute_stats`` actually annualises with; this constant only survives as

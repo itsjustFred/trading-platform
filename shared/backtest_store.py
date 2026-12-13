@@ -847,46 +847,6 @@ def delete_backtest(backtest_id: str) -> bool:
 
 
 
-def _unwrap_equity_point_row(raw_row: Any) -> EquityPoint | None:
-    """Coerce str/mapping/tuple/model query rows to an EquityPoint model."""
-    if raw_row is None:
-        return None
-    if isinstance(raw_row, EquityPoint):
-        row = raw_row
-    elif hasattr(raw_row, "_mapping"):
-        values = list(raw_row._mapping.values())
-        row = values[0] if values else None
-    elif isinstance(raw_row, (tuple, list)):
-        row = raw_row[0] if raw_row else None
-    else:
-        row = raw_row
-    return row if isinstance(row, EquityPoint) else None
-
-
-
-def load_backtest_equity_points(backtest_id: str) -> list[EquityPointModel]:
-    normalized_id = str(backtest_id or "").strip()
-    if not normalized_id:
-        return []
-
-    init_db()
-    with get_session() as session:
-        rows = session.exec(
-            select(EquityPoint)
-            .where(EquityPoint.backtest_id == normalized_id)
-            .order_by(EquityPoint.time.asc(), EquityPoint.id.asc())
-        ).all()
-
-    points: list[EquityPointModel] = []
-    for raw_row in rows:
-        row = _unwrap_equity_point_row(raw_row)
-        if row is None:
-            continue
-        points.append(EquityPointModel(time=row.time, equity=row.equity))
-    return points
-
-
-
 def load_backtest_equity_preview_points(backtest_id: str, limit: int = 80) -> list[EquityPointModel]:
     normalized_id = str(backtest_id or "").strip()
     if not normalized_id:
@@ -1482,18 +1442,6 @@ def get_grid_results(limit: int = 100) -> list[dict[str, Any]]:
 
 
 
-def load_grid_result(grid_id: str) -> dict[str, Any] | None:
-    """Load a single grid result payload from SQLite."""
-    normalized_id = str(grid_id or "").strip()
-    if not normalized_id:
-        return None
-    init_db()
-    with get_session() as session:
-        record = session.get(GridRecord, normalized_id)
-    return _grid_record_payload(record) if isinstance(record, GridRecord) else None
-
-
-
 def save_grid_result(
     grid_id: str,
     strategy: str,
@@ -1516,17 +1464,6 @@ def save_grid_result(
         )
         session.add(record)
         session.commit()
-
-
-
-def list_grid_results() -> list[GridRecord]:
-    """List all grid results, newest first."""
-    init_db()
-    with get_session() as session:
-        rows = session.exec(
-            select(GridRecord).order_by(GridRecord.created_at.desc())
-        ).all()
-    return [row for row in rows if isinstance(row, GridRecord)]
 
 
 

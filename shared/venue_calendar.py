@@ -38,7 +38,6 @@ from shared.dukascopy_symbols import SYMBOL_CONFIG
 logger = logging.getLogger(__name__)
 
 UTC = dt.timezone.utc
-SECONDS_PER_WEEK = 7 * 24 * 60 * 60
 
 
 @dataclass(frozen=True)

@@ -46,12 +46,6 @@ def _finite_fraction(value: Any, field_name: str) -> float:
     return numeric
 
 
-def _optional_finite_float(value: Any, field_name: str) -> float | None:
-    if value is None:
-        return None
-    return _finite_float(value, field_name)
-
-
 def _optional_finite_positive(value: Any, field_name: str) -> float | None:
     if value is None:
         return None

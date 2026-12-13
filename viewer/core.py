@@ -97,10 +97,7 @@ TASK_LOGS_DIR = LOGS_DIR / "tasks"
 TRADES_SUFFIX = ".trades"
 TRADES_FILE_GLOB = "*.trades.json"
 JSON_FILE_GLOB = "*.json"
-NOT_FOUND_ERROR = "Not found"
-JSON_BODY_REQUIRED_ERROR = "JSON body required"
 CATALOG_FILE_NAME = "catalog.json"
-TASK_NOT_FOUND_ERROR = "Task not found"
 ALL_LOGS_NAME = "ALL_LOGS"
 
 

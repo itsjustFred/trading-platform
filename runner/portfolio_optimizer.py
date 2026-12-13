@@ -413,16 +413,6 @@ def _compute_correlation_matrix(returns: np.ndarray) -> np.ndarray:
     return np.nan_to_num(corr, nan=0.0)
 
 
-def _average_off_diagonal(correlation_matrix: np.ndarray) -> float:
-    """Return the mean off-diagonal correlation, or zero for one strategy."""
-    strategy_count = correlation_matrix.shape[0]
-    if strategy_count <= 1:
-        return 0.0
-
-    off_diagonal_sum = correlation_matrix.sum() - np.trace(correlation_matrix)
-    return float(off_diagonal_sum / (strategy_count * strategy_count - strategy_count))
-
-
 def _infer_portfolio_periods_per_year(equity_matrix: np.ndarray) -> float:
     """Measured observation density of the combined equity curve (#353).
 

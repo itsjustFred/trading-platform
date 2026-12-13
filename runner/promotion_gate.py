@@ -51,7 +51,7 @@ import math
 from dataclasses import asdict, dataclass, fields
 from datetime import datetime, timedelta, timezone
 from pathlib import Path
-from typing import Any, Literal, Mapping
+from typing import Any, Mapping
 
 from runner.approval_gate import atomic_write_json, relative_name, sha256_of
 
@@ -61,7 +61,6 @@ LEDGER_VERSION = 1
 STAGE_EXPERIMENTAL = "experimental"
 STAGE_PRODUCTION = "production"
 
-PromotionKind = Literal["strategy", "signal_bot"]
 PROMOTION_KINDS: tuple[str, ...] = ("strategy", "signal_bot")
 
 PROJECT_ROOT = Path(__file__).resolve().parent.parent
