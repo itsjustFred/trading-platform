@@ -6598,7 +6598,9 @@ class AlpacaLiveAdapter(BaseLiveAdapter):
 
         Matches a working order on its broker ``id`` or ``client_order_id``
         (the persisted signal id) and only when the order's symbol is
-        ``symbol``. Only top-level orders are considered - never nested
+        ``symbol`` (in any of its spellings). A ref naming a working order on
+        another symbol is reported ``unidentified``, never cancelled and never
+        skipped silently (#642). Only top-level orders are considered - never nested
         bracket legs, which are position protection, not entries. The order
         book lock is held so the read and the cancels see one snapshot.
         """
@@ -6606,6 +6608,11 @@ class AlpacaLiveAdapter(BaseLiveAdapter):
         refs = {str(ref).strip() for ref in order_refs if str(ref or "").strip()}
         if not refs or not wanted_symbol:
             return ControlOutcome()
+        # Compared on ``crypto_pair_key`` like every other book reader here
+        # (``_book_symbol_matches``): crypto orders are listed as ``BTC/USD``
+        # while the store says ``BTCUSD``, and an order listed without a
+        # symbol is this symbol's, never "another" one.
+        wanted_key = crypto_pair_key(wanted_symbol)
         async with self._order_book_lock():
             client = await self._require_trading_client()
             orders = await self._list_open_orders(client)
@@ -6619,8 +6626,6 @@ class AlpacaLiveAdapter(BaseLiveAdapter):
             planned: set[str] = set()
             executed: set[str] = set()
             for order in orders:
-                if _order_symbol(order) != wanted_symbol:
-                    continue
                 order_id = _control_order_id(_order_attr(order, "id"))
                 client_order_id = _control_order_id(
                     _order_attr(order, "client_order_id")
@@ -6629,6 +6634,16 @@ class AlpacaLiveAdapter(BaseLiveAdapter):
                     client_order_id is not None and client_order_id in refs
                 )
                 if not matched:
+                    continue
+                if not _book_symbol_matches(_order_symbol(order), wanted_key):
+                    # A ref naming a working order on ANOTHER symbol is a
+                    # cross-symbol collision: it cannot be proven this
+                    # cancel's to act on, and skipping it silently would let
+                    # a still-working order rest while the outcome reads
+                    # complete. Reported like cTrader's
+                    # ``cancel_orders_by_symbol`` does (#642); its refs stay
+                    # ``unmatched`` since they named nothing on ``symbol``.
+                    unidentified.append(f"order:{order_id or client_order_id}")
                     continue
                 order_refs = {
                     ref for ref in (order_id, client_order_id) if ref in refs
@@ -8129,7 +8144,10 @@ class AlpacaLiveAdapter(BaseLiveAdapter):
         cannot disarm a live position - and a leg's symbol is read from the
         parent it rests under when the leg itself carries none, because an empty
         symbol would read as "no position" and cancel a live position's stop.
-        A bracket's held stop leg is in scope
+        An order whose symbol neither it nor its parent names is never
+        cancelled: it is reported ``unidentified``
+        (``leg:``/``order:<id>:unresolved-symbol``) and the sweep stays
+        incomplete (#633). A bracket's held stop leg is in scope
         (#245): it is absent from every ``status=open`` listing, so a sweep that
         only read those would leave exactly the leg that can still trigger - and
         a triggered sell-stop with nothing to sell opens a short.
@@ -8185,6 +8203,15 @@ class AlpacaLiveAdapter(BaseLiveAdapter):
                 unidentified.append(f"order:{_order_attr(order, 'id', None)!r}")
                 continue
             symbol = _order_symbol(order) or leg_symbols.get(order_id, "")
+            if not symbol:
+                # Neither the order nor the parent it rests under names a
+                # symbol, so nothing proves it is not a live position's stop -
+                # and since #590 this account-wide sweep runs while other
+                # deployments hold positions. Fail closed: leave it resting
+                # and keep the sweep incomplete (#633).
+                kind = "leg" if order_id in leg_symbols else "order"
+                unidentified.append(f"{kind}:{order_id}:unresolved-symbol")
+                continue
             if crypto_pair_key(symbol) in open_symbol_keys:
                 continue
             try:
@@ -8212,20 +8239,14 @@ class AlpacaLiveAdapter(BaseLiveAdapter):
             # per pass is what turns a long history into a rate limit, and a rate
             # limit fails the sweep closed - the retry then pays the same price. A
             # leg is found under the filled parent of its own symbol, so those
-            # symbols are enough. An id whose symbol could not be resolved has no
-            # such bound, and the sweep reads account-wide rather than assume it.
+            # symbols are enough. Every cancelled id has one: an order whose
+            # symbol could not be resolved is never cancelled (#633).
             #
             # The bound is the symbols, not the count of cancels: one symbol can
             # carry several cancels - both legs of an orphaned bracket, or two
             # brackets on one symbol - and counting ids instead of the symbols they
-            # sit on would fall back to the account-wide re-read on exactly the
-            # ordinary bracket sweep. So only an unresolved symbol, which names no
-            # bound at all, widens the scope.
-            verify_symbols: set[str] | None = {
-                symbol for symbol in cancelled_symbols.values() if symbol
-            }
-            if any(not symbol for symbol in cancelled_symbols.values()):
-                verify_symbols = None
+            # sit on would widen the scope on exactly the ordinary bracket sweep.
+            verify_symbols: set[str] | None = set(cancelled_symbols.values())
             cancelled_ids = set(cancelled)
 
             def _cancelled_still_resting(orders: list[Any]) -> bool:
