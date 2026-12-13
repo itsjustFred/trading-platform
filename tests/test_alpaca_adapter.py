@@ -8,6 +8,7 @@ a failed flatten must not leave a naked position.
 from __future__ import annotations
 
 import asyncio
+import json
 import logging
 import time
 from dataclasses import dataclass, field, replace
@@ -1652,6 +1653,195 @@ def test_flatten_symbols_on_a_flat_symbol_drops_the_pending_restore(monkeypatch)
     asyncio.run(adapter.flatten_symbols(["AAPL"]))
 
     assert adapter._pending_stop_restores == {}
+
+
+def _durable_store(monkeypatch) -> dict[str, dict]:
+    """An in-memory ``live_adapter_state`` shared by every adapter of a test.
+
+    A new adapter over the same store is what a daemon restart looks like to
+    the adapter: its in-process memory is gone, the durable rows are not.
+    """
+    store: dict[str, dict] = {}
+    monkeypatch.setattr(
+        alpaca_module,
+        "get_live_adapter_state",
+        lambda account_id, key: dict(store[f"{account_id}|{key}"])
+        if f"{account_id}|{key}" in store
+        else None,
+    )
+    monkeypatch.setattr(
+        alpaca_module,
+        "set_live_adapter_state",
+        lambda account_id, key, value: store.__setitem__(
+            f"{account_id}|{key}", json.loads(json.dumps(dict(value)))
+        ),
+    )
+    return store
+
+
+def _restarted_adapter(client: _FakeTradingClient) -> AlpacaLiveAdapter:
+    adapter = AlpacaLiveAdapter(
+        api_key="key", secret_key="secret", paper=True, account_id="acct-686"
+    )
+    adapter._connected = True
+    adapter._trading_client = client
+    return adapter
+
+
+def _persisted_restores(store: dict[str, dict]) -> dict:
+    row = store.get(f"acct-686|{alpaca_module._PENDING_STOP_RESTORE_STATE_KEY}")
+    return dict(row.get("restores") or {}) if row else {}
+
+
+def test_a_refused_restore_survives_a_daemon_restart(monkeypatch) -> None:
+    """#686: the carried restore must outlive the process.
+
+    Before the restart the flatten cancelled the stop, the close was refused and
+    the cancel was still settling, so no stop was put back. After the restart the
+    cancel has settled and the book is empty: the first abandoned flatten must
+    still restore the stop at the level the cancelled one had.
+    """
+    monkeypatch.setattr(alpaca_module, "_CANCEL_VERIFY_INTERVAL_SECONDS", 0.001)
+    store = _durable_store(monkeypatch)
+    client = _settling_stop_client()
+
+    first = asyncio.run(_restarted_adapter(client).close_all_positions())
+    assert any(item.endswith(";NO-STOP-RESTORED") for item in first.failed)
+    assert _persisted_restores(store), "the refused restore was not stored durably"
+
+    _settle_cancels(client)
+    second = asyncio.run(_restarted_adapter(client).close_all_positions())
+
+    assert not any("NO-STOP-RESTORED" in item for item in second.failed)
+    assert [order.stop_price for order in client.submitted] == [190.0]
+    assert _persisted_restores(store) == {}, "a restored stop left its durable entry behind"
+
+
+def test_a_restart_with_the_symbol_flat_drops_the_persisted_restore(monkeypatch) -> None:
+    """#686: the settling stop can have filled before the restart. A flat symbol
+    drops the durable entry, so a later position never gets the old level."""
+    monkeypatch.setattr(alpaca_module, "_CANCEL_VERIFY_INTERVAL_SECONDS", 0.001)
+    store = _durable_store(monkeypatch)
+    client = _settling_stop_client()
+
+    asyncio.run(_restarted_adapter(client).close_all_positions())
+    _settle_cancels(client)
+    client.positions = []
+
+    asyncio.run(_restarted_adapter(client).close_all_positions())
+    assert _persisted_restores(store) == {}
+
+    client.positions = [_FakePosition("AAPL", 5.0)]
+    asyncio.run(_restarted_adapter(client).close_all_positions())
+    assert client.submitted == []
+
+
+def test_a_persisted_restore_is_dropped_for_a_position_on_the_other_side(
+    monkeypatch,
+) -> None:
+    """#686: the stored level belongs to the long it was cut from. If the symbol
+    is short after the restart (closed and reopened the other way), a buy stop
+    at the long's old stop level would sit below the market and fill at once."""
+    monkeypatch.setattr(alpaca_module, "_CANCEL_VERIFY_INTERVAL_SECONDS", 0.001)
+    store = _durable_store(monkeypatch)
+    client = _settling_stop_client()
+
+    asyncio.run(_restarted_adapter(client).close_all_positions())
+    _settle_cancels(client)
+    client.positions = [_FakePosition("AAPL", -5.0)]
+
+    asyncio.run(_restarted_adapter(client).close_all_positions())
+
+    assert [o for o in client.submitted if o.stop_price == 190.0] == []
+    assert _persisted_restores(store) == {}
+
+
+def test_an_unreadable_restore_store_is_not_overwritten(monkeypatch, caplog) -> None:
+    """#686: until the stored restores were read, nothing is written back -
+    a write from a partial in-memory set would drop what an earlier process
+    stored. The refusal is CRITICAL, and the next readable call picks it up."""
+    monkeypatch.setattr(alpaca_module, "_CANCEL_VERIFY_INTERVAL_SECONDS", 0.001)
+    store = _durable_store(monkeypatch)
+    client = _settling_stop_client()
+    asyncio.run(_restarted_adapter(client).close_all_positions())
+    stored = _persisted_restores(store)
+    assert stored
+
+    readable = alpaca_module.get_live_adapter_state
+
+    def _unreadable(account_id: str, key: str) -> dict | None:
+        raise RuntimeError("db locked")
+
+    monkeypatch.setattr(alpaca_module, "get_live_adapter_state", _unreadable)
+    adapter = _restarted_adapter(client)
+    with caplog.at_level(logging.CRITICAL, logger=alpaca_module.logger.name):
+        outcome = asyncio.run(adapter.close_all_positions())
+    assert outcome.complete is False
+    assert _persisted_restores(store) == stored, "an unread store was overwritten"
+    assert any("could not be read back" in r.getMessage() for r in caplog.records)
+
+    monkeypatch.setattr(alpaca_module, "get_live_adapter_state", readable)
+    _settle_cancels(client)
+    asyncio.run(adapter.close_all_positions())
+    assert [order.stop_price for order in client.submitted] == [190.0]
+
+
+@pytest.mark.parametrize(
+    "row",
+    [
+        {"restores": ["AAPL"]},
+        {"restores": "AAPL"},
+        {"restores": 123},
+        {"restores": {"AAPL": {"stop_price": 10**400, "settling": [], "stop_side": "sell"}}},
+        {"restores": {"AAPL": {"stop_price": -(10**400), "settling": [], "stop_side": "sell"}}},
+    ],
+)
+def test_a_corrupt_stored_restore_row_never_blocks_the_flatten(monkeypatch, caplog, row) -> None:
+    """#691 review: the reader is total over the stored JSON. A row that is not
+    the shape this file writes - or a stop price no float can hold - is ignored
+    with a CRITICAL; it never raises into ``close_all_positions``, which would
+    turn one corrupt row into an account that can never be flattened."""
+    monkeypatch.setattr(alpaca_module, "_CANCEL_VERIFY_INTERVAL_SECONDS", 0.001)
+    store = _durable_store(monkeypatch)
+    store[f"acct-686|{alpaca_module._PENDING_STOP_RESTORE_STATE_KEY}"] = row
+    client = _FakeTradingClient(positions=[_FakePosition("AAPL", 10.0)])
+
+    with caplog.at_level(logging.CRITICAL, logger=alpaca_module.logger.name):
+        outcome = asyncio.run(_restarted_adapter(client).close_all_positions())
+
+    assert outcome.complete is True
+    assert client.submitted == []
+    assert any("pending stop restore" in r.getMessage() for r in caplog.records)
+
+
+def test_a_carried_level_of_unknown_side_is_not_placed(monkeypatch, caplog) -> None:
+    """#691 review: an entry stored while the position could not be read has no
+    side, so the side check cannot tell whether its level belongs to the
+    position now open. It is not placed - a long's old level on a short is a buy
+    stop below the market - and the refusal is CRITICAL, not silent."""
+    monkeypatch.setattr(alpaca_module, "_CANCEL_VERIFY_INTERVAL_SECONDS", 0.001)
+    store = _durable_store(monkeypatch)
+    store[f"acct-686|{alpaca_module._PENDING_STOP_RESTORE_STATE_KEY}"] = {
+        "restores": {
+            "AAPL": {"stop_price": 190.0, "settling": ["sl-1"], "stop_side": None}
+        }
+    }
+    client = _FakeTradingClient(
+        positions=[_FakePosition("AAPL", -10.0)],
+        close_error=RuntimeError("broker refused to close"),
+    )
+
+    with caplog.at_level(logging.CRITICAL, logger=alpaca_module.logger.name):
+        outcome = asyncio.run(_restarted_adapter(client).close_all_positions())
+
+    assert [o for o in client.submitted if o.stop_price == 190.0] == []
+    assert any(item.endswith(";NO-STOP-RESTORED") for item in outcome.failed)
+    assert any("side is unknown" in r.getMessage() for r in caplog.records)
+    # Re-stored unsided: a later attempt must not adopt the short's side for it.
+    assert _persisted_restores(store)["AAPL"]["stop_side"] is None
+    asyncio.run(_restarted_adapter(client).close_all_positions())
+    assert [o for o in client.submitted if o.stop_price == 190.0] == []
+    assert _persisted_restores(store)["AAPL"]["stop_side"] is None
 
 
 def test_a_symbol_less_leg_left_working_is_reported_as_still_working(
@@ -6874,7 +7064,74 @@ def test_cancel_orders_leaves_other_symbols_and_unmatched_orders() -> None:
     # None of the refs named a listed working order on AAPL: each is
     # ``unmatched`` - "already gone", which proves no retirement (#562 B2).
     assert outcome.unmatched == ("missing", "o1", "sig-1")
-    assert outcome.outstanding is False
+    # But o1 is a working order the refs DO name, on another symbol: a
+    # cross-symbol collision this cancel cannot prove its own, so it is
+    # reported ``unidentified`` instead of resting silently while the
+    # outcome reads complete - mirroring cTrader's cancel_orders_by_symbol
+    # (#642).
+    assert outcome.unidentified == ("order:o1",)
+    assert outcome.complete is False
+
+
+def test_cancel_orders_a_crypto_pair_spelling_is_the_same_symbol() -> None:
+    """Alpaca lists crypto orders as ``BTC/USD`` while the store says
+    ``BTCUSD``: that is the wanted symbol, not a cross-symbol collision
+    (#642) - reporting it ``unidentified`` would block the stamp forever."""
+    client = _FakeTradingClient(orders=[_FakeOrder("o1", "BTC/USD", "buy")])
+
+    outcome = asyncio.run(_adapter(client).cancel_orders({"o1"}, symbol="BTCUSD"))
+
+    assert outcome.unidentified == ()
+    assert client.cancelled == ["o1"]
+
+
+def test_cancel_orders_a_symbol_less_or_hyphenated_listing_is_the_same_symbol() -> None:
+    """An order listed without a symbol, or as ``BTC-USD``, is the wanted
+    symbol's - read through ``_book_symbol_matches`` like every other book
+    reader - never a cross-symbol collision that blocks the sweep (#642)."""
+    client = _FakeTradingClient(
+        orders=[_FakeOrder("o1", "", "buy"), _FakeOrder("o2", "BTC-USD", "buy")]
+    )
+
+    outcome = asyncio.run(
+        _adapter(client).cancel_orders({"o1", "o2"}, symbol="BTCUSD")
+    )
+
+    assert outcome.unidentified == ()
+    assert sorted(client.cancelled) == ["o1", "o2"]
+
+
+def test_cancel_orders_a_terminal_order_on_another_symbol_is_not_a_collision() -> None:
+    """Only WORKING orders are listed: a filled order a ref names on another
+    symbol never reaches the cross-symbol branch, so it cannot block the
+    sweep forever (#642 review)."""
+    client = _FakeTradingClient(orders=[])
+    filled = _FakeOrder("o1", "MSFT", "buy", status="filled")
+    client.history[filled.id] = filled
+
+    outcome = asyncio.run(_adapter(client).cancel_orders({"o1"}, symbol="AAPL"))
+
+    assert outcome.unidentified == ()
+    assert outcome.complete is True
+
+
+def test_cancel_orders_reports_a_cross_symbol_client_id_match_as_unidentified() -> None:
+    """A ref matching only the clientOrderId of an order on another symbol is
+    the same collision (#642)."""
+    client = _FakeTradingClient(
+        orders=[
+            _FakeOrder("o1", "MSFT", "buy"),
+            _FakeOrder("o2", "MSFT", "buy"),  # no ref names it: not ours
+        ]
+    )
+    client.orders[0].client_order_id = "sig-1"
+
+    outcome = asyncio.run(_adapter(client).cancel_orders({"sig-1"}, symbol="AAPL"))
+
+    assert client.cancelled == []
+    assert outcome.unidentified == ("order:o1",)
+    assert outcome.unmatched == ("sig-1",)
+    assert outcome.complete is False
 
 
 def test_cancel_orders_reports_only_refs_that_named_nothing_as_unmatched() -> None:

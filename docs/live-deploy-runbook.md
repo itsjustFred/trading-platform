@@ -320,11 +320,14 @@ clean-up.
 - A flatten whose close is refused restores the stop it cancelled. A stop the flatten itself just
   cancelled can still be listed while that cancel settles; it is not counted as protection (#621):
   the reason ends in `NO-STOP-RESTORED` and no second stop is placed beside it. The adapter keeps
-  the removed stop's price and ids, and every later abandoned flatten of the symbol retries the
-  restore until it succeeds or the position is closed or flat
-  (`live_runner/alpaca_adapter.py::AlpacaLiveAdapter._abandon_flatten`). This memory is
-  in-process: after a daemon restart a still-open position whose stop was cancelled is not
-  restored automatically - check `NO-STOP-RESTORED` in the logs before restarting. The entry-cancel sweep
+  the removed stop's price, ids and side, and every later abandoned flatten of the symbol retries
+  the restore until it succeeds or the position is closed, flat or reopened on the other side;
+  a level stored without a side (the position was unreadable) is never placed, only reported
+  (`live_runner/alpaca_adapter.py::AlpacaLiveAdapter._abandon_flatten`). The entry is written to
+  `live_adapter_state` (key `alpaca_pending_stop_restores`) and read back on first use, so it
+  survives a daemon restart (#686). A CRITICAL `Pending stop restores could not be ...` means the
+  store failed: then a restart can still lose the entry, so check `NO-STOP-RESTORED` in the logs
+  before restarting. The entry-cancel sweep
   (`live_runner/alpaca_adapter.py::AlpacaLiveAdapter.cancel_open_orders`) re-reads an accepted
   cancel still listed as `new` inside the same settle window before it reports it as failed (#622).
 - The `status=all` listing is newest-500-rows at a time, and a mature account fills that page
@@ -368,7 +371,11 @@ clean-up.
   the scoped STOPPED sweep) re-reads its cancels inside the same bound too, adding up to ~3 s
   of lock hold per call: an order still listed `pending_cancel` afterwards is reported as
   `pending_cancel`, anything else still listed as `failed`, so none of those callers reads an
-  unsettled cancel as a retirement (#562). A bracket/OTO entry whose accepted cancel has not
+  unsettled cancel as a retirement (#562). A ref that names a working order on another symbol
+  is reported `unidentified` (the sweep stays incomplete), exactly like cTrader's
+  `live_runner/ctrader_adapter.py::CTraderLiveAdapter.cancel_orders_by_symbol`; the `BTC/USD`
+  and `BTCUSD` spellings of one crypto pair count as the same symbol (#642).
+  A bracket/OTO entry whose accepted cancel has not
   settled by then (still listed, or its read failed) is logged at ERROR ("did not settle inside
   the verify bound"; repeats on later passes log at WARNING) and remembered: the next
   `cancel_orders` on that symbol reads it by id again, and if it filled partly before settling
@@ -381,8 +388,8 @@ clean-up.
   the settled parent (`live_runner/alpaca_adapter.py::AlpacaLiveAdapter._entry_already_reprotected`);
   an attempt that placed nothing (a failed position read, a refused submit) is reported as a
   `reprotect:` failure, so the caller keeps retrying, and is tried again on the next pass, up to
-  3 attempts before a CRITICAL gives up. The memory holds at most 500 orders (past that, an ERROR names the one not
-  followed up) and does not survive a restart; after one, the protective-stop maintenance
+  3 attempts before a CRITICAL gives up. The memory holds at most 500 orders (past that, an
+  ERROR names the one not followed up) and does not survive a restart; after one, the protective-stop maintenance
   scan's canceled-leg alert is what flags a bare position.
 - That verification is scoped to the symbols the sweep cancelled, and the scope is those
   symbols however many cancels it took to clear them - both legs of one orphaned bracket, or two
