@@ -13,6 +13,7 @@ from typing import (
 
 from sqlmodel import (
     Session,
+    col,
     select,
 )
 
@@ -132,7 +133,7 @@ def save_live_balance(record: LiveBalanceRecord) -> None:
 def list_live_accounts() -> list[LiveAccountConfig]:
     init_db()
     with get_session() as session:
-        rows = session.exec(select(LiveAccountModel).order_by(LiveAccountModel.id.asc())).all()
+        rows = session.exec(select(LiveAccountModel).order_by(col(LiveAccountModel.id).asc())).all()
     return [row.to_live_account() for row in rows]
 
 
@@ -355,7 +356,7 @@ def list_live_balances(account_id: str) -> list[LiveBalanceRecord]:
         rows = session.exec(
             select(LiveBalanceModel)
             .where(LiveBalanceModel.account_id == account_id)
-            .order_by(LiveBalanceModel.timestamp.asc(), LiveBalanceModel.id.asc())
+            .order_by(col(LiveBalanceModel.timestamp).asc(), col(LiveBalanceModel.id).asc())
         ).all()
     return [row.to_live_balance() for row in rows]
 
@@ -373,7 +374,7 @@ def get_latest_live_balance(account_id: str) -> LiveBalanceRecord | None:
         row = session.exec(
             select(LiveBalanceModel)
             .where(LiveBalanceModel.account_id == normalized_account_id)
-            .order_by(LiveBalanceModel.timestamp.desc(), LiveBalanceModel.id.desc())
+            .order_by(col(LiveBalanceModel.timestamp).desc(), col(LiveBalanceModel.id).desc())
             .limit(1)
         ).first()
     if row is None:
@@ -410,8 +411,8 @@ def get_latest_live_balances(account_ids: list[str]) -> dict[str, LiveBalanceRec
         row_budget = max(len(normalized_ids) * _LATEST_BALANCES_ROW_BUDGET, 1)
         rows = session.exec(
             select(LiveBalanceModel)
-            .where(LiveBalanceModel.account_id.in_(normalized_ids))
-            .order_by(LiveBalanceModel.timestamp.desc(), LiveBalanceModel.id.desc())
+            .where(col(LiveBalanceModel.account_id).in_(normalized_ids))
+            .order_by(col(LiveBalanceModel.timestamp).desc(), col(LiveBalanceModel.id).desc())
             .limit(row_budget)
         ).all()
 
