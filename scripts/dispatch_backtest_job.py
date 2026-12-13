@@ -23,7 +23,10 @@ failed run, every job the spec expands to must be present. A non-empty
 ``--out`` is refused up front so stale job directories can never merge
 with a fresh download. A failed run still uploads the jobs that finished
 before the failure, so the script downloads them, prints the
-``failed_jobs`` summary and exits non-zero. The default ``--out`` is
+``failed_jobs`` summary and exits non-zero. Each job directory is also
+cross-checked against its ``summary.json`` entry (strategy/symbol/timeframe
+vs ``job.json``, ``stats`` vs ``stats.json``, ``trade_count`` vs the
+``trades.parquet`` row count) and a mismatch is refused (#671). The default ``--out`` is
 ``<DATA_DIR>/backtest_jobs/<spec-name>``.
 
 Run from the repository root::
@@ -66,6 +69,9 @@ import import_origin as _guard
 
 _guard.ensure_own_checkout("dispatch_backtest_job")
 # --- end import-origin guard ---
+import pyarrow as pa  # noqa: E402
+import pyarrow.parquet as pq  # noqa: E402
+
 import shared  # noqa: F401,E402
 from runner.job import JobSpec, JobSpecError, expand_jobs  # noqa: E402
 from scripts.ci import backtest_job_inputs as _inputs  # noqa: E402
@@ -359,6 +365,11 @@ def _verify_downloaded_jobs(root: Path, spec: JobSpec) -> None:
             f"match the {SUMMARY_JSON} jobs index {sorted(summary_dirs)} "
             "— refusing to keep an incomplete or foreign result tree"
         )
+    # Names alone prove nothing about content: cross-check every directory
+    # against its own summary entry (#671).
+    entries = _summary_entries_by_directory(summary)
+    for directory in sorted(result_dirs):
+        _verify_job_contents(directory, entries[directory.name])
     # A self-consistent artifact can still be a subset of the dispatched
     # spec: the run at --ref may expand or deduplicate it differently.
     # run_jobs is fail-fast, so only a run that reports "failed" may hold
@@ -433,6 +444,120 @@ def _verified_job_dir(
             "object — refusing to keep an unverified result"
         )
     return canonical
+
+
+def _summary_entries_by_directory(payload: object) -> dict[str, dict]:
+    """``summary.json`` ``jobs[]`` entries keyed by their ``directory``.
+
+    ``_summary_job_dirs`` has already proven every entry is a dict with a
+    directory name; a directory listed twice is refused here — one result
+    directory cannot satisfy two entries.
+    """
+    jobs = payload.get("jobs") if isinstance(payload, dict) else None
+    entries: dict[str, dict] = {}
+    for entry in jobs or []:
+        name = entry["directory"]
+        if name in entries:
+            raise JobSpecError(
+                f"downloaded {SUMMARY_JSON} lists directory {name!r} more "
+                "than once — refusing to keep an ambiguous result tree"
+            )
+        entries[name] = entry
+    return entries
+
+
+def _canonical_json(value: object) -> str:
+    """Order-independent JSON text; compares NaN/inf by spelling, not ``==``."""
+    return json.dumps(value, sort_keys=True)
+
+
+def _verify_job_contents(directory: Path, entry: dict) -> None:
+    """Cross-check one result directory against its ``summary.json`` entry.
+
+    The directory's ``job.json`` must agree with the entry's
+    ``strategy``/``symbol``/``timeframe``, its ``stats.json`` must equal the
+    entry's ``stats`` and its ``trades.parquet`` must hold exactly
+    ``trade_count`` rows (#671). Every failure names the directory and the
+    field; a missing or mistyped field is a failure too, never a skip.
+
+    Whole-dict equality on ``stats`` is sound because
+    ``scripts/ci/sanitize_backtest_results.py`` filters BOTH copies through
+    the same ``_sanitize_stats`` — ``stats.json`` with the timeframe from the
+    sibling ``job.json``, the entry with its own ``timeframe`` — so they keep
+    identical key sets exactly when the two timeframes agree, which the
+    identity check above it has just proven.
+    """
+    name = directory.name
+    job = JobSpec.model_validate_json(
+        (directory / _JOB_JSON_NAME).read_text(encoding="utf-8")
+    )
+    expected_identity = {
+        "strategy": job.strategy,
+        "symbol": job.symbols[0],
+        "timeframe": job.timeframes[0],
+    }
+    for field, expected in expected_identity.items():
+        if entry.get(field) != expected:
+            raise JobSpecError(
+                f"downloaded {SUMMARY_JSON} entry for {name!r} has {field} "
+                f"{entry.get(field)!r} but its {_JOB_JSON_NAME} says "
+                f"{expected!r} — refusing to keep a tree that disagrees "
+                "with its own index"
+            )
+
+    summary_stats = entry.get("stats")
+    try:
+        stats_json = json.loads(
+            (directory / "stats.json").read_text(encoding="utf-8")
+        )
+    except (OSError, ValueError) as exc:
+        raise JobSpecError(
+            f"downloaded {name}/stats.json is not valid JSON: {exc}"
+        ) from exc
+    if not isinstance(summary_stats, dict) or not isinstance(stats_json, dict):
+        raise JobSpecError(
+            f"downloaded {SUMMARY_JSON} entry for {name!r} and "
+            f"{name}/stats.json must both hold a stats object — refusing "
+            "to keep stats that cannot be cross-checked"
+        )
+    if _canonical_json(summary_stats) != _canonical_json(stats_json):
+        differing = sorted(
+            key
+            for key in summary_stats.keys() | stats_json.keys()
+            if key not in summary_stats
+            or key not in stats_json
+            or _canonical_json(summary_stats[key])
+            != _canonical_json(stats_json[key])
+        )
+        raise JobSpecError(
+            f"downloaded {SUMMARY_JSON} entry for {name!r} has stats that "
+            f"differ from {name}/stats.json (keys: {differing}) — refusing "
+            "to keep results that contradict their own index"
+        )
+
+    trade_count = entry.get("trade_count")
+    if (
+        not isinstance(trade_count, int)
+        or isinstance(trade_count, bool)
+        or trade_count < 0
+    ):
+        raise JobSpecError(
+            f"downloaded {SUMMARY_JSON} entry for {name!r} has trade_count "
+            f"{trade_count!r}, not a non-negative integer"
+        )
+    try:
+        rows = pq.ParquetFile(directory / "trades.parquet").metadata.num_rows
+    except (OSError, ValueError, pa.ArrowException) as exc:
+        raise JobSpecError(
+            f"downloaded {name}/trades.parquet is not a readable parquet "
+            f"file: {exc}"
+        ) from exc
+    if rows != trade_count:
+        raise JobSpecError(
+            f"downloaded {SUMMARY_JSON} entry for {name!r} has trade_count "
+            f"{trade_count} but {name}/trades.parquet holds {rows} rows — "
+            "refusing to keep a truncated or mismatched trades file"
+        )
 
 
 def _read_summary(root: Path) -> object:

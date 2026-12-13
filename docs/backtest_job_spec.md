@@ -820,8 +820,18 @@ artifact is an allowlist — `summary.json` at the root and the four
 `run_job` output names one level down, nothing else — and every result
 directory must carry all four outputs (with `result.json` a JSON object), match the `summary.json` jobs
 index exactly (a truncated upload that dropped a whole directory is
-refused), and have its `job.json` verified against the dispatched spec,
-all inside the download temp dir — before anything is copied into
+refused), and have its `job.json` verified against the dispatched spec.
+Each directory is then cross-checked against its own `summary.json` entry
+(`scripts/dispatch_backtest_job.py::_verify_job_contents`): the entry's
+`strategy`/`symbol`/`timeframe` must equal the directory's `job.json`, its
+`stats` must equal `stats.json` (compared as canonical JSON, so identical
+`NaN`s match) and its `trade_count` must equal the row count of
+`trades.parquet`; a missing, mistyped or differing field — or a directory
+listed twice — is refused, naming the directory and the field. Whole-dict
+equality on `stats` is sound because the sanitizer filters both copies
+through the same `_sanitize_stats` (keyed on the same timeframe once the
+identity check has passed), so no key subset is needed. All of this runs
+inside the download temp dir — before anything is copied into
 `--out` — and a mismatch fails loudly leaving the destination untouched.
 
 ```bash
