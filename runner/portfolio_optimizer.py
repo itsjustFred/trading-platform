@@ -13,7 +13,7 @@ import json
 import logging
 import math
 import re
-from collections.abc import Iterable
+from collections.abc import Iterable, Mapping
 from dataclasses import dataclass
 from datetime import date, datetime, timezone
 from pathlib import Path
@@ -40,6 +40,34 @@ logger = logging.getLogger(__name__)
 #: observation because risk-adjusted ratios need one sample per trading day,
 #: not one per bar.
 MIN_OOS_DAILY_OBSERVATIONS = 20
+
+#: Risk-adjusted performance ratios that are meaningless on an undersized
+#: out-of-sample holdout (#133). Factual fields (trade counts, pnl, returns
+#: in currency) stay: they describe what happened, not whether it is
+#: statistically meaningful.
+OOS_RISK_METRIC_KEYS = frozenset(
+    {
+        "sharpe_ratio",
+        "sharpe",
+        "sortino_ratio",
+        "sortino",
+        "calmar_ratio",
+        "calmar",
+        "max_drawdown_pct",
+        "max_drawdown",
+        "psr",
+        "deflated_sharpe_ratio",
+    }
+)
+
+
+def withhold_oos_risk_metrics(stats: Mapping[str, Any]) -> dict[str, Any]:
+    """Drop risk-adjusted ratios from OOS stats below the daily minimum."""
+    return {
+        key: value
+        for key, value in dict(stats).items()
+        if key not in OOS_RISK_METRIC_KEYS
+    }
 
 
 def daily_observation_count(times: Any) -> int:
