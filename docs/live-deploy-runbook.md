@@ -165,7 +165,7 @@ opt-in is refused the same way. There is no path where the mode is silently igno
   the deployment's broker cannot execute is just as fatal. Those three stages build the processor
   the deployment actually runs (bot config merged with the deployment's
   `signal_processor_config`, exactly as the daemon builds it) and ask it for the mode
-  (`live_runner.deployment_validation.validate_live_deployment_trailing_mode`). A deployment that sets
+  (`live_runner/deployment_validation.py::validate_live_deployment_trailing_mode`). A deployment that sets
   the override explicitly is covered by the check above and is not built twice.
 - Signal time: the signal-processor gate and the order-preparation gate both check the mode
   against the adapter that would submit the order (broker table and the adapter's own
@@ -1271,7 +1271,7 @@ check" above.
 
 ### Enforcement points (fail closed)
 
-All of them call the one function `runner.promotion_enforcement.enforce_promotion_gate`
+All of them call the one function `runner/promotion_enforcement.py::enforce_promotion_gate`
 with the deployment and their own real-money verdict, taken from the same
 source the demo-only block uses there. Unknown means real money.
 
@@ -1849,7 +1849,7 @@ not tracked.
 The daemon trades `internal` deployments through the
 internal strategy runner (#348) — but only when the deployment opted in
 (`settings["internal_runner_enabled"]` truthy) and its `strategy_name` resolves through
-`runner.promotion_enforcement.strategy_target` (a bare slug naming `strategies/<name>/<name>.py`). An ACTIVE
+`runner/promotion_enforcement.py::strategy_target` (a bare slug naming `strategies/<name>/<name>.py`). An ACTIVE
 `internal` deployment that fails either check — and any stored `signal_source` that is neither `internal`
 nor the retired `discord` — has no runner behind it: it still gets a broker adapter and an execution listener, so the
 dashboard and the listener log make it look live, but it will never place an order.
