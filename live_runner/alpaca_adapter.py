@@ -8103,6 +8103,15 @@ class AlpacaLiveAdapter(BaseLiveAdapter):
                 unidentified.append(f"order:{_order_attr(order, 'id', None)!r}")
                 continue
             symbol = _order_symbol(order) or leg_symbols.get(order_id, "")
+            if not symbol:
+                # Neither the order nor the parent it rests under names a
+                # symbol, so nothing proves it is not a live position's stop -
+                # and since #590 this account-wide sweep runs while other
+                # deployments hold positions. Fail closed: leave it resting
+                # and keep the sweep incomplete (#633).
+                kind = "leg" if order_id in leg_symbols else "order"
+                unidentified.append(f"{kind}:{order_id}:unresolved-symbol")
+                continue
             if crypto_pair_key(symbol) in open_symbol_keys:
                 continue
             try:
@@ -8130,20 +8139,14 @@ class AlpacaLiveAdapter(BaseLiveAdapter):
             # per pass is what turns a long history into a rate limit, and a rate
             # limit fails the sweep closed - the retry then pays the same price. A
             # leg is found under the filled parent of its own symbol, so those
-            # symbols are enough. An id whose symbol could not be resolved has no
-            # such bound, and the sweep reads account-wide rather than assume it.
+            # symbols are enough. Every cancelled id has one: an order whose
+            # symbol could not be resolved is never cancelled (#633).
             #
             # The bound is the symbols, not the count of cancels: one symbol can
             # carry several cancels - both legs of an orphaned bracket, or two
             # brackets on one symbol - and counting ids instead of the symbols they
-            # sit on would fall back to the account-wide re-read on exactly the
-            # ordinary bracket sweep. So only an unresolved symbol, which names no
-            # bound at all, widens the scope.
-            verify_symbols: set[str] | None = {
-                symbol for symbol in cancelled_symbols.values() if symbol
-            }
-            if any(not symbol for symbol in cancelled_symbols.values()):
-                verify_symbols = None
+            # sit on would widen the scope on exactly the ordinary bracket sweep.
+            verify_symbols: set[str] | None = set(cancelled_symbols.values())
             cancelled_ids = set(cancelled)
 
             def _cancelled_still_resting(orders: list[Any]) -> bool:

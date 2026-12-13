@@ -3046,6 +3046,29 @@ def test_the_orphan_sweep_places_a_leg_by_the_parent_it_rests_under() -> None:
     assert "sl-leg" in flat.cancelled
 
 
+def test_the_orphan_sweep_never_cancels_a_leg_whose_symbol_cannot_be_resolved() -> None:
+    """#633: a leg AND its parent both without a symbol name no position.
+
+    Read as "", the leg would be cancelled while other deployments hold live
+    positions (the scoped STOPPED path runs this account-wide sweep) - it may
+    be a live position's stop. It is reported ``unidentified`` instead, so the
+    sweep fails closed and the leg rests.
+    """
+    client = _BracketPositionClient(positions=[_FakePosition("MSFT", 5.0)])
+    client.parent.symbol = ""
+    for leg in client.parent.legs:
+        leg.symbol = ""
+
+    outcome = asyncio.run(_adapter(client).cancel_orphaned_protections())
+
+    assert client.cancelled == []
+    assert outcome.complete is False
+    assert any(
+        item.startswith("leg:") and item.endswith(":unresolved-symbol")
+        for item in outcome.unidentified
+    ), outcome
+
+
 def test_the_orphan_sweep_scopes_its_verification_to_the_symbols_it_cancelled() -> None:
     """The verification is not a second account-wide history scan.
 
@@ -3061,19 +3084,9 @@ def test_the_orphan_sweep_scopes_its_verification_to_the_symbols_it_cancelled() 
     assert outcome.complete is True
     verification = _status_all_requests(client)[-1]
     assert verification.symbols == ["AAPL"]
-
-    client = _BracketPositionClient(positions=[])
-    client.parent.symbol = ""
-    for leg in client.parent.legs:
-        leg.symbol = ""
-    client.orders = []
-
-    outcome = asyncio.run(_adapter(client).cancel_orphaned_protections())
-
-    assert outcome.complete is True
-    # A symbol nobody could resolve has no bound, so the sweep verifies on the
-    # whole account rather than assume one.
-    assert _status_all_requests(client)[-1].symbols is None
+    # A symbol nobody could resolve is never cancelled, so it never widens the
+    # verification either (#633, see
+    # test_the_orphan_sweep_never_cancels_a_leg_whose_symbol_cannot_be_resolved).
 
 
 def test_the_orphan_sweep_scopes_its_verification_after_two_cancels_on_one_symbol() -> None:

@@ -376,8 +376,10 @@ clean-up.
   symbols however many cancels it took to clear them - both legs of one orphaned bracket, or two
   brackets on one symbol, do not widen it, because the daemon runs this sweep every sync tick
   and retries while it is incomplete, so two 20-page nested scans per pass is what turns a long
-  order history into a rate limit. Only an id whose symbol could not be resolved falls back to
-  account-wide, because that id names no bound.
+  order history into a rate limit. An order whose symbol cannot be resolved - neither it nor
+  the parent it rests under names one - is never cancelled: it may be a live position's stop,
+  so it is reported `unidentified` (`leg:<id>:unresolved-symbol`) and the sweep stays
+  incomplete (#633).
 - The flatten places a held leg by the parent it rests under, in both its cancel list and its
   cancel verification: a leg that arrives without a symbol of its own is still on the symbol
   being flattened. Read as "another symbol" it survives the cancel, its stop keeps reserving the
