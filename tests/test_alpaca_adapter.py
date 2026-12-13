@@ -1837,6 +1837,11 @@ def test_a_carried_level_of_unknown_side_is_not_placed(monkeypatch, caplog) -> N
     assert [o for o in client.submitted if o.stop_price == 190.0] == []
     assert any(item.endswith(";NO-STOP-RESTORED") for item in outcome.failed)
     assert any("side is unknown" in r.getMessage() for r in caplog.records)
+    # Re-stored unsided: a later attempt must not adopt the short's side for it.
+    assert _persisted_restores(store)["AAPL"]["stop_side"] is None
+    asyncio.run(_restarted_adapter(client).close_all_positions())
+    assert [o for o in client.submitted if o.stop_price == 190.0] == []
+    assert _persisted_restores(store)["AAPL"]["stop_side"] is None
 
 
 def test_a_symbol_less_leg_left_working_is_reported_as_still_working(

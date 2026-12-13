@@ -7434,6 +7434,11 @@ class AlpacaLiveAdapter(BaseLiveAdapter):
         flatten of the symbol retries it (#621): by then the cancelled stop has
         usually left the book, so this attempt would otherwise see nothing it
         removed and nothing to restore at.
+
+        The entry is stored durably (#686) with the side of the position the
+        stop was cut from. It is dropped when the position is now on the other
+        side, and a level stored without a side (the position was unreadable)
+        is never placed - it is reported ``NO-STOP-RESTORED`` with a CRITICAL.
         """
         await self._load_pending_stop_restores()
         key = _flatten_marker_key(symbol)
