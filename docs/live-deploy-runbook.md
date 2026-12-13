@@ -370,11 +370,15 @@ clean-up.
   `pending_cancel`, anything else still listed as `failed`, so none of those callers reads an
   unsettled cancel as a retirement (#562). A bracket/OTO entry whose accepted cancel has not
   settled by then (still listed, or its read failed) is logged at ERROR ("did not settle inside
-  the verify bound") and remembered: the next `cancel_orders` on that symbol reads it by id
-  again, and if it filled partly before settling `canceled` - the cancel cascades onto its
-  bracket legs - those shares get the same reducing OCO as a fill during the cancel, and the
-  refs read `executed` (`live_runner/alpaca_adapter.py::AlpacaLiveAdapter._follow_up_unsettled_entry_cancels`,
-  #649). The memory does not survive a restart; after one, the protective-stop maintenance
+  the verify bound"; repeats on later passes log at WARNING) and remembered: the next
+  `cancel_orders` on that symbol reads it by id again, and if it filled partly before settling
+  `canceled` or `expired` - the cancel cascades onto its bracket legs - those shares get the
+  same reducing OCO as a fill during the cancel, and the refs read `executed`
+  (`live_runner/alpaca_adapter.py::AlpacaLiveAdapter._follow_up_unsettled_entry_cancels`,
+  #649). Any other terminal status is logged at ERROR for a manual stop check. A pass that
+  cancels the order again and settles it itself drops it from memory, so a fill is never
+  re-protected twice. The memory holds at most 500 orders (past that, an ERROR names the one not
+  followed up) and does not survive a restart; after one, the protective-stop maintenance
   scan's canceled-leg alert is what flags a bare position.
 - That verification is scoped to the symbols the sweep cancelled, and the scope is those
   symbols however many cancels it took to clear them - both legs of one orphaned bracket, or two

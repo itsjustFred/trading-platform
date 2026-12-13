@@ -14132,6 +14132,123 @@ def test_an_unsettled_entry_cancel_settling_without_a_naked_fill_places_nothing(
     assert adapter._unsettled_entry_cancels == {}
 
 
+def test_a_remembered_cancel_the_next_pass_settles_itself_is_not_followed_up_again(
+    monkeypatch,
+) -> None:
+    """#699 verify F1: the cancel stays unsettled on the first pass, so it is
+    remembered. On the retry it is still working when the follow-up reads it,
+    so this pass cancels it again; that cancel settles ``canceled`` after a
+    40-share fill, and the pass re-protects the shares itself. The memory
+    must drop the order then. Otherwise a third pass follows it up again and
+    puts a second full-size OCO over the same 40 shares."""
+    monkeypatch.setattr(alpaca_module, "_CANCEL_VERIFY_INTERVAL_SECONDS", 0.0)
+    entry_id = str(uuid4())
+
+    class _SettlesOnSecondCancel(_UnsettledThenFilledCancel):
+        settle_on_cancel = False
+
+        def cancel_order_by_id(self, order_id: str) -> None:
+            super().cancel_order_by_id(order_id)
+            if self.settle_on_cancel:
+                self.settle(40.0)
+
+    parent = _pending_bracket_parent(filled=0.0, client_order_id=entry_id)
+    client = _SettlesOnSecondCancel(
+        orders=[parent], positions=[], faithful_leg_nesting=True
+    )
+    adapter = _adapter(client)
+    first = asyncio.run(adapter.cancel_orders({entry_id}, symbol="NVDA"))
+    assert first.outstanding, first
+
+    client.settle_on_cancel = True
+    client.positions = [_FakePosition("NVDA", 40.0)]
+    second = asyncio.run(adapter.cancel_orders({entry_id}, symbol="NVDA"))
+    assert entry_id in second.executed, second
+    assert len(client.submitted) == 1, client.submitted
+    assert adapter._unsettled_entry_cancels == {}
+
+    asyncio.run(adapter.cancel_orders({entry_id}, symbol="NVDA"))
+    assert len(client.submitted) == 1, client.submitted
+
+
+def test_a_cancel_unsettled_on_every_pass_logs_error_once_then_warning(
+    monkeypatch, caplog
+) -> None:
+    """#699 verify N2: the daemon retries a stuck cancel every sync tick. The
+    first pass names it at ERROR; repeats log at WARNING so they do not bury
+    the alert channel."""
+    import logging
+
+    monkeypatch.setattr(alpaca_module, "_CANCEL_VERIFY_INTERVAL_SECONDS", 0.0)
+    entry_id = str(uuid4())
+    client = _unsettled_cancel_client(entry_id, [])
+    adapter = _adapter(client)
+
+    with caplog.at_level(logging.WARNING):
+        for _ in range(3):
+            asyncio.run(adapter.cancel_orders({entry_id}, symbol="NVDA"))
+
+    levels = [
+        record.levelno
+        for record in caplog.records
+        if "did not settle" in record.getMessage()
+    ]
+    assert levels == [logging.ERROR, logging.WARNING, logging.WARNING], levels
+    assert list(adapter._unsettled_entry_cancels) == [parent_id(client)]
+
+
+def parent_id(client) -> str:
+    return str(client.orders[0].id)
+
+
+def test_unsettled_entry_cancels_past_the_cap_are_not_remembered(
+    monkeypatch, caplog
+) -> None:
+    """#699 verify N4: the memory is bounded. Past the cap, a stuck cancel is
+    still reported outstanding and is logged at ERROR as not followed up.
+    The dict does not grow without limit."""
+    import logging
+
+    monkeypatch.setattr(alpaca_module, "_CANCEL_VERIFY_INTERVAL_SECONDS", 0.0)
+    monkeypatch.setattr(alpaca_module, "_UNSETTLED_ENTRY_CANCEL_LIMIT", 0)
+    entry_id = str(uuid4())
+    adapter = _adapter(_unsettled_cancel_client(entry_id, []))
+
+    with caplog.at_level(logging.ERROR):
+        outcome = asyncio.run(adapter.cancel_orders({entry_id}, symbol="NVDA"))
+
+    assert outcome.outstanding, outcome
+    assert adapter._unsettled_entry_cancels == {}
+    assert any(
+        "this one is not" in record.getMessage() for record in caplog.records
+    ), [record.getMessage() for record in caplog.records]
+
+
+def test_a_remembered_cancel_settling_done_for_day_after_a_fill_is_an_error(
+    monkeypatch, caplog
+) -> None:
+    """#699 verify N3: the follow-up cannot act on a ``done_for_day`` status,
+    even one with a 40-share fill. It logs the order at ERROR and never
+    reports it as ``executed``."""
+    import logging
+
+    monkeypatch.setattr(alpaca_module, "_CANCEL_VERIFY_INTERVAL_SECONDS", 0.0)
+    entry_id = str(uuid4())
+    client = _unsettled_cancel_client(entry_id, [])
+    adapter = _adapter(client)
+    asyncio.run(adapter.cancel_orders({entry_id}, symbol="NVDA"))
+
+    client.settle(40.0, status="done_for_day")
+    with caplog.at_level(logging.ERROR):
+        outcome = asyncio.run(adapter.cancel_orders({entry_id}, symbol="NVDA"))
+
+    assert entry_id not in outcome.executed, outcome
+    assert client.submitted == []
+    assert any(
+        "cannot be followed up" in record.getMessage() for record in caplog.records
+    ), [record.getMessage() for record in caplog.records]
+
+
 def test_an_entry_cancel_whose_verify_read_failed_is_followed_up(
     monkeypatch,
 ) -> None:

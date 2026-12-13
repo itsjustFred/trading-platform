@@ -2,6 +2,7 @@ from __future__ import annotations
 
 import asyncio
 import inspect
+import logging
 import math
 import os
 import re
@@ -166,6 +167,9 @@ _REPROTECT_RECONCILE_STATE_KEY = "alpaca_reprotect_reconcile_after"
 #: Bound on remembered ``close_position`` order ids used to classify flatten
 #: fills (#350 review); flattens are rare events, so this only guards leaks.
 _FLATTEN_ORDER_ID_LIMIT = 500
+#: Bound on remembered unsettled entry-parent cancels (#649). A stuck cancel
+#: is rare, so this only guards leaks.
+_UNSETTLED_ENTRY_CANCEL_LIMIT = 500
 #: How long a ``close_position`` submit counts as "in flight" for fill
 #: attribution: the stream can deliver the fill before the HTTP response
 #: hands back the broker order id to remember (#350 review).
@@ -6695,6 +6699,7 @@ class AlpacaLiveAdapter(BaseLiveAdapter):
                     order_id: (listed_by_id[order_id], refs_by_order[order_id])
                     for order_id in sorted(cancel_accepted - settled_ids - planned)
                 },
+                handled=cancel_accepted,
             )
         return ControlOutcome(
             completed=completed,
@@ -6706,23 +6711,64 @@ class AlpacaLiveAdapter(BaseLiveAdapter):
         )
 
     def _remember_unsettled_entry_cancels(
-        self, symbol: str, unsettled: Mapping[str, tuple[Any, set[str]]]
+        self,
+        symbol: str,
+        unsettled: Mapping[str, tuple[Any, set[str]]],
+        *,
+        handled: Collection[str],
     ) -> None:
         """Remember accepted entry-parent cancels that have not settled (#649).
 
         Only bracket/OTO parents: their cancel cascades onto the legs that
         protect a fill, so a partial fill that lands after the settle bound
         is unprotected. A parent with a pre-cancel re-protection plan is
-        left to that plan's own stuck-parent alert. Each is named at ERROR
-        so an operator can tie a later bare position to it.
+        left to that plan's own stuck-parent alert.
+
+        ``handled`` is every order this pass cancelled again. Each one is
+        dropped from memory first: this pass already settled it, re-protected
+        it or planned for it. Only the ones in ``unsettled`` are put back, so
+        a later pass never follows up (and re-protects) a fill twice (#699
+        verify F1). A newly stuck cancel is named at ERROR so an operator can
+        tie a later bare position to it. A repeat on a later pass logs at
+        WARNING, so the per-tick retry does not bury the alert channel.
         """
+        previously = {
+            order_id
+            for order_id in handled
+            if self._unsettled_entry_cancels.pop(order_id, None) is not None
+        }
         for order_id, (order, order_refs) in unsettled.items():
             if _order_class_text(order) not in _ENTRY_ORDER_CLASSES:
+                continue
+            if (
+                order_id not in previously
+                and len(self._unsettled_entry_cancels)
+                >= _UNSETTLED_ENTRY_CANCEL_LIMIT
+            ):
+                # Leak guard only: a stuck cancel is rare. Past the cap the
+                # cancel is still reported outstanding to its caller, which
+                # retries it, but it is no longer followed up by id.
+                logger.error(
+                    "Alpaca entry cancel %s on %s did not settle, and %d "
+                    "unsettled entry cancels are already being followed up; "
+                    "this one is not - check its position's stop by hand",
+                    order_id,
+                    symbol,
+                    len(self._unsettled_entry_cancels),
+                    extra={
+                        "data": {
+                            "account_id": self.account_id,
+                            "symbol": symbol,
+                            "order_id": order_id,
+                        }
+                    },
+                )
                 continue
             self._unsettled_entry_cancels[order_id] = _UnsettledEntryCancel(
                 symbol=symbol, order=order, refs=frozenset(order_refs)
             )
-            logger.error(
+            logger.log(
+                logging.WARNING if order_id in previously else logging.ERROR,
                 "Alpaca entry cancel %s on %s did not settle inside the verify "
                 "bound; a fill that lands before it settles loses its bracket "
                 "stop. The next cancel pass on %s re-reads it and re-protects "
@@ -6777,16 +6823,17 @@ class AlpacaLiveAdapter(BaseLiveAdapter):
                 continue
             del self._unsettled_entry_cancels[order_id]
             order_refs = set(pending.refs & refs)
-            if _order_has_executed_qty(settled) or status == "filled":
+            if status == "filled":
                 named |= order_refs
                 executed |= order_refs
-                if status in {"canceled", "expired"}:
-                    await self._reprotect_fill_during_cancel(
-                        client, pending.order, symbol
-                    )
                 continue
             if status in {"canceled", "expired"}:
                 named |= order_refs
+                if _order_has_executed_qty(settled):
+                    executed |= order_refs
+                    await self._reprotect_fill_during_cancel(
+                        client, pending.order, symbol
+                    )
                 continue
             logger.error(
                 "Alpaca unsettled entry cancel %s on %s settled %s; whether "
