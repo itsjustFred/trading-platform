@@ -16,16 +16,19 @@ from datetime import (
 )
 from typing import (
     Any,
+    cast,
 )
 from uuid import (
     uuid4,
 )
 
 from sqlalchemy import (
+    CursorResult,
     text,
 )
 from sqlmodel import (
     Session,
+    col,
     select,
 )
 
@@ -176,7 +179,8 @@ def pause_live_deployment_for_order_conflict(deployment_id: str) -> str:
             {"now": now, "deployment_id": normalized},
         )
         session.commit()
-    return CONFLICT_HALT_PAUSED if int(result.rowcount or 0) == 1 else CONFLICT_HALT_ALREADY_HALTED
+    halted_now = int(cast(CursorResult[Any], result).rowcount or 0) == 1
+    return CONFLICT_HALT_PAUSED if halted_now else CONFLICT_HALT_ALREADY_HALTED
 
 
 def entries_halt_marker_is_halted(value: object) -> bool:
@@ -328,7 +332,7 @@ def mark_live_deployment_stopped_enforced(deployment_id: str) -> bool:
             {"now": now, "deployment_id": normalized},
         )
         session.commit()
-        return int(result.rowcount or 0) == 1
+        return int(cast(CursorResult[Any], result).rowcount or 0) == 1
 
 
 def clear_live_deployment_stopped_enforced(deployment_id: str) -> bool:
@@ -584,7 +588,7 @@ def read_live_kill_switch_scopes() -> dict[str, str]:
     with get_session() as session:
         rows = session.exec(
             select(LiveKillSwitchModel.scope, LiveKillSwitchModel.mode).where(
-                LiveKillSwitchModel.cleared_at.is_(None)
+                col(LiveKillSwitchModel.cleared_at).is_(None)
             )
         ).all()
     return {str(scope): str(mode) for scope, mode in rows}
@@ -600,7 +604,7 @@ def list_stopped_enforced_deployment_ids() -> set[str]:
     with get_session() as session:
         rows = session.exec(
             select(LiveDeploymentModel.id).where(
-                LiveDeploymentModel.stopped_enforced_at.is_not(None)
+                col(LiveDeploymentModel.stopped_enforced_at).is_not(None)
             )
         ).all()
     return {str(row) for row in rows}
@@ -693,8 +697,8 @@ def list_live_control_audit(
             )
         rows = session.exec(
             statement.order_by(
-                LiveControlAuditModel.created_at.desc(),
-                LiveControlAuditModel.id.desc(),
+                col(LiveControlAuditModel.created_at).desc(),
+                col(LiveControlAuditModel.id).desc(),
             )
             .offset(bounded_offset)
             .limit(bounded)
@@ -762,7 +766,7 @@ def list_live_loss_breaker_states(
     init_db()
     with get_session() as session:
         statement = select(LiveLossBreakerStateModel).order_by(
-            LiveLossBreakerStateModel.scope.asc()
+            col(LiveLossBreakerStateModel.scope).asc()
         )
         if account_id is not None:
             statement = statement.where(
