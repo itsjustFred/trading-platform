@@ -138,3 +138,39 @@ class TestSourceFidelity:
         explicit_entries, explicit_exits, _, _ = mod.generate_signals(df, source_defaults)
         assert entries.equals(explicit_entries)
         assert exits.equals(explicit_exits)
+
+    def test_default_zscore_stop_fires_at_minus_four(self):
+        """A long entered near z = -2.5 is stopped out on the first bar at or below -4.0.
+
+        The random-walk frame never reaches -4, so the stop threshold gets
+        its own frame: calm bars, then a slow slide whose z-score steps
+        -2.52, -3.36, -3.87, -4.07, -4.08. Only a stop in (3.87, 4.07] exits
+        on exactly the -4.07 bar.
+        """
+        import numpy as np
+        import pandas as pd
+
+        mod = _load_strategy()
+        log_returns = np.concatenate(
+            [0.002 * np.sin(np.arange(120)), np.full(15, -0.002), np.zeros(20)]
+        )
+        close = pd.Series(100 * np.exp(np.cumsum(log_returns)))
+        df = pd.DataFrame(
+            {
+                "close": close,
+                "high": close * 1.005,
+                "low": close * 0.995,
+                "open": close.shift(1).fillna(close.iloc[0]),
+                "volume": 1_000_000.0,
+            }
+        )
+
+        entries, exits, ind, _ = mod.generate_signals(df, {})
+        assert entries.any() and exits.any()
+        first_entry = int(entries.to_numpy().argmax())
+        first_exit = int(exits.to_numpy().argmax())
+        zscore = ind["ZScore"]
+        held = zscore.iloc[first_entry:first_exit]
+        assert (held > -4.0).all(), "the position must be held while z is above -4"
+        assert zscore.iloc[first_exit] <= -4.0
+        assert ind["exit_reason"].iloc[first_exit] == "zscore_stop"
