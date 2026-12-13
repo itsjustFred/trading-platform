@@ -680,8 +680,12 @@ export function CreateBacktestModal({
                   onChange={(e) => updateRules({ flattenOnTrip: e.target.checked })}
                   disabled={!rulesForm.lossBreakerEnabled}
                 />
-                Also close all open positions when a limit is hit (prop-firm style; live does not)
+                Also close all open positions when a limit is hit
               </label>
+              <div style={hintStyle}>
+                Like prop-firm accounts that force-close everything at their loss limit. Our live
+                trading does not do this: there a hit limit only blocks new positions.
+              </div>
 
               <div style={{ ...labelStyle, marginBottom: 0 }}>Broker minimum volume</div>
               <div style={hintStyle}>
