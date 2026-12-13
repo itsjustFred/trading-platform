@@ -1510,6 +1510,39 @@ class _PendingStopRestore(NamedTuple):
     stop_side: str | None = None
 
 
+def _merge_carried_restore(
+    symbol: str,
+    carried: _PendingStopRestore | None,
+    stop_price: float | None,
+    cancelled: frozenset[str],
+) -> tuple[float | None, frozenset[str], float | None]:
+    """Fold a carried restore into this flatten's: ``(stop_price, settling, unsided_level)``.
+
+    The carried ids stay settling. A carried level fills in only when this
+    flatten read none. A level carried without a side came from a position
+    nobody could read, so nothing can tell whether it belongs to the position
+    now open - a long's level on a short is a buy stop below the market. It is
+    returned as ``unsided_level`` (kept, never placed) instead.
+    """
+    if carried is None:
+        return stop_price, cancelled, None
+    settling = cancelled | carried.settling
+    if carried.stop_side is not None or carried.stop_price is None:
+        return (
+            stop_price if stop_price is not None else carried.stop_price,
+            settling,
+            None,
+        )
+    if stop_price is None:
+        logger.critical(
+            "Not placing a carried stop level: the side is unknown, so it may belong "
+            "to a position on the other side; the position is unprotected until a "
+            "stop is placed",
+            extra={"data": {"symbol": symbol, "carried_stop_price": carried.stop_price}},
+        )
+    return stop_price, settling, carried.stop_price
+
+
 def _parse_pending_stop_restore(raw: Any) -> _PendingStopRestore | None:
     """A stored pending restore, or ``None`` when the row is not one."""
     if not isinstance(raw, dict):
@@ -7445,52 +7478,12 @@ class AlpacaLiveAdapter(BaseLiveAdapter):
         carried = self._pending_stop_restores.get(key)
         if not cancelled and carried is None:
             return reason
-        live_side: str | None = None
-        if carried is not None and carried.stop_side is not None:
-            live_side = (await self._live_position(symbol)).stop_side
-            if live_side is not None and live_side != carried.stop_side:
-                # Closed and reopened the other way since the stop was cut: its
-                # level belongs to the old position, and on this one it would sit
-                # on the wrong side of the market and fill at once.
-                logger.warning(
-                    "Dropping a pending stop restore: the position is now on the "
-                    "other side",
-                    extra={
-                        "data": {
-                            "symbol": symbol,
-                            "carried_stop_side": carried.stop_side,
-                            "live_stop_side": live_side,
-                        }
-                    },
-                )
-                await self._drop_pending_stop_restore(key)
-                carried = None
-                if not cancelled:
-                    return reason
-        settling = frozenset(cancelled)
-        # A level carried without a side came from a position nobody could read:
-        # the side check above cannot tell whether it belongs to the position now
-        # open, and a long's level on a short is a buy stop below the market. It
-        # is kept (for the operator and a later fresh level) but never placed.
-        unsided_level: float | None = None
-        if carried is not None:
-            settling |= carried.settling
-            if carried.stop_side is None and carried.stop_price is not None:
-                unsided_level = carried.stop_price
-                if stop_price is None:
-                    logger.critical(
-                        "Not placing a carried stop level: the side is unknown, so "
-                        "it may belong to a position on the other side; the "
-                        "position is unprotected until a stop is placed",
-                        extra={
-                            "data": {
-                                "symbol": symbol,
-                                "carried_stop_price": carried.stop_price,
-                            }
-                        },
-                    )
-            elif stop_price is None:
-                stop_price = carried.stop_price
+        carried, live_side = await self._side_checked_carry(symbol, key, carried)
+        if not cancelled and carried is None:
+            return reason
+        stop_price, settling, unsided_level = _merge_carried_restore(
+            symbol, carried, stop_price, frozenset(cancelled)
+        )
         if await self._restore_stop(client, symbol, stop_price, settling=settling):
             await self._drop_pending_stop_restore(key)
             return reason
@@ -7499,16 +7492,42 @@ class AlpacaLiveAdapter(BaseLiveAdapter):
             # attempt takes the side of whatever position is open then.
             restore = _PendingStopRestore(unsided_level, settling, None)
         else:
+            if live_side is None and carried is not None:
+                live_side = carried.stop_side
             if live_side is None:
-                live_side = (
-                    carried.stop_side
-                    if carried is not None and carried.stop_side is not None
-                    else (await self._live_position(symbol)).stop_side
-                )
+                live_side = (await self._live_position(symbol)).stop_side
             restore = _PendingStopRestore(stop_price, settling, live_side)
         self._pending_stop_restores[key] = restore
         await self._persist_pending_stop_restores()
         return f"{reason};NO-STOP-RESTORED"
+
+    async def _side_checked_carry(
+        self, symbol: str, key: str, carried: _PendingStopRestore | None
+    ) -> tuple[_PendingStopRestore | None, str | None]:
+        """The carried restore if it still belongs to the open position, and the live side read.
+
+        A sided entry whose position is now on the other side was closed and
+        reopened since the stop was cut: its level would sit on the wrong side
+        of the market and fill at once, so the entry is dropped. An unsided or
+        missing entry is returned as is, with no position read.
+        """
+        if carried is None or carried.stop_side is None:
+            return carried, None
+        live_side = (await self._live_position(symbol)).stop_side
+        if live_side is None or live_side == carried.stop_side:
+            return carried, live_side
+        logger.warning(
+            "Dropping a pending stop restore: the position is now on the other side",
+            extra={
+                "data": {
+                    "symbol": symbol,
+                    "carried_stop_side": carried.stop_side,
+                    "live_stop_side": live_side,
+                }
+            },
+        )
+        await self._drop_pending_stop_restore(key)
+        return None, live_side
 
     async def _load_pending_stop_restores(self) -> None:
         """Read the durable pending restores back once per adapter (#686).
