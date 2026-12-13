@@ -181,10 +181,6 @@ def _mtime_to_iso(value: float) -> str:
     return datetime.fromtimestamp(value, tz=timezone.utc).isoformat()
 
 
-def _file_fingerprint(path: Path) -> tuple[int, int] | None:
-    return file_fingerprint(path)
-
-
 def _should_reuse_cached_summary(
     cached_entry: dict[str, Any] | None, fingerprint: tuple[int, int] | None
 ) -> bool:
@@ -664,7 +660,7 @@ def _summary_with_cache(
     catalog_cache: dict[str, dict],
 ) -> dict[str, Any]:
     try:
-        fingerprint = _file_fingerprint(parquet_path)
+        fingerprint = file_fingerprint(parquet_path)
     except OSError:
         fingerprint = None
     cached_entry = catalog_cache.get(_catalog_path_key(parquet_path, data_dir))

@@ -209,10 +209,6 @@ def _write_atomic(path: Path, output: str) -> None:
         raise
 
 
-def _initial_capital(reference: ValidationReference) -> float:
-    return resolve_initial_capital(reference)
-
-
 def _risk_report(
     reference: ValidationReference,
     platform: ValidationReference,
@@ -221,7 +217,7 @@ def _risk_report(
 ) -> RiskComparisonReport:
     config = RiskComparisonConfig(
         time_tolerance_seconds=int(time_tolerance),
-        account_balance=_initial_capital(reference),
+        account_balance=resolve_initial_capital(reference),
     )
     return RiskComparator(config).compare(
         reference,
@@ -268,10 +264,10 @@ def _readiness_report(
         risk_report=risk_report,
         stats=(
             compute_trade_statistics(
-                reference.trades, initial_capital=_initial_capital(reference)
+                reference.trades, initial_capital=resolve_initial_capital(reference)
             ),
             compute_trade_statistics(
-                platform.trades, initial_capital=_initial_capital(platform)
+                platform.trades, initial_capital=resolve_initial_capital(platform)
             ),
         ),
         config=ReadinessConfig(

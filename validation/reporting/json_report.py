@@ -118,10 +118,6 @@ def _abs_diff(a: float, b: float) -> float:
     return abs(a - b)
 
 
-def _rel_diff(expected: float, actual: float) -> float:
-    return relative_difference(expected, actual)
-
-
 def _build_stat_explanation(
     field: str,
     expected: Any,
@@ -214,7 +210,7 @@ def _compare_stats(
         rel_diff: float | None = None
         if _is_numeric(exp_val) and _is_numeric(act_val):
             abs_diff = _abs_diff(float(exp_val), float(act_val))
-            rel_diff = _rel_diff(float(exp_val), float(act_val))
+            rel_diff = relative_difference(float(exp_val), float(act_val))
 
         # Tolerance bands: every computed band must hold (DV-B35 - AND, not
         # OR).  A relative diff of 1.0 (one side exactly zero) is therefore
