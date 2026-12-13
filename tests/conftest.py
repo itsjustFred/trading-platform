@@ -780,6 +780,16 @@ def sandboxed_env(
     env["DATA_DIR"] = os.environ["DATA_DIR"]
     env["TRADING_DATA_DIR"] = os.environ["TRADING_DATA_DIR"]
     env["LOG_DIR"] = os.environ["LOG_DIR"]
+    # The opt-in is written only by the keyword below. Inside a genuine child a name in the
+    # inherited override list is re-admitted from os.environ, so the flag (and its name in
+    # that list) is dropped here rather than handed on to a grandchild (#690 review).
+    env.pop(CHILD_ALLOW_UNGUARDED_ENV_VAR, None)
+    if CHILD_ENV_OVERRIDES_ENV_VAR in env:
+        env[CHILD_ENV_OVERRIDES_ENV_VAR] = ",".join(
+            name
+            for name in env[CHILD_ENV_OVERRIDES_ENV_VAR].split(",")
+            if name and name != CHILD_ALLOW_UNGUARDED_ENV_VAR
+        )
     env["OPS_ALERT_WEBHOOK_URL"] = ""
     env["OPS_ALERT_MIN_LEVEL"] = ""
     env["OPS_ALERT_EVENTS"] = ""
@@ -824,7 +834,9 @@ def sandboxed_env(
     # naming test meant the child to see. A child that starts its own child adds to the
     # list rather than replacing it.
     if overrides:
-        inherited = _child_override_names(env)
+        inherited = [
+            name for name in _child_override_names(env) if name != CHILD_ALLOW_UNGUARDED_ENV_VAR
+        ]
         env[CHILD_ENV_OVERRIDES_ENV_VAR] = ",".join(sorted(dict.fromkeys([*inherited, *overrides])))
     # The provenance every child of this session carries: the nonce, the session directory it
     # was built for and the repo it was built from. A self-sandboxing child (one that runs the

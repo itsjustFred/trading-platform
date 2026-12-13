@@ -2781,10 +2781,20 @@ def _dynamic_code_calls(path: Path) -> list[str]:
         name = func.id if isinstance(func, ast.Name) else getattr(func, "attr", None)
         if name in _DYNAMIC_CODE_CALLS:
             found.append(f"{name}:{node.lineno}")
+        elif (
+            name == "getattr"
+            and len(node.args) >= 2
+            and isinstance(node.args[1], ast.Constant)
+            and node.args[1].value in _DYNAMIC_CODE_CALLS
+        ):
+            # getattr(importlib, "import_module") hides the call from the name check.
+            found.append(f"getattr:{node.args[1].value}:{node.lineno}")
     return found
 
 
-_PYTHON3_SCRIPT = re.compile(r'python3\s+"?([^"\s]+\.py|\$\{?[A-Z_]+\}?)')
+_PYTHON3_SCRIPT = re.compile(
+    r"""python3\s+(?:-[A-Za-z]+\s+)*["']?([^"'\s]+\.py|\$\{?[A-Z0-9_]+\}?)"""
+)
 
 
 def _python3_step_scripts() -> set[Path]:
@@ -2802,7 +2812,7 @@ def _python3_step_scripts() -> set[Path]:
         )
     }
     scripts: set[Path] = set()
-    sources = [run_agent, *sorted(WORKFLOWS.glob("*.yml"))]
+    sources = [run_agent, *sorted([*WORKFLOWS.glob("*.yml"), *WORKFLOWS.glob("*.yaml")])]
     for source in sources:
         for ref in _PYTHON3_SCRIPT.findall(source.read_text(encoding="utf-8")):
             if ref.startswith("$AGENT_SCRIPTS/"):
@@ -2813,6 +2823,8 @@ def _python3_step_scripts() -> set[Path]:
                 scripts.add(variables[name])
             elif source == run_agent:
                 scripts.add(AGENTS_DIR / ref)
+            elif ref.startswith("scripts/agents/"):
+                scripts.add(REPO_ROOT / ref)
     return scripts
 
 
@@ -2870,10 +2882,16 @@ def test_the_stdlib_pin_sees_runtime_named_imports(tmp_path) -> None:
         "importlib.import_module('shared.constants')\n"
         "__import__('dotenv')\n"
         "exec('import shared')\n"
+        "getattr(importlib, 'import_module')('shared')\n"
         "print('fine')\n",
         encoding="utf-8",
     )
-    assert _dynamic_code_calls(script) == ["import_module:2", "__import__:3", "exec:4"]
+    assert _dynamic_code_calls(script) == [
+        "import_module:2",
+        "__import__:3",
+        "exec:4",
+        "getattr:import_module:5",
+    ]
 
 
 @needs_bash
