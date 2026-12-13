@@ -515,6 +515,107 @@ def test_a_hung_conflict_enforcement_is_bounded_and_the_tick_continues(
     assert "timed out" in str(alerts[0].data.get("error", ""))
 
 
+def test_a_wedged_enforcement_worker_is_never_joined_by_a_second(
+    monkeypatch, caplog
+) -> None:
+    """#660: ``wait_for`` abandons a timed-out ``to_thread`` worker but cannot
+    kill it, so on a wedged database every tick used to add another stuck
+    thread. While the previous worker is still running no new one starts; the
+    tick reports the failure (same alert key) and still syncs the services."""
+    import threading
+
+    import live_runner.daemon_supervisor as supervisor
+
+    release = threading.Event()
+    calls: list[int] = []
+
+    def _hang() -> list[dict]:
+        calls.append(1)
+        release.wait(30)
+        return []
+
+    monkeypatch.setattr(supervisor, "enforce_broker_order_conflict_halts", _hang)
+    monkeypatch.setattr(supervisor, "CONFLICT_ENFORCE_TIMEOUT_SECONDS", 0.05)
+    monkeypatch.setattr(supervisor, "list_services", lambda **_kwargs: [])
+    synced: list[object] = []
+
+    class _Scheduler:
+        async def sync_services(self, services) -> None:
+            synced.append(services)
+
+    threading.Timer(0.3, release.set).start()
+    monkeypatch.setattr(supervisor.asyncio, "sleep", _cancel_sleep_after(3))
+
+    loop = supervisor.sync_services_loop(_Scheduler(), interval_seconds=0)
+    with pytest.raises(asyncio.CancelledError):
+        asyncio.run(loop)
+
+    assert len(calls) == 1, "a second worker started beside the wedged one"
+    assert synced == [[], [], []], "every tick must still sync the services"
+    errors = [
+        str(getattr(record, "data", {}).get("error", ""))
+        for record in caplog.records
+        if getattr(record, "data", {}).get("alert")
+        == "live_broker_order_id_conflict_enforce_failed"
+    ]
+    assert len(errors) == 3
+    assert "timed out" in errors[0]
+    assert all("still running" in error for error in errors[1:])
+
+
+def test_an_abandoned_enforcement_pass_is_collected_and_reported(caplog) -> None:
+    """#694 review: the worker an earlier tick abandoned is collected by the next
+    one - a re-halt it wrote late still gets the INFO summary, a late failure is
+    logged, and asyncio is never left an unretrieved exception."""
+    import live_runner.daemon_supervisor as supervisor
+
+    handler_calls: list[dict] = []
+
+    async def _drive() -> None:
+        loop = asyncio.get_running_loop()
+        loop.set_exception_handler(lambda _loop, context: handler_calls.append(context))
+        worker = supervisor._ConflictEnforceWorker()
+        assert worker.busy() is False
+
+        gate = asyncio.Event()
+
+        async def _late(rows):
+            await gate.wait()
+            return rows
+
+        worker.task = asyncio.ensure_future(_late([{"deployment_id": "dep-1"}]))
+        assert worker.busy() is True
+        gate.set()
+        await asyncio.sleep(0)
+        await asyncio.sleep(0)
+        assert worker.busy() is False
+        assert worker.task is None
+
+        async def _boom():
+            raise RuntimeError("db wedged")
+
+        worker.task = asyncio.ensure_future(_boom())
+        await asyncio.sleep(0)
+        assert worker.busy() is False
+
+        worker.task = asyncio.ensure_future(asyncio.sleep(10))
+        worker.task.cancel()
+        await asyncio.sleep(0)
+        assert worker.busy() is False
+        assert worker.task is None
+
+    with caplog.at_level(logging.INFO, logger=supervisor.logger.name):
+        asyncio.run(_drive())
+
+    messages = [record.getMessage() for record in caplog.records]
+    assert any(
+        "Re-halted 1 deployment(s)" in m and "after its timeout" in m and "dep-1" in m
+        for m in messages
+    ), messages
+    assert any("later failed" in m and "db wedged" in m for m in messages), messages
+    assert handler_calls == [], "an abandoned task's exception went unretrieved"
+
+
 def test_persistent_enforcement_failures_escalate_once_then_back_off(
     monkeypatch, caplog
 ) -> None:

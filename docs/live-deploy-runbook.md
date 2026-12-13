@@ -2106,7 +2106,10 @@ not warned at.
 - The re-halt pass itself is bounded and backing off
   (`live_runner/daemon_supervisor.py::CONFLICT_ENFORCE_TIMEOUT_SECONDS`,
   `CONFLICT_ENFORCE_ALERT_THRESHOLD`): one wedged enforcement call is
-  abandoned after 30 s rather than pinning an executor worker, a failed pass
+  abandoned after 30 s and, while its thread is still stuck, no later tick
+  starts another beside it (`live_runner/daemon_supervisor.py::_ConflictEnforceWorker`,
+  #660) - those ticks report `previous enforcement is still running` under the
+  same alert key, so a wedged database pins one thread, not one per tick; a failed pass
   alerts `ERROR` on each of the first 3 consecutive ticks, escalates once at
   `CRITICAL`, then continues at `INFO` until a success resets the count. Both
   are compile-time safety bounds - deliberately not runtime-tunable - so

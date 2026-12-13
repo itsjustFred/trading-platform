@@ -272,6 +272,9 @@ CHILD_ENV_OVERRIDES_ENV_VAR = "TP_TEST_CHILD_ENV"
 #: it drops the variable on entry, so no grandchild inherits the pass. Unset,
 #: every child whose guard import fails exits 70 (#597).
 CHILD_ALLOW_UNGUARDED_ENV_VAR = "TP_TEST_CHILD_ALLOW_UNGUARDED"
+#: Where an opted-in (unguarded) child's GitHub API calls go unless the test names a stub:
+#: the discard port on loopback, so a stray call is refused locally, never sent.
+UNGUARDED_CHILD_GITHUB_API_URL = "http://127.0.0.1:9"
 CHILD_ALLOW_UNGUARDED_FLAG_VALUE = "1"
 CHILD_MARKER_ENV_VARS = frozenset(
     {
@@ -298,11 +301,21 @@ def _register_parent_only_session_cleanup() -> None:
     The assertion lives inside the function, so moving the call out of the parent branch fails
     here rather than in a leak.
     """
-    assert not _CHILD_PROCESS, (
-        "only the parent registers the session directory's removal; a child that removes a "
-        "directory it shares deletes the parent's sandbox out from under it"
+    assert _owns_session_root(), (
+        "only the process that created the session directory registers its removal; a child "
+        "that removes a directory it shares deletes the parent's sandbox out from under it"
     )
     atexit.register(shutil.rmtree, _SESSION_ROOT, ignore_errors=True)
+
+
+def _owns_session_root() -> bool:
+    """Whether this process created ``_SESSION_ROOT`` (its ``mkdtemp`` branch) and so may remove it.
+
+    An explicit record rather than ``not _CHILD_PROCESS``: that flag is also reset for a forged
+    marker, and the removal must follow who created the directory, not how the branch was
+    picked (#650).
+    """
+    return _SESSION_ROOT_IS_MINE
 
 
 def _child_markers_are_genuine(environ: Mapping[str, str]) -> bool:
@@ -347,8 +360,10 @@ if _CHILD_PROCESS:
             "written together by sandboxed_env() in tests/conftest.py"
         )
     _SESSION_ROOT = Path(os.environ["TP_TEST_SESSION_ROOT"]).resolve()
+    _SESSION_ROOT_IS_MINE = False
 else:
     _SESSION_ROOT = Path(tempfile.mkdtemp(prefix="tp-pytest-session-")).resolve()
+    _SESSION_ROOT_IS_MINE = True
     # A child that shares this sandbox (sandboxed_env()'s default) owns no lifetime of its own:
     # the session directory is removed here, so such a child must be finished before the pytest
     # process exits. A child that has to outlive the session is the sandbox's one case that has
@@ -397,7 +412,7 @@ if _child_markers_are_genuine(os.environ):
                 sys.stderr.flush()
             except Exception:
                 pass
-            if not _CHILD_PROCESS:
+            if _owns_session_root():
                 # os._exit skips atexit, so the session directory this process
                 # just created would leak (#597). A sharing child's
                 # _SESSION_ROOT is the parent's and must stay.
@@ -720,6 +735,10 @@ def sandboxed_env(
     that child import repo code that reads ``.env`` or reach the network. The
     opt-in covers that one process only: the shim drops the variable on entry,
     so a grandchild it starts is guarded - and exits 70 - like any other.
+    Only the keyword writes the flag (naming it as an override is refused), it is
+    refused with ``shares_sandbox=False`` (no shim reads it there), the call
+    sites are pinned in ``tests/test_suite_isolation.py``, and the child's
+    ``GITHUB_API_URL`` defaults to a dead local port (#650).
 
     ``shares_sandbox=False`` is for a child that runs the repo's own suite as a
     pytest process: such a child loads this conftest through pytest, and sharing
@@ -735,6 +754,20 @@ def sandboxed_env(
     it is this module's own marker, and any other truthy spelling would read as a
     parent and send the child down the wrong branch.
     """
+    if allow_unguarded_child and not shares_sandbox:
+        # Only the shim reads the opt-in, and a self-sandboxing child does not get the shim
+        # on its PYTHONPATH: the flag would be a silent no-op that reads like a decision.
+        raise AssertionError(
+            "sandboxed_env(allow_unguarded_child=True) with shares_sandbox=False: the opt-in "
+            "is read only by the sandbox shim, which a self-sandboxing child does not load"
+        )
+    if CHILD_ALLOW_UNGUARDED_ENV_VAR in overrides:
+        # Spelled as an override, the flag gets around the keyword - and the audited
+        # call-site pin in tests/test_suite_isolation.py, which looks for the keyword.
+        raise AssertionError(
+            f"{CHILD_ALLOW_UNGUARDED_ENV_VAR} is set only by "
+            "sandboxed_env(allow_unguarded_child=True), never as an override"
+        )
     # A credential-shaped name is dropped here as well as swept in the child: an allowlist
     # prefix (``GITHUB_``) would otherwise re-admit one set after the import-time sweep - a
     # test's own ``monkeypatch.setenv``, or a tool that exported it later. An override the
@@ -747,6 +780,16 @@ def sandboxed_env(
     env["DATA_DIR"] = os.environ["DATA_DIR"]
     env["TRADING_DATA_DIR"] = os.environ["TRADING_DATA_DIR"]
     env["LOG_DIR"] = os.environ["LOG_DIR"]
+    # The opt-in is written only by the keyword below. Inside a genuine child a name in the
+    # inherited override list is re-admitted from os.environ, so the flag (and its name in
+    # that list) is dropped here rather than handed on to a grandchild (#690 review).
+    env.pop(CHILD_ALLOW_UNGUARDED_ENV_VAR, None)
+    if CHILD_ENV_OVERRIDES_ENV_VAR in env:
+        env[CHILD_ENV_OVERRIDES_ENV_VAR] = ",".join(
+            name
+            for name in env[CHILD_ENV_OVERRIDES_ENV_VAR].split(",")
+            if name and name != CHILD_ALLOW_UNGUARDED_ENV_VAR
+        )
     env["OPS_ALERT_WEBHOOK_URL"] = ""
     env["OPS_ALERT_MIN_LEVEL"] = ""
     env["OPS_ALERT_EVENTS"] = ""
@@ -791,7 +834,9 @@ def sandboxed_env(
     # naming test meant the child to see. A child that starts its own child adds to the
     # list rather than replacing it.
     if overrides:
-        inherited = _child_override_names(env)
+        inherited = [
+            name for name in _child_override_names(env) if name != CHILD_ALLOW_UNGUARDED_ENV_VAR
+        ]
         env[CHILD_ENV_OVERRIDES_ENV_VAR] = ",".join(sorted(dict.fromkeys([*inherited, *overrides])))
     # The provenance every child of this session carries: the nonce, the session directory it
     # was built for and the repo it was built from. A self-sandboxing child (one that runs the
@@ -811,6 +856,11 @@ def sandboxed_env(
         # grandchild inherits it; it is not allowlisted either, so a child's own
         # sandboxed_env() cannot pick it back up.
         env[CHILD_ALLOW_UNGUARDED_ENV_VAR] = CHILD_ALLOW_UNGUARDED_FLAG_VALUE
+        # The child runs with no network guard, and a helper with no GITHUB_API_URL falls
+        # back to the real api.github.com (scripts/agents/post_comment.py::_request); aim it at a
+        # dead local port unless the test named its own stub (#650).
+        if "GITHUB_API_URL" not in overrides:
+            env["GITHUB_API_URL"] = UNGUARDED_CHILD_GITHUB_API_URL
     if shares_sandbox:
         # The sharing flag is what makes the child inherit this session's directories instead
         # of building its own. The xdist identity belongs to the worker xdist started, never
