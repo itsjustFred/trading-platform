@@ -2623,6 +2623,11 @@ async def run_backtest(payload: _vh.BacktestRunRequest) -> dict[str, Any]:
     modeling_resolution = str(
         payload.modeling_resolution or payload.intrabar_resolution or "open_close"
     )
+    # #431: the validated rule set as the JSON object the CLI ``--rules`` flag
+    # and the job spec's ``rules`` section both read; ``None`` = rule-free.
+    rules_payload: dict[str, Any] | None = (
+        payload.rules.model_dump(mode="json") if payload.rules is not None else None
+    )
 
     task_id = str(uuid.uuid4())[:8]
     _vh.TASK_LOGS_DIR.mkdir(parents=True, exist_ok=True)
@@ -2672,6 +2677,7 @@ async def run_backtest(payload: _vh.BacktestRunRequest) -> dict[str, Any]:
         "intrabar_resolution": payload.intrabar_resolution,
         "parameters": dict(params),
         **cost_fields,
+        "rules": rules_payload,
     }
     _vh._update_task_fields(
         task_id,
@@ -2724,6 +2730,8 @@ async def run_backtest(payload: _vh.BacktestRunRequest) -> dict[str, Any]:
             cmd.extend(["--max-leverage", str(max_leverage)])
         if modeling_resolution:
             cmd.extend(["--intrabar-resolution", modeling_resolution])
+        if rules_payload is not None:
+            cmd.extend(["--rules", json.dumps(rules_payload)])
         _vh._update_task_fields(task_id, command=list(cmd))
         return cmd
 
@@ -2756,6 +2764,7 @@ async def run_backtest(payload: _vh.BacktestRunRequest) -> dict[str, Any]:
                     modeling_resolution=modeling_resolution,
                     parameters=params,
                     **cost_fields,
+                    rules=rules_payload,
                 ),
                 data_dir=str(_vh.DATA_DIR),
                 strategies_dir=_vh.STRATEGIES_DIR,

@@ -1180,6 +1180,11 @@ _NON_MONEY_PATH_MODULES = {
         "order/risk math"
     ),
     "tests.test_venue_calendar": "venue calendar helpers",
+    "tests.test_viewer_backtest_run_rules": (
+        "#431 viewer request validation: imports runner.engines.rules only "
+        "to validate and normalise the rule-set model on the HTTP request; "
+        "no engine runs and no order/risk math executes in-process"
+    ),
     "tests.test_viewer_features": (
         "#635 viewer dispatch (differential) tests: the backtest engine "
         "runs in a subprocess via runner.job_viewer / runner.cli, and the "
