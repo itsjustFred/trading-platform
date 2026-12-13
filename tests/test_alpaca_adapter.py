@@ -8,6 +8,7 @@ a failed flatten must not leave a naked position.
 from __future__ import annotations
 
 import asyncio
+import json
 import logging
 import time
 from dataclasses import dataclass, field, replace
@@ -1652,6 +1653,137 @@ def test_flatten_symbols_on_a_flat_symbol_drops_the_pending_restore(monkeypatch)
     asyncio.run(adapter.flatten_symbols(["AAPL"]))
 
     assert adapter._pending_stop_restores == {}
+
+
+def _durable_store(monkeypatch) -> dict[str, dict]:
+    """An in-memory ``live_adapter_state`` shared by every adapter of a test.
+
+    A new adapter over the same store is what a daemon restart looks like to
+    the adapter: its in-process memory is gone, the durable rows are not.
+    """
+    store: dict[str, dict] = {}
+    monkeypatch.setattr(
+        alpaca_module,
+        "get_live_adapter_state",
+        lambda account_id, key: dict(store[f"{account_id}|{key}"])
+        if f"{account_id}|{key}" in store
+        else None,
+    )
+    monkeypatch.setattr(
+        alpaca_module,
+        "set_live_adapter_state",
+        lambda account_id, key, value: store.__setitem__(
+            f"{account_id}|{key}", json.loads(json.dumps(dict(value)))
+        ),
+    )
+    return store
+
+
+def _restarted_adapter(client: _FakeTradingClient) -> AlpacaLiveAdapter:
+    adapter = AlpacaLiveAdapter(
+        api_key="key", secret_key="secret", paper=True, account_id="acct-686"
+    )
+    adapter._connected = True
+    adapter._trading_client = client
+    return adapter
+
+
+def _persisted_restores(store: dict[str, dict]) -> dict:
+    row = store.get(f"acct-686|{alpaca_module._PENDING_STOP_RESTORE_STATE_KEY}")
+    return dict(row.get("restores") or {}) if row else {}
+
+
+def test_a_refused_restore_survives_a_daemon_restart(monkeypatch) -> None:
+    """#686: the carried restore must outlive the process.
+
+    Before the restart the flatten cancelled the stop, the close was refused and
+    the cancel was still settling, so no stop was put back. After the restart the
+    cancel has settled and the book is empty: the first abandoned flatten must
+    still restore the stop at the level the cancelled one had.
+    """
+    monkeypatch.setattr(alpaca_module, "_CANCEL_VERIFY_INTERVAL_SECONDS", 0.001)
+    store = _durable_store(monkeypatch)
+    client = _settling_stop_client()
+
+    first = asyncio.run(_restarted_adapter(client).close_all_positions())
+    assert any(item.endswith(";NO-STOP-RESTORED") for item in first.failed)
+    assert _persisted_restores(store), "the refused restore was not stored durably"
+
+    _settle_cancels(client)
+    second = asyncio.run(_restarted_adapter(client).close_all_positions())
+
+    assert not any("NO-STOP-RESTORED" in item for item in second.failed)
+    assert [order.stop_price for order in client.submitted] == [190.0]
+    assert _persisted_restores(store) == {}, "a restored stop left its durable entry behind"
+
+
+def test_a_restart_with_the_symbol_flat_drops_the_persisted_restore(monkeypatch) -> None:
+    """#686: the settling stop can have filled before the restart. A flat symbol
+    drops the durable entry, so a later position never gets the old level."""
+    monkeypatch.setattr(alpaca_module, "_CANCEL_VERIFY_INTERVAL_SECONDS", 0.001)
+    store = _durable_store(monkeypatch)
+    client = _settling_stop_client()
+
+    asyncio.run(_restarted_adapter(client).close_all_positions())
+    _settle_cancels(client)
+    client.positions = []
+
+    asyncio.run(_restarted_adapter(client).close_all_positions())
+    assert _persisted_restores(store) == {}
+
+    client.positions = [_FakePosition("AAPL", 5.0)]
+    asyncio.run(_restarted_adapter(client).close_all_positions())
+    assert client.submitted == []
+
+
+def test_a_persisted_restore_is_dropped_for_a_position_on_the_other_side(
+    monkeypatch,
+) -> None:
+    """#686: the stored level belongs to the long it was cut from. If the symbol
+    is short after the restart (closed and reopened the other way), a buy stop
+    at the long's old stop level would sit below the market and fill at once."""
+    monkeypatch.setattr(alpaca_module, "_CANCEL_VERIFY_INTERVAL_SECONDS", 0.001)
+    store = _durable_store(monkeypatch)
+    client = _settling_stop_client()
+
+    asyncio.run(_restarted_adapter(client).close_all_positions())
+    _settle_cancels(client)
+    client.positions = [_FakePosition("AAPL", -5.0)]
+
+    asyncio.run(_restarted_adapter(client).close_all_positions())
+
+    assert [o for o in client.submitted if o.stop_price == 190.0] == []
+    assert _persisted_restores(store) == {}
+
+
+def test_an_unreadable_restore_store_is_not_overwritten(monkeypatch, caplog) -> None:
+    """#686: until the stored restores were read, nothing is written back -
+    a write from a partial in-memory set would drop what an earlier process
+    stored. The refusal is CRITICAL, and the next readable call picks it up."""
+    monkeypatch.setattr(alpaca_module, "_CANCEL_VERIFY_INTERVAL_SECONDS", 0.001)
+    store = _durable_store(monkeypatch)
+    client = _settling_stop_client()
+    asyncio.run(_restarted_adapter(client).close_all_positions())
+    stored = _persisted_restores(store)
+    assert stored
+
+    readable = alpaca_module.get_live_adapter_state
+
+    def _unreadable(account_id: str, key: str) -> dict | None:
+        raise RuntimeError("db locked")
+
+    monkeypatch.setattr(alpaca_module, "get_live_adapter_state", _unreadable)
+    adapter = _restarted_adapter(client)
+    with caplog.at_level(logging.CRITICAL, logger=alpaca_module.logger.name):
+        outcome = asyncio.run(adapter.close_all_positions())
+    assert outcome.complete is False
+    assert _persisted_restores(store) == stored, "an unread store was overwritten"
+    assert any("could not be read back" in r.getMessage() for r in caplog.records)
+
+    monkeypatch.setattr(alpaca_module, "get_live_adapter_state", readable)
+    _settle_cancels(client)
+    asyncio.run(adapter.close_all_positions())
+    assert [order.stop_price for order in client.submitted] == [190.0]
 
 
 def test_a_symbol_less_leg_left_working_is_reported_as_still_working(
