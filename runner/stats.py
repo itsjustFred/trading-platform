@@ -1406,7 +1406,7 @@ def _probabilistic_sharpe(
         sr_obs = mean_r / std_r  # per-observation Sharpe (NOT annualized)
         skew = float(returns_series.skew())
         kurt = float(returns_series.kurtosis()) + 3  # pandas excess → raw kurtosis
-        return _psr_formula(sr_obs, sr_benchmark, n, skew, kurt)
+        return psr_formula(sr_obs, sr_benchmark, n, skew, kurt)
     except Exception:  # except-kind: best-effort - PSR failure degrades to undefined (None)
         logger.debug("Probabilistic Sharpe computation failed", exc_info=True)
         return None
@@ -1429,10 +1429,10 @@ def _probabilistic_sharpe_manual(
     m4 = sum((r - mean) ** 4 for r in returns) / n
     skew = m3 / (std**3)
     kurt = m4 / (std**4)  # raw kurtosis
-    return _psr_formula(sr_obs, sr_benchmark, n, skew, kurt)
+    return psr_formula(sr_obs, sr_benchmark, n, skew, kurt)
 
 
-def _psr_formula(sr: float, sr_bench: float, n: int, skew: float, kurt: float) -> float | None:
+def psr_formula(sr: float, sr_bench: float, n: int, skew: float, kurt: float) -> float | None:
     """Core PSR formula: Φ((SR - SR*) × √(n-1) / √(1 - skew×SR + ((kurt-1)/4)×SR²))"""
     if not all(math.isfinite(v) for v in (sr, sr_bench, skew, kurt)):
         return None
