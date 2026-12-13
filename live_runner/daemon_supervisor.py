@@ -941,6 +941,18 @@ def _report_conflict_enforce_failure(
         )
 
 
+def _log_rehalted(halted: list[dict[str, Any]], *, late: bool = False) -> None:
+    """The INFO summary naming the deployments an enforcement pass re-halted."""
+    logger.info(
+        "Re-halted %d deployment(s) for unresolved broker order id conflicts%s "
+        "(deployment_ids=%s)",
+        len(halted),
+        " (by a pass that finished after its timeout)" if late else "",
+        [row["deployment_id"] for row in halted],
+        extra={"data": {"halted": halted, "late": late}},
+    )
+
+
 class _ConflictEnforceWorker:
     """The one enforcement worker a ``sync_services_loop`` may have running (#660).
 
@@ -959,11 +971,23 @@ class _ConflictEnforceWorker:
             return False
         if not self.task.done():
             return True
-        # Collect a finished abandoned worker's outcome so asyncio does not log
-        # "exception was never retrieved"; its tick already reported it.
-        if not self.task.cancelled():
-            self.task.exception()
-        self.task = None
+        # Collect a finished abandoned worker's outcome: its tick reported only the
+        # timeout, so a re-halt it wrote late still gets its INFO summary, a late
+        # failure is logged, and asyncio never sees an unretrieved exception.
+        # A cancelled task (shutdown only) may still have its thread inside the
+        # call; nothing is left to collect from it.
+        task, self.task = self.task, None
+        if task.cancelled():
+            return False
+        exc = task.exception()
+        if exc is not None:
+            logger.warning(
+                "The conflict enforcement pass abandoned at its timeout later failed: %r",
+                exc,
+                extra={"data": {"error": str(exc)}},
+            )
+        elif task.result():
+            _log_rehalted(task.result(), late=True)
         return False
 
 
@@ -1036,13 +1060,7 @@ async def sync_services_loop(
             if halted:
                 # The alert itself is ERROR, from the enforcement: this tick only records
                 # that the halt was re-asserted.
-                logger.info(
-                    "Re-halted %d deployment(s) for unresolved broker order id "
-                    "conflicts (deployment_ids=%s)",
-                    len(halted),
-                    [row["deployment_id"] for row in halted],
-                    extra={"data": {"halted": halted}},
-                )
+                _log_rehalted(halted)
         try:
             services = await asyncio.to_thread(list_services)
             await scheduler.sync_services(services)
