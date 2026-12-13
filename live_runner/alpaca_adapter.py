@@ -1517,20 +1517,22 @@ def _parse_pending_stop_restore(raw: Any) -> _PendingStopRestore | None:
     price = raw.get("stop_price")
     settling = raw.get("settling")
     side = raw.get("stop_side")
-    if price is not None and (
-        isinstance(price, bool)
-        or not isinstance(price, (int, float))
-        or not math.isfinite(price)
-        or price <= 0
-    ):
-        return None
+    if price is not None:
+        if isinstance(price, bool) or not isinstance(price, (int, float)):
+            return None
+        try:
+            # A JSON integer can be larger than any float: float() raises then,
+            # and so would math.isfinite on the int itself.
+            price = float(price)
+        except OverflowError:
+            return None
+        if not math.isfinite(price) or price <= 0:
+            return None
     if not isinstance(settling, list) or not all(isinstance(i, str) for i in settling):
         return None
     if side not in (None, "buy", "sell"):
         return None
-    return _PendingStopRestore(
-        None if price is None else float(price), frozenset(settling), side
-    )
+    return _PendingStopRestore(price, frozenset(settling), side)
 
 
 def _is_flat(qty: float) -> bool:
@@ -7461,22 +7463,45 @@ class AlpacaLiveAdapter(BaseLiveAdapter):
                 if not cancelled:
                     return reason
         settling = frozenset(cancelled)
+        # A level carried without a side came from a position nobody could read:
+        # the side check above cannot tell whether it belongs to the position now
+        # open, and a long's level on a short is a buy stop below the market. It
+        # is kept (for the operator and a later fresh level) but never placed.
+        unsided_level: float | None = None
         if carried is not None:
             settling |= carried.settling
-            if stop_price is None:
+            if carried.stop_side is None and carried.stop_price is not None:
+                unsided_level = carried.stop_price
+                if stop_price is None:
+                    logger.critical(
+                        "Not placing a carried stop level: the side is unknown, so "
+                        "it may belong to a position on the other side; the "
+                        "position is unprotected until a stop is placed",
+                        extra={
+                            "data": {
+                                "symbol": symbol,
+                                "carried_stop_price": carried.stop_price,
+                            }
+                        },
+                    )
+            elif stop_price is None:
                 stop_price = carried.stop_price
         if await self._restore_stop(client, symbol, stop_price, settling=settling):
             await self._drop_pending_stop_restore(key)
             return reason
-        if live_side is None:
-            live_side = (
-                carried.stop_side
-                if carried is not None and carried.stop_side is not None
-                else (await self._live_position(symbol)).stop_side
-            )
-        self._pending_stop_restores[key] = _PendingStopRestore(
-            stop_price, settling, live_side
-        )
+        if stop_price is None and unsided_level is not None:
+            # Still only the unsided level: store it unsided again, so no later
+            # attempt takes the side of whatever position is open then.
+            restore = _PendingStopRestore(unsided_level, settling, None)
+        else:
+            if live_side is None:
+                live_side = (
+                    carried.stop_side
+                    if carried is not None and carried.stop_side is not None
+                    else (await self._live_position(symbol)).stop_side
+                )
+            restore = _PendingStopRestore(stop_price, settling, live_side)
+        self._pending_stop_restores[key] = restore
         await self._persist_pending_stop_restores()
         return f"{reason};NO-STOP-RESTORED"
 
@@ -7507,6 +7532,21 @@ class AlpacaLiveAdapter(BaseLiveAdapter):
             )
             return
         raw_restores = state.get("restores") if isinstance(state, dict) else None
+        if raw_restores is not None and not isinstance(raw_restores, dict):
+            # Not the shape this file writes. Raising here would escape into
+            # close_all_positions and leave the account unflattenable for as long
+            # as the row stays corrupt; ignoring it loudly keeps flattens working.
+            logger.critical(
+                "Ignoring an unreadable pending stop restore row; a stop a flatten "
+                "removed before a restart may not be restored",
+                extra={
+                    "data": {
+                        "account_id": self.account_id,
+                        "type": type(raw_restores).__name__,
+                    }
+                },
+            )
+            raw_restores = None
         for key, raw in (raw_restores or {}).items():
             restore = _parse_pending_stop_restore(raw)
             if restore is None:

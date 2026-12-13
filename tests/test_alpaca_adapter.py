@@ -1786,6 +1786,59 @@ def test_an_unreadable_restore_store_is_not_overwritten(monkeypatch, caplog) -> 
     assert [order.stop_price for order in client.submitted] == [190.0]
 
 
+@pytest.mark.parametrize(
+    "row",
+    [
+        {"restores": ["AAPL"]},
+        {"restores": "AAPL"},
+        {"restores": 123},
+        {"restores": {"AAPL": {"stop_price": 10**400, "settling": [], "stop_side": "sell"}}},
+        {"restores": {"AAPL": {"stop_price": -(10**400), "settling": [], "stop_side": "sell"}}},
+    ],
+)
+def test_a_corrupt_stored_restore_row_never_blocks_the_flatten(monkeypatch, caplog, row) -> None:
+    """#691 review: the reader is total over the stored JSON. A row that is not
+    the shape this file writes - or a stop price no float can hold - is ignored
+    with a CRITICAL; it never raises into ``close_all_positions``, which would
+    turn one corrupt row into an account that can never be flattened."""
+    monkeypatch.setattr(alpaca_module, "_CANCEL_VERIFY_INTERVAL_SECONDS", 0.001)
+    store = _durable_store(monkeypatch)
+    store[f"acct-686|{alpaca_module._PENDING_STOP_RESTORE_STATE_KEY}"] = row
+    client = _FakeTradingClient(positions=[_FakePosition("AAPL", 10.0)])
+
+    with caplog.at_level(logging.CRITICAL, logger=alpaca_module.logger.name):
+        outcome = asyncio.run(_restarted_adapter(client).close_all_positions())
+
+    assert outcome.complete is True
+    assert client.submitted == []
+    assert any("pending stop restore" in r.getMessage() for r in caplog.records)
+
+
+def test_a_carried_level_of_unknown_side_is_not_placed(monkeypatch, caplog) -> None:
+    """#691 review: an entry stored while the position could not be read has no
+    side, so the side check cannot tell whether its level belongs to the
+    position now open. It is not placed - a long's old level on a short is a buy
+    stop below the market - and the refusal is CRITICAL, not silent."""
+    monkeypatch.setattr(alpaca_module, "_CANCEL_VERIFY_INTERVAL_SECONDS", 0.001)
+    store = _durable_store(monkeypatch)
+    store[f"acct-686|{alpaca_module._PENDING_STOP_RESTORE_STATE_KEY}"] = {
+        "restores": {
+            "AAPL": {"stop_price": 190.0, "settling": ["sl-1"], "stop_side": None}
+        }
+    }
+    client = _FakeTradingClient(
+        positions=[_FakePosition("AAPL", -10.0)],
+        close_error=RuntimeError("broker refused to close"),
+    )
+
+    with caplog.at_level(logging.CRITICAL, logger=alpaca_module.logger.name):
+        outcome = asyncio.run(_restarted_adapter(client).close_all_positions())
+
+    assert [o for o in client.submitted if o.stop_price == 190.0] == []
+    assert any(item.endswith(";NO-STOP-RESTORED") for item in outcome.failed)
+    assert any("side is unknown" in r.getMessage() for r in caplog.records)
+
+
 def test_a_symbol_less_leg_left_working_is_reported_as_still_working(
     monkeypatch,
 ) -> None:
