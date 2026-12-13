@@ -47,7 +47,7 @@ from runner.optimizer import (
 )
 from runner.stats import compute_stats, compute_stats_for_result
 from shared import backtest_store, ohlcv_store
-from shared.backtest_store import BACKTESTS_DIR
+from shared.backtest_store import BACKTEST_TRADES_SUFFIX, BACKTESTS_DIR
 from shared.constants import (
     DATA_DIR,
     LOG_DIR,
@@ -78,10 +78,16 @@ from shared.strategy_registry import (
     strategy_slug_for_path,
     update_strategy_display_name,  # noqa: F401 - re-exported for viewer/main.py and the API surface
 )
+from shared.tasks_store import (
+    ACTIVE_TASK_STATUSES,
+    FINAL_TASK_STATUSES,
+    TASK_STATUS_VALUES,
+)
 from viewer.comparison import (  # noqa: F401 - re-exported for viewer/main.py and the API surface
     compare_backtests,
     compute_drawdown_pct,
 )
+from viewer.utils import safe_float
 
 logger = get_logger("viewer")
 
@@ -94,8 +100,6 @@ STRATEGIES_DIR = DEFAULT_STRATEGIES_DIR
 PORTFOLIOS_DIR = DATA_DIR / "portfolios"
 LOGS_DIR = LOG_DIR
 TASK_LOGS_DIR = LOGS_DIR / "tasks"
-TRADES_SUFFIX = ".trades"
-TRADES_FILE_GLOB = "*.trades.json"
 JSON_FILE_GLOB = "*.json"
 CATALOG_FILE_NAME = "catalog.json"
 ALL_LOGS_NAME = "ALL_LOGS"
@@ -483,7 +487,7 @@ def _normalize_equity_points(points: list[dict]) -> list[dict]:
         unix_time = raw_time if isinstance(raw_time, (int, float)) else _iso_to_unix(str(raw_time))
         if unix_time <= 0:
             continue
-        equity_value = _safe_float(point.get("equity"), float("nan"))
+        equity_value = safe_float(point.get("equity"), float("nan"))
         if not math.isfinite(equity_value):
             continue
         normalized.append({"time": float(unix_time), "equity": round(equity_value, 2)})
@@ -501,11 +505,11 @@ def _normalize_equity_points(points: list[dict]) -> list[dict]:
 def _trade_net_pnl(trade: Trade) -> float:
     value = getattr(trade, "net_pnl", None)
     if value is not None:
-        numeric = _safe_float(value, float("nan"))
+        numeric = safe_float(value, float("nan"))
         if math.isfinite(numeric):
             return numeric
-    gross = _safe_float(getattr(trade, "pnl", 0.0), 0.0)
-    fees = _safe_float(getattr(trade, "fees", 0.0), 0.0)
+    gross = safe_float(getattr(trade, "pnl", 0.0), 0.0)
+    fees = safe_float(getattr(trade, "fees", 0.0), 0.0)
     return gross - fees
 
 
@@ -519,25 +523,25 @@ def _trade_realized_risk(trade: Trade) -> tuple[float | None, float | None]:
     if realized_percent is None:
         realized_percent = metadata.get("realized_risk_percent")
     if realized_amount is not None:
-        amount = _safe_float(realized_amount, float("nan"))
+        amount = safe_float(realized_amount, float("nan"))
         if math.isfinite(amount) and amount >= 0:
             percent = realized_percent
             if percent is None:
-                equity = _safe_float(risk_math.get("equity_at_entry"), 0.0)
+                equity = safe_float(risk_math.get("equity_at_entry"), 0.0)
                 percent = amount / equity if equity > 0 else None
             else:
-                percent = _safe_float(percent, float("nan"))
+                percent = safe_float(percent, float("nan"))
                 if not math.isfinite(percent):
                     percent = None
             return amount, percent
     if realized_percent is not None:
-        percent = _safe_float(realized_percent, float("nan"))
+        percent = safe_float(realized_percent, float("nan"))
         if math.isfinite(percent):
             return None, percent
     if not risk_math:
-        amount = _safe_float(getattr(trade, "risk_amount", None), float("nan"))
+        amount = safe_float(getattr(trade, "risk_amount", None), float("nan"))
         if math.isfinite(amount) and amount >= 0:
-            percent = _safe_float(getattr(trade, "risk_percent", None), float("nan"))
+            percent = safe_float(getattr(trade, "risk_percent", None), float("nan"))
             return amount, (percent if math.isfinite(percent) else None)
     return None, None
 
@@ -557,7 +561,7 @@ def _equity_curve_from_trades(result: BacktestResult) -> list[dict]:
     if not result.trades:
         return []
 
-    initial_capital = _safe_float(result.meta.initial_capital, 0.0)
+    initial_capital = safe_float(result.meta.initial_capital, 0.0)
     ordered_trades = sorted(
         result.trades,
         key=lambda trade: (
@@ -1341,21 +1345,6 @@ def _equity_to_viewer(result: BacktestResult) -> list[dict]:
     return _equity_curve_from_trades(result)
 
 
-def _safe_float(value: object, default: float = 0.0) -> float:
-    try:
-        numeric = float(value)
-    except (TypeError, ValueError):
-        return default
-    except OverflowError:
-        # A JSON integer outside float64 range (a corrupt artifact), not a
-        # number this platform can price: absence, like any other unreadable
-        # value, never a crash on the endpoint that serves it.
-        return default
-    if not math.isfinite(numeric):
-        return default
-    return numeric
-
-
 def _safe_int(value: object, default: int = 0) -> int:
     try:
         return int(value)
@@ -1390,7 +1379,7 @@ def _defined_stat_value(
     as well. The client renders ``None`` as unavailable instead of grading it.
     """
     value = resolve_defined_stat(stats, key, None)
-    numeric = _safe_float(value, float("nan"))
+    numeric = safe_float(value, float("nan"))
     if not math.isfinite(numeric):
         return None
     scaled = numeric * scale
@@ -1468,7 +1457,7 @@ def _quick_stats_and_equity(
 
     if equity_points:
         equity = [point.equity for point in equity_points]
-        total_pnl = _safe_float(
+        total_pnl = safe_float(
             derived_stats.get("total_pnl"),
             equity[-1] - equity[0] if len(equity) > 1 else 0.0,
         )
@@ -1479,10 +1468,10 @@ def _quick_stats_and_equity(
             if isinstance(trade, Trade):
                 pnl = _trade_net_pnl(trade)
             else:
-                pnl = _safe_float(trade.get("net_pnl"), float("nan"))
+                pnl = safe_float(trade.get("net_pnl"), float("nan"))
                 if not math.isfinite(pnl):
-                    pnl = _safe_float(trade.get("pnl"), 0.0)
-                    pnl -= _safe_float(trade.get("fees"), 0.0)
+                    pnl = safe_float(trade.get("pnl"), 0.0)
+                    pnl -= safe_float(trade.get("fees"), 0.0)
             running += pnl
             equity.append(round(running, 2))
         total_pnl = running - initial_capital
@@ -1644,7 +1633,7 @@ def _stats_payload_from_result(result: BacktestResult) -> dict:
     total_return_unmeasured = isinstance(
         undefined_metrics, (list, tuple, set)
     ) and "total_return" in undefined_metrics
-    total_return_measured = _safe_float(raw.get("total_return"), float("nan"))
+    total_return_measured = safe_float(raw.get("total_return"), float("nan"))
     if total_return_unmeasured or _total_return_recorded_unmeasured(raw):
         # A recorded null - or a recorded value that cannot be read as a
         # finite number - is a recorded "unmeasured" too: the net/capital
@@ -1715,9 +1704,9 @@ def _stats_payload_from_result(result: BacktestResult) -> dict:
     # Expectancy
     # Expectancy needs closed trades: a no-trade run publishes null, not the
     # 0.0 the empty averages would fabricate (G22).
-    wr = win_rate if net_pnls else _safe_float(raw.get("win_rate"), 0.0)
-    winner_average = avg_winner if net_pnls else _safe_float(raw.get("avg_winner"), 0.0)
-    loser_average = avg_loser if net_pnls else _safe_float(raw.get("avg_loser"), 0.0)
+    wr = win_rate if net_pnls else safe_float(raw.get("win_rate"), 0.0)
+    winner_average = avg_winner if net_pnls else safe_float(raw.get("avg_winner"), 0.0)
+    loser_average = avg_loser if net_pnls else safe_float(raw.get("avg_loser"), 0.0)
     stats["expectancy"] = (
         round(wr * winner_average + (1 - wr) * loser_average, 2)
         if net_pnls
@@ -1779,7 +1768,7 @@ def _total_return_recorded_unmeasured(raw: dict) -> bool:
     return (
         value is None
         or isinstance(value, bool)
-        or not math.isfinite(_safe_float(value, float("nan")))
+        or not math.isfinite(safe_float(value, float("nan")))
     )
 
 
@@ -1811,7 +1800,7 @@ def _stats_missing_reasons(
         "avg_winner",
         "avg_loser",
     }
-    producer_trades = _safe_float(raw.get("total_trades"), float("nan"))
+    producer_trades = safe_float(raw.get("total_trades"), float("nan"))
     producer_has_trades = math.isfinite(producer_trades) and producer_trades > 0
     for payload_key, metric_key in _STATS_PAYLOAD_TO_METRIC.items():
         if payload_key not in stats or stats[payload_key] is not None:
@@ -2117,7 +2106,7 @@ def _strategy_backtests(entry: StrategyEntry) -> list[dict]:
     if not BACKTESTS_DIR.exists():
         return backtests
 
-    for bt_file in sorted(BACKTESTS_DIR.glob(TRADES_FILE_GLOB)):
+    for bt_file in sorted(BACKTESTS_DIR.glob(f"*{BACKTEST_TRADES_SUFFIX}")):
         try:
             bt_data = json.loads(bt_file.read_text(encoding="utf-8"))
             bt_meta = bt_data.get("meta", {})
@@ -2133,7 +2122,7 @@ def _strategy_backtests(entry: StrategyEntry) -> list[dict]:
             strategy_slug, strategy_display_name, _ = _strategy_labels(raw_strategy)
             backtests.append(
                 {
-                    "id": bt_file.stem.replace(TRADES_SUFFIX, ""),
+                    "id": bt_file.name.removesuffix(BACKTEST_TRADES_SUFFIX),
                     "title": notes or strategy_display_name,
                     "notes": notes,
                     "strategy_slug": strategy_slug,
@@ -2659,37 +2648,6 @@ def _refresh_catalog() -> None:
 
 DATA_TASKS: dict[str, dict[str, Any]] = {}
 DATA_TASKS_LOCK = threading.Lock()
-TASK_STATUS_VALUES = frozenset(
-    {
-        "queued",
-        "starting",
-        "running",
-        "paused",
-        "completed",
-        "failed",
-        "cancelled",
-        "interrupted",
-        "partial",
-        "skipped",
-        "manual_required",
-        "cleanup_pending",
-        "cleanup_exhausted",
-    }
-)
-ACTIVE_TASK_STATUSES = frozenset({"queued", "starting", "running", "paused"})
-FINAL_TASK_STATUSES = frozenset(
-    {
-        "completed",
-        "failed",
-        "cancelled",
-        "interrupted",
-        "partial",
-        "skipped",
-        "manual_required",
-        "cleanup_pending",
-        "cleanup_exhausted",
-    }
-)
 
 
 def _normalized_task_status(value: object) -> str:
@@ -3611,7 +3569,7 @@ def _launch_agent_task(task_id: str, payload: dict) -> None:
                     timeframe=payload.get("timeframe"),
                     start=payload.get("start"),
                     end=payload.get("end"),
-                    capital=_safe_float(payload.get("capital"), 100000.0),
+                    capital=safe_float(payload.get("capital"), 100000.0),
                     log=task_log,
                 )
                 duration_seconds = max(0.0, (datetime.now(timezone.utc) - started_at).total_seconds())
