@@ -125,7 +125,6 @@ def compute_stats(
         gross_loss = abs(sum(losers))
         profit_factor = gross_profit / gross_loss if gross_loss > 0 else float("inf")
 
-        # Holding bars
         holding_bars_list = [t.holding_bars for t in trades if t.holding_bars is not None]
         avg_holding_bars = (
             sum(holding_bars_list) / len(holding_bars_list) if holding_bars_list else None

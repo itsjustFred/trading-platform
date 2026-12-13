@@ -106,11 +106,9 @@ def compute_combined_stats(
         sharpe = 0.0
         mean_r = 0.0
 
-    # Max drawdown
     dd_series = compute_drawdown_pct(combined_vals)
     max_dd = min(dd_series) if dd_series else 0.0
 
-    # Correlations
     dd_a = compute_drawdown_pct(vals_a)
     dd_b = compute_drawdown_pct(vals_b)
     dd_corr = pearson_correlation(dd_a, dd_b)
@@ -119,10 +117,8 @@ def compute_combined_stats(
     returns_b = compute_returns(vals_b)
     return_corr = pearson_correlation(returns_a, returns_b)
 
-    # Net return
     net_return = (combined_vals[-1] - combined_vals[0]) / combined_vals[0] if combined_vals else 0.0
 
-    # Sortino
     if combined_rets:
         downside = [r for r in combined_rets if r < 0]
         downside_std = math.sqrt(sum(r**2 for r in downside) / len(downside)) if downside else 0.0

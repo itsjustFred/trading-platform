@@ -126,7 +126,6 @@ def _try_parse_time_to_ts(time_str: str | int) -> float | None:
     """Parse time string (ISO or Unix timestamp) to Unix seconds, or None."""
     if time_str is None or time_str == "":
         return None
-    # Try ISO format first
     try:
         from datetime import datetime
 
@@ -200,7 +199,6 @@ def _split_equity_curves_by_time(
     min_ts = min(all_timestamps)
     max_ts = max(all_timestamps)
 
-    # Calculate split points
     seconds_per_month = 30 * 24 * 60 * 60
     test_start_ts = max_ts - (test_months * seconds_per_month)
 
@@ -506,7 +504,6 @@ def _portfolio_sharpe_from_weights(
     periods_per_year = _infer_portfolio_periods_per_year(equity_matrix)
     sharpe = float(mean_ret / std_ret) * math.sqrt(periods_per_year) if std_ret > 0 else 0.0
 
-    # Max drawdown
     peak = np.maximum.accumulate(portfolio_eq)
     drawdown = (peak - portfolio_eq) / peak
     max_dd = float(np.max(drawdown))
@@ -893,7 +890,6 @@ def _optimize_portfolio_curves(
         target_sharpe, min_oos_daily_observations
     )
 
-    # Load equity curves
     curves = [loader() for loader in curve_loaders]
 
     has_explicit_boundaries = (

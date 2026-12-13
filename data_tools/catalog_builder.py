@@ -852,10 +852,8 @@ def build_catalog(data_dir: Path | None = None, include_validation: bool = False
 
     ohlcv = scan_ohlcv(root, include_validation=include_validation)
 
-    # Scan fundamentals
     fundamentals = scan_fundamentals(root)
 
-    # Build summary
     symbols = sorted(
         {str(e.get("symbol") or "") for e in ohlcv if str(e.get("symbol") or "").strip()}
     )

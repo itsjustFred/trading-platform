@@ -108,10 +108,8 @@ class TradeComparator:
 
         field_results: dict[str, FieldComparisonResult] = {}
 
-        # direction
         field_results["direction"] = self._compare_direction(ref.direction, act.direction)
 
-        # times
         field_results["entry_time"] = self._compare_time(
             ref.entry_time, act.entry_time, self.config.entry_time_seconds, "entry_time"
         )
@@ -122,7 +120,6 @@ class TradeComparator:
             "exit_time",
         )
 
-        # prices
         field_results["entry_price"] = self._compare_pct(
             ref.entry_price,
             act.entry_price,
@@ -141,7 +138,6 @@ class TradeComparator:
             ref.quantity, act.quantity, self.config.volume_pct, "volume"
         )
 
-        # position_size
         field_results["position_size"] = self._compare_optional_pct(
             ref.position_size,
             act.position_size,
@@ -149,7 +145,6 @@ class TradeComparator:
             "position_size",
         )
 
-        # pnl
         field_results["pnl"] = self._compare_pnl(
             ref.pnl, act.pnl, self.config.pnl_pct, self.config.pnl_abs
         )
@@ -165,7 +160,6 @@ class TradeComparator:
             sl_ref, sl_act, self.config.sl_price_pct, "stop_loss"
         )
 
-        # take_profit
         tp_ref = self._resolve_stop_level(ref, "take_profit", ("take_profit", "tp_price"))
         tp_act = self._resolve_stop_level(act, "take_profit", ("take_profit", "tp_price"))
         field_results["take_profit"] = self._compare_optional_pct(

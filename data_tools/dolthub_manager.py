@@ -130,7 +130,6 @@ def update_repos():
         repo_path = DOLT_DIR / name
         if repo_path.exists():
             logger.info(f"Updating {name} in {repo_path}...")
-            # Check if it is a dolt repo
             if (repo_path / DOLT_METADATA_DIR).exists():
                 try:
                     run_dolt(["dolt", "pull"], cwd=repo_path)
@@ -420,7 +419,6 @@ def export_data():
         "earnings", DATA_DIR / "fundamentals" / "dolthub" / "earnings"
     )
 
-    # Export Rates
     _export_repo_tables("rates", DATA_DIR / "fundamentals" / "dolthub" / "rates")
 
     logger.info("Export completed.")
