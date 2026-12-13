@@ -873,7 +873,9 @@ def join_default_executor(timeout: float) -> None:
 #: wait would pin a default-executor worker until ``join_default_executor``'s
 #: budget at shutdown (fail-closed but late). The abandoned thread still
 #: finishes the call it is inside (``to_thread`` cannot kill it) and is
-#: accounted by that same join.
+#: accounted by that same join. While it runs, no later tick starts a second
+#: one (``_ConflictEnforceWorker``, #660), so a wedged database pins one
+#: thread, not one per tick.
 CONFLICT_ENFORCE_TIMEOUT_SECONDS = 30.0
 
 #: Consecutive enforcement failures that each get the ERROR alert before the
@@ -939,27 +941,63 @@ def _report_conflict_enforce_failure(
         )
 
 
-async def _run_conflict_halt_enforcement() -> (
-    tuple[list[dict[str, Any]] | None, str | None]
-):
+class _ConflictEnforceWorker:
+    """The one enforcement worker a ``sync_services_loop`` may have running (#660).
+
+    ``asyncio.wait`` bounds the tick without cancelling the ``to_thread`` task,
+    so a worker abandoned at its timeout stays visible here until its thread
+    actually returns. While it runs no second one starts: on a wedged database
+    another thread could not enforce what the first cannot, and each tick would
+    otherwise add one more unkillable thread for the shutdown join to wait out.
+    """
+
+    def __init__(self) -> None:
+        self.task: asyncio.Future[list[dict[str, Any]]] | None = None
+
+    def busy(self) -> bool:
+        if self.task is None:
+            return False
+        if not self.task.done():
+            return True
+        # Collect a finished abandoned worker's outcome so asyncio does not log
+        # "exception was never retrieved"; its tick already reported it.
+        if not self.task.cancelled():
+            self.task.exception()
+        self.task = None
+        return False
+
+
+async def _run_conflict_halt_enforcement(
+    worker: _ConflictEnforceWorker,
+) -> tuple[list[dict[str, Any]] | None, str | None]:
     """One bounded pass of ``enforce_broker_order_conflict_halts``.
 
     Returns ``(halted, None)`` on success - ``halted`` the rows the pass
-    re-paused - or ``(None, error)`` on failure or timeout, so the loop can
-    count and report it without a nested try. ``CancelledError`` propagates:
-    a cancelled loop must stay a cancellation, never a reported failure.
+    re-paused - or ``(None, error)`` on failure, timeout, or while the worker
+    a previous tick abandoned is still running, so the loop can count and
+    report it without a nested try. ``CancelledError`` propagates: a cancelled
+    loop must stay a cancellation, never a reported failure.
     """
-    try:
-        halted = await asyncio.wait_for(
-            asyncio.to_thread(enforce_broker_order_conflict_halts),
-            timeout=CONFLICT_ENFORCE_TIMEOUT_SECONDS,
+    if worker.busy():
+        return None, (
+            "the previous enforcement is still running after its "
+            f"{CONFLICT_ENFORCE_TIMEOUT_SECONDS}s timeout; not starting another "
+            "worker beside it"
         )
+    task = asyncio.ensure_future(asyncio.to_thread(enforce_broker_order_conflict_halts))
+    worker.task = task
+    try:
+        done, _pending = await asyncio.wait({task}, timeout=CONFLICT_ENFORCE_TIMEOUT_SECONDS)
+    except asyncio.CancelledError:
+        task.cancel()
+        raise
+    if not done:
+        return None, f"timed out after {CONFLICT_ENFORCE_TIMEOUT_SECONDS}s"
+    worker.task = None
+    try:
+        halted = task.result()
     except asyncio.CancelledError:
         raise
-    except TimeoutError:
-        # ``asyncio.wait_for`` raises the builtin ``TimeoutError`` (3.11+;
-        # ``asyncio.TimeoutError`` is an alias) when the bound expires.
-        return None, f"timed out after {CONFLICT_ENFORCE_TIMEOUT_SECONDS}s"
     except Exception as exc:  # except-kind: loop-survival
         return None, str(exc)
     return halted, None
@@ -975,6 +1013,7 @@ async def sync_services_loop(
     # from its first tick - the restart itself is the operator-visible event
     # that re-arms the alert.
     consecutive_enforce_failures = 0
+    enforce_worker = _ConflictEnforceWorker()
     while True:
         # Fail closed (#126): a deployment with an unresolved broker order id conflict
         # stays halted. This is the tick that re-pauses it if a status write, a restore
@@ -986,7 +1025,7 @@ async def sync_services_loop(
         # reload raised before this point would skip the re-halt entirely, and a warning
         # about a failed service sync is not something anyone reads as "a deployment
         # with an untracked broker order went back to trading".
-        halted, error = await _run_conflict_halt_enforcement()
+        halted, error = await _run_conflict_halt_enforcement(enforce_worker)
         if error is not None:
             # The halt is the safety property. Failing to write it must be loud, and it
             # must not stop this loop from going on to keep the services in sync.
