@@ -282,6 +282,44 @@ def test_sqlite_row_restores_runtime_defaults_when_unset(
         assert getattr(row_loaded.meta, name) == getattr(written.meta, name), name
 
 
+def test_sqlite_row_written_before_the_runtime_keys_restores_their_defaults(
+    isolated_db, tmp_path: Path
+) -> None:
+    """A row saved before #666 has no ``currency``/``duration_days``/
+    ``total_bars`` in its ``_backtest_config`` snapshot; it restores the
+    pre-#666 defaults (``USD``, ``0``, ``0``), not whatever a later edit of
+    the fallbacks would make up (#681)."""
+    from sqlalchemy.orm.attributes import flag_modified
+
+    from shared.db.core import get_session
+    from shared.db.models import BacktestRecord
+
+    written = _result("bt-pre-666-row")
+    written.meta.currency = "EUR"
+    written.meta.duration_days = 69
+    written.meta.total_bars = 500
+    save(written, backtests_dir=tmp_path)
+
+    with get_session() as session:
+        record = session.get(BacktestRecord, "bt-pre-666-row")
+        assert record is not None
+        data = dict(record.data)
+        runtime = dict(data["_backtest_config"])
+        for key in ("currency", "duration_days", "total_bars"):
+            runtime.pop(key)
+        data["_backtest_config"] = runtime
+        record.data = data
+        flag_modified(record, "data")
+        session.add(record)
+        session.commit()
+
+    row_loaded = backtest_store.load_backtest_result("bt-pre-666-row")
+    assert row_loaded is not None
+    assert row_loaded.meta.currency == "USD"
+    assert row_loaded.meta.duration_days == 0
+    assert row_loaded.meta.total_bars == 0
+
+
 def test_sqlite_row_round_trips_every_runtime_meta_field(
     isolated_db, tmp_path: Path
 ) -> None:
