@@ -12,7 +12,7 @@ from collections import deque
 from collections.abc import Collection, Iterable, Iterator, Mapping
 from contextlib import contextmanager
 from datetime import datetime, timedelta, timezone
-from decimal import ROUND_CEILING, ROUND_FLOOR, Decimal
+from decimal import Decimal
 from pathlib import Path
 from typing import Any
 from uuid import UUID, uuid4
@@ -52,6 +52,7 @@ from live_runner.base_adapter import (
     money_digits_from_trader,
     money_scale,
     order_not_submitted,
+    round_pending_level_to_tick,
     validate_live_quote_prices,
 )
 from live_runner.brokers.ctrader import (
@@ -6136,30 +6137,15 @@ class CTraderLiveAdapter(BaseLiveAdapter, CTraderBrokerCloseScan):
         """Round a pending trigger price onto the symbol's price grid (#527).
 
         The grid is ``10 ** -price_digits`` — the same precision the symbol
-        scale already enforces on quotes (``_format_price``). Non-aggressive:
-        a buy stop rounds UP, a buy limit DOWN, a sell stop DOWN, a sell
-        limit UP, so rounding never makes the resting order fill earlier or
-        on better terms than the strategy asked.
-
-        A non-finite level fails closed with a ``ValueError``: ``Decimal``
-        would raise ``InvalidOperation`` on NaN/inf, an unhandled decimal
-        error rather than a named refusal, and a resting trigger that is not
-        a real price can never fire honestly (#562 code-review).
+        scale already enforces on quotes (``_format_price``).
         """
-        if not math.isfinite(level):
-            raise ValueError(
-                f"pending entry level must be finite to round onto the tick, "
-                f"got {level!r}"
-            )
-        digits = int(self._scale_for(symbol).price_digits)
-        tick = Decimal(1).scaleb(-max(0, digits))
-        value = Decimal(repr(float(level)))
-        buy = str(action).strip().lower() == "buy"
-        is_stop = str(order_type).strip().lower() == "stop"
-        # Non-aggressive: buy stop / sell limit round up, buy limit / sell
-        # stop round down — never earlier or better than the strategy asked.
-        rounding = ROUND_CEILING if buy == is_stop else ROUND_FLOOR
-        return float(value.quantize(tick, rounding=rounding))
+        def tick_at(_price: Decimal) -> Decimal:
+            digits = int(self._scale_for(symbol).price_digits)
+            return Decimal(1).scaleb(-max(0, digits))
+
+        return round_pending_level_to_tick(
+            level, tick_at, order_type=order_type, action=action
+        )
 
     async def _reconcile_state(self) -> Any:
         """The account's current orders and positions, from one call.

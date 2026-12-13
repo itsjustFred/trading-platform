@@ -6,6 +6,7 @@ from collections.abc import Callable, Collection, Mapping
 from contextlib import AbstractAsyncContextManager, contextmanager
 from dataclasses import dataclass, field, fields
 from datetime import datetime
+from decimal import ROUND_CEILING, ROUND_FLOOR, Decimal
 from operator import attrgetter
 from typing import TYPE_CHECKING, Any, Iterator, Literal
 
@@ -1264,3 +1265,33 @@ async def read_account_type(adapter: BaseLiveAdapter) -> str | None:
         return None
     normalized = str(account_type or "").strip()
     return normalized or None
+
+
+def round_pending_level_to_tick(
+    level: float,
+    tick_at: Callable[[Decimal], Decimal],
+    *,
+    order_type: str,
+    action: str,
+) -> float:
+    """``level`` on the broker's tick grid, rounded non-aggressively (#527).
+
+    ``tick_at`` gives the price increment at a (finite) price.
+
+    A buy stop and a sell limit round UP, a buy limit and a sell stop DOWN, so
+    rounding never makes the resting order fill earlier or on better terms than
+    the strategy asked. A non-finite level fails closed with a ``ValueError``:
+    ``Decimal`` would raise ``InvalidOperation`` on NaN/inf, an unhandled decimal
+    error rather than a named refusal, and a resting trigger that is not a real
+    price can never fire honestly (#562 code-review).
+    """
+    if not math.isfinite(level):
+        raise ValueError(
+            f"pending entry level must be finite to round onto the tick, "
+            f"got {level!r}"
+        )
+    value = Decimal(repr(float(level)))
+    buy = str(action).strip().lower() == "buy"
+    is_stop = str(order_type).strip().lower() == "stop"
+    rounding = ROUND_CEILING if buy == is_stop else ROUND_FLOOR
+    return float(value.quantize(tick_at(value), rounding=rounding))

@@ -62,6 +62,7 @@ from live_runner.base_adapter import (
     coerce_positive_live_qty,
     live_quote_time_rule,
     order_not_submitted,
+    round_pending_level_to_tick,
     validate_live_quote_prices,
 )
 from live_runner.brokers.alpaca import (
@@ -242,6 +243,11 @@ _GONE_WITHOUT_EXECUTING = frozenset({"canceled", "expired", "rejected"})
 _ALPACA_TICK_AT_OR_ABOVE_ONE = Decimal("0.01")
 _ALPACA_TICK_BELOW_ONE = Decimal("0.0001")
 
+
+def _alpaca_tick(price: float | Decimal) -> Decimal:
+    """Alpaca's price increment at ``price``."""
+    return _ALPACA_TICK_AT_OR_ABOVE_ONE if price >= 1 else _ALPACA_TICK_BELOW_ONE
+
 #: ``AlpacaLiveAdapter._earliest_crypto_fill_at`` before its one-time FILL-history scan ran.
 _CRYPTO_FILL_SCAN_PENDING = object()
 
@@ -320,7 +326,7 @@ def _round_bracket_price_toward_entry(price: float, *, entry_price: float) -> fl
     beyond the level the signal asked for.
     """
     value = Decimal(repr(float(price)))
-    tick = _ALPACA_TICK_AT_OR_ABOVE_ONE if value >= 1 else _ALPACA_TICK_BELOW_ONE
+    tick = _alpaca_tick(value)
     rounding = ROUND_CEILING if float(price) < float(entry_price) else ROUND_FLOOR
     return float(value.quantize(tick, rounding=rounding))
 
@@ -6051,31 +6057,11 @@ class AlpacaLiveAdapter(BaseLiveAdapter):
     ) -> float:
         """Round a pending level onto Alpaca's tick, non-aggressively (#527).
 
-        Same tick grid the bracket legs use: $0.01 at or above $1, $0.0001
-        below. A buy limit rounds DOWN and a sell limit UP (the only pending
-        type this adapter accepts); the stop directions are included for
-        completeness — buy stop UP, sell stop DOWN.
-
-        A non-finite level fails closed with a ``ValueError``: ``Decimal``
-        would raise ``InvalidOperation`` on NaN/inf, an unhandled decimal
-        error rather than a named refusal, and a resting trigger that is not
-        a real price can never fire honestly (#562 code-review).
+        Same tick grid the bracket legs use (``_alpaca_tick``).
         """
-        if not math.isfinite(level):
-            raise ValueError(
-                f"pending entry level must be finite to round onto the tick, "
-                f"got {level!r}"
-            )
-        value = Decimal(repr(float(level)))
-        tick = _ALPACA_TICK_AT_OR_ABOVE_ONE if value >= 1 else _ALPACA_TICK_BELOW_ONE
-        buy = str(action).strip().lower() == "buy"
-        is_stop = str(order_type).strip().lower() == "stop"
-        # Non-aggressive: limits never pay/receive better than asked, stops
-        # never trigger earlier than asked.
-        rounding = (
-            ROUND_CEILING if buy == is_stop else ROUND_FLOOR
+        return round_pending_level_to_tick(
+            level, _alpaca_tick, order_type=order_type, action=action
         )
-        return float(value.quantize(tick, rounding=rounding))
 
     async def _require_trading_client(self) -> Any:
         if not self._connected or self._trading_client is None:
@@ -10428,7 +10414,7 @@ class AlpacaLiveAdapter(BaseLiveAdapter):
             raise ValueError(
                 f"Invalid stop price for {stop.symbol}: {price!r}; refusing to amend."
             )
-        tick = _ALPACA_TICK_AT_OR_ABOVE_ONE if value >= 1.0 else _ALPACA_TICK_BELOW_ONE
+        tick = _alpaca_tick(value)
         # Away from the market: never tighter than the computed stop.
         rounding = ROUND_FLOOR if stop.side == "sell" else ROUND_CEILING
         # Float noise is removed first (101.96999999999998 is 101.97): flooring
