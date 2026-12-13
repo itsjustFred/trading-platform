@@ -279,6 +279,28 @@ SubmitSignal = Callable[
 ]
 
 
+def _signal_retires_resting_pending(
+    order: LivePendingEntryOrder, *, new_is_pending: bool, new_action: str
+) -> bool:
+    """Whether an entry signal supersedes the resting pending ``order`` (#525 parity).
+
+    The ONE copy of the supersede side rule (#582/#630): a new *pending* entry
+    replaces every resting pending entry for the symbol (same side: replace;
+    opposite side: the new direction supersedes), while a market entry
+    retires only opposite-side pendings - the engine never lets a MARKET
+    order replace a same-side pending. ``new_action`` is the signal's
+    ``buy``/``sell`` spelling, the domain ``LivePendingEntryOrder.action``
+    carries. The cap subtraction (``_superseded_counted_pendings``), the
+    cancel (``_retire_superseded_pending_entries``) and the hook's refusal
+    (``_counted_retirable_pendings_missing``) all read it, so a change to the
+    rule cannot land in one of them alone.
+    """
+    if new_is_pending:
+        return True
+    side = str(new_action or "").strip().lower()
+    return str(order.action or "").strip().lower() != side
+
+
 def _deployment_is_internal_source(deployment: LiveDeploymentConfig) -> bool:
     source_type = str(deployment.signal_source_type or "internal").strip().lower()
     source = str(deployment.signal_source or "internal").strip().lower()
@@ -1572,14 +1594,12 @@ class InternalStrategyRunner:
         ``PENDING_ENTRY_SUPERSEDES_KEY`` so the entry gate frees exactly
         their account/deployment cap slots (#562 decision (k)(a)).
         """
-        side = str(action or "").strip().lower()
         return [
             order
             for order in resting
             if not order.has_booked_fills
-            and (
-                is_pending_entry
-                or str(order.action or "").strip().lower() != side
+            and _signal_retires_resting_pending(
+                order, new_is_pending=is_pending_entry, new_action=action
             )
         ]
 
@@ -1791,8 +1811,9 @@ class InternalStrategyRunner:
         targets = [
             order
             for order in resting
-            if new_is_pending
-            or str(order.action or "").strip().lower() != new_action
+            if _signal_retires_resting_pending(
+                order, new_is_pending=new_is_pending, new_action=new_action
+            )
         ]
         if not targets:
             return True
@@ -1885,9 +1906,8 @@ class InternalStrategyRunner:
             order
             for order in counted
             if not order.has_booked_fills
-            and (
-                new_is_pending
-                or str(order.action or "").strip().lower() != new_action
+            and _signal_retires_resting_pending(
+                order, new_is_pending=new_is_pending, new_action=new_action
             )
             and str(order.signal_id) not in fresh_ids
         ]
