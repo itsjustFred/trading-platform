@@ -433,6 +433,17 @@ def test_resolve_execution_timestamp_ms_precedence() -> None:
     assert payload.resolve_execution_timestamp_ms(order=order, deal=None) == 333
 
 
+def test_resolve_execution_timestamp_ms_skips_a_non_finite_timestamp() -> None:
+    """#611: ``int(inf)`` raises OverflowError. A non-finite timestamp is
+    unreadable like a missing one: the next source is tried, else 0."""
+    deal = _deal(executionTimestamp=math.inf, utcLastUpdateTimestamp=222.0)
+    assert payload.resolve_execution_timestamp_ms(order=None, deal=deal) == 222
+    deal = _deal(executionTimestamp=math.inf, utcLastUpdateTimestamp=math.inf)
+    assert payload.resolve_execution_timestamp_ms(order=None, deal=deal) == 0
+    order = _deal(utcLastUpdateTimestamp=math.inf)
+    assert payload.resolve_execution_timestamp_ms(order=order, deal=None) == 0
+
+
 def test_resolve_order_cumulative_volume() -> None:
     assert payload.resolve_order_cumulative_volume(None) == 0.0
     assert payload.resolve_order_cumulative_volume(_deal()) == 0.0
