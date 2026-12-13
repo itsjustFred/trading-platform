@@ -927,6 +927,199 @@ def test_the_unguarded_opt_in_is_written_only_for_the_explicit_kwarg(
     assert opted_in[name] == suite_conftest.CHILD_ALLOW_UNGUARDED_FLAG_VALUE
 
 
+def test_the_unguarded_opt_in_flag_is_refused_as_an_override() -> None:
+    """#650 item 1: naming the flag in the overrides
+    (``sandboxed_env(TP_TEST_CHILD_ALLOW_UNGUARDED="1")``) would get around the
+    keyword - and the opt-in call-site pin below, which looks for the keyword.
+    Only ``allow_unguarded_child=True`` may write it."""
+    name = suite_conftest.CHILD_ALLOW_UNGUARDED_ENV_VAR
+    with pytest.raises(AssertionError, match="allow_unguarded_child=True"):
+        sandboxed_env(**{name: suite_conftest.CHILD_ALLOW_UNGUARDED_FLAG_VALUE})
+
+
+def test_the_unguarded_opt_in_is_not_inherited_through_the_override_list(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    """#690 review: inside a genuine child, a name listed in the inherited
+    override list (``TP_TEST_CHILD_ENV``) is re-admitted from ``os.environ``.
+    Listing the opt-in flag there must not hand it to a grandchild - only the
+    keyword writes it - and the name must not travel on in the list either."""
+    name = suite_conftest.CHILD_ALLOW_UNGUARDED_ENV_VAR
+    monkeypatch.setattr(suite_conftest, "_child_markers_are_genuine", lambda _environ: True)
+    monkeypatch.setenv(name, suite_conftest.CHILD_ALLOW_UNGUARDED_FLAG_VALUE)
+    monkeypatch.setenv(suite_conftest.CHILD_ENV_OVERRIDES_ENV_VAR, f"{name},DATA_DIR")
+    env = sandboxed_env(EXTRA_FIXTURE_VALUE="x")
+    assert name not in env
+    listed = env.get(suite_conftest.CHILD_ENV_OVERRIDES_ENV_VAR, "").split(",")
+    assert name not in listed
+    bare = sandboxed_env()
+    assert name not in bare
+    assert name not in bare.get(suite_conftest.CHILD_ENV_OVERRIDES_ENV_VAR, "").split(",")
+
+
+def test_the_unguarded_opt_in_is_refused_for_a_self_sandboxing_child() -> None:
+    """#650 item 6: a ``shares_sandbox=False`` child does not get the shim on
+    its PYTHONPATH, so nothing ever reads the opt-in - the flag would be a
+    silent no-op that reads like a decision. Refuse the combination."""
+    with pytest.raises(AssertionError, match="shares_sandbox=False"):
+        sandboxed_env(shares_sandbox=False, allow_unguarded_child=True)
+
+
+def test_an_opted_in_child_gets_an_unreachable_github_api_by_default() -> None:
+    """#650 item 6: an opted-in child runs with no network guard, and a helper
+    that finds no ``GITHUB_API_URL`` falls back to the real ``api.github.com``
+    (``scripts/agents/post_comment.py``). Point it at a dead local port unless
+    the test names its own stub; a guarded child is left as it was."""
+    opted_in = sandboxed_env(allow_unguarded_child=True)
+    assert opted_in["GITHUB_API_URL"] == suite_conftest.UNGUARDED_CHILD_GITHUB_API_URL
+    stubbed = sandboxed_env(allow_unguarded_child=True, GITHUB_API_URL="http://127.0.0.1:1234")
+    assert stubbed["GITHUB_API_URL"] == "http://127.0.0.1:1234"
+    assert "GITHUB_API_URL" not in sandboxed_env()
+
+
+# The audited ``allow_unguarded_child=True`` call sites: each drives a
+# stdlib-only ``scripts/agents`` helper with the runner's system python3, or
+# tests the opt-in mechanism itself. A new opt-in fails here until it is added
+# with a reason, instead of passing silently (#650 item 4).
+_THIS_FILE = "tests/test_suite_isolation.py"
+_AUDITED_UNGUARDED_OPT_INS = frozenset(
+    {
+        # run_agent.sh / workflow steps drive stdlib-only scripts/agents helpers
+        # (quota_comment.py, parse_verdict.py, post_comment.py) with system python3.
+        ("tests/test_agent_pipeline_contracts.py", "_premortem_verdict"),
+        ("tests/test_agent_pipeline_contracts.py", "_run_comment_post"),
+        (
+            "tests/test_agent_pipeline_contracts.py",
+            "test_the_mid_run_quota_skip_reports_instead_of_failing",
+        ),
+        (
+            "tests/test_agent_sibling_hardening.py",
+            "test_the_mid_run_quota_skip_reports_instead_of_failing",
+        ),
+        # Tests of the opt-in mechanism itself.
+        (_THIS_FILE, "test_a_failed_guard_leaves_no_half_loaded_conftest_behind"),
+        (_THIS_FILE, "test_an_opted_in_child_gets_an_unreachable_github_api_by_default"),
+        (_THIS_FILE, "test_an_opted_in_child_runs_unguarded_with_a_warning"),
+        (_THIS_FILE, "test_the_unguarded_opt_in_does_not_reach_a_grandchild"),
+        (_THIS_FILE, "test_the_unguarded_opt_in_is_refused_for_a_self_sandboxing_child"),
+        (_THIS_FILE, "test_the_unguarded_opt_in_is_written_only_for_the_explicit_kwarg"),
+    }
+)
+
+
+def _keyword_opts_in(kw: ast.keyword) -> bool:
+    """Whether one call keyword may pass ``allow_unguarded_child`` (not a literal False).
+
+    Also a ``**{...}`` dict literal or ``**dict(...)`` naming it (#690 review). A
+    ``**variable`` cannot be resolved statically; that spelling is the residual.
+    """
+    if kw.arg == "allow_unguarded_child":
+        return not (isinstance(kw.value, ast.Constant) and kw.value.value is False)
+    if kw.arg is not None:
+        return False
+    value = kw.value
+    if isinstance(value, ast.Dict):
+        return any(
+            isinstance(key, ast.Constant) and key.value == "allow_unguarded_child"
+            for key in value.keys
+        )
+    if isinstance(value, ast.Call):
+        return any(_keyword_opts_in(inner) for inner in value.keywords)
+    return False
+
+
+class _OptInSiteVisitor(ast.NodeVisitor):
+    """Records the innermost function holding each ``allow_unguarded_child`` call."""
+
+    def __init__(self, relpath: str) -> None:
+        self.relpath = relpath
+        self.stack: list[str] = []
+        self.sites: set[tuple[str, str]] = set()
+
+    def _visit_function(self, node: ast.FunctionDef | ast.AsyncFunctionDef) -> None:
+        self.stack.append(node.name)
+        self.generic_visit(node)
+        self.stack.pop()
+
+    visit_FunctionDef = _visit_function
+    visit_AsyncFunctionDef = _visit_function
+
+    def visit_Call(self, node: ast.Call) -> None:
+        if any(_keyword_opts_in(kw) for kw in node.keywords):
+            self.sites.add((self.relpath, self.stack[-1] if self.stack else "<module>"))
+        self.generic_visit(node)
+
+
+def _unguarded_opt_in_sites() -> set[tuple[str, str]]:
+    sites: set[tuple[str, str]] = set()
+    for path in sorted((_PROJECT_ROOT / "tests").rglob("*.py")):
+        relpath = path.relative_to(_PROJECT_ROOT).as_posix()
+        try:
+            tree = ast.parse(path.read_text(encoding="utf-8"))
+        except SyntaxError:
+            # Only the deliberately broken strategy fixtures; Python cannot run them either.
+            assert "fixtures" in path.parts, f"{relpath} does not parse"
+            continue
+        visitor = _OptInSiteVisitor(relpath)
+        visitor.visit(tree)
+        sites |= visitor.sites
+    return sites
+
+
+def test_every_unguarded_opt_in_is_an_audited_call_site() -> None:
+    """#650 item 4: opt-in provenance. The flag itself cannot say who set it,
+    so the set of functions that pass ``allow_unguarded_child`` (anything but
+    a literal ``False``) is pinned, each by the innermost function holding the call."""
+    found = _unguarded_opt_in_sites()
+    unaudited = sorted(found - _AUDITED_UNGUARDED_OPT_INS)
+    assert not unaudited, (
+        "new allow_unguarded_child call site(s); audit that the child is a stdlib-only "
+        f"script with no .env reads and no real network, then add them: {unaudited}"
+    )
+    stale = sorted(_AUDITED_UNGUARDED_OPT_INS - found)
+    assert not stale, f"audited opt-in sites that no longer exist: {stale}"
+
+
+def test_the_opt_in_pin_sees_dict_unpacked_spellings() -> None:
+    """#690 review: ``**{"allow_unguarded_child": True}`` and
+    ``**dict(allow_unguarded_child=True)`` are opt-ins the pin must record."""
+    source = (
+        "def literal():\n"
+        "    sandboxed_env(**{'allow_unguarded_child': True})\n"
+        "def via_dict():\n"
+        "    sandboxed_env(**dict(allow_unguarded_child=True))\n"
+        "def plain():\n"
+        "    sandboxed_env(**{'DATA_DIR': 'x'}, allow_unguarded_child=False)\n"
+    )
+    visitor = _OptInSiteVisitor("probe.py")
+    visitor.visit(ast.parse(source))
+    assert visitor.sites == {("probe.py", "literal"), ("probe.py", "via_dict")}
+
+
+def test_only_the_process_that_created_the_session_root_owns_it(tmp_path: Path) -> None:
+    """#650 item 7: the session directory is removed (atexit, and on the
+    exit-70 path) only by the process whose ``mkdtemp`` created it. A sharing
+    child adopts the parent's directory and must never own it."""
+    assert suite_conftest._owns_session_root()
+    completed = subprocess.run(
+        [
+            sys.executable,
+            "-c",
+            "import tp_test_conftest as c; print(c._owns_session_root(), c._SESSION_ROOT)",
+        ],
+        cwd=str(_PROJECT_ROOT),
+        env=sandboxed_env(),
+        capture_output=True,
+        text=True,
+        timeout=120,
+        check=False,
+    )
+    assert completed.returncode == 0, completed.stdout + completed.stderr
+    owns, root = completed.stdout.split(maxsplit=1)
+    assert owns == "False"
+    assert Path(root.strip()) == suite_conftest._SESSION_ROOT
+
+
 def test_sandboxed_env_drops_a_caller_supplied_real_data_dirs_override(
     tmp_path: Path,
 ) -> None:
