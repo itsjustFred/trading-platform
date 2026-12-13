@@ -378,7 +378,8 @@ clean-up.
   and retries while it is incomplete, so two 20-page nested scans per pass is what turns a long
   order history into a rate limit. An order whose symbol cannot be resolved - neither it nor
   the parent it rests under names one - is never cancelled: it may be a live position's stop,
-  so it is reported `unidentified` (`leg:<id>:unresolved-symbol`) and the sweep stays
+  so it is reported `unidentified` (`leg:<id>:unresolved-symbol`, or `order:<id>:...` for a
+  top-level order) and the sweep stays
   incomplete (#633).
 - The flatten places a held leg by the parent it rests under, in both its cancel list and its
   cancel verification: a leg that arrives without a symbol of its own is still on the symbol

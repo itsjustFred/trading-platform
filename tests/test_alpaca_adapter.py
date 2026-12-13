@@ -3069,6 +3069,18 @@ def test_the_orphan_sweep_never_cancels_a_leg_whose_symbol_cannot_be_resolved() 
     ), outcome
 
 
+def test_the_orphan_sweep_never_cancels_a_symbol_less_top_level_order() -> None:
+    """#633: a top-level working order with no symbol and no parent to read one
+    from is reported ``order:<id>:unresolved-symbol`` and left resting."""
+    client = _FakeTradingClient(orders=[_FakeOrder("rogue", "", "sell")])
+
+    outcome = asyncio.run(_adapter(client).cancel_orphaned_protections())
+
+    assert client.cancelled == []
+    assert outcome.unidentified == ("order:rogue:unresolved-symbol",)
+    assert outcome.complete is False
+
+
 def test_the_orphan_sweep_scopes_its_verification_to_the_symbols_it_cancelled() -> None:
     """The verification is not a second account-wide history scan.
 

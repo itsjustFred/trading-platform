@@ -8047,7 +8047,10 @@ class AlpacaLiveAdapter(BaseLiveAdapter):
         cannot disarm a live position - and a leg's symbol is read from the
         parent it rests under when the leg itself carries none, because an empty
         symbol would read as "no position" and cancel a live position's stop.
-        A bracket's held stop leg is in scope
+        An order whose symbol neither it nor its parent names is never
+        cancelled: it is reported ``unidentified``
+        (``leg:``/``order:<id>:unresolved-symbol``) and the sweep stays
+        incomplete (#633). A bracket's held stop leg is in scope
         (#245): it is absent from every ``status=open`` listing, so a sweep that
         only read those would leave exactly the leg that can still trigger - and
         a triggered sell-stop with nothing to sell opens a short.
