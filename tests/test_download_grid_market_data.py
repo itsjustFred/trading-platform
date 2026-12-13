@@ -75,22 +75,59 @@ def test_valid_timeframes():
     assert SUPPORTED_TIMEFRAMES == expected
 
 
-def test_symbol_asset_class():
-    """Test asset class detection."""
-    from data_tools.download_grid_market_data import symbol_asset_class
+@pytest.mark.parametrize(
+    ("symbol", "expected"),
+    [
+        ("XAUUSD", "metals"),
+        ("US500", "indices"),
+        ("USTEC", "indices"),
+        ("US100", "indices"),
+        ("USOIL", "energy"),
+        ("UKOIL", "energy"),
+        ("SP500", "indices"),
+        ("NAS100", "indices"),
+        ("CRUDE", "energy"),
+        ("BRENT", "energy"),
+        ("USATECHIDXUSD", "indices"),
+        ("EURUSD", "forex"),
+        ("BTCUSD", "crypto"),
+        ("AUSIDXAUD", "indices"),
+    ],
+)
+def test_download_symbol_records_the_pipeline_asset_class(
+    monkeypatch, tmp_path, symbol, expected
+):
+    """The asset class the alias copy is registered under is the one the
+    pipeline files the canonical dataset under - aliases (#488), crypto and
+    Dukascopy index codes included."""
+    import data_tools.download_grid_market_data as dl
+    from data_tools.dukascopy import pipeline as dukascopy_pipeline
 
-    assert symbol_asset_class("XAUUSD") == "metals"
-    assert symbol_asset_class("US500") == "indices"
-    assert symbol_asset_class("USTEC") == "indices"
-    assert symbol_asset_class("USOIL") == "energy"
-    assert symbol_asset_class("UKOIL") == "energy"
-    # Dukascopy-pipeline canonical spellings classify the same (#488).
-    assert symbol_asset_class("SP500") == "indices"
-    assert symbol_asset_class("NAS100") == "indices"
-    assert symbol_asset_class("CRUDE") == "energy"
-    assert symbol_asset_class("BRENT") == "energy"
-    assert symbol_asset_class("EURUSD") == "forex"
-    assert symbol_asset_class("UNKNOWN") == "forex"
+    monkeypatch.setattr(
+        dukascopy_pipeline,
+        "update_dataset",
+        lambda data_root, **_kwargs: dukascopy_pipeline.UpdateReport(root=data_root),
+    )
+    materialized: list[str] = []
+
+    def fake_materialize(output_dir, **kwargs):
+        materialized.append(kwargs["asset_class"])
+        return tmp_path / "dummy.parquet"
+
+    monkeypatch.setattr(dl, "_materialize_timeframe", fake_materialize)
+
+    result = dl.download_symbol(
+        requested_symbol=symbol,
+        canonical_symbol=symbol,
+        timeframes=["1h"],
+        output_dir=tmp_path,
+        start="2024-01-01",
+        end="2024-01-02",
+        force=False,
+    )
+
+    assert result["asset_class"] == expected
+    assert materialized == [expected]
 
 
 def test_download_symbol_invalid_timeframes(monkeypatch, tmp_path):
@@ -256,19 +293,6 @@ def test_download_symbol_rejects_unserved_symbol(tmp_path):
 
     assert result["status"] == "failed"
     assert "does not serve" in result["error"]
-
-
-def test_symbol_asset_class_canonicalizes_aliases():
-    """Alias spellings the store table does not list must still classify via
-    the pipeline's canonical_symbol() (#488)."""
-    from data_tools.download_grid_market_data import symbol_asset_class
-
-    assert symbol_asset_class("US100") == "indices"
-    assert symbol_asset_class("USTEC") == "indices"
-    assert symbol_asset_class("US500") == "indices"
-    assert symbol_asset_class("USOIL") == "energy"
-    assert symbol_asset_class("UKOIL") == "energy"
-    assert symbol_asset_class("USATECHIDXUSD") == "indices"
 
 
 def test_only_pipeline_writes_dukascopy_store():
