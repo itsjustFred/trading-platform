@@ -170,6 +170,9 @@ _FLATTEN_ORDER_ID_LIMIT = 500
 #: Bound on remembered unsettled entry-parent cancels (#649). A stuck cancel
 #: is rare, so this only guards leaks.
 _UNSETTLED_ENTRY_CANCEL_LIMIT = 500
+#: Tries the #649 follow-up gives a re-protection that placed nothing before
+#: it gives up with a CRITICAL (#699 re-check).
+_REPROTECT_FOLLOW_UP_ATTEMPTS = 3
 #: How long a ``close_position`` submit counts as "in flight" for fill
 #: attribution: the stream can deliver the fill before the HTTP response
 #: hands back the broker order id to remember (#350 review).
@@ -1493,6 +1496,8 @@ class _UnsettledEntryCancel(NamedTuple):
     symbol: str
     order: Any
     refs: frozenset[str]
+    #: Re-protections of its fill already tried and failed (#699 re-check).
+    reprotect_attempts: int = 0
 
 
 class _LivePosition(NamedTuple):
@@ -1891,7 +1896,7 @@ class AlpacaLiveAdapter(BaseLiveAdapter):
         # maintenance scan's canceled-leg alert is the backstop.
         self._unsettled_entry_cancels: dict[str, _UnsettledEntryCancel] = {}
         # Entry parents whose fill was re-protected (insertion-ordered, bounded
-        # by ``_UNSETTLED_ENTRY_CANCEL_LIMIT``): see ``_claim_entry_reprotect``.
+        # by ``_UNSETTLED_ENTRY_CANCEL_LIMIT``): see ``_entry_already_reprotected``.
         self._reprotected_entry_parents: dict[str, None] = {}
         # A persistent scan failure (for example an order history that
         # outgrows the page budget) would otherwise log an ERROR every tick;
@@ -6551,13 +6556,13 @@ class AlpacaLiveAdapter(BaseLiveAdapter):
                 named,
                 executed,
                 followed_up,
+                failed,
             ) = await self._follow_up_unsettled_entry_cancels(
                 client, wanted_symbol, refs
             )
             orders = await self._list_open_orders(client)
             completed = 0
             unidentified: list[str] = []
-            failed: list[str] = []
             cancel_accepted: set[str] = set()
             refs_by_order: dict[str, set[str]] = {}
             listed_by_id: dict[str, Any] = {}
@@ -6617,12 +6622,14 @@ class AlpacaLiveAdapter(BaseLiveAdapter):
                     settled_plan = await self._settled_pending_fill_plan(
                         client, order, reprotect_plan, wanted_symbol
                     )
-                    if settled_plan is not None and self._claim_entry_reprotect(
-                        order_id
-                    ):
-                        await self._place_pending_fill_protection(
+                    if (
+                        settled_plan is not None
+                        and not self._entry_already_reprotected(order_id)
+                        and await self._place_pending_fill_protection(
                             client, settled_plan
                         )
+                    ):
+                        self._record_entry_reprotect(order_id)
             pending_cancel: list[str] = []
             if cancel_accepted:
                 # Alpaca keeps an accepted cancel listed until it settles -
@@ -6689,17 +6696,18 @@ class AlpacaLiveAdapter(BaseLiveAdapter):
                             if (
                                 settled_status in {"canceled", "expired"}
                                 and cleared_id not in planned
-                                and self._claim_entry_reprotect(cleared_id)
+                                and not self._entry_already_reprotected(cleared_id)
                             ):
                                 # It filled partly while the cancel was in
                                 # flight and the cascade cancelled its legs:
                                 # no pre-cancel plan covered it (Opus bundle
                                 # 132 E2).
-                                await self._reprotect_fill_during_cancel(
+                                if await self._reprotect_fill_during_cancel(
                                     client,
                                     listed_by_id.get(cleared_id, settled),
                                     wanted_symbol,
-                                )
+                                ):
+                                    self._record_entry_reprotect(cleared_id)
                             continue
                         if settled_status in {"canceled", "expired"}:
                             settled_ids.add(cleared_id)
@@ -6800,39 +6808,48 @@ class AlpacaLiveAdapter(BaseLiveAdapter):
                 },
             )
 
-    def _claim_entry_reprotect(self, order_id: str) -> bool:
-        """Whether this is the first re-protection of entry parent ``order_id``.
+    def _entry_already_reprotected(self, order_id: str) -> bool:
+        """Whether entry parent ``order_id``'s fill was already re-protected.
 
-        A parent's fill is re-protected at most once per process. The
-        follow-up, the pre-cancel plan and the in-flight branch can each see
-        the same settled parent (the open listing lags the by-id read, #569),
-        and a second full-size OCO over one fill would be refused for
-        reserved quantity or over-reduce (#699 re-check). The memory is
-        bounded; the oldest ids are dropped first.
+        A parent's fill gets at most one completed re-protection per process.
+        The follow-up, the pre-cancel plan and the in-flight branch can each
+        see the same settled parent, because the open listing lags the by-id
+        read (#569). A second full-size OCO over one fill would be refused
+        for reserved quantity, or would over-reduce (#699 re-check). Only a
+        COMPLETED placement is recorded (``_record_entry_reprotect``). An
+        attempt that placed nothing leaves the parent open to the next
+        route or pass.
         """
-        if order_id in self._reprotected_entry_parents:
-            logger.warning(
-                "Alpaca entry %s was already re-protected; not placing a "
-                "second OCO over the same fill",
-                order_id,
-                extra={"data": {"account_id": self.account_id, "order_id": order_id}},
-            )
+        if order_id not in self._reprotected_entry_parents:
             return False
+        logger.warning(
+            "Alpaca entry %s was already re-protected; not placing a "
+            "second OCO over the same fill",
+            order_id,
+            extra={"data": {"account_id": self.account_id, "order_id": order_id}},
+        )
+        return True
+
+    def _record_entry_reprotect(self, order_id: str) -> None:
+        """Record a completed re-protection of ``order_id`` (bounded, oldest out)."""
         self._reprotected_entry_parents[order_id] = None
         while len(self._reprotected_entry_parents) > _UNSETTLED_ENTRY_CANCEL_LIMIT:
             del self._reprotected_entry_parents[
                 next(iter(self._reprotected_entry_parents))
             ]
-        return True
 
     async def _follow_up_unsettled_entry_cancels(
         self, client: Any, symbol: str, refs: set[str]
-    ) -> tuple[set[str], set[str], set[str]]:
+    ) -> tuple[set[str], set[str], set[str], list[str]]:
         """Settle the remembered entry cancels on ``symbol``.
 
-        Returns ``(named, executed, followed_up)``; ``followed_up`` holds the
-        ids read terminal here, which the rest of the pass must not handle
-        again even while the open listing still shows them.
+        Returns ``(named, executed, followed_up, failed)``. ``followed_up``
+        holds the ids this follow-up owns: the rest of the pass must not
+        handle them again, even while the open listing still shows them.
+        ``failed`` names a re-protection that placed nothing. That parent stays
+        remembered and is retried on the next pass, up to
+        ``_REPROTECT_FOLLOW_UP_ATTEMPTS`` tries, so the caller's outcome stays
+        outstanding instead of reading complete over a bare fill.
 
         Each remembered parent is read by id. One still working stays
         remembered. One that settled ``canceled``/``expired`` with executed
@@ -6849,6 +6866,7 @@ class AlpacaLiveAdapter(BaseLiveAdapter):
         named: set[str] = set()
         executed: set[str] = set()
         followed_up: set[str] = set()
+        failed: list[str] = []
         for order_id, pending in list(self._unsettled_entry_cancels.items()):
             if pending.symbol != symbol:
                 continue
@@ -6867,20 +6885,53 @@ class AlpacaLiveAdapter(BaseLiveAdapter):
             if status not in _TERMINAL_ORDER_STATUSES:
                 continue
             del self._unsettled_entry_cancels[order_id]
-            followed_up.add(order_id)
             order_refs = set(pending.refs & refs)
+            if status in {"filled", "canceled", "expired"}:
+                # Followed up here: the rest of the pass must not handle it
+                # again. An unfollowable status is left to the pass, which
+                # re-cancels and reports it if it is still listed.
+                followed_up.add(order_id)
             if status == "filled":
                 named |= order_refs
                 executed |= order_refs
                 continue
             if status in {"canceled", "expired"}:
                 named |= order_refs
-                if _order_has_executed_qty(settled):
-                    executed |= order_refs
-                    if self._claim_entry_reprotect(order_id):
-                        await self._reprotect_fill_during_cancel(
-                            client, pending.order, symbol
-                        )
+                if not _order_has_executed_qty(settled):
+                    continue
+                executed |= order_refs
+                if self._entry_already_reprotected(order_id):
+                    continue
+                if await self._reprotect_fill_during_cancel(
+                    client, pending.order, symbol
+                ):
+                    self._record_entry_reprotect(order_id)
+                    continue
+                attempts = pending.reprotect_attempts + 1
+                if attempts < _REPROTECT_FOLLOW_UP_ATTEMPTS:
+                    # Placed nothing (a failed position read, a refused
+                    # submit): retried on the next pass, and reported so the
+                    # caller keeps retrying (#699 re-check).
+                    self._unsettled_entry_cancels[order_id] = pending._replace(
+                        reprotect_attempts=attempts
+                    )
+                    failed.append(f"reprotect:{order_id}")
+                    continue
+                logger.critical(
+                    "ALERT: Alpaca entry %s on %s filled during its cancel and "
+                    "%d re-protection attempts placed nothing; giving up - "
+                    "the filled shares may be unprotected",
+                    order_id,
+                    symbol,
+                    attempts,
+                    extra={
+                        "data": {
+                            "account_id": self.account_id,
+                            "symbol": symbol,
+                            "order_id": order_id,
+                        }
+                    },
+                )
                 continue
             logger.error(
                 "Alpaca unsettled entry cancel %s on %s settled %s; whether "
@@ -6898,7 +6949,7 @@ class AlpacaLiveAdapter(BaseLiveAdapter):
                     }
                 },
             )
-        return named, executed, followed_up
+        return named, executed, followed_up, failed
 
     @staticmethod
     def _partial_entry_filled_qty(order: Any, symbol: str) -> float | None:
@@ -7021,7 +7072,7 @@ class AlpacaLiveAdapter(BaseLiveAdapter):
 
     async def _reprotect_fill_during_cancel(
         self, client: Any, order: Any, symbol: str
-    ) -> None:
+    ) -> bool:
         """Re-protect a parent that filled partly WHILE its cancel was in flight.
 
         The pre-cancel listing showed it fill-less, so ``cancel_orders`` built
@@ -7030,6 +7081,8 @@ class AlpacaLiveAdapter(BaseLiveAdapter):
         built from the settled parent read by id - the legs stay readable on a
         terminal order - and placed through the same settle-and-size path as a
         pre-cancel plan. A plan that cannot be built is a CRITICAL alert.
+        ``True`` when an OCO was placed in full or no matching position is
+        left to protect (``_place_pending_fill_protection``).
         """
         settled_source = await self._settled_parent_order(
             client, _control_order_id(_order_attr(order, "id"))
@@ -7041,7 +7094,7 @@ class AlpacaLiveAdapter(BaseLiveAdapter):
         )
         if plan is None:
             if _order_class_text(order) not in _ENTRY_ORDER_CLASSES:
-                return
+                return False
             logger.critical(
                 "ALERT: Alpaca pending entry on %s filled partly while its "
                 "cancel was in flight and cannot be re-protected; the filled "
@@ -7054,12 +7107,13 @@ class AlpacaLiveAdapter(BaseLiveAdapter):
                     }
                 },
             )
-            return
+            return False
         settled_plan = await self._settled_pending_fill_plan(
             client, order, plan, symbol
         )
-        if settled_plan is not None:
-            await self._place_pending_fill_protection(client, settled_plan)
+        if settled_plan is None:
+            return False
+        return await self._place_pending_fill_protection(client, settled_plan)
 
     async def _settled_parent_order(self, client: Any, order_id: Any) -> Any | None:
         """The cancelled parent re-read by id once it reads terminal.
@@ -7287,7 +7341,7 @@ class AlpacaLiveAdapter(BaseLiveAdapter):
 
     async def _place_pending_fill_protection(
         self, client: Any, plan: Mapping[str, Any]
-    ) -> None:
+    ) -> bool:
         """Place the recorded SL/TP for a cancelled pending entry's fills.
 
         Runs after the parent cancel has been accepted: the filled quantity
@@ -7298,7 +7352,8 @@ class AlpacaLiveAdapter(BaseLiveAdapter):
         re-read first - a fill already closed out protects nothing. A
         failure is a CRITICAL alert inside ``_place_exit_protection``; the
         position is left for the flatten/kill-switch path, never silently
-        unprotected.
+        unprotected. ``True`` when the OCO was placed in full, or when no
+        matching position is left to protect.
         """
         symbol = str(plan["symbol"])
         side = str(plan["side"])
@@ -7311,7 +7366,7 @@ class AlpacaLiveAdapter(BaseLiveAdapter):
                 symbol,
                 extra={"data": {"symbol": symbol, "error": repr(exc)}},
             )
-            return
+            return False
         if position_qty is None or (position_qty > 0) != (side == "sell"):
             logger.info(
                 "Alpaca pending-entry re-protection skipped for %s: the "
@@ -7319,7 +7374,8 @@ class AlpacaLiveAdapter(BaseLiveAdapter):
                 symbol,
                 extra={"data": {"symbol": symbol, "position_qty": position_qty}},
             )
-            return
+            # Nothing left open to protect: done, not a failure to retry.
+            return True
         # The settled fill can exceed the position the broker reports now
         # (a partial close landed while the cancel settled): never size the
         # OCO past what is actually open, or it would sell into a short.
@@ -7338,8 +7394,8 @@ class AlpacaLiveAdapter(BaseLiveAdapter):
                     }
                 },
             )
-            return
-        await self._place_exit_protection(
+            return False
+        return await self._place_exit_protection(
             client,
             plan,
             qty=qty,

@@ -14246,7 +14246,7 @@ def test_a_remembered_cancel_settling_done_for_day_after_a_fill_is_an_error(
 
 
 def test_a_followed_up_cancel_the_open_listing_still_shows_is_reprotected_once(
-    monkeypatch,
+    monkeypatch, caplog
 ) -> None:
     """#699 re-check: the parent of a remembered cancel has settled
     ``canceled`` after a 40-share fill, but the open-order listing still
@@ -14286,11 +14286,113 @@ def test_a_followed_up_cancel_the_open_listing_still_shows_is_reprotected_once(
 
     second = asyncio.run(adapter.cancel_orders({entry_id}, symbol="NVDA"))
     assert entry_id in second.executed, second
+    assert second.unmatched == (), second
+    assert not second.outstanding, second
+    assert adapter._unsettled_entry_cancels == {}
     assert len(client.submitted) == 1, client.submitted
 
-    for _ in range(2):
-        asyncio.run(adapter.cancel_orders({entry_id}, symbol="NVDA"))
+    import logging
+
+    with caplog.at_level(logging.WARNING):
+        for _ in range(2):
+            asyncio.run(adapter.cancel_orders({entry_id}, symbol="NVDA"))
     assert len(client.submitted) == 1, client.submitted
+    assert any(
+        "already re-protected" in record.getMessage() for record in caplog.records
+    ), [record.getMessage() for record in caplog.records]
+
+
+def _lagging_settled_parent(entry_id: str):
+    """A remembered entry cancel whose parent then settles ``canceled`` after a
+    40-share fill, read by id, while the open listing still shows it."""
+    import copy
+
+    class _LaggingListing(_UnsettledThenFilledCancel):
+        settled_copy = None
+
+        def get_order_by_id(self, order_id: str, request: object = None):
+            if self.settled_copy is not None and order_id == self.settled_copy.id:
+                return self.settled_copy
+            return super().get_order_by_id(order_id, request)
+
+    parent = _pending_bracket_parent(filled=0.0, client_order_id=entry_id)
+    client = _LaggingListing(
+        orders=[parent], positions=[], faithful_leg_nesting=True
+    )
+    adapter = _adapter(client)
+    asyncio.run(adapter.cancel_orders({entry_id}, symbol="NVDA"))
+
+    settled = copy.deepcopy(parent)
+    settled.status = "canceled"
+    settled.filled_qty = 40.0
+    for leg in getattr(settled, "legs", None) or []:
+        leg.status = "canceled"
+    client.settled_copy = settled
+    parent.filled_qty = 40.0
+    client.positions = [_FakePosition("NVDA", 40.0)]
+    return client, adapter
+
+
+def _failing_position_reads(monkeypatch, adapter, failures: int) -> dict:
+    real_position_qty = adapter._symbol_position_qty
+    left = {"n": failures}
+
+    async def flaky_position_qty(symbol: str):
+        if left["n"]:
+            left["n"] -= 1
+            raise RuntimeError("503 on the position read")
+        return await real_position_qty(symbol)
+
+    monkeypatch.setattr(adapter, "_symbol_position_qty", flaky_position_qty)
+    return left
+
+
+def test_a_follow_up_reprotection_that_placed_nothing_is_retried_next_pass(
+    monkeypatch,
+) -> None:
+    """#699 re-check round 2: the follow-up's re-protection placed nothing
+    because of a one-off position-read error. It must not count as done.
+    The pass reports a ``reprotect:`` failure, so the caller's outcome stays
+    outstanding and it retries, and the next pass places the OCO."""
+    monkeypatch.setattr(alpaca_module, "_CANCEL_VERIFY_INTERVAL_SECONDS", 0.0)
+    entry_id = str(uuid4())
+    client, adapter = _lagging_settled_parent(entry_id)
+    left = _failing_position_reads(monkeypatch, adapter, 1)
+
+    second = asyncio.run(adapter.cancel_orders({entry_id}, symbol="NVDA"))
+    assert left["n"] == 0
+    assert client.submitted == []
+    assert second.outstanding, second
+    assert any(item.startswith("reprotect:") for item in second.failed), second
+
+    third = asyncio.run(adapter.cancel_orders({entry_id}, symbol="NVDA"))
+    assert len(client.submitted) == 1, client.submitted
+    assert not third.outstanding, third
+    assert adapter._unsettled_entry_cancels == {}
+
+
+def test_a_follow_up_reprotection_that_keeps_failing_gives_up_loudly(
+    monkeypatch, caplog
+) -> None:
+    """#699 re-check round 2: the retry is bounded. After
+    ``_REPROTECT_FOLLOW_UP_ATTEMPTS`` failures the follow-up drops the parent
+    with a CRITICAL instead of retrying every tick forever."""
+    import logging
+
+    monkeypatch.setattr(alpaca_module, "_CANCEL_VERIFY_INTERVAL_SECONDS", 0.0)
+    entry_id = str(uuid4())
+    client, adapter = _lagging_settled_parent(entry_id)
+    _failing_position_reads(monkeypatch, adapter, 10**6)
+
+    with caplog.at_level(logging.CRITICAL):
+        for _ in range(alpaca_module._REPROTECT_FOLLOW_UP_ATTEMPTS):
+            asyncio.run(adapter.cancel_orders({entry_id}, symbol="NVDA"))
+
+    assert client.submitted == []
+    assert adapter._unsettled_entry_cancels == {}
+    assert any(
+        "giving up" in record.getMessage() for record in caplog.records
+    ), [record.getMessage() for record in caplog.records]
 
 
 def test_an_entry_cancel_whose_verify_read_failed_is_followed_up(

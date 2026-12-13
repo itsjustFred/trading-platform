@@ -376,9 +376,12 @@ clean-up.
   same reducing OCO as a fill during the cancel, and the refs read `executed`
   (`live_runner/alpaca_adapter.py::AlpacaLiveAdapter._follow_up_unsettled_entry_cancels`,
   #649). Any other terminal status is logged at ERROR for a manual stop check. A pass that
-  cancels the order again and settles it itself drops it from memory, and a parent's fill is
-  re-protected at most once per process even while the open-order listing still shows the
-  settled parent (`live_runner/alpaca_adapter.py::AlpacaLiveAdapter._claim_entry_reprotect`). The memory holds at most 500 orders (past that, an ERROR names the one not
+  cancels the order again and settles it itself drops it from memory, and a parent's fill gets
+  at most one completed re-protection per process even while the open-order listing still shows
+  the settled parent (`live_runner/alpaca_adapter.py::AlpacaLiveAdapter._entry_already_reprotected`);
+  an attempt that placed nothing (a failed position read, a refused submit) is reported as a
+  `reprotect:` failure, so the caller keeps retrying, and is tried again on the next pass, up to
+  3 attempts before a CRITICAL gives up. The memory holds at most 500 orders (past that, an ERROR names the one not
   followed up) and does not survive a restart; after one, the protective-stop maintenance
   scan's canceled-leg alert is what flags a bare position.
 - That verification is scoped to the symbols the sweep cancelled, and the scope is those
