@@ -59,6 +59,7 @@ from live_runner.pending_entries import (
     PendingEntrySpec,
     superseded_pending_signal_ids,
 )
+from risk.models import TAKE_PROFIT_POLICY_METADATA_KEY
 
 if TYPE_CHECKING:
     from live_runner.base_adapter import BaseLiveAdapter
@@ -911,8 +912,8 @@ class EntryGate:
                     "data": {
                         "deployment_id": str(self.deployment.id),
                         "symbol": self.signal.symbol,
-                        "take_profit_policy": self._metadata.get(
-                            "take_profit_policy"
+                        TAKE_PROFIT_POLICY_METADATA_KEY: self._metadata.get(
+                            TAKE_PROFIT_POLICY_METADATA_KEY
                         ),
                     }
                 },

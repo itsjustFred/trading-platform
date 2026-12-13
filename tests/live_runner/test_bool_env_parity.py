@@ -3,7 +3,7 @@
 ``CTRADER_DEMO``, ``ALPACA_PAPER`` and ``allow_short`` decide whether the
 platform trades real money, so a typo'd value has to raise. The parser that
 does it used to live in four places in ``live_runner``; it now lives once, in
-:func:`live_runner.accounts_env.parse_bool_env`. This suite pins it from the
+:func:`shared.booleans.parse_bool_env`. This suite pins it from the
 caller side, so the merge cannot be undone silently:
 
 * every recognized token, both defaults and the exact rejection message of the
@@ -30,8 +30,8 @@ from types import ModuleType
 import pytest
 
 from live_runner import alpaca_adapter, ctrader_adapter, daemon, loss_breaker, preflight
-from live_runner.accounts_env import parse_bool_env
 from live_runner.ctrader_adapter import CTraderLiveAdapter
+from shared.booleans import parse_bool_env
 from shared.models import LiveDeploymentConfig
 from tests.builders import make_live_deployment
 
@@ -108,7 +108,7 @@ def _loss_breaker_bool(key: str, raw: str | None, default: bool) -> bool:
 # module is what keeps them from coming back.
 CANONICAL_PARSERS = [
     BoolParser(
-        "accounts_env.parse_bool_env",
+        "booleans.parse_bool_env",
         "CTRADER_DEMO",
         lambda name, raw, default: parse_bool_env(name, raw, default=default),
         _canonical_error,
@@ -321,12 +321,6 @@ def test_no_live_runner_module_keeps_a_private_bool_env_parser(
 # vocabulary. A site that is not on this list fails the scan below, so a fresh
 # copy cannot be added quietly - not under a new name either.
 BOOLEAN_VOCABULARY_SITES: dict[str, str] = {
-    "accounts_env.TRUE_BOOL_TOKENS": (
-        "the canonical parser's own vocabulary - this is the single definition"
-    ),
-    "accounts_env.FALSE_BOOL_TOKENS": (
-        "the canonical parser's own vocabulary - this is the single definition"
-    ),
     "loss_breaker._env_bool": (
         "env tokens, deliberately unmerged: same accepted tokens as the "
         "canonical parser but its own shorter operator-facing message "
@@ -422,7 +416,7 @@ def test_every_boolean_token_vocabulary_in_live_runner_is_declared() -> None:
     assert not missing, (
         "A boolean token vocabulary exists outside the canonical parser. "
         f"New sites: {missing}. Route it through "
-        "live_runner.accounts_env.parse_bool_env, or add it to "
+        "shared.booleans.parse_bool_env, or add it to "
         "BOOLEAN_VOCABULARY_SITES with the reason it is a different domain."
     )
     assert not stale, (

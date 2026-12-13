@@ -17,7 +17,6 @@ from live_runner import accounts_env
 from live_runner.account_routing import ctrader_account_identifier
 from live_runner.accounts_env import (
     DEFAULT_ACCOUNTS_ENV,
-    parse_bool_env,
     resolve_path,
 )
 from live_runner.accounts_env import (
@@ -43,9 +42,10 @@ from live_runner.deployment_policy import (
     untradeable_signal_source_reason,
 )
 from live_runner.internal_strategy_runner import internal_runner_untradeable_reason
-from live_runner.promotion import enforce_promotion_gate, is_real_money
 from live_runner.shutdown import release_twisted_reactor_threads
+from runner.promotion_enforcement import enforce_promotion_gate, is_real_money
 from runner.promotion_gate import StrategyNotPromotedError
+from shared.booleans import parse_bool_env
 from shared.broker_facts import find_broker_facts
 from shared.logging import ensure_log_dir, get_logger, route_console_logs_to_stderr
 from shared.models import LiveAccountConfig, LiveDeploymentConfig

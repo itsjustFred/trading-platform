@@ -22,7 +22,6 @@ import pandas as pd
 from live_runner import ctrader_payload as _payload
 from live_runner.accounts_env import (
     DEFAULT_ACCOUNTS_ENV,
-    parse_bool_env,
     resolve_env_value,
 )
 from live_runner.accounts_env import (
@@ -50,7 +49,6 @@ from live_runner.base_adapter import (
     OwnedPositionsResolution,
     coerce_positive_live_qty,
     commission_from_signed_cash_flow,
-    is_unbounded_tp,
     money_digits_from_trader,
     money_scale,
     order_not_submitted,
@@ -93,6 +91,7 @@ from live_runner.reconciliation.ctrader_scan import (
     BROKER_CLOSE_RECONCILE_OPEN_MARGIN_MS,
     CTraderBrokerCloseScan,
 )
+from risk.models import is_unbounded_tp
 from risk.signal_levels import (
     SL_METADATA_KEYS,
     TP_METADATA_KEYS,
@@ -100,6 +99,7 @@ from risk.signal_levels import (
 )
 from shared import venue_calendar
 from shared.alpaca_symbols import crypto_pair_key
+from shared.booleans import parse_bool_env
 from shared.constants import DATA_DIR
 from shared.logging import get_logger
 from shared.lot_grid import STEP_NOISE, floor_qty_to_step

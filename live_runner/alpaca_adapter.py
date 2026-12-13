@@ -28,7 +28,7 @@ from live_runner.account_order_lock import (
     AccountOrderLockTimeoutError,
     account_order_placement,
 )
-from live_runner.accounts_env import parse_bool_env, resolve_env_value
+from live_runner.accounts_env import resolve_env_value
 from live_runner.accounts_store import (
     get_live_adapter_state,
     set_live_adapter_state,
@@ -60,7 +60,6 @@ from live_runner.base_adapter import (
     LiveQuote,
     ProtectiveStop,
     coerce_positive_live_qty,
-    is_unbounded_tp,
     live_quote_time_rule,
     order_not_submitted,
     validate_live_quote_prices,
@@ -119,6 +118,7 @@ from live_runner.symbol_class import (
     canonical_crypto_symbol,
     classify_symbol,
 )
+from risk.models import is_unbounded_tp
 from risk.signal_levels import (
     SL_METADATA_KEYS,
     TP_METADATA_KEYS,
@@ -130,6 +130,7 @@ from shared.alpaca_symbols import (
     crypto_pair_key,
     split_crypto_pair,
 )
+from shared.booleans import parse_bool_env
 from shared.constants import DATA_DIR
 from shared.fill_keys import canonical_utc_timestamp
 from shared.logging import get_logger

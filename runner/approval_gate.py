@@ -16,14 +16,17 @@ from __future__ import annotations
 
 import ast
 import hashlib
+import importlib.util
 import json
 import os
 import tempfile
 from datetime import datetime, timezone
 from pathlib import Path
+from types import ModuleType
 from typing import Any
 
 from runner.codegen_safety import screen_strategy_source
+from shared.strategy_registry import DEFAULT_STRATEGIES_DIR, strategy_slug_for_path
 
 LEDGER_SUFFIX = ".approved.json"
 GENERATED_MARKER_SUFFIX = ".generated.json"
@@ -184,6 +187,22 @@ def require_generated_strategy_approval(
     if effective_root is None:
         effective_root = _marker_strategies_root(path, marker)
     return require_approval(path, strategies_root=effective_root)
+
+
+def load_strategy_module(path: Path, strategies_dir: Path = DEFAULT_STRATEGIES_DIR) -> ModuleType:
+    """Explicitly import a strategy module (executes the file) behind the approval gate.
+
+    Only real backtest/engine runs should call this: listing or looking up
+    strategies uses :func:`shared.strategy_registry.load_strategy_meta`, which parses instead.
+    """
+    require_generated_strategy_approval(path, strategies_root=strategies_dir)
+    module_name = f"strategy_{strategy_slug_for_path(path, strategies_dir).replace('-', '_')}"
+    spec = importlib.util.spec_from_file_location(module_name, str(path))
+    if spec is None or spec.loader is None:
+        raise ImportError(f"Could not load strategy module from {path}")
+    module = importlib.util.module_from_spec(spec)
+    spec.loader.exec_module(module)
+    return module
 
 
 def _source_declares_generated(path: Path) -> bool:

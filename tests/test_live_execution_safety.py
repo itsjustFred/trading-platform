@@ -7584,7 +7584,7 @@ def test_ctrader_unbounded_tp_leaves_relative_take_profit_unset_on_the_wire() ->
 
 def test_is_unbounded_tp_rejects_non_dict_metadata() -> None:
     """C1: the unbounded-TP guard never blows up on malformed metadata."""
-    from live_runner.base_adapter import UNBOUNDED_TP_POLICY, is_unbounded_tp
+    from risk.models import UNBOUNDED_TP_POLICY, is_unbounded_tp
 
     assert is_unbounded_tp(None) is False
     assert is_unbounded_tp("unbounded_exit_on_opposite_signal") is False

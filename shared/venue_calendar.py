@@ -33,6 +33,7 @@ from zoneinfo import ZoneInfo
 import pandas as pd
 
 from shared import market_calendar
+from shared.dukascopy_symbols import SYMBOL_CONFIG
 
 logger = logging.getLogger(__name__)
 
@@ -958,32 +959,10 @@ CRYPTO_BASES = frozenset(
 _US_EQUITY_TICKER_RE = re.compile(r"^[A-Z]{1,5}(?:[.\-][A-Z]{1,2})?$")
 
 
-def _dukascopy_symbol_config() -> Mapping[str, Any]:
-    """``SYMBOL_CONFIG`` from the Dukascopy downloader, or ``{}`` on failure.
-
-    The import is lazy and failures are logged rather than swallowed: a
-    missing config degrades symbol-shape resolution to the strict heuristics
-    below instead of silently changing the venue.
-    """
-    try:
-        from data_tools.dukascopy.native import SYMBOL_CONFIG
-    except Exception:
-        logger.warning(
-            "dukascopy SYMBOL_CONFIG unavailable; venue resolution uses "
-            "symbol-shape heuristics only",
-            exc_info=True,
-        )
-        return {}
-    return SYMBOL_CONFIG
-
-
 def _config_asset_class(symbol: str) -> str:
     """Declared asset class for ``symbol`` in Dukascopy's SYMBOL_CONFIG."""
-    config = _dukascopy_symbol_config()
-    entry = config.get(symbol) or config.get(symbol.replace("/", ""))
-    if not isinstance(entry, Mapping):
-        return ""
-    return str(entry.get("asset_class") or "").strip().lower()
+    entry = SYMBOL_CONFIG.get(symbol) or SYMBOL_CONFIG.get(symbol.replace("/", ""))
+    return entry["asset_class"] if entry else ""
 
 
 def _is_crypto_symbol(symbol: str) -> bool:

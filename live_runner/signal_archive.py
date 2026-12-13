@@ -45,7 +45,7 @@ from typing import Any
 
 import pandas as pd
 
-from live_runner.promotion import deployment_signal_processor_name
+from runner.promotion_enforcement import deployment_signal_processor_name
 from shared import constants as _constants
 from shared.indicators import core as indicators
 from shared.indicators import presets as indicator_presets

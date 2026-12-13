@@ -30,9 +30,9 @@ import viewer.http_helpers as vh
 import viewer.routers.live as vrl
 import viewer.routers.services as vrs
 from live_runner import daemon
-from live_runner import promotion as live_promotion
 from live_runner.base_adapter import BaseLiveAdapter
 from live_runner.preflight import run_live_preflight
+from runner import promotion_enforcement
 from runner.promotion_gate import StrategyNotPromotedError
 from shared.models import LiveAccountConfig, LiveSignal
 from tests.test_promotion_gate import (
@@ -57,7 +57,7 @@ def bots_root(tmp_path: Path, monkeypatch: pytest.MonkeyPatch) -> Path:
 
     root = make_signal_bots_root(tmp_path / "signal_bots")
     monkeypatch.setattr(registry, "_ROOT", root)
-    monkeypatch.setattr(live_promotion, "REPOSITORY_ROOT", tmp_path)
+    monkeypatch.setattr(promotion_enforcement, "REPOSITORY_ROOT", tmp_path)
     return root
 
 

@@ -19,6 +19,7 @@ import pandas as pd
 
 from data_tools.downloaders.base import Downloader, DownloadResult, SourceMeta
 from shared import ohlcv_store, venue_calendar
+from shared.booleans import parse_bool_env
 from shared.constants import DATA_DIR, normalize_timeframe
 
 logger = logging.getLogger(__name__)
@@ -47,8 +48,6 @@ def _alpaca_trading_base_url() -> str:
     standard = os.environ.get("APCA_API_BASE_URL", "").strip()
     if standard:
         return standard.rstrip("/")
-    from live_runner.accounts_env import parse_bool_env
-
     paper = parse_bool_env("ALPACA_PAPER", os.environ.get("ALPACA_PAPER"), default=True)
     return ALPACA_TRADING_BASE_URLS[paper]
 

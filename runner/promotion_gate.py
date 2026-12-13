@@ -40,7 +40,7 @@ re-verified, so it is refused until the promotion is recorded again.
 
 This module only knows files, parameters and ledgers. What a live deployment
 hashes and which parameters it binds is decided in
-:mod:`live_runner.promotion`, which is also the single enforcement function.
+:mod:`runner.promotion_enforcement`, which is also the single enforcement function.
 """
 
 from __future__ import annotations

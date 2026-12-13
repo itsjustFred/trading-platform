@@ -274,7 +274,7 @@ class LiveDeploymentConfig(BaseModel):
         be built, or whose own default trailing mode the deployment's broker
         cannot execute (#150), is caught at deployment validation instead of
         per signal. The promotion gate hashes this id and is not a trailing
-        gate; it reads the same value through ``live_runner.promotion``.
+        gate; it reads the same value through ``runner.promotion_enforcement``.
         """
         configured = self.signal_config or {}
         settings = self.settings or {}

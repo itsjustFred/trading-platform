@@ -40,7 +40,7 @@ downtime. Bars that closed while the daemon was down are stale by definition
 and are never backfilled with orders.
 
 Signal semantics: the same strategy file is loaded through
-``live_runner.promotion.strategy_target`` (the file the promotion gate binds),
+``runner.promotion_enforcement.strategy_target`` (the file the promotion gate binds),
 parameters are ``STRATEGY_META["parameters"]`` defaults merged exactly like
 ``resolve_strategy_parameters(path, None)``, and the call/normalization is the
 native engine's own ``TradeEngine._call_strategy`` /
@@ -142,7 +142,6 @@ from live_runner.account_order_lock import (
     account_order_placement,
 )
 from live_runner.base_adapter import (
-    UNBOUNDED_TP_POLICY,
     BaseLiveAdapter,
     adapter_implements,
 )
@@ -177,18 +176,19 @@ from live_runner.pending_entries import (
     pending_entry_spec,
     superseded_pending_signal_ids,
 )
-from live_runner.promotion import (
+from live_runner.shutdown import BrokerMutationGate
+from live_runner.signal_sources.execution_timing import timeframe_seconds
+from live_runner.symbol_class import classify_symbol
+from risk.models import TAKE_PROFIT_POLICY_METADATA_KEY, UNBOUNDED_TP_POLICY, TradeSignal
+from runner.approval_gate import load_strategy_module
+from runner.engine_pkg.orders import OrderType
+from runner.engine_pkg.trading_engine import TRADE_ENGINE_MAX_POSITIONS, TradeEngine
+from runner.engines.base import resolve_strategy_parameters
+from runner.promotion_enforcement import (
     STRATEGY_PARAMETERS_KEY,
     deployment_signal_processor_name,
     strategy_target,
 )
-from live_runner.shutdown import BrokerMutationGate
-from live_runner.signal_sources.execution_timing import timeframe_seconds
-from live_runner.symbol_class import classify_symbol
-from risk.models import TradeSignal
-from runner.engine_pkg.orders import OrderType
-from runner.engine_pkg.trading_engine import TRADE_ENGINE_MAX_POSITIONS, TradeEngine
-from runner.engines.base import resolve_strategy_parameters
 from runner.run_request import EngineRunRequest, build_backtest_config
 from shared import venue_calendar
 from shared.alpaca_symbols import crypto_pair_key
@@ -197,7 +197,6 @@ from shared.db.core import DATA_DIR
 from shared.logging import get_logger
 from shared.models import VALID_TIMEFRAMES, LiveDeploymentConfig
 from shared.money import is_bool_value
-from shared.strategy_registry import load_strategy_module
 
 logger = get_logger("live-runner")
 
@@ -3229,7 +3228,7 @@ class InternalStrategyRunner:
                     # No TP level: the strategy's own exits signal is its exit
                     # mechanism — the same unbounded-TP policy the promotion
                     # path stamps for Discord signals without a target.
-                    entry_metadata["take_profit_policy"] = UNBOUNDED_TP_POLICY
+                    entry_metadata[TAKE_PROFIT_POLICY_METADATA_KEY] = UNBOUNDED_TP_POLICY
                 entry_metadata["idempotency_key"] = _intent_idempotency_key(
                     deployment, symbol, timeframe, close_time, kind=f"entry:{direction}"
                 )

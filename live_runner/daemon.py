@@ -46,7 +46,6 @@ from live_runner.account_order_lock import (
 from live_runner.account_routing import validate_live_account_routes
 from live_runner.accounts_env import (
     DEFAULT_ACCOUNTS_ENV,
-    parse_bool_env,
 )
 from live_runner.accounts_env import (
     load as load_accounts_env_values,
@@ -78,7 +77,6 @@ from live_runner.base_adapter import (
     adapter_implements,
     coerce_positive_live_qty,  # noqa: F401 - entry gate delegates via daemon attrs
     is_order_not_submitted,
-    is_unbounded_tp,  # noqa: F401 - entry gate delegates via daemon attrs
     live_quote_time_rule,
     order_not_submitted,
     read_adapter_qty_tolerance,
@@ -113,7 +111,10 @@ from live_runner.deployment_policy import (
     normalize_signal_source,
     untradeable_signal_source_reason,
 )
-from live_runner.deployment_validation import validate_deployment
+from live_runner.deployment_validation import (
+    validate_deployment,
+    validate_live_deployment_trailing_mode,
+)
 from live_runner.deployments_store import (
     LIVE_DISPATCH_ENTRY_STATUSES,
     LIVE_DISPATCH_EXIT_STATUSES,
@@ -201,10 +202,6 @@ from live_runner.pre_submit_caps import (
     enforce_pre_submit_caps,  # noqa: F401 - entry gate delegates via daemon attrs
     safe_max_leverage,  # noqa: F401 - entry gate delegates via daemon attrs
 )
-from live_runner.promotion import (
-    enforce_promotion_gate,  # noqa: F401 - entry gate delegates via daemon attrs
-    is_real_money,  # noqa: F401 - entry gate delegates via daemon attrs
-)
 from live_runner.protective_stop_maintenance import (
     run_protective_stop_maintenance_loop,
 )
@@ -252,14 +249,23 @@ from risk.live import (
     entry_gate_settings,
     resolve_live_levels,
 )
-from risk.models import realized_risk_amount, realized_risk_percent
+from risk.models import (
+    is_unbounded_tp,  # noqa: F401 - entry gate delegates via daemon attrs
+    realized_risk_amount,
+    realized_risk_percent,
+)
 from risk.signal_levels import (
     UnknownSignalLevelKeysError,
     unknown_level_keys,  # noqa: F401 - entry gate delegates via daemon attrs
 )
+from runner.promotion_enforcement import (
+    enforce_promotion_gate,  # noqa: F401 - entry gate delegates via daemon attrs
+    is_real_money,  # noqa: F401 - entry gate delegates via daemon attrs
+)
 from scheduler.scheduler import ServiceScheduler
 from shared.alerts import SHUTDOWN_FLUSH_SECONDS, close_alert_sink, install_alert_sink
 from shared.alpaca_symbols import crypto_pair_key
+from shared.booleans import parse_bool_env
 from shared.constants import normalize_timeframe
 from shared.db.core import DatabaseFileUnresolvableError
 from shared.fill_keys import canonical_utc_timestamp
@@ -288,7 +294,6 @@ from shared.single_instance import (
 from shared.trailing import (
     ANY_BROKER,
     TRAILING_SL_CONFIG_METADATA_KEY,  # noqa: F401 - entry gate delegates via daemon attrs
-    validate_live_deployment_trailing_mode,
     validate_trailing_sl_config,  # noqa: F401 - entry gate delegates via daemon attrs
 )
 
@@ -6966,7 +6971,7 @@ def _warn_untradeable_active_deployments(
 
     An ``internal`` deployment is traded by the internal strategy runner (#348) — but only when
     the deployment opted in (``settings["internal_runner_enabled"]``) and its
-    strategy name resolves through ``live_runner.promotion.strategy_target``;
+    strategy name resolves through ``runner.promotion_enforcement.strategy_target``;
     anything else, and any signal source the daemon has no runner for, can be
     ACTIVE, hold an adapter and an execution listener, and still never place an
     order. The daemon does not block on this -- the operator stops, opts in, or

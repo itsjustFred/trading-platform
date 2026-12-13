@@ -31,12 +31,6 @@ EXIT_ONLY_RISK_SIZING_MODE = "exit_only"
 #: incoming signal metadata like every other adapter-owned key).
 EXIT_REPROTECTION_METADATA_KEY = "exit_reprotection"
 
-#: Explicit unbounded-take-profit policy (C1 owner decision). Set ONLY by
-#: the originating processor (RocketFuel exits on the opposite signal) —
-#: never inferred. Matched via :func:`is_unbounded_tp`, not string
-#: comparison scattered across daemon + adapters (pre-mortem PM2).
-UNBOUNDED_TP_POLICY = "unbounded_exit_on_opposite_signal"
-
 #: Attribute set on an exception that provably never reached the broker.
 _ORDER_NOT_SUBMITTED_ATTR = "_order_not_submitted"
 
@@ -96,13 +90,6 @@ class BrokerOrderRejectedError(RuntimeError):
     def __init__(self, message: str, *, error_code: str = "") -> None:
         self.error_code = str(error_code or "").strip()
         super().__init__(message)
-
-
-def is_unbounded_tp(metadata: object) -> bool:
-    """Whether metadata declares the explicit unbounded-TP policy."""
-    if not isinstance(metadata, dict):
-        return False
-    return str(metadata.get("take_profit_policy") or "") == UNBOUNDED_TP_POLICY
 
 
 logger = get_logger("live-runner")

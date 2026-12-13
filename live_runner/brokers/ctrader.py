@@ -14,9 +14,9 @@ from typing import TYPE_CHECKING
 from live_runner.account_routing import ctrader_account_identifier
 from live_runner.accounts_env import (
     DEFAULT_ACCOUNTS_ENV,
-    parse_bool_env,
     resolve_path,
 )
+from shared.booleans import parse_bool_env
 from shared.logging import get_logger
 
 if TYPE_CHECKING:
