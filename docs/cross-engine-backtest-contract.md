@@ -81,6 +81,21 @@ parent Cleanup 16 record.
   records `signal_timestamp`, `fill_timestamp`, `fill_delay_seconds` and
   `slippage_bps` so the difference stays auditable.
 
+### Unpriced fill bars (native)
+
+A NaN OHLC cell is the missing-bar convention (`runner/engines/_shared.py::bar_price`):
+comparisons against it stay False, so no stop, target or pending level
+triggers on an unpriced bar. A fill that would *price* on such a bar is
+refused with a `ValueError` naming the bar, instead of booking a NaN entry
+or exit:
+
+- an entry fill (`runner/engine_pkg/trading_engine.py::TradeEngine._fill_pending_orders`);
+- any exit leg (`runner/engine_pkg/trading_engine.py::TradeEngine._close_partial`,
+  #647): a parked signal exit landing on an all-NaN bar, or an end-of-data
+  close on an unpriced last close. A NaN exit used to set `pnl=NaN`, which
+  made realized P&L and every later equity point NaN and published the totals
+  as null.
+
 ### Pending entry orders (stop/limit entries, #525)
 
 A native entry signal may rest as a pending order instead of filling at the

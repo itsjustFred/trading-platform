@@ -2202,3 +2202,36 @@ def test_market_fill_on_unpriced_bar_fails_closed(explicit_stop):
 
     with pytest.raises(ValueError, match="not finite"):
         _fallback_engine(0.01).run(frame, strategy)
+
+
+@pytest.mark.parametrize("direction", ["LONG", "SHORT"])
+def test_parked_signal_exit_on_unpriced_bar_fails_closed(direction):
+    # #647: a signal exit parked for the next open used to fill on an all-NaN
+    # bar, booking price=NaN / pnl=NaN and turning realized P&L and every later
+    # equity point into NaN. Like the entry fill, refuse the unpriced exit fill.
+    frame = pd.DataFrame(
+        {
+            "timestamp": pd.to_datetime(
+                [
+                    "2024-01-01 00:00",
+                    "2024-01-01 00:01",
+                    "2024-01-01 00:02",
+                    "2024-01-01 00:03",
+                ],
+                utc=True,
+            ),
+            "open": [100.0, 100.0, float("nan"), 100.0],
+            "high": [100.5, 100.5, float("nan"), 100.5],
+            "low": [99.5, 99.5, float("nan"), 99.5],
+            "close": [100.0, 100.0, float("nan"), 100.0],
+        }
+    )
+
+    def strategy(df, params):
+        entries = pd.Series([True, False, False, False], index=df.index)
+        exits = pd.Series([False, True, False, False], index=df.index)
+        side = pd.Series([direction, None, None, None], index=df.index, dtype=object)
+        return entries, exits, {"direction": side}, []
+
+    with pytest.raises(ValueError, match="not finite"):
+        _fallback_engine(0.01).run(frame, strategy)

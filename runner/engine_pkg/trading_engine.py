@@ -3191,6 +3191,17 @@ class TradeEngine:
         if qty <= 0:
             return
 
+        # #647: every exit leg passes here, so this is where an unpriced exit
+        # bar (e.g. a parked signal exit landing on an all-NaN OHLC row) is
+        # refused. A NaN fill would book pnl=NaN and poison realized P&L and
+        # every later equity point. Mirrors the entry fill's fail-closed check.
+        if not math.isfinite(float(price)) or float(price) <= 0:
+            raise ValueError(
+                f"Cannot exit {position.symbol} {position.direction} "
+                f"({reason}) at {time_iso}: fill price {price!r} is not "
+                "finite and > 0 (unpriced bar)."
+            )
+
         # #130: exit fills slip adversely (a LONG exit sells, a SHORT exit
         # buys) at the single choke point every exit leg passes through.
         price = self._slip(
