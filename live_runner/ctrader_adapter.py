@@ -4341,11 +4341,11 @@ class CTraderLiveAdapter(BaseLiveAdapter, CTraderBrokerCloseScan):
             filled_volume, self._scale_for(deal_symbol).volume_per_qty
         )
 
-        timestamp_ms = 0
-        if int(getattr(deal, "executionTimestamp", 0) or 0) > 0:
-            timestamp_ms = int(deal.executionTimestamp)
-        elif int(getattr(deal, "utcLastUpdateTimestamp", 0) or 0) > 0:
-            timestamp_ms = int(deal.utcLastUpdateTimestamp)
+        # The guarded resolver the stream path uses: a NaN or inf timestamp is
+        # unreadable like a missing one instead of raising out of int() (#611).
+        # Deal fields only, as before - the order's update time is not this
+        # fill's execution time.
+        timestamp_ms = self._resolve_execution_timestamp_ms(order=None, deal=deal)
 
         return LiveExecution(
             signal_id=signal_uuid,

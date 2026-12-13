@@ -442,6 +442,8 @@ def test_resolve_execution_timestamp_ms_skips_a_non_finite_timestamp() -> None:
     assert payload.resolve_execution_timestamp_ms(order=None, deal=deal) == 0
     order = _deal(utcLastUpdateTimestamp=math.inf)
     assert payload.resolve_execution_timestamp_ms(order=order, deal=None) == 0
+    deal = _deal(executionTimestamp=math.nan, utcLastUpdateTimestamp=222.0)
+    assert payload.resolve_execution_timestamp_ms(order=None, deal=deal) == 222
 
 
 def test_resolve_order_cumulative_volume() -> None:
