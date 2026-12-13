@@ -635,7 +635,7 @@ export function CreateBacktestModal({
                   checked={rulesForm.lossBreakerEnabled}
                   onChange={(e) => toggleLossBreaker(e.target.checked)}
                 />
-                Loss breaker
+                <span>Loss breaker</span>
               </label>
               <div style={hintStyle}>
                 Daily loss limit: once equity is down this much from the start of the day, no new
@@ -680,7 +680,7 @@ export function CreateBacktestModal({
                   onChange={(e) => updateRules({ flattenOnTrip: e.target.checked })}
                   disabled={!rulesForm.lossBreakerEnabled}
                 />
-                Also close all open positions when a limit is hit
+                <span>Also close all open positions when a limit is hit</span>
               </label>
               <div style={hintStyle}>
                 Like prop-firm accounts that force-close everything at their loss limit. Our live

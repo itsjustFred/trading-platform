@@ -57,7 +57,7 @@ const LIMIT_OFF_FRACTION = 1;
 type Parsed = { ok: true; value: number | undefined } | { ok: false; error: string };
 
 /** Plain decimal only: Number() alone would also read "0x10" as 16. */
-const DECIMAL = /^\+?(\d+\.?\d*|\.\d+)(e[+-]?\d+)?$/i;
+const DECIMAL = /^\+?(?:\d+(?:\.\d*)?|\.\d+)(?:e[+-]?\d+)?$/i;
 
 function parseOptionalNumber(text: string, label: string): Parsed {
   const trimmed = text.trim();
@@ -104,38 +104,48 @@ export function withLossBreakerEnabled(form: BacktestRulesForm, enabled: boolean
   };
 }
 
-export function buildBacktestRules(form: BacktestRulesForm): BacktestRulesInput {
-  const rules: Record<string, unknown> = {};
+type Block = { ok: true; block: Record<string, unknown> | undefined } | { ok: false; error: string };
 
-  // With the loss breaker off its inputs are disabled; leftover values in
-  // them are not sent.
-  if (form.lossBreakerEnabled) {
-    const daily = parsePercent(form.dailyLossPct, "Daily loss limit");
-    if (!daily.ok) return daily;
-    const drawdown = parsePercent(form.maxDrawdownPct, "Max drawdown limit");
-    if (!drawdown.ok) return drawdown;
-    if (daily.value === undefined && drawdown.value === undefined) {
-      return { ok: false, error: "Loss breaker needs a daily loss or max drawdown limit" };
-    }
-    rules.loss_breaker = {
+// With a rule switched off its inputs are disabled; leftover values in them
+// are not sent.
+function buildLossBreaker(form: BacktestRulesForm): Block {
+  if (!form.lossBreakerEnabled) return { ok: true, block: undefined };
+  const daily = parsePercent(form.dailyLossPct, "Daily loss limit");
+  if (!daily.ok) return daily;
+  const drawdown = parsePercent(form.maxDrawdownPct, "Max drawdown limit");
+  if (!drawdown.ok) return drawdown;
+  if (daily.value === undefined && drawdown.value === undefined) {
+    return { ok: false, error: "Loss breaker needs a daily loss or max drawdown limit" };
+  }
+  return {
+    ok: true,
+    block: {
       daily_loss_fraction: daily.value ?? LIMIT_OFF_FRACTION,
       max_drawdown_fraction: drawdown.value ?? LIMIT_OFF_FRACTION,
       flatten_on_trip: form.flattenOnTrip,
-    };
-  }
+    },
+  };
+}
 
-  // With the broker volume rule off its inputs are disabled; leftover values
-  // in them are not sent.
-  if (form.volumeMode !== "") {
-    const minVolume = parseOptionalNumber(form.minVolume, "Min volume");
-    if (!minVolume.ok) return minVolume;
-    const volumeStep = parseOptionalNumber(form.volumeStep, "Volume step");
-    if (!volumeStep.ok) return volumeStep;
-    const brokerVolume: Record<string, unknown> = { mode: form.volumeMode };
-    if (minVolume.value !== undefined) brokerVolume.min_volume = minVolume.value;
-    if (volumeStep.value !== undefined) brokerVolume.volume_step = volumeStep.value;
-    rules.broker_volume = brokerVolume;
-  }
+function buildBrokerVolume(form: BacktestRulesForm): Block {
+  if (form.volumeMode === "") return { ok: true, block: undefined };
+  const minVolume = parseOptionalNumber(form.minVolume, "Min volume");
+  if (!minVolume.ok) return minVolume;
+  const volumeStep = parseOptionalNumber(form.volumeStep, "Volume step");
+  if (!volumeStep.ok) return volumeStep;
+  const block: Record<string, unknown> = { mode: form.volumeMode };
+  if (minVolume.value !== undefined) block.min_volume = minVolume.value;
+  if (volumeStep.value !== undefined) block.volume_step = volumeStep.value;
+  return { ok: true, block };
+}
 
+export function buildBacktestRules(form: BacktestRulesForm): BacktestRulesInput {
+  const lossBreaker = buildLossBreaker(form);
+  if (!lossBreaker.ok) return lossBreaker;
+  const brokerVolume = buildBrokerVolume(form);
+  if (!brokerVolume.ok) return brokerVolume;
+  const rules: Record<string, unknown> = {};
+  if (lossBreaker.block) rules.loss_breaker = lossBreaker.block;
+  if (brokerVolume.block) rules.broker_volume = brokerVolume.block;
   return { ok: true, rules: Object.keys(rules).length > 0 ? rules : undefined };
 }
