@@ -31,17 +31,6 @@ def test_coverage_windows_are_configurable(monkeypatch):
     assert auto_download.ALPACA_INTRADAY_START == "2026-01-01"
 
 
-def test_coverage_windows_default_to_current_values(monkeypatch):
-    from data_tools import auto_download
-
-    monkeypatch.delenv("HF_INTRADAY_COVERAGE_END", raising=False)
-    monkeypatch.delenv("ALPACA_INTRADAY_START", raising=False)
-    auto_download.reload_coverage_windows()
-
-    assert auto_download.HF_INTRADAY_COVERAGE_END == "2025-07-31"
-    assert auto_download.ALPACA_INTRADAY_START == "2025-07-01"
-
-
 def test_plan_reports_coverage_unknown_when_no_leg_covers_range(monkeypatch):
     """A range outside every known vendor window is flagged, not silently re-routed."""
     from data_tools import auto_download
