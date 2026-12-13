@@ -309,16 +309,6 @@ def get_signal_archive() -> SignalArchive:
         return _ARCHIVE
 
 
-def reset_signal_archive() -> None:
-    """Drop the singleton (test isolation). Waits briefly for the old writer."""
-    global _ARCHIVE
-    with _ARCHIVE_LOCK:
-        old = _ARCHIVE
-        _ARCHIVE = None
-    if old is not None:
-        old.close(timeout=2.0)
-
-
 # -- record builders ---------------------------------------------------------
 
 

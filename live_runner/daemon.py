@@ -65,10 +65,6 @@ from live_runner.base_adapter import (
     EXIT_ONLY_RISK_SIZING_MODE,
     EXIT_REPROTECTION_METADATA_KEY,
     LIVE_QUOTE_FUTURE_SKEW_SECONDS,
-    QUOTE_TIME_RULE_IN_FUTURE,
-    QUOTE_TIME_RULE_INVALID,
-    QUOTE_TIME_RULE_MISSING,
-    QUOTE_TIME_RULE_STALE,
     BaseLiveAdapter,
     BrokerOrderRejectedError,
     ControlOutcome,
@@ -1084,14 +1080,10 @@ _ENTRY_QUOTE_METADATA_KEYS = (
 )
 
 #: Rejection rules of the entry-deviation gate, checked in this order. Quote
-#: freshness comes first: a quote that is not current says nothing about where
-#: the market is, so no price rule may be judged on it. The crossed-level rules
-#: come next: they name the more specific problem when the quote has also moved
-#: further than the deviation limit.
-ENTRY_GATE_RULE_QUOTE_TIME_MISSING = QUOTE_TIME_RULE_MISSING
-ENTRY_GATE_RULE_QUOTE_TIME_INVALID = QUOTE_TIME_RULE_INVALID
-ENTRY_GATE_RULE_QUOTE_TIME_IN_FUTURE = QUOTE_TIME_RULE_IN_FUTURE
-ENTRY_GATE_RULE_QUOTE_STALE = QUOTE_TIME_RULE_STALE
+#: freshness (the ``QUOTE_TIME_RULE_*`` rules) comes first: a quote that is not
+#: current says nothing about where the market is, so no price rule may be
+#: judged on it. The crossed-level rules come next: they name the more specific
+#: problem when the quote has also moved further than the deviation limit.
 ENTRY_GATE_RULE_AT_STOP_LOSS = "quote_at_or_beyond_stop_loss"
 ENTRY_GATE_RULE_AT_TAKE_PROFIT = "quote_at_or_beyond_take_profit"
 ENTRY_GATE_RULE_TOWARD_STOP_LOSS = "deviation_toward_stop_loss"
@@ -3345,26 +3337,6 @@ ENTRY_DISPATCH_STATUSES = frozenset(LIVE_DISPATCH_ENTRY_STATUSES)
 #: and is absent: a stopped deployment is closed by the sweeps, not by signal.
 EXIT_DISPATCH_STATUSES = frozenset(LIVE_DISPATCH_EXIT_STATUSES)
 
-
-def _signal_is_exit(
-    action: str,
-    metadata: Mapping[str, object] | None,
-    deployment: LiveDeploymentConfig,
-) -> bool:
-    """Whether this deployment will dispatch the signal as a close (#126).
-
-    :func:`live_runner.exit_signals.is_exit_order` alone is not the whole answer: a
-    plain SELL on a deployment that cannot short is a full exit too, and that is
-    decided per deployment, in :func:`trade_signal_to_live_signal` (which stamps
-    ``exit_only``) - *after* the dispatch gates have already run. Answering it the
-    same way here is what keeps "dispatched as an exit" and "gated as an exit" from
-    drifting apart, and therefore what lets a pause reject entries while still
-    closing a position a plain sell was about to close.
-    """
-    if is_exit_order(action, metadata):
-        return True
-    closes_only = str(action or "").strip().lower() in {"sell", "short"}
-    return closes_only and not _deployment_allows_short(deployment)
 
 async def _renew_submission_claim_until_cancelled(token: str) -> None:
     """Keep a submission lease alive while the broker call is in flight.

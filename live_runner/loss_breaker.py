@@ -108,9 +108,6 @@ logger = get_logger("live-runner")
 STALE_SNAPSHOT_SECONDS = 600.0
 
 _ENV_PREFIX = "LOSS_BREAKER_"
-_ENV_ENABLED = f"{_ENV_PREFIX}ENABLED"
-_ENV_DAILY = f"{_ENV_PREFIX}DAILY_LOSS_FRACTION"
-_ENV_DRAWDOWN = f"{_ENV_PREFIX}MAX_DRAWDOWN_FRACTION"
 
 _SETTINGS_ENABLED = "loss_breaker_enabled"
 _SETTINGS_DAILY = "loss_breaker_daily_loss_fraction"
