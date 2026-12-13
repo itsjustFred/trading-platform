@@ -1676,6 +1676,14 @@ def _durable_store(monkeypatch) -> dict[str, dict]:
             f"{account_id}|{key}", json.loads(json.dumps(dict(value)))
         ),
     )
+
+    def _update(account_id, key, update):
+        row = f"{account_id}|{key}"
+        current = json.loads(json.dumps(store[row])) if row in store else None
+        store[row] = json.loads(json.dumps(dict(update(current))))
+        return dict(store[row])
+
+    monkeypatch.setattr(alpaca_module, "update_live_adapter_state", _update, raising=False)
     return store
 
 
@@ -1691,6 +1699,153 @@ def _restarted_adapter(client: _FakeTradingClient) -> AlpacaLiveAdapter:
 def _persisted_restores(store: dict[str, dict]) -> dict:
     row = store.get(f"acct-686|{alpaca_module._PENDING_STOP_RESTORE_STATE_KEY}")
     return dict(row.get("restores") or {}) if row else {}
+
+
+def _restore(price: float, side: str = "sell"):
+    return alpaca_module._PendingStopRestore(price, frozenset(), side)
+
+
+def test_two_adapters_keep_each_others_pending_restores(monkeypatch) -> None:
+    """#692: each write merges its own key into the stored row. An adapter
+    that loaded the row before another one wrote must not drop that entry
+    with its own write (last writer wins was the #686 gap again)."""
+    store = _durable_store(monkeypatch)
+    first = _restarted_adapter(_FakeTradingClient())
+    second = _restarted_adapter(_FakeTradingClient())
+    asyncio.run(second._load_pending_stop_restores())  # loads the empty row
+
+    first._pending_stop_restores["AAPL"] = _restore(95.0)
+    asyncio.run(first._persist_pending_stop_restores(put=["AAPL"]))
+    second._pending_stop_restores["MSFT"] = _restore(300.0)
+    asyncio.run(second._persist_pending_stop_restores(put=["MSFT"]))
+
+    assert set(_persisted_restores(store)) == {"AAPL", "MSFT"}
+    # The writer learns the entries it did not know about.
+    assert set(second._pending_stop_restores) == {"AAPL", "MSFT"}
+
+
+def test_a_write_never_resurrects_an_entry_another_adapter_dropped(
+    monkeypatch,
+) -> None:
+    """#692: a stale in-memory copy of a dropped entry is not written back by
+    an unrelated put."""
+    store = _durable_store(monkeypatch)
+    first = _restarted_adapter(_FakeTradingClient())
+    first._pending_stop_restores["AAPL"] = _restore(95.0)
+    first._pending_stop_restores_loaded = True
+    asyncio.run(first._persist_pending_stop_restores(put=["AAPL"]))
+    second = _restarted_adapter(_FakeTradingClient())
+    asyncio.run(second._load_pending_stop_restores())
+    assert "AAPL" in second._pending_stop_restores
+
+    asyncio.run(first._drop_pending_stop_restore("AAPL"))
+    second._pending_stop_restores["MSFT"] = _restore(300.0)
+    asyncio.run(second._persist_pending_stop_restores(put=["MSFT"]))
+
+    assert set(_persisted_restores(store)) == {"MSFT"}
+
+
+def test_the_stale_restore_sweep_drops_every_key_in_one_write(monkeypatch) -> None:
+    """#692: ``close_all_positions`` drops the restores of every symbol the
+    broker reports flat with one row write, not one per key."""
+    store = _durable_store(monkeypatch)
+    writes: list[str] = []
+    update = alpaca_module.update_live_adapter_state
+
+    def _counting(account_id, key, fn):
+        writes.append(key)
+        return update(account_id, key, fn)
+
+    monkeypatch.setattr(alpaca_module, "update_live_adapter_state", _counting)
+    adapter = _restarted_adapter(_FakeTradingClient())
+    for symbol in ("AAPL", "MSFT", "NVDA"):
+        adapter._pending_stop_restores[symbol] = _restore(10.0)
+    adapter._pending_stop_restores_loaded = True
+    asyncio.run(adapter._persist_pending_stop_restores(put=["AAPL", "MSFT", "NVDA"]))
+    writes.clear()
+
+    asyncio.run(adapter.close_all_positions())
+
+    assert _persisted_restores(store) == {}
+    assert writes == [alpaca_module._PENDING_STOP_RESTORE_STATE_KEY]
+
+
+def test_a_write_before_an_unreadable_load_keeps_unrelated_entries(monkeypatch) -> None:
+    """#692: the load guard is gone because a merge write cannot empty the row:
+    with the load failing, a put still keeps every other stored entry."""
+    store = _durable_store(monkeypatch)
+    seed = _restarted_adapter(_FakeTradingClient())
+    seed._pending_stop_restores["MSFT"] = _restore(300.0)
+    asyncio.run(seed._persist_pending_stop_restores(put=["MSFT"]))
+
+    def _unreadable(account_id, key):
+        raise RuntimeError("db locked")
+
+    monkeypatch.setattr(alpaca_module, "get_live_adapter_state", _unreadable)
+    adapter = _restarted_adapter(_FakeTradingClient())
+    asyncio.run(adapter._load_pending_stop_restores())
+    adapter._pending_stop_restores["AAPL"] = _restore(95.0)
+    asyncio.run(adapter._persist_pending_stop_restores(put=["AAPL"]))
+
+    assert set(_persisted_restores(store)) == {"AAPL", "MSFT"}
+
+
+def test_a_drop_keeps_a_fresh_entry_another_adapter_stored_for_the_key(
+    monkeypatch,
+) -> None:
+    """#692 review: the drop is compare-and-delete. When another adapter
+    stored a NEW restore for the same symbol after this one read its copy,
+    this adapter's drop must not delete it - and learns it instead."""
+    store = _durable_store(monkeypatch)
+    sweeper = _restarted_adapter(_FakeTradingClient())
+    sweeper._pending_stop_restores["AAPL"] = _restore(95.0)
+    sweeper._pending_stop_restores_loaded = True
+    asyncio.run(sweeper._persist_pending_stop_restores(put=["AAPL"]))
+    other = _restarted_adapter(_FakeTradingClient())
+    other._pending_stop_restores_loaded = True
+    other._pending_stop_restores["AAPL"] = _restore(999.0)
+    asyncio.run(other._persist_pending_stop_restores(put=["AAPL"]))
+
+    asyncio.run(sweeper._drop_pending_stop_restore("AAPL"))
+
+    assert _persisted_restores(store)["AAPL"]["stop_price"] == 999.0
+    assert sweeper._pending_stop_restores["AAPL"].stop_price == 999.0
+
+
+def test_a_failed_drop_write_keeps_the_entry_in_memory(monkeypatch) -> None:
+    """#692 review: memory never claims a drop the durable row did not take."""
+    _durable_store(monkeypatch)
+    adapter = _restarted_adapter(_FakeTradingClient())
+    adapter._pending_stop_restores["AAPL"] = _restore(95.0)
+    adapter._pending_stop_restores_loaded = True
+
+    def _failing(account_id, key, update):
+        raise RuntimeError("db locked")
+
+    monkeypatch.setattr(alpaca_module, "update_live_adapter_state", _failing)
+    asyncio.run(adapter._drop_pending_stop_restore("AAPL"))
+
+    assert adapter._pending_stop_restores["AAPL"].stop_price == 95.0
+
+
+def test_a_put_over_a_different_stored_entry_wins_but_is_logged(
+    monkeypatch, caplog
+) -> None:
+    """#692 review: in-memory wins, as the issue specifies, but replacing
+    another writer's protection level is never silent."""
+    store = _durable_store(monkeypatch)
+    other = _restarted_adapter(_FakeTradingClient())
+    other._pending_stop_restores["AAPL"] = _restore(999.0)
+    asyncio.run(other._persist_pending_stop_restores(put=["AAPL"]))
+    adapter = _restarted_adapter(_FakeTradingClient())
+    adapter._pending_stop_restores_loaded = True
+    adapter._pending_stop_restores["AAPL"] = _restore(500.0)
+
+    with caplog.at_level(logging.WARNING, logger=alpaca_module.logger.name):
+        asyncio.run(adapter._persist_pending_stop_restores(put=["AAPL"]))
+
+    assert _persisted_restores(store)["AAPL"]["stop_price"] == 500.0
+    assert any("replaced a different stored entry" in r.getMessage() for r in caplog.records)
 
 
 def test_a_refused_restore_survives_a_daemon_restart(monkeypatch) -> None:
@@ -1757,9 +1912,9 @@ def test_a_persisted_restore_is_dropped_for_a_position_on_the_other_side(
 
 
 def test_an_unreadable_restore_store_is_not_overwritten(monkeypatch, caplog) -> None:
-    """#686: until the stored restores were read, nothing is written back -
-    a write from a partial in-memory set would drop what an earlier process
-    stored. The refusal is CRITICAL, and the next readable call picks it up."""
+    """#686/#692: an unreadable store is CRITICAL and retried, and a write
+    made before it could be read only merges its own key - it never drops what
+    an earlier process stored. The next readable call picks the entry up."""
     monkeypatch.setattr(alpaca_module, "_CANCEL_VERIFY_INTERVAL_SECONDS", 0.001)
     store = _durable_store(monkeypatch)
     client = _settling_stop_client()
@@ -2307,6 +2462,8 @@ def test_the_verify_window_itself_covers_papers_settle_lag() -> None:
     # widening the window silently shrinks how many symbols one kill-switch
     # pass can dis-arm before every other submission on the account times out.
     # The exit-marker window pins both sides for the same reason (#606 review).
+    # The count is for an uncontended database only: the durable pending-restore
+    # write under the same lock can wait up to SQLite's 30 s busy timeout (#692).
     assert ACCOUNT_ORDER_LOCK_TIMEOUT_SECONDS / sum(sleeps) >= 24
 
 

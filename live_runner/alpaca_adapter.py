@@ -32,6 +32,7 @@ from live_runner.accounts_env import parse_bool_env, resolve_env_value
 from live_runner.accounts_store import (
     get_live_adapter_state,
     set_live_adapter_state,
+    update_live_adapter_state,
 )
 from live_runner.alpaca_fees import (
     ACTIVITY_WINDOW_OVERLAP,
@@ -1541,6 +1542,15 @@ def _merge_carried_restore(
             extra={"data": {"symbol": symbol, "carried_stop_price": carried.stop_price}},
         )
     return stop_price, settling, carried.stop_price
+
+
+def _pending_stop_restore_row(restore: _PendingStopRestore) -> dict[str, Any]:
+    """The stored JSON shape of one pending restore."""
+    return {
+        "stop_price": restore.stop_price,
+        "settling": sorted(restore.settling),
+        "stop_side": restore.stop_side,
+    }
 
 
 def _parse_pending_stop_restore(raw: Any) -> _PendingStopRestore | None:
@@ -6185,6 +6195,10 @@ class AlpacaLiveAdapter(BaseLiveAdapter):
         the bound other waiters face. They time out at
         ``ACCOUNT_ORDER_LOCK_TIMEOUT_SECONDS`` (120 s), refuse rather than
         size or submit on a stale read, and are retried next tick (#574).
+        That count assumes an uncontended database: an abandoned flatten also
+        writes its pending stop restore durably under this lock (#686, #692),
+        and a contended SQLite write waits up to its 30 s busy timeout, so a
+        few symbols whose writes contend already reach the bound.
         """
         loop = asyncio.get_running_loop()
         state = getattr(self, "_order_book_lock_state", None)
@@ -7513,7 +7527,7 @@ class AlpacaLiveAdapter(BaseLiveAdapter):
                 live_side = (await self._live_position(symbol)).stop_side
             restore = _PendingStopRestore(stop_price, settling, live_side)
         self._pending_stop_restores[key] = restore
-        await self._persist_pending_stop_restores()
+        await self._persist_pending_stop_restores(put=(key,))
         return f"{reason};NO-STOP-RESTORED"
 
     async def _side_checked_carry(
@@ -7547,9 +7561,10 @@ class AlpacaLiveAdapter(BaseLiveAdapter):
     async def _load_pending_stop_restores(self) -> None:
         """Read the durable pending restores back once per adapter (#686).
 
-        An unreadable store is logged and retried on the next call; until it
-        has been read, nothing is written back, so a partial in-memory set can
-        never overwrite entries an earlier process stored.
+        An unreadable store is logged and retried on the next call. A write
+        before then is still safe: ``_persist_pending_stop_restores`` merges
+        only its own keys into the stored row, so it can never overwrite
+        entries an earlier process stored (#692).
         """
         if self._pending_stop_restores_loaded:
             return
@@ -7599,33 +7614,71 @@ class AlpacaLiveAdapter(BaseLiveAdapter):
             self._pending_stop_restores.setdefault(str(key), restore)
         self._pending_stop_restores_loaded = True
 
-    async def _persist_pending_stop_restores(self) -> None:
-        """Write the pending restores through to ``live_adapter_state`` (#686)."""
+    async def _persist_pending_stop_restores(
+        self,
+        *,
+        put: Collection[str] = (),
+        drop: Mapping[str, _PendingStopRestore] | None = None,
+    ) -> bool:
+        """Merge this adapter's changes into ``live_adapter_state`` (#686, #692).
+
+        Only the named keys are touched, inside one ``BEGIN IMMEDIATE``
+        transaction (``update_live_adapter_state``); every other stored entry is
+        kept as read there. So an adapter rebuilt beside this one, an old daemon
+        draining while a new one starts, or the stale sweep running outside
+        ``_order_book_lock`` can no longer drop each other's entries, and a
+        stale in-memory copy of an entry another writer dropped is never
+        written back.
+
+        * ``put`` writes the key's in-memory entry. In-memory wins over a
+          different stored value (the issue's rule), but the overwrite is
+          logged: it replaces another writer's protection level.
+        * ``drop`` maps each key to the entry this adapter is dropping, and the
+          key is deleted only while the row still holds that entry
+          (compare-and-delete): a fresh entry another adapter stored for the
+          same key in the meantime survives, and is learned instead.
+
+        Entries the row holds that this adapter did not know are learned from
+        the written value. Returns whether the write landed.
+
+        Runs on the caller's lock (``_order_book_lock``, and for a kill-switch
+        flatten also ``account_order_placement``): the SQLite write lock waits
+        up to its 30 s busy timeout under contention, which then extends that
+        lock's hold beyond the verify window ``_order_book_lock`` budgets.
+        """
         if not self.account_id:
-            return
-        if not self._pending_stop_restores_loaded:
-            logger.critical(
-                "Pending stop restores not persisted: the stored ones could not be "
-                "read, and writing now would drop them; a restart loses this one",
-                extra={"data": {"account_id": self.account_id}},
-            )
-            return
-        value = {
-            "restores": {
-                key: {
-                    "stop_price": restore.stop_price,
-                    "settling": sorted(restore.settling),
-                    "stop_side": restore.stop_side,
-                }
-                for key, restore in self._pending_stop_restores.items()
-            }
+            return True
+        puts = {
+            key: _pending_stop_restore_row(restore)
+            for key in put
+            if (restore := self._pending_stop_restores.get(key)) is not None
         }
+        drops = {key: value for key, value in (drop or {}).items() if key not in puts}
+        if not puts and not drops:
+            return True
+        overwritten: list[str] = []
+
+        def _merge(current: dict[str, Any] | None) -> dict[str, Any]:
+            overwritten.clear()
+            stored = current.get("restores") if isinstance(current, dict) else None
+            # A row this file did not write (not a dict) was already reported
+            # by the load and is replaced rather than merged into.
+            merged = dict(stored) if isinstance(stored, dict) else {}
+            for key, expected in drops.items():
+                if key in merged and _parse_pending_stop_restore(merged[key]) == expected:
+                    merged.pop(key)
+            for key, row in puts.items():
+                if key in merged and merged[key] != row:
+                    overwritten.append(key)
+            merged.update(puts)
+            return {**(current or {}), "restores": merged}
+
         try:
-            await asyncio.to_thread(
-                set_live_adapter_state,
+            written = await asyncio.to_thread(
+                update_live_adapter_state,
                 self.account_id,
                 _PENDING_STOP_RESTORE_STATE_KEY,
-                value,
+                _merge,
             )
         except Exception as exc:  # except-kind: money-decision
             logger.critical(
@@ -7633,12 +7686,40 @@ class AlpacaLiveAdapter(BaseLiveAdapter):
                 "now forgets a position whose stop was not put back",
                 extra={"data": {"account_id": self.account_id, "error": repr(exc)}},
             )
+            return False
+        if overwritten:
+            logger.warning(
+                "Pending stop restore replaced a different stored entry for the "
+                "same symbol (another adapter wrote it); this adapter's level wins",
+                extra={"data": {"account_id": self.account_id, "keys": sorted(overwritten)}},
+            )
+        for key, raw in (written.get("restores") or {}).items():
+            if key in self._pending_stop_restores:
+                continue
+            restore = _parse_pending_stop_restore(raw)
+            if restore is not None:
+                self._pending_stop_restores[str(key)] = restore
+        return True
 
     async def _drop_pending_stop_restore(self, key: str) -> None:
         """Forget the pending restore for *key*, durably."""
+        await self._drop_pending_stop_restores((key,))
+
+    async def _drop_pending_stop_restores(self, keys: Collection[str]) -> None:
+        """Forget the pending restores for *keys* with one durable write.
+
+        A failed write puts the entries back in memory, so memory never claims
+        a drop the durable row did not take.
+        """
         await self._load_pending_stop_restores()
-        if self._pending_stop_restores.pop(key, None) is not None:
-            await self._persist_pending_stop_restores()
+        dropped = {
+            key: restore
+            for key in keys
+            if (restore := self._pending_stop_restores.pop(key, None)) is not None
+        }
+        if dropped and not await self._persist_pending_stop_restores(drop=dropped):
+            for key, restore in dropped.items():
+                self._pending_stop_restores.setdefault(key, restore)
 
     async def _flatten_symbol(
         self,
@@ -7861,8 +7942,9 @@ class AlpacaLiveAdapter(BaseLiveAdapter):
             for position in positions
         }
         await self._load_pending_stop_restores()
-        for key in [key for key in self._pending_stop_restores if key not in open_keys]:
-            await self._drop_pending_stop_restore(key)
+        await self._drop_pending_stop_restores(
+            [key for key in self._pending_stop_restores if key not in open_keys]
+        )
         if not positions:
             return ControlOutcome(completed=0)
 
