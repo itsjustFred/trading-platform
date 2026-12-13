@@ -17,6 +17,7 @@ import shutil
 from pathlib import Path
 
 import pandas as pd
+import pyarrow.parquet as pq
 import pytest
 import yaml
 
@@ -280,6 +281,25 @@ def test_truncated_trades_parquet_is_refused(artifact) -> None:
 def test_unreadable_trades_parquet_is_refused(artifact) -> None:
     root, spec = artifact
     (_job_dir(root) / "trades.parquet").write_bytes(b"PAR1")
+    with pytest.raises(JobSpecError) as excinfo:
+        dj._verify_downloaded_jobs(root, spec)
+    message = str(excinfo.value)
+    assert _job_dir(root).name in message
+    assert "trades.parquet" in message
+
+
+def test_trades_parquet_with_corrupt_data_pages_is_refused(artifact) -> None:
+    """#707 verify nit: the footer still counts the rows, but the data pages
+    are damaged. The row count alone would pass, so the file is read in full."""
+    root, spec = artifact
+    trades = _job_dir(root) / "trades.parquet"
+    raw = bytearray(trades.read_bytes())
+    footer_len = int.from_bytes(raw[-8:-4], "little")
+    data_end = len(raw) - 8 - footer_len
+    assert data_end > 4
+    raw[4:data_end] = b"\xff" * (data_end - 4)
+    trades.write_bytes(bytes(raw))
+    assert pq.ParquetFile(trades).metadata.num_rows > 0
     with pytest.raises(JobSpecError) as excinfo:
         dj._verify_downloaded_jobs(root, spec)
     message = str(excinfo.value)

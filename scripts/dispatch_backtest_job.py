@@ -546,7 +546,9 @@ def _verify_job_contents(directory: Path, entry: dict) -> None:
             f"{trade_count!r}, not a non-negative integer"
         )
     try:
-        rows = pq.ParquetFile(directory / "trades.parquet").metadata.num_rows
+        # Read in full, not just the footer's row count: a damaged data page
+        # under an intact footer must be refused too (#707 verify).
+        rows = pq.read_table(directory / "trades.parquet").num_rows
     except (OSError, ValueError, pa.ArrowException) as exc:
         raise JobSpecError(
             f"downloaded {name}/trades.parquet is not a readable parquet "

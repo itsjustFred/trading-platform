@@ -825,7 +825,7 @@ Each directory is then cross-checked against its own `summary.json` entry
 (`scripts/dispatch_backtest_job.py::_verify_job_contents`): the entry's
 `strategy`/`symbol`/`timeframe` must equal the directory's `job.json`, its
 `stats` must equal `stats.json` (compared as canonical JSON, so identical
-`NaN`s match) and its `trade_count` must equal the row count of
+`NaN`s match) and its `trade_count` must equal the row count of the fully read
 `trades.parquet`; a missing, mistyped or differing field — or a directory
 listed twice — is refused, naming the directory and the field. Whole-dict
 equality on `stats` is sound because the sanitizer filters both copies
