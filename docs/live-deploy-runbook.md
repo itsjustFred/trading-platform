@@ -325,7 +325,11 @@ clean-up.
   a level stored without a side (the position was unreadable) is never placed, only reported
   (`live_runner/alpaca_adapter.py::AlpacaLiveAdapter._abandon_flatten`). The entry is written to
   `live_adapter_state` (key `alpaca_pending_stop_restores`) and read back on first use, so it
-  survives a daemon restart (#686). A CRITICAL `Pending stop restores could not be ...` means the
+  survives a daemon restart (#686). Each write merges only the symbols it changes into that row
+  inside one SQLite write transaction
+  (`live_runner/accounts_store.py::update_live_adapter_state`), so a second adapter on the
+  account - a rebuilt one, or an old daemon still draining - keeps the other's entries, and the
+  stale sweep drops all flat symbols' entries in one write (#692). A CRITICAL `Pending stop restores could not be ...` means the
   store failed: then a restart can still lose the entry, so check `NO-STOP-RESTORED` in the logs
   before restarting. The entry-cancel sweep
   (`live_runner/alpaca_adapter.py::AlpacaLiveAdapter.cancel_open_orders`) re-reads an accepted

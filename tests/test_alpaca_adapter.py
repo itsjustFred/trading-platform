@@ -1676,6 +1676,14 @@ def _durable_store(monkeypatch) -> dict[str, dict]:
             f"{account_id}|{key}", json.loads(json.dumps(dict(value)))
         ),
     )
+
+    def _update(account_id, key, update):
+        row = f"{account_id}|{key}"
+        current = json.loads(json.dumps(store[row])) if row in store else None
+        store[row] = json.loads(json.dumps(dict(update(current))))
+        return dict(store[row])
+
+    monkeypatch.setattr(alpaca_module, "update_live_adapter_state", _update, raising=False)
     return store
 
 
@@ -1691,6 +1699,75 @@ def _restarted_adapter(client: _FakeTradingClient) -> AlpacaLiveAdapter:
 def _persisted_restores(store: dict[str, dict]) -> dict:
     row = store.get(f"acct-686|{alpaca_module._PENDING_STOP_RESTORE_STATE_KEY}")
     return dict(row.get("restores") or {}) if row else {}
+
+
+def _restore(price: float, side: str = "sell"):
+    return alpaca_module._PendingStopRestore(price, frozenset(), side)
+
+
+def test_two_adapters_keep_each_others_pending_restores(monkeypatch) -> None:
+    """#692: each write merges its own key into the stored row. An adapter
+    that loaded the row before another one wrote must not drop that entry
+    with its own write (last writer wins was the #686 gap again)."""
+    store = _durable_store(monkeypatch)
+    first = _restarted_adapter(_FakeTradingClient())
+    second = _restarted_adapter(_FakeTradingClient())
+    asyncio.run(second._load_pending_stop_restores())  # loads the empty row
+
+    first._pending_stop_restores["AAPL"] = _restore(95.0)
+    asyncio.run(first._persist_pending_stop_restores(put=["AAPL"]))
+    second._pending_stop_restores["MSFT"] = _restore(300.0)
+    asyncio.run(second._persist_pending_stop_restores(put=["MSFT"]))
+
+    assert set(_persisted_restores(store)) == {"AAPL", "MSFT"}
+    # The writer learns the entries it did not know about.
+    assert set(second._pending_stop_restores) == {"AAPL", "MSFT"}
+
+
+def test_a_write_never_resurrects_an_entry_another_adapter_dropped(
+    monkeypatch,
+) -> None:
+    """#692: a stale in-memory copy of a dropped entry is not written back by
+    an unrelated put."""
+    store = _durable_store(monkeypatch)
+    first = _restarted_adapter(_FakeTradingClient())
+    first._pending_stop_restores["AAPL"] = _restore(95.0)
+    first._pending_stop_restores_loaded = True
+    asyncio.run(first._persist_pending_stop_restores(put=["AAPL"]))
+    second = _restarted_adapter(_FakeTradingClient())
+    asyncio.run(second._load_pending_stop_restores())
+    assert "AAPL" in second._pending_stop_restores
+
+    asyncio.run(first._drop_pending_stop_restore("AAPL"))
+    second._pending_stop_restores["MSFT"] = _restore(300.0)
+    asyncio.run(second._persist_pending_stop_restores(put=["MSFT"]))
+
+    assert set(_persisted_restores(store)) == {"MSFT"}
+
+
+def test_the_stale_restore_sweep_drops_every_key_in_one_write(monkeypatch) -> None:
+    """#692: ``close_all_positions`` drops the restores of every symbol the
+    broker reports flat with one row write, not one per key."""
+    store = _durable_store(monkeypatch)
+    writes: list[str] = []
+    update = alpaca_module.update_live_adapter_state
+
+    def _counting(account_id, key, fn):
+        writes.append(key)
+        return update(account_id, key, fn)
+
+    monkeypatch.setattr(alpaca_module, "update_live_adapter_state", _counting)
+    adapter = _restarted_adapter(_FakeTradingClient())
+    for symbol in ("AAPL", "MSFT", "NVDA"):
+        adapter._pending_stop_restores[symbol] = _restore(10.0)
+    adapter._pending_stop_restores_loaded = True
+    asyncio.run(adapter._persist_pending_stop_restores(put=["AAPL", "MSFT", "NVDA"]))
+    writes.clear()
+
+    asyncio.run(adapter.close_all_positions())
+
+    assert _persisted_restores(store) == {}
+    assert writes == [alpaca_module._PENDING_STOP_RESTORE_STATE_KEY]
 
 
 def test_a_refused_restore_survives_a_daemon_restart(monkeypatch) -> None:
