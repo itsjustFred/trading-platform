@@ -20,6 +20,8 @@ import asyncio
 import logging
 from typing import Any
 
+import pytest
+
 from live_runner import daemon
 from live_runner.base_adapter import BaseLiveAdapter, read_account_type
 from shared.models import LiveSignal
@@ -108,6 +110,23 @@ def test_adapter_account_type_returns_the_proven_value() -> None:
             return "hedged"
 
     assert asyncio.run(read_account_type(_Hedged())) == "hedged"
+
+
+@pytest.mark.parametrize(
+    ("reported", "expected"),
+    [("netted", "netted"), ("spread_betting", "spread_betting"), (" hedged ", "hedged"), ("  ", None)],
+)
+def test_adapter_account_type_reports_exactly_what_the_broker_said(
+    reported: str, expected: str | None
+) -> None:
+    """A netted book must never read as hedged: the #422 sizing relaxations key on
+    ``== "hedged"``, so the probe reports the broker's answer and nothing else."""
+
+    class _Reported(_ProbeAdapter):
+        async def account_type(self) -> str | None:
+            return reported
+
+    assert asyncio.run(read_account_type(_Reported())) == expected
 
 
 # ── daemon.disconnect_adapter ──────────────────────────────────────────────
