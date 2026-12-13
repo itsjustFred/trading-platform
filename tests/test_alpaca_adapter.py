@@ -3046,6 +3046,41 @@ def test_the_orphan_sweep_places_a_leg_by_the_parent_it_rests_under() -> None:
     assert "sl-leg" in flat.cancelled
 
 
+def test_the_orphan_sweep_never_cancels_a_leg_whose_symbol_cannot_be_resolved() -> None:
+    """#633: a leg AND its parent both without a symbol name no position.
+
+    Read as "", the leg would be cancelled while other deployments hold live
+    positions (the scoped STOPPED path runs this account-wide sweep) - it may
+    be a live position's stop. It is reported ``unidentified`` instead, so the
+    sweep fails closed and the leg rests.
+    """
+    client = _BracketPositionClient(positions=[_FakePosition("MSFT", 5.0)])
+    client.parent.symbol = ""
+    for leg in client.parent.legs:
+        leg.symbol = ""
+
+    outcome = asyncio.run(_adapter(client).cancel_orphaned_protections())
+
+    assert client.cancelled == []
+    assert outcome.complete is False
+    assert any(
+        item.startswith("leg:") and item.endswith(":unresolved-symbol")
+        for item in outcome.unidentified
+    ), outcome
+
+
+def test_the_orphan_sweep_never_cancels_a_symbol_less_top_level_order() -> None:
+    """#633: a top-level working order with no symbol and no parent to read one
+    from is reported ``order:<id>:unresolved-symbol`` and left resting."""
+    client = _FakeTradingClient(orders=[_FakeOrder("rogue", "", "sell")])
+
+    outcome = asyncio.run(_adapter(client).cancel_orphaned_protections())
+
+    assert client.cancelled == []
+    assert outcome.unidentified == ("order:rogue:unresolved-symbol",)
+    assert outcome.complete is False
+
+
 def test_the_orphan_sweep_scopes_its_verification_to_the_symbols_it_cancelled() -> None:
     """The verification is not a second account-wide history scan.
 
@@ -3061,19 +3096,9 @@ def test_the_orphan_sweep_scopes_its_verification_to_the_symbols_it_cancelled() 
     assert outcome.complete is True
     verification = _status_all_requests(client)[-1]
     assert verification.symbols == ["AAPL"]
-
-    client = _BracketPositionClient(positions=[])
-    client.parent.symbol = ""
-    for leg in client.parent.legs:
-        leg.symbol = ""
-    client.orders = []
-
-    outcome = asyncio.run(_adapter(client).cancel_orphaned_protections())
-
-    assert outcome.complete is True
-    # A symbol nobody could resolve has no bound, so the sweep verifies on the
-    # whole account rather than assume one.
-    assert _status_all_requests(client)[-1].symbols is None
+    # A symbol nobody could resolve is never cancelled, so it never widens the
+    # verification either (#633, see
+    # test_the_orphan_sweep_never_cancels_a_leg_whose_symbol_cannot_be_resolved).
 
 
 def test_the_orphan_sweep_scopes_its_verification_after_two_cancels_on_one_symbol() -> None:
@@ -7064,7 +7089,74 @@ def test_cancel_orders_leaves_other_symbols_and_unmatched_orders() -> None:
     # None of the refs named a listed working order on AAPL: each is
     # ``unmatched`` - "already gone", which proves no retirement (#562 B2).
     assert outcome.unmatched == ("missing", "o1", "sig-1")
-    assert outcome.outstanding is False
+    # But o1 is a working order the refs DO name, on another symbol: a
+    # cross-symbol collision this cancel cannot prove its own, so it is
+    # reported ``unidentified`` instead of resting silently while the
+    # outcome reads complete - mirroring cTrader's cancel_orders_by_symbol
+    # (#642).
+    assert outcome.unidentified == ("order:o1",)
+    assert outcome.complete is False
+
+
+def test_cancel_orders_a_crypto_pair_spelling_is_the_same_symbol() -> None:
+    """Alpaca lists crypto orders as ``BTC/USD`` while the store says
+    ``BTCUSD``: that is the wanted symbol, not a cross-symbol collision
+    (#642) - reporting it ``unidentified`` would block the stamp forever."""
+    client = _FakeTradingClient(orders=[_FakeOrder("o1", "BTC/USD", "buy")])
+
+    outcome = asyncio.run(_adapter(client).cancel_orders({"o1"}, symbol="BTCUSD"))
+
+    assert outcome.unidentified == ()
+    assert client.cancelled == ["o1"]
+
+
+def test_cancel_orders_a_symbol_less_or_hyphenated_listing_is_the_same_symbol() -> None:
+    """An order listed without a symbol, or as ``BTC-USD``, is the wanted
+    symbol's - read through ``_book_symbol_matches`` like every other book
+    reader - never a cross-symbol collision that blocks the sweep (#642)."""
+    client = _FakeTradingClient(
+        orders=[_FakeOrder("o1", "", "buy"), _FakeOrder("o2", "BTC-USD", "buy")]
+    )
+
+    outcome = asyncio.run(
+        _adapter(client).cancel_orders({"o1", "o2"}, symbol="BTCUSD")
+    )
+
+    assert outcome.unidentified == ()
+    assert sorted(client.cancelled) == ["o1", "o2"]
+
+
+def test_cancel_orders_a_terminal_order_on_another_symbol_is_not_a_collision() -> None:
+    """Only WORKING orders are listed: a filled order a ref names on another
+    symbol never reaches the cross-symbol branch, so it cannot block the
+    sweep forever (#642 review)."""
+    client = _FakeTradingClient(orders=[])
+    filled = _FakeOrder("o1", "MSFT", "buy", status="filled")
+    client.history[filled.id] = filled
+
+    outcome = asyncio.run(_adapter(client).cancel_orders({"o1"}, symbol="AAPL"))
+
+    assert outcome.unidentified == ()
+    assert outcome.complete is True
+
+
+def test_cancel_orders_reports_a_cross_symbol_client_id_match_as_unidentified() -> None:
+    """A ref matching only the clientOrderId of an order on another symbol is
+    the same collision (#642)."""
+    client = _FakeTradingClient(
+        orders=[
+            _FakeOrder("o1", "MSFT", "buy"),
+            _FakeOrder("o2", "MSFT", "buy"),  # no ref names it: not ours
+        ]
+    )
+    client.orders[0].client_order_id = "sig-1"
+
+    outcome = asyncio.run(_adapter(client).cancel_orders({"sig-1"}, symbol="AAPL"))
+
+    assert client.cancelled == []
+    assert outcome.unidentified == ("order:o1",)
+    assert outcome.unmatched == ("sig-1",)
+    assert outcome.complete is False
 
 
 def test_cancel_orders_reports_only_refs_that_named_nothing_as_unmatched() -> None:

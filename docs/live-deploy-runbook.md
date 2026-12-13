@@ -371,13 +371,19 @@ clean-up.
   the scoped STOPPED sweep) re-reads its cancels inside the same bound too, adding up to ~3 s
   of lock hold per call: an order still listed `pending_cancel` afterwards is reported as
   `pending_cancel`, anything else still listed as `failed`, so none of those callers reads an
-  unsettled cancel as a retirement (#562).
+  unsettled cancel as a retirement (#562). A ref that names a working order on another symbol
+  is reported `unidentified` (the sweep stays incomplete), exactly like cTrader's
+  `live_runner/ctrader_adapter.py::CTraderLiveAdapter.cancel_orders_by_symbol`; the `BTC/USD`
+  and `BTCUSD` spellings of one crypto pair count as the same symbol (#642).
 - That verification is scoped to the symbols the sweep cancelled, and the scope is those
   symbols however many cancels it took to clear them - both legs of one orphaned bracket, or two
   brackets on one symbol, do not widen it, because the daemon runs this sweep every sync tick
   and retries while it is incomplete, so two 20-page nested scans per pass is what turns a long
-  order history into a rate limit. Only an id whose symbol could not be resolved falls back to
-  account-wide, because that id names no bound.
+  order history into a rate limit. An order whose symbol cannot be resolved - neither it nor
+  the parent it rests under names one - is never cancelled: it may be a live position's stop,
+  so it is reported `unidentified` (`leg:<id>:unresolved-symbol`, or `order:<id>:...` for a
+  top-level order) and the sweep stays
+  incomplete (#633).
 - The flatten places a held leg by the parent it rests under, in both its cancel list and its
   cancel verification: a leg that arrives without a symbol of its own is still on the symbol
   being flattened. Read as "another symbol" it survives the cancel, its stop keeps reserving the
