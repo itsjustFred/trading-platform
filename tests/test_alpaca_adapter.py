@@ -14628,6 +14628,58 @@ def test_a_follow_up_reprotection_that_placed_nothing_is_retried_next_pass(
     assert adapter._unsettled_entry_cancels == {}
 
 
+def test_an_in_flight_fill_whose_reprotection_placed_nothing_is_retried(
+    monkeypatch,
+) -> None:
+    """#699 re-check round 3: the parent filled 40 while its cancel was in
+    flight (the in-flight route, not the follow-up), and the re-protection
+    placed nothing because of a one-off position-read error. The pass
+    reports a ``reprotect:`` failure instead of reading complete, so the
+    caller retries, and the next pass places the OCO."""
+    monkeypatch.setattr(alpaca_module, "_CANCEL_VERIFY_INTERVAL_SECONDS", 0.0)
+    entry_id = str(uuid4())
+    parent = _pending_bracket_parent(filled=0.0, client_order_id=entry_id)
+    client = _fill_during_cancel_client(parent, 40.0, [_FakePosition("NVDA", 40.0)])
+    adapter = _adapter(client)
+    left = _failing_position_reads(monkeypatch, adapter, 1)
+
+    first = asyncio.run(adapter.cancel_orders({entry_id}, symbol="NVDA"))
+    assert left["n"] == 0
+    assert client.submitted == []
+    assert first.outstanding, first
+    assert any(item.startswith("reprotect:") for item in first.failed), first
+
+    second = asyncio.run(adapter.cancel_orders({entry_id}, symbol="NVDA"))
+    assert len(client.submitted) == 1, client.submitted
+    assert not second.outstanding, second
+    assert adapter._unsettled_entry_cancels == {}
+
+
+def test_a_pre_cancel_plan_whose_reprotection_placed_nothing_is_retried(
+    monkeypatch,
+) -> None:
+    """#699 re-check round 3: the listing already showed 40 filled, so the
+    pass planned the re-protection before cancelling. The placement then
+    placed nothing because of a one-off position-read error. That plan
+    route gets the same ``reprotect:`` report and next-pass retry."""
+    monkeypatch.setattr(alpaca_module, "_CANCEL_VERIFY_INTERVAL_SECONDS", 0.0)
+    entry_id = str(uuid4())
+    parent = _pending_bracket_parent(filled=40.0, client_order_id=entry_id)
+    client = _fill_during_cancel_client(parent, 40.0, [_FakePosition("NVDA", 40.0)])
+    adapter = _adapter(client)
+    left = _failing_position_reads(monkeypatch, adapter, 1)
+
+    first = asyncio.run(adapter.cancel_orders({entry_id}, symbol="NVDA"))
+    assert left["n"] == 0
+    assert client.submitted == []
+    assert first.outstanding, first
+    assert any(item.startswith("reprotect:") for item in first.failed), first
+
+    asyncio.run(adapter.cancel_orders({entry_id}, symbol="NVDA"))
+    assert len(client.submitted) == 1, client.submitted
+    assert adapter._unsettled_entry_cancels == {}
+
+
 def test_a_follow_up_reprotection_that_keeps_failing_gives_up_loudly(
     monkeypatch, caplog
 ) -> None:

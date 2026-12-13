@@ -386,9 +386,12 @@ clean-up.
   cancels the order again and settles it itself drops it from memory, and a parent's fill gets
   at most one completed re-protection per process even while the open-order listing still shows
   the settled parent (`live_runner/alpaca_adapter.py::AlpacaLiveAdapter._entry_already_reprotected`);
-  an attempt that placed nothing (a failed position read, a refused submit) is reported as a
-  `reprotect:` failure, so the caller keeps retrying, and is tried again on the next pass, up to
-  3 attempts before a CRITICAL gives up. The memory holds at most 500 orders (past that, an
+  an attempt that placed nothing (a failed position read, a refused submit) - on any of the three
+  routes: the pre-cancel plan, a fill during the cancel, or this follow-up - is reported as a
+  `reprotect:` failure, so the caller keeps retrying, logged at WARNING with its attempt count,
+  and tried again on the next pass, up to 3 attempts before a CRITICAL gives up. A position
+  that reads flat or opposite-sided counts as nothing left to protect (WARNING with the fill
+  quantity). The memory holds at most 500 orders (past that, an
   ERROR names the one not followed up) and does not survive a restart; after one, the protective-stop maintenance
   scan's canceled-leg alert is what flags a bare position.
 - That verification is scoped to the symbols the sweep cancelled, and the scope is those

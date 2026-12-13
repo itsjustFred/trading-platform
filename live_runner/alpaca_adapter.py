@@ -6653,6 +6653,9 @@ class AlpacaLiveAdapter(BaseLiveAdapter):
             # Accepted cancels proven settled (cancelled, expired or filled);
             # the rest are followed up on the next call (#649).
             settled_ids: set[str] = set()
+            # Entry parents whose fill this pass tried to re-protect and
+            # placed nothing: handed to the follow-up's bounded retry.
+            reprotect_failed: set[str] = set()
             for order in orders:
                 order_id = _control_order_id(_order_attr(order, "id"))
                 client_order_id = _control_order_id(
@@ -6713,14 +6716,15 @@ class AlpacaLiveAdapter(BaseLiveAdapter):
                     settled_plan = await self._settled_pending_fill_plan(
                         client, order, reprotect_plan, wanted_symbol
                     )
-                    if (
-                        settled_plan is not None
-                        and not self._entry_already_reprotected(order_id)
-                        and await self._place_pending_fill_protection(
-                            client, settled_plan
-                        )
+                    if settled_plan is not None and not (
+                        self._entry_already_reprotected(order_id)
                     ):
-                        self._record_entry_reprotect(order_id)
+                        if await self._place_pending_fill_protection(
+                            client, settled_plan
+                        ):
+                            self._record_entry_reprotect(order_id)
+                        else:
+                            reprotect_failed.add(order_id)
             pending_cancel: list[str] = []
             if cancel_accepted:
                 # Alpaca keeps an accepted cancel listed until it settles -
@@ -6799,6 +6803,11 @@ class AlpacaLiveAdapter(BaseLiveAdapter):
                                     wanted_symbol,
                                 ):
                                     self._record_entry_reprotect(cleared_id)
+                                elif (
+                                    _order_class_text(listed_by_id.get(cleared_id))
+                                    in _ENTRY_ORDER_CLASSES
+                                ):
+                                    reprotect_failed.add(cleared_id)
                             continue
                         if settled_status in {"canceled", "expired"}:
                             settled_ids.add(cleared_id)
@@ -6815,6 +6824,31 @@ class AlpacaLiveAdapter(BaseLiveAdapter):
                 },
                 handled=cancel_accepted,
             )
+            for order_id in sorted(reprotect_failed):
+                # A re-protection on the pre-cancel plan or the in-flight
+                # route that placed nothing gets the same bounded retry and
+                # outstanding report as the follow-up's own (#699 re-check).
+                self._unsettled_entry_cancels[order_id] = _UnsettledEntryCancel(
+                    symbol=wanted_symbol,
+                    order=listed_by_id[order_id],
+                    refs=frozenset(refs_by_order[order_id]),
+                    reprotect_attempts=1,
+                )
+                failed.append(f"reprotect:{order_id}")
+                logger.warning(
+                    "Alpaca re-protection of entry %s on %s placed nothing "
+                    "(attempt 1 of %d); retried on the next cancel pass",
+                    order_id,
+                    wanted_symbol,
+                    _REPROTECT_FOLLOW_UP_ATTEMPTS,
+                    extra={
+                        "data": {
+                            "account_id": self.account_id,
+                            "symbol": wanted_symbol,
+                            "order_id": order_id,
+                        }
+                    },
+                )
         return ControlOutcome(
             completed=completed,
             unidentified=tuple(unidentified),
@@ -7007,6 +7041,22 @@ class AlpacaLiveAdapter(BaseLiveAdapter):
                         reprotect_attempts=attempts
                     )
                     failed.append(f"reprotect:{order_id}")
+                    logger.warning(
+                        "Alpaca re-protection of entry %s on %s placed nothing "
+                        "(attempt %d of %d); retried on the next cancel pass",
+                        order_id,
+                        symbol,
+                        attempts,
+                        _REPROTECT_FOLLOW_UP_ATTEMPTS,
+                        extra={
+                            "data": {
+                                "account_id": self.account_id,
+                                "symbol": symbol,
+                                "order_id": order_id,
+                                "filled_qty": _order_attr(settled, "filled_qty", None),
+                            }
+                        },
+                    )
                     continue
                 logger.critical(
                     "ALERT: Alpaca entry %s on %s filled during its cancel and "
@@ -7020,6 +7070,7 @@ class AlpacaLiveAdapter(BaseLiveAdapter):
                             "account_id": self.account_id,
                             "symbol": symbol,
                             "order_id": order_id,
+                            "filled_qty": _order_attr(settled, "filled_qty", None),
                         }
                     },
                 )
@@ -7459,11 +7510,19 @@ class AlpacaLiveAdapter(BaseLiveAdapter):
             )
             return False
         if position_qty is None or (position_qty > 0) != (side == "sell"):
-            logger.info(
+            logger.warning(
                 "Alpaca pending-entry re-protection skipped for %s: the "
-                "broker reports no matching open position",
+                "broker reports no matching open position for the %s filled "
+                "shares",
                 symbol,
-                extra={"data": {"symbol": symbol, "position_qty": position_qty}},
+                plan.get("qty"),
+                extra={
+                    "data": {
+                        "symbol": symbol,
+                        "position_qty": position_qty,
+                        "filled_qty": plan.get("qty"),
+                    }
+                },
             )
             # Nothing left open to protect: done, not a failure to retry.
             return True
