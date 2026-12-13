@@ -2294,7 +2294,7 @@ def test_run_daemon_creates_and_cancels_internal_strategy_task(
 
 
 class _AlpacaFakeAdapter(FakeAdapter):
-    """Name carries 'alpaca' so ``_adapter_calendar_source`` routes it."""
+    broker_name = "alpaca"
 
 
 def test_multi_lot_cap_is_refused_on_alpaca(tmp_path: Path) -> None:
@@ -3177,7 +3177,7 @@ def test_pending_entry_cancel_gate_verdict_is_read_after_the_account_lock(
 
 
 class _CTraderFakeAdapter(FakeAdapter):
-    """Name carries 'ctrader' so ``_adapter_calendar_source`` routes it."""
+    broker_name = "ctrader"
 
     def __init__(self, *args: Any, acct_type: Any = "hedged", **kwargs: Any) -> None:
         super().__init__(*args, **kwargs)

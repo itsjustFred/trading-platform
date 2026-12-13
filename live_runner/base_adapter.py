@@ -1233,3 +1233,34 @@ def read_adapter_qty_tolerance(
         return QtyToleranceRead("unsupported")
     except Exception as exc:  # except-kind: money-decision
         return QtyToleranceRead("error", error=exc)
+
+
+async def read_account_type(adapter: BaseLiveAdapter) -> str | None:
+    """The adapter's reported account type, or ``None`` when unreadable.
+
+    ``None`` covers every non-answer: the adapter has no ``account_type``,
+    the read raised, or it returned nothing usable. Any caching of an
+    unreadable read is the adapter's own responsibility
+    (``CTraderLiveAdapter`` negatively caches for ``_ACCOUNT_TYPE_RETRY_SECONDS``);
+    this probe calls ``account_type()`` on every pass and does not cache
+    itself. Unreadable is never hedging: callers compare against ``"hedged"``.
+    """
+    if not adapter_implements(adapter, BaseLiveAdapter.account_type):
+        return None
+    try:
+        account_type = await adapter.account_type()
+    except NotImplementedError:
+        return None
+    except Exception as exc:  # except-kind: money-decision
+        # WARNING, not ERROR: this probe runs on every caller (exit sizing
+        # included), so during a broker outage the ERROR channel would fill
+        # with retries of one transient read. The scoped-STOPPED path still
+        # emits its own once-per-episode ERROR via the refusal alert.
+        logger.warning(
+            "account_type() raised during the hedged-account check; treating "
+            "the account as unproven",
+            extra={"data": {"adapter": type(adapter).__name__, "error": repr(exc)}},
+        )
+        return None
+    normalized = str(account_type or "").strip()
+    return normalized or None

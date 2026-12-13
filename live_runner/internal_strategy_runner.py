@@ -144,6 +144,7 @@ from live_runner.account_order_lock import (
 from live_runner.base_adapter import (
     BaseLiveAdapter,
     adapter_implements,
+    read_account_type,
 )
 from live_runner.exit_signals import (
     FULL_EXIT,
@@ -425,7 +426,7 @@ async def _multi_lot_cap_refusal(
     """
     if cap <= 1:
         return None
-    source = _adapter_calendar_source(adapter)
+    source = adapter.broker_name
     if source == "alpaca":
         return (
             f"{MAX_OPEN_PER_SYMBOL_KEY}={cap} is refused on Alpaca accounts "
@@ -434,7 +435,7 @@ async def _multi_lot_cap_refusal(
             "or wait for #417; entries are disabled, exits still evaluated."
         )
     if source == "ctrader":
-        account_type = await _adapter_account_type(adapter)
+        account_type = await read_account_type(adapter)
         if account_type != "hedged":
             return (
                 f"{MAX_OPEN_PER_SYMBOL_KEY}={cap} is refused on cTrader "
@@ -535,20 +536,6 @@ def _symbols_without_proven_foreign(
     }
 
 
-async def _adapter_account_type(adapter: BaseLiveAdapter) -> str | None:
-    """The adapter's proven account type, or ``None`` when it cannot say.
-
-    ``BaseLiveAdapter.account_type`` is the fail-closed probe: the base
-    default answers ``None`` and a raising override is unreadable, never
-    hedging. Kept as the runner's local name for the tri-state the cap
-    refusal message reports (``netted`` vs ``unreadable``).
-    """
-    try:
-        return await adapter.account_type()
-    except Exception:  # except-kind: money-decision
-        return None
-
-
 def _deployment_may_hold_positions(deployment: LiveDeploymentConfig) -> bool:
     """Whether the deployment can still have exposure at the broker.
 
@@ -615,16 +602,6 @@ def _symbol_shared_with_sibling(
     )
     covering.discard(deployment_id)
     return bool(covering)
-
-
-def _adapter_calendar_source(adapter: BaseLiveAdapter) -> str:
-    """Broker cache namespace for venue-calendar resolution."""
-    name = type(adapter).__name__.lower()
-    if "alpaca" in name:
-        return "alpaca"
-    if "ctrader" in name:
-        return "ctrader"
-    return ""
 
 
 def _next_session_open(
@@ -2179,7 +2156,7 @@ class InternalStrategyRunner:
         """
         if not adapter_implements(adapter, BaseLiveAdapter.resolve_owned_positions):
             return held
-        if (await _adapter_account_type(adapter)) != "hedged":
+        if (await read_account_type(adapter)) != "hedged":
             return held
         deployment_id = str(deployment.id)
         account_id = str(deployment.account_id)
@@ -2472,7 +2449,7 @@ class InternalStrategyRunner:
         Only successes are cached: a transient resolution failure must not
         disable the symbol until a restart — the next tick retries.
         """
-        source = _adapter_calendar_source(adapter)
+        source = adapter.broker_name
         key = (source, symbol.upper())
         if key in self._calendars:
             return self._calendars[key]
@@ -3686,7 +3663,7 @@ class InternalStrategyRunner:
             # position its entry opened, so the lots are needed for exits
             # even at cap 1 - the untargeted fallback cannot prove a position
             # there. Unreadable or non-hedging accounts keep the #382 shape.
-            hedged_book = (await _adapter_account_type(adapter)) == "hedged"
+            hedged_book = (await read_account_type(adapter)) == "hedged"
             # #382: when more than one position lot may be open for a symbol -
             # or when entries are disabled so the counts were never read - a
             # strategy exit must close every lot: one targeted exit per filled

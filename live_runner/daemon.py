@@ -75,12 +75,13 @@ from live_runner.base_adapter import (
     is_order_not_submitted,
     live_quote_time_rule,
     order_not_submitted,
+    read_account_type,
     read_adapter_qty_tolerance,
     validate_live_quote_prices,
 )
 from live_runner.broker_reconciliation import run_broker_reconciliation_loop
 from live_runner.brokers import find_broker_spec
-from live_runner.brokers.ctrader import resolve_credentials as _resolve_ctrader_credentials_impl
+from live_runner.brokers.ctrader import resolve_credentials as _resolve_ctrader_credentials
 from live_runner.control_state import (
     clear_live_deployment_stopped_enforced,
     list_live_loss_breaker_states,
@@ -503,12 +504,6 @@ def _recover_failed_services() -> list[Service]:
                 extra={"data": {"service_id": str(service.id)}},
             )
     return list_services()
-
-
-def _resolve_ctrader_credentials(
-    env_values: Mapping[str, str],
-) -> tuple[str, str, str, str, bool] | None:
-    return _resolve_ctrader_credentials_impl(env_values)
 
 
 def _ctrader_credentials_signature(env_values: Mapping[str, str]) -> str:
@@ -1717,37 +1712,6 @@ async def _ensure_no_exit_in_flight(
     ]
 
 
-async def _adapter_account_type(adapter: BaseLiveAdapter) -> str | None:
-    """The adapter's reported account type, or ``None`` when unreadable.
-
-    ``None`` covers every non-answer: the adapter has no ``account_type``,
-    the read raised, or it returned nothing usable. Any caching of an
-    unreadable read is the adapter's own responsibility
-    (``CTraderLiveAdapter`` negatively caches for ``_ACCOUNT_TYPE_RETRY_SECONDS``);
-    this probe calls ``account_type()`` on every pass and does not cache
-    itself.
-    """
-    if not adapter_implements(adapter, BaseLiveAdapter.account_type):
-        return None
-    try:
-        account_type = await adapter.account_type()
-    except NotImplementedError:
-        return None
-    except Exception as exc:  # except-kind: money-decision
-        # WARNING, not ERROR: this probe runs on every caller (exit sizing
-        # included), so during a broker outage the ERROR channel would fill
-        # with retries of one transient read. The scoped-STOPPED path still
-        # emits its own once-per-episode ERROR via the refusal alert.
-        logger.warning(
-            "account_type() raised during the hedged-account check; treating "
-            "the account as unproven",
-            extra={"data": {"adapter": type(adapter).__name__, "error": repr(exc)}},
-        )
-        return None
-    normalized = str(account_type or "").strip()
-    return normalized or None
-
-
 async def _adapter_proven_hedged(adapter: BaseLiveAdapter) -> bool:
     """Whether ``account_type()`` proves the account hedges positions (#422).
 
@@ -1756,7 +1720,7 @@ async def _adapter_proven_hedged(adapter: BaseLiveAdapter) -> bool:
     a non-hedging account all answer ``False`` - the netted sizing behaviour
     then applies unchanged.
     """
-    return await _adapter_account_type(adapter) == "hedged"
+    return await read_account_type(adapter) == "hedged"
 
 
 def _pending_exit_position_id(row: Mapping[str, Any]) -> int | None:
@@ -5451,7 +5415,7 @@ async def _stopped_shared_account_stop(
     if not siblings:
         # Nothing else on this account could still hold a position.
         return _SharedAccountStop()
-    account_type = await _adapter_account_type(adapter)
+    account_type = await read_account_type(adapter)
     if account_type == "hedged":
         supported, reason = _stopped_scoped_capability_supported(adapter)
         if supported:
@@ -6928,8 +6892,6 @@ def _active_deployment_untradeable_reason(
     if normalize_signal_source(deployment.signal_source) == RETIRED_DISCORD_SIGNAL_SOURCE:
         return None
     reason = untradeable_signal_source_reason(deployment.signal_source)
-    if reason is None:
-        return None
     if normalize_signal_source(deployment.signal_source) == DEFAULT_SIGNAL_SOURCE:
         return internal_runner_untradeable_reason(deployment)
     return reason

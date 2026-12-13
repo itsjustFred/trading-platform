@@ -189,8 +189,8 @@ def _db_row_errors(row: DbDeploymentRow, db_account_ids: set[str]) -> list[str]:
     if not row.timeframe.strip():
         errors.append(f"DB deployment {row.label}: has no timeframe configured.")
     # "recognised", not "tradeable": `internal` is recognised and untradeable,
-    # so this is the vocabulary question (KNOWN_SIGNAL_SOURCES) and not the daemon's
-    # routing question (TRADEABLE_SIGNAL_SOURCES) the warning further down asks.
+    # so this is the vocabulary question, not the routing question the warning
+    # further down asks.
     if normalize_signal_source(row.signal_source) not in KNOWN_SIGNAL_SOURCES:
         errors.append(
             f"DB deployment {row.label}: signal_source {row.signal_source!r} is not 'internal' or "
@@ -285,7 +285,7 @@ def _untradeable_reason(deployment: LiveDeploymentConfig | None, signal_source: 
     should not pay for unless an internal row actually needs the answer.
     """
     reason = untradeable_signal_source_reason(signal_source)
-    if reason is None or deployment is None:
+    if deployment is None:
         return reason
     if normalize_signal_source(signal_source) != DEFAULT_SIGNAL_SOURCE:
         return reason
