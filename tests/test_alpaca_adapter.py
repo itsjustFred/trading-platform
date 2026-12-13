@@ -14680,6 +14680,37 @@ def test_a_pre_cancel_plan_whose_reprotection_placed_nothing_is_retried(
     assert adapter._unsettled_entry_cancels == {}
 
 
+def test_a_route_reprotection_that_keeps_failing_gives_up_loudly(
+    monkeypatch, caplog
+) -> None:
+    """#699 re-check round 4: the retry for the in-flight route is bounded
+    too. A fill whose re-protection never places anything gets
+    ``_REPROTECT_FOLLOW_UP_ATTEMPTS`` tries in total, across this route and
+    the follow-up, and is then dropped with a CRITICAL."""
+    import logging
+
+    monkeypatch.setattr(alpaca_module, "_CANCEL_VERIFY_INTERVAL_SECONDS", 0.0)
+    entry_id = str(uuid4())
+    parent = _pending_bracket_parent(filled=0.0, client_order_id=entry_id)
+    client = _fill_during_cancel_client(parent, 40.0, [_FakePosition("NVDA", 40.0)])
+    adapter = _adapter(client)
+    _failing_position_reads(monkeypatch, adapter, 10**6)
+
+    with caplog.at_level(logging.WARNING):
+        outcomes = [
+            asyncio.run(adapter.cancel_orders({entry_id}, symbol="NVDA"))
+            for _ in range(alpaca_module._REPROTECT_FOLLOW_UP_ATTEMPTS)
+        ]
+
+    assert client.submitted == []
+    assert adapter._unsettled_entry_cancels == {}
+    assert [o.outstanding for o in outcomes] == [True, True, False], outcomes
+    assert any(
+        record.levelno == logging.CRITICAL and "giving up" in record.getMessage()
+        for record in caplog.records
+    ), [record.getMessage() for record in caplog.records]
+
+
 def test_a_follow_up_reprotection_that_keeps_failing_gives_up_loudly(
     monkeypatch, caplog
 ) -> None:
