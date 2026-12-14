@@ -440,8 +440,8 @@ clean-up.
   take-profit leg takes the stop leg with it, and both then read back by id as `canceled`. The
   run left no working order and no position behind. The flatten and the stop restore on the
   recorded (filled-parent) shape are pinned by `tests/test_alpaca_adapter.py`, which reproduces
-  it. Re-run the sweep check at the next regular session to confirm on the live shape
-  (tracked in #322).
+  it. The sweep check was re-run on the live shape in the regular sessions of 2026-12-03,
+  2026-12-04 and 2026-12-14 (#322, below).
 - Paper run of the filled-bracket shape (2026-12-03, regular session, soak account with one
   deployment and no SPY exposure, symbol SPY qty 1 market brackets TP +5 % / SL -5 %, driven
   through the real `AlpacaLiveAdapter` on main `5423e05f`; account verified flat with no open
@@ -460,7 +460,7 @@ clean-up.
   flat with no orders 3 s later, but `close_all_positions()` still reported
   `refused ['SPY']` because its post-close position read ran before the market close filled -
   fixed by the same bounded re-read on the position listing (#591). Re-verified on paper on
-  2026-12-14 (#322, SPY qty 1 brackets, two runs): `close_all_positions()` reported
+  2026-12-14 (#322, 15:01-15:02 UTC regular session, SPY qty 1 brackets, two runs): `close_all_positions()` reported
   `1 completed, nothing outstanding` (`complete=True`) on both runs, the first read after the
   flatten showed no positions and no open orders, `cancel_orphaned_protections()` on the flat
   symbol was complete, and the daemon raised no ledger flag. The STOPPED / kill-switch FLATTEN
