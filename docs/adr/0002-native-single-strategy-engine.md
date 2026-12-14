@@ -151,3 +151,12 @@ engine names still deserialize for the viewer, optimizer and validation
 consumers. The QC/MT5 importers under `validation/importers/` and the
 parity goldens are unchanged oracles.
 
+This **supersedes** earlier decisions recorded above: Decision 3 kept the
+`runner/converters/` LEAN/StockKit importers as oracles — they are removed
+too (only the `validation/importers/` QC/MT5 importers remain); Decision 5
+moved signal replay out of `runner/engines/` — it is deleted outright
+instead, along with its viewer routes and CLI paths; and the #484 status
+note that "signal replay stays" no longer holds. The 2026-12-11 #318
+maintainer decision extends native-only to every non-native engine and
+product path.
+

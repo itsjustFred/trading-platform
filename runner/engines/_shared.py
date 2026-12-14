@@ -54,8 +54,7 @@ def serialize_meta_value(value: Any) -> Any | None:
 def resolve_bar_spread(row: pd.Series, raw_col: Any) -> float:
     """Per-bar spread surcharge in price units (shared D3 helper).
 
-    Byte-identical consolidation of ``TradeEngine._bar_spread`` and the
-    removed adapters' copies: opt-in via a strategy
+    Shared implementation of ``TradeEngine._bar_spread``: opt-in via a strategy
     parameter naming a data column with the spread in PRICE units. Default
     off (0.0). The configured name is normalized (strip + lowercase) the
     same way data columns are lowercased on load, so an uppercase config
@@ -339,16 +338,15 @@ def bar_spread_units(row: Any) -> float | None:
 def resolve_ask_high_low(row: pd.Series, spread: float) -> tuple[float | None, float | None]:
     """Per-bar ask-side high/low in price units (shared D3 helper).
 
-    Byte-identical consolidation of ``TradeEngine._ask_bar`` and
-    ``_vbt_ask_bar``: reads explicit ``ask_high``/``ask_low`` data columns
-    when present, otherwise falls back to bid high/low plus ``spread``.
-    ``(None, None)`` means the row carries no ask information at all (no
-    ask columns and no configured spread) — NOT that a present bid cell
-    was unreadable: the fallback goes through :func:`bar_price`, which
-    refuses a corrupt or absent bid cell instead of degrading to
-    "unavailable" (#615). Callers supply the spread they price with
-    (native ``_bar_spread`` / ``_vbt_bar_spread``), so this helper stays
-    free of engine-specific config plumbing.
+    Shared implementation of ``TradeEngine._ask_bar``: reads explicit
+    ``ask_high``/``ask_low`` data columns when present, otherwise falls back
+    to bid high/low plus ``spread``. ``(None, None)`` means the row carries
+    no ask information at all (no ask columns and no configured spread) —
+    NOT that a present bid cell was unreadable: the fallback goes through
+    :func:`bar_price`, which refuses a corrupt or absent bid cell instead of
+    degrading to "unavailable" (#615). Callers supply the spread they price
+    with (``resolve_bar_spread``), so this helper stays free of
+    engine-specific config plumbing.
     """
     ask_high = _row_value(row, "ask_high")
     ask_low = _row_value(row, "ask_low")

@@ -4,10 +4,11 @@
 > `docs/adr/0002-native-single-strategy-engine.md`, `native` is the single
 > backtest engine: every backtest path — single runs, grid / walk-forward /
 > matrix optimization, portfolio, the API and the viewer — runs on it.
-> The `vectorbt`, `pynecore`, `lean` and `signal_replay` adapters and the
-> LEAN/StockKit result converters have all been removed; stored artifacts
-> carrying those engine names remain readable but nothing can select or run
-> them. This contract describes the native engine's semantics. It was
+> The `vectorbt`, `pynecore`, `lean` and `signal_replay` adapters and
+> `runner/converters/` (the LEAN/StockKit result converters) have all been
+> removed — the `validation/importers/` QC/MT5 importers remain; stored
+> artifacts carrying those engine names remain readable but nothing can
+> select or run them. This contract describes the native engine's semantics. It was
 > previously the cross-engine contract; engine-comparison sections were
 > dropped with the engines they compared.
 
@@ -755,10 +756,11 @@ drawing on realized cash (§4, `TradeEngine._sizing_equity`).
 
 ## 5. Execution-timing model
 
-There is exactly one execution-timing model: **next-bar-open** for market
-entries and market signal exits, resting-price fills for `level` exits
-(§2) and pending stop/limit entries (§1). Protective exits evaluate per bar
-and fill at the level on a touch and at the open on a gap (§1).
+Market entries and market signal exits use **next-bar-open** by default;
+`signal_exit_fill="close"` remains an explicit legacy opt-in (§1). `level`
+exits (§2) and pending stop/limit entries (§1) use the resting-price rules
+described there. Protective exits evaluate per bar and fill at the level on
+a touch and at the open on a gap (§1).
 
 ## 6. Stats keys
 

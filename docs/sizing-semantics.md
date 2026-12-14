@@ -104,7 +104,7 @@ close" rules in any older text:
 - a signal exit fills at the **next bar's open**, like an entry; a signal on the
   last bar is closed by the end-of-data close and flagged.
 
-Details: `docs/cross-engine-backtest-contract.md` §1 and §3.
+Details: `docs/cross-engine-backtest-contract.md` §1, §3 and §5.
 
 ## Sizing equity vs reporting equity
 

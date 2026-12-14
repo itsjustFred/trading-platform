@@ -370,8 +370,6 @@ def cmd_run(args):
         "risk_config": dict(result.meta.data["risk_config"]),
     }
     result.meta.data[UNIVERSE_PROVENANCE_KEY] = provenance
-    if engine.name != "native":
-        _emit_progress(progress_callback, 90.0, "Calculating statistics...")
     attach_daily_equity(result, start=start, end=end)
     merge_canonical_stats(result)
 

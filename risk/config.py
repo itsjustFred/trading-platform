@@ -28,8 +28,9 @@ UNIT_QUANTITY = "account_currency_units_of_symbol"
 #: balance/equity. Maintainer decision 2026-11-29 (improvement-run N01 +
 #: follow-up): 1.0 (100 %) is the unset resolution on the path whose unset
 #: cap is a fixed fraction — live deployments (via
-#: ``effective_max_notional_per_trade``). The native engine instead resolves
-#: unset to the ``max_leverage`` bound. ``RiskConfig.max_notional_per_trade``
+#: ``effective_max_notional_per_trade``). The native engine instead passes
+#: an explicit caller ceiling that is bounded by ``max_leverage``.
+#: ``RiskConfig.max_notional_per_trade``
 #: stays
 #: ``None`` for unset so each path can apply its own rule; this constant is
 #: the single source for the 1.0 paths and must not drift.
@@ -86,8 +87,9 @@ class RiskConfig:
     fallback_stop_pct: float = 0.02
     # ``None`` means UNSET — each sizing path resolves it: live deployments
     # take ``DEFAULT_MAX_NOTIONAL_PER_TRADE`` (1.0) via
-    # ``effective_max_notional_per_trade``; the native engine takes the
-    # ``max_leverage`` bound. Maintainer
+    # ``effective_max_notional_per_trade``; the native engine passes an
+    # explicit caller ceiling that is bounded by ``max_leverage``.
+    # Maintainer
     # decision 2026-11-29 (improvement-run N01 follow-up): every strategy
     # may take as much as it needs, even above 100% with leverage.
     max_notional_per_trade: float | None = None

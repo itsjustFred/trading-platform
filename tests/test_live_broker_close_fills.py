@@ -315,8 +315,8 @@ def test_the_close_signal_is_the_parents_own_deployment_and_reducing_side(databa
     """The close is carried by a signal of the parent's deployment with the reducing action.
 
     The ledger signs fills by the parent signal's action, so a close booked against the entry
-    signal itself would *add* to the long side. It also must never reach the replay path, which
-    only replays internal/discord signals - a close that already happened cannot be reordered.
+    signal itself would *add* to the long side. It is stored with ``source="broker_close"`` so
+    internal-source consumers never see it — a close that already happened cannot be re-acted on.
     """
     parent = _persist_entry(database)
     database.record_live_broker_side_close_fill(**_close_fill_kwargs(database, parent))

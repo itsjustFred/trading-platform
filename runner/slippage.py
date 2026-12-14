@@ -668,10 +668,10 @@ def assert_slippage_supported(engine_name: str, params: dict[str, Any] | None) -
     """Fail closed when an engine cannot honour a declared slippage model.
 
     #130 scopes fill-price slippage to the native engine — the only engine
-    # with a slippage code path, so a declared model on anything else would
-    # be silently ignored — the run must refuse instead. ``slippage="none"``
-    # declarations are allowed everywhere: they assert the gross behaviour
-    # the engine already has.
+    with a slippage code path, so a declared model on anything else would
+    be silently ignored — the run must refuse instead. ``slippage="none"``
+    declarations are allowed everywhere: they assert the gross behaviour
+    the engine already has.
     """
     if str(engine_name) in SLIPPAGE_CAPABLE_ENGINES:
         return

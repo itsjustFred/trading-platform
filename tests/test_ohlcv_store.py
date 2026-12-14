@@ -1241,12 +1241,13 @@ class TestAssetClassNormalization:
         assert entry.asset_class == "forex"
         assert entry.region == "emea"
 
-    def test_risk_and_slippage_resolve_the_normalized_asset_class(
+    def test_manifest_asset_class_is_normalized_for_consumers(
         self, tmp_path: Path
     ) -> None:
         """A "Forex"/"Equity" manifest value must reach consumers lowercase:
-        ``resolve_slippage_model`` compares asset classes without
-        lowercasing, so a leaked "Equity" would price like an unknown class."""
+        ``find_dataset`` normalizes ``asset_class``, so
+        ``resolve_slippage_model`` sees the same class a lowercase spelling
+        would produce."""
         from runner.slippage import resolve_slippage_model
 
         ohlcv_store.write_manifest(

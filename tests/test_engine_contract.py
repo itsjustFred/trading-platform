@@ -226,13 +226,12 @@ class TestDateFilterConvention:
         assert len(filtered) == 2, "Bars on the end date itself must be included"
         assert filtered["timestamp"].max() == pd.Timestamp("2024-01-15 22:00", tz="UTC")
 
-    def test_engines_agree_on_the_bundled_fixture_window(self, contract_data_dir):
-        """Conformance: all engines cut data with the same inclusive end bound.
+    def test_native_engine_end_date_window_is_full_day_inclusive(self, contract_data_dir):
+        """Conformance: the native engine cuts data with an inclusive end bound.
 
-        The bundled fixture runs hourly from 2024-01-01; every engine run with
-        end_date="2024-01-09" must therefore load exactly the same bar set
-        (through 2024-01-09 23:59:59.999999 = 216 bars) and agree on
-        total_bars.
+        The bundled fixture runs hourly from 2024-01-01; a run with
+        end_date="2024-01-09" must load exactly the same bar set (through
+        2024-01-09 23:59:59.999999 = 216 bars) and report total_bars.
         """
         data_dir = tmp_contract_dir(contract_data_dir)
         cfg = _config(data_dir, end_date="2024-01-09", parameters={})

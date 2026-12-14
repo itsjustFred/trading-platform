@@ -99,13 +99,8 @@ Pine Script v5 (TradingView), originärer Strategiename "Supertrend + DEMA + RSI
 
 ## Framework-Empfehlung
 
-**vectorbt**
+**native**
 
-Begründung: Die Strategie basiert auf einer Kombination von vektorisierten Indikatoren (Supertrend, DEMA, RSI) mit komplexen Lookback-Bedingungen und Multi-Timeframe-Logik. vectorbt bietet native Unterstützung für:
-- Effiziente Berechnung von DEMA und Supertrend auf großen Datensätzen
-- Flexible Timeframe-Handling für HTF-RSI-Filter über `resample`
-- Einfache Implementierung von Lookback-Fenstern über `rolling` und `shift`
-- Dynamische Stop-Loss- und Take-Profit-Logik mit `from_signals` oder `from_orders`
-- Trailing-Stop-Mechanismen über iterative oder vektorisierte Anpassungen
+Begründung: Die Strategie ist als native Strategie portiert und läuft auf der nativen Engine — dem einzigen Backtest-Pfad im Repo (`vectorbt` und LEAN wurden mit #318 entfernt). Die portierte Logik deckt die Supertrend-, DEMA- und RSI-Indikatoren, die Lookback-Bedingungen und den HTF-RSI-Filter ab; dynamische Stop-Loss-/Take-Profit- und Trailing-Logik folgt den nativen `sl_price`-/`direction`-Konventionen.
 
-Alternative: Für Produktiv-Trading mit automatisiertem Order-Routing ist die native Engine der einzige Laufzeitpfad im Repo; die früher erwogene QuantConnect-Engine (LEAN) wurde mit #318 entfernt.
+Alternative: Für Produktiv-Trading mit automatisiertem Order-Routing ist die native Engine der einzige Laufzeitpfad im Repo; die früher empfohlene vectorbt-Vectorisierung und die QuantConnect-Engine (LEAN) wurden mit #318 entfernt.
