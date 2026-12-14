@@ -901,6 +901,32 @@ def test_close_position_level_short_reads_ask_range_not_bid_cells() -> None:
     assert "exit_level_unreachable" not in position.meta
 
 
+def _two_sided_row() -> pd.Series:
+    return _ohlcv_row(
+        open=100.0,
+        high=100.05,
+        low=99.95,
+        close=100.02,
+        ask_high=100.06,
+        ask_low=99.96,
+    )
+
+
+def test_close_position_level_long_reads_the_bid_range_not_the_ask() -> None:
+    """#712 verify: the mirror of the SHORT test. A LONG exit sells the bid,
+    so on a two-sided row its level is judged against the bid range. A level
+    above the bid high (inside the ask high) is unreachable: it falls back to
+    the market close and is flagged. A level inside the bid range but below
+    the ask low fills at the level, not at the open."""
+    above_bid_high, price = _level_exit("LONG", _two_sided_row(), level=100.055)
+    assert "exit_level_unreachable" in above_bid_high.meta
+    assert price == pytest.approx(100.02)
+
+    inside_bid, price = _level_exit("LONG", _two_sided_row(), level=99.955)
+    assert "exit_level_gapped" not in inside_bid.meta
+    assert price == pytest.approx(99.955)
+
+
 @pytest.mark.parametrize("bad", BAR_BAD)
 def test_native_engine_open_price_reads_refuse_bad_open(bad: object) -> None:
     engine = _native_engine()

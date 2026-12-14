@@ -7,11 +7,11 @@ open (``<=`` limit for a buy, ``>=`` for a sell — the limit is the worst price
 the order accepts, so an open exactly on it still fills). Otherwise the
 resting limit keeps its limit price.
 
-Each case below sits ON a level, with the one-tick-either-side neighbours,
-so a ``>=``/``<=`` flipped to ``>``/``<`` changes a returned price. The
-exception is ``open == limit``: the open fill and the limit fill are the same
-number there, so that boundary can only be pinned by value, not distinguished
-(the ``<=``/``<`` mutant on it is equivalent).
+Each case below sits ON a level, with the one-tick-either-side neighbours.
+On the stop legs a ``>=``/``<=`` flipped to ``>``/``<`` changes a returned
+price, so those flips fail here. The limit legs cannot be told apart that way:
+at ``open == limit`` the open fill and the limit fill are the same number, so
+that boundary is pinned by value only (its ``<=``/``<`` mutant is equivalent).
 """
 
 from __future__ import annotations

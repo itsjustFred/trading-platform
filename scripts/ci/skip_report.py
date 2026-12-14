@@ -191,6 +191,9 @@ MUST_NOT_SKIP_PATTERNS: tuple[re.Pattern[str], ...] = tuple(
         # engines and the live runner — a silent skip would hide the
         # money-path guards this module exists to pin.
         r"^tests\.test_nonfinite_coercions",
+        # The pending stop/limit fill-price boundaries of the native engine
+        # (#682): a skip would hide a flipped >=/<= on a money-path fill.
+        r"^tests\.test_pending_stop_limit_fill_price",
         # Backtest runners/reporting and portfolio-level money metrics.
         # test_job_spec drives run_job end-to-end through the native engine,
         # so a silent skip would hide engine breakage behind spec plumbing.
