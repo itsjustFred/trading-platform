@@ -19,7 +19,7 @@ def _read(path: str) -> str:
     return (Path(__file__).resolve().parents[1] / path).read_text(encoding="utf-8")
 
 
-def test_legacy_hook_injection_is_explicit_not_import_time(monkeypatch):
+def test_legacy_hook_injection_is_explicit_not_import_time(monkeypatch, request):
     import viewer.main as viewer_main
 
     # The module-level statements are gone; injection happens via a function.
@@ -56,9 +56,28 @@ def test_legacy_hook_injection_is_explicit_not_import_time(monkeypatch):
     # Start from a known un-installed state (restored by monkeypatch) so the
     # assertions below prove the call rewired the module, rather than passing
     # because another test already installed the hooks in this process.
+    hooked = (
+        "_create_task_record",
+        "_get_task",
+        "_snapshot_task",
+        "_update_task_fields",
+        "_set_task_status",
+        "_update_task_progress",
+        "_mark_task_finished",
+        "_serialize_task",
+    )
+    # Restore every attribute the install rewires together with the flag, so
+    # teardown never leaves wrappers installed while the flag says otherwise.
+    # (A manual restore, not monkeypatch: the dead-patch guard rejects a
+    # patch of a name nothing reads, and the point here is the restore.)
+    originals = {name: getattr(legacy, name) for name in hooked}
     before = object()
     monkeypatch.setattr(viewer_main._viewer_state, "_LEGACY_HOOKS_INSTALLED", False)
     monkeypatch.setattr(legacy, "_create_task_record", before)
+    request.addfinalizer(
+        lambda: [setattr(legacy, name, value) for name, value in originals.items()]
+    )
+    assert viewer_main._viewer_state._LEGACY_HOOKS_INSTALLED is False
     viewer_main.install_legacy_task_hooks()
     assert legacy._create_task_record is not before
     assert legacy._create_task_record is viewer.http_helpers._create_task_record

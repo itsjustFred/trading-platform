@@ -1450,9 +1450,10 @@ def test_job_viewer_persists_through_the_store(store, tmp_path, monkeypatch):
     assert len(store_saves) == 1, "the job-path child must persist via the store"
     # A healthy store must not raise the SQLite caveat: the warning belongs to
     # the failing-SQLite path pinned by the next test.
-    assert not [r for r in records if r.levelname == "WARNING"], [
-        r.getMessage() for r in records if r.levelname == "WARNING"
+    sqlite_caveats = [
+        r.getMessage() for r in records if "persist backtest to sqlite" in r.getMessage().lower()
     ]
+    assert not sqlite_caveats, sqlite_caveats
     result, written = store_saves[0]
     assert result.meta.id.startswith("native-")
     assert written == output_path

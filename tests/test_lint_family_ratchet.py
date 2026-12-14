@@ -23,7 +23,9 @@ ROOT = Path(__file__).resolve().parents[1]
 # E501 (line length), whose backlog keeps the plain `ruff check .` step advisory.
 # The blocking step pins E's non-E501 sub-families instead.
 E_FAMILY = "E"
-E_NON_E501_SUBFAMILIES = {"E4", "E7", "E9"}
+# E1/E2/E3 beyond E101 are preview rules that `explicit-preview-rules` keeps
+# off, so E1 here pins exactly E101 (mixed spaces and tabs).
+E_NON_E501_SUBFAMILIES = {"E1", "E4", "E7", "E9"}
 MYPY_STEP = "Type check (mypy)"
 RUFF_STEP = "Lint (bug-class families, blocking)"
 
