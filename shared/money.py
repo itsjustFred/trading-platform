@@ -82,6 +82,11 @@ def parse_money(value: Any) -> float:
     (``nan``, ``inf``) are rejected because they poison every comparison
     downstream. ``np.bool_`` counts as a boolean: a level read out of a pandas
     cell arrives as one, and ``float(np.True_)`` is just as much ``1.0``.
+
+    There is deliberately no "unpriced" spelling here: every NaN — text,
+    ``Decimal``, numpy or pandas-missing — is refused. The backtest bar
+    readers (``runner/engines/_shared.py::_read_bar_cell``) apply the OHLC
+    missing-bar convention in front of this parser; it must not move into it.
     """
     if value is None or is_bool_value(value):
         raise MoneyParseError(f"unreadable money value: {value!r}")

@@ -827,6 +827,106 @@ def test_native_engine_excursion_equity_and_stop_reads_refuse_bad_range(
     _assert_bar_price_refusal(exc_info, field)
 
 
+def _level_exit(direction: str, row: pd.Series, *, level: float = 100.8):
+    """Close a position through a ``level`` exit; ``(position, exit price)``."""
+    engine = _native_engine()
+    position = _native_position(direction)
+    engine.positions = [position]
+    engine._close_position(
+        row, 0, "signal", exit_order_type="level", exit_price=level
+    )
+    return position, position.exits[-1].price
+
+
+@pytest.mark.parametrize("direction", ["LONG", "SHORT"])
+@pytest.mark.parametrize("field", ["high", "low"])
+@pytest.mark.parametrize("bad", [*BAR_BAD, "nan", None])
+def test_close_position_level_reachability_refuses_bad_range_cell(
+    direction: str, field: str, bad: object
+) -> None:
+    """The exit-level reachability read used a bare ``row.get`` +
+    ``float()``: ``low=True`` read as a 1.0 range floor, so a 100.8 level
+    classified in-range and FILLED at the level on a fabricated range
+    (#682). Routed through ``bar_price`` a corrupt high/low refuses, naming
+    the field and the bar, like every other high/low read of the bar."""
+    row = _ohlcv_row(**{field: bad})
+    with pytest.raises(ValueError) as exc_info:
+        _level_exit(direction, row)
+    _assert_bar_price_refusal(exc_info, field)
+
+
+@pytest.mark.parametrize("direction", ["LONG", "SHORT"])
+@pytest.mark.parametrize(
+    "high, low",
+    [
+        (101.0, 99.0),
+        (101, 99),
+        ("101.0", "99.0"),
+        (Decimal("101"), Decimal("99")),
+        (np.float64(101.0), np.float64(99.0)),
+    ],
+)
+def test_close_position_level_reachability_accepts_numeric_spellings(
+    direction: str, high: object, low: object
+) -> None:
+    """Every spelling ``float()`` read as a price before still reads as the
+    same price: the level sits inside the range and fills AT the level."""
+    position, price = _level_exit(direction, _ohlcv_row(high=high, low=low))
+    assert price == 100.8
+    assert "exit_level_unreachable" not in position.meta
+
+
+@pytest.mark.parametrize("direction", ["LONG", "SHORT"])
+@pytest.mark.parametrize("field", ["high", "low"])
+@pytest.mark.parametrize("nan_cell", [NAN, np.float64("nan"), Decimal("NaN"), pd.NA])
+def test_close_position_level_with_unpriced_range_cell_falls_back_to_market(
+    direction: str, field: str, nan_cell: object
+) -> None:
+    """NaN is the missing-bar convention (``bar_price``): an unpriced
+    high/low makes the level unreachable — fail closed to the market fill at
+    the close, flagged — exactly as before; it must not raise."""
+    position, price = _level_exit(direction, _ohlcv_row(**{field: nan_cell}))
+    assert price == 100.5  # the bar's close, not the level
+    assert position.meta["exit_level_unreachable"] is True
+
+
+def test_close_position_level_short_reads_ask_range_not_bid_cells() -> None:
+    """A SHORT exit buys the ask: with ask-side data the reachability range
+    is the ``ask_*`` range, so the bid cells are not read at all (A-H4/A-L5)
+    — a corrupt bid high must not start refusing a level the ask range
+    covers."""
+    row = _ohlcv_row(high="abc", low=99.0, ask_high=101.2, ask_low=99.2)
+    position, price = _level_exit("SHORT", row)
+    assert price == 100.8
+    assert "exit_level_unreachable" not in position.meta
+
+
+def _two_sided_row() -> pd.Series:
+    return _ohlcv_row(
+        open=100.0,
+        high=100.05,
+        low=99.95,
+        close=100.02,
+        ask_high=100.06,
+        ask_low=99.96,
+    )
+
+
+def test_close_position_level_long_reads_the_bid_range_not_the_ask() -> None:
+    """#712 verify: the mirror of the SHORT test. A LONG exit sells the bid,
+    so on a two-sided row its level is judged against the bid range. A level
+    above the bid high (inside the ask high) is unreachable: it falls back to
+    the market close and is flagged. A level inside the bid range but below
+    the ask low fills at the level, not at the open."""
+    above_bid_high, price = _level_exit("LONG", _two_sided_row(), level=100.055)
+    assert "exit_level_unreachable" in above_bid_high.meta
+    assert price == pytest.approx(100.02)
+
+    inside_bid, price = _level_exit("LONG", _two_sided_row(), level=99.955)
+    assert "exit_level_gapped" not in inside_bid.meta
+    assert price == pytest.approx(99.955)
+
+
 @pytest.mark.parametrize("bad", BAR_BAD)
 def test_native_engine_open_price_reads_refuse_bad_open(bad: object) -> None:
     engine = _native_engine()
@@ -1035,6 +1135,89 @@ def test_native_engine_run_refuses_absent_or_all_na_ohlcv_column() -> None:
     assert result.trades
 
 
+@pytest.mark.parametrize("column", ["open", "high", "low", "close"])
+@pytest.mark.parametrize("fill", [NAN, None, pd.NA], ids=["nan", "none", "pd.NA"])
+def test_native_engine_run_refuses_every_required_ohlc_column_entirely_unpriced(
+    column: str, fill: object
+) -> None:
+    """Each of the four required OHLC columns refuses the run when EVERY bar
+    of it is unpriced (#636, documented in
+    ``docs/cross-engine-backtest-contract.md``) — not just ``high``/``low``,
+    and not only for ``pd.NA``: a plain NaN column (what a CSV with an empty
+    column reads as) refuses too. One priced bar is enough to run."""
+    from runner.engine import TradeEngine
+    from runner.engines.base import BacktestConfig
+
+    closes = [100.0 - i for i in range(30)]
+    frame = pd.DataFrame(
+        {
+            "timestamp": pd.date_range("2024-01-01T00:00:00Z", periods=30, freq="1h"),
+            "open": closes,
+            "high": closes,
+            "low": closes,
+            "close": closes,
+            "volume": [1000] * 30,
+        }
+    )
+    cfg = BacktestConfig(
+        strategy_name="all-unpriced",
+        symbols=["TEST"],
+        timeframe="1h",
+        start_date="2024-01-01",
+        end_date="2024-01-02",
+        initial_capital=100_000.0,
+        risk_per_trade_pct=0.01,
+        parameters={"fees": "zero", "slippage": "none"},
+    )
+
+    def strategy_fn(df: pd.DataFrame, params: dict):
+        flat = pd.Series(False, index=df.index)
+        return flat, flat.copy(), {}, []
+
+    broken = frame.copy()
+    broken[column] = pd.Series([fill] * 30, dtype=object)
+    with pytest.raises(ValueError, match="entirely NaN") as exc_info:
+        TradeEngine(cfg, symbol="TEST").run(broken, strategy_fn)
+    assert column in str(exc_info.value)
+
+    if fill is NAN:
+        # One priced bar is enough to run (a gap is the missing-bar
+        # convention). Only the NaN spelling: a ``None`` cell is refused by
+        # ``bar_price`` the moment a bar reads it, gap or not.
+        one_priced = frame.copy()
+        one_priced[column] = NAN
+        one_priced.loc[7, column] = 99.0
+        TradeEngine(cfg, symbol="TEST").run(one_priced, strategy_fn)
+
+
+def test_native_engine_run_names_every_broken_ohlc_column() -> None:
+    from runner.engine import TradeEngine
+    from runner.engines.base import BacktestConfig
+
+    closes = [100.0] * 5
+    frame = pd.DataFrame(
+        {
+            "timestamp": pd.date_range("2024-01-01T00:00:00Z", periods=5, freq="1h"),
+            "open": closes,
+            "high": [NAN] * 5,
+            "low": [NAN] * 5,
+            "close": closes,
+        }
+    )
+    cfg = BacktestConfig(
+        strategy_name="two-broken",
+        symbols=["TEST"],
+        timeframe="1h",
+        start_date="2024-01-01",
+        end_date="2024-01-02",
+        initial_capital=100_000.0,
+        risk_per_trade_pct=0.01,
+        parameters={"fees": "zero", "slippage": "none"},
+    )
+    with pytest.raises(ValueError, match="high, low"):
+        TradeEngine(cfg, symbol="TEST").run(frame, lambda df, params: None)
+
+
 def test_native_engine_partial_nan_close_degrades_not_aborts() -> None:
     """Direct reads: a flat ``_update_equity`` keeps finite equity and an
     in-position mark degrades to NaN — neither raises (bundle32 blocker 1)."""
@@ -1065,6 +1248,103 @@ def test_bar_price_nan_cell_stays_unpriced_not_refused() -> None:
     for bad in (True, np.bool_(True), INF, NINF, "abc"):
         with pytest.raises(ValueError):
             bar_price(_ohlcv_row(close=bad), "close")
+
+
+#: One verdict table for the three bar-cell readers (``bar_price``,
+#: ``intrabar_price`` and the ask-side ``_row_value``): a cell is a finite
+#: price, UNPRICED (pandas' missing-cell convention) or REFUSED. A text
+#: spelling of NaN (``"nan"``) is a text cell, not a missing marker, so it
+#: refuses everywhere — only what ``pd.isna`` calls missing is unpriced
+#: (#682). ``intrabar_price`` used to read ``"nan"`` as unpriced because it
+#: went through ``float()`` while ``bar_price`` refused it.
+_UNPRICED = "unpriced"
+_REFUSED = "refused"
+BAR_CELL_VERDICTS = [
+    (100.5, 100.5),
+    (100, 100.0),
+    ("100.5", 100.5),
+    (" 100.5 ", 100.5),
+    (Decimal("100.5"), 100.5),
+    (np.float64(100.5), 100.5),
+    (NAN, _UNPRICED),
+    (np.float64("nan"), _UNPRICED),
+    (np.nan, _UNPRICED),
+    (pd.NA, _UNPRICED),
+    (pd.NaT, _UNPRICED),
+    (Decimal("NaN"), _UNPRICED),
+    ("nan", _REFUSED),
+    ("NaN", _REFUSED),
+    (" nan ", _REFUSED),
+    ("-nan", _REFUSED),
+    (np.str_("nan"), _REFUSED),
+    (Decimal("sNaN"), _REFUSED),
+    (INF, _REFUSED),
+    (NINF, _REFUSED),
+    ("inf", _REFUSED),
+    ("-Infinity", _REFUSED),
+    (Decimal("Infinity"), _REFUSED),
+    (True, _REFUSED),
+    (False, _REFUSED),
+    (np.bool_(True), _REFUSED),
+    ("abc", _REFUSED),
+    ("", _REFUSED),
+    (None, _REFUSED),
+]
+
+
+def _bar_cell_verdict(reader, cell: object) -> object:
+    try:
+        value = reader(_ohlcv_row(high=cell), "high")
+    except ValueError:
+        return _REFUSED
+    if value is None or math.isnan(value):
+        return _UNPRICED
+    return value
+
+
+@pytest.mark.parametrize("cell, expected", BAR_CELL_VERDICTS, ids=repr)
+def test_bar_price_and_intrabar_price_share_one_cell_verdict(
+    cell: object, expected: object
+) -> None:
+    """``bar_price`` (NaN for unpriced) and ``intrabar_price`` (``None`` for
+    unpriced) must reach the SAME verdict on every spelling — they feed the
+    same engine on the same data, so a cell one reader prices and the other
+    refuses makes the whole-bar and the intrabar walk disagree (#682)."""
+    from runner.engines._shared import bar_price, intrabar_price
+
+    assert _bar_cell_verdict(bar_price, cell) == expected
+    assert _bar_cell_verdict(intrabar_price, cell) == expected
+
+
+@pytest.mark.parametrize("cell, expected", BAR_CELL_VERDICTS, ids=repr)
+def test_ask_side_cell_reader_shares_the_bar_cell_verdict(
+    cell: object, expected: object
+) -> None:
+    """The ask-quote reader maps unpriced to ``None`` (no ask side) and
+    otherwise follows the same price/refuse verdict; an absent (``None``)
+    cell is "no ask value" there, not a refusal."""
+    from runner.engines._shared import _row_value
+
+    row = _ohlcv_row(ask_high=cell)
+    if cell is None:
+        assert _row_value(row, "ask_high") is None
+    elif expected == _REFUSED:
+        with pytest.raises(ValueError, match="ask_high"):
+            _row_value(row, "ask_high")
+    elif expected == _UNPRICED:
+        assert _row_value(row, "ask_high") is None
+    else:
+        assert _row_value(row, "ask_high") == expected
+
+
+def test_intrabar_price_unpriced_is_none_and_bar_price_unpriced_is_nan() -> None:
+    """The two conventions the unified verdict keeps distinct: ``None`` is
+    the intrabar "no chronology" signal, NaN is the whole-bar "unpriced"
+    value whose comparisons stay False."""
+    from runner.engines._shared import bar_price, intrabar_price
+
+    assert intrabar_price(_ohlcv_row(high=NAN), "high") is None
+    assert math.isnan(bar_price(_ohlcv_row(high=NAN), "high"))
 
 
 def _spread_engine():
