@@ -7124,6 +7124,27 @@ def test_best_stop_price_skips_an_unreadable_stop_price() -> None:
     assert adapter._best_stop_price([bad, good], "AAPL") == 190.0
 
 
+def test_best_stop_reads_the_side_of_the_stop_it_picked() -> None:
+    """#692 item 3: the side is read from the stop itself. A nested bracket
+    ``stop_loss`` reduces its parent's position, so its side is the opposite
+    of the parent's. An unreadable side is ``None``, never a guess."""
+    adapter = _adapter(_FakeTradingClient())
+    plain = SimpleNamespace(id="sl-1", symbol="AAPL", side="sell", stop_price=190.0)
+    nested = SimpleNamespace(
+        id="p-1",
+        symbol="AAPL",
+        side="buy",
+        stop_price=None,
+        stop_loss=SimpleNamespace(stop_price=185.0),
+    )
+    unreadable = SimpleNamespace(id="sl-2", symbol="AAPL", side="??", stop_price=180.0)
+
+    assert adapter._best_stop([plain], "AAPL") == (190.0, "sell")
+    assert adapter._best_stop([nested], "AAPL") == (185.0, "sell")
+    assert adapter._best_stop([unreadable], "AAPL") == (180.0, None)
+    assert adapter._best_stop([], "AAPL") == (None, None)
+
+
 def test_reconcile_skips_a_money_parse_error_and_continues() -> None:
     adapter = _adapter(_FakeTradingClient())
 
@@ -14962,3 +14983,35 @@ def test_an_entry_cancel_whose_verify_read_failed_is_followed_up(
     assert entry_id in second.executed, second
     assert len(client.submitted) == 1, client.submitted
     assert client.submitted[0].qty == pytest.approx(40.0)
+
+
+def test_a_restore_stored_while_the_position_was_unreadable_keeps_the_stops_side(
+    monkeypatch,
+) -> None:
+    """#692 item 3: the flatten cancelled the long's sell stop at 190, then
+    could not restore it. The position read failed as well, so the old code
+    stored the level without a side, and no later attempt could ever place it
+    again. The cancelled stop's own side says which position it protected, so
+    the entry is stored sided, and the next refused flatten puts the stop back
+    at 190 once the position reads long again."""
+    monkeypatch.setattr(alpaca_module, "_CANCEL_VERIFY_INTERVAL_SECONDS", 0.001)
+    client = _settling_stop_client()
+    adapter = _adapter(client)
+    real_live_position = adapter._live_position
+
+    async def unreadable(symbol: str):
+        return alpaca_module._LivePosition(flat=False)
+
+    monkeypatch.setattr(adapter, "_live_position", unreadable)
+    first = asyncio.run(adapter.close_all_positions())
+    assert any(item.endswith(";NO-STOP-RESTORED") for item in first.failed)
+    stored = adapter._pending_stop_restores[alpaca_module._flatten_marker_key("AAPL")]
+    assert stored.stop_price == 190.0
+    assert stored.stop_side == "sell"
+
+    monkeypatch.setattr(adapter, "_live_position", real_live_position)
+    _settle_cancels(client)
+    asyncio.run(adapter.close_all_positions())
+    restored = [order for order in client.submitted if order.stop_price == 190.0]
+    assert len(restored) == 1, client.submitted
+    assert str(getattr(restored[0].side, "value", restored[0].side)).lower() == "sell"

@@ -322,8 +322,9 @@ clean-up.
   the reason ends in `NO-STOP-RESTORED` and no second stop is placed beside it. The adapter keeps
   the removed stop's price, ids and side, and every later abandoned flatten of the symbol retries
   the restore until it succeeds or the position is closed, flat or reopened on the other side;
-  a level stored without a side (the position was unreadable) is never placed, only reported
-  (`live_runner/alpaca_adapter.py::AlpacaLiveAdapter._abandon_flatten`). The entry is written to
+  when the position cannot be read, the side is taken from the cancelled stop itself (a sell
+  stop protected a long, #692), and only a level with neither side is stored unsided - never
+  placed, only reported (`live_runner/alpaca_adapter.py::AlpacaLiveAdapter._abandon_flatten`). The entry is written to
   `live_adapter_state` (key `alpaca_pending_stop_restores`) and read back on first use, so it
   survives a daemon restart (#686). Each write merges only the symbols it changes into that row
   inside one SQLite write transaction
