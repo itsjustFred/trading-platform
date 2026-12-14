@@ -16,8 +16,9 @@ STRATEGY_META = {
     "source_url": "https://discord.com/channels/1230977283888648315/1387506825603059762/1387506825603059762",
     "notes": (
         "- Original nutzt Stop-Orders (`strategy.entry(..., stop=...)`).\n"
-        "- Der vectorbt-Adapter arbeitet signalbasiert mit Next-Open-Ausfuehrung; "
-        "die Konvertierung bildet daher die Signal-Logik nach, aber keine intrabar Stop-Order-Fills.\n"
+        "- Diese Portierung arbeitet signalbasiert mit Next-Open-Ausfuehrung und bildet "
+        "die Signal-Logik nach, nicht die Stop-Orders (die native Engine koennte sie "
+        "seit #525 ueber `entry_stop` abbilden).\n"
         "- Fade-Semantik direkt aus dem Pine verifiziert: Long bei ADX < 30 und "
         "close < breakout_long, Short bei ADX > 30 und close < breakout_short; "
         "beide Level nutzen |open - low| "

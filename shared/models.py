@@ -965,7 +965,7 @@ class BacktestMeta:
 
     id: str  # unique id, e.g. "mr-rsi2-sp500-20260224-143022"
     created_at: str  # ISO 8601 UTC
-    engine: str  # "native", "lean", "pynecore"
+    engine: str  # "native" (stored artifacts may carry removed engine names)
 
     # Strategie(n) — kann eine oder mehrere sein
     strategies: list[str] = field(default_factory=list)  # Namen der Strategien

@@ -39,8 +39,6 @@ import type {
   OptimizationRunResponse,
   OptimizationSummary,
   RunBacktestRequest,
-  RunBacktestFromSignalsRequest,
-  RunBacktestSignalsRequest,
   RunBacktestResponse,
   StrategyDetail,
   StrategyMeta,
@@ -458,16 +456,6 @@ export const getServiceLogs = (
 // Run backtest
 export const runBacktest = (data: RunBacktestRequest) =>
   fetchJSON<RunBacktestResponse>("/backtests/run", {
-    method: "POST",
-    body: JSON.stringify(data),
-  });
-export const runBacktestSignals = (data: RunBacktestSignalsRequest) =>
-  fetchJSON<RunBacktestResponse>("/backtests/run-signals", {
-    method: "POST",
-    body: JSON.stringify(data),
-  });
-export const runBacktestFromSignals = (data: RunBacktestFromSignalsRequest) =>
-  fetchJSON<RunBacktestResponse>("/backtests/run-from-signals", {
     method: "POST",
     body: JSON.stringify(data),
   });

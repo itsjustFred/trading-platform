@@ -500,7 +500,7 @@ class JobSpec(BaseModel):
     modeling_resolution: str = "open_close"
     #: Signal-exit fill convention (#153/#208). ``None`` leaves the choice to
     #: the shared builder, which declares the engine's default (``next_open``
-    #: on native, the legacy ``close`` on the frozen engines); an explicit
+    #: on native, the only engine since #318); an explicit
     #: value passes through to ``BacktestConfig`` like every other engine knob.
     signal_exit_fill: Literal["next_open", "close"] | None = None
     #: Risk/exit guards the shared engine request carries. ``None`` leaves the
@@ -1290,7 +1290,7 @@ def _annotate_result(
             "models": {},
             "note": (
                 f"engine '{engine_name}' does not apply a slippage model "
-                "(#130 scope: native + signal replay)"
+                "(#130 scope: native)"
             ),
         },
     )

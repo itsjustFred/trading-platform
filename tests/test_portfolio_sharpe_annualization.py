@@ -1,13 +1,10 @@
-"""Regression tests for portfolio-optimizer and signal-replay equity paths.
+"""Regression tests for portfolio-optimizer equity paths.
 
 Covers Cleanup 16-D1 findings:
 
 - F36 — the portfolio "sharpe" must be annualized per the documented
   definition (per-observation mean/std scaled by sqrt(periods per year)),
   not a raw mean/std of per-point returns.
-- F39 — signal-replay sizing must account for the unrealized drawdown of
-  open positions (sizing equity = realized cash + unrealized MTM), so the
-  sizing path and the reported equity path measure the same capital.
 """
 
 from __future__ import annotations
@@ -18,13 +15,7 @@ import numpy as np
 import pandas as pd
 import pytest
 
-from risk.config import RiskConfig
 from runner import portfolio_optimizer
-from runner.engines.signal_replay_adapter import (
-    ReplaySignal,
-    SignalReplayAdapter,
-    _OpenPosition,
-)
 from runner.portfolio_optimizer import _portfolio_sharpe_from_weights
 
 # ─── F36: portfolio sharpe is annualized ────────────────────────────────────
@@ -57,91 +48,6 @@ class TestPortfolioSharpeAnnualized:
 
 
 # ─── F39: replay sizing sees unrealized drawdown ────────────────────────────
-
-
-class _FakeSized:
-    def __init__(self, quantity: float):
-        self.position_size = quantity
-        self.risk_amount = 100.0
-        self.risk_percent = 0.01
-
-
-class TestReplaySizingEquity:
-    def test_sizing_balance_includes_unrealized_loss_of_open_position(self, monkeypatch):
-        """Sizing equity = initial capital + realized PnL + unrealized MTM PnL.
-
-        Deterministic setup: initial 100k; one open LONG at 100.0 (qty 1000)
-        now marked at 90.0 → unrealized −10_000. The next sizing call must see
-        an account balance of 90_000, not the realized-only 100_000.
-        """
-        adapter = SignalReplayAdapter(fee_params={"fees": "zero"},
-            risk_config=RiskConfig(max_risk_per_trade=0.01, max_total_exposure=1.0),
-            initial_capital=100_000.0,
-        )
-        captured: dict[str, float] = {}
-
-        class _FakeRiskEngine:
-            def calculate_position_size(self, signal, account_balance, pip_value, current_exposure):
-                captured["balance"] = account_balance
-                return _FakeSized(1.0)
-
-        adapter.risk_engine = _FakeRiskEngine()
-
-        timestamps = pd.date_range("2024-01-01", periods=3, freq="h", tz="UTC")
-        frame = pd.DataFrame(
-            {
-                "timestamp": timestamps,
-                "open": [100.0, 90.0, 90.0],
-                "high": [101.0, 91.0, 91.0],
-                "low": [99.0, 89.0, 89.0],
-                "close": [100.0, 90.0, 90.0],
-                "volume": [1000.0] * 3,
-            }
-        )
-        ReplaySignal(
-            timestamp=timestamps[2],
-            symbol="PROBE",
-            action="buy",
-            entry_price=90.0,
-        )
-        # Open position from the earlier signal, now marked at 90 → −10k.
-        adapter._open_probe_position = None
-        open_positions = {
-            "PROBE": _OpenPosition(
-                symbol="PROBE",
-                direction="LONG",
-                entry_time=timestamps[0],
-                entry_bar_index=0,
-                entry_price=100.0,
-                signal_entry_price=100.0,
-                quantity=1000.0,
-                stop_loss=None,
-                take_profit=None,
-                initial_stop_loss=None,
-                initial_take_profit=None,
-                risk_amount=None,
-                risk_percent=None,
-                timeframe="1h",
-                source="internal",
-                signal_time=timestamps[0],
-                signal_metadata={},
-                last_checked_at=timestamps[1],
-            )
-        }
-        realized_pnl = 0.0  # nothing closed yet
-
-        sizing_balance = adapter._sizing_account_balance(
-            open_positions=open_positions,
-            realized_pnl=realized_pnl,
-            frames={"PROBE": frame},
-            as_of=timestamps[2],
-        )
-
-        assert sizing_balance == pytest.approx(90_000.0), (
-            "sizing must mark open positions to market: 100k capital + 0 "
-            "realized − 10k unrealized = 90k; using realized-only 100k would "
-            "size during drawdown as if nothing were lost"
-        )
 
 
 # ─── Mutation hardening: annualization cadence calibration ─────────────────
@@ -208,100 +114,6 @@ def _curves_from_times(times: list[int]):
         ]
         for _ in range(2)
     ]
-
-
-class TestMultiSymbolSettlement:
-    """CodeRabbit round: protective exits settle for ALL symbols, not just
-    the signaled one, before sizing equity is computed."""
-
-    def test_cross_symbol_stop_out_realizes_before_sizing(self):
-        """A stop-out on ANOTHER symbol must reduce the sizing balance.
-
-        Deterministic setup: PROBE (long 1000 @ 100) stopped at 80 → realized
-        −20_000; the open position is removed, so sizing for a GOLD1 signal
-        sees capital − 20k realized and no PROBE MTM leg.
-        """
-        adapter = SignalReplayAdapter(fee_params={"fees": "zero"},
-            risk_config=RiskConfig(max_risk_per_trade=0.01, max_total_exposure=1.0),
-            initial_capital=100_000.0,
-        )
-        captured: dict[str, object] = {}
-
-        class _FakeRiskEngine:
-            def calculate_position_size(self, signal, account_balance, pip_value, current_exposure):
-                captured["balance"] = account_balance
-                captured["positions"] = len(signal.metadata.get("current_positions", {}))
-                return _FakeSized(1.0)
-
-        adapter.risk_engine = _FakeRiskEngine()
-
-        timestamps = pd.date_range("2024-01-01", periods=6, freq="h", tz="UTC")
-
-        def make_frame(closes):
-            return pd.DataFrame(
-                {
-                    "timestamp": timestamps,
-                    "open": closes,
-                    "high": [c + 1.0 for c in closes],
-                    "low": [c - 1.0 for c in closes],
-                    "close": closes,
-                    "volume": [1000.0] * len(closes),
-                }
-            )
-
-        # PROBE: crashes through the 80 stop on bar 2 (t=02:00).
-        probe_frame = make_frame([100.0, 95.0, 79.0, 79.0, 79.0, 79.0])
-        gold_frame = make_frame([100.0, 100.0, 100.0, 100.0, 100.0, 100.0])
-        frames = {"PROBE": probe_frame, "GOLD1": gold_frame}
-
-        open_positions = {
-            "PROBE": _OpenPosition(
-                symbol="PROBE",
-                direction="LONG",
-                entry_time=timestamps[0],
-                entry_bar_index=0,
-                entry_price=100.0,
-                signal_entry_price=100.0,
-                quantity=1000.0,
-                stop_loss=80.0,
-                take_profit=None,
-                initial_stop_loss=80.0,
-                initial_take_profit=None,
-                risk_amount=None,
-                risk_percent=None,
-                timeframe="1h",
-                source="internal",
-                signal_time=timestamps[0],
-                signal_metadata={},
-                last_checked_at=timestamps[0],
-            )
-        }
-
-        # Post-settlement state (the run loop pops the stopped-out symbol
-        # BEFORE sizing): PROBE removed, its −20k stop-out realized.
-        sizing_balance = adapter._sizing_account_balance(
-            open_positions={},
-            realized_pnl=-20_000.0,
-            frames=frames,
-            as_of=timestamps[3],
-        )
-        assert sizing_balance == pytest.approx(80_000.0), (
-            "sizing must see the realized stop-out loss exactly once; if the "
-            "stopped-out position were still open in the balance, the loss "
-            "would double-count (−40k total)"
-        )
-        # Pre-settlement state (the bug): position still open → MTM leg adds
-        # another −21k, i.e. the loss double-counts.
-        pre_settlement = adapter._sizing_account_balance(
-            open_positions=open_positions,
-            realized_pnl=-20_000.0,
-            frames=frames,
-            as_of=timestamps[3],
-        )
-        assert pre_settlement == pytest.approx(59_000.0), (
-            "sanity: keeping the stopped-out position open double-counts the "
-            "loss — which is exactly why the loop must settle first"
-        )
 
 
 class TestCoarserThanDailyCadence:

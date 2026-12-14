@@ -309,15 +309,13 @@ def test_run_auto_agent_writes_artifacts_inside_patched_dirs(tmp_path, monkeypat
     strategy_file.relative_to(tmp_path)
 
 
-def test_normalize_markdown_doc_and_extract_engine_roundtrip():
+def test_normalize_markdown_doc_roundtrip():
     """Contract sanity for the parsing module split (16-D2): the helpers moved
     out of auto_agent must behave identically to their old behavior."""
-    from runner.agent_response_parsing import extract_engine, normalize_markdown_doc
+    from runner.agent_response_parsing import normalize_markdown_doc
 
     doc = normalize_markdown_doc("```markdown\n# T\n\nbody\n```", strategy_name=None)
     assert doc.startswith("# T")
-    assert extract_engine("## Framework-Empfehlung\npynecore", requested_engine=None) == "pynecore"
-    assert extract_engine("no engine here", requested_engine=None) == "native"
 
 
 def test_run_backtest_kills_child_on_timeout(tmp_path):

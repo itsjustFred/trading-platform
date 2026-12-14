@@ -279,6 +279,8 @@ def test_in_process_reports_missing_sqlite_row_without_failing(monkeypatch, tmp_
     monkeypatch.setattr(bg, "merge_canonical_stats", lambda r: None)
 
     class FakeEngine:
+        default_signal_exit_fill = "next_open"
+
         def validate_config(self, config):
             return []
 
@@ -361,6 +363,8 @@ def test_in_process_uses_resolved_dates_for_daily_equity(monkeypatch, tmp_path):
     monkeypatch.setattr(bg, "attach_daily_equity", fake_attach)
 
     class FakeEngine:
+        default_signal_exit_fill = "next_open"
+
         def validate_config(self, config):
             return []
 
@@ -737,6 +741,7 @@ def test_grid_tasks_carry_keep_indicators(tmp_path, monkeypatch):
 def _write_frame(data_dir, source: str = "yfinance", *, periods: int = 5):
     """One AAPL/1d dataset under ``data_dir`` via the manifest store."""
     import pandas as pd
+
     from shared import ohlcv_store
 
     closes = [float(index + 1) for index in range(periods)]
@@ -1039,6 +1044,8 @@ def test_in_process_cell_stamps_its_identity(monkeypatch, tmp_path):
     monkeypatch.setattr(bg, "merge_canonical_stats", lambda result: None)
 
     class FakeEngine:
+        default_signal_exit_fill = "next_open"
+
         def validate_config(self, config):
             return []
 
@@ -1082,7 +1089,7 @@ def test_in_process_out_of_scope_engine_stamps_not_modeled_slippage(
     from shared.models import BacktestMeta, BacktestResult
 
     request, artifact, _parquet = _identity_fixture(tmp_path, stamp=False)
-    request = replace(request, engine="pynecore")
+    request = replace(request, engine="stub_engine")
     artifact.unlink()
     monkeypatch.setattr(bg, "require_generated_strategy_approval", lambda strategy: None)
     monkeypatch.setattr(bg, "detect_strategy_type", lambda path: bg.StrategyType.MARKET_DATA)
@@ -1094,6 +1101,8 @@ def test_in_process_out_of_scope_engine_stamps_not_modeled_slippage(
     monkeypatch.setattr(bg, "merge_canonical_stats", lambda result: None)
 
     class FakeEngine:
+        default_signal_exit_fill: str = "next_open"
+
         def validate_config(self, config):
             return []
 
@@ -1102,7 +1111,7 @@ def test_in_process_out_of_scope_engine_stamps_not_modeled_slippage(
                 meta=BacktestMeta(
                     id=bg.build_run_id(strategy, "AAPL", "1d"),
                     created_at="2024-01-06T00:00:00+00:00",
-                    engine="pynecore",
+                    engine="stub_engine",
                     strategies=["demo"],
                     backtest_start="2024-01-01",
                     backtest_end="2024-01-05",
@@ -1425,6 +1434,7 @@ def test_a_ruled_cell_applies_and_stamps_its_rules_on_every_route(
 
         class RuledEngine:
             name = "native"
+            default_signal_exit_fill = "next_open"
             supports_rules = True
             supported_rule_names = frozenset({"broker_volume", "loss_breaker"})
 
@@ -1457,7 +1467,7 @@ def test_grid_refuses_rules_its_engine_cannot_apply_before_running_cells(
     strategy.write_text("STRATEGY_META = {'name': 'trend_following'}\n", encoding="utf-8")
 
     class RuleFreeEngine:
-        name = "pynecore"
+        name = "rule_free_engine"
 
     def fail_if_cell_runs(**kwargs):
         raise AssertionError("grid cells must not run for a refused rule set")
@@ -1472,7 +1482,7 @@ def test_grid_refuses_rules_its_engine_cannot_apply_before_running_cells(
             timeframes=["1d"],
             start="2024-01-01",
             end="2024-01-31",
-            engine="pynecore",
+            engine="rule_free_engine",
             output_dir=tmp_path / "out",
             save_sqlite=False,
             rules=_GRID_RULES,

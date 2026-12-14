@@ -87,17 +87,18 @@ ATR ist `ta.atr` (Wilder/RMA mit SMA-Seed, `ta.tr(true)` mit `high-low` als Bar 
 
 ## Risk-Management
 - Stop-Distanz: Supertrend-Band am Entry-Bar (`stop_loss`)
-- Position Sizing: `risk_per_trade_pct`-basiert über den vectorbt-Adapter
+- Position Sizing: `risk_per_trade_pct`-basiert über die native Engine
 - Empfohlenes `--risk-pct`: `0.01`
 - Validierter Port-Lauf: `XAUUSD 1h`, `2023-01-01` bis `2023-04-01`
 
 ## Framework-Empfehlung
-**Für diese Repository-Portierung:** `vectorbt`
+**Für diese Repository-Portierung:** `native`
 
 Begründung:
 - im Projekt sofort lauffähig
 - saubere AST-parsbare Parametersignatur
 - kompatibel mit Optuna-/Frontend-Parameter-UI
 - liefert `indicators_dict` / `drawings` im aktuellen Adapter-Contract
+- `vectorbt` und LEAN wurden mit #318 entfernt; native ist die einzige Engine
 
-**Für eine vollständige 1:1-Parität der Pine-Quelle wäre perspektivisch `lean` besser geeignet**, weil die Originalstrategie stark zustandsbehaftete MTF-/Order-Management-Logik enthält.
+**Eine vollständige 1:1-Parität der Pine-Quelle ist mit der nativen Engine derzeit nicht erreichbar**, weil die Originalstrategie stark zustandsbehaftete MTF-/Order-Management-Logik enthält (u. a. Trailing, Partial Exits und die Session-/BOS-/HTF-Gates fehlen); die früher erwähnte `lean`-Alternative wurde ebenfalls mit #318 entfernt.

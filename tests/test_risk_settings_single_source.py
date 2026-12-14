@@ -649,11 +649,10 @@ def test_risk_engine_fallback_stop_rejects_unknown_action(action) -> None:
 
 def test_backtest_and_live_share_notional_constant() -> None:
     """Improvement-run N01 + semantics follow-up: ``DEFAULT_MAX_NOTIONAL_PER_TRADE``
-    is the single source for the paths whose unset cap is a fixed 1.0 —
-    live deployments (resolved by ``effective_max_notional_per_trade``)
-    and the frozen vectorbt/pynecore resolver. ``RiskConfig`` itself keeps
-    ``None`` for unset; the native engine and signal replay resolve unset
-    to the ``max_leverage`` bound instead (pinned in
+    is the single source for the path whose unset cap is a fixed 1.0 —
+    live deployments (resolved by ``effective_max_notional_per_trade``).
+    ``RiskConfig`` itself keeps ``None`` for unset; the native engine
+    resolves unset to the ``max_leverage`` bound instead (pinned in
     ``tests/test_notional_cap_default.py``)."""
     assert BACKTEST_MAX_NOTIONAL_PER_TRADE == DEFAULT_MAX_NOTIONAL_PER_TRADE
     assert DEFAULT_MAX_NOTIONAL_PER_TRADE == 1.0

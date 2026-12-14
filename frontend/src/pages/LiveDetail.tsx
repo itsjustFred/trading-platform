@@ -1,5 +1,5 @@
 import { memo, useEffect, useMemo, useRef, useState } from "react";
-import { Link, useNavigate, useParams } from "react-router-dom";
+import { Link, useParams } from "react-router-dom";
 import { ArrowLeft } from "lucide-react";
 import {
   AreaSeries,
@@ -19,7 +19,6 @@ import type {
   LiveBalanceRecord,
   LiveTradeSlippage,
 } from "../api/types";
-import { SignalReplayModal } from "../components/SignalReplayModal";
 import { TradeTable, type TradeTableRow } from "../components/TradeTable";
 import { describeError } from "../lib/errorMessage";
 import {
@@ -44,7 +43,6 @@ const LIVE_DETAIL_POLL_MS = 30000;
 
 export function LiveDetailPage() {
   const { accountId: rawAccountId } = useParams<{ accountId: string }>();
-  const navigate = useNavigate();
   const accountId = decodeURIComponent(rawAccountId ?? "");
 
   const [balances, setBalances] = useState<LiveBalanceRecord[]>([]);
@@ -64,8 +62,6 @@ export function LiveDetailPage() {
   });
   const [loading, setLoading] = useState(true);
   const [error, setError] = useState("");
-  const [replayModalOpen, setReplayModalOpen] = useState(false);
-
   useEffect(() => {
     if (!accountId) {
       setError("Missing account id");
@@ -203,12 +199,6 @@ export function LiveDetailPage() {
 
   return (
     <div style={{ padding: "24px" }}>
-      <SignalReplayModal
-        open={replayModalOpen}
-        onClose={() => setReplayModalOpen(false)}
-        defaultAccountId={accountId}
-        onStarted={() => navigate("/backtests")}
-      />
 
       <div
         style={{
@@ -245,24 +235,6 @@ export function LiveDetailPage() {
             >
                 <ArrowLeft size={16} />
               </Link>
-              <button
-                type="button"
-                onClick={() => setReplayModalOpen(true)}
-                style={{
-                  border: "1px solid rgba(168, 85, 247, 0.45)",
-                  background: "rgba(168, 85, 247, 0.16)",
-                  color: "#e9d5ff",
-                  height: "34px",
-                  borderRadius: "10px",
-                  cursor: "pointer",
-                  padding: "0 12px",
-                  fontSize: "0.8rem",
-                  fontWeight: 600,
-                }}
-                title="Replay Discord signals as backtest"
-              >
-                Backtest Signals
-              </button>
               <Link
                 to={"/live/" + encodeURIComponent(accountId) + "/viewer"}
                 style={{

@@ -215,6 +215,10 @@ class NativeAdapter(EngineAdapter):
     supported_rule_names: frozenset[str] = frozenset(
         {"broker_volume", "loss_breaker"}
     )
+    #: The engine's declared signal-exit fill for ``signal_exit_fill=None``
+    #: runs — the only default ``build_backtest_config`` resolves on its
+    #: own (#318 pre-mortem).
+    default_signal_exit_fill: str = contract.SIGNAL_EXIT_FILL_NEXT_OPEN
 
     @property
     def name(self) -> str:

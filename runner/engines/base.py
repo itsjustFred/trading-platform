@@ -1,8 +1,8 @@
 """
 Engine Adapter Interface — abstract base for all backtest engines.
 
-Every engine (native, LEAN, PyneCore, etc.) implements this interface
-so the Runner CLI can invoke any of them uniformly.
+Every engine implements this interface so the Runner CLI can invoke
+any of them uniformly. ``native`` is the only engine today (#318).
 """
 
 from __future__ import annotations
@@ -72,36 +72,6 @@ VALID_RESOLUTIONS = (
 )
 
 ProgressCallback = Callable[[float, str], None]
-
-#: Engines frozen by the engine-consolidation decision (#318,
-#: ``docs/adr/0002-native-single-strategy-engine.md``): bug fixes only, no new
-#: features, while phase M ports the still-needed behaviour into ``native``.
-#: ``lean`` covers the LEAN *run* path only — ``LeanAdapter.import_result``
-#: and the QC/LEAN importers stay supported as oracles.
-FROZEN_ENGINES: dict[str, str] = {
-    "pynecore": "scheduled for deletion in phase L of the #318 consolidation",
-    "lean": (
-        "the LEAN run path is frozen; LEAN becomes import-only "
-        "(LeanAdapter.import_result stays supported)"
-    ),
-}
-
-
-def warn_if_engine_frozen(name: str, *, stacklevel: int = 2) -> None:
-    """Emit a ``DeprecationWarning`` when ``name`` selects a frozen engine.
-
-    No-op for ``native`` and for names outside :data:`FROZEN_ENGINES`.
-    """
-    reason = FROZEN_ENGINES.get(str(name or "").strip().lower())
-    if reason is None:
-        return
-    warnings.warn(
-        f"Backtest engine {name!r} is frozen: {reason}. Bug fixes only, no "
-        "new features (issue #318; docs/adr/0002-native-single-strategy-engine.md).",
-        DeprecationWarning,
-        stacklevel=stacklevel,
-    )
-
 
 NATIVE_TRAILING_SL_PARAM = "use_trailing_sl"
 _TRAILING_SL_TRUE_STRINGS = frozenset({"1", "true", "yes", "on"})
@@ -235,8 +205,6 @@ class BacktestConfig(BaseModel):
     # Unset means "bounded by ``max_leverage``" on the native engine — the
     # maintainer-decided semantics (improvement-run N01 follow-up): every
     # strategy may take as much as it needs, even above 100% with leverage.
-    # The frozen vectorbt/pynecore adapters resolve unset to
-    # ``risk.config.DEFAULT_MAX_NOTIONAL_PER_TRADE`` (1.0) instead.
     max_position_exposure_pct: float | None = Field(None, gt=0.0)
     max_leverage: float | None = Field(None, gt=0.0)
     # Fixed-risk (``fixed_risk_amount``) sizing policy (#279). The fixed-risk
@@ -340,10 +308,10 @@ class BacktestConfig(BaseModel):
     @field_validator("signal_exit_fill")
     @classmethod
     def _validate_signal_exit_fill(cls, v: str) -> str:
-        # D4: the fill convention switch is load-bearing across all three
-        # bar engines — a typo ("clos", "OPEN ") silently fell through to
-        # close-fill everywhere (every reader tests `== "open"`). Normalize
-        # case/whitespace so "Close"/"OPEN" keep working, reject the rest.
+        # D4: the fill convention switch is load-bearing — a typo ("clos",
+        # "OPEN ") silently fell through to close-fill. Normalize
+        # case/whitespace so "Close" and "next_open" keep working; reject
+        # the rest.
         # Issue #153: the lookahead-prone "open" mode is removed; the shared
         # gate raises a migration message for it.
         return contract.normalize_signal_exit_fill(v)
@@ -440,11 +408,20 @@ class EngineAdapter(ABC):
     #: today, others later) must fail loudly on engines that do not apply it
     #: rather than pass the coarse ``supports_rules`` gate untouched.
     supported_rule_names: frozenset[str] = frozenset()
+    #: The signal-exit fill this adapter declares as its default for
+    #: ``signal_exit_fill=None`` runs (#318 pre-mortem). ``None`` declares no
+    #: default: ``runner/run_request.py::build_backtest_config`` then refuses
+    #: such a request instead of silently inheriting the native engine's
+    #: ``next_open`` — a new adapter must state its own fill semantics, not
+    #: inherit them. The declaration is read from the concrete class's own
+    #: ``__dict__``, so a subclass that does not re-declare is refused even
+    #: when its parent declares a value.
+    default_signal_exit_fill: str | None = None
 
     @property
     @abstractmethod
     def name(self) -> str:
-        """Short engine identifier, e.g. 'native', 'lean'."""
+        """Short engine identifier — ``"native"`` today."""
         ...
 
     @abstractmethod

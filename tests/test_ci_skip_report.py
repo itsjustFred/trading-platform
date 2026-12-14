@@ -408,7 +408,7 @@ def test_collect_skips_warns_on_missing_files(tmp_path: Path) -> None:
 def test_is_money_path_covers_live_runner_and_engine_tests() -> None:
     assert is_money_path("tests.live_runner.test_loss_breaker")
     assert is_money_path("tests.test_risk_engine.TestGrouping")
-    assert is_money_path("tests.test_pynecore_sizing_semantics")
+    assert is_money_path("tests.test_native_engine_everywhere")
     assert is_money_path("tests.test_live_daemon_sizing")
     # The shared broker fakes' contract tests drive the real adapters; a skip
     # there must fail CI, so the classification is pinned here — including
@@ -1128,7 +1128,7 @@ def test_main_fails_loudly_when_a_junit_input_is_missing(tmp_path: Path) -> None
 # math — engine(s), fees, slippage, and the backtest runners/optimizers that
 # MUST_NOT_SKIP_PATTERNS classifies. Both ``runner.x`` and ``from runner
 # import x`` forms are matched. Deliberately out of scope, matching the
-# MUST_NOT_SKIP_PATTERNS boundary: runner.stats/strategy_ir/converters/grid/
+# MUST_NOT_SKIP_PATTERNS boundary: runner.stats/strategy_ir/grid/
 # cli/agent_*/llm_* (reporting, codegen, plumbing), shared.* (data models —
 # the math lives in runner/risk), data_tools, validation.*, signal_bots,
 # scheduler.

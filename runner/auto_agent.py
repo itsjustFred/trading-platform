@@ -67,9 +67,6 @@ from runner.agent_response_parsing import (
     assemble_strategy_module as _assemble_strategy_module,
 )
 from runner.agent_response_parsing import (
-    extract_engine as _extract_engine,
-)
-from runner.agent_response_parsing import (
     extract_markdown_title,
 )
 from runner.agent_response_parsing import (
@@ -168,6 +165,13 @@ def run_auto_agent(
     if not source_code:
         raise ValueError("Strategy source code is required.")
 
+    # #318: the native engine is the only strategy engine; a request for a
+    # removed engine fails loudly instead of generating code nothing runs.
+    if requested_engine is not None and str(requested_engine).strip().lower() != "native":
+        raise ValueError(
+            f"Unsupported engine {requested_engine!r}: only 'native' exists (#318)."
+        )
+
     selected_provider = str(provider or DEFAULT_LLM_PROVIDER_NAME).strip().lower() or DEFAULT_LLM_PROVIDER_NAME
     if selected_provider not in SUPPORTED_LLM_PROVIDER_NAMES:
         raise ValueError(f"Unsupported provider: {selected_provider}")
@@ -222,7 +226,7 @@ def run_auto_agent(
     )
     markdown_doc = _normalize_markdown_doc(markdown_response, strategy_name=strategy_name)
     resolved_name = _resolve_strategy_name(markdown_doc, requested_name=strategy_name)
-    engine = _extract_engine(markdown_doc, requested_engine=requested_engine)
+    engine = "native"
     strategy_dir_check = STRATEGIES_DIR / resolved_name
     if strategy_dir_check.exists():
         raise ValueError(
