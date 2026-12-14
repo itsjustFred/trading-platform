@@ -361,6 +361,28 @@ def main(argv: list[str] | None = None) -> int:
         )
         return 2
 
+    if args.readiness_golden and not args.allow_self_reference:
+        # The golden feeds run_regression, which deserializes it itself —
+        # the self-framework gate above only covers --reference, so the
+        # golden needs the same check or a native artifact becomes its own
+        # regression oracle (#318 pre-mortem).
+        try:
+            golden_framework = ValidationReference.model_validate_json(
+                Path(args.readiness_golden).read_text(encoding="utf-8")
+            ).source_framework
+        except Exception:
+            golden_framework = None  # run_regression reports the bad golden
+        if golden_framework in _SELF_FRAMEWORKS:
+            logger.error(
+                "Readiness golden '%s' has source_framework %r — the "
+                "platform's own engine cannot be its own regression oracle "
+                "(#318). Pass --allow-self-reference to run a deliberate "
+                "self-comparison.",
+                args.readiness_golden,
+                golden_framework,
+            )
+            return 2
+
     # --- load platform ---------------------------------------------------
     try:
         platform = _load_validation_reference(

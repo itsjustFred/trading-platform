@@ -479,6 +479,12 @@ def test_valid_engines_is_native_only_and_registry_refuses_the_rest():
         with pytest.raises(ValueError, match=removed):
             get_engine(removed)
 
+    # #318 pre-mortem: the registry normalizes spelling itself, so a
+    # mixed-case name from an edge guard, a queued child or stored JSON
+    # resolves the same adapter instead of dying in the child.
+    assert get_engine("NATIVE").name == "native"
+    assert get_engine("  Native  ").name == "native"
+
 
 def test_grid_record_defaults_to_native_engine():
     """Stored grid metadata defaults to native, never the removed engine."""

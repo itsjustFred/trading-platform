@@ -18,10 +18,15 @@ from runner.engines.base import EngineAdapter
 
 
 def get_engine(name: str) -> EngineAdapter:
-    """Get an engine adapter by name."""
-    if name == "native":
+    """Get an engine adapter by name.
+
+    The spelling is normalized here so every caller — edge guards, queued
+    children, stored specs — resolves the same engine (#318 pre-mortem).
+    """
+    normalized = str(name or "").strip().lower()
+    if normalized == "native":
         from runner.engines.native_adapter import NativeAdapter
 
         return NativeAdapter()
     else:
-        raise ValueError(f"Unknown engine: {name}. Available: native")
+        raise ValueError(f"Unknown engine: {normalized}. Available: native")

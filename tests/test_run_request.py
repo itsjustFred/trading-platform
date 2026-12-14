@@ -100,6 +100,14 @@ def test_signal_exit_fill_defaults_to_next_open_and_explicit_wins():
     _, native_config = build_engine_run(_minimal_request())
     assert native_config.signal_exit_fill == "next_open"
 
+    # #318 pre-mortem: the declaration must live on NativeAdapter's OWN
+    # class body — ``build_backtest_config`` reads ``__dict__`` directly,
+    # so hoisting it to a mixin/base would silently break every native run.
+    from runner.engines.native_adapter import NativeAdapter
+
+    assert "default_signal_exit_fill" in NativeAdapter.__dict__
+    assert NativeAdapter.__dict__["default_signal_exit_fill"] == "next_open"
+
     _, explicit = build_engine_run(_minimal_request(signal_exit_fill="close"))
     assert explicit.signal_exit_fill == "close"
 

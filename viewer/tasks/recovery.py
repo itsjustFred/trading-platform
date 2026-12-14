@@ -587,11 +587,12 @@ def resume_interrupted_backtest_task(
         _helpers()._mark_task_manual_required(record, task_id, raw_config, str(exc))
         return
     _helpers().logger.info(
-        "Auto-restarting backtest task %s (%s %s %s)",
+        "Auto-restarting backtest task %s (%s %s %s engine=%s)",
         task_id,
         request_payload.strategy,
         ",".join(request_payload.symbols),
         request_payload.timeframe,
+        request_payload.engine,
     )
     try:
         restarted = _helpers()._run_backtest_sync(_backtests().run_backtest, request_payload)
