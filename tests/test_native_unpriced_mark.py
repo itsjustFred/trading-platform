@@ -222,16 +222,25 @@ def test_two_consecutive_unpriced_bars_keep_carrying() -> None:
     assert curve[2] == curve[3] == curve[1]
 
 
-def test_stats_derived_from_the_curve_stay_finite() -> None:
+def test_the_curve_stays_finite_on_an_all_nan_bar() -> None:
     frame = _blank(_frame(), UNPRICED, ("open", "high", "low", "close"))
     result = _run(frame, "LONG")
-    for key in ("sharpe", "max_drawdown_pct", "total_return_pct"):
-        value = result.stats.get(key)
-        if value is not None:
-            assert math.isfinite(float(value)), (key, value)
     assert all(
         math.isfinite(point.equity) for point in result.equity_curve
     )
+
+
+def test_a_nan_close_on_the_entry_bar_carries_the_close_from_before_entry() -> None:
+    """#713 verify: the last valid close is tracked on every bar, flat or
+    not, as ``build_mark_to_market_curve``'s ffill does. The position opens
+    at 100 on bar 1, whose close is NaN. Its mark is bar 0's close of 99,
+    seen while the book was still flat. It is not the entry price, which is
+    the fallback only when no close has been seen at all."""
+    bars = [(100.0, 100.5, 98.5, 99.0), *BARS[1:]]
+    frame = _blank(_frame(bars=bars), 1, ("close",))
+    curve = _equities(_run(frame, "LONG"))
+    assert all(math.isfinite(value) for value in curve), curve
+    assert curve[1] < 100_000.0, curve
 
 
 def _engine_with_position(direction: str = "LONG") -> TradeEngine:

@@ -802,7 +802,8 @@ so cross-engine stat comparisons must account for the different curve basis:
 - a NaN close is not an observation: the last valid close stays the mark.
   The engine's own per-bar equity point follows the same rule
   (`runner/engine_pkg/trading_engine.py::TradeEngine._mark_close`, #704): on an
-  unpriced bar (an all-NaN frame, a NaN close, either side of a bid/ask frame)
+  unpriced bar (an all-NaN frame, a NaN close, or a bid/ask frame whose bid
+  close is blank - an all-NaN ask side alone is still a normal observation)
   an open position keeps the last finite close as its mark, so the bar still
   gets an equity point, equal to the previous one when nothing else changed,
   and never a NaN. `TradeEngine._update_equity` (the curve point) and
