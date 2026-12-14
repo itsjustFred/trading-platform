@@ -556,6 +556,72 @@ def test_adapter_state_roundtrip(isolated_db_sandbox) -> None:
     assert database.get_live_adapter_state("acct-2", "wm") is None
 
 
+def test_adapter_state_update_reads_and_writes_in_one_transaction(
+    isolated_db_sandbox,
+) -> None:
+    """``update_live_adapter_state`` hands the stored value to ``update`` and
+    writes its result, so two writers merging their own keys keep each other's
+    (#692)."""
+    from live_runner.accounts_store import update_live_adapter_state
+
+    database, _, _ = isolated_db_sandbox
+    _db_core.init_db()
+
+    seen: list[object] = []
+
+    def _add(key: str):
+        def _update(current):
+            seen.append(current)
+            merged = dict((current or {}).get("restores") or {})
+            merged[key] = 1
+            return {"restores": merged}
+
+        return _update
+
+    assert update_live_adapter_state("acct-1", "k", _add("A")) == {"restores": {"A": 1}}
+    assert update_live_adapter_state("acct-1", "k", _add("B")) == {
+        "restores": {"A": 1, "B": 1}
+    }
+    assert seen == [None, {"restores": {"A": 1}}]
+    assert database.get_live_adapter_state("acct-1", "k") == {
+        "restores": {"A": 1, "B": 1}
+    }
+
+
+def test_adapter_state_update_serialises_two_concurrent_writers(
+    isolated_db_sandbox,
+) -> None:
+    """#692 review: ``BEGIN IMMEDIATE`` holds the write lock across the read,
+    so a second writer's ``update`` sees the first's committed value - two
+    concurrent merges keep both keys instead of last-writer-wins."""
+    import threading
+    import time
+
+    from live_runner.accounts_store import update_live_adapter_state
+
+    database, _, _ = isolated_db_sandbox
+    _db_core.init_db()
+    first_inside = threading.Event()
+
+    def _slow_add(current):
+        first_inside.set()
+        time.sleep(0.3)
+        return {"keys": sorted({*((current or {}).get("keys") or []), "A"})}
+
+    def _add_b(current):
+        return {"keys": sorted({*((current or {}).get("keys") or []), "B"})}
+
+    worker = threading.Thread(
+        target=update_live_adapter_state, args=("acct-1", "k", _slow_add)
+    )
+    worker.start()
+    assert first_inside.wait(5)
+    update_live_adapter_state("acct-1", "k", _add_b)
+    worker.join(10)
+
+    assert database.get_live_adapter_state("acct-1", "k") == {"keys": ["A", "B"]}
+
+
 def test_adapter_state_rejects_pipe_in_key_parts(isolated_db_sandbox) -> None:
     """``|`` is the row-id separator: a part containing it would alias rows.
 
