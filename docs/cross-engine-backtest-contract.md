@@ -188,7 +188,8 @@ Fill semantics:
   pending entry can fill MID-BAR, so the re-check only sees prices AFTER
   the entry trigger: with intrabar data the eligible sub-bars start at the
   triggering sub-bar's timestamp (recorded as `entry_fill["trigger_time"]`;
-  an open-side gap/better-than-level fill is stamped at the bar open);
+  an open-side gap/better-than-level fill is stamped at the bar open, except
+  on an expiry-clipped bar, where it is stamped at its triggering sub-bar);
   without intrabar data — or when no triggering sub-bar can be placed —
   the whole-bar check is the documented pessimistic fallback and the trade
   is counted in `result.stats["pending_entry_fill_bar_fallback"]`. MARKET
@@ -200,9 +201,18 @@ Fill semantics:
   and `runner/engine_pkg/trading_engine.py::TradeEngine._record_bar_excursion`),
   so prices printed before the entry do not count. The triggering sub-bar is
   counted in full, so the resolution is one intrabar bar: a trigger sub-bar's
-  own pre-trigger part cannot be separated out. Without intrabar data (or
-  when the window is unusable), and for open-side fills, the whole fill bar
-  stays in the excursion, as before.
+  own pre-trigger part cannot be separated out. A stop/limit level fill is
+  scoped even when it triggers on the bar's first sub-bar, so its excursion
+  and its SL/TP re-check use the same sub-bar extremes. An open-side fill
+  owns the whole bar and keeps the whole-bar excursion, unless expiry
+  clipping made it trigger on a later sub-bar, in which case it is scoped
+  from that sub-bar. Without intrabar data, or when the window is unusable,
+  the whole fill bar stays in the excursion, as before.
+  A scoped fill bar's excursion is recorded once, by the fill-bar check, at
+  the entry quantity and capped at any exit level reached on that bar. An
+  unscoped fill bar is additionally widened by the whole-bar pass at the
+  quantity still open after the bar's exits. The quantity basis of a fill
+  bar's MAE/MFE therefore depends on whether the fill was scoped.
 
 Lifecycle:
 

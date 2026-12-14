@@ -1786,6 +1786,41 @@ def test_stop_fill_bar_mae_ignores_the_pre_trigger_sub_bars() -> None:
     assert trade.mfe == pytest.approx(100.0)
 
 
+def test_first_sub_bar_level_fill_scopes_excursion_to_the_sub_bars() -> None:
+    """A stop that triggers on the bar's FIRST sub-bar is a level fill stamped
+    at the bar time. Its SL/TP re-check runs on the sub-bar extremes, so its
+    MAE/MFE must use the same basis rather than the parent bar's cells. Here
+    the parent bar's low cell (90) is below every sub-bar low (99)."""
+    bars = [
+        (100.0, 100.2, 99.8, 100.0),
+        (104.0, 106.0, 90.0, 105.5),
+        (105.5, 105.7, 105.3, 105.5),
+        (105.5, 105.7, 105.3, 105.5),
+    ]
+    intrabar = _m1_subbars(
+        "2024-01-01 01:00",
+        [
+            (104.0, 106.0, 99.0, 105.5),
+            (105.5, 106.0, 105.0, 105.8),
+            (105.8, 106.0, 105.2, 105.6),
+            (105.6, 105.9, 105.3, 105.5),
+        ],
+    )
+    result = _run(
+        _frame(bars),
+        {0: _entry_stop_fields(105.0, sl_price=95.0)},
+        modeling_resolution="15m",
+        intrabar=intrabar,
+    )
+
+    trade = result.trades[0]
+    assert trade.meta["entry_fill"]["price_side"] == "stop"
+    assert trade.entry_price == pytest.approx(105.0)
+    assert trade.meta["exit_reason"] == "end_of_data"
+    # (99 - 105) * 100 from the sub-bars, not (90 - 105) * 100 from the cell.
+    assert trade.mae == pytest.approx(-600.0)
+
+
 def test_limit_fill_bar_mfe_ignores_the_pre_trigger_sub_bars() -> None:
     """The first sub-bar spikes to 108 BEFORE the 100 buy-limit fills."""
     bars = [
