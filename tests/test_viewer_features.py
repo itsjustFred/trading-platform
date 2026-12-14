@@ -8276,13 +8276,8 @@ def test_agent_convert_endpoint_rejects_copilot_cli_provider(viewer_client):
 def test_agent_convert_endpoint_rejects_removed_engine(viewer_client):
     """#318: a removed engine is refused at the edge with a 400, not queued
     as a 202 task that can only fail in the background."""
-    resp = viewer_client.post(
-        "/api/agent/convert",
-        json={
-            "code": "//@version=5\nstrategy('x')",
-            "engine": "pynecore",
-        },
-    )
+    body = {"code": "//@version=5\nstrategy('x')", "engine": "pynecore"}
+    resp = viewer_client.post("/api/agent/convert", json=body)
 
     assert resp.status_code == 400
     assert "native" in str(resp.json().get("detail"))
