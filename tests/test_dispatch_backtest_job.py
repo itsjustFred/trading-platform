@@ -8,10 +8,12 @@ dispatched by someone else in the same window.
 
 from __future__ import annotations
 
+import io
 import json
 import subprocess
 from pathlib import Path
 
+import pandas as pd
 import pytest
 import yaml
 
@@ -38,12 +40,35 @@ def _job_json_payload() -> str:
     return job.model_dump_json(by_alias=True)
 
 
+def _summary_entry(directory: str) -> dict:
+    """A ``jobs[]`` entry consistent with ``_job_json_payload`` and the
+    zero-row ``trades.parquet`` / empty ``stats.json`` the fixtures write."""
+    return {
+        "directory": directory,
+        "strategy": "gold_momentum",
+        "symbol": "EURUSD",
+        "timeframe": "1h",
+        "stats": {},
+        "trade_count": 0,
+    }
+
+
+def _empty_trades_parquet() -> bytes:
+    buffer = io.BytesIO()
+    pd.DataFrame({"entry_time": []}).to_parquet(buffer)
+    return buffer.getvalue()
+
+
+#: A real zero-row parquet file: the dispatch download reads its row count.
+_EMPTY_TRADES_PARQUET = _empty_trades_parquet()
+
+
 def _summary(*directories: str, status: str = "completed") -> str:
     """A ``summary.json`` payload in the shape ``run_jobs`` writes."""
     return json.dumps(
         {
             "run_status": status,
-            "jobs": [{"directory": name} for name in directories],
+            "jobs": [_summary_entry(name) for name in directories],
         }
     ) + "\n"
 
@@ -53,7 +78,7 @@ _ARTIFACT_DIR = "gold_momentum__EURUSD__H1__abcdef"
 _ARTIFACT_FILES = {
     "summary.json": _summary(_ARTIFACT_DIR),
     f"{_ARTIFACT_DIR}/stats.json": "{}\n",
-    f"{_ARTIFACT_DIR}/trades.parquet": "PAR1",
+    f"{_ARTIFACT_DIR}/trades.parquet": _EMPTY_TRADES_PARQUET,
     f"{_ARTIFACT_DIR}/result.json": "{}\n",
     f"{_ARTIFACT_DIR}/job.json": _job_json_payload(),
 }
@@ -145,7 +170,10 @@ class FakeGh:
             for rel, content in self.artifact_files.items():
                 target = out / rel
                 target.parent.mkdir(parents=True, exist_ok=True)
-                target.write_text(content, encoding="utf-8")
+                if isinstance(content, bytes):
+                    target.write_bytes(content)
+                else:
+                    target.write_text(content, encoding="utf-8")
             return ""
         raise AssertionError(f"unexpected gh call: {args}")
 
@@ -220,7 +248,7 @@ def test_dispatch_sends_spec_contents_and_downloads(tmp_path, fake_gh, capsys) -
     assert (out / "summary.json").is_file()
     job_dir = out / "gold_momentum__EURUSD__H1__abcdef"
     assert (job_dir / "stats.json").is_file()
-    assert (job_dir / "trades.parquet").read_text() == "PAR1"
+    assert (job_dir / "trades.parquet").read_bytes() == _EMPTY_TRADES_PARQUET
     assert "results downloaded" in capsys.readouterr().out
 
 
@@ -489,7 +517,7 @@ def test_downloaded_job_json_must_match_dispatched_spec(tmp_path, fake_gh, capsy
             "other_strategy__EURUSD__H1__abcdef/job.json": foreign_job_json,
             "other_strategy__EURUSD__H1__abcdef/result.json": "{}\n",
             "other_strategy__EURUSD__H1__abcdef/stats.json": "{}\n",
-            "other_strategy__EURUSD__H1__abcdef/trades.parquet": "PAR1",
+            "other_strategy__EURUSD__H1__abcdef/trades.parquet": _EMPTY_TRADES_PARQUET,
         }
     )
     out = tmp_path / "out"
@@ -520,7 +548,7 @@ def test_failed_run_rejects_mismatched_jobs(tmp_path, fake_gh, capsys) -> None:
             "other_strategy__EURUSD__H1__abcdef/job.json": foreign_job_json,
             "other_strategy__EURUSD__H1__abcdef/result.json": "{}\n",
             "other_strategy__EURUSD__H1__abcdef/stats.json": "{}\n",
-            "other_strategy__EURUSD__H1__abcdef/trades.parquet": "PAR1",
+            "other_strategy__EURUSD__H1__abcdef/trades.parquet": _EMPTY_TRADES_PARQUET,
         },
     )
     rc = dj.main(["--spec", _spec_json(), "--out", str(tmp_path / "out")])
@@ -553,7 +581,7 @@ def test_result_dir_with_only_trades_is_refused(tmp_path, fake_gh, capsys) -> No
     fake_gh(
         artifact_files={
             "summary.json": '{"run_status": "failed"}\n',
-            "gold_momentum__EURUSD__H1__abcdef/trades.parquet": "PAR1",
+            "gold_momentum__EURUSD__H1__abcdef/trades.parquet": _EMPTY_TRADES_PARQUET,
         }
     )
     out = tmp_path / "out"
@@ -612,7 +640,7 @@ def test_missing_job_dir_is_refused(tmp_path, fake_gh, capsys) -> None:
             f"{dir_a}/job.json": jobs[0].model_dump_json(by_alias=True),
             f"{dir_a}/result.json": "{}",
             f"{dir_a}/stats.json": "{}",
-            f"{dir_a}/trades.parquet": "PAR1",
+            f"{dir_a}/trades.parquet": _EMPTY_TRADES_PARQUET,
             # dir_b never arrived.
         }
     )
@@ -634,7 +662,7 @@ def _subset_artifact(status: str) -> tuple[dict, dict[str, str]]:
         "job__a/job.json": jobs[0].model_dump_json(by_alias=True),
         "job__a/result.json": "{}",
         "job__a/stats.json": "{}",
-        "job__a/trades.parquet": "PAR1",
+        "job__a/trades.parquet": _EMPTY_TRADES_PARQUET,
     }
     return spec, files
 
@@ -680,7 +708,7 @@ def test_unexpected_dir_not_in_summary_is_refused(tmp_path, fake_gh, capsys) -> 
             f"{_ARTIFACT_DIR}/job.json": _job_json_payload(),
             f"{_ARTIFACT_DIR}/result.json": "{}",
             f"{_ARTIFACT_DIR}/stats.json": "{}",
-            f"{_ARTIFACT_DIR}/trades.parquet": "PAR1",
+            f"{_ARTIFACT_DIR}/trades.parquet": _EMPTY_TRADES_PARQUET,
         }
     )
     out = tmp_path / "out"
@@ -720,7 +748,7 @@ def test_summary_without_jobs_list_is_refused(tmp_path, fake_gh, capsys) -> None
             f"{_ARTIFACT_DIR}/job.json": _job_json_payload(),
             f"{_ARTIFACT_DIR}/result.json": "{}",
             f"{_ARTIFACT_DIR}/stats.json": "{}",
-            f"{_ARTIFACT_DIR}/trades.parquet": "PAR1",
+            f"{_ARTIFACT_DIR}/trades.parquet": _EMPTY_TRADES_PARQUET,
         }
     )
     out = tmp_path / "out"
@@ -745,7 +773,7 @@ def test_summary_malformed_jobs_entry_is_refused(tmp_path, fake_gh, capsys) -> N
             f"{_ARTIFACT_DIR}/job.json": _job_json_payload(),
             f"{_ARTIFACT_DIR}/result.json": "{}",
             f"{_ARTIFACT_DIR}/stats.json": "{}",
-            f"{_ARTIFACT_DIR}/trades.parquet": "PAR1",
+            f"{_ARTIFACT_DIR}/trades.parquet": _EMPTY_TRADES_PARQUET,
         }
     )
     out = tmp_path / "out"
@@ -767,7 +795,7 @@ def test_job_json_formatting_is_accepted(tmp_path, fake_gh) -> None:
             f"{_ARTIFACT_DIR}/job.json": reformatted,
             f"{_ARTIFACT_DIR}/result.json": "{}",
             f"{_ARTIFACT_DIR}/stats.json": "{}",
-            f"{_ARTIFACT_DIR}/trades.parquet": "PAR1",
+            f"{_ARTIFACT_DIR}/trades.parquet": _EMPTY_TRADES_PARQUET,
         }
     )
     out = tmp_path / "out"
@@ -824,7 +852,7 @@ def test_artifact_with_top_level_dir_still_resolves(tmp_path, fake_gh) -> None:
         artifact_files={
             "backtest-results/summary.json": _summary("job"),
             "backtest-results/job/stats.json": "{}",
-            "backtest-results/job/trades.parquet": "PAR1",
+            "backtest-results/job/trades.parquet": _EMPTY_TRADES_PARQUET,
             "backtest-results/job/result.json": "{}",
             "backtest-results/job/job.json": _job_json_payload(),
         }
@@ -934,7 +962,7 @@ def test_unknown_run_status_over_a_complete_tree_is_refused(
     # none) is a vocabulary the dispatcher does not know, so it must not be
     # read as success even when every expanded job directory is present.
     files = dict(_ARTIFACT_FILES)
-    payload: dict = {"jobs": [{"directory": _ARTIFACT_DIR}]}
+    payload: dict = {"jobs": [_summary_entry(_ARTIFACT_DIR)]}
     if status is not None:
         payload["run_status"] = status
     files["summary.json"] = json.dumps(payload) + "\n"
