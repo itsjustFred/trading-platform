@@ -2655,7 +2655,7 @@ class CTraderLiveAdapter(BaseLiveAdapter, CTraderBrokerCloseScan):
             self._in_flight_request_deferreds.discard(deferred)
             errback = getattr(deferred, "errback", None)
             if callable(errback):
-                with contextlib.suppress(Exception):
+                with contextlib.suppress(Exception):  # except-kind: loop-survival - teardown
                     errback(
                         CTraderConnectionLostError(
                             "cTrader connection lost before the response arrived"
