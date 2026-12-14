@@ -57,6 +57,8 @@ def test_run_strategy_grid_persists_to_sqlite(monkeypatch, tmp_path, isolated_db
         }
 
     class FakeEngine:
+        default_signal_exit_fill = "next_open"
+
         def run(self, config, strategy_path, progress_callback=None):
             return FakeResult()
 
@@ -248,6 +250,7 @@ def test_run_strategy_grid_passes_strategy_path_and_reports_errors(monkeypatch, 
 
     class CapturingEngine:
         name = "fake"
+        default_signal_exit_fill = "next_open"
 
         def __init__(self):
             self.calls = []
@@ -324,6 +327,7 @@ def test_trading_run_without_trade_count_reports_presence_not_zero(monkeypatch, 
 
     class TradingEngineNoCount:
         name = "fake"
+        default_signal_exit_fill = "next_open"
 
         def run(self, config, strategy_path, progress_callback=None):
             return BacktestResult(
@@ -400,6 +404,7 @@ def test_all_error_grid_is_not_persisted(monkeypatch, tmp_path) -> None:
 
     class FailingEngine:
         name = "fake"
+        default_signal_exit_fill = "next_open"
 
         def run(self, config, strategy_path, progress_callback=None):
             raise RuntimeError("engine blew up")
