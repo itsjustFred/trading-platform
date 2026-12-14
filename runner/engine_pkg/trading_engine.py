@@ -321,6 +321,9 @@ class TradeEngine:
         self.pending_orders: list[Order] = []
         self.closed_trades: list[Trade] = []
         self.equity_curve: list[EquityPoint] = []
+        # The last finite close the engine has seen: the mark an open
+        # position keeps on an unpriced bar (``_mark_close``).
+        self._last_valid_close: float | None = None
         self.drawings: list[dict[str, Any]] = []
         self._indicator_series: list[IndicatorSeries] = []
         self._execution_model = ExecutionModelSettings.from_config(config)
@@ -3191,6 +3194,17 @@ class TradeEngine:
         if qty <= 0:
             return
 
+        # #647: every exit leg passes here, so this is where an unpriced exit
+        # bar (e.g. a parked signal exit landing on an all-NaN OHLC row) is
+        # refused. A NaN fill would book pnl=NaN and poison realized P&L and
+        # every later equity point. Mirrors the entry fill's fail-closed check.
+        if not math.isfinite(float(price)) or float(price) <= 0:
+            raise ValueError(
+                f"Cannot exit {position.symbol} {position.direction} "
+                f"({reason}) at {time_iso}: fill price {price!r} is not "
+                "finite and > 0 (unpriced bar)."
+            )
+
         # #130: exit fills slip adversely (a LONG exit sells, a SHORT exit
         # buys) at the single choke point every exit leg passes through.
         price = self._slip(
@@ -3387,13 +3401,24 @@ class TradeEngine:
                 # A-H4/A-L5: a SHORT exit buys the ask, so reachability is
                 # judged on the ask range when ask-side data is enabled —
                 # the same side _check_stops and _update_equity use.
-                bar_high = row.get("high")
-                bar_low = row.get("low")
-                if position.direction != "LONG":
-                    if ask_high is not None:
-                        bar_high = ask_high
-                    if ask_low is not None:
-                        bar_low = ask_low
+                # The bid cells go through ``bar_price`` like every other
+                # high/low read of the bar (#682): a boolean/inf/unparseable
+                # cell refuses instead of classifying the level against a
+                # fabricated range, NaN stays "unpriced" and fails closed to
+                # ``unreachable`` in ``exit_level_disposition``. Read only the
+                # side the exit trades on, so a SHORT whose ask range is
+                # stated never touches the bid cell.
+                short_side = position.direction != "LONG"
+                bar_high = (
+                    ask_high
+                    if short_side and ask_high is not None
+                    else bar_price(row, "high")
+                )
+                bar_low = (
+                    ask_low
+                    if short_side and ask_low is not None
+                    else bar_price(row, "low")
+                )
                 disposition = exit_level_disposition(
                     direction=position.direction,
                     level=position_level,
@@ -4175,7 +4200,25 @@ class TradeEngine:
 
         self.positions = remaining_positions
 
-    def _unrealized_pnl(self, close_price: float) -> float:
+    def _mark_close(self, row: pd.Series) -> float | None:
+        """The close the open positions are marked at on ``row``.
+
+        A NaN close is not an observation (cross-engine contract §4b, the
+        same rule ``runner/engines/mtm_equity.py::build_mark_to_market_curve``
+        applies): the last valid close stays the mark, so an unpriced bar
+        (the missing-bar convention, see ``bar_price``) carries the previous
+        mark instead of recording a NaN equity point that would poison
+        Sharpe, drawdown and the daily curve. ``None`` means no close has
+        been seen yet; ``_unrealized_pnl`` then marks at entry (zero), as the
+        reporting curve does. Both mark readers go through here so the curve
+        and the breaker's pre-entry mark can never disagree (#704).
+        """
+        close = bar_price(row, "close")
+        if math.isfinite(close):
+            self._last_valid_close = close
+        return self._last_valid_close
+
+    def _unrealized_pnl(self, close_price: float | None) -> float:
         """Unrealized P&L of the open positions marked at ``close_price``.
 
         ONE basis for both the equity curve (``_update_equity``) and the
@@ -4183,8 +4226,12 @@ class TradeEngine:
         gates entries on the equity the curve reports, so a position-type
         or sign change that lands on one side only would refuse or clear
         an entry the curve contradicts — the shared helper is the seam
-        that keeps them the same.
+        that keeps them the same. ``close_price`` comes from
+        ``_mark_close`` and is never NaN; ``None`` (no valid close yet)
+        marks every position at its entry price.
         """
+        if close_price is None:
+            return 0.0
         total = 0.0
         for position in self.positions:
             if position.direction == "LONG":
@@ -4198,7 +4245,7 @@ class TradeEngine:
         return total
 
     def _update_equity(self, row: pd.Series, i: int) -> None:
-        close_price = bar_price(row, "close")
+        close_price = self._mark_close(row)
 
         for position in self.positions:
             if position.direction == "LONG":
@@ -4245,7 +4292,7 @@ class TradeEngine:
         return (
             self.config.initial_capital
             + self._realized_pnl
-            + self._unrealized_pnl(bar_price(row, "close"))
+            + self._unrealized_pnl(self._mark_close(row))
         )
 
     def _observe_loss_breaker_mark(self, row: pd.Series, i: int) -> None:

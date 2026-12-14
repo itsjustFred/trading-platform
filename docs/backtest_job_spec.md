@@ -155,10 +155,8 @@ Rules that are enforced at load (`JobSpec` validation, `extra="forbid"`):
 `rules` is an optional mapping on the spec — and on `EngineRunRequest` /
 `BacktestConfig` — that switches on maintainer-decided run rules without
 changing the engine's defaults — the shape #431 chose for live-parity and
-later prop-firm rules. Today only the job-spec entry points
-(`run_job`/`run_jobs`) forward it; the optimizer, walk-forward, grid,
-matrix, grid_tester and `runner.cli` builders do not yet — that wiring is
-follow-up work on #431. The model
+later prop-firm rules. Every backtest entry point that builds an engine
+config carries it (see "Rule sets per entry point" below). The model
 is `runner/engines/rules.py::BacktestRuleSet`; unknown rule names and
 unknown keys are rejected at load, same as every other spec field.
 
@@ -421,6 +419,55 @@ exactly as before this field existed — no grid floor, no minimum raise
 beyond the strategy's `min_lot`, no refusals, and no loss-breaker
 observation at all (results stay byte-identical, stats keys included).
 
+### Rule sets per entry point (#431)
+
+All of them build the engine config through
+`runner/run_request.py::build_backtest_config`, which refuses a configured
+rule the engine cannot apply
+(`runner/run_request.py::check_engine_applies_rules`). The CLI flag takes
+the same mapping as JSON, e.g. `--rules '{"broker_volume": {"mode":
+"refuse"}}'` (`runner/engines/rules.py::parse_rules_arg`). An empty
+section (`{}`) is the rule-free run (`runner/engines/rules.py::normalize_rule_set`).
+
+| entry point | how `rules` gets in |
+| --- | --- |
+| `run_job` / `run_jobs` / `python -m runner.job run` | the spec's `rules` section |
+| `python -m runner.cli run` | `--rules JSON` → `EngineRunRequest.rules` |
+| grid: `runner/backtest_grid.py::run_backtest_grid`, `python -m runner.cli grid`, `python -m runner.backtest_grid` | `rules=` / `--rules JSON`, applied on all three cell routes: the job-spec route (`runner/job_grid.py::probe_cell_job_spec` puts it on the cell spec), the legacy direct route, and `--subprocess` (forwarded to the `runner.cli run` child as the canonical JSON, `runner/engines/rules.py::canonical_rule_set`) |
+| matrix: `runner/backtest_matrix.py::run_backtest_matrix`, `python -m runner.cli matrix`, `python -m runner.backtest_matrix` | `rules=` / `--rules JSON`, handed to every strategy's grid |
+| walk-forward: `runner/walkforward.py::run_walkforward`, `python -m runner.cli walkforward` | `rules=` / `--rules JSON`, applied to every IS and OOS fold through `runner/job_trials.py::route_window_config` |
+| viewer: `POST /api/backtests/run` (`viewer/routers/backtests.py::run_backtest`) | the request's `rules` field, validated as `runner/engines/rules.py::BacktestRuleSet` (422 on an unknown rule or field), then the spec's `rules` section on the `runner.job_viewer` route (`runner/job_viewer.py::ViewerJobSpecRequest`) or `--rules JSON` on the legacy `runner.cli run` route; kept in the task's recovery spec. The Create Backtest form sets it in its collapsed "Additional settings" section (`frontend/src/lib/backtestRules.ts::buildBacktestRules`; a rule left switched off is not sent, so an untouched section sends no rules) |
+| optimizer (`runner/optimizer.py`) | taken from the base backtest's `meta.data["rules_config"]` and applied to every trial, validation and holdout window (#595) |
+
+Refused, not ignored:
+
+- an engine that cannot apply a configured rule. The grid, matrix and
+  walk-forward runners check this for every engine **before any cell or
+  fold runs**, so a ruled request never produces rule-free rows.
+- portfolio walk-forward (`run_walkforward(backtest_ids=...)`). It
+  re-weights stored backtests and runs no engine, so it refuses a rule set.
+  Apply the rules to the underlying backtests instead.
+
+Not wired, because there is no knob that could carry a rule set: the quick
+single-strategy grids (`runner/grid_tester.py::run_strategy_grid`,
+`runner/backtest_matrix.py::run_strategy_grid`) take no strategy
+parameters at all, and the viewer's `BacktestRunRequest`
+(`POST /api/backtests/run`) has no `rules` field yet. Adding one is a
+public API change (OpenAPI snapshot, frontend form, task recovery) and is
+still open on #431.
+
+**Grid `--resume` and rules.** A ruled grid cell's identity
+(`runner/grid_identity.py::cell_identity`) carries the canonical rule set in
+its config half, so a ruled and a rule-free run of the same cell never share
+a fingerprint. `--resume` recomputes instead of reusing a result computed
+under different rules (or none). Equivalent spellings (`{"broker_volume":
+{}}` and `{"broker_volume": {"mode": "refuse"}}`) canonicalise to the same
+identity. A rule-free cell has no `rules` key in its identity, so its
+fingerprint is byte-identical to the one written before #431, and existing
+artifacts keep matching. A ruled grid/matrix summary and a ruled
+walk-forward report's `config` also record the canonical `rules`; a
+rule-free one has no such key.
+
 ## Optimizer and walk-forward windows (#556)
 
 The optimizer (`runner/optimizer.py`: train trials, validation runs, the
@@ -460,18 +507,21 @@ supplied from outside, so it documents the run rather than gating it.
 block (`{"job_spec": n, "legacy": m, "fallback_reasons": {reason: count}}`,
 on the optimizer result and the walk-forward report) and logged once per
 reason at WARNING; a fallback caused by a routing or builder bug logs at
-ERROR with its traceback every time it happens. Reasons (`runner/job_trials.py`):
+ERROR with its traceback every time it happens. A window whose legacy build
+the builder then refuses is counted before the refusal propagates to the
+caller with its `__cause__` intact, and both the routing error that sent it
+there and the builder's refusal are logged. Reasons (`runner/job_trials.py`):
 
 | reason | when |
 | --- | --- |
 | `routing_disabled` | `ROUTING_ENABLED` is off (differential tests, escape hatch) |
 | `engine_not_expressible` | anything but the native adapter |
 | `symbols_not_single` | a multi-symbol window (a spec expands to one-symbol jobs; the shared-account `symbols_mode: together` form is #608) |
-| `engine_knob_not_in_spec` | `allow_fallback_stop` off, `reject_missing_stop`, `require_explicit_column_roles`, `fixed_risk_*`, or a `data_source` the spec has no field for |
+| `engine_knob_not_in_spec` | a knob the spec cannot express: a caller-chosen `data_source` (the spec pins the source itself) or a `signal_exit_fill` outside the spec's two values. `allow_fallback_stop`, `reject_missing_stop`, `require_explicit_column_roles` and `fixed_risk_*` are carried in the window spec payload (`runner/job_trials.py::_route`), not gated |
 | `strategy_unresolvable` | the strategy file is not a registered strategy under `strategies/` (or its slug resolves to another file) |
-| `data_shape` | no dataset, datasets under several sources, the pinned source selecting a different file than the unfiltered lookup (base or intrabar timeframe), or a single-price frame (`fills: bid_ask` cannot be honoured) |
+| `data_shape` | a timeframe outside the store's `STORE_TIMEFRAMES`, no dataset, datasets under several sources, the pinned source selecting a different file than the unfiltered lookup (base or intrabar timeframe), or a single-price frame (`fills: bid_ask` cannot be honoured) |
 | `store_fault` | a store/manifest/frame read raised (`OSError`/`ValueError`); the legacy path reports its own error. Any other exception type is a routing bug: still marked, but logged at ERROR with its traceback |
-| `spec_invalid` | the assembled spec failed validation (e.g. a naive or non-UTC window bound). A valid spec the shared builder then refuses is a builder bug: logged at ERROR with its traceback |
+| `spec_invalid` | the assembled spec failed validation (e.g. a naive or non-UTC window bound, a `modeling_resolution` the spec refuses). A valid spec the shared builder then refuses, or an engine-config build the spec's own request fails, is a routing bug: the window keeps the legacy build and the error is logged at ERROR with its traceback |
 | `request_not_canonical` | the spec cannot reproduce the request's own spelling of a carried field (`eurusd` symbol, a `...Z` window bound, a `strategy_name` that is not the registry slug), or drops one — `runner/job_trials.py::_not_echoed` compares every `EngineRunRequest` field the spec carries, so the routed config can never differ from the legacy one by spelling or by a dropped field |
 
 `tests/test_job_spec_window_routing.py::test_every_engine_run_request_field_is_carried_or_falls_back`
@@ -633,10 +683,14 @@ now chosen per request:
 - Everything else keeps `python -m runner.cli run`. The gate declines
   *closed*: multi-symbol requests (a spec expands symbols into separate
   single-capital jobs — not the shared-capital run requested), non-native
-  engines, empty/auto-detected dates, a non-empty `data_source` (the `run`
-  subcommand has no such flag), single-price feeds (`fills: bid_ask` is
-  enforced, never degraded), non-registry strategy paths, signal
-  processors, and any value `JobSpec` validation rejects.
+  engines, empty/auto-detected dates, a range the spec range refuses (naive
+  or non-UTC datetimes, compact dates; `YYYY-MM-DD` dates and UTC datetimes
+  are accepted, #650), single-price feeds (`fills: bid_ask` is enforced,
+  never degraded), non-registry strategy paths, signal processors, and any
+  value `JobSpec` validation rejects. A non-empty `data_source` never
+  reaches the gate: `POST /api/backtests/run` refuses it with a 400 (the
+  `run` subcommand has no such flag), in
+  `viewer/routers/backtests.py::run_backtest`.
 - Costs (#635): `BacktestRunRequest` carries optional `fees`, `slippage`,
   `slippage_bps` and `slippage_default_bps` — the spec's own cost fields
   with the same names, shapes and units (`fees` is `"zero"` or
@@ -726,34 +780,67 @@ dropped by default until reviewed. Exactly what ships:
 
 **Runner selection** follows the maintainer decision on #556: hosted
 runners for now, self-hosted later. The job runs on
-`${{ vars.BACKTEST_RUNNER || 'ubuntu-latest' }}` — to move to a
-self-hosted runner, set the repository variable `BACKTEST_RUNNER`
-(Settings → Secrets and variables → Actions → Variables) to the runner
-label; no workflow edit needed. `ubuntu-latest` stays the default until
-then.
+`${{ inputs.runner || vars.BACKTEST_RUNNER || 'ubuntu-latest' }}` — the
+`runner` workflow_dispatch input (same shape as `backtest-platform.yml`)
+overrides everything for a single dispatch, the repository variable
+`BACKTEST_RUNNER`
+(Settings → Secrets and variables → Actions → Variables) moves every run
+to a self-hosted runner with no workflow edit, and `ubuntu-latest` stays
+the default until then. `scripts/dispatch_backtest_job.py --runner
+<label>` sends the input through `gh workflow run`; the value is
+validated as a runner label before dispatch (`scripts/dispatch_backtest_job.py::_RUNNER_LABEL_RE`:
+1–128 characters, letters, digits, `.`, `_` or `-`; a rejected value is
+never echoed) and the input is omitted entirely when the flag is unset.
+The resolved label is part of the run's `run-name`
+(`backtest-job [<correlation id>] on <label>`), so every run shows which
+runner it used. A label no runner carries leaves the run queued until
+GitHub cancels it; the script keeps watching until then.
 
 **Dispatching from a checkout** — `scripts/dispatch_backtest_job.py`
 validates the spec locally first (a spec that would fail on the runner
 fails here for free), then runs `gh workflow run` with a random
-`correlation_id`, waits for the run whose `run-name` carries that id —
-never "the newest unseen run", so a concurrent dispatch of the same
-workflow cannot be mistaken for ours — watches it and downloads the
+`correlation_id`, waits for the run whose `run-name` carries that id as
+its bracketed `[<id>]` field — never "the newest unseen run", so a
+concurrent dispatch of the same workflow cannot be mistaken for ours, and
+never a bare substring of the title, which also holds the runner label —
+watches it and downloads the
 artifact into the same layout `run_job` writes locally
 (`<DATA_DIR>/backtest_jobs/<spec-name>` by default — inline specs get an
 `inline-spec-<hash>` name so different specs never share a directory — or
 `--out DIR`). `--out` must be empty or absent: a non-empty directory is
 refused before anything is dispatched, so stale job directories can never
 merge with a fresh download. A
-failed run still uploads its partial tree (the upload is gated on the
-sanitize step succeeding), so the script
-downloads it, prints the `failed_jobs` summary and exits non-zero; every
-downloaded `job.json` is verified against the dispatched spec inside the
-download temp dir — before anything is copied into `--out` — and a
-mismatch fails loudly leaving the destination untouched.
+failed run still uploads the jobs that finished before the failure (the
+upload is gated on the sanitize step succeeding), so the script downloads
+them, prints the `failed_jobs` summary and exits non-zero (also when the
+run itself concluded success but `summary.json` reports `run_status: failed`); a job directory
+the run was still writing when it died fails verification, and then
+nothing is kept. A `run_status` other than `completed` or `failed` (or
+none) is refused. Unless `summary.json` reports `run_status: failed`, the
+artifact must hold every job the dispatched spec expands to (a run at
+`--ref` that expands or deduplicates the spec differently is refused). The
+artifact is an allowlist — `summary.json` at the root and the four
+`run_job` output names one level down, nothing else — and every result
+directory must carry all four outputs (with `result.json` a JSON object), match the `summary.json` jobs
+index exactly (a truncated upload that dropped a whole directory is
+refused), and have its `job.json` verified against the dispatched spec.
+Each directory is then cross-checked against its own `summary.json` entry
+(`scripts/dispatch_backtest_job.py::_verify_job_contents`): the entry's
+`strategy`/`symbol`/`timeframe` must equal the directory's `job.json`, its
+`stats` must equal `stats.json` (compared as canonical JSON, so identical
+`NaN`s match) and its `trade_count` must equal the row count of the fully read
+`trades.parquet`; a missing, mistyped or differing field — or a directory
+listed twice — is refused, naming the directory and the field. Whole-dict
+equality on `stats` is sound because the sanitizer filters both copies
+through the same `_sanitize_stats` (keyed on the same timeframe once the
+identity check has passed), so no key subset is needed. All of this runs
+inside the download temp dir — before anything is copied into
+`--out` — and a mismatch fails loudly leaving the destination untouched.
 
 ```bash
 python -m scripts.dispatch_backtest_job --spec specs/my_job.yaml
 python -m scripts.dispatch_backtest_job --spec '{"version": 1, ...}' --ref my-branch
+python -m scripts.dispatch_backtest_job --spec specs/my_job.yaml --runner self-hosted-linux
 ```
 
 A `--spec` file is read and dispatched *inline*, so it does not need to be

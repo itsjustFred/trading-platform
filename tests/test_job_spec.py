@@ -635,6 +635,22 @@ def test_run_job_mt5_raises_not_implemented(store, tmp_path):
 # ─── End-to-end ──────────────────────────────────────────────────────────────
 
 
+def test_run_job_writes_exactly_the_dispatchers_expected_outputs(store, tmp_path):
+    """The dispatcher's artifact check expects exactly the files ``run_job`` writes.
+
+    ``scripts/dispatch_backtest_job.py`` refuses a job directory with a missing
+    or unexpected file, so a new, renamed or dropped ``run_job`` output must
+    fail here, not after a full workflow run.
+    """
+    from scripts import dispatch_backtest_job as dj
+
+    data_root, sha = store
+    result = run_job(_spec(sha), tmp_path / "out", data_dir=data_root)
+
+    written = {path.name for path in result.directory.iterdir()}
+    assert written == set(dj._JOB_OUTPUT_NAMES)
+
+
 def test_run_job_end_to_end_writes_contract_outputs(store, tmp_path):
     data_root, sha = store
     spec = _spec(sha)
@@ -2087,3 +2103,38 @@ def test_loss_breaker_expand_refusal_message_exact_text():
         "together job runs the account scope on the shared-equity replay "
         "(#603)"
     )
+
+
+@pytest.mark.parametrize(
+    ("frame", "expected", "absent"),
+    [
+        (pd.DataFrame(), "has no bars", "single-price"),
+        (
+            pd.DataFrame({"timestamp": [1], "close": [1.0]}),
+            "single-price feed",
+            "has no bars",
+        ),
+    ],
+    ids=["empty-window", "single-price"],
+)
+def test_two_sided_refusal_names_its_cause(monkeypatch, frame, expected, absent):
+    """#650 item 4: an empty window and a single-price feed are different
+    problems with different fixes, so the refusal names which one it is."""
+    job = rjob.JobSpec.model_validate(
+        {
+            "version": 1,
+            "strategy": "s",
+            "symbols": ["SYM"],
+            "timeframes": ["1d"],
+            "range": {"from": "2024-01-01", "to": "2024-02-01"},
+            "data": {"source": "testsrc", "manifest_sha": "0" * 64},
+            "fills": "bid_ask",
+        }
+    )
+    monkeypatch.setattr(rjob.ohlcv_store, "read_frame", lambda *_a, **_k: frame)
+
+    with pytest.raises(rjob.ManifestMismatchError) as excinfo:
+        rjob._require_two_sided_frames(job, [("SYM", object())])
+
+    assert expected in str(excinfo.value)
+    assert absent not in str(excinfo.value)

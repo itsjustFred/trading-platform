@@ -5,11 +5,19 @@ import {
   runBacktest,
 } from "../api/client";
 import { SymbolInput } from "./SymbolInput";
-import { Play, Loader2 } from "lucide-react";
+import { Play, Loader2, ChevronDown, ChevronRight } from "lucide-react";
 import { useToast } from "./toastContext";
 import { useStrategiesCache } from "./strategiesContext";
 import { useStrategyDetail } from "../api/queries";
 import { describeError } from "../lib/errorMessage";
+import {
+  activeRuleCount,
+  buildBacktestRules,
+  EMPTY_RULES_FORM,
+  type BacktestRulesForm,
+  type BrokerVolumeMode,
+  withLossBreakerEnabled,
+} from "../lib/backtestRules";
 import { useDebouncedValue } from "../hooks/useDebouncedValue";
 
 // Canonical timeframe order from smallest to largest (matches shared/constants.py)
@@ -67,6 +75,8 @@ export function CreateBacktestModal({
   const [maxPositionPct, setMaxPositionPct] = useState("");
   const [maxLeverage, setMaxLeverage] = useState("1.0");
   const [modelingResolution, setModelingResolution] = useState<string>("1d");
+  const [rulesForm, setRulesForm] = useState<BacktestRulesForm>(EMPTY_RULES_FORM);
+  const [showAdditional, setShowAdditional] = useState(false);
   const [strategyParameters, setStrategyParameters] = useState<Record<string, string>>({});
   // Track original type to decide input type and payload conversion
   const [parameterTypes, setParameterTypes] = useState<Record<string, "number" | "string">>({});
@@ -232,6 +242,13 @@ export function CreateBacktestModal({
         }
       }
 
+      const parsedRules = buildBacktestRules(rulesForm);
+      if (!parsedRules.ok) {
+        setError(parsedRules.error);
+        setRunning(false);
+        return;
+      }
+
       const res = await runBacktest({
         strategy,
         engine,
@@ -245,6 +262,7 @@ export function CreateBacktestModal({
         max_leverage: leverageValue,
         modeling_resolution: modelingResolution,
         parameters: parameterPayload,
+        rules: parsedRules.rules,
       });
       const taskId = res.task_id || res.job_id;
       onTaskStarted?.(taskId);
@@ -258,6 +276,17 @@ export function CreateBacktestModal({
   };
 
   const parameterEntries = Object.entries(strategyParameters);
+
+  const activeRules = activeRuleCount(rulesForm);
+  const updateRules = (patch: Partial<BacktestRulesForm>) =>
+    setRulesForm((current) => ({ ...current, ...patch }));
+  const toggleLossBreaker = (enabled: boolean) =>
+    setRulesForm((current) => withLossBreakerEnabled(current, enabled));
+  const hintStyle: React.CSSProperties = {
+    fontSize: "0.7rem",
+    color: "var(--color-text-muted)",
+    lineHeight: 1.4,
+  };
 
   const inputStyle: React.CSSProperties = {
     background: "var(--color-surface2)",
@@ -554,6 +583,153 @@ export function CreateBacktestModal({
             ))}
           </div>
         )}
+
+        {/* Additional settings: the backtest rule set (#431). Blank = off. */}
+        <div
+          style={{
+            border: "1px solid var(--color-border)",
+            borderRadius: "8px",
+            background: "var(--color-surface2)",
+          }}
+        >
+          <button
+            type="button"
+            onClick={() => setShowAdditional((open) => !open)}
+            aria-expanded={showAdditional}
+            aria-controls="additional-settings"
+            style={{
+              display: "flex",
+              alignItems: "center",
+              gap: "6px",
+              width: "100%",
+              padding: "10px 12px",
+              background: "none",
+              border: "none",
+              color: "var(--color-text)",
+              cursor: "pointer",
+              fontSize: "0.8rem",
+              fontWeight: 600,
+            }}
+          >
+            {showAdditional ? <ChevronDown size={14} /> : <ChevronRight size={14} />}
+            Additional settings
+            <span style={{ fontWeight: 400, color: "var(--color-text-muted)" }}>
+              {activeRules === 0 ? "(all off)" : `(${activeRules} active)`}
+            </span>
+          </button>
+          {showAdditional && (
+            <div id="additional-settings" style={{ display: "flex", flexDirection: "column", gap: "12px", padding: "0 12px 12px" }}>
+              <label style={{ ...labelStyle, display: "flex", alignItems: "center", gap: "8px", marginBottom: 0, cursor: "pointer" }}>
+                <input
+                  type="checkbox"
+                  checked={rulesForm.lossBreakerEnabled}
+                  onChange={(e) => toggleLossBreaker(e.target.checked)}
+                />
+                <span>Loss breaker</span>
+              </label>
+              <div style={hintStyle}>
+                Daily loss limit: once equity is down this much from the start of the day, no new
+                positions until the next day (UTC). Max drawdown: once equity is down this much from
+                its peak, no new positions for the rest of the backtest. Open positions keep their
+                stop loss and take profit and can still close; pending entry orders are cancelled.
+              </div>
+              <div style={{ display: "grid", gridTemplateColumns: "1fr 1fr", gap: "10px" }}>
+                <div>
+                  <label htmlFor="rules-daily-loss" style={labelStyle}>Daily loss limit (%)</label>
+                  <input
+                    type="number"
+                    step="any"
+                    min="0"
+                    id="rules-daily-loss"
+                    value={rulesForm.dailyLossPct}
+                    onChange={(e) => updateRules({ dailyLossPct: e.target.value })}
+                    disabled={!rulesForm.lossBreakerEnabled}
+                    placeholder="empty = no daily limit"
+                    style={inputStyle}
+                  />
+                </div>
+                <div>
+                  <label htmlFor="rules-max-drawdown" style={labelStyle}>Max drawdown (%)</label>
+                  <input
+                    type="number"
+                    step="any"
+                    min="0"
+                    id="rules-max-drawdown"
+                    value={rulesForm.maxDrawdownPct}
+                    onChange={(e) => updateRules({ maxDrawdownPct: e.target.value })}
+                    disabled={!rulesForm.lossBreakerEnabled}
+                    placeholder="empty = no drawdown limit"
+                    style={inputStyle}
+                  />
+                </div>
+              </div>
+              <label style={{ display: "flex", alignItems: "center", gap: "8px", fontSize: "0.8rem", color: "var(--color-text)" }}>
+                <input
+                  type="checkbox"
+                  checked={rulesForm.flattenOnTrip}
+                  onChange={(e) => updateRules({ flattenOnTrip: e.target.checked })}
+                  disabled={!rulesForm.lossBreakerEnabled}
+                />
+                <span>Also close all open positions when a limit is hit</span>
+              </label>
+              <div style={hintStyle}>
+                Like prop-firm accounts that force-close everything at their loss limit. Our live
+                trading does not do this: there a hit limit only blocks new positions.
+              </div>
+
+              <div style={{ ...labelStyle, marginBottom: 0 }}>Broker minimum volume</div>
+              <div style={hintStyle}>
+                What happens when a computed position size is below the broker&apos;s minimum lot size.
+                Empty min volume or step: taken from the strategy&apos;s lot settings, or the verified
+                broker spec (EURUSD, USATECH.IDX, USA500.IDX on lot-sized runs); the backtest fails
+                if neither exists.
+              </div>
+              <div style={{ display: "grid", gridTemplateColumns: "1fr 1fr 1fr", gap: "10px" }}>
+                <div>
+                  <label htmlFor="rules-volume-mode" style={labelStyle}>Below minimum</label>
+                  <select
+                    id="rules-volume-mode"
+                    value={rulesForm.volumeMode}
+                    onChange={(e) => updateRules({ volumeMode: e.target.value as BrokerVolumeMode })}
+                    style={inputStyle}
+                  >
+                    <option value="">off</option>
+                    <option value="refuse">skip trade (live)</option>
+                    <option value="round_up">round up</option>
+                  </select>
+                </div>
+                <div>
+                  <label htmlFor="rules-min-volume" style={labelStyle}>Min volume</label>
+                  <input
+                    type="number"
+                    step="any"
+                    min="0"
+                    id="rules-min-volume"
+                    value={rulesForm.minVolume}
+                    onChange={(e) => updateRules({ minVolume: e.target.value })}
+                    disabled={rulesForm.volumeMode === ""}
+                    placeholder="from strategy / spec"
+                    style={inputStyle}
+                  />
+                </div>
+                <div>
+                  <label htmlFor="rules-volume-step" style={labelStyle}>Volume step</label>
+                  <input
+                    type="number"
+                    step="any"
+                    min="0"
+                    id="rules-volume-step"
+                    value={rulesForm.volumeStep}
+                    onChange={(e) => updateRules({ volumeStep: e.target.value })}
+                    disabled={rulesForm.volumeMode === ""}
+                    placeholder="from strategy / spec"
+                    style={inputStyle}
+                  />
+                </div>
+              </div>
+            </div>
+          )}
+        </div>
 
         {/* Error */}
         {error && (

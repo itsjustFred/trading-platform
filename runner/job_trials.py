@@ -30,10 +30,11 @@ reason (never silently — the marker lands in the result payload and the log):
     a multi-symbol window: a job spec expands to one-symbol jobs, so a run
     that trades several symbols on one shared account is not a single job.
 ``engine_knob_not_in_spec``
-    the request sets a knob the spec has no field for
-    (``allow_fallback_stop``/``reject_missing_stop``/
-    ``require_explicit_column_roles``/``fixed_risk_*``/``data_source`` or a
-    ``signal_exit_fill`` outside the spec's two values).
+    the request sets a knob the spec cannot express: a ``data_source`` (the
+    spec pins the source itself, from the store) or a ``signal_exit_fill``
+    outside the spec's two values. The risk/exit guards (``allow_fallback_stop``,
+    ``reject_missing_stop``, ``require_explicit_column_roles``,
+    ``fixed_risk_*``) are carried in the window spec payload.
 ``strategy_unresolvable``
     the strategy is not a registered one under ``strategies/`` (specs refuse
     arbitrary ``.py`` paths by design, #541), or its slug resolves to a
@@ -52,9 +53,11 @@ reason (never silently — the marker lands in the result payload and the log):
     traceback so it is never mistaken for a store problem.
 ``spec_invalid``
     the assembled ``JobSpec`` failed validation (an unparseable or non-UTC
-    window bound, an out-of-range knob). A failure of the shared builder
-    (:func:`runner.job.job_engine_request`) after a valid spec is a code bug
-    and is logged at ERROR with its traceback.
+    window bound, an out-of-range knob, a ``modeling_resolution`` the spec
+    contract refuses). A failure of the shared builder
+    (:func:`runner.job.job_engine_request`) after a valid spec, or of the
+    engine-config build of the spec's own request, is a code bug and is
+    logged at ERROR with its traceback.
 ``request_not_canonical``
     the spec cannot reproduce the request's own spelling of a carried field:
     a symbol or timeframe alias (``eurusd``, ``H1``), a window bound the spec
@@ -250,10 +253,27 @@ def route_window_config(
         # The window fell back and the legacy builder then refused it. A
         # study keeps going after a refused trial (the optimizer records the
         # failure and runs the next one), so the fallback is counted before
-        # the builder's own error is re-raised unchanged.
+        # the builder's own error is re-raised. Neither error is lost: the
+        # routing error that sent the window here is logged with its
+        # traceback (by the ledger, or directly without one), the builder's
+        # refusal is logged with its own cause chain, and the builder's
+        # exception reaches the caller with its ``__cause__`` intact.
         if target is not None:
-            target.record_legacy(exc.reason)
-        raise exc.cause from None
+            target.record_legacy(exc.reason, exc.routing_error)
+        elif exc.routing_error is not None:
+            logger.error(
+                "window run kept on the legacy engine-config path (%s)",
+                exc.reason,
+                exc_info=exc.routing_error,
+            )
+        logger.warning(
+            "window run kept on the legacy engine-config path (%s) and the "
+            "legacy builder refused it: %s",
+            exc.reason,
+            exc.cause,
+            exc_info=exc.cause,
+        )
+        raise exc.cause from exc.cause.__cause__
     if target is not None:
         target.record(route)
     elif route.error is not None:
@@ -269,13 +289,20 @@ class _LegacyBuildError(Exception):
     """The legacy builder refused a window the router had sent to it.
 
     Carries the fallback reason so the route can be counted before the
-    builder's own exception reaches the caller.
+    builder's own exception reaches the caller, and the routing error (if any)
+    that sent the window to the legacy builder so it is logged, not lost.
     """
 
-    def __init__(self, reason: str, cause: BaseException) -> None:
+    def __init__(
+        self,
+        reason: str,
+        cause: BaseException,
+        routing_error: BaseException | None = None,
+    ) -> None:
         super().__init__(reason)
         self.reason = reason
         self.cause = cause
+        self.routing_error = routing_error
 
 
 def _legacy(
@@ -287,7 +314,7 @@ def _legacy(
     try:
         config = build_backtest_config(request, engine=engine)
     except Exception as exc:  # noqa: BLE001  # except-kind: propagate - the builder's own error, after the fallback is counted
-        raise _LegacyBuildError(reason, exc) from exc
+        raise _LegacyBuildError(reason, exc, error) from exc
     return WindowRoute(
         config=config,
         route=ROUTE_LEGACY,
@@ -297,19 +324,18 @@ def _legacy(
 
 
 def _knob_not_in_spec(request: EngineRunRequest) -> bool:
-    """True when the request sets a knob the spec has no field for.
+    """True when the request sets a knob a job spec cannot express.
 
-    ``allow_fallback_stop`` / ``reject_missing_stop`` /
-    ``require_explicit_column_roles`` / ``fixed_risk_*`` / ``data_source``, or a
-    ``signal_exit_fill`` outside the spec's two values.
+    A ``data_source`` (the spec pins the source itself, from the store, so a
+    caller-chosen one has no field to travel in) or a ``signal_exit_fill``
+    outside the spec's two values. The risk/exit guards
+    (``allow_fallback_stop`` / ``reject_missing_stop`` /
+    ``require_explicit_column_roles`` / ``fixed_risk_*``) are NOT gated here:
+    ``JobSpec`` carries them and :func:`_route` puts them in the window spec
+    payload.
     """
-    return (
-        not request.allow_fallback_stop
-        or request.reject_missing_stop
-        or request.require_explicit_column_roles
-        or request.fixed_risk_max_total_exposure is not None
-        or request.fixed_risk_max_positions is not None
-        or request.data_source
+    return bool(
+        request.data_source
         or (
             request.signal_exit_fill is not None
             and request.signal_exit_fill not in _SPEC_SIGNAL_EXIT_FILLS
@@ -368,6 +394,11 @@ def _route(
         "signal_exit_fill": request.signal_exit_fill,
         "warmup_start": request.warmup_start,
         "rules": request.rules,
+        "allow_fallback_stop": request.allow_fallback_stop,
+        "reject_missing_stop": request.reject_missing_stop,
+        "require_explicit_column_roles": request.require_explicit_column_roles,
+        "fixed_risk_max_total_exposure": request.fixed_risk_max_total_exposure,
+        "fixed_risk_max_positions": request.fixed_risk_max_positions,
     }
     try:
         job = JobSpec.model_validate(payload)
@@ -388,11 +419,16 @@ def _route(
         return _legacy(request, engine, REASON_SPEC_INVALID, exc)
     if _not_echoed(request, spec_request):
         return _legacy(request, engine, REASON_NOT_CANONICAL)
-    return WindowRoute(
-        config=build_backtest_config(spec_request, engine=engine),
-        route=ROUTE_JOB_SPEC,
-        job=job,
-    )
+    try:
+        config = build_backtest_config(spec_request, engine=engine)
+    except Exception as exc:  # noqa: BLE001  # except-kind: propagate - kept on the legacy build, which re-raises its own refusal after the fallback is counted
+        # ``spec_request`` carries the same fields as ``request`` (checked by
+        # ``_not_echoed``), so the builder refusing it is a routing bug even
+        # when it is reachable only through a regression. Count the window as
+        # a fallback with the traceback; the legacy build then runs it, or
+        # refuses it itself, still counted.
+        return _legacy(request, engine, REASON_SPEC_INVALID, exc)
+    return WindowRoute(config=config, route=ROUTE_JOB_SPEC, job=job)
 
 
 def _not_echoed(request: EngineRunRequest, spec_request: EngineRunRequest) -> list[str]:
@@ -493,7 +529,7 @@ def _manifest_sha(data_root: Path, source: str) -> str:
     return cached
 
 
-_TWO_SIDED_CACHE: dict[tuple[str, str, int, str, str, str], bool] = {}
+_TWO_SIDED_CACHE: dict[tuple[str, str, int, str, str, str, str], bool] = {}
 
 
 def _is_two_sided(
@@ -505,8 +541,11 @@ def _is_two_sided(
     """``fills: bid_ask`` probe, cached per dataset state and window.
 
     Same predicate ``run_job`` enforces (``frame_has_ask_side`` over the
-    window's frame); an EMPTY window is not a refusal — the engine reports
-    no-data itself. Only a populated verdict is cached. The window bounds are
+    window's frame), except for an EMPTY window: ``run_job`` refuses one
+    (``attach_daily_equity`` needs a populated window), but a window run
+    builds only the engine config and the engine reports no-data itself, so an
+    empty window is not a routing refusal here (``True``). Only a populated
+    verdict is cached. The window bounds are
     part of the key: the verdict is read off the window's slice, so a dataset
     whose ask side exists in only part of its history (ask quotes added
     mid-stream) must be re-probed per window — sharing one verdict across
@@ -605,7 +644,14 @@ def _data_pin(
         source = str(base.source or "").strip()
         if not source:
             return None, REASON_DATA_SHAPE, None
-        intrabar = resolve_intrabar_timeframe(timeframe, modeling_resolution)
+        try:
+            intrabar = resolve_intrabar_timeframe(timeframe, modeling_resolution)
+        except ValueError:
+            # The resolver reads no store: a refusal of the request's own
+            # ``modeling_resolution`` is the spec contract not holding the
+            # run, not a store fault (``except ValueError`` below is for
+            # ``JobSpecError`` and unreadable stores).
+            return None, REASON_SPEC_INVALID, None
         for candidate in dict.fromkeys([timeframe, *([intrabar] if intrabar else [])]):
             if not _pinned_matches_legacy(
                 data_root,

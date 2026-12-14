@@ -11,15 +11,23 @@ Two entry points:
 * :func:`parse_optional` — a money field that may legitimately be absent.
   ``None`` maps to ``None``; anything else is held to :func:`parse_money`'s
   standard, so garbage still raises rather than degrading to "absent".
+
+A stored commission is the exception: :func:`known_commission` reads a value
+the write guard would refuse as ``None`` ("fee unknown", #124) rather than
+raising, because it is a reader over already-persisted rows (viewer and
+ledger, #646).
 """
 
 from __future__ import annotations
 
+import logging
 import math
 from typing import Any
 
 import numpy as np
 import pandas as pd
+
+logger = logging.getLogger(__name__)
 
 
 class MoneyParseError(ValueError):
@@ -74,6 +82,11 @@ def parse_money(value: Any) -> float:
     (``nan``, ``inf``) are rejected because they poison every comparison
     downstream. ``np.bool_`` counts as a boolean: a level read out of a pandas
     cell arrives as one, and ``float(np.True_)`` is just as much ``1.0``.
+
+    There is deliberately no "unpriced" spelling here: every NaN — text,
+    ``Decimal``, numpy or pandas-missing — is refused. The backtest bar
+    readers (``runner/engines/_shared.py::_read_bar_cell``) apply the OHLC
+    missing-bar convention in front of this parser; it must not move into it.
     """
     if value is None or is_bool_value(value):
         raise MoneyParseError(f"unreadable money value: {value!r}")
@@ -160,3 +173,66 @@ def parse_optional_distance(value: Any, *, field: str) -> float | None:
     from the one parse.
     """
     return parse_optional_distance_absence(value, field=field)[0]
+
+
+# Distinct corrupt commission values already warned about: the viewer's
+# payload builders and the ledger readers run on every poll/tick, so an
+# undeduped warning would flood the log.
+_REJECTED_COMMISSIONS: set[str] = set()
+_REJECTED_COMMISSIONS_CAP_LOGGED = False
+
+
+def _warn_rejected_commission(value: object) -> None:
+    try:
+        key = repr(value)
+    except Exception:
+        # repr() itself can fail (a huge int exceeds the int->str digit
+        # limit); the type name still identifies the corrupt value.
+        key = f"<{type(value).__name__}>"
+    # Bounded: the viewer is long-lived, so the dedup set is capped rather
+    # than grown once per distinct corrupt value forever. Accepted
+    # trade-off: once 1000 distinct corrupt values have been seen, further
+    # distinct ones are treated as unknown silently — the first occurrences
+    # are what an operator needs to find the corrupt writer.
+    if len(_REJECTED_COMMISSIONS) >= 1000:
+        global _REJECTED_COMMISSIONS_CAP_LOGGED
+        if not _REJECTED_COMMISSIONS_CAP_LOGGED:
+            _REJECTED_COMMISSIONS_CAP_LOGGED = True
+            logger.info(
+                "known_commission: rejected-value warnings capped at 1000 "
+                "distinct values; further corrupt values counted but not logged"
+            )
+        return
+    if key not in _REJECTED_COMMISSIONS:
+        _REJECTED_COMMISSIONS.add(key)
+        logger.warning("known_commission rejected unreadable value %s", key)
+
+
+def known_commission(value: object) -> float | None:
+    """A commission as a known non-negative cost, or ``None`` when it is not one.
+
+    ``None`` already means "the broker has not told us yet" (#124). A non-NULL
+    value that cannot be read as a finite non-negative number - NaN, a string,
+    a bool, a negative cost - is just as unknown: the write guard
+    (`shared.models.validate_commission_cost`) refuses those, so one reaching
+    the reader is corrupt data, and `safe_float(..., 0.0)` would silently
+    publish it as a measured $0 fee (HR-K11, G22).
+    """
+    if value is None:
+        return None
+    # Only real numbers are storable commissions: the write guard
+    # (shared.models.validate_commission_cost) refuses strings, so a numeric
+    # string here is corrupt data the reader must not repair.
+    if isinstance(value, bool) or not isinstance(value, (int, float)):
+        _warn_rejected_commission(value)
+        return None
+    try:
+        commission = float(value)
+    except (TypeError, ValueError, OverflowError):
+        # A stored int outside float64 range raises OverflowError here.
+        _warn_rejected_commission(value)
+        return None
+    if not math.isfinite(commission) or commission < 0.0:
+        _warn_rejected_commission(value)
+        return None
+    return commission

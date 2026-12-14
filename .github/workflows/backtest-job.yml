@@ -5,7 +5,9 @@ name: backtest-job
 # The maintainer decision on #556: platform backtests run on GitHub-hosted
 # runners for now; once self-hosted runners are set up the switch is the
 # repository variable `BACKTEST_RUNNER` (Settings -> Secrets and variables ->
-# Actions -> Variables) — one config change, no workflow edit.
+# Actions -> Variables) — one config change, no workflow edit. The `runner`
+# dispatch input overrides both for a single run (same pattern as
+# backtest-platform.yml).
 #
 # The `spec` input is inline YAML/JSON or a path to a committed spec file
 # (docs/backtest_job_spec.md). `scripts/ci/backtest_job_inputs.py` validates
@@ -44,10 +46,19 @@ on:
         required: false
         type: string
         default: ""
+      runner:
+        description: "Runner override (default: vars.BACKTEST_RUNNER || ubuntu-latest)"
+        required: false
+        type: string
+        default: ""
 
+# The resolved runner label is part of the title, so every run shows which
+# machine it ran on; the dispatcher matches the run on the bracketed
+# correlation id at the start of the title.
 run-name: >-
   backtest-job${{ inputs.correlation_id != '' &&
   format(' [{0}]', inputs.correlation_id) || '' }}
+  on ${{ inputs.runner || vars.BACKTEST_RUNNER || 'ubuntu-latest' }}
 
 permissions:
   contents: read
@@ -55,7 +66,7 @@ permissions:
 jobs:
   run:
     name: backtest job
-    runs-on: ${{ vars.BACKTEST_RUNNER || 'ubuntu-latest' }}
+    runs-on: ${{ inputs.runner || vars.BACKTEST_RUNNER || 'ubuntu-latest' }}
     environment: cloudflare_r2
     timeout-minutes: 120
     steps:

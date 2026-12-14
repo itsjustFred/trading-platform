@@ -1,7 +1,7 @@
 from __future__ import annotations
 
 import json
-from datetime import datetime
+from datetime import datetime, timezone
 from pathlib import Path
 from types import SimpleNamespace
 
@@ -11,8 +11,23 @@ import pytest
 from pydantic import ValidationError
 
 import runner.optimizer as optimizer_module
+import shared.backtest_store as backtest_store
 from data_tools.auto_download import has_ohlcv_bars_in_range
 from shared.models import BacktestMeta, BacktestResult, EquityPoint, Trade, TradeExit
+
+
+@pytest.fixture(autouse=True)
+def _isolated_optimizer_db(isolated_db, monkeypatch):
+    """Every test here gets a throwaway SQLite DB and artifact tree.
+
+    ``_load_base_backtest`` consults the DB before the artifact, so a row
+    another test (or the session-shared sandbox) happens to hold would
+    silently win over the artifact a test wrote — results would depend on
+    test order. The artifact half is pinned at the sandbox tree for the same
+    reason: a test that forgets its own ``BACKTESTS_DIR`` patch must not read
+    the checkout's real corpus.
+    """
+    monkeypatch.setattr(optimizer_module, "BACKTESTS_DIR", backtest_store.backtests_dir())
 
 
 def _optimization_config(*, train_split_pct: float) -> optimizer_module.OptimizationConfig:
@@ -1665,3 +1680,450 @@ def test_run_optimization_rejects_non_native_base_engine(
                 parameter_ranges={"window": {"type": "int", "min": 2, "max": 2}},
             )
         )
+
+
+def test_load_base_backtest_finds_cli_named_artifact_by_meta_id(
+    monkeypatch, tmp_path: Path, isolated_db
+):
+    """#655: a viewer/CLI-named base backtest is refused on main.
+
+    ``runner.cli run`` and the job-spec viewer write
+    ``{strategy}_{ts}.trades.json`` while ``meta.id`` is
+    ``native-{strategy}-{ts}``, so ``artifact_path(meta.id)`` never resolves
+    the file. The SQLite row *is* keyed on ``meta.id``, so the optimizer must
+    read DB-first and only then fall back to the artifact.
+    """
+    backtests_dir = tmp_path / "backtests"
+    backtests_dir.mkdir()
+    result = BacktestResult(
+        meta=BacktestMeta(
+            id="native-demo-20240101-000000",
+            created_at="2024-01-01T00:00:00+00:00",
+            engine="native",
+            strategies=["example_sma"],
+            backtest_start="2024-01-01",
+            backtest_end="2024-01-10",
+            initial_capital=100000.0,
+            data={"symbols": ["AAPL"], "timeframes": ["1d"]},
+        ),
+        trades=[],
+    )
+    # The CLI/viewer filename contract: {strategy}_{ts}, not {meta.id}.
+    result.save(backtests_dir / "demo_20240101-000000.trades.json")
+    assert backtest_store.import_artifact(result) is True
+    monkeypatch.setattr(optimizer_module, "BACKTESTS_DIR", backtests_dir)
+
+    loaded = optimizer_module._load_base_backtest("native-demo-20240101-000000")
+
+    assert loaded.meta.id == "native-demo-20240101-000000"
+
+
+def _base_backtest_result(backtest_id: str, **meta_overrides) -> BacktestResult:
+    meta_kwargs = {
+        "id": backtest_id,
+        "created_at": "2024-01-01T00:00:00+00:00",
+        "engine": "native",
+        "strategies": ["example_sma"],
+        "backtest_start": "2024-01-01",
+        "backtest_end": "2024-01-10",
+        "initial_capital": 100000.0,
+        "risk_per_trade_pct": 0.01,
+        "data": {"symbols": ["AAPL"], "timeframes": ["1d"], "source": "test"},
+    }
+    meta_kwargs.update(meta_overrides)
+    return BacktestResult(meta=BacktestMeta(**meta_kwargs), trades=[])
+
+
+def test_optimization_config_rejects_unsafe_base_backtest_id():
+    with pytest.raises(ValidationError) as exc_info:
+        optimizer_module.OptimizationConfig(
+            base_backtest_id="a/b",
+            target_metric="sharpe",
+            n_trials=1,
+            parameter_ranges={"window": {"type": "int", "min": 2, "max": 2}},
+        )
+
+    assert exc_info.value.errors()[0]["loc"] == ("base_backtest_id",)
+    # Pin the message: the caller needs to know the allowed charset.
+    assert "[A-Za-z0-9._-]" in str(exc_info.value)
+
+
+def test_optimization_config_rejects_overlong_base_backtest_id():
+    """The id becomes part of the output filename — a >NAME_MAX stem would
+    let the study run for hours and then fail at the final write. Refuse it
+    at config validation, before any compute."""
+    long_id = "a" * (optimizer_module.MAX_BASE_BACKTEST_ID_LENGTH + 1)
+
+    with pytest.raises(ValidationError) as exc_info:
+        optimizer_module.OptimizationConfig(
+            base_backtest_id=long_id,
+            target_metric="sharpe",
+            n_trials=1,
+            parameter_ranges={"window": {"type": "int", "min": 2, "max": 2}},
+        )
+
+    assert exc_info.value.errors()[0]["loc"] == ("base_backtest_id",)
+
+    # The boundary itself stays acceptable.
+    boundary_id = "a" * optimizer_module.MAX_BASE_BACKTEST_ID_LENGTH
+    config = optimizer_module.OptimizationConfig(
+        base_backtest_id=boundary_id,
+        target_metric="sharpe",
+        n_trials=1,
+        parameter_ranges={"window": {"type": "int", "min": 2, "max": 2}},
+    )
+    assert config.base_backtest_id == boundary_id
+
+
+def test_optimization_config_normalizes_padded_base_backtest_id():
+    """The validator RETURNS the safe segment, so the config, the DB lookup,
+    the artifact lookup, the payload and the output stem share one spelling —
+    and the name-length budget is measured on the form actually written."""
+    config = optimizer_module.OptimizationConfig(
+        base_backtest_id="  base-demo  ",
+        target_metric="sharpe",
+        n_trials=1,
+        parameter_ranges={"window": {"type": "int", "min": 2, "max": 2}},
+    )
+
+    assert config.base_backtest_id == "base-demo"
+
+
+def test_max_base_backtest_id_length_fits_the_filename_budget():
+    """Pin the constant's value: it is a NAME_MAX budget, not a preference.
+
+    The longest prefix, a max-length id and ``write_text_atomically``'s
+    staged suffix must all fit in one 255-byte filename component. A silent
+    change to 64 rejects valid ids; 256 lets the multi-hour study fail at its
+    only persistence step.
+    """
+    assert optimizer_module.MAX_BASE_BACKTEST_ID_LENGTH == 128
+
+    now = datetime(2026, 3, 11, 10, 0, 0, tzinfo=timezone.utc)
+    longest_id = "a" * optimizer_module.MAX_BASE_BACKTEST_ID_LENGTH
+    stem = optimizer_module._output_run_id("rp_cov", longest_id, now)
+    # The staged temp name is "<name>.tmp-<pid>-<uuid8>"; Linux pid_max is 7
+    # digits, so 21 bytes is the worst case.
+    assert len(f"{stem}.json".encode()) + len(".tmp-1234567-12345678") <= 255
+
+
+def test_output_run_id_refuses_an_over_budget_stem():
+    """The interpolation site enforces the length half as well as the charset
+    half: a config that never met ``OptimizationConfig`` (``model_construct``,
+    or a future unvalidated caller) must fail before the study runs, not at
+    its only persistence step."""
+    now = datetime(2026, 3, 11, 10, 0, 0, tzinfo=timezone.utc)
+    overlong_id = "a" * 300
+
+    with pytest.raises(ValueError, match="too long"):
+        optimizer_module._output_run_id("rp_cov", overlong_id, now)
+
+    # The configured maximum is still accepted at the site.
+    accepted = optimizer_module._output_run_id(
+        "rp_cov", "a" * optimizer_module.MAX_BASE_BACKTEST_ID_LENGTH, now
+    )
+    assert accepted.startswith("rp_cov_")
+
+
+def test_load_base_backtest_refuses_unsafe_id_even_with_db_row():
+    """#666 review: the SQLite lookup is a primary-key read with no charset
+    check, so the safe-segment refusal must run before it — the id is
+    interpolated into the optimization output filename."""
+    result = _base_backtest_result("a/b")
+    assert backtest_store.save_result_to_sqlite(result) is True
+
+    with pytest.raises(FileNotFoundError, match="is not a valid artifact id"):
+        optimizer_module._load_base_backtest("a/b")
+
+
+def test_load_base_backtest_not_found_message_names_row_and_artifact(
+    monkeypatch, tmp_path: Path
+):
+    """The not-found error must say BOTH lookups ran — the DB first, then the
+    ``{id}.trades.json`` artifact — and point at the CLI-named-artifact gap."""
+    backtests_dir = tmp_path / "backtests"
+    backtests_dir.mkdir()
+    monkeypatch.setattr(optimizer_module, "BACKTESTS_DIR", backtests_dir)
+
+    with pytest.raises(FileNotFoundError) as exc_info:
+        optimizer_module._load_base_backtest("missing-base")
+
+    message = str(exc_info.value)
+    assert "no SQLite row" in message
+    assert "missing-base.trades.json" in message
+    assert str(backtests_dir) in message
+    # The CLI/viewer filename template is displayed literally (not as an
+    # f-string with doubled braces that a later edit could break).
+    assert "{strategy}_{ts}.trades.json" in message
+    assert "migrate_json_to_sqlite" in message
+
+
+def test_load_base_backtest_not_found_message_names_a_refused_candidate(
+    monkeypatch, tmp_path: Path
+):
+    """``artifact_path`` also refuses a symlinked candidate (#230); the
+    message must still name the intended file and say the candidate was
+    refused, not leave the path out."""
+    backtests_dir = tmp_path / "backtests"
+    backtests_dir.mkdir()
+    outside = tmp_path / "outside.trades.json"
+    outside.write_text("{}")
+    (backtests_dir / "symlink-base.trades.json").symlink_to(outside)
+    monkeypatch.setattr(optimizer_module, "BACKTESTS_DIR", backtests_dir)
+
+    with pytest.raises(FileNotFoundError) as exc_info:
+        optimizer_module._load_base_backtest("symlink-base")
+
+    message = str(exc_info.value)
+    assert "symlink-base.trades.json" in message
+    assert "candidate missing, symlinked or uncontained" in message
+
+
+def test_db_and_artifact_loads_agree_on_optimizer_runtime_config(
+    monkeypatch, tmp_path: Path
+):
+    """#666 review: the SQLite row must rebuild every runtime field the
+    optimizer reads. A dropped key (e.g. ``signal_exit_fill`` falling back to
+    the legacy fill model) would silently change every trial's fills."""
+    backtests_dir = tmp_path / "backtests"
+    backtests_dir.mkdir()
+    result = _base_backtest_result(
+        "equiv-base",
+        currency="EUR",
+        duration_days=69,
+        total_bars=500,
+        max_position_exposure_pct=0.05,
+        max_leverage=3.0,
+        modeling_resolution="open_close",
+        signal_exit_fill="next_open",
+        allow_fallback_stop=False,
+        reject_missing_stop=True,
+        require_explicit_column_roles=True,
+        parameters={"window": 10},
+        data={
+            "symbols": ["AAPL"],
+            "timeframes": ["1d"],
+            "source": "test",
+            "session": {"start": "09:30", "end": "16:00"},
+            "execution_context": {"data_source": "dukascopy"},
+            "rules_config": {"lot_sizing": {"mode": "fixed", "volume": 0.01}},
+        },
+    )
+    backtest_store.save(result, backtests_dir=backtests_dir)
+    monkeypatch.setattr(optimizer_module, "BACKTESTS_DIR", backtests_dir)
+
+    db_loaded = backtest_store.load_backtest_result("equiv-base")
+    artifact_loaded = backtest_store.load("equiv-base", backtests_dir=backtests_dir)
+    assert db_loaded is not None
+    assert artifact_loaded is not None
+
+    expected = optimizer_module._runtime_config_from_base_result(artifact_loaded)
+    assert optimizer_module._runtime_config_from_base_result(db_loaded) == expected
+    assert (
+        optimizer_module._runtime_config_from_base_result(
+            optimizer_module._load_base_backtest("equiv-base")
+        )
+        == expected
+    )
+    # The agreement above is vacuous if the runtime config dropped the field
+    # for BOTH loads — pin the values the optimizer must actually see.
+    assert expected["signal_exit_fill"] == "next_open"
+    assert expected["rules"]["lot_sizing"]["mode"] == "fixed"
+
+
+def test_load_base_backtest_raises_on_corrupt_row_despite_valid_artifact(
+    monkeypatch, tmp_path: Path
+):
+    """A row that exists but fails to load must raise — the artifact is never
+    substituted for a corrupt row."""
+    from sqlmodel import select
+
+    from shared.db.core import get_session
+    from shared.db.models import TradeRecord
+
+    backtests_dir = tmp_path / "backtests"
+    backtests_dir.mkdir()
+    result = _base_backtest_result("corrupt-base")
+    result.trades = [
+        Trade(
+            id=1,
+            symbol="AAPL",
+            direction="LONG",
+            entry_time="2024-01-02T00:00:00+00:00",
+            entry_price=100.0,
+            quantity=1.0,
+            exits=[
+                TradeExit(
+                    time="2024-01-03T00:00:00+00:00",
+                    price=101.0,
+                    quantity=1.0,
+                    pnl=1.0,
+                )
+            ],
+            pnl=1.0,
+        )
+    ]
+    # Artifact AND row, both valid — then corrupt only the row.
+    backtest_store.save(result, backtests_dir=backtests_dir)
+    with get_session() as session:
+        trade_row = session.exec(
+            select(TradeRecord).where(TradeRecord.backtest_id == "corrupt-base")
+        ).first()
+        assert trade_row is not None
+        trade_row.direction = "SIDEWAYS"
+        session.add(trade_row)
+        session.commit()
+    monkeypatch.setattr(optimizer_module, "BACKTESTS_DIR", backtests_dir)
+
+    with pytest.raises(ValueError, match="direction must be one of"):
+        optimizer_module._load_base_backtest("corrupt-base")
+
+
+def test_load_base_backtest_legacy_row_without_runtime_snapshot_raises(
+    monkeypatch, tmp_path: Path
+):
+    """A row written before the ``_backtest_config`` snapshot (#104) must not
+    silently serve restore defaults: ``risk_per_trade_pct`` has no safe
+    default, so the optimizer refuses it exactly as it refuses the artifact of
+    that era — no divergence, no defaulted sizing model."""
+    from shared.db.core import get_session
+    from shared.db.models import BacktestRecord
+
+    backtests_dir = tmp_path / "backtests"
+    backtests_dir.mkdir()
+    result = _base_backtest_result("legacy-base", risk_per_trade_pct=None)
+    backtest_store.save(result, backtests_dir=backtests_dir)
+    # Strip only the runtime snapshot, leaving the pre-#104 row shape.
+    with get_session() as session:
+        row = session.get(BacktestRecord, "legacy-base")
+        assert row is not None
+        data = dict(row.data or {})
+        assert "_backtest_config" in data
+        data.pop("_backtest_config")
+        row.data = data
+        session.add(row)
+        session.commit()
+    monkeypatch.setattr(optimizer_module, "BACKTESTS_DIR", backtests_dir)
+
+    # `_load_base_backtest` returns the row; the runtime config — built for
+    # every trial — is what refuses the missing snapshot. The artifact of the
+    # same era is refused identically, so neither store silently defaults a
+    # sizing model.
+    row_loaded = optimizer_module._load_base_backtest("legacy-base")
+    with pytest.raises(ValueError, match="risk_per_trade_pct"):
+        optimizer_module._runtime_config_from_base_result(row_loaded)
+
+    artifact_loaded = backtest_store.load("legacy-base", backtests_dir=backtests_dir)
+    assert artifact_loaded is not None
+    with pytest.raises(ValueError, match="risk_per_trade_pct"):
+        optimizer_module._runtime_config_from_base_result(artifact_loaded)
+
+
+def test_load_base_backtest_loads_row_without_artifact(monkeypatch, tmp_path: Path):
+    """A SQLite row with no ``{id}.trades.json`` artifact still loads — the
+    row is authoritative once it exists."""
+    backtests_dir = tmp_path / "backtests"
+    backtests_dir.mkdir()
+    result = _base_backtest_result("row-only-base")
+    assert backtest_store.save_result_to_sqlite(result) is True
+    monkeypatch.setattr(optimizer_module, "BACKTESTS_DIR", backtests_dir)
+
+    loaded = optimizer_module._load_base_backtest("row-only-base")
+
+    assert loaded.meta.id == "row-only-base"
+
+
+def test_load_base_backtest_falls_back_to_artifact_without_row(
+    monkeypatch, tmp_path: Path
+):
+    """An artifact with no SQLite row (isolated DB) still loads via the
+    artifact fallback."""
+    backtests_dir = tmp_path / "backtests"
+    backtests_dir.mkdir()
+    result = _base_backtest_result("artifact-only-base")
+    result.save(backtests_dir / "artifact-only-base.trades.json")
+    monkeypatch.setattr(optimizer_module, "BACKTESTS_DIR", backtests_dir)
+
+    loaded = optimizer_module._load_base_backtest("artifact-only-base")
+
+    assert loaded.meta.id == "artifact-only-base"
+
+
+def test_load_base_backtest_prefers_db_row_over_artifact(
+    monkeypatch, tmp_path: Path
+):
+    """When a row AND an artifact exist, the SQLite row is served — DB-first
+    is the #655 contract, so overwriting only the artifact must not change
+    what the optimizer optimizes against."""
+    backtests_dir = tmp_path / "backtests"
+    backtests_dir.mkdir()
+    row_result = _base_backtest_result("precedence-base", parameters={"window": 10})
+    backtest_store.save(row_result, backtests_dir=backtests_dir)
+    # Overwrite ONLY the artifact file with a divergent copy — the row keeps
+    # the snapshot the store of record holds.
+    artifact_copy = _base_backtest_result("precedence-base", parameters={"window": 99})
+    artifact_copy.save(backtests_dir / "precedence-base.trades.json")
+    monkeypatch.setattr(optimizer_module, "BACKTESTS_DIR", backtests_dir)
+
+    loaded = optimizer_module._load_base_backtest("precedence-base")
+
+    assert loaded.meta.parameters == {"window": 10}
+
+
+def test_runtime_config_rejects_blank_signal_exit_fill():
+    """A recorded-but-blank ``signal_exit_fill`` is corrupt: the shared
+    builder would silently resolve it to the engine default, changing every
+    trial's exit fills vs. the base. It must be refused, not defaulted."""
+    result = _base_backtest_result("blank-fill-base", signal_exit_fill="")
+
+    with pytest.raises(ValueError, match="signal_exit_fill"):
+        optimizer_module._runtime_config_from_base_result(result)
+
+
+def test_load_base_backtest_artifact_fallback_normalizes_padded_id(
+    monkeypatch, tmp_path: Path
+):
+    """The artifact branch must use the SAME normalized id as the DB lookup:
+    a padded id with no row still has to resolve ``{id}.trades.json``."""
+    backtests_dir = tmp_path / "backtests"
+    backtests_dir.mkdir()
+    _base_backtest_result("padded-artifact").save(backtests_dir / "padded-artifact.trades.json")
+    monkeypatch.setattr(optimizer_module, "BACKTESTS_DIR", backtests_dir)
+
+    loaded = optimizer_module._load_base_backtest(" padded-artifact ")
+
+    assert loaded.meta.id == "padded-artifact"
+
+
+def test_load_base_backtest_normalizes_padded_id_for_db_lookup(
+    monkeypatch, tmp_path: Path
+):
+    """``safe_path_segment`` strips, and the artifact branch resolves ids
+    through it — so the DB lookup must use the same normalized spelling, or
+    a row keyed on the stripped id is invisible to a caller that passed an
+    unstripped one (the CLI's ``--result-id`` is not validated)."""
+    backtests_dir = tmp_path / "backtests"
+    backtests_dir.mkdir()
+    result = _base_backtest_result("padded-base")
+    assert backtest_store.save_result_to_sqlite(result) is True
+    monkeypatch.setattr(optimizer_module, "BACKTESTS_DIR", backtests_dir)
+
+    loaded = optimizer_module._load_base_backtest(" padded-base ")
+
+    assert loaded.meta.id == "padded-base"
+
+
+def test_output_run_id_never_carries_separators():
+    """The optimization output file stem is built from the base id — the
+    normalization must happen AT the interpolation site too, so even a
+    config that bypassed the field validators (``model_construct``) cannot
+    move the write outside ``OPTIMIZATIONS_DIR`` by construction."""
+    now = datetime(2026, 3, 11, 10, 0, 0, tzinfo=timezone.utc)
+
+    safe_id = optimizer_module._output_run_id("opt", "base-demo", now)
+    assert safe_id.startswith("opt_base-demo_20260311_100000_")
+
+    traversal_id = optimizer_module._output_run_id("opt", "a/b", now)
+    assert "/" not in traversal_id
+    # A refused id is marked, not silently collapsed to ``opt__…``.
+    assert traversal_id.startswith("opt_invalid_20260311_100000_")

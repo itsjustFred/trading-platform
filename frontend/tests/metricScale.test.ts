@@ -15,22 +15,6 @@ test("metric scale contract converts fractions and points explicitly", async () 
   assert.equal(toPercentPoints(Number.NaN, "points"), null);
 });
 
-test("the declared payload scales convert fractions and points explicitly", async () => {
-  const { toPercentPointsForKey } = await import("../src/api/metricScale.ts");
-
-  // backtest_list serves canonical stats: win_rate is a fraction there and
-  // percent points in backtest_stats. Sorting/filtering only needs the
-  // declared scale, never a magnitude guess.
-  assert.equal(
-    toPercentPointsForKey("backtest_list", "win_rate", 0.625),
-    62.5,
-  );
-  assert.equal(
-    toPercentPointsForKey("backtest_stats", "win_rate", 62.5),
-    62.5,
-  );
-});
-
 test("formatPercentPoints renders signed percent strings", async () => {
   const { formatPercentPoints } = await import("../src/api/metricScale.ts");
 

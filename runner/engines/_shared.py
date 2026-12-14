@@ -142,6 +142,40 @@ def _bar_price_error(column: str, row: Any, raw: Any) -> ValueError:
     )
 
 
+def _read_bar_cell(row: Any, column: str, raw: Any) -> float | None:
+    """The ONE verdict on a present bar-price cell: finite float or ``None``.
+
+    Shared by :func:`bar_price`, :func:`intrabar_price` and
+    :func:`_row_value`, so the whole-bar, intrabar and ask-side reads can
+    never disagree about a spelling (#682). ``None`` means *unpriced*: the
+    cell is one pandas calls missing (``NaN``, ``pd.NA``, ``pd.NaT``,
+    ``Decimal("NaN")``) — the missing-bar convention
+    ``shared/ohlcv_store.py::_validate_ohlc_values`` allows in every OHLC
+    position. Everything else must be a finite number via
+    :func:`shared.money.parse_money`; booleans, ``+/-inf`` and unreadable
+    cells refuse with a ``ValueError`` naming the field and bar.
+
+    Fail-closed on text: ``pd.isna("nan")`` is False, so a *string* ``"nan"``
+    (or ``" NaN "``, ``"-nan"``) is a text cell in a numeric column, not a
+    missing-bar marker, and :func:`parse_money` refuses it as non-finite. A
+    signalling ``Decimal("sNaN")`` makes ``pd.isna`` itself raise an
+    ``ArithmeticError``; it is treated as "not missing" and refused by the
+    same parse. A ``None`` cell is the caller's call (absent versus
+    refused differs per reader), so callers handle it before this runs.
+    """
+    if is_bool_value(raw):
+        raise _bar_price_error(column, row, raw)
+    try:
+        if bool(pd.isna(raw)):
+            return None
+    except (TypeError, ValueError, ArithmeticError):
+        pass
+    try:
+        return parse_money(raw)
+    except MoneyParseError as exc:
+        raise _bar_price_error(column, row, raw) from exc
+
+
 def bar_price(row: Any, column: str) -> float:
     """Required OHLC price cell as a finite float, refusing bad coercions.
 
@@ -154,24 +188,15 @@ def bar_price(row: Any, column: str) -> float:
     NaN as the missing-bar convention, allowed in every position, so a NaN
     cell is "unpriced", not corrupt — it propagates NaN exactly like the
     earlier ``float()`` read, comparisons stay False and the fill-bar
-    fail-closed check still refuses a non-finite fill.
+    fail-closed check still refuses a non-finite fill. The verdict on every
+    spelling comes from :func:`_read_bar_cell`; an absent (``None``) cell
+    refuses.
     """
     raw = _row_cell(row, column)
-    if is_bool_value(raw):
+    if raw is None:
         raise _bar_price_error(column, row, raw)
-    if raw is not None:
-        try:
-            is_na = bool(pd.isna(raw))
-        except (TypeError, ValueError):
-            is_na = False
-        if is_na:
-            # NaN is the missing-bar convention, not corruption: the cell
-            # is unpriced and degrades to NaN like the float() read did.
-            return float("nan")
-    try:
-        return parse_money(raw)
-    except MoneyParseError as exc:
-        raise _bar_price_error(column, row, raw) from exc
+    value = _read_bar_cell(row, column, raw)
+    return float("nan") if value is None else value
 
 
 def intrabar_price(row: Any, column: str) -> float | None:
@@ -181,12 +206,11 @@ def intrabar_price(row: Any, column: str) -> float | None:
     caller falls back or skips rather than trading a fabricated price — so
     a NaN cell returns ``None``; an absent column stays loud (it was a
     KeyError/TypeError under the earlier ``float()`` reads, not "unpriced").
-    Booleans, ``+/-inf`` and unreadable cells are corrupt data, not
-    absence, and raise like :func:`bar_price` (#615). Coupling: this
-    parser and :func:`bar_price`'s ``parse_money`` must keep accepting and
-    refusing the SAME set of spellings (they reach the verdict through
-    different code today) — tighten them together or the engines diverge
-    on one cell (pre-mortem coincidental-correctness).
+    Booleans, ``+/-inf``, text spellings of NaN and unreadable cells are
+    corrupt data, not absence, and raise like :func:`bar_price` (#615).
+    Both readers delegate to :func:`_read_bar_cell`, so they accept, refuse
+    and treat as unpriced exactly the same cells and differ only in how
+    "unpriced" is spelled (``None`` here, NaN there; #682).
     """
     raw = _row_cell(row, column)
     if raw is None:
@@ -194,19 +218,7 @@ def intrabar_price(row: Any, column: str) -> float | None:
         # earlier float() reads — keep it loud rather than reading it as
         # "unpriced".
         raise _bar_price_error(column, row, raw)
-    if is_bool_value(raw):
-        raise _bar_price_error(column, row, raw)
-    try:
-        if bool(pd.isna(raw)):
-            return None
-        value = float(raw)
-    except (TypeError, ValueError, OverflowError) as exc:
-        raise _bar_price_error(column, row, raw) from exc
-    if math.isnan(value):
-        return None
-    if not math.isfinite(value):
-        raise _bar_price_error(column, row, raw)
-    return value
+    return _read_bar_cell(row, column, raw)
 
 
 def _row_value(row: Any, column: str) -> float | None:
@@ -220,17 +232,7 @@ def _row_value(row: Any, column: str) -> float | None:
     raw = _row_cell(row, column)
     if raw is None:
         return None
-    if is_bool_value(raw):
-        raise _bar_price_error(column, row, raw)
-    try:
-        if bool(pd.isna(raw)):
-            return None
-    except (TypeError, ValueError):
-        pass
-    try:
-        return parse_money(raw)
-    except MoneyParseError as exc:
-        raise _bar_price_error(column, row, raw) from exc
+    return _read_bar_cell(row, column, raw)
 
 
 def has_ask_side(row: Any) -> bool:

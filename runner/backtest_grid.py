@@ -34,6 +34,14 @@ from runner.engines.base import (
 )
 from runner.engines.contract import resolve_intrabar_timeframe
 from runner.engines.registry import get_engine
+from runner.engines.rules import (
+    RULES_ARG_HELP,
+    BacktestRuleSet,
+    RuleSetInput,
+    canonical_rule_set,
+    normalize_rule_set,
+    parse_rules_arg,
+)
 from runner.grid_identity import (
     GRID_IDENTITY_KEY,
     cell_identity,
@@ -42,7 +50,11 @@ from runner.grid_identity import (
 )
 from runner.job import ManifestMismatchError, run_job
 from runner.job_grid import ROUTING_MARKERS, log_pin_fallback, probe_cell_job_spec
-from runner.run_request import EngineRunRequest, build_backtest_config
+from runner.run_request import (
+    EngineRunRequest,
+    build_backtest_config,
+    check_engine_applies_rules,
+)
 from runner.slippage import SLIPPAGE_CAPABLE_ENGINES, assert_slippage_supported
 from runner.stats import EXECUTION_CONTEXT_CELL_KEPT_KEYS, merge_canonical_stats
 from shared import backtest_store, ohlcv_store
@@ -174,6 +186,7 @@ def build_cli_command(
     save_sqlite: bool = True,
     keep_indicators: bool = False,
     result_id: str = "",
+    rules: RuleSetInput = None,
 ) -> list[str]:
     folded_max_position_exposure_pct = resolve_legacy_max_position_kwarg(
         max_position_exposure_pct,
@@ -214,6 +227,14 @@ def build_cli_command(
         cmd.extend(["--max-leverage", str(max_leverage)])
     if params:
         cmd.extend(["--params", json.dumps(params, separators=(",", ":"))])
+    canonical_rules = canonical_rule_set(rules)
+    if canonical_rules is not None:
+        # #431: the child must run the SAME rules the parent stamps into the
+        # cell identity — the canonical (defaults-resolved) form, not a
+        # re-spelling that could drift.
+        cmd.extend(
+            ["--rules", json.dumps(canonical_rules, separators=(",", ":"))]
+        )
     if data_dir:
         cmd.extend(["--data-dir", data_dir])
     if not save_sqlite:
@@ -335,6 +356,7 @@ def _cell_identity(
             normalized_timeframe, request.intrabar_resolution or "open_close"
         )
         or "",
+        rules=request.rules,
     )
 
 
@@ -629,6 +651,9 @@ class CellRequest:
     save_sqlite: bool = True
     keep_indicators: bool = False
     max_position_pct: float | None = None
+    #: #431 rule set, already normalised (``None`` = rule-free). Part of the
+    #: cell identity, the job spec and the legacy ``EngineRunRequest`` alike.
+    rules: BacktestRuleSet | None = None
 
 
 def _run_routed_cell_spec(
@@ -724,6 +749,7 @@ def _run_legacy_cell(
             modeling_resolution=intrabar_resolution or "open_close",
             data_dir=data_dir,
             parameters=resolved_parameters,
+            rules=request.rules,
         ),
         engine=engine_adapter,
     )
@@ -921,6 +947,7 @@ def _run_backtest_in_process_body(
         max_leverage=request.max_leverage,
         modeling_resolution=intrabar_resolution or "open_close",
         data_root=data_dir,
+        rules=request.rules,
     )
     spec_inexpressible = spec is None
     if spec_inexpressible:
@@ -1028,6 +1055,7 @@ def run_one_backtest(
     use_subprocess: bool = False,
     save_sqlite: bool = True,
     keep_indicators: bool = False,
+    rules: RuleSetInput = None,
 ) -> dict[str, Any]:
     # start/end are resolve-or-detect as a pair: _resolve_dates_for_equity fills
     # both-or-neither from the same detection, so the reported window and the
@@ -1051,6 +1079,7 @@ def run_one_backtest(
         skip_existing=skip_existing,
         save_sqlite=save_sqlite,
         keep_indicators=keep_indicators,
+        rules=normalize_rule_set(rules),
     )
     result = _init_cell_result(request)
     if result["status"] != "pending":
@@ -1083,6 +1112,7 @@ def run_one_backtest(
         save_sqlite=save_sqlite,
         keep_indicators=keep_indicators,
         result_id=run_id,
+        rules=request.rules,
     )
     result["cmd"] = " ".join(cmd)
 
@@ -1278,6 +1308,7 @@ def run_backtest_grid(
     save_sqlite: bool = True,
     keep_indicators: bool = False,
     max_position_pct: float | None = None,
+    rules: RuleSetInput = None,
 ) -> dict[str, Any]:
     """Run one strategy across every symbol/timeframe combination.
 
@@ -1285,6 +1316,12 @@ def run_backtest_grid(
     trade; ``max_position_exposure_pct`` caps the notional of ONE position as
     a fraction of equity. ``max_position_pct`` is a deprecated alias of
     ``max_position_exposure_pct``.
+
+    ``rules`` (#431) is the per-run rule set every cell applies — on the
+    job-spec route, the legacy direct route and the ``--subprocess`` route
+    (``runner.cli run --rules``) alike — and it is part of every cell's
+    identity. An engine that cannot apply it refuses the whole grid up
+    front rather than failing (or, worse, silently ignoring it in) each cell.
     """
     max_position_exposure_pct = resolve_legacy_max_position_kwarg(
         max_position_exposure_pct,
@@ -1307,6 +1344,9 @@ def run_backtest_grid(
     # believes slippage was applied.
     assert_slippage_supported(engine, params)
     _assert_native_strategy_parameters(engine, strategy, params)
+    rule_set = normalize_rule_set(rules)
+    if rule_set is not None:
+        check_engine_applies_rules(get_engine(engine), rule_set, engine_label=engine)
 
     summary: dict[str, Any] = {
         "started_at": datetime.now(timezone.utc).isoformat(),
@@ -1328,6 +1368,8 @@ def run_backtest_grid(
         "skip_existing": skip_existing,
         "use_subprocess": use_subprocess,
         "save_sqlite": save_sqlite,
+        # Only a ruled grid grows the key: a rule-free summary stays as it was.
+        **({"rules": canonical_rule_set(rule_set)} if rule_set is not None else {}),
         "runs": [],
     }
 
@@ -1352,6 +1394,7 @@ def run_backtest_grid(
             "use_subprocess": use_subprocess,
             "save_sqlite": save_sqlite,
             "keep_indicators": keep_indicators,
+            "rules": rule_set,
         }
         for symbol in normalized_symbols
         for timeframe in normalized_timeframes
@@ -1426,6 +1469,7 @@ def main() -> None:
     parser.add_argument("--resume", action="store_true", help="Skip cells with existing output JSON")
     parser.add_argument("--subprocess", action="store_true", help="Run each grid cell via runner.cli subprocess instead of in-process")
     parser.add_argument("--skip-sqlite", action="store_true", help="Do not persist grid cells to SQLite")
+    parser.add_argument("--rules", default="", help=RULES_ARG_HELP)
     args = parser.parse_args()
     ensure_log_dir()
 
@@ -1453,6 +1497,7 @@ def main() -> None:
         skip_existing=args.resume,
         use_subprocess=args.subprocess,
         save_sqlite=not args.skip_sqlite,
+        rules=parse_rules_arg(args.rules),
     )
     print(json.dumps(summary, indent=2, ensure_ascii=False))
     if summary["failed"]:

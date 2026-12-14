@@ -178,3 +178,19 @@ jobs:
           ./actionlint --version
       - name: Lint workflows
         run: ./actionlint
+      # shellcheck for the repo's shell scripts (config in .shellcheckrc). Pinned
+      # the same way as actionlint; the release publishes no checksum file, so
+      # the sha256 below was computed from the v0.11.0 archive when pinned.
+      # actionlint above lints workflow `run:` blocks with the shellcheck
+      # bundled in its own pinned release; this one is the pinned release for
+      # scripts/**/*.sh.
+      - name: Install shellcheck
+        run: |
+          set -euo pipefail
+          curl -fsSL --proto '=https' --proto-redir '=https' -o shellcheck.tar.xz \
+            https://github.com/koalaman/shellcheck/releases/download/v0.11.0/shellcheck-v0.11.0.linux.x86_64.tar.xz
+          echo "8c3be12b05d5c177a04c29e3c78ce89ac86f1595681cab149b65b97c4e227198  shellcheck.tar.xz" | sha256sum -c -
+          tar -xJf shellcheck.tar.xz --strip-components=1 shellcheck-v0.11.0/shellcheck
+          ./shellcheck --version
+      - name: Lint shell scripts
+        run: git ls-files -z 'scripts/*.sh' | xargs -0 ./shellcheck

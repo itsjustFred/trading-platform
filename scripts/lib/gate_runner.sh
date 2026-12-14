@@ -1,3 +1,4 @@
+# shellcheck shell=bash
 # Shared body of the gate runner. Sourced by scripts/gate-tests.sh, and sourced by
 # tests/test_gate_tests_harness.py so the runner's own rules are tested rather than assumed.
 #

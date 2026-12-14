@@ -56,8 +56,9 @@ same ``tick_value / tick_size`` factor.
 
 from __future__ import annotations
 
+import json
 from dataclasses import dataclass, field
-from typing import Literal
+from typing import Any, Literal, Mapping
 
 from pydantic import BaseModel, ConfigDict, Field
 
@@ -225,6 +226,93 @@ class BacktestRuleSet(BaseModel):
 
     broker_volume: BrokerVolumeRule | None = None
     loss_breaker: LossBreakerRule | None = None
+
+
+#: The ``rules`` input shape every entry point accepts (grid, matrix,
+#: walk-forward, ``EngineRunRequest``, ``cell_identity``): a validated rule
+#: set, a plain mapping in the spec's ``rules`` shape, or ``None``.
+RuleSetInput = BacktestRuleSet | Mapping[str, Any] | None
+
+
+def coerce_rule_set(rules: RuleSetInput) -> BacktestRuleSet | None:
+    """Validate a mapping into :class:`BacktestRuleSet`; pass a model/``None`` through.
+
+    An unknown rule name or field fails here, like it does at spec load.
+    """
+    if isinstance(rules, Mapping):
+        return BacktestRuleSet.model_validate(rules)
+    return rules
+
+
+def configured_rule_names(rules: RuleSetInput) -> frozenset[str]:
+    """The rule blocks ``rules`` actually configures (non-``None`` fields)."""
+    rule_set = coerce_rule_set(rules)
+    if rule_set is None:
+        return frozenset()
+    return frozenset(
+        name
+        for name in type(rule_set).model_fields
+        if getattr(rule_set, name) is not None
+    )
+
+
+def normalize_rule_set(rules: RuleSetInput) -> BacktestRuleSet | None:
+    """The validated rule set, or ``None`` when it configures no rule.
+
+    The entry points that grew a ``rules`` knob after #576 (grid, matrix,
+    walk-forward, ``runner.cli``) normalise through here so an empty
+    section (``{}``) is the same run as no section at all — byte-identical
+    results, the same ``cell_identity`` and no ``rules`` key on the job spec.
+    """
+    rule_set = coerce_rule_set(rules)
+    if rule_set is None:
+        return None
+    return rule_set if configured_rule_names(rule_set) else None
+
+
+def canonical_rule_set(rules: RuleSetInput) -> dict[str, Any] | None:
+    """A JSON-ready, defaults-resolved form of ``rules``, ``None`` when empty.
+
+    Two spellings of the same rules (``{"broker_volume": {}}`` and
+    ``{"broker_volume": {"mode": "refuse"}}``) canonicalise identically, so
+    ``runner.grid_identity.cell_identity`` treats them as one run and the
+    ``runner.cli run --rules`` child receives exactly what the parent
+    validated.
+    """
+    rule_set = normalize_rule_set(rules)
+    if rule_set is None:
+        return None
+    return {
+        name: getattr(rule_set, name).model_dump(mode="json")
+        for name in sorted(configured_rule_names(rule_set))
+    }
+
+
+#: ``--help`` text shared by every CLI that takes ``--rules``.
+RULES_ARG_HELP = (
+    "Backtest rule set (#431) as a JSON object, e.g. "
+    '\'{"broker_volume": {"mode": "refuse"}}\' or \'{"loss_breaker": {}}\'. '
+    "Default: no rules. See docs/backtest_job_spec.md 'Rule sets'."
+)
+
+
+def parse_rules_arg(raw: str | None) -> BacktestRuleSet | None:
+    """Parse a ``--rules`` CLI value (a JSON object) into a rule set.
+
+    Blank means "no rules". Anything that is not a JSON object, or that
+    names an unknown rule/field, raises ``ValueError`` — a typo must never
+    run the backtest rule-free.
+    """
+    text = str(raw or "").strip()
+    if not text:
+        return None
+    try:
+        payload = json.loads(text)
+    except json.JSONDecodeError as exc:
+        raise ValueError(f"--rules must be a JSON object: {exc}") from exc
+    if not isinstance(payload, dict):
+        raise ValueError("--rules must decode to a JSON object")
+    return normalize_rule_set(BacktestRuleSet.model_validate(payload))
 
 
 @dataclass(frozen=True)

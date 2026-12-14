@@ -45,6 +45,14 @@ from runner.engines.base import (
     resolve_legacy_max_position_kwarg,
     resolve_strategy_parameters,
 )
+from runner.engines.rules import (
+    RULES_ARG_HELP,
+    BacktestRuleSet,
+    RuleSetInput,
+    canonical_rule_set,
+    normalize_rule_set,
+    parse_rules_arg,
+)
 from runner.job import ManifestMismatchError
 from runner.job_grid import (
     ROUTING_MARKERS,
@@ -53,7 +61,11 @@ from runner.job_grid import (
     probe_cell_job_spec,
     run_cell_job,
 )
-from runner.run_request import EngineRunRequest, build_backtest_config
+from runner.run_request import (
+    EngineRunRequest,
+    build_backtest_config,
+    check_engine_applies_rules,
+)
 from runner.slippage import assert_slippage_supported
 from shared.backtest_store import save_grid_result
 from shared.constants import DATA_DIR
@@ -398,6 +410,7 @@ def _run_strategy_matrix_cell(
     use_subprocess: bool,
     save_sqlite: bool,
     keep_indicators: bool,
+    rules: BacktestRuleSet | None = None,
 ) -> dict[str, Any]:
     strategy_engine = engine or entry.engine
     require_generated_strategy_approval(str(entry.file_path))
@@ -425,6 +438,7 @@ def _run_strategy_matrix_cell(
         use_subprocess=use_subprocess,
         save_sqlite=save_sqlite,
         keep_indicators=keep_indicators,
+        rules=rules,
     )
     (strategy_output_dir / "grid_summary.json").write_text(
         json.dumps(summary, indent=2, ensure_ascii=False),
@@ -581,6 +595,7 @@ def run_backtest_matrix(
     keep_indicators: bool = False,
     strategies_dir: Path = Path("strategies"),
     max_position_pct: float | None = None,
+    rules: RuleSetInput = None,
 ) -> dict[str, Any]:
     """Run every selected strategy over the symbol/timeframe grid.
 
@@ -588,7 +603,12 @@ def run_backtest_matrix(
     trade; ``max_position_exposure_pct`` caps the notional of ONE position as
     a fraction of equity. ``max_position_pct`` is a deprecated alias of
     ``max_position_exposure_pct``.
+
+    ``rules`` (#431) is handed to every strategy's
+    :func:`runner.backtest_grid.run_backtest_grid`; every strategy's engine
+    must apply it — checked for all of them before any cell runs.
     """
+    rule_set = normalize_rule_set(rules)
     max_position_exposure_pct = resolve_legacy_max_position_kwarg(
         max_position_exposure_pct,
         max_position_pct,
@@ -643,6 +663,14 @@ def run_backtest_matrix(
     # repeats the check per strategy as a second line of defence.
     for entry in entries:
         assert_slippage_supported(engine or entry.engine, params)
+        # #431: same fail-fast for a rule set — a strategy whose engine
+        # cannot apply it must refuse the matrix, not run rule-free.
+        if rule_set is not None:
+            check_engine_applies_rules(
+                get_engine(engine or entry.engine),
+                rule_set,
+                engine_label=engine or entry.engine,
+            )
 
     all_rows: list[dict[str, Any]] = []
     all_daily_rows: list[dict[str, Any]] = []
@@ -704,6 +732,7 @@ def run_backtest_matrix(
             "use_subprocess": use_subprocess,
             "save_sqlite": save_sqlite,
             "keep_indicators": keep_indicators,
+            "rules": rule_set,
         }
         for entry in entries
     ]
@@ -807,6 +836,8 @@ def run_backtest_matrix(
         "skip_existing": skip_existing,
         "use_subprocess": use_subprocess,
         "save_sqlite": save_sqlite,
+        # Only a ruled matrix grows the key: a rule-free summary is unchanged.
+        **({"rules": canonical_rule_set(rule_set)} if rule_set is not None else {}),
         "requested_cells": len(entries) * len(normalized_symbols) * len(normalized_timeframes),
         "ok_cells": sum(1 for row in all_rows if row.get("status") == "ok"),
         "failed_cells": sum(1 for row in all_rows if row.get("status") == "failed"),
@@ -897,6 +928,7 @@ def main() -> None:
     parser.add_argument(
         "--skip-sqlite", action="store_true", help="Do not persist grid cells to SQLite"
     )
+    parser.add_argument("--rules", default="", help=RULES_ARG_HELP)
     args = parser.parse_args()
     ensure_log_dir()
 
@@ -926,6 +958,7 @@ def main() -> None:
         use_subprocess=args.subprocess,
         save_sqlite=not args.skip_sqlite,
         strategies_dir=args.strategies_dir,
+        rules=parse_rules_arg(args.rules),
     )
     print(json.dumps(summary, indent=2, ensure_ascii=False))
     if summary["failed_cells"]:

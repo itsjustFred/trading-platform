@@ -228,6 +228,13 @@ def save_result_to_sqlite(
         session.exec(delete(IndicatorRecord).where(IndicatorRecord.backtest_id == backtest_id))
 
         stored_data = dict(result.meta.data or {})
+        # Runtime snapshot the DB-first read (#655) rebuilds meta from. When
+        # you add a runtime field to ``BacktestMeta``, add it HERE and to
+        # ``_backtest_meta_from_record`` below — or the row silently serves
+        # the restore default where the artifact carries the real value.
+        # tests/test_backtest_store.py::
+        # test_sqlite_row_round_trips_every_runtime_meta_field fails until
+        # both land.
         stored_data["_backtest_config"] = {
             "risk_per_trade_pct": result.meta.risk_per_trade_pct,
             "max_position_exposure_pct": result.meta.max_position_exposure_pct,
@@ -237,6 +244,15 @@ def save_result_to_sqlite(
             "allow_fallback_stop": result.meta.allow_fallback_stop,
             "reject_missing_stop": result.meta.reject_missing_stop,
             "require_explicit_column_roles": result.meta.require_explicit_column_roles,
+            # The row has no columns for these three, but a DB-first reader
+            # must see the artifact's values, not the model defaults: a
+            # consumer that converts ``initial_capital`` by currency or
+            # annualises on the bar count would otherwise read USD/0/0 for a
+            # EUR base. tests/test_backtest_store.py::
+            # test_sqlite_row_round_trips_every_runtime_meta_field pins it.
+            "currency": result.meta.currency,
+            "duration_days": result.meta.duration_days,
+            "total_bars": result.meta.total_bars,
         }
         scalar_stats = _scalar_stats_for_save(session, backtest_id, result.stats or {})
 
@@ -1184,6 +1200,12 @@ def _build_backtest_equity_curve(equity_rows: list[Any]) -> list[EquityPointMode
 
 
 def _backtest_meta_from_record(backtest: BacktestRecord) -> BacktestMeta:
+    # Mirror of the `_backtest_config` snapshot written by `save` above: a
+    # runtime field added to ``BacktestMeta`` must land in BOTH places, or a
+    # DB-first read restores the default where the artifact carries the real
+    # value. tests/test_backtest_store.py::
+    # test_sqlite_row_round_trips_every_runtime_meta_field fails until both
+    # land.
     data = backtest.data or {}
     runtime = data.get("_backtest_config", {}) if isinstance(data, dict) else {}
     return BacktestMeta(
@@ -1195,6 +1217,9 @@ def _backtest_meta_from_record(backtest: BacktestRecord) -> BacktestMeta:
         backtest_end=backtest.backtest_end,
         data=data,
         initial_capital=backtest.initial_capital,
+        currency=runtime.get("currency", "USD"),
+        duration_days=runtime.get("duration_days", 0),
+        total_bars=runtime.get("total_bars", 0),
         risk_per_trade_pct=runtime.get("risk_per_trade_pct"),
         max_position_exposure_pct=runtime.get("max_position_exposure_pct"),
         max_leverage=runtime.get("max_leverage"),

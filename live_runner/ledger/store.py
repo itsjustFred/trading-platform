@@ -10,6 +10,7 @@ from __future__ import annotations
 
 import hashlib
 import math
+import sys
 from collections.abc import (
     Collection,
     Iterable,
@@ -41,6 +42,7 @@ from sqlalchemy.exc import (
 )
 from sqlmodel import (
     Session,
+    col,
     select,
 )
 from sqlmodel.sql.expression import (
@@ -85,6 +87,7 @@ from shared.models import (
     LiveSignal,
     execution_price_is_usable,
 )
+from shared.money import known_commission
 
 logger = get_logger("database")
 
@@ -809,8 +812,11 @@ def _account_execution_rows_query(
 ) -> Select[tuple[LiveExecutionModel, LiveSignalModel]]:
     return (
         select(LiveExecutionModel, LiveSignalModel)
-        .join(LiveSignalModel, LiveSignalModel.id == LiveExecutionModel.signal_id)
-        .join(LiveDeploymentModel, LiveDeploymentModel.id == LiveSignalModel.deployment_id)
+        .join(LiveSignalModel, col(LiveSignalModel.id) == col(LiveExecutionModel.signal_id))
+        .join(
+            LiveDeploymentModel,
+            col(LiveDeploymentModel.id) == col(LiveSignalModel.deployment_id),
+        )
         .where(LiveDeploymentModel.account_id == account_id)
     )
 
@@ -827,7 +833,7 @@ def _commission_backfill_row(execution: LiveExecutionModel, signal: LiveSignalMo
         "action": str(signal.action or "").strip().lower(),
         "actual_price": float(execution.actual_price or 0.0),
         "filled_qty": float(execution.filled_qty or 0.0),
-        "commission": _optional_commission(execution),
+        **_commission_fields(execution),
         "timestamp": timestamp,
         "broker_order_id": str(execution.broker_order_id or ""),
     }
@@ -848,10 +854,10 @@ def list_live_executions_missing_commission(
     with get_session() as session:
         rows = session.exec(
             _account_execution_rows_query(normalized_account_id)
-            .where(LiveExecutionModel.commission.is_(None))
+            .where(col(LiveExecutionModel.commission).is_(None))
             .where(LiveExecutionModel.timestamp >= _naive_utc(since))
             .where(LiveExecutionModel.timestamp < _naive_utc(until))
-            .order_by(LiveExecutionModel.timestamp.asc(), LiveExecutionModel.id.asc())
+            .order_by(col(LiveExecutionModel.timestamp).asc(), col(LiveExecutionModel.id).asc())
         ).all()
     return [_commission_backfill_row(execution, signal) for execution, signal in rows]
 
@@ -873,8 +879,8 @@ def list_live_executions_for_broker_orders(
     with get_session() as session:
         rows = session.exec(
             _account_execution_rows_query(normalized_account_id)
-            .where(LiveExecutionModel.broker_order_id.in_(order_ids))
-            .order_by(LiveExecutionModel.timestamp.asc(), LiveExecutionModel.id.asc())
+            .where(col(LiveExecutionModel.broker_order_id).in_(order_ids))
+            .order_by(col(LiveExecutionModel.timestamp).asc(), col(LiveExecutionModel.id).asc())
         ).all()
     return [_commission_backfill_row(execution, signal) for execution, signal in rows]
 
@@ -907,8 +913,8 @@ def apply_live_execution_commissions(account_id: str, commissions: Mapping[str, 
         try:
             rows = session.exec(
                 _account_execution_rows_query(normalized_account_id)
-                .where(LiveExecutionModel.id.in_(sorted(updates)))
-                .where(LiveExecutionModel.commission.is_(None))
+                .where(col(LiveExecutionModel.id).in_(sorted(updates)))
+                .where(col(LiveExecutionModel.commission).is_(None))
             ).all()
             if len(rows) != len(updates):
                 session.rollback()
@@ -1022,7 +1028,7 @@ def get_live_signal_account_id(signal_id: str) -> str | None:
             select(LiveDeploymentModel.account_id)
             .join(
                 LiveSignalModel,
-                LiveSignalModel.deployment_id == LiveDeploymentModel.id,
+                col(LiveSignalModel.deployment_id) == col(LiveDeploymentModel.id),
             )
             .where(LiveSignalModel.id == normalized_signal_id)
         ).first()
@@ -1067,7 +1073,7 @@ def list_live_execution_broker_position_ids(signal_id: str) -> list[int]:
         rows = session.exec(
             select(LiveExecutionModel.broker_position_id)
             .where(LiveExecutionModel.signal_id == normalized_signal_id)
-            .where(LiveExecutionModel.broker_position_id.is_not(None))
+            .where(col(LiveExecutionModel.broker_position_id).is_not(None))
             .distinct()
         ).all()
     return sorted(
@@ -1098,13 +1104,13 @@ def list_live_broker_position_attributions(account_id: str) -> list[dict[str, An
                 LiveSignalModel.deployment_id,
                 LiveExecutionModel.broker_position_id,
             )
-            .join(LiveSignalModel, LiveExecutionModel.signal_id == LiveSignalModel.id)
+            .join(LiveSignalModel, col(LiveExecutionModel.signal_id) == col(LiveSignalModel.id))
             .join(
                 LiveDeploymentModel,
-                LiveSignalModel.deployment_id == LiveDeploymentModel.id,
+                col(LiveSignalModel.deployment_id) == col(LiveDeploymentModel.id),
             )
             .where(LiveDeploymentModel.account_id == normalized_account_id)
-            .where(LiveExecutionModel.broker_position_id.is_not(None))
+            .where(col(LiveExecutionModel.broker_position_id).is_not(None))
             .distinct()
         ).all()
     return [
@@ -1134,7 +1140,7 @@ def live_execution_dedupe_keys_present(dedupe_keys: Iterable[str]) -> set[str]:
     with get_session() as session:
         rows = session.exec(
             select(LiveExecutionModel.dedupe_key).where(
-                LiveExecutionModel.dedupe_key.in_(normalized_keys)
+                col(LiveExecutionModel.dedupe_key).in_(normalized_keys)
             )
         ).all()
     return {str(row) for row in rows}
@@ -1532,7 +1538,7 @@ def list_live_ledger_reconciliation_deal_ids(account_id: str) -> set[int]:
         rows = session.exec(
             select(LiveControlAuditModel.detail_json)
             .where(LiveControlAuditModel.action == LEDGER_RECONCILIATION_AUDIT_ACTION)
-            .where(LiveControlAuditModel.target_id.like(like_pattern, escape="\\"))
+            .where(col(LiveControlAuditModel.target_id).like(like_pattern, escape="\\"))
         ).all()
     deal_ids: set[int] = set()
     for detail in rows:
@@ -1570,7 +1576,7 @@ def list_live_ledger_reconciliation_flag_entries(
                 LiveControlAuditModel.created_at,
             )
             .where(LiveControlAuditModel.action == LEDGER_RECONCILIATION_AUDIT_ACTION)
-            .where(LiveControlAuditModel.target_id.like(like_pattern, escape="\\"))
+            .where(col(LiveControlAuditModel.target_id).like(like_pattern, escape="\\"))
         ).all()
     return [
         {
@@ -1625,7 +1631,7 @@ def get_live_deployment_net_filled_qty(deployment_id: str, symbol: str) -> float
                 LiveSignalModel.action,
                 func.coalesce(func.sum(LiveExecutionModel.filled_qty), 0.0),
             )
-            .join(LiveExecutionModel, LiveExecutionModel.signal_id == LiveSignalModel.id)
+            .join(LiveExecutionModel, col(LiveExecutionModel.signal_id) == col(LiveSignalModel.id))
             .where(LiveSignalModel.deployment_id == normalized_deployment_id)
             .where(func.upper(LiveSignalModel.symbol) == normalized_symbol)
             .group_by(LiveSignalModel.action)
@@ -1658,14 +1664,14 @@ def _unfilled_entry_signal_rows(
     """
     init_db()
     with get_session() as session:
-        statement = select(
-            LiveSignalModel.id,
-            LiveSignalModel.symbol,
-            LiveSignalModel.broker_order_id,
-            LiveSignalModel.action,
-            LiveSignalModel.source,
-            LiveSignalModel.metadata_json,
-        ).where(LiveSignalModel.deployment_id == normalized_deployment_id)
+        statement = select(  # type: ignore[call-overload]  # sqlmodel types select() up to 4 columns
+            col(LiveSignalModel.id),
+            col(LiveSignalModel.symbol),
+            col(LiveSignalModel.broker_order_id),
+            col(LiveSignalModel.action),
+            col(LiveSignalModel.source),
+            col(LiveSignalModel.metadata_json),
+        ).where(col(LiveSignalModel.deployment_id) == normalized_deployment_id)
         if normalized_symbol:
             statement = statement.where(
                 func.upper(LiveSignalModel.symbol) == normalized_symbol
@@ -1676,7 +1682,7 @@ def _unfilled_entry_signal_rows(
                 LiveExecutionModel.signal_id,
                 func.coalesce(func.sum(LiveExecutionModel.filled_qty), 0.0),
             )
-            .join(LiveSignalModel, LiveExecutionModel.signal_id == LiveSignalModel.id)
+            .join(LiveSignalModel, col(LiveExecutionModel.signal_id) == col(LiveSignalModel.id))
             .where(LiveSignalModel.deployment_id == normalized_deployment_id)
             .group_by(LiveExecutionModel.signal_id)
         ).all()
@@ -1930,13 +1936,13 @@ def list_live_deployment_order_refs_by_symbol(
     init_db()
     with get_session() as session:
         signal_rows = session.exec(
-            select(
-                LiveSignalModel.id,
-                LiveSignalModel.symbol,
-                LiveSignalModel.broker_order_id,
-                LiveSignalModel.source,
-                LiveSignalModel.metadata_json,
-            ).where(LiveSignalModel.deployment_id == normalized_deployment_id)
+            select(  # type: ignore[call-overload]  # sqlmodel types select() up to 4 columns
+                col(LiveSignalModel.id),
+                col(LiveSignalModel.symbol),
+                col(LiveSignalModel.broker_order_id),
+                col(LiveSignalModel.source),
+                col(LiveSignalModel.metadata_json),
+            ).where(col(LiveSignalModel.deployment_id) == normalized_deployment_id)
         ).all()
     refs_by_symbol: dict[str, set[str]] = {}
     unattributed_refs: set[str] = set()
@@ -1991,7 +1997,7 @@ def list_live_deployment_signal_symbols(
     with get_session() as session:
         rows = session.exec(
             select(LiveSignalModel.deployment_id, LiveSignalModel.symbol).where(
-                LiveSignalModel.deployment_id.in_(normalized_ids)
+                col(LiveSignalModel.deployment_id).in_(normalized_ids)
             )
         ).all()
     symbols_by_deployment: dict[str, set[str]] = {}
@@ -2120,22 +2126,22 @@ def list_live_deployment_open_entry_counts_by_symbol(
     init_db()
     with get_session() as session:
         signal_rows = session.exec(
-            select(
-                LiveSignalModel.id,
-                LiveSignalModel.symbol,
-                LiveSignalModel.timestamp,
-                LiveSignalModel.action,
-                LiveSignalModel.broker_order_id,
-                LiveSignalModel.source,
-                LiveSignalModel.metadata_json,
-            ).where(LiveSignalModel.deployment_id == normalized_deployment_id)
+            select(  # type: ignore[call-overload]  # sqlmodel types select() up to 4 columns
+                col(LiveSignalModel.id),
+                col(LiveSignalModel.symbol),
+                col(LiveSignalModel.timestamp),
+                col(LiveSignalModel.action),
+                col(LiveSignalModel.broker_order_id),
+                col(LiveSignalModel.source),
+                col(LiveSignalModel.metadata_json),
+            ).where(col(LiveSignalModel.deployment_id) == normalized_deployment_id)
         ).all()
         fill_rows = session.exec(
             select(
                 LiveExecutionModel.signal_id,
                 func.coalesce(func.sum(LiveExecutionModel.filled_qty), 0.0),
             )
-            .join(LiveSignalModel, LiveExecutionModel.signal_id == LiveSignalModel.id)
+            .join(LiveSignalModel, col(LiveExecutionModel.signal_id) == col(LiveSignalModel.id))
             .where(LiveSignalModel.deployment_id == normalized_deployment_id)
             .group_by(LiveExecutionModel.signal_id)
         ).all()
@@ -2293,15 +2299,15 @@ def list_live_deployment_open_position_lots(
     init_db()
     with get_session() as session:
         signal_rows = session.exec(
-            select(
-                LiveSignalModel.id,
-                LiveSignalModel.symbol,
-                LiveSignalModel.timestamp,
-                LiveSignalModel.action,
-                LiveSignalModel.broker_order_id,
-                LiveSignalModel.source,
-                LiveSignalModel.metadata_json,
-            ).where(LiveSignalModel.deployment_id == normalized_deployment_id)
+            select(  # type: ignore[call-overload]  # sqlmodel types select() up to 4 columns
+                col(LiveSignalModel.id),
+                col(LiveSignalModel.symbol),
+                col(LiveSignalModel.timestamp),
+                col(LiveSignalModel.action),
+                col(LiveSignalModel.broker_order_id),
+                col(LiveSignalModel.source),
+                col(LiveSignalModel.metadata_json),
+            ).where(col(LiveSignalModel.deployment_id) == normalized_deployment_id)
             .where(func.upper(LiveSignalModel.symbol) == normalized_symbol)
         ).all()
         fill_rows = session.exec(
@@ -2309,7 +2315,7 @@ def list_live_deployment_open_position_lots(
                 LiveExecutionModel.signal_id,
                 func.coalesce(func.sum(LiveExecutionModel.filled_qty), 0.0),
             )
-            .join(LiveSignalModel, LiveExecutionModel.signal_id == LiveSignalModel.id)
+            .join(LiveSignalModel, col(LiveExecutionModel.signal_id) == col(LiveSignalModel.id))
             .where(LiveSignalModel.deployment_id == normalized_deployment_id)
             .where(func.upper(LiveSignalModel.symbol) == normalized_symbol)
             .group_by(LiveExecutionModel.signal_id)
@@ -2350,15 +2356,15 @@ def list_live_account_open_position_lots(account_id: str) -> list[dict[str, Any]
     init_db()
     with get_session() as session:
         signal_rows = session.exec(
-            select(
-                LiveSignalModel.deployment_id,
-                LiveSignalModel.id,
-                LiveSignalModel.symbol,
-                LiveSignalModel.timestamp,
-                LiveSignalModel.action,
-                LiveSignalModel.broker_order_id,
-                LiveSignalModel.source,
-                LiveSignalModel.metadata_json,
+            select(  # type: ignore[call-overload]  # sqlmodel types select() up to 4 columns
+                col(LiveSignalModel.deployment_id),
+                col(LiveSignalModel.id),
+                col(LiveSignalModel.symbol),
+                col(LiveSignalModel.timestamp),
+                col(LiveSignalModel.action),
+                col(LiveSignalModel.broker_order_id),
+                col(LiveSignalModel.source),
+                col(LiveSignalModel.metadata_json),
             )
             .join(
                 LiveDeploymentModel,
@@ -2371,10 +2377,10 @@ def list_live_account_open_position_lots(account_id: str) -> list[dict[str, Any]
                 LiveExecutionModel.signal_id,
                 func.coalesce(func.sum(LiveExecutionModel.filled_qty), 0.0),
             )
-            .join(LiveSignalModel, LiveExecutionModel.signal_id == LiveSignalModel.id)
+            .join(LiveSignalModel, col(LiveExecutionModel.signal_id) == col(LiveSignalModel.id))
             .join(
                 LiveDeploymentModel,
-                LiveSignalModel.deployment_id == LiveDeploymentModel.id,
+                col(LiveSignalModel.deployment_id) == col(LiveDeploymentModel.id),
             )
             .where(LiveDeploymentModel.account_id == normalized_account_id)
             .group_by(LiveExecutionModel.signal_id)
@@ -2448,8 +2454,11 @@ def get_account_net_filled_qty_by_deployment(account_id: str, symbol: str) -> di
                 LiveSignalModel.action,
                 func.coalesce(func.sum(LiveExecutionModel.filled_qty), 0.0),
             )
-            .join(LiveExecutionModel, LiveExecutionModel.signal_id == LiveSignalModel.id)
-            .join(LiveDeploymentModel, LiveDeploymentModel.id == LiveSignalModel.deployment_id)
+            .join(LiveExecutionModel, col(LiveExecutionModel.signal_id) == col(LiveSignalModel.id))
+            .join(
+                LiveDeploymentModel,
+                col(LiveDeploymentModel.id) == col(LiveSignalModel.deployment_id),
+            )
             .where(LiveDeploymentModel.account_id == normalized_account_id)
             .where(func.upper(LiveSignalModel.symbol) == normalized_symbol)
             .group_by(LiveSignalModel.deployment_id, LiveSignalModel.action)
@@ -2485,8 +2494,11 @@ def list_live_account_filled_symbols(account_id: str) -> list[str]:
     with get_session() as session:
         rows = session.exec(
             select(func.distinct(func.upper(LiveSignalModel.symbol)))
-            .join(LiveExecutionModel, LiveExecutionModel.signal_id == LiveSignalModel.id)
-            .join(LiveDeploymentModel, LiveDeploymentModel.id == LiveSignalModel.deployment_id)
+            .join(LiveExecutionModel, col(LiveExecutionModel.signal_id) == col(LiveSignalModel.id))
+            .join(
+                LiveDeploymentModel,
+                col(LiveDeploymentModel.id) == col(LiveSignalModel.deployment_id),
+            )
             .where(LiveDeploymentModel.account_id == normalized_account_id)
         ).all()
     return sorted({str(symbol).strip().upper() for symbol in rows if str(symbol or "").strip()})
@@ -2506,15 +2518,15 @@ def list_live_account_order_expectations(account_id: str) -> list[dict[str, Any]
     init_db()
     with get_session() as session:
         rows = session.exec(
-            select(
-                LiveSignalModel.id,
-                LiveSignalModel.deployment_id,
-                LiveSignalModel.symbol,
-                LiveSignalModel.action,
-                LiveSignalModel.broker_order_id,
-                LiveSignalModel.metadata_json,
-                LiveSignalModel.timestamp,
-                func.coalesce(func.sum(LiveExecutionModel.filled_qty), 0.0),
+            select(  # type: ignore[call-overload]  # sqlmodel types select() up to 4 columns
+                col(LiveSignalModel.id),
+                col(LiveSignalModel.deployment_id),
+                col(LiveSignalModel.symbol),
+                col(LiveSignalModel.action),
+                col(LiveSignalModel.broker_order_id),
+                col(LiveSignalModel.metadata_json),
+                col(LiveSignalModel.timestamp),
+                func.coalesce(func.sum(col(LiveExecutionModel.filled_qty)), 0.0),
             )
             .join(LiveDeploymentModel, LiveDeploymentModel.id == LiveSignalModel.deployment_id)
             .outerjoin(LiveExecutionModel, LiveExecutionModel.signal_id == LiveSignalModel.id)
@@ -2623,12 +2635,12 @@ def _list_unfilled_exit_orders(
         # Two queries rather than one grouped join: grouping by a JSON column is
         # not portable across database dialects.
         signal_query = (
-            select(
-                LiveSignalModel.id,
-                LiveSignalModel.deployment_id,
-                LiveSignalModel.broker_order_id,
-                LiveSignalModel.metadata_json,
-                LiveSignalModel.action,
+            select(  # type: ignore[call-overload]  # sqlmodel types select() up to 4 columns
+                col(LiveSignalModel.id),
+                col(LiveSignalModel.deployment_id),
+                col(LiveSignalModel.broker_order_id),
+                col(LiveSignalModel.metadata_json),
+                col(LiveSignalModel.action),
             )
             .where(func.upper(LiveSignalModel.symbol) == normalized_symbol)
         )
@@ -2637,7 +2649,7 @@ def _list_unfilled_exit_orders(
                 LiveExecutionModel.signal_id,
                 func.coalesce(func.sum(LiveExecutionModel.filled_qty), 0.0),
             )
-            .join(LiveSignalModel, LiveExecutionModel.signal_id == LiveSignalModel.id)
+            .join(LiveSignalModel, col(LiveExecutionModel.signal_id) == col(LiveSignalModel.id))
             .where(func.upper(LiveSignalModel.symbol) == normalized_symbol)
             .group_by(LiveExecutionModel.signal_id)
         )
@@ -2649,7 +2661,8 @@ def _list_unfilled_exit_orders(
                 LiveDeploymentModel, LiveDeploymentModel.id == LiveSignalModel.deployment_id
             ).where(LiveDeploymentModel.account_id == account_id)
             fill_query = fill_query.join(
-                LiveDeploymentModel, LiveDeploymentModel.id == LiveSignalModel.deployment_id
+                LiveDeploymentModel,
+                col(LiveDeploymentModel.id) == col(LiveSignalModel.deployment_id),
             ).where(LiveDeploymentModel.account_id == account_id)
         if exclude_deployment_id is not None:
             signal_query = signal_query.where(
@@ -2665,8 +2678,9 @@ def _list_unfilled_exit_orders(
             continue
         filled_qty = float(fills.get(signal_id) or 0.0)
         requested_qty: float | None
+        raw_requested_qty = metadata.get("explicit_qty", metadata.get("qty"))
         try:
-            requested_qty = abs(float(metadata.get("explicit_qty", metadata.get("qty"))))
+            requested_qty = None if raw_requested_qty is None else abs(float(raw_requested_qty))
         except (TypeError, ValueError):
             requested_qty = None
         if requested_qty is not None and not math.isfinite(requested_qty):
@@ -2715,7 +2729,7 @@ def _exit_reprotection_qualifying_statement(
         select(LiveSignalModel)
         .join(
             LiveDeploymentModel,
-            LiveDeploymentModel.id == LiveSignalModel.deployment_id,
+            col(LiveDeploymentModel.id) == col(LiveSignalModel.deployment_id),
         )
         .where(LiveDeploymentModel.account_id == account_id)
         .where(
@@ -2793,11 +2807,11 @@ def list_pending_exit_reprotections(
     statement = (
         select(LiveSignalModel)
         .where(
-            LiveSignalModel.id.in_(
+            col(LiveSignalModel.id).in_(
                 select(ranked.c.row_id).where(ranked.c.symbol_rank == 1)
             )
         )
-        .order_by(LiveSignalModel.timestamp.desc(), LiveSignalModel.id.desc())
+        .order_by(col(LiveSignalModel.timestamp).desc(), col(LiveSignalModel.id).desc())
     )
     with get_session() as session:
         rows = session.exec(statement).all()
@@ -2880,7 +2894,7 @@ def earliest_live_signal_timestamp(
         select(func.min(LiveSignalModel.timestamp))
         .join(
             LiveDeploymentModel,
-            LiveDeploymentModel.id == LiveSignalModel.deployment_id,
+            col(LiveDeploymentModel.id) == col(LiveSignalModel.deployment_id),
         )
         .where(LiveDeploymentModel.account_id == normalized_account_id)
         .where(
@@ -2905,14 +2919,14 @@ def _open_lot_earliest_entry_for_deployment(
     see :func:`earliest_live_open_lot_entry_timestamp` for the contract.
     """
     signal_rows = session.exec(
-        select(
-            LiveSignalModel.id,
-            LiveSignalModel.symbol,
-            LiveSignalModel.timestamp,
-            LiveSignalModel.action,
-            LiveSignalModel.broker_order_id,
-            LiveSignalModel.source,
-            LiveSignalModel.metadata_json,
+        select(  # type: ignore[call-overload]  # sqlmodel types select() up to 4 columns
+            col(LiveSignalModel.id),
+            col(LiveSignalModel.symbol),
+            col(LiveSignalModel.timestamp),
+            col(LiveSignalModel.action),
+            col(LiveSignalModel.broker_order_id),
+            col(LiveSignalModel.source),
+            col(LiveSignalModel.metadata_json),
         )
         .where(LiveSignalModel.deployment_id == deployment_id)
         .where(
@@ -2928,7 +2942,7 @@ def _open_lot_earliest_entry_for_deployment(
         )
         .join(
             LiveSignalModel,
-            LiveExecutionModel.signal_id == LiveSignalModel.id,
+            col(LiveExecutionModel.signal_id) == col(LiveSignalModel.id),
         )
         .where(LiveSignalModel.deployment_id == deployment_id)
         .where(
@@ -3183,7 +3197,7 @@ def _newest_filled_entry_signal(
     )
     statement = (
         select(LiveSignalModel)
-        .where(LiveSignalModel.deployment_id.in_(deployment_ids))
+        .where(col(LiveSignalModel.deployment_id).in_(deployment_ids))
         .where(func.upper(LiveSignalModel.symbol) == symbol)
         .where(has_fill)
         # #144: a broker-side close is a bookkeeping row for the parent entry, not an entry.
@@ -3191,11 +3205,11 @@ def _newest_filled_entry_signal(
         # it as the entry and see a sell against a long, dropping the trail for the symbol.
         .where(
             or_(
-                LiveSignalModel.source.is_(None),
-                LiveSignalModel.source != BROKER_CLOSE_SIGNAL_SOURCE,
+                col(LiveSignalModel.source).is_(None),
+                col(LiveSignalModel.source) != BROKER_CLOSE_SIGNAL_SOURCE,
             )
         )
-        .order_by(LiveSignalModel.timestamp.desc(), LiveSignalModel.id.desc())
+        .order_by(col(LiveSignalModel.timestamp).desc(), col(LiveSignalModel.id).desc())
     )
     offset = 0
     while True:
@@ -3243,7 +3257,9 @@ def list_live_signal_broker_order_conflicts(limit: int | None = 200) -> list[dic
         LiveSignalModel.metadata_json, f"$.{BROKER_ORDER_CONFLICTS_KEY}"
     )
     statement = (
-        select(LiveSignalModel).where(conflict_count > 0).order_by(LiveSignalModel.timestamp.desc())
+        select(LiveSignalModel)
+        .where(conflict_count > 0)
+        .order_by(col(LiveSignalModel.timestamp).desc())
     )
     if limit is not None:
         statement = statement.limit(max(1, int(limit)))
@@ -3381,11 +3397,11 @@ def find_live_signal_ids_by_broker_order_id(
             select(LiveSignalModel)
             .join(
                 LiveDeploymentModel,
-                LiveSignalModel.deployment_id == LiveDeploymentModel.id,
+                col(LiveSignalModel.deployment_id) == col(LiveDeploymentModel.id),
             )
             .where(LiveDeploymentModel.account_id == normalized_account_id)
             .where(LiveSignalModel.broker_order_id == normalized_order_id)
-            .order_by(LiveSignalModel.timestamp.desc())
+            .order_by(col(LiveSignalModel.timestamp).desc())
         ).all()
     return [str(row.id) for row in rows]
 
@@ -3440,15 +3456,15 @@ def list_live_signal_ids_for_reconciliation(
             select(LiveSignalModel)
             .join(
                 LiveDeploymentModel,
-                LiveSignalModel.deployment_id == LiveDeploymentModel.id,
+                col(LiveSignalModel.deployment_id) == col(LiveDeploymentModel.id),
             )
             .where(LiveDeploymentModel.account_id == normalized_account_id)
             # #144: a broker-close signal is a ledger row, not a live order: it has no broker
             # order of ours, so reconciling it is a wasted fetch of a nonexistent order.
             .where(
                 or_(
-                    LiveSignalModel.source.is_(None),
-                    LiveSignalModel.source != BROKER_CLOSE_SIGNAL_SOURCE,
+                    col(LiveSignalModel.source).is_(None),
+                    col(LiveSignalModel.source) != BROKER_CLOSE_SIGNAL_SOURCE,
                 )
             )
         )
@@ -3456,16 +3472,16 @@ def list_live_signal_ids_for_reconciliation(
             cursor_timestamp, cursor_id = before
             statement = statement.where(
                 or_(
-                    LiveSignalModel.timestamp < cursor_timestamp,
+                    col(LiveSignalModel.timestamp) < cursor_timestamp,
                     (
-                        (LiveSignalModel.timestamp == cursor_timestamp)
+                        (col(LiveSignalModel.timestamp) == cursor_timestamp)
                         & (LiveSignalModel.id < str(cursor_id))
                     ),
                 )
             )
         rows = session.exec(
             statement.order_by(
-                LiveSignalModel.timestamp.desc(), LiveSignalModel.id.desc()
+                col(LiveSignalModel.timestamp).desc(), col(LiveSignalModel.id).desc()
             ).limit(bounded_limit)
         ).all()
     return [str(row.id) for row in rows]
@@ -3485,8 +3501,8 @@ def list_live_signal_ids_missing_executions(limit: int = 200) -> list[str]:
         executed_ids = select(LiveExecutionModel.signal_id)
         rows = session.exec(
             select(LiveSignalModel)
-            .where(LiveSignalModel.id.notin_(executed_ids))
-            .order_by(LiveSignalModel.timestamp.desc(), LiveSignalModel.id.desc())
+            .where(col(LiveSignalModel.id).notin_(executed_ids))
+            .order_by(col(LiveSignalModel.timestamp).desc(), col(LiveSignalModel.id).desc())
             .limit(bounded_limit)
         ).all()
     return [str(row.id) for row in rows]
@@ -3534,6 +3550,12 @@ def get_account_deployment_trading_flows(
       crypto deployment's P&L is overstated by those fees until then.
       Failing closed instead would stop crypto deployments for days after
       each fill, so the runbook documents this as accepted;
+    * ``corrupt_commissions`` - fills whose stored commission is not NULL and
+      not a finite non-negative number (the write guard
+      ``shared.models.validate_commission_cost`` refuses those, so the row is
+      corrupt: negative, infinite, or text that SQLite's ``sum()`` would read
+      as 0). Any non-zero count makes the deployment's P&L unmeasurable, like
+      ``unpriced_fills`` (#676);
     * ``unpriced_fills`` - fills whose ``actual_price`` cannot be trusted
       (see ``_TRUSTED_FILL_PRICE_OBSERVED``). Any non-zero count means the
       deployment's P&L cannot be computed exactly and the caller must fail
@@ -3548,25 +3570,33 @@ def get_account_deployment_trading_flows(
     if not normalized_account:
         raise ValueError("An account id is required for deployment trading flows")
     trusted = or_(
-        LiveExecutionModel.actual_price_observed.is_(None),
-        LiveExecutionModel.actual_price_observed.in_(_TRUSTED_FILL_PRICE_OBSERVED),
+        col(LiveExecutionModel.actual_price_observed).is_(None),
+        col(LiveExecutionModel.actual_price_observed).in_(_TRUSTED_FILL_PRICE_OBSERVED),
     )
     priced = and_(
-        LiveExecutionModel.actual_price > 0,
+        col(LiveExecutionModel.actual_price) > 0,
         trusted,
     )
     unpriced = ~priced
+    # SQLite orders text above every number, so the upper bound also catches
+    # a text value; NaN is stored as NULL and reads as unknown.
+    stored_commission = col(LiveExecutionModel.commission)
+    corrupt_commission = or_(
+        stored_commission < 0,
+        stored_commission > sys.float_info.max,
+    )
     init_db()
     with get_session() as session:
         rows = session.exec(
-            select(
-                LiveSignalModel.deployment_id,
-                func.upper(LiveSignalModel.symbol),
-                LiveSignalModel.action,
-                func.sum(LiveExecutionModel.filled_qty),
-                func.sum(LiveExecutionModel.filled_qty * LiveExecutionModel.actual_price),
-                func.sum(func.coalesce(LiveExecutionModel.commission, 0.0)),
+            select(  # type: ignore[call-overload]  # sqlmodel types select() up to 4 columns
+                col(LiveSignalModel.deployment_id),
+                func.upper(col(LiveSignalModel.symbol)),
+                col(LiveSignalModel.action),
+                func.sum(col(LiveExecutionModel.filled_qty)),
+                func.sum(col(LiveExecutionModel.filled_qty) * col(LiveExecutionModel.actual_price)),
+                func.sum(func.coalesce(col(LiveExecutionModel.commission), 0.0)),
                 func.sum(case((unpriced, 1), else_=0)),
+                func.sum(case((corrupt_commission, 1), else_=0)),
             )
             .join(LiveExecutionModel, LiveExecutionModel.signal_id == LiveSignalModel.id)
             .join(LiveDeploymentModel, LiveDeploymentModel.id == LiveSignalModel.deployment_id)
@@ -3578,7 +3608,16 @@ def get_account_deployment_trading_flows(
             )
         ).all()
     flows: dict[str, dict[str, dict[str, Any]]] = {}
-    for deployment_id, symbol, action, qty, qty_price, commission, unpriced_count in rows:
+    for (
+        deployment_id,
+        symbol,
+        action,
+        qty,
+        qty_price,
+        commission,
+        unpriced_count,
+        corrupt_count,
+    ) in rows:
         normalized_action = str(action or "").strip().lower()
         quantity = float(qty or 0.0)
         qty_at_price = float(qty_price or 0.0)
@@ -3595,12 +3634,23 @@ def get_account_deployment_trading_flows(
         dep = flows.setdefault(str(deployment_id), {})
         flow = dep.setdefault(
             str(symbol),
-            {"net_qty": 0.0, "cash": 0.0, "commission": 0.0, "unpriced_fills": 0},
+            {
+                "net_qty": 0.0,
+                "cash": 0.0,
+                "commission": 0.0,
+                "unpriced_fills": 0,
+                "corrupt_commissions": 0,
+            },
         )
         flow["net_qty"] += sign * quantity
         flow["cash"] += -sign * qty_at_price
-        flow["commission"] += float(commission or 0.0)
         flow["unpriced_fills"] += int(unpriced_count or 0)
+        flow["corrupt_commissions"] += int(corrupt_count or 0)
+        if flow["corrupt_commissions"]:
+            # The sum is meaningless (and float() of a text sum may raise);
+            # the caller fails closed on the count, never on this value.
+            continue
+        flow["commission"] += float(commission or 0.0)
     return flows
 
 
@@ -3636,7 +3686,7 @@ def _latest_audit_timestamps_by_target(
             func.max(LiveControlAuditModel.created_at),
         )
         .where(LiveControlAuditModel.action == action)
-        .where(LiveControlAuditModel.target_id.like(like_pattern, escape="\\"))
+        .where(col(LiveControlAuditModel.target_id).like(like_pattern, escape="\\"))
         .group_by(LiveControlAuditModel.target_id)
     ).all()
     return {str(target_id): created_at for target_id, created_at in rows}
@@ -3770,32 +3820,32 @@ def list_untrusted_fill_references(
     if not normalized_account:
         return []
     trusted = or_(
-        LiveExecutionModel.actual_price_observed.is_(None),
-        LiveExecutionModel.actual_price_observed.in_(_TRUSTED_FILL_PRICE_OBSERVED),
+        col(LiveExecutionModel.actual_price_observed).is_(None),
+        col(LiveExecutionModel.actual_price_observed).in_(_TRUSTED_FILL_PRICE_OBSERVED),
     )
     priced = and_(
-        LiveExecutionModel.actual_price > 0,
+        col(LiveExecutionModel.actual_price) > 0,
         trusted,
     )
     init_db()
     with get_session() as session:
         rows = session.exec(
-            select(
-                LiveSignalModel.deployment_id,
-                LiveExecutionModel.id,
-                func.upper(LiveSignalModel.symbol),
-                LiveSignalModel.action,
-                LiveExecutionModel.filled_qty,
-                LiveExecutionModel.actual_price,
-                LiveExecutionModel.actual_price_observed,
-                LiveExecutionModel.broker_order_id,
-                LiveExecutionModel.timestamp,
+            select(  # type: ignore[call-overload]  # sqlmodel types select() up to 4 columns
+                col(LiveSignalModel.deployment_id),
+                col(LiveExecutionModel.id),
+                func.upper(col(LiveSignalModel.symbol)),
+                col(LiveSignalModel.action),
+                col(LiveExecutionModel.filled_qty),
+                col(LiveExecutionModel.actual_price),
+                col(LiveExecutionModel.actual_price_observed),
+                col(LiveExecutionModel.broker_order_id),
+                col(LiveExecutionModel.timestamp),
             )
             .join(LiveExecutionModel, LiveExecutionModel.signal_id == LiveSignalModel.id)
             .join(LiveDeploymentModel, LiveDeploymentModel.id == LiveSignalModel.deployment_id)
             .where(LiveDeploymentModel.account_id == normalized_account)
             .where(~priced)
-            .order_by(LiveExecutionModel.timestamp.desc())
+            .order_by(col(LiveExecutionModel.timestamp).desc())
             .limit(max(1, int(limit)))
         ).all()
     return [
@@ -3825,9 +3875,9 @@ def list_live_signal_executions_for_deployments(
     with get_session() as session:
         rows = session.exec(
             select(LiveSignalModel, LiveExecutionModel)
-            .join(LiveExecutionModel, LiveExecutionModel.signal_id == LiveSignalModel.id)
-            .where(LiveSignalModel.deployment_id.in_(normalized_ids))
-            .order_by(LiveExecutionModel.timestamp.desc(), LiveExecutionModel.id.desc())
+            .join(LiveExecutionModel, col(LiveExecutionModel.signal_id) == col(LiveSignalModel.id))
+            .where(col(LiveSignalModel.deployment_id).in_(normalized_ids))
+            .order_by(col(LiveExecutionModel.timestamp).desc(), col(LiveExecutionModel.id).desc())
         ).all()
 
     return _serialize_live_signal_execution_rows(rows)
@@ -3843,7 +3893,7 @@ def _bounded_query_limit(
 
 
 def _latest_executions_by_signal(
-    execution_rows: list[LiveExecutionModel],
+    execution_rows: Sequence[LiveExecutionModel],
 ) -> dict[str, LiveExecutionModel]:
     latest_execution_by_signal: dict[str, LiveExecutionModel] = {}
     for execution in execution_rows:
@@ -3884,7 +3934,7 @@ def _live_signal_deployment_execution_fields(
             float(execution.filled_qty or 0.0) if execution is not None else None
         ),
         # NULL stays None: an unknown fee is not a zero fee (#124).
-        "commission": _optional_commission(execution),
+        **_commission_fields(execution),
         "broker_order_id": (
             str(execution.broker_order_id or "") if execution is not None else None
         ),
@@ -3892,7 +3942,7 @@ def _live_signal_deployment_execution_fields(
 
 
 def _live_signal_deployment_payload(
-    signal_rows: list[LiveSignalModel],
+    signal_rows: Sequence[LiveSignalModel],
     latest_execution_by_signal: dict[str, LiveExecutionModel],
 ) -> list[dict[str, Any]]:
     payload: list[dict[str, Any]] = []
@@ -3919,8 +3969,8 @@ def list_live_signals_for_deployments(
     with get_session() as session:
         signal_rows = session.exec(
             select(LiveSignalModel)
-            .where(LiveSignalModel.deployment_id.in_(normalized_ids))
-            .order_by(LiveSignalModel.timestamp.desc(), LiveSignalModel.id.desc())
+            .where(col(LiveSignalModel.deployment_id).in_(normalized_ids))
+            .order_by(col(LiveSignalModel.timestamp).desc(), col(LiveSignalModel.id).desc())
             .limit(bounded_limit)
         ).all()
         if not signal_rows:
@@ -3929,8 +3979,8 @@ def list_live_signals_for_deployments(
         signal_ids = [str(row.id) for row in signal_rows]
         execution_rows = session.exec(
             select(LiveExecutionModel)
-            .where(LiveExecutionModel.signal_id.in_(signal_ids))
-            .order_by(LiveExecutionModel.timestamp.desc(), LiveExecutionModel.id.desc())
+            .where(col(LiveExecutionModel.signal_id).in_(signal_ids))
+            .order_by(col(LiveExecutionModel.timestamp).desc(), col(LiveExecutionModel.id).desc())
         ).all()
 
     latest_execution_by_signal = _latest_executions_by_signal(execution_rows)
@@ -3946,11 +3996,24 @@ def _optional_execution_price(execution: LiveExecutionModel | None) -> float | N
     return float(execution.actual_price)
 
 
-def _optional_commission(execution: LiveExecutionModel | None) -> float | None:
-    """A row's commission, keeping NULL ("not known yet", #124) distinct from a known 0.0."""
-    if execution is None or execution.commission is None:
-        return None
-    return float(execution.commission)
+def _commission_fields(execution: LiveExecutionModel | None) -> dict[str, Any]:
+    """A row's ``commission`` and ``commission_corrupt`` read fields (#124, #646).
+
+    ``commission`` keeps NULL ("not known yet", #124) distinct from a known
+    0.0. A stored value that is not a finite non-negative number - the write
+    guard would refuse it, so it is corrupt - reads as ``None`` too, via
+    `shared/money.py::known_commission` (the viewer's rule), instead of
+    raising or being published as a fee. ``commission_corrupt`` marks that
+    case, so a consumer can tell corrupt data from a fee the broker has not
+    reported: the viewer counts it, and the commission back-fill refuses the
+    order rather than trying to price around it.
+    """
+    raw = None if execution is None else execution.commission
+    commission = known_commission(raw)
+    return {
+        "commission": commission,
+        "commission_corrupt": raw is not None and commission is None,
+    }
 
 
 def _usable_quote_price(value: Any) -> float | None:
@@ -4091,7 +4154,7 @@ def _serialize_live_signal_execution_rows(rows: Iterable[Any]) -> list[dict[str,
                     else None
                 ),
                 "order_type": execution.order_type,
-                "commission": _optional_commission(execution),
+                **_commission_fields(execution),
                 "signal_timestamp": signal.timestamp,
                 "execution_timestamp": execution.timestamp,
                 "producer_at": signal.producer_at,
@@ -4117,13 +4180,13 @@ def load_live_account_stats_inputs(
         balance_rows = session.exec(
             select(LiveBalanceModel)
             .where(LiveBalanceModel.account_id == normalized_account_id)
-            .order_by(LiveBalanceModel.timestamp.asc(), LiveBalanceModel.id.asc())
+            .order_by(col(LiveBalanceModel.timestamp).asc(), col(LiveBalanceModel.id).asc())
         ).all()
 
         deployment_rows = session.exec(
             select(LiveDeploymentModel)
             .where(LiveDeploymentModel.account_id == normalized_account_id)
-            .order_by(LiveDeploymentModel.created_at.asc(), LiveDeploymentModel.id.asc())
+            .order_by(col(LiveDeploymentModel.created_at).asc(), col(LiveDeploymentModel.id).asc())
         ).all()
 
         deployment_ids = {normalized_account_id}
@@ -4139,14 +4202,14 @@ def load_live_account_stats_inputs(
                 select(LiveSignalModel, LiveExecutionModel)
                 .join(
                     LiveExecutionModel,
-                    LiveExecutionModel.signal_id == LiveSignalModel.id,
+                    col(LiveExecutionModel.signal_id) == col(LiveSignalModel.id),
                 )
                 .where(
-                    LiveSignalModel.deployment_id.in_(sorted(deployment_ids))
+                    col(LiveSignalModel.deployment_id).in_(sorted(deployment_ids))
                 )
                 .order_by(
-                    LiveExecutionModel.timestamp.asc(),
-                    LiveExecutionModel.id.asc(),
+                    col(LiveExecutionModel.timestamp).asc(),
+                    col(LiveExecutionModel.id).asc(),
                 )
             ).all()
 

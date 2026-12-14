@@ -1131,6 +1131,12 @@ class BaseLiveAdapter(ABC):
         into the given signal set - the same exclusive-opener rule the exit
         resolver applies, never "by symbol". Raises NotImplementedError when
         the broker cannot attribute positions to entry signals.
+
+        Passing a SUBSET of a deployment's entry signals widens
+        ``foreign_position_ids``: the deployment's other positions classify
+        as foreign. Such a resolution answers only "is this position opened
+        by one of these signals" (#593) and must not be used to count or
+        close a deployment's positions. Position ids are ``int``.
         """
         raise NotImplementedError(
             f"{type(self).__name__} cannot attribute positions to signals"

@@ -129,7 +129,9 @@ def _live_commission_totals(
         commission = known_commission(raw)
         if commission is None:
             unknown += 1
-            if raw is not None:
+            # The ledger already reads a corrupt value as None and flags it
+            # (#646); a raw non-None value is the same case from other rows.
+            if raw is not None or row.get("commission_corrupt") is True:
                 corrupt += 1
             continue
         total += commission

@@ -168,10 +168,12 @@ def test_stats_differences_allows_only_the_run_job_price_basis_extra() -> None:
 
 
 #: Inexpressible knobs per entry point: the grid cell forbids everything
-#: ``runner.cli run`` does, plus ``signal_exit_fill``.
+#: ``runner.cli run`` does, plus ``signal_exit_fill``. ``rules`` left this
+#: list in #431: both entry points carry it now (see the ruled differential
+#: below).
 _INEXPRESSIBLE: dict[str, list[str]] = {
-    "cli_run": ["rules", "warmup_start"],
-    "grid_cell": ["rules", "warmup_start", "signal_exit_fill"],
+    "cli_run": ["warmup_start"],
+    "grid_cell": ["warmup_start", "signal_exit_fill"],
 }
 
 
@@ -190,9 +192,7 @@ def test_golden_with_inexpressible_knob_fails_loudly(
     tmp_path: Path,
 ) -> None:
     golden = _golden()
-    if field == "rules":
-        golden["job"][field] = {"broker_volume": {"min_volume": 1.0, "volume_step": 1.0}}
-    elif field == "signal_exit_fill":
+    if field == "signal_exit_fill":
         # A valid literal that the grid cell still cannot express.
         golden["job"][field] = "next_open"
     else:
@@ -200,3 +200,95 @@ def test_golden_with_inexpressible_knob_fails_loudly(
     runner = diff.ENTRY_POINTS[entry_point]
     with pytest.raises(diff.UnsupportedGoldenError, match=field):
         runner(golden, data_root, STRATEGIES_DIR, tmp_path / "work")
+
+
+# ─── #431: a ruled golden reaches every entry point ─────────────────────────
+
+#: A coarse volume grid that floors every risk-sized quantity: the run must
+#: trade (so the comparison means something) but size differently from the
+#: rule-free golden (so a dropped rule set cannot pass as a match).
+_RULES = {"broker_volume": {"mode": "refuse", "min_volume": 1.0, "volume_step": 7.0}}
+
+
+def _ruled_golden() -> dict[str, Any]:
+    golden = _golden()
+    golden["job"]["rules"] = copy.deepcopy(_RULES)
+    return golden
+
+
+def _ruled_outputs_differ_from_rule_free(
+    data_root: Path, reference: diff.RunOutputs
+) -> None:
+    rule_free = diff.run_job_outputs(_golden(), data_root, STRATEGIES_DIR)
+    assert len(reference.trades) >= 2, "the ruled golden must still trade"
+    assert diff.trade_differences(reference.trades, rule_free.trades), (
+        "the rule set must change the trades, or a dropped rule would match"
+    )
+    assert all(
+        float(trade["quantity"]) % 7.0 == 0.0 for trade in reference.trades
+    ), "every ruled quantity sits on the 7-unit volume grid"
+
+
+@pytest.mark.parametrize("entry_point", sorted(diff.ENTRY_POINTS))
+def test_a_ruled_golden_matches_run_job_exactly(
+    entry_point: str, data_root: Path, tmp_path: Path
+) -> None:
+    """``runner.cli run --rules`` and a ruled grid cell ARE the ruled ``run_job``."""
+    reference = diff.assert_entry_point_matches_run_job(
+        entry_point, _ruled_golden(), data_root, STRATEGIES_DIR, tmp_path / "work"
+    )
+    _ruled_outputs_differ_from_rule_free(data_root, reference)
+
+
+def test_a_ruled_grid_legacy_fallback_matches_run_job_exactly(
+    data_root: Path, tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    """The direct engine path an inexpressible cell takes applies the rules too."""
+    _force_grid_legacy_path(monkeypatch)
+    reference = diff.assert_entry_point_matches_run_job(
+        "grid_cell", _ruled_golden(), data_root, STRATEGIES_DIR, tmp_path / "work"
+    )
+    _ruled_outputs_differ_from_rule_free(data_root, reference)
+
+
+@pytest.mark.parametrize("force_legacy", [False, True])
+def test_a_ruled_grid_cell_publishes_its_rules(
+    force_legacy: bool,
+    data_root: Path,
+    tmp_path: Path,
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    """The cell artifact names the rules it ran under and stamps them in its identity."""
+    import json
+
+    from runner.engines.rules import canonical_rule_set
+
+    if force_legacy:
+        _force_grid_legacy_path(monkeypatch)
+    golden = _ruled_golden()
+    monkeypatch.setattr(backtest_grid, "ensure_backtest_data", lambda **_kw: [])
+    cell = backtest_grid.run_one_backtest(
+        strategy=str(diff.resolve_strategy_path("example_sma", STRATEGIES_DIR)),
+        symbol="PARITY",
+        timeframe="1h",
+        start="2024-01-01",
+        end="2024-01-31",
+        engine="native",
+        capital=100000.0,
+        risk_pct=0.01,
+        max_position_exposure_pct=None,
+        max_leverage=None,
+        intrabar_resolution="main_timeframe",
+        params={"fast_length": 5, "slow_length": 20, "fees": "zero"},
+        output_dir=tmp_path / "work",
+        data_dir=str(data_root),
+        timeout_seconds=0,
+        skip_existing=False,
+        rules=golden["job"]["rules"],
+        save_sqlite=False,
+    )
+    assert cell["status"] == "ok", cell.get("error")
+    meta = json.loads(Path(cell["output"]).read_text(encoding="utf-8"))["meta"]["data"]
+    assert meta["rules_config"] == canonical_rule_set(_RULES)
+    assert meta["rules"]["broker_volume"]["PARITY"]["volume_step"] == 7.0
+    assert json.loads(meta["grid_identity"]["config"]["rules"]) == canonical_rule_set(_RULES)

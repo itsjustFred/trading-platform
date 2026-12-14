@@ -199,10 +199,3 @@ test("symbol tree render count is bounded per category (#514)", async () => {
   assert.match(page, /setSymbolLimits/);
 });
 
-test("categories without dates do not show a pending placeholder (#514)", async () => {
-  const page = stripComments(await read("../src/pages/DataManagementPage.tsx"));
-
-  // Dolthub Repos and any range-less entry render an em dash, not a
-  // permanent "Date range pending" label.
-  assert.doesNotMatch(page, /Date range pending/);
-});

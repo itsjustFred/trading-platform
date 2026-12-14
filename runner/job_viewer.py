@@ -37,7 +37,7 @@ import shutil
 import sys
 import tempfile
 from dataclasses import dataclass, replace
-from datetime import date, datetime, timezone
+from datetime import datetime, timezone
 from pathlib import Path
 from typing import Any
 
@@ -48,6 +48,7 @@ from runner import job as _job
 from runner.engines._shared import ASK_COLUMNS, frame_has_ask_side
 from runner.engines.contract import is_plain_bar_modeling_resolution
 from runner.job import (
+    JobDateRange,
     JobSpec,
     JobSpecError,
     emit_progress_stdout,
@@ -249,6 +250,9 @@ class ViewerJobSpecRequest:
     slippage: str | None = None
     slippage_bps: float | None = None
     slippage_default_bps: float | None = None
+    #: #431 rule set in the ``JobSpec.rules`` shape (already validated by
+    #: ``BacktestRunRequest``). ``None`` = rule-free: no ``rules`` key.
+    rules: dict[str, Any] | None = None
 
 
 def legacy_cost_parameters(
@@ -293,13 +297,19 @@ def _plain_bar_modeling_resolution(modeling_resolution: Any, timeframe: str) -> 
 
 
 def _iso_date_range(start: str, end: str) -> tuple[str, str] | None:
+    """The request's range when the spec range accepts it, else ``None``.
+
+    Exactly the ``JobDateRange`` grammar: ``YYYY-MM-DD`` dates or UTC
+    datetimes (#556; viewer requests may carry datetimes since #637, #650).
+    A naive or non-UTC datetime, a compact date, or an unordered range
+    declines to the legacy path, which keeps its own reading of them.
+    """
     start_text = str(start or "").strip()
     end_text = str(end or "").strip()
     if not start_text or not end_text:
         return None
     try:
-        date.fromisoformat(start_text)
-        date.fromisoformat(end_text)
+        JobDateRange.model_validate({"from": start_text, "to": end_text})
     except ValueError:
         return None
     return start_text, end_text
@@ -343,6 +353,8 @@ def _spec_payload(
         payload["slippage_bps"] = request.slippage_bps
     if request.slippage_default_bps is not None:
         payload["slippage_default_bps"] = request.slippage_default_bps
+    if request.rules is not None:
+        payload["rules"] = request.rules
     return payload
 
 

@@ -73,6 +73,7 @@ from live_runner.ledger.store import (
     list_live_signals_for_deployments,
 )
 from live_runner.market_data_stream import LiveMarketDataStreamService
+from runner.engines.rules import BacktestRuleSet, normalize_rule_set
 from runner.job import (
     SlippageModelName,
     cost_engine_params,
@@ -491,6 +492,11 @@ class BacktestRunRequest(SQLModel):
     slippage_default_bps: float | None = PydanticField(
         default=None, ge=0.0, allow_inf_nan=False
     )
+    # #431: the backtest rule set, the same ``runner.engines.rules.BacktestRuleSet``
+    # the CLI ``--rules`` flag and the job spec's ``rules`` section validate
+    # against (``extra="forbid"``: an unknown rule or field is a 422, never a
+    # silently rule-free run). Omitted (``None``) runs rule-free as before.
+    rules: BacktestRuleSet | None = None
 
     @field_validator("slippage_bps", "slippage_default_bps", mode="before")
     @classmethod
@@ -517,6 +523,17 @@ class BacktestRunRequest(SQLModel):
             ),
         )
         return self
+
+    @field_validator("rules", mode="after")
+    @classmethod
+    def _normalize_rules(cls, value: BacktestRuleSet | None) -> BacktestRuleSet | None:
+        """The rule set the CLI's ``parse_rules_arg`` would hand the engine.
+
+        ``normalize_rule_set`` collapses an empty ``{}`` to ``None`` so the
+        viewer, the CLI and the job spec name the same run identically.
+        """
+        return normalize_rule_set(value)
+
 
 _safe_asset_id = legacy_viewer._safe_asset_id
 
@@ -687,7 +704,7 @@ def _optional_float(value: object) -> float | None:
     way to the client, where the UI already renders "N/A" for it.
     """
     # A bool is corrupt data here, not 1.0/0.0 — same rule as
-    # viewer.utils.known_commission (G22).
+    # shared.money.known_commission (G22).
     if value is None or isinstance(value, bool):
         return None
     try:

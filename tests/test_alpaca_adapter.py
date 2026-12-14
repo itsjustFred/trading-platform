@@ -8,6 +8,7 @@ a failed flatten must not leave a naked position.
 from __future__ import annotations
 
 import asyncio
+import json
 import logging
 import time
 from dataclasses import dataclass, field, replace
@@ -718,9 +719,12 @@ def test_cancel_open_orders_accepts_enum_valued_pending_cancel() -> None:
     assert outcome.failed == ()
 
 
-def test_cancel_open_orders_still_reports_a_cancel_the_broker_dropped() -> None:
+def test_cancel_open_orders_still_reports_a_cancel_the_broker_dropped(
+    monkeypatch,
+) -> None:
     # A cancel that was "accepted" but left the order live (status still new) is a
-    # real failure and must keep being reported.
+    # real failure and must keep being reported - once the settle bound is over.
+    monkeypatch.setattr(alpaca_module, "_CANCEL_VERIFY_INTERVAL_SECONDS", 0.001)
     client = _FakeTradingClient(orders=[_FakeOrder("entry-1", "AAPL", "buy")])
     client.cancel_order_by_id = lambda order_id: client.cancelled.append(order_id)  # type: ignore[method-assign]
 
@@ -728,6 +732,47 @@ def test_cancel_open_orders_still_reports_a_cancel_the_broker_dropped() -> None:
 
     assert outcome.failed == ("entry-1",)
     assert outcome.complete is False
+    assert outcome.pending_cancel == ()
+    # The verdict comes after the whole settle window, not after one read.
+    assert _open_listing_count(client) >= alpaca_module._CANCEL_VERIFY_ATTEMPTS
+
+
+def test_cancel_open_orders_waits_out_an_accepted_cancel_still_listed_as_new(
+    monkeypatch,
+) -> None:
+    """#622: paper keeps an accepted cancel listed as ``new`` until it settles.
+
+    The order is still ``new`` on the first re-read and gone on the next one.
+    One read alone reported it as ``failed``; the sweep now re-reads inside
+    the same settle bound the flatten and ``cancel_orders`` verifies use.
+    """
+    monkeypatch.setattr(alpaca_module, "_CANCEL_VERIFY_INTERVAL_SECONDS", 0.001)
+    client = _FakeTradingClient(orders=[_FakeOrder("entry-1", "AAPL", "buy")])
+    state = {"accepted": False, "reads": 0}
+
+    def accept(order_id: str) -> None:
+        client.cancelled.append(order_id)
+        state["accepted"] = True
+
+    original_get = client.get_orders
+
+    def get_orders(filter=None):  # noqa: A002 - mirrors alpaca-py
+        if state["accepted"]:
+            state["reads"] += 1
+            if state["reads"] == 2:
+                client._mark_cancelled(client.orders[0])
+        return original_get(filter)
+
+    client.cancel_order_by_id = accept  # type: ignore[method-assign]
+    client.get_orders = get_orders  # type: ignore[method-assign]
+
+    outcome = asyncio.run(_adapter(client).cancel_open_orders())
+
+    assert client.cancelled == ["entry-1"]
+    assert outcome.failed == ()
+    assert outcome.pending_cancel == ()
+    assert outcome.complete is True
+    assert state["reads"] == 2
 
 
 def test_cancel_open_orders_reports_an_uncancelled_pending_cancel_order() -> None:
@@ -952,6 +997,76 @@ def test_a_reducing_side_stop_is_not_duplicated() -> None:
     adapter = _adapter(client)
 
     assert asyncio.run(adapter._restore_stop(client, "AAPL", 190.0)) is True
+    assert client.submitted == []
+
+
+def test_a_stop_whose_cancel_is_settling_is_not_counted_as_protection() -> None:
+    """#621: the only listed stop is the one the flatten just cancelled.
+
+    Alpaca keeps an accepted cancel listed as ``new``/``pending_cancel`` until
+    it settles. That stop is on its way out, so the position is not reported
+    protected - and no second stop is placed next to it either, because the
+    cancel can still lose a race with a fill and two stops leave an orphan.
+    """
+    client = _FakeTradingClient(
+        orders=[
+            _FakeOrder(
+                "sl-1", "AAPL", "sell", order_type="stop", qty=10.0, stop_price=190.0
+            )
+        ],
+        positions=[_FakePosition("AAPL", 10.0)],
+    )
+    adapter = _adapter(client)
+
+    restored = asyncio.run(
+        adapter._restore_stop(client, "AAPL", 190.0, settling={"sl-1"})
+    )
+
+    assert restored is False
+    assert client.submitted == []
+
+
+def test_a_settling_bracket_parent_takes_its_stop_leg_with_it() -> None:
+    """Cancelling a bracket's parent cancels its legs: a listed leg is settling too."""
+    parent = _FakeOrder("parent-1", "AAPL", "buy", order_type="limit", qty=10.0)
+    parent.legs = [
+        _FakeOrder(
+            "sl-leg", "AAPL", "sell", order_type="stop", qty=10.0, stop_price=190.0
+        )
+    ]
+    client = _FakeTradingClient(
+        orders=[parent], positions=[_FakePosition("AAPL", 10.0)]
+    )
+    adapter = _adapter(client)
+
+    restored = asyncio.run(
+        adapter._restore_stop(client, "AAPL", 190.0, settling={"parent-1"})
+    )
+
+    assert restored is False
+    assert client.submitted == []
+
+
+def test_a_stop_not_named_as_settling_still_counts_as_protection() -> None:
+    """Only the named cancels are discounted; another working stop still protects."""
+    client = _FakeTradingClient(
+        orders=[
+            _FakeOrder(
+                "sl-1", "AAPL", "sell", order_type="stop", qty=10.0, stop_price=190.0
+            ),
+            _FakeOrder(
+                "sl-2", "AAPL", "sell", order_type="stop", qty=10.0, stop_price=185.0
+            ),
+        ],
+        positions=[_FakePosition("AAPL", 10.0)],
+    )
+    adapter = _adapter(client)
+
+    restored = asyncio.run(
+        adapter._restore_stop(client, "AAPL", 190.0, settling={"sl-1"})
+    )
+
+    assert restored is True
     assert client.submitted == []
 
 
@@ -1410,8 +1525,478 @@ def test_a_held_leg_left_working_is_reported_as_still_working(
     # a resting leg, and a double entry would hide which orders actually remain.
     assert problem.count("tp-leg") == 1
     assert client.close_calls == []
-    # The leg still protects the position, so no second stop is placed on it.
+    # The still-listed leg is one this flatten cancelled: it is on its way out and
+    # does not count as protection (#621), so the reason says NO-STOP-RESTORED...
+    assert problem.endswith(";NO-STOP-RESTORED")
+    # ...but no second stop is placed next to it while its cancel settles.
     assert client.submitted == []
+
+
+def _settling_stop_client() -> _FakeTradingClient:
+    """A long whose stop's cancel stays listed past the flatten's verify window."""
+    return _FakeTradingClient(
+        orders=[
+            _FakeOrder(
+                "sl-1", "AAPL", "sell", order_type="stop", qty=10.0, stop_price=190.0
+            )
+        ],
+        positions=[_FakePosition("AAPL", 10.0)],
+        close_error=RuntimeError("broker refused to close"),
+        cancel_settles=False,
+    )
+
+
+def _settle_cancels(client: _FakeTradingClient) -> None:
+    """The broker finishes the cancels it accepted: they leave the book."""
+    for order in [o for o in client.orders if o.status == "pending_cancel"]:
+        order.status = "canceled"
+        client.orders.remove(order)
+        client.history[order.id] = order
+
+
+def test_a_later_flatten_restores_the_stop_an_earlier_one_could_not(monkeypatch) -> None:
+    """#621 pre-mortem: the retry sees an empty book once the cancel settled.
+
+    The first flatten cancels the stop, the cancel is still settling, so no stop
+    is restored (and none is placed beside it). By the next attempt the cancel
+    has settled and the book is empty: that attempt cancelled nothing and read
+    no stop price, yet the position is still naked. It must restore the stop
+    the first attempt removed, at the first attempt's level.
+    """
+    monkeypatch.setattr(alpaca_module, "_CANCEL_VERIFY_INTERVAL_SECONDS", 0.001)
+    client = _settling_stop_client()
+    adapter = _adapter(client)
+
+    first = asyncio.run(adapter.close_all_positions())
+    assert any(item.endswith(";NO-STOP-RESTORED") for item in first.failed)
+    assert client.submitted == []
+
+    _settle_cancels(client)
+    second = asyncio.run(adapter.close_all_positions())
+
+    assert any(item.startswith("AAPL:close:") for item in second.failed)
+    assert not any("NO-STOP-RESTORED" in item for item in second.failed)
+    restored = [order for order in client.submitted if order.stop_price == 190.0]
+    assert len(restored) == 1, client.submitted
+    assert str(getattr(restored[0].side, "value", restored[0].side)).lower() == "sell"
+
+    # Restored once: a third refused attempt sees the restored stop working and
+    # does not stack a second one on the position.
+    third = asyncio.run(adapter.close_all_positions())
+    assert len([o for o in client.submitted if o.stop_price == 190.0]) == 1
+    assert third.complete is False
+
+
+def test_a_carried_restore_keeps_ignoring_the_stop_still_settling(monkeypatch) -> None:
+    """A retry while the first cancel still settles must not count that stop as
+    protection and drop the pending restore."""
+    monkeypatch.setattr(alpaca_module, "_CANCEL_VERIFY_INTERVAL_SECONDS", 0.001)
+    client = _settling_stop_client()
+    adapter = _adapter(client)
+
+    asyncio.run(adapter.close_all_positions())
+    second = asyncio.run(adapter.close_all_positions())
+
+    assert any("NO-STOP-RESTORED" in item for item in second.failed)
+    assert client.submitted == []
+    _settle_cancels(client)
+    asyncio.run(adapter.close_all_positions())
+    assert [o.stop_price for o in client.submitted] == [190.0]
+
+
+def test_an_accepted_close_drops_the_pending_restore(monkeypatch) -> None:
+    """Once the close goes through there is nothing to protect: a later refused
+    flatten must not put the old stop back next to a closing position."""
+    monkeypatch.setattr(alpaca_module, "_CANCEL_VERIFY_INTERVAL_SECONDS", 0.001)
+    client = _settling_stop_client()
+    adapter = _adapter(client)
+
+    asyncio.run(adapter.close_all_positions())
+    _settle_cancels(client)
+    client.close_error = None
+    asyncio.run(adapter.close_all_positions())
+
+    assert adapter._pending_stop_restores == {}
+    assert client.submitted == []
+
+
+def test_a_pending_restore_is_dropped_once_the_position_is_flat(monkeypatch) -> None:
+    """The settling stop can fill and close the position itself. The next sweep
+    then has no position to flatten, and the carried restore must not survive to
+    put its old level on a later position of the same symbol."""
+    monkeypatch.setattr(alpaca_module, "_CANCEL_VERIFY_INTERVAL_SECONDS", 0.001)
+    client = _settling_stop_client()
+    adapter = _adapter(client)
+
+    asyncio.run(adapter.close_all_positions())
+    assert adapter._pending_stop_restores
+    _settle_cancels(client)
+    client.positions = []
+
+    asyncio.run(adapter.close_all_positions())
+
+    assert adapter._pending_stop_restores == {}
+    client.positions = [_FakePosition("AAPL", 5.0)]
+    asyncio.run(adapter.close_all_positions())
+    assert client.submitted == []
+
+
+def test_flatten_symbols_on_a_flat_symbol_drops_the_pending_restore(monkeypatch) -> None:
+    monkeypatch.setattr(alpaca_module, "_CANCEL_VERIFY_INTERVAL_SECONDS", 0.001)
+    client = _settling_stop_client()
+    adapter = _adapter(client)
+
+    asyncio.run(adapter.close_all_positions())
+    _settle_cancels(client)
+    client.positions = []
+
+    asyncio.run(adapter.flatten_symbols(["AAPL"]))
+
+    assert adapter._pending_stop_restores == {}
+
+
+def _durable_store(monkeypatch) -> dict[str, dict]:
+    """An in-memory ``live_adapter_state`` shared by every adapter of a test.
+
+    A new adapter over the same store is what a daemon restart looks like to
+    the adapter: its in-process memory is gone, the durable rows are not.
+    """
+    store: dict[str, dict] = {}
+    monkeypatch.setattr(
+        alpaca_module,
+        "get_live_adapter_state",
+        lambda account_id, key: dict(store[f"{account_id}|{key}"])
+        if f"{account_id}|{key}" in store
+        else None,
+    )
+    monkeypatch.setattr(
+        alpaca_module,
+        "set_live_adapter_state",
+        lambda account_id, key, value: store.__setitem__(
+            f"{account_id}|{key}", json.loads(json.dumps(dict(value)))
+        ),
+    )
+
+    def _update(account_id, key, update):
+        row = f"{account_id}|{key}"
+        current = json.loads(json.dumps(store[row])) if row in store else None
+        store[row] = json.loads(json.dumps(dict(update(current))))
+        return dict(store[row])
+
+    monkeypatch.setattr(alpaca_module, "update_live_adapter_state", _update, raising=False)
+    return store
+
+
+def _restarted_adapter(client: _FakeTradingClient) -> AlpacaLiveAdapter:
+    adapter = AlpacaLiveAdapter(
+        api_key="key", secret_key="secret", paper=True, account_id="acct-686"
+    )
+    adapter._connected = True
+    adapter._trading_client = client
+    return adapter
+
+
+def _persisted_restores(store: dict[str, dict]) -> dict:
+    row = store.get(f"acct-686|{alpaca_module._PENDING_STOP_RESTORE_STATE_KEY}")
+    return dict(row.get("restores") or {}) if row else {}
+
+
+def _restore(price: float, side: str = "sell"):
+    return alpaca_module._PendingStopRestore(price, frozenset(), side)
+
+
+def test_two_adapters_keep_each_others_pending_restores(monkeypatch) -> None:
+    """#692: each write merges its own key into the stored row. An adapter
+    that loaded the row before another one wrote must not drop that entry
+    with its own write (last writer wins was the #686 gap again)."""
+    store = _durable_store(monkeypatch)
+    first = _restarted_adapter(_FakeTradingClient())
+    second = _restarted_adapter(_FakeTradingClient())
+    asyncio.run(second._load_pending_stop_restores())  # loads the empty row
+
+    first._pending_stop_restores["AAPL"] = _restore(95.0)
+    asyncio.run(first._persist_pending_stop_restores(put=["AAPL"]))
+    second._pending_stop_restores["MSFT"] = _restore(300.0)
+    asyncio.run(second._persist_pending_stop_restores(put=["MSFT"]))
+
+    assert set(_persisted_restores(store)) == {"AAPL", "MSFT"}
+    # The writer learns the entries it did not know about.
+    assert set(second._pending_stop_restores) == {"AAPL", "MSFT"}
+
+
+def test_a_write_never_resurrects_an_entry_another_adapter_dropped(
+    monkeypatch,
+) -> None:
+    """#692: a stale in-memory copy of a dropped entry is not written back by
+    an unrelated put."""
+    store = _durable_store(monkeypatch)
+    first = _restarted_adapter(_FakeTradingClient())
+    first._pending_stop_restores["AAPL"] = _restore(95.0)
+    first._pending_stop_restores_loaded = True
+    asyncio.run(first._persist_pending_stop_restores(put=["AAPL"]))
+    second = _restarted_adapter(_FakeTradingClient())
+    asyncio.run(second._load_pending_stop_restores())
+    assert "AAPL" in second._pending_stop_restores
+
+    asyncio.run(first._drop_pending_stop_restore("AAPL"))
+    second._pending_stop_restores["MSFT"] = _restore(300.0)
+    asyncio.run(second._persist_pending_stop_restores(put=["MSFT"]))
+
+    assert set(_persisted_restores(store)) == {"MSFT"}
+
+
+def test_the_stale_restore_sweep_drops_every_key_in_one_write(monkeypatch) -> None:
+    """#692: ``close_all_positions`` drops the restores of every symbol the
+    broker reports flat with one row write, not one per key."""
+    store = _durable_store(monkeypatch)
+    writes: list[str] = []
+    update = alpaca_module.update_live_adapter_state
+
+    def _counting(account_id, key, fn):
+        writes.append(key)
+        return update(account_id, key, fn)
+
+    monkeypatch.setattr(alpaca_module, "update_live_adapter_state", _counting)
+    adapter = _restarted_adapter(_FakeTradingClient())
+    for symbol in ("AAPL", "MSFT", "NVDA"):
+        adapter._pending_stop_restores[symbol] = _restore(10.0)
+    adapter._pending_stop_restores_loaded = True
+    asyncio.run(adapter._persist_pending_stop_restores(put=["AAPL", "MSFT", "NVDA"]))
+    writes.clear()
+
+    asyncio.run(adapter.close_all_positions())
+
+    assert _persisted_restores(store) == {}
+    assert writes == [alpaca_module._PENDING_STOP_RESTORE_STATE_KEY]
+
+
+def test_a_write_before_an_unreadable_load_keeps_unrelated_entries(monkeypatch) -> None:
+    """#692: the load guard is gone because a merge write cannot empty the row:
+    with the load failing, a put still keeps every other stored entry."""
+    store = _durable_store(monkeypatch)
+    seed = _restarted_adapter(_FakeTradingClient())
+    seed._pending_stop_restores["MSFT"] = _restore(300.0)
+    asyncio.run(seed._persist_pending_stop_restores(put=["MSFT"]))
+
+    def _unreadable(account_id, key):
+        raise RuntimeError("db locked")
+
+    monkeypatch.setattr(alpaca_module, "get_live_adapter_state", _unreadable)
+    adapter = _restarted_adapter(_FakeTradingClient())
+    asyncio.run(adapter._load_pending_stop_restores())
+    adapter._pending_stop_restores["AAPL"] = _restore(95.0)
+    asyncio.run(adapter._persist_pending_stop_restores(put=["AAPL"]))
+
+    assert set(_persisted_restores(store)) == {"AAPL", "MSFT"}
+
+
+def test_a_drop_keeps_a_fresh_entry_another_adapter_stored_for_the_key(
+    monkeypatch,
+) -> None:
+    """#692 review: the drop is compare-and-delete. When another adapter
+    stored a NEW restore for the same symbol after this one read its copy,
+    this adapter's drop must not delete it - and learns it instead."""
+    store = _durable_store(monkeypatch)
+    sweeper = _restarted_adapter(_FakeTradingClient())
+    sweeper._pending_stop_restores["AAPL"] = _restore(95.0)
+    sweeper._pending_stop_restores_loaded = True
+    asyncio.run(sweeper._persist_pending_stop_restores(put=["AAPL"]))
+    other = _restarted_adapter(_FakeTradingClient())
+    other._pending_stop_restores_loaded = True
+    other._pending_stop_restores["AAPL"] = _restore(999.0)
+    asyncio.run(other._persist_pending_stop_restores(put=["AAPL"]))
+
+    asyncio.run(sweeper._drop_pending_stop_restore("AAPL"))
+
+    assert _persisted_restores(store)["AAPL"]["stop_price"] == 999.0
+    assert sweeper._pending_stop_restores["AAPL"].stop_price == 999.0
+
+
+def test_a_failed_drop_write_keeps_the_entry_in_memory(monkeypatch) -> None:
+    """#692 review: memory never claims a drop the durable row did not take."""
+    _durable_store(monkeypatch)
+    adapter = _restarted_adapter(_FakeTradingClient())
+    adapter._pending_stop_restores["AAPL"] = _restore(95.0)
+    adapter._pending_stop_restores_loaded = True
+
+    def _failing(account_id, key, update):
+        raise RuntimeError("db locked")
+
+    monkeypatch.setattr(alpaca_module, "update_live_adapter_state", _failing)
+    asyncio.run(adapter._drop_pending_stop_restore("AAPL"))
+
+    assert adapter._pending_stop_restores["AAPL"].stop_price == 95.0
+
+
+def test_a_put_over_a_different_stored_entry_wins_but_is_logged(
+    monkeypatch, caplog
+) -> None:
+    """#692 review: in-memory wins, as the issue specifies, but replacing
+    another writer's protection level is never silent."""
+    store = _durable_store(monkeypatch)
+    other = _restarted_adapter(_FakeTradingClient())
+    other._pending_stop_restores["AAPL"] = _restore(999.0)
+    asyncio.run(other._persist_pending_stop_restores(put=["AAPL"]))
+    adapter = _restarted_adapter(_FakeTradingClient())
+    adapter._pending_stop_restores_loaded = True
+    adapter._pending_stop_restores["AAPL"] = _restore(500.0)
+
+    with caplog.at_level(logging.WARNING, logger=alpaca_module.logger.name):
+        asyncio.run(adapter._persist_pending_stop_restores(put=["AAPL"]))
+
+    assert _persisted_restores(store)["AAPL"]["stop_price"] == 500.0
+    assert any("replaced a different stored entry" in r.getMessage() for r in caplog.records)
+
+
+def test_a_refused_restore_survives_a_daemon_restart(monkeypatch) -> None:
+    """#686: the carried restore must outlive the process.
+
+    Before the restart the flatten cancelled the stop, the close was refused and
+    the cancel was still settling, so no stop was put back. After the restart the
+    cancel has settled and the book is empty: the first abandoned flatten must
+    still restore the stop at the level the cancelled one had.
+    """
+    monkeypatch.setattr(alpaca_module, "_CANCEL_VERIFY_INTERVAL_SECONDS", 0.001)
+    store = _durable_store(monkeypatch)
+    client = _settling_stop_client()
+
+    first = asyncio.run(_restarted_adapter(client).close_all_positions())
+    assert any(item.endswith(";NO-STOP-RESTORED") for item in first.failed)
+    assert _persisted_restores(store), "the refused restore was not stored durably"
+
+    _settle_cancels(client)
+    second = asyncio.run(_restarted_adapter(client).close_all_positions())
+
+    assert not any("NO-STOP-RESTORED" in item for item in second.failed)
+    assert [order.stop_price for order in client.submitted] == [190.0]
+    assert _persisted_restores(store) == {}, "a restored stop left its durable entry behind"
+
+
+def test_a_restart_with_the_symbol_flat_drops_the_persisted_restore(monkeypatch) -> None:
+    """#686: the settling stop can have filled before the restart. A flat symbol
+    drops the durable entry, so a later position never gets the old level."""
+    monkeypatch.setattr(alpaca_module, "_CANCEL_VERIFY_INTERVAL_SECONDS", 0.001)
+    store = _durable_store(monkeypatch)
+    client = _settling_stop_client()
+
+    asyncio.run(_restarted_adapter(client).close_all_positions())
+    _settle_cancels(client)
+    client.positions = []
+
+    asyncio.run(_restarted_adapter(client).close_all_positions())
+    assert _persisted_restores(store) == {}
+
+    client.positions = [_FakePosition("AAPL", 5.0)]
+    asyncio.run(_restarted_adapter(client).close_all_positions())
+    assert client.submitted == []
+
+
+def test_a_persisted_restore_is_dropped_for_a_position_on_the_other_side(
+    monkeypatch,
+) -> None:
+    """#686: the stored level belongs to the long it was cut from. If the symbol
+    is short after the restart (closed and reopened the other way), a buy stop
+    at the long's old stop level would sit below the market and fill at once."""
+    monkeypatch.setattr(alpaca_module, "_CANCEL_VERIFY_INTERVAL_SECONDS", 0.001)
+    store = _durable_store(monkeypatch)
+    client = _settling_stop_client()
+
+    asyncio.run(_restarted_adapter(client).close_all_positions())
+    _settle_cancels(client)
+    client.positions = [_FakePosition("AAPL", -5.0)]
+
+    asyncio.run(_restarted_adapter(client).close_all_positions())
+
+    assert [o for o in client.submitted if o.stop_price == 190.0] == []
+    assert _persisted_restores(store) == {}
+
+
+def test_an_unreadable_restore_store_is_not_overwritten(monkeypatch, caplog) -> None:
+    """#686/#692: an unreadable store is CRITICAL and retried, and a write
+    made before it could be read only merges its own key - it never drops what
+    an earlier process stored. The next readable call picks the entry up."""
+    monkeypatch.setattr(alpaca_module, "_CANCEL_VERIFY_INTERVAL_SECONDS", 0.001)
+    store = _durable_store(monkeypatch)
+    client = _settling_stop_client()
+    asyncio.run(_restarted_adapter(client).close_all_positions())
+    stored = _persisted_restores(store)
+    assert stored
+
+    readable = alpaca_module.get_live_adapter_state
+
+    def _unreadable(account_id: str, key: str) -> dict | None:
+        raise RuntimeError("db locked")
+
+    monkeypatch.setattr(alpaca_module, "get_live_adapter_state", _unreadable)
+    adapter = _restarted_adapter(client)
+    with caplog.at_level(logging.CRITICAL, logger=alpaca_module.logger.name):
+        outcome = asyncio.run(adapter.close_all_positions())
+    assert outcome.complete is False
+    assert _persisted_restores(store) == stored, "an unread store was overwritten"
+    assert any("could not be read back" in r.getMessage() for r in caplog.records)
+
+    monkeypatch.setattr(alpaca_module, "get_live_adapter_state", readable)
+    _settle_cancels(client)
+    asyncio.run(adapter.close_all_positions())
+    assert [order.stop_price for order in client.submitted] == [190.0]
+
+
+@pytest.mark.parametrize(
+    "row",
+    [
+        {"restores": ["AAPL"]},
+        {"restores": "AAPL"},
+        {"restores": 123},
+        {"restores": {"AAPL": {"stop_price": 10**400, "settling": [], "stop_side": "sell"}}},
+        {"restores": {"AAPL": {"stop_price": -(10**400), "settling": [], "stop_side": "sell"}}},
+    ],
+)
+def test_a_corrupt_stored_restore_row_never_blocks_the_flatten(monkeypatch, caplog, row) -> None:
+    """#691 review: the reader is total over the stored JSON. A row that is not
+    the shape this file writes - or a stop price no float can hold - is ignored
+    with a CRITICAL; it never raises into ``close_all_positions``, which would
+    turn one corrupt row into an account that can never be flattened."""
+    monkeypatch.setattr(alpaca_module, "_CANCEL_VERIFY_INTERVAL_SECONDS", 0.001)
+    store = _durable_store(monkeypatch)
+    store[f"acct-686|{alpaca_module._PENDING_STOP_RESTORE_STATE_KEY}"] = row
+    client = _FakeTradingClient(positions=[_FakePosition("AAPL", 10.0)])
+
+    with caplog.at_level(logging.CRITICAL, logger=alpaca_module.logger.name):
+        outcome = asyncio.run(_restarted_adapter(client).close_all_positions())
+
+    assert outcome.complete is True
+    assert client.submitted == []
+    assert any("pending stop restore" in r.getMessage() for r in caplog.records)
+
+
+def test_a_carried_level_of_unknown_side_is_not_placed(monkeypatch, caplog) -> None:
+    """#691 review: an entry stored while the position could not be read has no
+    side, so the side check cannot tell whether its level belongs to the
+    position now open. It is not placed - a long's old level on a short is a buy
+    stop below the market - and the refusal is CRITICAL, not silent."""
+    monkeypatch.setattr(alpaca_module, "_CANCEL_VERIFY_INTERVAL_SECONDS", 0.001)
+    store = _durable_store(monkeypatch)
+    store[f"acct-686|{alpaca_module._PENDING_STOP_RESTORE_STATE_KEY}"] = {
+        "restores": {
+            "AAPL": {"stop_price": 190.0, "settling": ["sl-1"], "stop_side": None}
+        }
+    }
+    client = _FakeTradingClient(
+        positions=[_FakePosition("AAPL", -10.0)],
+        close_error=RuntimeError("broker refused to close"),
+    )
+
+    with caplog.at_level(logging.CRITICAL, logger=alpaca_module.logger.name):
+        outcome = asyncio.run(_restarted_adapter(client).close_all_positions())
+
+    assert [o for o in client.submitted if o.stop_price == 190.0] == []
+    assert any(item.endswith(";NO-STOP-RESTORED") for item in outcome.failed)
+    assert any("side is unknown" in r.getMessage() for r in caplog.records)
+    # Re-stored unsided: a later attempt must not adopt the short's side for it.
+    assert _persisted_restores(store)["AAPL"]["stop_side"] is None
+    asyncio.run(_restarted_adapter(client).close_all_positions())
+    assert [o for o in client.submitted if o.stop_price == 190.0] == []
+    assert _persisted_restores(store)["AAPL"]["stop_side"] is None
 
 
 def test_a_symbol_less_leg_left_working_is_reported_as_still_working(
@@ -1877,6 +2462,8 @@ def test_the_verify_window_itself_covers_papers_settle_lag() -> None:
     # widening the window silently shrinks how many symbols one kill-switch
     # pass can dis-arm before every other submission on the account times out.
     # The exit-marker window pins both sides for the same reason (#606 review).
+    # The count is for an uncontended database only: the durable pending-restore
+    # write under the same lock can wait up to SQLite's 30 s busy timeout (#692).
     assert ACCOUNT_ORDER_LOCK_TIMEOUT_SECONDS / sum(sleeps) >= 24
 
 
@@ -2616,6 +3203,41 @@ def test_the_orphan_sweep_places_a_leg_by_the_parent_it_rests_under() -> None:
     assert "sl-leg" in flat.cancelled
 
 
+def test_the_orphan_sweep_never_cancels_a_leg_whose_symbol_cannot_be_resolved() -> None:
+    """#633: a leg AND its parent both without a symbol name no position.
+
+    Read as "", the leg would be cancelled while other deployments hold live
+    positions (the scoped STOPPED path runs this account-wide sweep) - it may
+    be a live position's stop. It is reported ``unidentified`` instead, so the
+    sweep fails closed and the leg rests.
+    """
+    client = _BracketPositionClient(positions=[_FakePosition("MSFT", 5.0)])
+    client.parent.symbol = ""
+    for leg in client.parent.legs:
+        leg.symbol = ""
+
+    outcome = asyncio.run(_adapter(client).cancel_orphaned_protections())
+
+    assert client.cancelled == []
+    assert outcome.complete is False
+    assert any(
+        item.startswith("leg:") and item.endswith(":unresolved-symbol")
+        for item in outcome.unidentified
+    ), outcome
+
+
+def test_the_orphan_sweep_never_cancels_a_symbol_less_top_level_order() -> None:
+    """#633: a top-level working order with no symbol and no parent to read one
+    from is reported ``order:<id>:unresolved-symbol`` and left resting."""
+    client = _FakeTradingClient(orders=[_FakeOrder("rogue", "", "sell")])
+
+    outcome = asyncio.run(_adapter(client).cancel_orphaned_protections())
+
+    assert client.cancelled == []
+    assert outcome.unidentified == ("order:rogue:unresolved-symbol",)
+    assert outcome.complete is False
+
+
 def test_the_orphan_sweep_scopes_its_verification_to_the_symbols_it_cancelled() -> None:
     """The verification is not a second account-wide history scan.
 
@@ -2631,19 +3253,9 @@ def test_the_orphan_sweep_scopes_its_verification_to_the_symbols_it_cancelled() 
     assert outcome.complete is True
     verification = _status_all_requests(client)[-1]
     assert verification.symbols == ["AAPL"]
-
-    client = _BracketPositionClient(positions=[])
-    client.parent.symbol = ""
-    for leg in client.parent.legs:
-        leg.symbol = ""
-    client.orders = []
-
-    outcome = asyncio.run(_adapter(client).cancel_orphaned_protections())
-
-    assert outcome.complete is True
-    # A symbol nobody could resolve has no bound, so the sweep verifies on the
-    # whole account rather than assume one.
-    assert _status_all_requests(client)[-1].symbols is None
+    # A symbol nobody could resolve is never cancelled, so it never widens the
+    # verification either (#633, see
+    # test_the_orphan_sweep_never_cancels_a_leg_whose_symbol_cannot_be_resolved).
 
 
 def test_the_orphan_sweep_scopes_its_verification_after_two_cancels_on_one_symbol() -> None:
@@ -6512,6 +7124,61 @@ def test_best_stop_price_skips_an_unreadable_stop_price() -> None:
     assert adapter._best_stop_price([bad, good], "AAPL") == 190.0
 
 
+def test_best_stop_reads_the_side_of_the_stop_it_picked() -> None:
+    """#692 item 3: the side comes from the book's stops. A nested
+    ``stop_loss`` on an entry bracket reduces the parent's fill, so its side is
+    the opposite of the parent's. On an exit OCO it is the parent's own side.
+    An unreadable side is ``None``, never a guess."""
+    adapter = _adapter(_FakeTradingClient())
+    plain = SimpleNamespace(id="sl-1", symbol="AAPL", side="sell", stop_price=190.0)
+    bracket = SimpleNamespace(
+        id="p-1",
+        symbol="AAPL",
+        side="buy",
+        order_class="bracket",
+        stop_price=None,
+        stop_loss=SimpleNamespace(stop_price=185.0),
+    )
+    exit_oco = SimpleNamespace(
+        id="oco-1",
+        symbol="AAPL",
+        side="sell",
+        order_class="oco",
+        stop_price=None,
+        stop_loss=SimpleNamespace(stop_price=186.0),
+    )
+    unreadable = SimpleNamespace(id="sl-2", symbol="AAPL", side="??", stop_price=180.0)
+
+    assert adapter._best_stop([plain], "AAPL") == (190.0, "sell")
+    assert adapter._best_stop([bracket], "AAPL") == (185.0, "sell")
+    assert adapter._best_stop([exit_oco], "AAPL") == (186.0, "sell")
+    assert adapter._best_stop([unreadable], "AAPL") == (180.0, None)
+    assert adapter._best_stop([], "AAPL") == (None, None)
+
+
+def test_best_stop_reports_no_side_when_the_book_is_ambiguous() -> None:
+    """#711 verify F1: ``_best_stop`` does not filter on the reducing side,
+    so a long's book can hold a buy stop-entry ahead of the sell stop. Its side
+    would gate a carried level wrongly: the next flatten reads it as "flipped"
+    and silently drops the restore. A book whose stops disagree, or that holds
+    an entry parent's own stop trigger, reports no side, so the level stays
+    unsided and loud."""
+    adapter = _adapter(_FakeTradingClient())
+    sell_stop = SimpleNamespace(id="sl-1", symbol="AAPL", side="sell", stop_price=190.0)
+    buy_stop = SimpleNamespace(id="se-1", symbol="AAPL", side="buy", stop_price=210.0)
+    stop_entry = SimpleNamespace(
+        id="se-2",
+        symbol="AAPL",
+        side="sell",
+        order_class="bracket",
+        stop_price=170.0,
+    )
+
+    assert adapter._best_stop([buy_stop, sell_stop], "AAPL") == (210.0, None)
+    assert adapter._best_stop([stop_entry], "AAPL") == (170.0, None)
+    assert adapter._best_stop([stop_entry, sell_stop], "AAPL") == (170.0, None)
+
+
 def test_reconcile_skips_a_money_parse_error_and_continues() -> None:
     adapter = _adapter(_FakeTradingClient())
 
@@ -6634,7 +7301,74 @@ def test_cancel_orders_leaves_other_symbols_and_unmatched_orders() -> None:
     # None of the refs named a listed working order on AAPL: each is
     # ``unmatched`` - "already gone", which proves no retirement (#562 B2).
     assert outcome.unmatched == ("missing", "o1", "sig-1")
-    assert outcome.outstanding is False
+    # But o1 is a working order the refs DO name, on another symbol: a
+    # cross-symbol collision this cancel cannot prove its own, so it is
+    # reported ``unidentified`` instead of resting silently while the
+    # outcome reads complete - mirroring cTrader's cancel_orders_by_symbol
+    # (#642).
+    assert outcome.unidentified == ("order:o1",)
+    assert outcome.complete is False
+
+
+def test_cancel_orders_a_crypto_pair_spelling_is_the_same_symbol() -> None:
+    """Alpaca lists crypto orders as ``BTC/USD`` while the store says
+    ``BTCUSD``: that is the wanted symbol, not a cross-symbol collision
+    (#642) - reporting it ``unidentified`` would block the stamp forever."""
+    client = _FakeTradingClient(orders=[_FakeOrder("o1", "BTC/USD", "buy")])
+
+    outcome = asyncio.run(_adapter(client).cancel_orders({"o1"}, symbol="BTCUSD"))
+
+    assert outcome.unidentified == ()
+    assert client.cancelled == ["o1"]
+
+
+def test_cancel_orders_a_symbol_less_or_hyphenated_listing_is_the_same_symbol() -> None:
+    """An order listed without a symbol, or as ``BTC-USD``, is the wanted
+    symbol's - read through ``_book_symbol_matches`` like every other book
+    reader - never a cross-symbol collision that blocks the sweep (#642)."""
+    client = _FakeTradingClient(
+        orders=[_FakeOrder("o1", "", "buy"), _FakeOrder("o2", "BTC-USD", "buy")]
+    )
+
+    outcome = asyncio.run(
+        _adapter(client).cancel_orders({"o1", "o2"}, symbol="BTCUSD")
+    )
+
+    assert outcome.unidentified == ()
+    assert sorted(client.cancelled) == ["o1", "o2"]
+
+
+def test_cancel_orders_a_terminal_order_on_another_symbol_is_not_a_collision() -> None:
+    """Only WORKING orders are listed: a filled order a ref names on another
+    symbol never reaches the cross-symbol branch, so it cannot block the
+    sweep forever (#642 review)."""
+    client = _FakeTradingClient(orders=[])
+    filled = _FakeOrder("o1", "MSFT", "buy", status="filled")
+    client.history[filled.id] = filled
+
+    outcome = asyncio.run(_adapter(client).cancel_orders({"o1"}, symbol="AAPL"))
+
+    assert outcome.unidentified == ()
+    assert outcome.complete is True
+
+
+def test_cancel_orders_reports_a_cross_symbol_client_id_match_as_unidentified() -> None:
+    """A ref matching only the clientOrderId of an order on another symbol is
+    the same collision (#642)."""
+    client = _FakeTradingClient(
+        orders=[
+            _FakeOrder("o1", "MSFT", "buy"),
+            _FakeOrder("o2", "MSFT", "buy"),  # no ref names it: not ours
+        ]
+    )
+    client.orders[0].client_order_id = "sig-1"
+
+    outcome = asyncio.run(_adapter(client).cancel_orders({"sig-1"}, symbol="AAPL"))
+
+    assert client.cancelled == []
+    assert outcome.unidentified == ("order:o1",)
+    assert outcome.unmatched == ("sig-1",)
+    assert outcome.complete is False
 
 
 def test_cancel_orders_reports_only_refs_that_named_nothing_as_unmatched() -> None:
@@ -13798,3 +14532,520 @@ def test_a_simple_order_filling_during_the_cancel_raises_no_reprotect_alert(
         for record in caplog.records
     )
 
+
+
+# ── #649: follow up an entry cancel that did not settle inside the bound ─────
+
+
+class _UnsettledThenFilledCancel(_FakeTradingClient):
+    """The accepted cancel of a bracket parent stays listed (``pending_cancel``)
+    past the settle bound; ``settle(filled)`` then lets it settle ``canceled``
+    with ``filled`` shares and cascade the cancel onto its legs."""
+
+    def cancel_order_by_id(self, order_id: str) -> None:
+        self.cancelled.append(order_id)
+        for order in self.orders:
+            if order.id == order_id:
+                order.status = "pending_cancel"
+
+    def settle(self, filled: float, status: str = "canceled") -> None:
+        for order in list(self.orders):
+            order.status = status
+            order.filled_qty = filled
+            if status == "canceled":
+                for leg in getattr(order, "legs", None) or []:
+                    leg.status = "canceled"
+            self.orders = [o for o in self.orders if o is not order]
+            self.history[order.id] = order
+
+
+def _unsettled_cancel_client(entry_id: str, positions):
+    parent = _pending_bracket_parent(filled=0.0, client_order_id=entry_id)
+    return _UnsettledThenFilledCancel(
+        orders=[parent], positions=positions, faithful_leg_nesting=True
+    )
+
+
+def test_an_unsettled_entry_cancel_that_later_fills_is_reprotected(
+    monkeypatch, caplog
+) -> None:
+    """#649 (a): the cancel is still listed after the bound, so the first call
+    reports it ``pending_cancel`` and names the order at ERROR. The parent then
+    fills 40 and settles ``canceled``, which cascades onto its legs. The
+    sweep's retry follows the remembered cancel up by id: the 40 shares get an
+    OCO and the ref is ``executed``, never an unmatched "already gone"."""
+    import logging
+
+    monkeypatch.setattr(alpaca_module, "_CANCEL_VERIFY_INTERVAL_SECONDS", 0.0)
+    entry_id = str(uuid4())
+    client = _unsettled_cancel_client(entry_id, [])
+    adapter = _adapter(client)
+
+    with caplog.at_level(logging.ERROR):
+        first = asyncio.run(adapter.cancel_orders({entry_id}, symbol="NVDA"))
+    assert first.outstanding, first
+    assert client.submitted == []
+    assert any(
+        record.levelno == logging.ERROR
+        and "did not settle" in record.getMessage()
+        for record in caplog.records
+    ), [record.getMessage() for record in caplog.records]
+
+    client.settle(40.0)
+    client.positions = [_FakePosition("NVDA", 40.0)]
+    second = asyncio.run(adapter.cancel_orders({entry_id}, symbol="NVDA"))
+
+    assert entry_id in second.executed, second
+    assert entry_id not in second.unmatched, second
+    assert len(client.submitted) == 1, client.submitted
+    request = client.submitted[0]
+    assert _class_text(request) == "oco"
+    assert request.qty == pytest.approx(40.0)
+    # Followed up once: a third pass places nothing more.
+    asyncio.run(adapter.cancel_orders({entry_id}, symbol="NVDA"))
+    assert len(client.submitted) == 1, client.submitted
+
+
+@pytest.mark.parametrize("status", ["canceled", "filled"])
+def test_an_unsettled_entry_cancel_settling_without_a_naked_fill_places_nothing(
+    monkeypatch, status
+) -> None:
+    """#649: a remembered cancel that settles ``canceled`` with nothing filled
+    is a plain retirement, and one that ``filled`` outright kept its live
+    bracket legs - neither is re-protected, and neither is followed up again."""
+    monkeypatch.setattr(alpaca_module, "_CANCEL_VERIFY_INTERVAL_SECONDS", 0.0)
+    entry_id = str(uuid4())
+    client = _unsettled_cancel_client(entry_id, [])
+    adapter = _adapter(client)
+    asyncio.run(adapter.cancel_orders({entry_id}, symbol="NVDA"))
+
+    client.settle(0.0 if status == "canceled" else 100.0, status=status)
+    asyncio.run(adapter.cancel_orders({entry_id}, symbol="NVDA"))
+
+    assert client.submitted == []
+    assert adapter._unsettled_entry_cancels == {}
+
+
+def test_a_remembered_cancel_the_next_pass_settles_itself_is_not_followed_up_again(
+    monkeypatch,
+) -> None:
+    """#699 verify F1: the cancel stays unsettled on the first pass, so it is
+    remembered. On the retry it is still working when the follow-up reads it,
+    so this pass cancels it again; that cancel settles ``canceled`` after a
+    40-share fill, and the pass re-protects the shares itself. The memory
+    must drop the order then. Otherwise a third pass follows it up again and
+    puts a second full-size OCO over the same 40 shares."""
+    monkeypatch.setattr(alpaca_module, "_CANCEL_VERIFY_INTERVAL_SECONDS", 0.0)
+    entry_id = str(uuid4())
+
+    class _SettlesOnSecondCancel(_UnsettledThenFilledCancel):
+        settle_on_cancel = False
+
+        def cancel_order_by_id(self, order_id: str) -> None:
+            super().cancel_order_by_id(order_id)
+            if self.settle_on_cancel:
+                self.settle(40.0)
+
+    parent = _pending_bracket_parent(filled=0.0, client_order_id=entry_id)
+    client = _SettlesOnSecondCancel(
+        orders=[parent], positions=[], faithful_leg_nesting=True
+    )
+    adapter = _adapter(client)
+    first = asyncio.run(adapter.cancel_orders({entry_id}, symbol="NVDA"))
+    assert first.outstanding, first
+
+    client.settle_on_cancel = True
+    client.positions = [_FakePosition("NVDA", 40.0)]
+    second = asyncio.run(adapter.cancel_orders({entry_id}, symbol="NVDA"))
+    assert entry_id in second.executed, second
+    assert len(client.submitted) == 1, client.submitted
+    assert adapter._unsettled_entry_cancels == {}
+
+    asyncio.run(adapter.cancel_orders({entry_id}, symbol="NVDA"))
+    assert len(client.submitted) == 1, client.submitted
+
+
+def test_a_cancel_unsettled_on_every_pass_logs_error_once_then_warning(
+    monkeypatch, caplog
+) -> None:
+    """#699 verify N2: the daemon retries a stuck cancel every sync tick. The
+    first pass names it at ERROR; repeats log at WARNING so they do not bury
+    the alert channel."""
+    import logging
+
+    monkeypatch.setattr(alpaca_module, "_CANCEL_VERIFY_INTERVAL_SECONDS", 0.0)
+    entry_id = str(uuid4())
+    client = _unsettled_cancel_client(entry_id, [])
+    adapter = _adapter(client)
+
+    with caplog.at_level(logging.WARNING):
+        for _ in range(3):
+            asyncio.run(adapter.cancel_orders({entry_id}, symbol="NVDA"))
+
+    levels = [
+        record.levelno
+        for record in caplog.records
+        if "did not settle" in record.getMessage()
+    ]
+    assert levels == [logging.ERROR, logging.WARNING, logging.WARNING], levels
+    assert list(adapter._unsettled_entry_cancels) == [str(client.orders[0].id)]
+
+
+def test_unsettled_entry_cancels_past_the_cap_are_not_remembered(
+    monkeypatch, caplog
+) -> None:
+    """#699 verify N4: the memory is bounded. Past the cap, a stuck cancel is
+    still reported outstanding and is logged at ERROR as not followed up.
+    The dict does not grow without limit."""
+    import logging
+
+    monkeypatch.setattr(alpaca_module, "_CANCEL_VERIFY_INTERVAL_SECONDS", 0.0)
+    monkeypatch.setattr(alpaca_module, "_UNSETTLED_ENTRY_CANCEL_LIMIT", 0)
+    entry_id = str(uuid4())
+    adapter = _adapter(_unsettled_cancel_client(entry_id, []))
+
+    with caplog.at_level(logging.ERROR):
+        outcome = asyncio.run(adapter.cancel_orders({entry_id}, symbol="NVDA"))
+
+    assert outcome.outstanding, outcome
+    assert adapter._unsettled_entry_cancels == {}
+    assert any(
+        "this one is not" in record.getMessage() for record in caplog.records
+    ), [record.getMessage() for record in caplog.records]
+
+
+def test_a_remembered_cancel_settling_done_for_day_after_a_fill_is_an_error(
+    monkeypatch, caplog
+) -> None:
+    """#699 verify N3: the follow-up cannot act on a ``done_for_day`` status,
+    even one with a 40-share fill. It logs the order at ERROR and never
+    reports it as ``executed``."""
+    import logging
+
+    monkeypatch.setattr(alpaca_module, "_CANCEL_VERIFY_INTERVAL_SECONDS", 0.0)
+    entry_id = str(uuid4())
+    client = _unsettled_cancel_client(entry_id, [])
+    adapter = _adapter(client)
+    asyncio.run(adapter.cancel_orders({entry_id}, symbol="NVDA"))
+
+    client.settle(40.0, status="done_for_day")
+    with caplog.at_level(logging.ERROR):
+        outcome = asyncio.run(adapter.cancel_orders({entry_id}, symbol="NVDA"))
+
+    assert entry_id not in outcome.executed, outcome
+    assert client.submitted == []
+    assert any(
+        "cannot be followed up" in record.getMessage() for record in caplog.records
+    ), [record.getMessage() for record in caplog.records]
+
+
+def test_a_followed_up_cancel_the_open_listing_still_shows_is_reprotected_once(
+    monkeypatch, caplog
+) -> None:
+    """#699 re-check: the parent of a remembered cancel has settled
+    ``canceled`` after a 40-share fill, but the open-order listing still
+    shows it (the listing lags the by-id read, #569). The follow-up
+    re-protects the 40 shares. The same pass must not plan and place a
+    second OCO for the stale listing, and neither may any later pass while
+    the listing still lags."""
+    import copy
+
+    monkeypatch.setattr(alpaca_module, "_CANCEL_VERIFY_INTERVAL_SECONDS", 0.0)
+    entry_id = str(uuid4())
+
+    class _LaggingListing(_UnsettledThenFilledCancel):
+        settled_copy = None
+
+        def get_order_by_id(self, order_id: str, request: object = None):
+            if self.settled_copy is not None and order_id == self.settled_copy.id:
+                return self.settled_copy
+            return super().get_order_by_id(order_id, request)
+
+    parent = _pending_bracket_parent(filled=0.0, client_order_id=entry_id)
+    client = _LaggingListing(
+        orders=[parent], positions=[], faithful_leg_nesting=True
+    )
+    adapter = _adapter(client)
+    first = asyncio.run(adapter.cancel_orders({entry_id}, symbol="NVDA"))
+    assert first.outstanding, first
+
+    settled = copy.deepcopy(parent)
+    settled.status = "canceled"
+    settled.filled_qty = 40.0
+    for leg in getattr(settled, "legs", None) or []:
+        leg.status = "canceled"
+    client.settled_copy = settled
+    parent.filled_qty = 40.0
+    client.positions = [_FakePosition("NVDA", 40.0)]
+
+    second = asyncio.run(adapter.cancel_orders({entry_id}, symbol="NVDA"))
+    assert entry_id in second.executed, second
+    assert second.unmatched == (), second
+    assert not second.outstanding, second
+    assert adapter._unsettled_entry_cancels == {}
+    assert len(client.submitted) == 1, client.submitted
+
+    import logging
+
+    with caplog.at_level(logging.WARNING):
+        for _ in range(2):
+            asyncio.run(adapter.cancel_orders({entry_id}, symbol="NVDA"))
+    assert len(client.submitted) == 1, client.submitted
+    assert any(
+        "already re-protected" in record.getMessage() for record in caplog.records
+    ), [record.getMessage() for record in caplog.records]
+
+
+def _lagging_settled_parent(entry_id: str):
+    """A remembered entry cancel whose parent then settles ``canceled`` after a
+    40-share fill, read by id, while the open listing still shows it."""
+    import copy
+
+    class _LaggingListing(_UnsettledThenFilledCancel):
+        settled_copy = None
+
+        def get_order_by_id(self, order_id: str, request: object = None):
+            if self.settled_copy is not None and order_id == self.settled_copy.id:
+                return self.settled_copy
+            return super().get_order_by_id(order_id, request)
+
+    parent = _pending_bracket_parent(filled=0.0, client_order_id=entry_id)
+    client = _LaggingListing(
+        orders=[parent], positions=[], faithful_leg_nesting=True
+    )
+    adapter = _adapter(client)
+    asyncio.run(adapter.cancel_orders({entry_id}, symbol="NVDA"))
+
+    settled = copy.deepcopy(parent)
+    settled.status = "canceled"
+    settled.filled_qty = 40.0
+    for leg in getattr(settled, "legs", None) or []:
+        leg.status = "canceled"
+    client.settled_copy = settled
+    parent.filled_qty = 40.0
+    client.positions = [_FakePosition("NVDA", 40.0)]
+    return client, adapter
+
+
+def _failing_position_reads(monkeypatch, adapter, failures: int) -> dict:
+    real_position_qty = adapter._symbol_position_qty
+    left = {"n": failures}
+
+    async def flaky_position_qty(symbol: str):
+        if left["n"]:
+            left["n"] -= 1
+            raise RuntimeError("503 on the position read")
+        return await real_position_qty(symbol)
+
+    monkeypatch.setattr(adapter, "_symbol_position_qty", flaky_position_qty)
+    return left
+
+
+def test_a_follow_up_reprotection_that_placed_nothing_is_retried_next_pass(
+    monkeypatch,
+) -> None:
+    """#699 re-check round 2: the follow-up's re-protection placed nothing
+    because of a one-off position-read error. It must not count as done.
+    The pass reports a ``reprotect:`` failure, so the caller's outcome stays
+    outstanding and it retries, and the next pass places the OCO."""
+    monkeypatch.setattr(alpaca_module, "_CANCEL_VERIFY_INTERVAL_SECONDS", 0.0)
+    entry_id = str(uuid4())
+    client, adapter = _lagging_settled_parent(entry_id)
+    left = _failing_position_reads(monkeypatch, adapter, 1)
+
+    second = asyncio.run(adapter.cancel_orders({entry_id}, symbol="NVDA"))
+    assert left["n"] == 0
+    assert client.submitted == []
+    assert second.outstanding, second
+    assert any(item.startswith("reprotect:") for item in second.failed), second
+
+    third = asyncio.run(adapter.cancel_orders({entry_id}, symbol="NVDA"))
+    assert len(client.submitted) == 1, client.submitted
+    assert not third.outstanding, third
+    assert adapter._unsettled_entry_cancels == {}
+
+
+def test_an_in_flight_fill_whose_reprotection_placed_nothing_is_retried(
+    monkeypatch,
+) -> None:
+    """#699 re-check round 3: the parent filled 40 while its cancel was in
+    flight (the in-flight route, not the follow-up), and the re-protection
+    placed nothing because of a one-off position-read error. The pass
+    reports a ``reprotect:`` failure instead of reading complete, so the
+    caller retries, and the next pass places the OCO."""
+    monkeypatch.setattr(alpaca_module, "_CANCEL_VERIFY_INTERVAL_SECONDS", 0.0)
+    entry_id = str(uuid4())
+    parent = _pending_bracket_parent(filled=0.0, client_order_id=entry_id)
+    client = _fill_during_cancel_client(parent, 40.0, [_FakePosition("NVDA", 40.0)])
+    adapter = _adapter(client)
+    left = _failing_position_reads(monkeypatch, adapter, 1)
+
+    first = asyncio.run(adapter.cancel_orders({entry_id}, symbol="NVDA"))
+    assert left["n"] == 0
+    assert client.submitted == []
+    assert first.outstanding, first
+    assert any(item.startswith("reprotect:") for item in first.failed), first
+
+    second = asyncio.run(adapter.cancel_orders({entry_id}, symbol="NVDA"))
+    assert len(client.submitted) == 1, client.submitted
+    assert not second.outstanding, second
+    assert adapter._unsettled_entry_cancels == {}
+
+
+def test_a_pre_cancel_plan_whose_reprotection_placed_nothing_is_retried(
+    monkeypatch,
+) -> None:
+    """#699 re-check round 3: the listing already showed 40 filled, so the
+    pass planned the re-protection before cancelling. The placement then
+    placed nothing because of a one-off position-read error. That plan
+    route gets the same ``reprotect:`` report and next-pass retry."""
+    monkeypatch.setattr(alpaca_module, "_CANCEL_VERIFY_INTERVAL_SECONDS", 0.0)
+    entry_id = str(uuid4())
+    parent = _pending_bracket_parent(filled=40.0, client_order_id=entry_id)
+    client = _fill_during_cancel_client(parent, 40.0, [_FakePosition("NVDA", 40.0)])
+    adapter = _adapter(client)
+    left = _failing_position_reads(monkeypatch, adapter, 1)
+
+    first = asyncio.run(adapter.cancel_orders({entry_id}, symbol="NVDA"))
+    assert left["n"] == 0
+    assert client.submitted == []
+    assert first.outstanding, first
+    assert any(item.startswith("reprotect:") for item in first.failed), first
+
+    asyncio.run(adapter.cancel_orders({entry_id}, symbol="NVDA"))
+    assert len(client.submitted) == 1, client.submitted
+    assert adapter._unsettled_entry_cancels == {}
+
+
+def test_a_route_reprotection_that_keeps_failing_gives_up_loudly(
+    monkeypatch, caplog
+) -> None:
+    """#699 re-check round 4: the retry for the in-flight route is bounded
+    too. A fill whose re-protection never places anything gets
+    ``_REPROTECT_FOLLOW_UP_ATTEMPTS`` tries in total, across this route and
+    the follow-up, and is then dropped with a CRITICAL."""
+    import logging
+
+    monkeypatch.setattr(alpaca_module, "_CANCEL_VERIFY_INTERVAL_SECONDS", 0.0)
+    entry_id = str(uuid4())
+    parent = _pending_bracket_parent(filled=0.0, client_order_id=entry_id)
+    client = _fill_during_cancel_client(parent, 40.0, [_FakePosition("NVDA", 40.0)])
+    adapter = _adapter(client)
+    _failing_position_reads(monkeypatch, adapter, 10**6)
+
+    with caplog.at_level(logging.WARNING):
+        outcomes = [
+            asyncio.run(adapter.cancel_orders({entry_id}, symbol="NVDA"))
+            for _ in range(alpaca_module._REPROTECT_FOLLOW_UP_ATTEMPTS)
+        ]
+
+    assert client.submitted == []
+    assert adapter._unsettled_entry_cancels == {}
+    assert [o.outstanding for o in outcomes] == [True, True, False], outcomes
+    assert any(
+        record.levelno == logging.CRITICAL and "giving up" in record.getMessage()
+        for record in caplog.records
+    ), [record.getMessage() for record in caplog.records]
+
+
+def test_a_follow_up_reprotection_that_keeps_failing_gives_up_loudly(
+    monkeypatch, caplog
+) -> None:
+    """#699 re-check round 2: the retry is bounded. After
+    ``_REPROTECT_FOLLOW_UP_ATTEMPTS`` failures the follow-up drops the parent
+    with a CRITICAL instead of retrying every tick forever."""
+    import logging
+
+    monkeypatch.setattr(alpaca_module, "_CANCEL_VERIFY_INTERVAL_SECONDS", 0.0)
+    entry_id = str(uuid4())
+    client, adapter = _lagging_settled_parent(entry_id)
+    _failing_position_reads(monkeypatch, adapter, 10**6)
+
+    with caplog.at_level(logging.CRITICAL):
+        for _ in range(alpaca_module._REPROTECT_FOLLOW_UP_ATTEMPTS):
+            asyncio.run(adapter.cancel_orders({entry_id}, symbol="NVDA"))
+
+    assert client.submitted == []
+    assert adapter._unsettled_entry_cancels == {}
+    assert any(
+        "giving up" in record.getMessage() for record in caplog.records
+    ), [record.getMessage() for record in caplog.records]
+
+
+def test_an_entry_cancel_whose_verify_read_failed_is_followed_up(
+    monkeypatch,
+) -> None:
+    """#649 (b): the by-id read of a cleared cancel raised, so whether the
+    parent filled in the race is unknown (``verify:`` failure). The retry
+    reads it again and re-protects the shares that did fill."""
+    monkeypatch.setattr(alpaca_module, "_CANCEL_VERIFY_INTERVAL_SECONDS", 0.0)
+    entry_id = str(uuid4())
+    parent = _pending_bracket_parent(filled=0.0, client_order_id=entry_id)
+
+    class _UnreadableOnce(_FakeTradingClient):
+        reads_fail = True
+
+        def cancel_order_by_id(self, order_id: str) -> None:
+            self.cancelled.append(order_id)
+            for order in list(self.orders):
+                if order.id == order_id:
+                    order.status = "canceled"
+                    order.filled_qty = 40.0
+                    for leg in getattr(order, "legs", None) or []:
+                        leg.status = "canceled"
+                    self.orders = [o for o in self.orders if o is not order]
+                    self.history[order.id] = order
+
+        def get_order_by_id(self, order_id: str, request: object = None):
+            if self.reads_fail:
+                raise RuntimeError("503")
+            return super().get_order_by_id(order_id, request)
+
+    client = _UnreadableOnce(
+        orders=[parent],
+        positions=[_FakePosition("NVDA", 40.0)],
+        faithful_leg_nesting=True,
+    )
+    adapter = _adapter(client)
+    first = asyncio.run(adapter.cancel_orders({entry_id}, symbol="NVDA"))
+    assert any(item.startswith("verify:") for item in first.failed), first
+    assert client.submitted == []
+
+    client.reads_fail = False
+    second = asyncio.run(adapter.cancel_orders({entry_id}, symbol="NVDA"))
+
+    assert entry_id in second.executed, second
+    assert len(client.submitted) == 1, client.submitted
+    assert client.submitted[0].qty == pytest.approx(40.0)
+
+
+def test_a_restore_stored_while_the_position_was_unreadable_keeps_the_stops_side(
+    monkeypatch,
+) -> None:
+    """#692 item 3: the flatten cancelled the long's sell stop at 190, then
+    could not restore it. The position read failed as well, so the old code
+    stored the level without a side, and no later attempt could ever place it
+    again. The cancelled stop's own side says which position it protected, so
+    the entry is stored sided, and the next refused flatten puts the stop back
+    at 190 once the position reads long again."""
+    monkeypatch.setattr(alpaca_module, "_CANCEL_VERIFY_INTERVAL_SECONDS", 0.001)
+    client = _settling_stop_client()
+    adapter = _adapter(client)
+    real_live_position = adapter._live_position
+
+    async def unreadable(symbol: str):
+        return alpaca_module._LivePosition(flat=False)
+
+    monkeypatch.setattr(adapter, "_live_position", unreadable)
+    first = asyncio.run(adapter.close_all_positions())
+    assert any(item.endswith(";NO-STOP-RESTORED") for item in first.failed)
+    stored = adapter._pending_stop_restores[alpaca_module._flatten_marker_key("AAPL")]
+    assert stored.stop_price == 190.0
+    assert stored.stop_side == "sell"
+
+    monkeypatch.setattr(adapter, "_live_position", real_live_position)
+    _settle_cancels(client)
+    asyncio.run(adapter.close_all_positions())
+    restored = [order for order in client.submitted if order.stop_price == 190.0]
+    assert len(restored) == 1, client.submitted
+    assert str(getattr(restored[0].side, "value", restored[0].side)).lower() == "sell"

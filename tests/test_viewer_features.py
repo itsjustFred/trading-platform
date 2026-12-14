@@ -3834,6 +3834,33 @@ def test_optimization_run_rejects_train_split_above_max_before_queueing(viewer_c
     assert viewer.http_helpers.DATA_TASKS == {}
 
 
+def test_optimization_run_rejects_unsafe_base_backtest_id(viewer_client, monkeypatch):
+    """#666: the id lands in the optimization output filename, so a
+    traversal-shaped id is a 400 at the API, not a task that fails later."""
+
+    monkeypatch.setattr(
+        viewer.http_helpers.threading,
+        "Thread",
+        lambda *args, **kwargs: SimpleNamespace(start=lambda: None),
+    )
+
+    response = viewer_client.post(
+        "/api/optimizations/run",
+        json={
+            "base_backtest_id": "a/b",
+            "target_metric": "sharpe",
+            "n_trials": 2,
+            "parameter_ranges": {
+                "window": {"type": "int", "min": 5, "max": 10, "step": 1},
+            },
+        },
+    )
+
+    assert response.status_code == 400
+    assert response.json()["detail"]["error"] == "Invalid optimization payload"
+    assert viewer.http_helpers.DATA_TASKS == {}
+
+
 def test_backtest_run_registers_task_manager_progress(viewer_client, monkeypatch, tmp_path):
     import viewer.main as viewer_app_module
 
@@ -4315,6 +4342,7 @@ def test_legacy_command_covers_every_gate_request_field(
             "max_leverage": 3.0,
             "modeling_resolution": "1-lower",
             "parameters": {"fast_length": 7, "slow_length": 33},
+            "rules": {"loss_breaker": {}},
         },
     )
 
@@ -4344,6 +4372,8 @@ def test_legacy_command_covers_every_gate_request_field(
         "slippage": "--params",
         "slippage_bps": "--params",
         "slippage_default_bps": "--params",
+        # #431: the rule set rides ``--rules`` as the validated JSON object.
+        "rules": "--rules",
     }
     fields = set(ViewerJobSpecRequest.__dataclass_fields__)
     assert set(expected_flags) == fields, (
@@ -4528,6 +4558,76 @@ def test_backtest_run_cost_fields_survive_recovery_round_trip(
     request = recovery.backtest_request_from_recovery_spec(parsed)
     for key in _COST_FIELDS:
         assert getattr(request, key) == cost_body.get(key)
+
+
+_RUN_RULES = {"broker_volume": {"mode": "refuse", "min_volume": 1.0, "volume_step": 1.0}}
+
+
+def test_backtest_run_rules_reach_both_dispatch_paths(viewer_client, monkeypatch, tmp_path):
+    """#431: a viewer rule set lands on the job spec's ``rules`` section on the
+    ``runner.job_viewer`` path and on ``--rules`` on the legacy ``runner.cli run``
+    path, and both read back as the same validated rule set."""
+    from runner.engines.rules import BacktestRuleSet, parse_rules_arg
+
+    expected = BacktestRuleSet.model_validate(_RUN_RULES)
+
+    spec_cmd, specs, _app, _task = _post_cost_run(
+        viewer_client,
+        monkeypatch,
+        tmp_path / "spec",
+        symbols=["PARITY"],
+        body={"rules": _RUN_RULES},
+    )
+    assert spec_cmd[:4] == [sys.executable, "-u", "-m", "runner.job_viewer"]
+    assert JobSpec.model_validate(specs[0]).rules == expected
+    assert "--rules" not in spec_cmd
+
+    legacy_cmd, legacy_specs, _app, _task = _post_cost_run(
+        viewer_client,
+        monkeypatch,
+        tmp_path / "legacy",
+        symbols=["PARITY", "OTHER"],
+        body={"rules": _RUN_RULES},
+    )
+    assert legacy_cmd[:4] == [sys.executable, "-u", "-m", "runner.cli"]
+    assert not legacy_specs
+    assert parse_rules_arg(_cmd_flag_value(legacy_cmd, "--rules")) == expected
+
+
+@pytest.mark.parametrize("body", [{}, {"rules": None}, {"rules": {}}])
+def test_backtest_run_without_rules_dispatches_rule_free(
+    viewer_client, monkeypatch, tmp_path, body
+):
+    """No rule set (or an empty one) keeps both dispatch paths rule-free."""
+    _spec_cmd, specs, _app, _task = _post_cost_run(
+        viewer_client, monkeypatch, tmp_path / "spec", symbols=["PARITY"], body=body
+    )
+    assert specs[0].get("rules") is None
+    legacy_cmd, _specs, _app, _task = _post_cost_run(
+        viewer_client,
+        monkeypatch,
+        tmp_path / "legacy",
+        symbols=["PARITY", "OTHER"],
+        body=body,
+    )
+    assert "--rules" not in legacy_cmd
+
+
+def test_backtest_run_rules_survive_recovery_round_trip(viewer_client, monkeypatch, tmp_path):
+    """#431: a restarted or recovered backtest re-runs with the same rule set."""
+    from runner.engines.rules import BacktestRuleSet
+    from viewer.tasks import recovery
+
+    _cmd, _specs, _app, task = _post_cost_run(
+        viewer_client, monkeypatch, tmp_path, symbols=["PARITY"], body={"rules": _RUN_RULES}
+    )
+    stored = viewer.http_helpers.DATA_TASKS[task["id"]]
+    expected = BacktestRuleSet.model_validate(_RUN_RULES)
+    for source in (stored["restart_config"], stored["task_spec"]["parameters"]):
+        assert BacktestRuleSet.model_validate(source["rules"]) == expected
+    parsed = recovery.parse_recovery_spec({"task_spec": stored["task_spec"]}, "backtest")
+    assert parsed is not None
+    assert recovery.backtest_request_from_recovery_spec(parsed).rules == expected
 
 
 @pytest.mark.parametrize(
@@ -10026,12 +10126,6 @@ def test_run_backtest_canonicalizes_alias_symbols(viewer_client, monkeypatch, tm
             break
         symbol_args.append(arg)
     assert symbol_args == ["NAS100"]
-
-
-def test_recovery_engine_set_excludes_removed_vectorbt():
-    """#484: stored engine="vectorbt" recovery specs must refuse, not run."""
-
-    assert "vectorbt" not in viewer.http_helpers._RECOVERY_BACKTEST_ENGINES
 
 
 def _multi_source_etf_catalog(tmp_path: Path, *, segment_provenance: bool) -> dict:

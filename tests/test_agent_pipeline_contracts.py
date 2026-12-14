@@ -2765,6 +2765,69 @@ def _imported_module_names(path: Path) -> set[str]:
     return names
 
 
+#: Calls that import or run code the static ``import`` walk cannot see.
+_DYNAMIC_CODE_CALLS = frozenset(
+    {"__import__", "exec", "eval", "import_module", "run_module", "run_path", "exec_module"}
+)
+
+
+def _dynamic_code_calls(path: Path) -> list[str]:
+    """``name:line`` of every call in *path* that loads code by a runtime name."""
+    found: list[str] = []
+    for node in ast.walk(ast.parse(path.read_text(encoding="utf-8"))):
+        if not isinstance(node, ast.Call):
+            continue
+        func = node.func
+        name = func.id if isinstance(func, ast.Name) else getattr(func, "attr", None)
+        if name in _DYNAMIC_CODE_CALLS:
+            found.append(f"{name}:{node.lineno}")
+        elif (
+            name == "getattr"
+            and len(node.args) >= 2
+            and isinstance(node.args[1], ast.Constant)
+            and node.args[1].value in _DYNAMIC_CODE_CALLS
+        ):
+            # getattr(importlib, "import_module") hides the call from the name check.
+            found.append(f"getattr:{node.args[1].value}:{node.lineno}")
+    return found
+
+
+_PYTHON3_SCRIPT = re.compile(
+    r"""python3\s+(?:-[A-Za-z]+\s+)*["']?([^"'\s]+\.py|\$\{?[A-Z0-9_]+\}?)"""
+)
+
+
+def _python3_step_scripts() -> set[Path]:
+    """The ``.py`` files run_agent.sh and the agent workflows run with ``python3``.
+
+    ``$AGENT_SCRIPTS`` is the checkout of the agent scripts (the repo root here),
+    and run_agent.sh names its helpers through ``NAME="$AGENTS_DIR/x.py"``
+    variables, which are resolved the same way.
+    """
+    run_agent = AGENTS_DIR / "run_agent.sh"
+    variables = {
+        name: AGENTS_DIR / file
+        for name, file in re.findall(
+            r'^([A-Z_]+)="\$AGENTS_DIR/([a-z_]+\.py)"', run_agent.read_text(encoding="utf-8"), re.M
+        )
+    }
+    scripts: set[Path] = set()
+    sources = [run_agent, *sorted([*WORKFLOWS.glob("*.yml"), *WORKFLOWS.glob("*.yaml")])]
+    for source in sources:
+        for ref in _PYTHON3_SCRIPT.findall(source.read_text(encoding="utf-8")):
+            if ref.startswith("$AGENT_SCRIPTS/"):
+                scripts.add(REPO_ROOT / ref.removeprefix("$AGENT_SCRIPTS/"))
+            elif ref.startswith("$"):
+                name = ref.lstrip("${").rstrip("}")
+                assert name in variables, f"{source.name}: python3 {ref} names no known helper"
+                scripts.add(variables[name])
+            elif source == run_agent:
+                scripts.add(AGENTS_DIR / ref)
+            elif ref.startswith("scripts/agents/"):
+                scripts.add(REPO_ROOT / ref)
+    return scripts
+
+
 def test_the_python3_step_scripts_import_the_standard_library_only() -> None:
     """#597 follow-up: the opt-in children are the workflow-step helpers the
     runner's system ``python3`` cannot load the suite guards for. The shim
@@ -2775,8 +2838,16 @@ def test_the_python3_step_scripts_import_the_standard_library_only() -> None:
     ``sandboxed_env``'s docstring cannot see an import added next week, so the
     property is pinned over every helper in ``scripts/agents/``, transitively
     (``post_comment.py`` reads ``parse_verdict``)."""
-    helpers = sorted((REPO_ROOT / "scripts" / "agents").glob("*.py"))
+    helpers = sorted(
+        path for path in AGENTS_DIR.rglob("*.py") if "__pycache__" not in path.parts
+    )
     assert helpers, "scripts/agents/ holds the python3-driven workflow helpers"
+    invoked = {
+        path for path in _python3_step_scripts() if "scripts/agents" in path.as_posix()
+    }
+    assert invoked, "no python3 step script found in run_agent.sh or the agent workflows"
+    unscanned = sorted(str(path) for path in invoked - set(helpers))
+    assert not unscanned, f"python3 step scripts the stdlib pin does not walk: {unscanned}"
     pending = list(helpers)
     seen: set[Path] = set()
     offenders: list[str] = []
@@ -2793,7 +2864,34 @@ def test_the_python3_step_scripts_import_the_standard_library_only() -> None:
                 pending.append(sibling)
             else:
                 offenders.append(f"{script.relative_to(REPO_ROOT)} imports {name}")
+        # A runtime-named import or exec is invisible to the walk above, so it is
+        # refused outright rather than trusted (#650).
+        offenders.extend(
+            f"{script.relative_to(REPO_ROOT)} loads code dynamically ({call})"
+            for call in _dynamic_code_calls(script)
+        )
     assert not offenders, offenders
+
+
+def test_the_stdlib_pin_sees_runtime_named_imports(tmp_path) -> None:
+    """The pin above would pass a helper that hides a repo import behind
+    ``importlib.import_module`` or ``exec``; the dynamic-call walk catches each."""
+    script = tmp_path / "helper.py"
+    script.write_text(
+        "import importlib\n"
+        "importlib.import_module('shared.constants')\n"
+        "__import__('dotenv')\n"
+        "exec('import shared')\n"
+        "getattr(importlib, 'import_module')('shared')\n"
+        "print('fine')\n",
+        encoding="utf-8",
+    )
+    assert _dynamic_code_calls(script) == [
+        "import_module:2",
+        "__import__:3",
+        "exec:4",
+        "getattr:import_module:5",
+    ]
 
 
 @needs_bash

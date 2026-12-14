@@ -619,10 +619,7 @@ def test_window_and_run_job_share_one_spec_to_request_definition(
     ("overrides", "reason"),
     [
         ({"symbols": (SYMBOL, "OTHER")}, "symbols_not_single"),
-        ({"allow_fallback_stop": False}, "engine_knob_not_in_spec"),
-        ({"reject_missing_stop": True}, "engine_knob_not_in_spec"),
-        ({"require_explicit_column_roles": True}, "engine_knob_not_in_spec"),
-        ({"fixed_risk_max_positions": 2}, "engine_knob_not_in_spec"),
+        # The spec pins the source itself, so a caller-chosen one has no field.
         ({"data_source": "elsewhere"}, "engine_knob_not_in_spec"),
         # No UTC designator: the spec refuses naive datetimes rather than guess.
         ({"start_date": "2024-01-02T09:15:00"}, "spec_invalid"),
@@ -694,7 +691,7 @@ def test_a_refused_legacy_build_is_still_counted_as_a_fallback(
 def test_signal_exit_fill_outside_the_spec_falls_back_for_the_knob_reason(
     store_root: Path, monkeypatch: pytest.MonkeyPatch
 ) -> None:
-    """A fill mode the spec has no field for is a KNOB gap.
+    """A fill mode outside the two values the spec's field takes is a KNOB gap.
 
     The recorded reason must be ``engine_knob_not_in_spec`` — the run's own
     audit marker — and not ``spec_invalid``: dropping the knob clause (or
@@ -846,6 +843,31 @@ def test_missing_dataset_falls_back(tmp_path: Path, monkeypatch: pytest.MonkeyPa
     assert (route.route, route.reason) == ("legacy", "data_shape")
 
 
+def test_a_timeframe_outside_the_store_set_falls_back_as_data_shape(
+    store_root: Path,
+) -> None:
+    """``2h`` is not a store timeframe: the run is marked ``data_shape``.
+
+    Without the ``STORE_TIMEFRAMES`` guard in ``_data_pin`` the dataset lookup
+    itself raises for ``2h`` and the window would be marked ``store_fault`` —
+    a misleading reason for a request that simply names no store timeframe.
+    The legacy builder then refuses ``2h`` on its own terms, so the marker is
+    read off the ledger the refused build is still counted in.
+    """
+    ledger = job_trials.RoutingLedger()
+
+    with pytest.raises(ValueError, match="timeframe"):
+        job_trials.route_window_config(
+            _request(timeframe="2h"), strategy=STRATEGY_FILE, ledger=ledger
+        )
+
+    assert ledger.as_payload() == {
+        "job_spec": 0,
+        "legacy": 1,
+        "fallback_reasons": {"data_shape": 1},
+    }
+
+
 def test_pinned_source_must_select_the_dataset_the_legacy_run_loads(
     store_root: Path, tmp_path: Path, monkeypatch: pytest.MonkeyPatch
 ) -> None:
@@ -890,7 +912,7 @@ def test_ledger_logs_each_fallback_reason_once(
     with caplog.at_level("WARNING", logger="runner.job_trials"):
         for _ in range(3):
             job_trials.route_window_config(
-                _request(allow_fallback_stop=False), strategy=STRATEGY_FILE, ledger=ledger
+                _request(data_source="elsewhere"), strategy=STRATEGY_FILE, ledger=ledger
             )
 
     assert ledger.as_payload()["fallback_reasons"] == {"engine_knob_not_in_spec": 3}
@@ -926,22 +948,18 @@ _CARRIED_FIELDS: dict[str, dict[str, Any]] = {
     "data_dir": {"data_dir": "<store_root>"},
     "parameters": {"parameters": {**BASE_PARAMETERS, "fast_length": 7}},
     "rules": {"rules": {"loss_breaker": {"daily_loss_fraction": 0.05}}},
+    # The risk/exit guards ``JobSpec`` carries: ``_route`` puts them in the
+    # window spec payload (#556), so each reaches the routed config.
+    "allow_fallback_stop": {"allow_fallback_stop": False},
+    "reject_missing_stop": {"reject_missing_stop": True},
+    "require_explicit_column_roles": {"require_explicit_column_roles": True},
+    "fixed_risk_max_total_exposure": {"fixed_risk_max_total_exposure": 0.5},
+    "fixed_risk_max_positions": {"fixed_risk_max_positions": 2},
 }
 #: field -> (overrides, reason) for fields the spec cannot carry: the window
 #: run must stay on the legacy path, marked with ``reason``.
 _FALLBACK_FIELDS: dict[str, tuple[dict[str, Any], str]] = {
     "strategy_name": ({"strategy_name": "renamed"}, "request_not_canonical"),
-    "allow_fallback_stop": ({"allow_fallback_stop": False}, "engine_knob_not_in_spec"),
-    "reject_missing_stop": ({"reject_missing_stop": True}, "engine_knob_not_in_spec"),
-    "require_explicit_column_roles": (
-        {"require_explicit_column_roles": True},
-        "engine_knob_not_in_spec",
-    ),
-    "fixed_risk_max_total_exposure": (
-        {"fixed_risk_max_total_exposure": 1.0},
-        "engine_knob_not_in_spec",
-    ),
-    "fixed_risk_max_positions": ({"fixed_risk_max_positions": 2}, "engine_knob_not_in_spec"),
     "data_source": ({"data_source": "elsewhere"}, "engine_knob_not_in_spec"),
 }
 
@@ -1003,6 +1021,11 @@ def test_routed_config_equals_legacy_with_every_knob_non_default(store_root: Pat
         "parameters",
         "start_date",
         "end_date",
+        "allow_fallback_stop",
+        "reject_missing_stop",
+        "require_explicit_column_roles",
+        "fixed_risk_max_total_exposure",
+        "fixed_risk_max_positions",
     ):
         overrides.update(_CARRIED_FIELDS[name])
     request = _request(**overrides)
@@ -1023,6 +1046,81 @@ def test_routed_config_equals_legacy_with_every_knob_non_default(store_root: Pat
     assert route.config.rules is not None
     assert route.config.rules.loss_breaker is not None
     _assert_same_engine_config(route.config, legacy)
+
+
+#: The risk/exit guards moved from fallback to carried (#556): one override
+#: each, chosen so the guard is actually exercised by the synthetic run.
+_NEWLY_CARRIED_KNOBS: dict[str, dict[str, Any]] = {
+    "allow_fallback_stop": {"allow_fallback_stop": False},
+    "reject_missing_stop": {"reject_missing_stop": True},
+    "require_explicit_column_roles": {"require_explicit_column_roles": True},
+    "fixed_risk_max_total_exposure": {"fixed_risk_max_total_exposure": 0.05},
+    "fixed_risk_max_positions": {"fixed_risk_max_positions": 1},
+}
+
+
+#: The knobs that change this synthetic run's trades (the stop guards drop the
+#: stop-less entries); the other three leave a one-symbol, in-cap run as it is,
+#: so for them the differential pins "carrying the knob alters nothing".
+_KNOBS_THAT_CHANGE_THE_RUN = frozenset({"allow_fallback_stop", "reject_missing_stop"})
+
+
+def _engine_outcome(config: BacktestConfig) -> dict[str, Any]:
+    """Run ``config`` on the native engine: its result, or the refusal it raised."""
+    try:
+        result = NativeAdapter().run(config, str(STRATEGY_FILE))
+    except Exception as exc:  # noqa: BLE001  # except-kind: test - a refusal is part of the outcome being compared
+        return {"refused": [type(exc).__name__, str(exc)]}
+    result.stats = {**result.stats, **compute_stats_for_result(result)}
+    return _result_fingerprint(result)
+
+
+def test_the_newly_carried_knobs_cover_every_field_moved_from_fallback() -> None:
+    assert set(_NEWLY_CARRIED_KNOBS) <= set(_CARRIED_FIELDS)
+    assert {
+        "allow_fallback_stop",
+        "reject_missing_stop",
+        "require_explicit_column_roles",
+        "fixed_risk_max_total_exposure",
+        "fixed_risk_max_positions",
+    } == set(_NEWLY_CARRIED_KNOBS)
+
+
+@pytest.mark.parametrize("knob", sorted(_NEWLY_CARRIED_KNOBS))
+def test_a_newly_carried_knob_gives_identical_results_routed_and_legacy(
+    store_root: Path, knob: str
+) -> None:
+    """Routing the guard through the spec changes the path, not the result.
+
+    The same window is run twice on the native engine: from the config the
+    routed (job spec) path builds and from the config the legacy builder
+    builds off the same request. Trades, equity curve and stats must be equal
+    — or, where the guard makes the engine refuse the run, the refusal must
+    be the same one on both paths.
+    """
+    request = _request(**_NEWLY_CARRIED_KNOBS[knob])
+
+    route = job_trials.route_window_config(request, strategy=STRATEGY_FILE)
+    legacy = build_backtest_config(request)
+
+    assert (route.route, route.reason) == (job_trials.ROUTE_JOB_SPEC, None)
+    assert getattr(route.config, knob) == getattr(legacy, knob)
+    assert getattr(route.config, knob) == _NEWLY_CARRIED_KNOBS[knob][knob]
+    routed_outcome = _engine_outcome(route.config)
+    assert routed_outcome == _engine_outcome(legacy)
+    if knob in _KNOBS_THAT_CHANGE_THE_RUN:
+        # The guard really bites on this window, so the equality above is not
+        # two runs that never touched the knob.
+        assert routed_outcome != _engine_outcome(build_backtest_config(_request()))
+
+
+def test_the_baseline_window_trades_so_the_differential_is_not_vacuous(
+    store_root: Path,
+) -> None:
+    outcome = _engine_outcome(build_backtest_config(_request()))
+
+    assert "refused" not in outcome
+    assert outcome["trades"]
 
 
 @pytest.mark.parametrize(
@@ -1151,6 +1249,131 @@ def test_invalid_spec_is_marked_without_an_error_log(
     assert not [r for r in caplog.records if r.levelname == "ERROR"]
 
 
+def test_a_resolver_value_error_is_a_config_problem_not_a_store_fault(
+    store_root: Path, monkeypatch: pytest.MonkeyPatch, caplog: pytest.LogCaptureFixture
+) -> None:
+    """``resolve_intrabar_timeframe`` refusing ``modeling_resolution`` is spec/config.
+
+    ``_data_pin`` catches ``ValueError`` as a store fault because
+    ``JobSpecError`` is one. The resolver reads no store, so a ``ValueError``
+    from it must not be filed under ``store_fault`` in the ``job_routing``
+    audit: it is the request's own ``modeling_resolution`` the spec contract
+    cannot hold (``spec_invalid``), and it is an expected refusal, not a code
+    bug, so nothing is logged at ERROR.
+    """
+
+    def refusing(base_timeframe: str, intrabar_resolution: str | None) -> str | None:
+        raise ValueError(f"unusable modeling_resolution {intrabar_resolution!r}")
+
+    monkeypatch.setattr(job_trials, "resolve_intrabar_timeframe", refusing)
+    with caplog.at_level("WARNING", logger="runner.job_trials"):
+        route = job_trials.route_window_config(_request(), strategy=STRATEGY_FILE)
+
+    assert (route.route, route.reason) == (job_trials.ROUTE_LEGACY, "spec_invalid")
+    assert not [r for r in caplog.records if r.levelname == "ERROR"]
+
+
+def test_an_invalid_modeling_resolution_is_marked_spec_invalid_then_refused(
+    store_root: Path,
+) -> None:
+    """An unknown ``modeling_resolution`` is the spec's refusal, never a store fault."""
+    ledger = job_trials.RoutingLedger()
+
+    with pytest.raises(ValueError, match="modeling_resolution"):
+        job_trials.route_window_config(
+            _request(modeling_resolution="bogus"),
+            strategy=STRATEGY_FILE,
+            ledger=ledger,
+        )
+
+    assert ledger.as_payload()["fallback_reasons"] == {"spec_invalid": 1}
+
+
+def test_a_refused_legacy_build_keeps_the_routing_error_and_the_builders_cause(
+    store_root: Path, monkeypatch: pytest.MonkeyPatch, caplog: pytest.LogCaptureFixture
+) -> None:
+    """The refusal reaches the caller with its cause, and the log keeps both errors.
+
+    Two things used to be lost on the way out of ``route_window_config``:
+    the routing error that sent the window to the legacy builder (the
+    traceback of a builder regression), and the builder's own ``__cause__``
+    (``raise ... from None`` cleared it).
+    """
+    root_cause = KeyError("registry")
+
+    def routing_bug(*args: Any, **kwargs: Any) -> EngineRunRequest:
+        raise ValueError("builder regression")
+
+    def refusing_builder(
+        request: EngineRunRequest, *, engine: EngineAdapter | None = None
+    ) -> BacktestConfig:
+        raise ValueError("legacy builder refused the window") from root_cause
+
+    monkeypatch.setattr(job_trials, "job_engine_request", routing_bug)
+    monkeypatch.setattr(job_trials, "build_backtest_config", refusing_builder)
+    ledger = job_trials.RoutingLedger()
+
+    with caplog.at_level("WARNING", logger="runner.job_trials"):
+        with pytest.raises(ValueError, match="legacy builder refused") as caught:
+            job_trials.route_window_config(
+                _request(), strategy=STRATEGY_FILE, ledger=ledger
+            )
+
+    assert caught.value.__cause__ is root_cause
+    assert ledger.as_payload()["fallback_reasons"] == {"spec_invalid": 1}
+    logged = [
+        (record.levelname, record.exc_info[1])
+        for record in caplog.records
+        if record.exc_info is not None
+    ]
+    routing_errors = [exc for level, exc in logged if level == "ERROR"]
+    assert [str(exc) for exc in routing_errors] == ["builder regression"]
+    refusals = [r for r in caplog.records if "legacy builder refused" in r.getMessage()]
+    assert len(refusals) == 1
+    assert refusals[0].exc_info is not None
+    assert refusals[0].exc_info[1].__cause__ is root_cause
+
+
+def test_a_refused_routed_build_is_counted_and_never_rescued(
+    store_root: Path, monkeypatch: pytest.MonkeyPatch, caplog: pytest.LogCaptureFixture
+) -> None:
+    """The builder refusing the SPEC's request (not the legacy one) is counted.
+
+    Both builds take the same engine and carry the same fields, so a request
+    the legacy builder accepts and the spec's request refuses is a routing
+    bug. The window then keeps the legacy build (``spec_invalid``, the error
+    logged with its traceback) instead of leaving the study's ``job_routing``
+    marker without it. If the legacy builder refuses it too, the refusal
+    still propagates after being counted.
+    """
+    real = job_trials.build_backtest_config
+
+    def refuses_the_spec_request(
+        request: EngineRunRequest, *, engine: EngineAdapter | None = None
+    ) -> BacktestConfig:
+        if request.data_source:  # only the spec's request pins the source
+            raise ValueError("routed build refused")
+        return real(request, engine=engine)
+
+    monkeypatch.setattr(job_trials, "build_backtest_config", refuses_the_spec_request)
+    ledger = job_trials.RoutingLedger()
+    with caplog.at_level("WARNING", logger="runner.job_trials"):
+        route = job_trials.route_window_config(
+            _request(), strategy=STRATEGY_FILE, ledger=ledger
+        )
+
+    assert (route.route, route.reason) == (job_trials.ROUTE_LEGACY, "spec_invalid")
+    assert ledger.as_payload() == {
+        "job_spec": 0,
+        "legacy": 1,
+        "fallback_reasons": {"spec_invalid": 1},
+    }
+    errors = [r for r in caplog.records if r.levelname == "ERROR"]
+    assert len(errors) == 1
+    assert errors[0].exc_info is not None
+    assert str(errors[0].exc_info[1]) == "routed build refused"
+
+
 # ─── The ledger is required to publish a routing payload ─────────────────────
 
 
@@ -1164,7 +1387,7 @@ def test_active_routing_payload_inside_a_ledger_block_reports_its_counts(
 ) -> None:
     with job_trials.routing_ledger():
         job_trials.route_window_config(_request(), strategy=STRATEGY_FILE)
-        job_trials.route_window_config(_request(allow_fallback_stop=False), strategy=STRATEGY_FILE)
+        job_trials.route_window_config(_request(data_source="elsewhere"), strategy=STRATEGY_FILE)
         payload = job_trials.active_routing_payload()
 
     assert payload == {

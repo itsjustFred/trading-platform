@@ -109,18 +109,23 @@ def resolve_filled_volume(*, order: Any | None, deal: Any | None) -> float:
 
 
 def resolve_execution_timestamp_ms(*, order: Any | None, deal: Any | None) -> int:
+    """The execution time in epoch ms, or 0 when no source is readable.
+
+    A non-finite value is unreadable like a missing one (``int(inf)`` would
+    raise OverflowError, #611); the next source is tried instead.
+    """
     if deal is not None:
         for attribute in ("executionTimestamp", "utcLastUpdateTimestamp"):
             value = _to_float(
                 getattr(deal, attribute, 0.0), default=0.0
             )
-            if value > 0:
+            if math.isfinite(value) and value > 0:
                 return int(value)
     if order is not None:
         value = _to_float(
             getattr(order, "utcLastUpdateTimestamp", 0.0), default=0.0
         )
-        if value > 0:
+        if math.isfinite(value) and value > 0:
             return int(value)
     return 0
 

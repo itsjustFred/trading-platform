@@ -78,7 +78,7 @@ class RunOutputs:
 class UnsupportedGoldenError(AssertionError):
     """A golden declares a knob the legacy entry point cannot express.
 
-    Raised (not skipped) so a golden that grows e.g. ``rules`` forces a
+    Raised (not skipped) so a golden that grows e.g. ``warmup_start`` forces a
     conscious decision here instead of silently dropping the comparison.
     """
 
@@ -164,6 +164,9 @@ def _cli_argv(
         argv += ["--signal-exit-fill", job.signal_exit_fill]
     if job.slippage is not None:
         argv += ["--slippage", job.slippage]
+    if job.rules is not None:
+        # #431: ``runner.cli run --rules`` takes the rule set as JSON.
+        argv += ["--rules", job.rules.model_dump_json()]
     if job.fees == "zero":
         argv.append("--fees-zero")
     elif isinstance(job.fees, dict):
@@ -182,7 +185,7 @@ def cli_outputs(
 ) -> RunOutputs:
     """``python -m runner.cli run …`` for the golden's spec, in process."""
     spec = gen.job_spec_for_golden(golden, data_root)
-    _require_expressible(spec, "runner.cli run", forbidden=("warmup_start", "rules"))
+    _require_expressible(spec, "runner.cli run", forbidden=("warmup_start",))
     strategy_path = resolve_strategy_path(spec.strategy, strategies_dir)
     output = work_dir / "cli_run.trades.json"
     args = cli.build_parser().parse_args(
@@ -210,7 +213,7 @@ def grid_cell_outputs(
     _require_expressible(
         spec,
         "runner.backtest_grid cell",
-        forbidden=("warmup_start", "rules", "signal_exit_fill"),
+        forbidden=("warmup_start", "signal_exit_fill"),
     )
     strategy_path = resolve_strategy_path(spec.strategy, strategies_dir)
     params = {
@@ -237,6 +240,7 @@ def grid_cell_outputs(
             skip_existing=False,
             use_subprocess=False,
             save_sqlite=False,
+            rules=spec.rules,
         )
     if cell.get("status") != "ok":
         raise AssertionError(f"grid cell did not complete: {cell.get('error')}")

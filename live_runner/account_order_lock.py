@@ -144,8 +144,10 @@ async def account_order_placement(
     """Hold the account's order-placement lock for one critical section.
 
     ``timeout`` defaults to :data:`ACCOUNT_ORDER_LOCK_TIMEOUT_SECONDS`; tests
-    may pass a shorter bound, while daemon and adapter call sites use the
-    shared default so there is one knob.
+    may pass a shorter bound, and so does an OPTIONAL section that must give
+    way to submissions rather than queue behind them (the internal runner's
+    #593 dead-entry attribution). Submission paths use the shared default so
+    there is one knob for them.
     """
     loop = asyncio.get_running_loop()
     lock = account_order_lock(account_id)
@@ -189,15 +191,15 @@ async def account_order_placement(
             logger.warning(
                 "Account order-placement lock held for %.1fs (account=%s); "
                 "later submissions of this account will be refused if it "
-                "outlives the %.0fs wait bound",
+                "outlives their %.0fs wait bound",
                 held_seconds,
                 key,
-                wait_timeout,
+                ACCOUNT_ORDER_LOCK_TIMEOUT_SECONDS,
                 extra={
                     "data": {
                         "account_id": key,
                         "lock_hold_seconds": held_seconds,
-                        "lock_timeout_seconds": wait_timeout,
+                        "lock_timeout_seconds": ACCOUNT_ORDER_LOCK_TIMEOUT_SECONDS,
                     }
                 },
             )

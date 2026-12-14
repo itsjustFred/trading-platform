@@ -121,6 +121,29 @@ positions do count through the position read. An unreadable ledger or
 working-order read refuses the entry (`UnreadableWorkingOrdersError`),
 fail closed like the unreadable-quantity case.
 
+**Dead unfilled entries on a hedged account (#593):** the internal
+runner's per-symbol cap counts an unfilled entry the broker no longer lists
+as open while its symbol has a broker position — the position may be its
+fill that the ledger has not booked yet (#360). On a proven-hedged account
+with position attribution,
+`live_runner/internal_strategy_runner.py::InternalStrategyRunner._drop_proven_foreign_symbols`
+drops a symbol from that check only when every position on it is proven
+foreign by `resolve_owned_positions` (its opener is not one of the
+deployment's dead entries), so a sibling deployment's position no longer
+blocks re-entry. Anything unproven — an unresolved position, a row without
+a position id, a failed read — keeps the symbol-level check. It only runs
+for held symbols that carry a dead entry with a broker order id; symbols
+compare through `shared/alpaca_symbols.py::crypto_pair_key`, as the ledger's
+cap read does (a ledger `BTC/USD` is the broker's `BTCUSD`). Positions
+proven foreign are cached per deployment and account (position ids are only
+unique within an account). The
+whole-book attribution holds the account's order-placement lock, so the
+lock wait is bounded to a few seconds and gives way to submissions.
+The cache holds because an opener never changes, and an
+attribution that leaves a symbol held is retried at most once a minute: a
+dead entry stays in the ledger's unfilled set indefinitely, so without
+this the attribution would run on every tick.
+
 **Superseded pendings at the account and deployment caps (#562 decision
 (k)(a)):** the internal runner's per-symbol cap (`internal_max_open_per_symbol`)
 subtracts the resting pendings the incoming signal supersedes, exactly as the
@@ -615,7 +638,7 @@ The three cases this file used to list as a wish list are pinned on main as foll
 | Case (former wish list) | Pinned by |
 |---|---|
 | Identical inputs → identical output between `RiskEngine.calculate_position_size` and the live path `size_live_signal_for_submission` | `tests/test_risk_consistency.py::test_risk_engine_and_live_size_match_for_valid_signals` (parametrized buy/sell) |
-| Both paths use the same `RiskConfig` dataclass defaults | `tests/test_risk_consistency.py::test_risk_engine_and_live_share_riskconfig_dataclass_defaults` |
+| Both paths use the same `RiskConfig` dataclass defaults | Structural, not a test: there is one `risk/config.py::RiskConfig`, and `RiskEngine()` falls back to `RiskConfig()` itself, so the two paths cannot hold different defaults |
 | Strict stop-direction check enforced in the live path | `tests/test_risk_consistency.py::test_live_size_rejects_wrong_stop_direction`; the backtest side of the same divergence: `tests/test_risk_consistency.py::test_backtest_engine_allows_wrong_stop_direction` |
 | Fallback stop used for sizing (percent fallback, no ATR in metadata) | `tests/test_live_sizing_single_resolver.py::test_daemon_fallback_stop_is_submitted_and_used_for_sizing` and `tests/test_live_sizing_single_resolver.py::test_gate_measures_against_the_fallback_stop_sizing_used` |
 

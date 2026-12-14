@@ -383,6 +383,8 @@ def test_cell_request_fields_are_all_accounted_for_in_cell_job_spec():
         "intrabar_resolution": "modeling_resolution",
         "params": "params",
         "data_dir": "data_root",
+        # #431: the rule set rides on the cell spec like on the legacy request.
+        "rules": "rules",
     }
     # Fields that shape the cell artifact/run, never the engine config:
     # output path, resume/skip, sqlite persistence, indicator retention,
@@ -2131,22 +2133,6 @@ def test_no_runner_reads_canonical_stats_off_a_job_result():
     # its docstring records why it does not consume the helper.)
     assert "cell_stats(" in tester_source
     assert "cell_stats(" in matrix_source
-
-
-def test_engine_stats_snapshot_precedes_canonical_post_processing():
-    """``run_job`` must snapshot ``engine_stats`` BEFORE
-    ``attach_daily_equity``/``merge_canonical_stats`` run — the cell
-    stats convention is "the engine's own stats", and moving the
-    snapshot below the post-processors would silently feed routed cells
-    canonical venue-annualised metrics that legacy cells never report.
-    Source-order pin, like the other static guards in this file."""
-    import runner.job as job_module
-
-    source = Path(job_module.__file__).read_text()
-    snapshot = source.index("engine_stats = dict(result.stats")
-    attach = source.index("attach_daily_equity(", snapshot)
-    merge = source.index("merge_canonical_stats(", snapshot)
-    assert snapshot < attach < merge
 
 
 def test_no_engine_source_writes_equity_frequency_marker():

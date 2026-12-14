@@ -673,6 +673,11 @@ def _group_problem(
         quotes = {(split_crypto_pair(row["symbol"]) or ("", ""))[1] for row in rows}
         if quotes != {"USD"}:
             return f"the pair is not quoted in USD ({sorted(quotes)}); no USD conversion", []
+        if any(row.get("commission_corrupt") is True for row in rows):
+            # A corrupt stored value reads as None (#646) but is not a fee
+            # the broker left unreported: refuse the group by name instead
+            # of letting the all-or-nothing write roll back as "stale".
+            return f"order {order_id} has an unreadable stored commission on part of its rows", []
         if any(row["commission"] is not None for row in rows):
             return f"order {order_id} already has a known commission on part of its rows", []
         local_qty = sum(float(row["filled_qty"]) for row in rows)

@@ -185,6 +185,7 @@ from live_runner.loss_breaker import (
     account_loss_breaker_scope,  # noqa: F401 - entry gate delegates via daemon attrs
     deployment_loss_breaker_limits,  # noqa: F401 - entry gate delegates via daemon attrs
     deployment_loss_breaker_scope,
+    forget_unusable_quote_gap,
     observe_account_loss_breaker_equity,
     refuse_entry_if_loss_breaker_tripped,  # noqa: F401 - entry gate delegates via daemon attrs
     set_accounts_env_file,
@@ -4576,6 +4577,7 @@ async def _handle_terminal_balance_error(
 ) -> None:
     _block_ctrader_account(account_id, exc)
     adapters.pop(account_id, None)
+    forget_unusable_quote_gap(account_id)
     _log_terminal_balance_auth_failure(account_id, adapter, exc)
     await disconnect_adapter(
         adapter,
@@ -4646,7 +4648,11 @@ async def _poll_adapter_balance(
                 breaker_equity,
                 now=snapshot_time,
             )
-            deployment_pnls = await account_deployment_trading_pnls(adapter, account_id)
+            # #663: the poll refuses no entry, so a transient quote gap
+            # pages only once it survives the next poll.
+            deployment_pnls = await account_deployment_trading_pnls(
+                adapter, account_id, page_grace=True
+            )
             await asyncio.to_thread(
                 observe_account_loss_breaker_equity,
                 account_id,
@@ -7672,7 +7678,7 @@ async def _run_daemon_locked(
         logger.exception(
             "Live daemon failed to start" if startup_phase else "Live daemon crashed"
         )
-        with contextlib.suppress(Exception):
+        with contextlib.suppress(Exception):  # except-kind: loop-survival - telemetry
             capture_exception(
                 exc,
                 service_name="live-runner",
@@ -7871,7 +7877,7 @@ async def run_daemon(
         # ERROR records are the ones most likely to be sitting in the queue.
         # Covers startup failures and lock refusals too, where the task-cleanup
         # finally inside ``_run_daemon_locked`` never ran.
-        with contextlib.suppress(Exception):
+        with contextlib.suppress(Exception):  # except-kind: loop-survival - exit path
             close_alert_sink(timeout=SHUTDOWN_FLUSH_SECONDS)
 
 
@@ -7923,7 +7929,7 @@ def _leave_the_process(exit_code: int) -> None:
     flush_sentry(SENTRY_FLUSH_TIMEOUT_SECONDS)
     logging.shutdown()
     for stream in (sys.stdout, sys.stderr):
-        with contextlib.suppress(Exception):
+        with contextlib.suppress(Exception):  # except-kind: loop-survival - exit path
             stream.flush()
     os._exit(exit_code)
 
@@ -7970,7 +7976,7 @@ def main() -> None:
         # A crashed run leaves exactly the leftovers above, so the tail it gets
         # is the bounded one; the exception itself is reported below.
         crashed = exc
-        with contextlib.suppress(BaseException):
+        with contextlib.suppress(BaseException):  # except-kind: loop-survival - exit path
             exit_path_clean = loop.run_until_complete(
                 close_the_loop_bounded(EXIT_PATH_TIMEOUT_SECONDS)
             )

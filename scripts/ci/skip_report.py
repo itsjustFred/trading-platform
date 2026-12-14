@@ -191,6 +191,12 @@ MUST_NOT_SKIP_PATTERNS: tuple[re.Pattern[str], ...] = tuple(
         # engine and the live runner — a silent skip would hide the
         # money-path guards this module exists to pin.
         r"^tests\.test_nonfinite_coercions",
+        # The #704 unpriced-bar mark of the native engine's equity curve and
+        # the breaker's pre-entry mark; a skip would hide a NaN equity point.
+        r"^tests\.test_native_unpriced_mark",
+        # The pending stop/limit fill-price boundaries of the native engine
+        # (#682): a skip would hide a flipped >=/<= on a money-path fill.
+        r"^tests\.test_pending_stop_limit_fill_price",
         # Backtest runners/reporting and portfolio-level money metrics.
         # test_job_spec drives run_job end-to-end through the native engine,
         # so a silent skip would hide engine breakage behind spec plumbing.
@@ -206,6 +212,11 @@ MUST_NOT_SKIP_PATTERNS: tuple[re.Pattern[str], ...] = tuple(
         # builder against each legacy call site's kwargs; a silent skip would
         # hide config drift on the money path.
         r"^tests\.test_run_request",
+        # test_grid_identity pins grid --resume reuse safety, including that a
+        # ruled and a rule-free cell never share a fingerprint (#431); a
+        # silent skip would let --resume serve a result computed under other
+        # rules.
+        r"^tests\.test_grid_identity",
         r"^tests\.test_backtest",
         r"^tests\.test_walkforward",
         r"^tests\.test_portfolio",
