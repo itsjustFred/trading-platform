@@ -10,6 +10,7 @@ commit it with :func:`os.replace`, which is atomic on POSIX and Windows.
 from __future__ import annotations
 
 import os
+import shutil
 import uuid
 from pathlib import Path
 from typing import Callable, TypeVar
@@ -91,4 +92,55 @@ def write_parquet_atomically(path: Path, frame) -> None:
     atomic_replace(path, lambda target: frame.to_parquet(target, index=False))
 
 
-__all__ = ["atomic_replace", "write_parquet_atomically", "write_text_atomically"]
+def replace_directory_atomically(path: Path, writer: Callable[[Path], T]) -> T:
+    """Fill a staging directory with ``writer``, then swap it onto ``path``.
+
+    Use this for a directory whose files only make sense together. A crash
+    part-way through writing them leaves either the previous complete
+    generation at ``path`` or no directory at all, never new files mixed
+    with an older generation's.
+
+    The staging directory is a sibling of ``path``, so every rename stays on
+    one filesystem. POSIX cannot ``os.replace`` a directory onto a non-empty
+    one, so an existing generation is first parked under a sibling name,
+    the staging directory is renamed onto ``path``, and only then is the
+    parked generation deleted. If that second rename fails, the parked
+    generation is moved back.
+
+    The target is validated like :func:`atomic_replace`: anchored, no ``..``
+    traversal, no symlinked parent. An existing non-directory at ``path`` is
+    refused with :class:`NotADirectoryError` before ``writer`` runs.
+    """
+    resolved = _validated_target(path)
+    if resolved.exists() and not resolved.is_dir():
+        raise NotADirectoryError(f"atomic directory target is not a directory: {resolved}")
+    resolved.parent.mkdir(parents=True, exist_ok=True)
+    token = f"{os.getpid()}-{uuid.uuid4().hex[:8]}"
+    staging = resolved.with_name(f".{resolved.name}.staging-{token}")
+    parked = resolved.with_name(f".{resolved.name}.old-{token}")
+    staging.mkdir()
+    try:
+        result = writer(staging)
+        had_previous = resolved.exists()
+        if had_previous:
+            os.replace(resolved, parked)
+        try:
+            os.replace(staging, resolved)
+        except BaseException:
+            if had_previous:
+                os.replace(parked, resolved)
+            raise
+    except BaseException:
+        shutil.rmtree(staging, ignore_errors=True)
+        raise
+    if had_previous:
+        shutil.rmtree(parked, ignore_errors=True)
+    return result
+
+
+__all__ = [
+    "atomic_replace",
+    "replace_directory_atomically",
+    "write_parquet_atomically",
+    "write_text_atomically",
+]

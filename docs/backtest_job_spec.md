@@ -599,9 +599,13 @@ Each job writes into `out_dir/<strategy>__<SYMBOL[_SYMBOL...]>__<TF_TOKEN>__<dig
 (``symbols_mode: together`` joins the basket with ``_``, or writes
 ``<FIRST>_and_<N>_more`` once the joined token passes 120 characters so the
 name stays under NAME_MAX; digest covers the
-full single-job spec, so different params/ranges never collide). All artifacts are written atomically
-(`shared.atomic_io::write_parquet_atomically` / `write_text_atomically`),
-so a crash mid-write never leaves a partial file behind.
+full single-job spec, so different params/ranges never collide). The four outputs are written into
+a hidden sibling staging directory and swapped onto the job directory as a whole
+(`shared.atomic_io::replace_directory_atomically`), so a run killed mid-write
+leaves either the previous complete generation or no directory at all, never new
+files mixed with an older run's. Each file inside the staging directory is
+written with `shared.atomic_io::write_parquet_atomically` /
+`write_text_atomically`.
 
 - `trades.parquet` — one row per trade: `trade_id`, `symbol`, `direction`
   (`LONG`/`SHORT`), `entry_time`, `entry_price`, `quantity`, `exit_time`,
