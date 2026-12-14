@@ -101,6 +101,6 @@ Pine Script v5 (TradingView), originärer Strategiename "Supertrend + DEMA + RSI
 
 **native**
 
-Begründung: Die Strategie ist als native Strategie portiert und läuft auf der nativen Engine — dem einzigen Backtest-Pfad im Repo (`vectorbt` und LEAN wurden mit #318 entfernt). Die portierte Logik deckt die Supertrend-, DEMA- und RSI-Indikatoren, die Lookback-Bedingungen und den HTF-RSI-Filter ab; dynamische Stop-Loss-/Take-Profit- und Trailing-Logik folgt den nativen `sl_price`-/`direction`-Konventionen.
+Begründung: Die native Engine ist der einzige Backtest-Pfad im Repo (`vectorbt` und LEAN wurden mit #318 entfernt). Für diese Strategie liegt noch keine native Portierung vor; eine Portierung müsste die Supertrend-, DEMA- und RSI-Indikatoren, die Lookback-Bedingungen und den HTF-RSI-Filter sowie Stop-Loss-/Take-Profit- und Trailing-Logik über die nativen `sl_price`-/`direction`-Konventionen abbilden. Die verwandte Portierung `strategies/pine_supertrend_dema/` deckt aktuell nur Supertrend/DEMA-Long-Einstiege ab.
 
 Alternative: Für Produktiv-Trading mit automatisiertem Order-Routing ist die native Engine der einzige Laufzeitpfad im Repo; die früher empfohlene vectorbt-Vectorisierung und die QuantConnect-Engine (LEAN) wurden mit #318 entfernt.
