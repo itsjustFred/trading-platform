@@ -367,8 +367,8 @@ def main(argv: list[str] | None = None) -> int:
         # golden needs the same check or a native artifact becomes its own
         # regression oracle (#318 pre-mortem).
         try:
-            golden_framework = ValidationReference.model_validate_json(
-                Path(args.readiness_golden).read_text(encoding="utf-8")
+            golden_framework = _load_validation_reference(
+                Path(args.readiness_golden), "auto"
             ).source_framework
         except Exception:
             golden_framework = None  # run_regression reports the bad golden
