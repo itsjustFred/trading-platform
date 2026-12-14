@@ -39,6 +39,14 @@ from validation.stats.calculator import compute_trade_statistics
 
 logger = logging.getLogger(__name__)
 
+#: ``source_framework`` values that name the platform's own engine rather
+#: than an external oracle. ``native`` is the only engine (#318), so a
+#: ``native`` ``--reference`` compares the platform against itself: the
+#: metrics match by construction and a promotion decision would be signed
+#: off on a number that measures nothing. ``--allow-self-reference`` is the
+#: explicit opt-in for a deliberate native-vs-native comparison.
+_SELF_FRAMEWORKS = frozenset({"native"})
+
 
 def _setup_logging() -> None:
     logging.basicConfig(
@@ -194,6 +202,13 @@ def _build_argument_parser() -> argparse.ArgumentParser:
         dest="readiness_golden",
         help="Optional golden reference JSON for the regression readiness check.",
     )
+    parser.add_argument(
+        "--allow-self-reference",
+        action="store_true",
+        help="Allow a --reference whose source_framework is the platform's own "
+             "engine (native). Without it such a reference is refused: the "
+             "comparison would measure the platform against itself (#318).",
+    )
     return parser
 
 
@@ -334,6 +349,16 @@ def main(argv: list[str] | None = None) -> int:
         return 2
     except Exception as exc:
         logger.error("Failed to load reference '%s': %s", ref_path, exc)
+        return 2
+
+    if reference.source_framework in _SELF_FRAMEWORKS and not args.allow_self_reference:
+        logger.error(
+            "Reference '%s' has source_framework %r — the platform's own "
+            "engine cannot be its own validation oracle (#318). Pass "
+            "--allow-self-reference to run a deliberate self-comparison.",
+            ref_path,
+            reference.source_framework,
+        )
         return 2
 
     # --- load platform ---------------------------------------------------
