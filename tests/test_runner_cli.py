@@ -245,8 +245,6 @@ def test_cmd_run_forwards_slippage_flags_into_params(monkeypatch, tmp_path: Path
 
     class _CaptureEngine(_DummyEngine):
         name = "native"
-        # #318: the fill default resolves from the concrete class's own
-        # ``__dict__`` — a subclass must re-declare, not inherit.
         default_signal_exit_fill = "next_open"
 
         def validate_config(self, config):
@@ -540,8 +538,6 @@ def test_cmd_run_normalizes_timeframe_alias(monkeypatch, tmp_path: Path):
     captured: dict[str, object] = {}
 
     class _CaptureEngine(_DummyEngine):
-        # #318: re-declared — the fill default resolves from the concrete
-        # class's own ``__dict__``, never by inheritance.
         default_signal_exit_fill = "next_open"
 
         def validate_config(self, config):
@@ -823,8 +819,6 @@ def _cmd_run_args(output_path: Path, *, engine: str, signal_exit_fill: str = "")
 
 class _NativeDummyEngine(_DummyEngine):
     name = "native"
-    # #318: re-declared — the fill default resolves from the concrete
-    # class's own ``__dict__``, never by inheritance.
     default_signal_exit_fill = "next_open"
 
 
