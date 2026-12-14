@@ -9,7 +9,7 @@ These tests document the agreed behavior of the viewer backend:
 - Data file deletion is contained to the resolved OHLCV data tree with a
   parquet-only extension whitelist.
 - Bulk-delete endpoints never turn a client id into an unlink path.
-- CSV signal replay and resample subprocesses only accept paths inside the
+- Resample subprocesses only accept paths inside the
   OHLCV data tree.
 """
 

@@ -2,7 +2,7 @@
 
 Decision (maintainer, 2026-11-21): slippage is applied to the FILL PRICE in
 the adverse direction (never a separate cost line), scoped to the native
-engine and signal replay. FX/CFD classes take the spread from bid/ask bar
+engine. FX/CFD classes take the spread from bid/ask bar
 data where available (MT5-tester-like) with a configured bps fallback;
 stocks/crypto take a configurable fixed bps default per asset class. Every
 run records the resolved model in ``meta.data["slippage"]``; ``slippage:

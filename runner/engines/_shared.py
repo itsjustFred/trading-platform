@@ -255,9 +255,9 @@ def frame_has_ask_side(data: pd.DataFrame) -> bool:
     four quote columns must be present AND hold a non-NaN value — an
     all-NaN ask column or an ``ask_volume``-only frame prices exactly like
     a one-sided feed. This is the single predicate the native engine's
-    slippage re-resolution, the native adapter's ``price_basis`` and
-    signal replay share, so the three can never disagree about whether a
-    frame is two-sided.
+    slippage re-resolution and the native adapter's ``price_basis``
+    share, so the two can never disagree about whether a frame is
+    two-sided.
 
     Presence probe only: a boolean ``ask_*`` cell still counts as present
     here, so the frame stays "two-sided" and the per-row :func:`_row_value`
