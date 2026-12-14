@@ -599,9 +599,20 @@ Each job writes into `out_dir/<strategy>__<SYMBOL[_SYMBOL...]>__<TF_TOKEN>__<dig
 (``symbols_mode: together`` joins the basket with ``_``, or writes
 ``<FIRST>_and_<N>_more`` once the joined token passes 120 characters so the
 name stays under NAME_MAX; digest covers the
-full single-job spec, so different params/ranges never collide). All artifacts are written atomically
-(`shared.atomic_io::write_parquet_atomically` / `write_text_atomically`),
-so a crash mid-write never leaves a partial file behind.
+full single-job spec, so different params/ranges never collide). The four outputs are written into
+a hidden sibling staging directory and swapped onto the job directory as a whole
+(`shared.atomic_io::replace_directory_atomically`), so new files never mix with an
+older run's: a rerun replaces the directory wholesale, and a failed write leaves
+the previous generation untouched. A process killed between parking the previous
+generation and swapping the new one in leaves no job directory and both
+generations as hidden `.swap-<digest>-<pid>-…` siblings; the next write of that
+job directory removes siblings whose pid is dead, and
+`scripts/ci/sanitize_backtest_results.py::sanitize_tree` refuses to ship them.
+Concurrent writers of one job directory are last-writer-wins, each landing a
+complete generation. Each file inside the staging directory is written with
+`shared.atomic_io::write_parquet_atomically` / `write_text_atomically`
+(`result.json` through `shared.models::BacktestResult.save`, which uses the
+latter).
 
 - `trades.parquet` — one row per trade: `trade_id`, `symbol`, `direction`
   (`LONG`/`SHORT`), `entry_time`, `entry_price`, `quantity`, `exit_time`,

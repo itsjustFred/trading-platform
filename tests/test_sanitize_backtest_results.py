@@ -309,6 +309,21 @@ def test_sanitize_refuses_files_outside_the_allow_list(tmp_path) -> None:
     assert san.main([str(tmp_path)]) == 1
 
 
+@pytest.mark.parametrize("suffix", ["staging", "old"])
+def test_sanitize_refuses_leftover_directory_swap_siblings(tmp_path, suffix) -> None:
+    # A run_job killed between parking the old generation and swapping the
+    # new one in leaves hidden ``.swap-*`` sibling directories holding a full
+    # generation with allow-listed file names. They must fail the gate rather
+    # than ship as extra job directories.
+    _write_result(tmp_path, "job-a")
+    leftover = tmp_path / f".swap-0123456789ab-123-deadbeef.{suffix}"
+    leftover.mkdir()
+    (leftover / "result.json").write_text("{}", encoding="utf-8")
+    with pytest.raises(ValueError, match="leftover"):
+        san.sanitize_tree(tmp_path)
+    assert san.main([str(tmp_path)]) == 1
+
+
 def test_sanitize_missing_root_is_a_noop(tmp_path) -> None:
     assert san.sanitize_tree(tmp_path / "absent") == []
     assert san.main([str(tmp_path / "absent")]) == 0

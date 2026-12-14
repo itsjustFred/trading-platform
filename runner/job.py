@@ -90,7 +90,11 @@ from runner.universe_provenance import (
     universe_provenance,
 )
 from shared import ohlcv_store
-from shared.atomic_io import write_parquet_atomically, write_text_atomically
+from shared.atomic_io import (
+    replace_directory_atomically,
+    write_parquet_atomically,
+    write_text_atomically,
+)
 from shared.constants import DATA_DIR, GRID_TIMEFRAME_ALIASES, normalize_timeframe
 from shared.models import (
     VALID_TIMEFRAMES,
@@ -1590,22 +1594,29 @@ def run_job(
     _record_price_basis(result)
 
     directory = Path(out_dir) / _job_dir_name(job, strategy_path)
-    directory.mkdir(parents=True, exist_ok=True)
+
+    def _write_outputs(staging: Path) -> None:
+        write_parquet_atomically(
+            staging / "trades.parquet", _trades_frame(result.trades)
+        )
+        write_text_atomically(
+            staging / "stats.json",
+            json.dumps(result.stats, indent=2, sort_keys=True) + "\n",
+        )
+        result.save(staging / "result.json")
+        write_text_atomically(
+            staging / "job.json",
+            job.model_dump_json(by_alias=True, indent=2) + "\n",
+        )
+
+    # The four outputs only make sense together: stage them and swap the
+    # whole directory in, so a run killed mid-write never leaves new files
+    # over an older generation's (#671).
+    replace_directory_atomically(directory, _write_outputs)
     trades_path = directory / "trades.parquet"
     stats_path = directory / "stats.json"
     result_path = directory / "result.json"
     spec_path = directory / "job.json"
-
-    write_parquet_atomically(trades_path, _trades_frame(result.trades))
-    write_text_atomically(
-        stats_path,
-        json.dumps(result.stats, indent=2, sort_keys=True) + "\n",
-    )
-    result.save(result_path)
-    write_text_atomically(
-        spec_path,
-        job.model_dump_json(by_alias=True, indent=2) + "\n",
-    )
 
     return JobResult(
         spec=job,
