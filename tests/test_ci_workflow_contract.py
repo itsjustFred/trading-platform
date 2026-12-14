@@ -683,3 +683,46 @@ def test_gitleaks_allowlist_stays_path_and_value_scoped() -> None:
         re.fullmatch(r"[A-Za-z0-9][A-Za-z0-9._~/-]*", r)
         for r in allowlist["regexes"]
     ), "value patterns must be exact literals, not regexes"
+
+
+def _ci_job_steps(job: str) -> list[dict]:
+    return _workflow("ci.yml")["jobs"][job]["steps"]
+
+
+def test_ci_lints_workflows_and_shell_scripts_as_blocking_steps() -> None:
+    """actionlint and shellcheck run in the `workflows` job, pinned by release
+    version and sha256, and neither step may be advisory (#239)."""
+    steps = _ci_job_steps("workflows")
+    by_name = {step["name"]: step for step in steps if "name" in step}
+    for name in ("Lint workflows", "Lint shell scripts"):
+        assert name in by_name, f"ci.yml `workflows` job lost its {name!r} step"
+        step = by_name[name]
+        assert not step.get("continue-on-error"), f"{name!r} must be blocking"
+        assert "if" not in step, f"{name!r} must not be conditional"
+    lint_script = by_name["Lint shell scripts"]["run"]
+    assert "shellcheck" in lint_script
+    # Every script is listed from git, not by a hand-kept list that rots.
+    assert "git ls-files" in lint_script and "scripts/*.sh" in lint_script
+    install = by_name["Install shellcheck"]["run"]
+    assert re.search(r"shellcheck/releases/download/v\d+\.\d+\.\d+/", install)
+    assert re.search(r"\b[0-9a-f]{64}\b.*sha256sum -c", install), (
+        "the shellcheck download must be verified against a pinned sha256"
+    )
+
+
+def test_ci_frontend_lint_covers_the_whole_frontend_and_is_blocking() -> None:
+    """ESLint runs on the whole frontend (`eslint .`), not a file subset (#239)."""
+    steps = _ci_job_steps("frontend")
+    lint = [s for s in steps if "eslint" in str(s.get("run", ""))]
+    assert len(lint) == 1, "the frontend job must run eslint exactly once"
+    assert not lint[0].get("continue-on-error")
+    command = lint[0]["run"].split()
+    assert command[-1] == ".", f"eslint must run on `.`, got {lint[0]['run']!r}"
+
+
+def test_shellcheck_config_follows_sourced_scripts() -> None:
+    """`scripts/gate-tests.sh` sources `scripts/lib/gate_runner.sh`; without
+    `.shellcheckrc` shellcheck cannot resolve it and reports SC1091/SC2154."""
+    rc = (ROOT / ".shellcheckrc").read_text(encoding="utf-8")
+    assert "external-sources=true" in rc
+    assert "source-path=SCRIPTDIR" in rc
