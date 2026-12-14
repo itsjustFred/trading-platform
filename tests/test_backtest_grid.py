@@ -1467,7 +1467,7 @@ def test_grid_refuses_rules_its_engine_cannot_apply_before_running_cells(
     strategy.write_text("STRATEGY_META = {'name': 'trend_following'}\n", encoding="utf-8")
 
     class RuleFreeEngine:
-        name = "pynecore"
+        name = "rule_free_engine"
 
     def fail_if_cell_runs(**kwargs):
         raise AssertionError("grid cells must not run for a refused rule set")
@@ -1482,7 +1482,7 @@ def test_grid_refuses_rules_its_engine_cannot_apply_before_running_cells(
             timeframes=["1d"],
             start="2024-01-01",
             end="2024-01-31",
-            engine="pynecore",
+            engine="rule_free_engine",
             output_dir=tmp_path / "out",
             save_sqlite=False,
             rules=_GRID_RULES,

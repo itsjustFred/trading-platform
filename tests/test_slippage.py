@@ -1006,7 +1006,7 @@ class TestAssertSlippageSupported:
     def test_non_native_engines_refuse_declared_slippage(self):
         from runner.slippage import assert_slippage_supported
 
-        for engine in ("pynecore", "lean", "vectorbt", "signal_replay"):
+        for engine in ("unknown_engine", "other_removed_engine"):
             with pytest.raises(ValueError, match="does not model slippage"):
                 assert_slippage_supported(engine, {"slippage_bps": 5.0})
 

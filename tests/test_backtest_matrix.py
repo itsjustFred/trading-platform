@@ -570,11 +570,11 @@ def test_matrix_refuses_rules_a_strategy_engine_cannot_apply_before_any_cell(
         strategies_dir / "native_one", "native_one", "{'name': 'n', 'engine': 'native'}"
     )
     _write_strategy_with_meta(
-        strategies_dir / "pine_one", "pine_one", "{'name': 'p', 'engine': 'pynecore'}"
+        strategies_dir / "pine_one", "pine_one", "{'name': 'p', 'engine': 'rule_free_engine'}"
     )
 
     class _RuleFreeEngine:
-        name = "pynecore"
+        name = "rule_free_engine"
 
     import runner.backtest_matrix as matrix_module
 
@@ -582,12 +582,12 @@ def test_matrix_refuses_rules_a_strategy_engine_cannot_apply_before_any_cell(
     monkeypatch.setattr(
         matrix_module,
         "get_engine",
-        lambda name: _RuleFreeEngine() if name == "pynecore" else real_get_engine(name),
+        lambda name: _RuleFreeEngine() if name == "rule_free_engine" else real_get_engine(name),
     )
     calls: list = []
     monkeypatch.setattr("runner.backtest_matrix.run_backtest_grid", _empty_grid(calls))
 
-    with pytest.raises(ValueError, match="'pynecore' does not apply backtest rules"):
+    with pytest.raises(ValueError, match="'rule_free_engine' does not apply backtest rules"):
         run_backtest_matrix(
             strategies_dir=strategies_dir,
             symbols=["EURUSD"],
