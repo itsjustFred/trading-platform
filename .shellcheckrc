@@ -1,0 +1,4 @@
+# Read by shellcheck (CI: Workflow lint job, and locally). Lets `# shellcheck source=` resolve
+# relative to the script that sources, and follows the sourced file.
+external-sources=true
+source-path=SCRIPTDIR
