@@ -279,6 +279,8 @@ def test_in_process_reports_missing_sqlite_row_without_failing(monkeypatch, tmp_
     monkeypatch.setattr(bg, "merge_canonical_stats", lambda r: None)
 
     class FakeEngine:
+        default_signal_exit_fill = "next_open"
+
         def validate_config(self, config):
             return []
 
@@ -361,6 +363,8 @@ def test_in_process_uses_resolved_dates_for_daily_equity(monkeypatch, tmp_path):
     monkeypatch.setattr(bg, "attach_daily_equity", fake_attach)
 
     class FakeEngine:
+        default_signal_exit_fill = "next_open"
+
         def validate_config(self, config):
             return []
 
@@ -1040,6 +1044,8 @@ def test_in_process_cell_stamps_its_identity(monkeypatch, tmp_path):
     monkeypatch.setattr(bg, "merge_canonical_stats", lambda result: None)
 
     class FakeEngine:
+        default_signal_exit_fill = "next_open"
+
         def validate_config(self, config):
             return []
 
@@ -1095,6 +1101,8 @@ def test_in_process_out_of_scope_engine_stamps_not_modeled_slippage(
     monkeypatch.setattr(bg, "merge_canonical_stats", lambda result: None)
 
     class FakeEngine:
+        default_signal_exit_fill = "next_open"
+
         def validate_config(self, config):
             return []
 
@@ -1426,6 +1434,7 @@ def test_a_ruled_cell_applies_and_stamps_its_rules_on_every_route(
 
         class RuledEngine:
             name = "native"
+            default_signal_exit_fill = "next_open"
             supports_rules = True
             supported_rule_names = frozenset({"broker_volume", "loss_breaker"})
 

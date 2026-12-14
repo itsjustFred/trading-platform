@@ -411,6 +411,7 @@ def _fake_result(
 
 class _FakeEngine:
     name = "fake"
+    default_signal_exit_fill = "next_open"
 
     def __init__(self) -> None:
         self.configs: list[BacktestConfig] = []

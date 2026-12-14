@@ -12,6 +12,7 @@ from shared.models import BacktestMeta, BacktestResult, EquityPoint, Trade, Trad
 
 class _DummyEngine:
     name = "stub_engine"
+    default_signal_exit_fill = "next_open"
 
     def validate_config(self, config):
         return []
