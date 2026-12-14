@@ -799,7 +799,19 @@ so cross-engine stat comparisons must account for the different curve basis:
   (total return is identical to the old realized-only curve);
 - multi-symbol runs build ONE portfolio curve from the shared-equity-replayed
   trades; per-symbol paths are never summed;
-- a NaN close is not an observation: the last valid close stays the mark;
+- a NaN close is not an observation: the last valid close stays the mark.
+  The engine's own per-bar equity point follows the same rule
+  (`runner/engine_pkg/trading_engine.py::TradeEngine._mark_close`, #704): on an
+  unpriced bar (an all-NaN frame, a NaN close, either side of a bid/ask frame)
+  an open position keeps the last finite close as its mark, so the bar still
+  gets an equity point, equal to the previous one when nothing else changed,
+  and never a NaN. `TradeEngine._update_equity` (the curve point) and
+  `TradeEngine._mark_to_market_equity` (the loss breaker's pre-entry mark)
+  both read that one mark through `TradeEngine._unrealized_pnl`. Before any
+  close has been seen the position is marked at its entry price (zero
+  unrealized), the same fallback `runner/engines/mtm_equity.py::build_mark_to_market_curve`
+  uses. Per-position MAE/MFE skip an unpriced high/low rather than recording
+  it. Pinned by `tests/test_native_unpriced_mark.py`;
 - runs of unchanged equity with no open position at the running equity peak
   are thinned to their end points (lossless for the daily resampling every
   ratio uses and for drawdown); underwater flat bars are kept, so

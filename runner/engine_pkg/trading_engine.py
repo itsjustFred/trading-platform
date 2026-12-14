@@ -321,6 +321,9 @@ class TradeEngine:
         self.pending_orders: list[Order] = []
         self.closed_trades: list[Trade] = []
         self.equity_curve: list[EquityPoint] = []
+        # The last finite close the engine has seen: the mark an open
+        # position keeps on an unpriced bar (``_mark_close``).
+        self._last_valid_close: float | None = None
         self.drawings: list[dict[str, Any]] = []
         self._indicator_series: list[IndicatorSeries] = []
         self._execution_model = ExecutionModelSettings.from_config(config)
@@ -4186,7 +4189,25 @@ class TradeEngine:
 
         self.positions = remaining_positions
 
-    def _unrealized_pnl(self, close_price: float) -> float:
+    def _mark_close(self, row: pd.Series) -> float | None:
+        """The close the open positions are marked at on ``row``.
+
+        A NaN close is not an observation (cross-engine contract §4b, the
+        same rule ``runner/engines/mtm_equity.py::build_mark_to_market_curve``
+        applies): the last valid close stays the mark, so an unpriced bar
+        (the missing-bar convention, see ``bar_price``) carries the previous
+        mark instead of recording a NaN equity point that would poison
+        Sharpe, drawdown and the daily curve. ``None`` means no close has
+        been seen yet; ``_unrealized_pnl`` then marks at entry (zero), as the
+        reporting curve does. Both mark readers go through here so the curve
+        and the breaker's pre-entry mark can never disagree (#704).
+        """
+        close = bar_price(row, "close")
+        if math.isfinite(close):
+            self._last_valid_close = close
+        return self._last_valid_close
+
+    def _unrealized_pnl(self, close_price: float | None) -> float:
         """Unrealized P&L of the open positions marked at ``close_price``.
 
         ONE basis for both the equity curve (``_update_equity``) and the
@@ -4194,8 +4215,12 @@ class TradeEngine:
         gates entries on the equity the curve reports, so a position-type
         or sign change that lands on one side only would refuse or clear
         an entry the curve contradicts — the shared helper is the seam
-        that keeps them the same.
+        that keeps them the same. ``close_price`` comes from
+        ``_mark_close`` and is never NaN; ``None`` (no valid close yet)
+        marks every position at its entry price.
         """
+        if close_price is None:
+            return 0.0
         total = 0.0
         for position in self.positions:
             if position.direction == "LONG":
@@ -4209,7 +4234,7 @@ class TradeEngine:
         return total
 
     def _update_equity(self, row: pd.Series, i: int) -> None:
-        close_price = bar_price(row, "close")
+        close_price = self._mark_close(row)
 
         for position in self.positions:
             if position.direction == "LONG":
@@ -4256,7 +4281,7 @@ class TradeEngine:
         return (
             self.config.initial_capital
             + self._realized_pnl
-            + self._unrealized_pnl(bar_price(row, "close"))
+            + self._unrealized_pnl(self._mark_close(row))
         )
 
     def _observe_loss_breaker_mark(self, row: pd.Series, i: int) -> None:

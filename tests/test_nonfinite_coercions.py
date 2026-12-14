@@ -943,9 +943,9 @@ def test_native_engine_run_survives_partial_nan_close_while_flat() -> None:
 
 def test_native_engine_run_survives_partial_nan_close_in_position() -> None:
     """Same convention while a position is open: the NaN close is not an
-    observation, so the run keeps going (the mark degrades to NaN exactly
-    like the pre-#615 ``float()`` read) and the later finite exit still
-    books the trade (bundle32 blocker 1)."""
+    observation, so the run keeps going, the open position keeps its last
+    valid close as the mark (no NaN equity point, #704) and the later finite
+    exit still books the trade (bundle32 blocker 1)."""
     from runner.engine import TradeEngine
     from runner.engines.base import BacktestConfig
 
@@ -972,7 +972,7 @@ def test_native_engine_run_survives_partial_nan_close_in_position() -> None:
     )
     result = TradeEngine(cfg, symbol="TEST").run(data, strategy_fn)
     assert len(result.trades) == 1
-    assert any(math.isnan(point.equity) for point in result.equity_curve)
+    assert all(math.isfinite(point.equity) for point in result.equity_curve)
 
 
 def test_native_engine_run_refuses_absent_or_all_na_ohlcv_column() -> None:
@@ -1037,7 +1037,8 @@ def test_native_engine_run_refuses_absent_or_all_na_ohlcv_column() -> None:
 
 def test_native_engine_partial_nan_close_degrades_not_aborts() -> None:
     """Direct reads: a flat ``_update_equity`` keeps finite equity and an
-    in-position mark degrades to NaN — neither raises (bundle32 blocker 1)."""
+    in-position mark with no valid close yet stays at entry (finite, #704) —
+    neither raises (bundle32 blocker 1)."""
     engine = _native_engine()
     row = _ohlcv_row(close=NAN)
 
@@ -1046,8 +1047,8 @@ def test_native_engine_partial_nan_close_degrades_not_aborts() -> None:
 
     engine.positions = [_native_position()]
     engine._update_equity(row, 0)
-    assert math.isnan(engine.equity)
-    assert math.isnan(engine._mark_to_market_equity(row))
+    assert engine.equity == 100_000.0
+    assert engine._mark_to_market_equity(row) == 100_000.0
 
 
 def test_bar_price_nan_cell_stays_unpriced_not_refused() -> None:
@@ -1260,7 +1261,8 @@ def test_native_engine_wholly_unpriced_bar_keeps_skip_semantics() -> None:
     """A bar whose four OHLC cells are ALL NaN is the documented
     "untradable — skipped" case the reference-strategy parity tests pin:
     reads degrade to NaN exactly like the earlier ``float()`` coercion, so
-    comparisons stay False and the fill-bar fail-closed check still fires.
+    comparisons stay False and the fill-bar fail-closed check still fires;
+    the open position's mark is the exception, it never goes NaN (#704).
     A bar with only SOME NaN cells follows the same convention (the store
     allows NaN in every position — see the bundle32 tests above)."""
     engine = _native_engine()
@@ -1270,7 +1272,7 @@ def test_native_engine_wholly_unpriced_bar_keeps_skip_semantics() -> None:
     assert math.isnan(engine._buy_open(row))
     engine._check_stops(row, 0, None)
     engine._update_equity(row, 0)
-    assert math.isnan(engine._mark_to_market_equity(row))
+    assert engine._mark_to_market_equity(row) == 100_000.0
 
     limit_order = Order(
         symbol="EURUSD",
