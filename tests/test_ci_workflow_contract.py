@@ -703,11 +703,14 @@ def test_ci_lints_workflows_and_shell_scripts_as_blocking_steps() -> None:
     assert "shellcheck" in lint_script
     # Every script is listed from git, not by a hand-kept list that rots.
     assert "git ls-files" in lint_script and "scripts/*.sh" in lint_script
-    install = by_name["Install shellcheck"]["run"]
-    assert re.search(r"shellcheck/releases/download/v\d+\.\d+\.\d+/", install)
-    assert re.search(r"\b[0-9a-f]{64}\b.*sha256sum -c", install), (
-        "the shellcheck download must be verified against a pinned sha256"
-    )
+    for tool in ("actionlint", "shellcheck"):
+        install = by_name[f"Install {tool}"]["run"]
+        assert re.search(rf"{tool}/releases/download/v\d+\.\d+\.\d+/", install), (
+            f"the {tool} download must name a pinned release version"
+        )
+        assert re.search(r"\b[0-9a-f]{64}\b.*sha256sum -c", install), (
+            f"the {tool} download must be verified against a pinned sha256"
+        )
 
 
 def test_ci_frontend_lint_covers_the_whole_frontend_and_is_blocking() -> None:
@@ -726,3 +729,8 @@ def test_shellcheck_config_follows_sourced_scripts() -> None:
     rc = (ROOT / ".shellcheckrc").read_text(encoding="utf-8")
     assert "external-sources=true" in rc
     assert "source-path=SCRIPTDIR" in rc
+    # The rc is a repo-wide lever: a `disable=` here would silence a check for
+    # every script in a green build. Suppress per line, with a reason, instead.
+    assert not re.search(r"^\s*disable\s*=", rc, re.MULTILINE), (
+        ".shellcheckrc must not disable checks repo-wide"
+    )

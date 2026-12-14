@@ -181,8 +181,9 @@ jobs:
       # shellcheck for the repo's shell scripts (config in .shellcheckrc). Pinned
       # the same way as actionlint; the release publishes no checksum file, so
       # the sha256 below was computed from the v0.11.0 archive when pinned.
-      # actionlint above uses the runner image's own shellcheck for `run:`
-      # blocks; this one is the pinned release for scripts/**/*.sh.
+      # actionlint above lints workflow `run:` blocks with the shellcheck
+      # bundled in its own pinned release; this one is the pinned release for
+      # scripts/**/*.sh.
       - name: Install shellcheck
         run: |
           set -euo pipefail
