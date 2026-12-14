@@ -2442,17 +2442,11 @@ async def run_backtest(payload: _vh.BacktestRunRequest) -> dict[str, Any]:
     if strategy_path is None:
         raise HTTPException(status_code=404, detail=f"Strategy '{strategy}' not found")
 
-    engine = str(payload.engine or "native").strip() or "native"
-    if engine.casefold() == "native":
-        try:
-            parameter_errors = native_strategy_parameter_errors(strategy_path, params)
-        except ValueError as exc:
-            # Unreadable/non-literal STRATEGY_META is a client-fixable refusal,
-            # not a server fault.
-            raise HTTPException(status_code=400, detail=str(exc)) from exc
-        if parameter_errors:
-            raise HTTPException(status_code=400, detail="; ".join(parameter_errors))
-    else:
+    # Normalize once: the guard below and the child's ``get_engine`` must
+    # see the same spelling — a mixed-case "NATIVE" would pass a casefold
+    # check here and then fail engine lookup in the queued child (#318).
+    engine = str(payload.engine or "native").strip().lower() or "native"
+    if engine != "native":
         # #318: native is the only backtest engine — refuse anything else at
         # the API edge instead of queueing a 202 task whose child process
         # can only fail.
@@ -2463,6 +2457,14 @@ async def run_backtest(payload: _vh.BacktestRunRequest) -> dict[str, Any]:
                 "backtest engine"
             ),
         )
+    try:
+        parameter_errors = native_strategy_parameter_errors(strategy_path, params)
+    except ValueError as exc:
+        # Unreadable/non-literal STRATEGY_META is a client-fixable refusal,
+        # not a server fault.
+        raise HTTPException(status_code=400, detail=str(exc)) from exc
+    if parameter_errors:
+        raise HTTPException(status_code=400, detail="; ".join(parameter_errors))
     timeframe = _vh.normalize_timeframe(str(payload.timeframe or "1d"))
     data_source = str(payload.data_source or "").strip()
     if data_source:

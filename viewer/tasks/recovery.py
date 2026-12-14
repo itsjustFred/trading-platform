@@ -318,9 +318,16 @@ def backtest_request_from_recovery_spec(
         payload = spec
     strategy = str(payload.get("strategy") or "").strip()
     engine = str(payload.get("engine") or "native").strip().lower()
+    if engine not in _helpers()._RECOVERY_BACKTEST_ENGINES:
+        # #318: a stored spec naming a removed engine gets a specific
+        # refusal, not the generic config error — the operator should know
+        # the engine is gone, not that the spec is malformed.
+        raise ValueError(
+            f"engine {engine!r} was removed; only 'native' backtests can be resumed"
+        )
     symbols = _helpers()._recovery_symbols(payload, required=True)
     timeframe = str(payload.get("timeframe") or "1d").strip().lower()
-    if not strategy or engine not in _helpers()._RECOVERY_BACKTEST_ENGINES:
+    if not strategy:
         raise ValueError("invalid recovery backtest configuration")
     if _helpers()._RECOVERY_TIMEFRAME_RE.fullmatch(timeframe) is None:
         raise ValueError("invalid recovery timeframe")

@@ -283,10 +283,19 @@ async def agent_convert(payload: AgentConvertRequest, background_tasks: Backgrou
             or "gpt-5-mini"
         )
 
+    # #318: refuse a removed engine at the edge — the background task would
+    # only fail later with a less actionable error.
+    engine = str(payload.engine or "").strip().lower() or None
+    if engine is not None and engine != "native":
+        raise HTTPException(
+            status_code=400,
+            detail=f"Unsupported engine '{engine}': only 'native' exists",
+        )
+
     task_payload = {
         "code": code,
         "strategy_name": str(payload.strategy_name or "").strip() or None,
-        "engine": str(payload.engine or "").strip().lower() or None,
+        "engine": engine,
         "provider": provider,
         "model": model,
         "symbols": (

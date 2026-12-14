@@ -3974,6 +3974,50 @@ def test_backtest_run_rejects_non_native_engine(viewer_client, monkeypatch, tmp_
     assert "native" in response.json().get("detail", "")
 
 
+def test_backtest_run_normalizes_mixed_case_engine(viewer_client, monkeypatch, tmp_path):
+    """#318: the edge guard and the child's ``get_engine`` must see the same
+    spelling — ``engine="NATIVE"`` is normalized once, not passed through to
+    fail engine lookup in the queued child."""
+    import viewer.main as viewer_app_module
+
+    strategies_dir = tmp_path / "strategies"
+    strategies_dir.mkdir(parents=True, exist_ok=True)
+    (strategies_dir / "demo_strategy.py").write_text(
+        "class DemoStrategy:\n    pass\n", encoding="utf-8"
+    )
+    monkeypatch.setattr(viewer.http_helpers, "STRATEGIES_DIR", strategies_dir)
+    monkeypatch.setattr(viewer.core, "STRATEGIES_DIR", viewer.http_helpers.STRATEGIES_DIR)
+    monkeypatch.setattr(viewer.http_helpers, "_dolthub_pull", lambda: None)
+    monkeypatch.setattr(
+        viewer.http_helpers, "_ensure_backtest_data_availability", lambda **kwargs: []
+    )
+
+    captured_cmd: list[str] = []
+
+    def fake_popen(cmd, *args, **kwargs):
+        captured_cmd.extend(cmd)
+        return _ImmediateExitProc([])
+
+    monkeypatch.setattr(viewer.http_helpers.subprocess, "Popen", fake_popen)
+
+    response = viewer_client.post(
+        "/api/backtests/run",
+        json={
+            "strategy": "demo_strategy.py",
+            "engine": "NATIVE",
+            "symbols": ["AAPL"],
+            "timeframe": "1d",
+            "capital": 100000,
+        },
+    )
+
+    assert response.status_code == 202
+    task_id = response.json()["task_id"]
+    _wait_for_viewer_task(viewer_app_module, task_id)
+    engine_flag = captured_cmd[captured_cmd.index("--engine") + 1]
+    assert engine_flag == "native"
+
+
 def _viewer_backtest_dispatch_setup(
     monkeypatch,
     tmp_path,
@@ -8229,6 +8273,21 @@ def test_agent_convert_endpoint_rejects_copilot_cli_provider(viewer_client):
     assert "Unsupported provider" in str(resp.json().get("detail"))
 
 
+def test_agent_convert_endpoint_rejects_removed_engine(viewer_client):
+    """#318: a removed engine is refused at the edge with a 400, not queued
+    as a 202 task that can only fail in the background."""
+    resp = viewer_client.post(
+        "/api/agent/convert",
+        json={
+            "code": "//@version=5\nstrategy('x')",
+            "engine": "pynecore",
+        },
+    )
+
+    assert resp.status_code == 400
+    assert "native" in str(resp.json().get("detail"))
+
+
 def test_equity_endpoint_rebuilds_curve_from_trades(viewer_client, tmp_path):
     backtests_dir = tmp_path / "backtests"
     backtests_dir.mkdir(parents=True, exist_ok=True)
@@ -8906,6 +8965,27 @@ def test_backtest_recovery_builds_request_from_typed_spec(monkeypatch):
     assert request.engine == "native"
     assert request.symbols == ["AAPL"]
     assert persisted[0]["status"] == "completed"
+
+
+def test_backtest_recovery_names_the_removed_engine():
+    """#318: a stored spec for a removed engine fails resume with a specific
+    refusal, not the generic 'invalid recovery backtest configuration'."""
+    from viewer.tasks import recovery
+
+    spec = {
+        "version": 1,
+        "kind": "backtest",
+        "operation": "run",
+        "parameters": {
+            "strategy": "demo",
+            "engine": "lean",
+            "symbols": ["AAPL"],
+            "timeframe": "1d",
+        },
+    }
+
+    with pytest.raises(ValueError, match="was removed"):
+        recovery.backtest_request_from_recovery_spec(spec)
 
 
 def test_internal_error_detail_is_generic_and_redacted():
