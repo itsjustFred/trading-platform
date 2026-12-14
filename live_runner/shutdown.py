@@ -320,7 +320,7 @@ def force_exit(code: int = FORCED_EXIT_CODE) -> None:
     try:
         logging.shutdown()
         for stream in (sys.stdout, sys.stderr):
-            with contextlib.suppress(Exception):
+            with contextlib.suppress(Exception):  # except-kind: loop-survival - exit path
                 stream.flush()
     finally:
         os._exit(code)
