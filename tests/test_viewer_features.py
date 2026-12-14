@@ -3963,7 +3963,7 @@ def test_backtest_run_rejects_non_native_engine(viewer_client, monkeypatch, tmp_
         "/api/backtests/run",
         json={
             "strategy": "demo_strategy.py",
-            "engine": "lean",
+            "engine": "unknown_engine",
             "symbols": ["AAPL"],
             "timeframe": "1d",
             "capital": 100000,

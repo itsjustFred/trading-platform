@@ -59,6 +59,9 @@ documented here.
 
 ## Engine mapping
 
+*Post-#318 the native engine is the only backtest engine; "live" below is
+the live-trading path, not a selectable backtest engine.*
+
 - **live**: `risk_per_trade_pct` maps to
   `RiskConfig.max_risk_per_trade`; the exposure request maps to
   `RiskConfig.max_total_exposure`. `RiskConfig.max_notional_per_trade`

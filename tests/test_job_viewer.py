@@ -1227,7 +1227,7 @@ def test_cost_fields_declining_request_still_declines(store):
     data_root, _sha = store
     assert (
         viewer_job_spec(
-            _request(engine="lean", **_COSTS), data_dir=data_root
+            _request(engine="legacy_engine", **_COSTS), data_dir=data_root
         )
         is None
     )

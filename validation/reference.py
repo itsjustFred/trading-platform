@@ -31,6 +31,9 @@ ALLOWED_FRAMEWORKS = frozenset(
         # source_framework=result.meta.engine — the conversion must accept
         # the artifacts this repo actually produces.
         "native",
+        # Deserialization-only aliases for stored artifacts (#318 removed
+        # the engines/importers that produced them). ``unknown`` is not an
+        # alias — scripts still emit it as the catch-all framework.
         "stockkit",
         "lean",
         "vectorbt",
