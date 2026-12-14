@@ -162,6 +162,7 @@ class TestCliFlagAlias:
 
 class _CaptureEngine:
     name = "native"
+    default_signal_exit_fill = "next_open"
 
     def __init__(self) -> None:
         self.captured: dict[str, object] = {}
