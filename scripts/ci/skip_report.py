@@ -191,6 +191,9 @@ MUST_NOT_SKIP_PATTERNS: tuple[re.Pattern[str], ...] = tuple(
         # engines and the live runner — a silent skip would hide the
         # money-path guards this module exists to pin.
         r"^tests\.test_nonfinite_coercions",
+        # The #704 unpriced-bar mark of the native engine's equity curve and
+        # the breaker's pre-entry mark; a skip would hide a NaN equity point.
+        r"^tests\.test_native_unpriced_mark",
         # The pending stop/limit fill-price boundaries of the native engine
         # (#682): a skip would hide a flipped >=/<= on a money-path fill.
         r"^tests\.test_pending_stop_limit_fill_price",
