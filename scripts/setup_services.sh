@@ -24,10 +24,29 @@ if [[ ! -x "${PROJECT_ROOT}/.venv/bin/python" || ! -x "${PROJECT_ROOT}/.venv/bin
   echo "Services are still generated; install dependencies before starting services." >&2
 fi
 
+# Ops alerts (#304, docs/live-deploy-runbook.md "Ops Alert Channel"): every unit
+# below names trading-alert@.service in OnFailure=, which pages the operator
+# through scripts/ops/notify_unit_failure.py. systemd runs OnFailure= only when a
+# unit ends up "failed" for good, NOT on every crash that Restart= absorbs. With
+# Restart=always and RestartSec=5 the default start limit (5 starts in 10 s) can
+# never be reached - a crash-looping unit would restart forever, silently - so the
+# limit is set explicitly: START_LIMIT_BURST starts within START_LIMIT_INTERVAL_SEC
+# put the unit in "failed" (Result=start-limit-hit), which fires OnFailure=. The
+# unit then STAYS stopped until the operator runs
+# "systemctl reset-failed <unit> && systemctl start <unit>"; that is the point,
+# a restart loop needs a human. A daemon that runs longer than the interval
+# between crashes is not caught here (it pages through its own ERROR alerts).
+# tests/test_ops_systemd_units.py pins all of this.
+START_LIMIT_INTERVAL_SEC=600
+START_LIMIT_BURST=5
+
 cat <<EOF > /etc/systemd/system/trading-backend.service
 [Unit]
 Description=Trading Platform Backend (FastAPI)
 After=network.target
+OnFailure=trading-alert@%n.service
+StartLimitIntervalSec=${START_LIMIT_INTERVAL_SEC}
+StartLimitBurst=${START_LIMIT_BURST}
 
 [Service]
 Type=simple
@@ -61,6 +80,9 @@ cat <<EOF > /etc/systemd/system/trading-daemon.service
 [Unit]
 Description=Trading Live Daemon (Broker + Signal Sources)
 After=network.target trading-backend.service
+OnFailure=trading-alert@%n.service
+StartLimitIntervalSec=${START_LIMIT_INTERVAL_SEC}
+StartLimitBurst=${START_LIMIT_BURST}
 
 [Service]
 Type=simple
@@ -89,6 +111,9 @@ cat <<EOF > /etc/systemd/system/trading-frontend.service
 [Unit]
 Description=Trading Platform Frontend
 After=network.target
+OnFailure=trading-alert@%n.service
+StartLimitIntervalSec=${START_LIMIT_INTERVAL_SEC}
+StartLimitBurst=${START_LIMIT_BURST}
 
 [Service]
 Type=simple
@@ -102,12 +127,69 @@ RestartSec=5
 WantedBy=multi-user.target
 EOF
 
+# The failure notifier OnFailure= starts: a template, %i is the failed unit's name
+# (trading-alert@trading-daemon.service). It carries no OnFailure= of its own, so a
+# broken webhook cannot loop. A missing OPS_ALERT_WEBHOOK_URL exits 0 ("alerting
+# disabled"); a failed delivery exits 1 and shows in "systemctl --failed".
+cat <<EOF > /etc/systemd/system/trading-alert@.service
+[Unit]
+Description=Ops alert: %i entered the failed state
+
+[Service]
+Type=oneshot
+User=${SERVICE_USER}
+WorkingDirectory=${PROJECT_ROOT}
+Environment=PATH=${PROJECT_ROOT}/.venv/bin:/usr/bin:/bin
+EnvironmentFile=${PROJECT_ROOT}/.env
+EnvironmentFile=-${PROJECT_ROOT}/.accounts.env
+ExecStart=${PROJECT_ROOT}/.venv/bin/python -m scripts.ops.notify_unit_failure %i
+TimeoutStartSec=30
+EOF
+
+# The dead-man check: a dead or hung daemon cannot page about itself, so the daemon
+# touches shared.heartbeat.heartbeat_path() and this oneshot, run every minute by the
+# timer below, alerts once per stale episode and once on recovery. It reads the same
+# .env as the daemon so both resolve the same DAEMON_HEARTBEAT_* settings. It has no
+# OnFailure=: a failing timer-run unit would re-fire it every minute with no dedup;
+# a checker failure (exit 1) is visible in "systemctl --failed" instead.
+cat <<EOF > /etc/systemd/system/trading-daemon-heartbeat.service
+[Unit]
+Description=Trading Live Daemon heartbeat check (alerts when the daemon is dead or hung)
+
+[Service]
+Type=oneshot
+User=${SERVICE_USER}
+WorkingDirectory=${PROJECT_ROOT}
+Environment=PATH=${PROJECT_ROOT}/.venv/bin:/usr/bin:/bin
+EnvironmentFile=${PROJECT_ROOT}/.env
+EnvironmentFile=-${PROJECT_ROOT}/.accounts.env
+ExecStart=${PROJECT_ROOT}/.venv/bin/python -m scripts.ops.check_daemon_heartbeat
+TimeoutStartSec=60
+EOF
+
+cat <<EOF > /etc/systemd/system/trading-daemon-heartbeat.timer
+[Unit]
+Description=Run the Trading Live Daemon heartbeat check every minute
+
+[Timer]
+OnBootSec=2min
+OnUnitActiveSec=1min
+AccuracySec=10s
+Unit=trading-daemon-heartbeat.service
+
+[Install]
+WantedBy=timers.target
+EOF
+
 systemctl daemon-reload
 
 echo "Systemd unit files created/updated:"
 echo "  /etc/systemd/system/trading-backend.service"
 echo "  /etc/systemd/system/trading-daemon.service"
 echo "  /etc/systemd/system/trading-frontend.service"
+echo "  /etc/systemd/system/trading-alert@.service"
+echo "  /etc/systemd/system/trading-daemon-heartbeat.service"
+echo "  /etc/systemd/system/trading-daemon-heartbeat.timer"
 echo
 echo "Project root: ${PROJECT_ROOT}"
 echo "Service user: ${SERVICE_USER}"
@@ -115,3 +197,7 @@ echo
 echo "Next steps:"
 echo "  sudo systemctl enable --now trading-backend.service trading-daemon.service trading-frontend.service"
 echo "  sudo systemctl status trading-backend.service trading-daemon.service trading-frontend.service --no-pager"
+echo
+echo "Ops alerts (set OPS_ALERT_WEBHOOK_URL in ${PROJECT_ROOT}/.env or .accounts.env first):"
+echo "  sudo systemctl enable --now trading-daemon-heartbeat.timer"
+echo "  sudo systemctl start trading-alert@trading-daemon.service   # sends one test alert; OnFailure= needs no enabling"

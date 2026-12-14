@@ -612,6 +612,56 @@ def install_alert_sink(
     return _ALERT_SINK
 
 
+#: Flush budget for a one-shot alert: the backend call's own timeout (below) plus
+#: the worker's poll interval, so a hung webhook cannot hold a systemd unit past it.
+ONESHOT_TIMEOUT_SECONDS = 10.0
+
+#: Outcomes of :func:`send_alert_once`.
+ONESHOT_SENT = "sent"
+ONESHOT_DISABLED = "disabled"
+ONESHOT_FAILED = "failed"
+
+
+def send_alert_once(
+    payload: Mapping[str, Any],
+    *,
+    dedup_key: str,
+    env: Mapping[str, str] | None = None,
+    backend: AlertBackend | None = None,
+    timeout: float = ONESHOT_TIMEOUT_SECONDS,
+) -> str:
+    """Deliver ONE alert from a short-lived process and wait for the outcome.
+
+    For the systemd helpers (``scripts/ops``), which run outside the daemon
+    and so cannot lean on the daemon's fire-and-forget sink: the alert goes
+    through the same :class:`AlertSink` (so the same Discord body and
+    ``allowed_mentions`` guard), but the caller blocks until
+    the worker has drained it or ``timeout`` passes. Returns
+    :data:`ONESHOT_SENT`, :data:`ONESHOT_DISABLED` (no
+    ``OPS_ALERT_WEBHOOK_URL`` and no injected ``backend``: alerting is off, which is
+    not an error) or :data:`ONESHOT_FAILED` (the backend raised or did not
+    answer in time). Never raises. Dedup and the rate limit are per process,
+    so they do nothing here: a caller that needs once-per-episode semantics
+    keeps its own state (``scripts/ops/check_daemon_heartbeat.py``).
+    """
+    values = env if env is not None else os.environ
+    resolved_backend = backend
+    if resolved_backend is None:
+        webhook_url = str(values.get(WEBHOOK_URL_ENV) or "").strip()
+        if not webhook_url:
+            return ONESHOT_DISABLED
+        resolved_backend = DiscordWebhookBackend(
+            webhook_url, timeout=max(1.0, float(timeout) - 1.0)
+        )
+    try:
+        sink = AlertSink(resolved_backend, dedup_seconds=0.0)
+        sink.submit(payload, dedup_key=dedup_key)
+        sink.close(timeout=timeout)
+        return ONESHOT_SENT if sink.stats()["sent"] >= 1 else ONESHOT_FAILED
+    except Exception:  # one-shot helper: report the failure, never raise
+        return ONESHOT_FAILED
+
+
 def get_alert_handler() -> AlertLogHandler | None:
     """The installed handler, for ``shared.logging.get_logger`` to attach to new loggers."""
     return _ALERT_HANDLER

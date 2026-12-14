@@ -2375,10 +2375,12 @@ def test_the_exit_codes_are_the_values_the_service_manager_sees() -> None:
 
 
 def test_the_loop_roster_puts_every_broker_mutation_on_the_shutdown_ledger(
-    isolated_db_sandbox: Any, monkeypatch: pytest.MonkeyPatch
+    isolated_db_sandbox: Any, monkeypatch: pytest.MonkeyPatch, tmp_path: Path
 ) -> None:
     import inspect
 
+    heartbeat_file = tmp_path / "daemon.heartbeat"
+    monkeypatch.setenv("DAEMON_HEARTBEAT_PATH", str(heartbeat_file))
     _database, _, _ = isolated_db_sandbox
     _db_core.init_db()
     coordinator = _new_coordinator()
@@ -2458,6 +2460,9 @@ def test_the_loop_roster_puts_every_broker_mutation_on_the_shutdown_ledger(
     code = asyncio.run(_run_daemon(coordinator))
 
     assert code == EXIT_OK
+    # The roster also carries the watchdog heartbeat (#304): not a broker loop
+    # (it is not stubbed and takes no gate), it touches only its own file.
+    assert heartbeat_file.is_file(), "the daemon never wrote its heartbeat file"
     assert set(captured) == {
         "sync_deployments_loop",
         "sync_services_loop",

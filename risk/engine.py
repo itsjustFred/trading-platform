@@ -506,6 +506,13 @@ class RiskEngine:
                 "Rejecting %s/%s: no signal stop_loss and fallback stops are disabled",
                 signal.symbol,
                 signal.timeframe,
+                extra={
+                    "data": {
+                        "alert": "risk_refused_missing_stop",
+                        "symbol": signal.symbol,
+                        "timeframe": signal.timeframe,
+                    }
+                },
             )
             return self._sized_order(
                 signal=signal,
