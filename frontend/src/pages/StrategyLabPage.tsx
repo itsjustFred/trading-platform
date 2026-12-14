@@ -100,7 +100,7 @@ export function StrategyLabPage() {
 
   const handleSubmit = async () => {
     if (!rawCode.trim()) {
-      setError("Paste Pine, C#, or raw strategy source code before starting the agent.");
+      setError("Paste strategy logic or describe the idea before starting the agent.");
       return;
     }
 
@@ -480,7 +480,7 @@ export function StrategyLabPage() {
               <textarea
                 value={rawCode}
                 onChange={(event) => setRawCode(event.target.value)}
-                placeholder="Paste Pine Script or raw strategy logic..."
+                placeholder="Paste strategy logic or describe the idea..."
                 spellCheck={false}
                 style={{
                   minHeight: "560px",

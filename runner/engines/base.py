@@ -410,12 +410,12 @@ class EngineAdapter(ABC):
     supported_rule_names: frozenset[str] = frozenset()
     #: The signal-exit fill this adapter declares as its default for
     #: ``signal_exit_fill=None`` runs (#318 pre-mortem). ``None`` declares no
-    #: default: ``build_backtest_config`` then refuses such a request instead
-    #: of silently inheriting the native engine's ``next_open`` — a new
-    #: adapter must state its own fill semantics, not inherit them. The
-    #: declaration is read from the concrete class's own ``__dict__``, so a
-    #: subclass that does not re-declare is refused even when its parent
-    #: declares a value.
+    #: default: ``runner/run_request.py::build_backtest_config`` then refuses
+    #: such a request instead of silently inheriting the native engine's
+    #: ``next_open`` — a new adapter must state its own fill semantics, not
+    #: inherit them. The declaration is read from the concrete class's own
+    #: ``__dict__``, so a subclass that does not re-declare is refused even
+    #: when its parent declares a value.
     default_signal_exit_fill: str | None = None
 
     @property

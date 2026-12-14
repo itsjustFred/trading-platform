@@ -13,7 +13,7 @@
 > dropped with the engines they compared.
 
 Status: contract for the native backtest engine (`runner/engines/`), shared
-primitives in `runner/engines/contract.py`, conformance tests in
+primitives in `runner/engines/contract.py`, native engine conformance tests in
 `tests/test_engine_contract.py`; the 2026-11-13 fill semantics are pinned in
 `tests/test_realistic_fills.py`. The versioned job spec and the `run_job`
 entry point that selects the engine sit one level above this contract — see
