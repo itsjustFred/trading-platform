@@ -258,7 +258,11 @@ def _manual_cache_invalidation_payload(
         "cache_stats": _vh.cache_manager.get_cache_stats(),
     }
 
-@router.post("/api/agent/convert", status_code=202)
+@router.post(
+    "/api/agent/convert",
+    status_code=202,
+    responses={400: {"description": "Invalid conversion request"}},
+)
 async def agent_convert(payload: AgentConvertRequest, background_tasks: BackgroundTasks) -> dict[str, Any]:
     code = str(payload.code or "")
     if not code.strip():

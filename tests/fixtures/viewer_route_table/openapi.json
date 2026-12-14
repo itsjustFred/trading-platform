@@ -4365,6 +4365,9 @@
        }
       }
      },
+     "400": {
+      "description": "Invalid conversion request"
+     },
      "422": {
       "description": "Validation Error",
       "content": {
