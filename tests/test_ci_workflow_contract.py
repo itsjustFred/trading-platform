@@ -12,6 +12,7 @@ import re
 import tomllib
 from pathlib import Path
 
+import pytest
 import yaml
 
 ROOT = Path(__file__).resolve().parents[1]
@@ -211,10 +212,17 @@ def test_backtest_job_runner_override_matches_platform_pattern() -> None:
 
     inputs = _on_block(job)["workflow_dispatch"]["inputs"]
     assert "runner" in inputs, "backtest-job.yml needs the runner input"
-    platform_runner = _on_block(platform)["workflow_call"]["inputs"]["runner"]
+    platform_on = _on_block(platform)
     runner_input = inputs["runner"]
-    assert runner_input["description"] == platform_runner["description"]
-    assert runner_input.get("default") == platform_runner.get("default") == ""
+    # The WHOLE input block must match, not only description and default: a
+    # drifted `type` or `required` changes what a dispatch accepts. Both
+    # entry points of backtest-platform.yml carry the same block.
+    for entry in ("workflow_call", "workflow_dispatch"):
+        assert runner_input == platform_on[entry]["inputs"]["runner"], (
+            f"backtest-job.yml's runner input differs from backtest-platform.yml's "
+            f"{entry} runner input"
+        )
+    assert runner_input.get("default") == ""
 
     resolved_runner = "${{ inputs.runner || vars.BACKTEST_RUNNER || 'ubuntu-latest' }}"
     assert str(job["jobs"]["run"]["runs-on"]) == resolved_runner
@@ -269,6 +277,73 @@ def test_backtest_job_runner_override_matches_platform_pattern() -> None:
         "inputs.runner || vars.BACKTEST_RUNNER || 'ubuntu-latest'"
         in str(job["run-name"])
     )
+
+
+_RUN_NAME_EXPRESSION = re.compile(r"\$\{\{(.*?)\}\}", re.DOTALL)
+_CORRELATION_FORMAT = re.compile(
+    r"^\s*inputs\.correlation_id != ''\s*&&\s*format\('([^']*)',\s*"
+    r"inputs\.correlation_id\)\s*\|\|\s*''\s*$"
+)
+_RUNNER_EXPRESSION = "inputs.runner || vars.BACKTEST_RUNNER || 'ubuntu-latest'"
+
+
+def _render_run_name(run_name: str, *, correlation_id: str, runner: str) -> str:
+    """The title GitHub gives a run: ``run-name`` with its expressions evaluated.
+
+    Understands only the two expressions ``backtest-job.yml`` uses; any other
+    ``${{ }}`` fails loudly, so a changed run-name cannot slip past the
+    dispatcher contract unrendered.
+    """
+
+    def evaluate(match: re.Match[str]) -> str:
+        expression = match.group(1)
+        correlation = _CORRELATION_FORMAT.match(expression)
+        if correlation is not None:
+            # ``inputs.correlation_id != '' && format(...) || ''``
+            if not correlation_id:
+                return ""
+            return correlation.group(1).replace("{0}", correlation_id)
+        if expression.strip() == _RUNNER_EXPRESSION:
+            return runner
+        raise AssertionError(
+            f"run-name expression {expression.strip()!r} is not one this contract "
+            "test knows how to render; extend _render_run_name together with "
+            "scripts/dispatch_backtest_job.py::_wait_for_run"
+        )
+
+    return _RUN_NAME_EXPRESSION.sub(evaluate, run_name)
+
+
+def test_dispatcher_finds_the_run_title_the_workflow_produces(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    """The run title is derived from ``backtest-job.yml``, not a second literal.
+
+    ``scripts/dispatch_backtest_job.py::RUN_NAME_PREFIX`` and the workflow's
+    ``run-name`` are two spellings of one contract. Rendering the real
+    ``run-name`` and feeding it to the real ``_wait_for_run`` fails here when
+    either side is renamed, instead of as a 180 s "run did not appear" timeout
+    in a live dispatch.
+    """
+    from scripts import dispatch_backtest_job as dj
+
+    run_name = str(_workflow("backtest-job.yml")["run-name"])
+    correlation_id = "abc123def456"
+    title = _render_run_name(run_name, correlation_id=correlation_id, runner="ubuntu-latest")
+
+    assert title.startswith(f"{dj.RUN_NAME_PREFIX} [{correlation_id}]"), (
+        f"run-name renders {title!r}; the dispatcher matches "
+        f"{dj.RUN_NAME_PREFIX!r} + ' [<correlation id>]'"
+    )
+    assert "ubuntu-latest" in title, "the resolved runner label belongs in the title"
+    # A dispatch without an id must not fake the bracketed field.
+    assert not _render_run_name(
+        run_name, correlation_id="", runner="ubuntu-latest"
+    ).startswith(f"{dj.RUN_NAME_PREFIX} [")
+
+    monkeypatch.setattr(dj, "_run_titles", lambda ref, repo: {7: "other [zzz] on x", 42: title})
+    monkeypatch.setattr(dj, "_sleep", lambda seconds: None)
+    assert dj._wait_for_run(correlation_id, "main", "", polls=1, interval=0.0) == 42
 
 
 def test_ci_cancels_only_superseded_pr_runs() -> None:
