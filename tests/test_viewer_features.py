@@ -3980,16 +3980,15 @@ def test_backtest_run_normalizes_mixed_case_engine(viewer_client, monkeypatch, t
     fail engine lookup in the queued child."""
     import viewer.main as viewer_app_module
 
-    strategies_dir = tmp_path / "strategies"
-    strategies_dir.mkdir(parents=True, exist_ok=True)
-    (strategies_dir / "demo_strategy.py").write_text(
-        "class DemoStrategy:\n    pass\n", encoding="utf-8"
-    )
-    monkeypatch.setattr(viewer.http_helpers, "STRATEGIES_DIR", strategies_dir)
-    monkeypatch.setattr(viewer.core, "STRATEGIES_DIR", viewer.http_helpers.STRATEGIES_DIR)
+    strat_dir = tmp_path / "strats"
+    strat_dir.mkdir(parents=True, exist_ok=True)
+    demo_py = strat_dir / "demo_strategy.py"
+    demo_py.write_text("class DemoStrategy:\n    pass\n", encoding="utf-8")
+    monkeypatch.setattr(viewer.http_helpers, "STRATEGIES_DIR", strat_dir)
+    monkeypatch.setattr(viewer.core, "STRATEGIES_DIR", strat_dir)
     monkeypatch.setattr(viewer.http_helpers, "_dolthub_pull", lambda: None)
     monkeypatch.setattr(
-        viewer.http_helpers, "_ensure_backtest_data_availability", lambda **kwargs: []
+        viewer.http_helpers, "_ensure_backtest_data_availability", lambda **_kw: []
     )
 
     captured_cmd: list[str] = []

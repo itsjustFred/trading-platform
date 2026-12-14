@@ -1101,7 +1101,7 @@ def test_in_process_out_of_scope_engine_stamps_not_modeled_slippage(
     monkeypatch.setattr(bg, "merge_canonical_stats", lambda result: None)
 
     class FakeEngine:
-        default_signal_exit_fill = "next_open"
+        default_signal_exit_fill: str = "next_open"
 
         def validate_config(self, config):
             return []

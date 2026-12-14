@@ -1357,9 +1357,7 @@ def test_matrix_cell_fails_on_store_fault_not_pin_race(
 
     class FakeEngine:
         name = "native"
-        # #318: the fill default is adapter-declared; the double models the
-        # native engine, which declares ``next_open``.
-        default_signal_exit_fill = "next_open"
+        default_signal_exit_fill: str = "next_open"
 
         def __init__(self):
             self.calls = 0
