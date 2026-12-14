@@ -134,7 +134,13 @@ def build_backtest_config(
     rules = coerce_rule_set(request.rules)
     check_engine_applies_rules(engine, rules, engine_label=engine_label)
     if request.signal_exit_fill is None:
-        declared = getattr(engine, "default_signal_exit_fill", None)
+        # Resolve the declaration from the concrete adapter's OWN class
+        # body, not ``getattr``: attribute lookup would also see a value a
+        # subclass inherits from its parent adapter (a ``NativeAdapter``
+        # subclass silently picking up ``next_open`` for fills it never
+        # simulated). Each adapter must state its own fill semantics —
+        # inheriting the declaration is refused like declaring none.
+        declared = type(engine).__dict__.get("default_signal_exit_fill")
         if declared is None:
             # #318/pre-mortem: the per-engine resolver is gone; a fill
             # default is an adapter-declared property now. Refusing a

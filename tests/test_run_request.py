@@ -113,10 +113,42 @@ def test_signal_exit_fill_default_is_native_only():
     class _NonNativeEngine:
         name = "mt5"
 
+    request = _minimal_request()
+    engine = _NonNativeEngine()
     with pytest.raises(ValueError, match="signal_exit_fill"):
-        build_backtest_config(
-            _minimal_request(), engine=_NonNativeEngine()  # type: ignore[arg-type]
-        )
+        build_backtest_config(request, engine=engine)  # type: ignore[arg-type]
+
+
+def test_native_adapter_subclass_must_redeclare_signal_exit_fill():
+    """#318 pre-mortem: the fill default resolves from the adapter's own
+    class body. A ``NativeAdapter`` subclass that never re-declares must be
+    refused rather than silently inherit ``next_open`` for fills it never
+    simulated — the declaration exists so each adapter states its own fill
+    semantics."""
+    from runner.engines.native_adapter import NativeAdapter
+
+    class _SilentSubclass(NativeAdapter):
+        pass
+
+    request = _minimal_request()
+    engine = _SilentSubclass()
+    with pytest.raises(ValueError, match="signal_exit_fill"):
+        build_backtest_config(request, engine=engine)
+
+
+def test_native_adapter_subclass_redeclared_fill_wins():
+    """A ``NativeAdapter`` subclass that DOES re-declare gets its own fill
+    convention resolved — the class-body lookup must not refuse a declared
+    subclass."""
+    from runner.engines.native_adapter import NativeAdapter
+
+    class _CloseFillSubclass(NativeAdapter):
+        default_signal_exit_fill = "close"
+
+    config = build_backtest_config(
+        _minimal_request(), engine=_CloseFillSubclass()
+    )
+    assert config.signal_exit_fill == "close"
 
 
 def test_optimizer_base_runtime_maps_onto_request():

@@ -309,9 +309,9 @@ class BacktestConfig(BaseModel):
     @classmethod
     def _validate_signal_exit_fill(cls, v: str) -> str:
         # D4: the fill convention switch is load-bearing — a typo ("clos",
-        # "OPEN ") silently fell through to
-        # close-fill everywhere (every reader tests `== "open"`). Normalize
-        # case/whitespace so "Close"/"OPEN" keep working, reject the rest.
+        # "OPEN ") silently fell through to close-fill. Normalize
+        # case/whitespace so "Close" and "next_open" keep working; reject
+        # the rest.
         # Issue #153: the lookahead-prone "open" mode is removed; the shared
         # gate raises a migration message for it.
         return contract.normalize_signal_exit_fill(v)
@@ -412,7 +412,10 @@ class EngineAdapter(ABC):
     #: ``signal_exit_fill=None`` runs (#318 pre-mortem). ``None`` declares no
     #: default: ``build_backtest_config`` then refuses such a request instead
     #: of silently inheriting the native engine's ``next_open`` — a new
-    #: adapter must state its own fill semantics, not inherit them.
+    #: adapter must state its own fill semantics, not inherit them. The
+    #: declaration is read from the concrete class's own ``__dict__``, so a
+    #: subclass that does not re-declare is refused even when its parent
+    #: declares a value.
     default_signal_exit_fill: str | None = None
 
     @property

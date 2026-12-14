@@ -245,6 +245,9 @@ def test_cmd_run_forwards_slippage_flags_into_params(monkeypatch, tmp_path: Path
 
     class _CaptureEngine(_DummyEngine):
         name = "native"
+        # #318: the fill default resolves from the concrete class's own
+        # ``__dict__`` — a subclass must re-declare, not inherit.
+        default_signal_exit_fill = "next_open"
 
         def validate_config(self, config):
             captured["parameters"] = dict(config.parameters)
@@ -537,6 +540,10 @@ def test_cmd_run_normalizes_timeframe_alias(monkeypatch, tmp_path: Path):
     captured: dict[str, object] = {}
 
     class _CaptureEngine(_DummyEngine):
+        # #318: re-declared — the fill default resolves from the concrete
+        # class's own ``__dict__``, never by inheritance.
+        default_signal_exit_fill = "next_open"
+
         def validate_config(self, config):
             captured["timeframe"] = config.timeframe
             return []
@@ -816,6 +823,24 @@ def _cmd_run_args(output_path: Path, *, engine: str, signal_exit_fill: str = "")
 
 class _NativeDummyEngine(_DummyEngine):
     name = "native"
+    # #318: re-declared — the fill default resolves from the concrete
+    # class's own ``__dict__``, never by inheritance.
+    default_signal_exit_fill = "next_open"
+
+
+def test_cmd_run_native_defaults_signal_exit_fill_next_open(monkeypatch, tmp_path: Path):
+    """Artifact-level pin (#318 pre-mortem): a CLI run with no
+    ``--signal-exit-fill`` persists the native engine's declared default on
+    ``meta.signal_exit_fill`` — the builder-level tests alone would not
+    catch a dropped persisted key."""
+    output_path = tmp_path / "native-default.trades.json"
+    monkeypatch.setattr(runner_cli, "get_engine", lambda _: _NativeDummyEngine())
+    monkeypatch.setattr(runner_cli, "ensure_backtest_data", lambda **_kwargs: [])
+
+    runner_cli.cmd_run(_cmd_run_args(output_path, engine="native"))
+
+    payload = json.loads(output_path.read_text(encoding="utf-8"))
+    assert payload["meta"]["signal_exit_fill"] == "next_open"
 
 
 def test_cmd_run_survives_sqlite_persist_failure(monkeypatch, tmp_path: Path, caplog):
