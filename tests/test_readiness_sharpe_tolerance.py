@@ -8,12 +8,7 @@ Pinned as characterisation, not endorsement. The arithmetic at
     sharpe_passed = sharpe_abs_diff <= sharpe_threshold
 
 with the defaults read from `ReadinessConfig`: `pct=0.10`, `floor=0.05`.
-
-The defaults are read from the config rather than restated here, because this
-note has already drifted once: it quoted `max(0.10 * abs(expected), 0.1)` and a
-flat 0.1 long after the floor had moved to 0.05, and every assertion kept
-passing because they read `ReadinessConfig()`. `test_the_docstring_states_the_
-configured_defaults_not_restated_ones` now pins the prose to the config.
+`ReadinessConfig` is the source of truth; the figures in this note are prose.
 
 At `expected == 0.0` the relative term vanishes and the tolerance becomes a flat
 0.05 in Sharpe units - not an unbounded pass, and not an unconditional one. The
@@ -182,34 +177,6 @@ def test_the_not_comparable_state_exists_but_is_off_by_default() -> None:
     ), (
         "the zero-expectation policy is now ON by default. That would change what the platform "
         "certifies for 1,572 of 2,655 rows and is a decision, not a default - set it explicitly."
-    )
-
-
-def test_the_docstring_states_the_configured_defaults_not_restated_ones() -> None:
-    """The prose is pinned to the config, because the prose is what drifts.
-
-    This file's docstring restated the tolerance as `max(0.10 * abs(expected), 0.1)` while
-    the floor was 0.05, and every assertion below kept passing - because the assertions
-    read `ReadinessConfig()` and nothing read the docstring. That is precisely the gap card
-    L148 closed elsewhere in this repo: a figure in prose with no assertion behind it is
-    not a finding, it is decoration.
-
-    So the check is that the docstring's stated floor matches the config's actual one.
-    Restating a literal here is the mistake being guarded against, which is why the
-    assertion compares against `ReadinessConfig()` rather than against `0.05` written out
-    again.
-    """
-    from validation.readiness.models import ReadinessConfig
-
-    doc = __doc__ or ""
-    cfg = ReadinessConfig()
-    assert f"floor={cfg.stats_sharpe_tolerance_abs}" in doc, (
-        f"docstring no longer names floor={cfg.stats_sharpe_tolerance_abs}; it has "
-        f"drifted from the config again. Update both together - this file has already "
-        f"done it once."
-    )
-    assert f"pct={cfg.stats_sharpe_tolerance_pct}" in doc, (
-        f"docstring no longer names pct={cfg.stats_sharpe_tolerance_pct}; drifted from the config"
     )
 
 

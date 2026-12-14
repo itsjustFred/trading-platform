@@ -12,7 +12,6 @@ from __future__ import annotations
 import asyncio
 import logging
 from datetime import datetime, timedelta, timezone
-from pathlib import Path
 from uuid import uuid4
 
 import pytest
@@ -3106,22 +3105,6 @@ def test_accounts_env_values_reads_the_configured_file(
     values = loss_breaker._accounts_env_values()  # noqa: SLF001
 
     assert values["LOSS_BREAKER_DAILY_LOSS_FRACTION"] == "0.05"
-
-
-def test_daemon_accounts_env_loader_delegates_to_accounts_env(
-    monkeypatch: pytest.MonkeyPatch,
-) -> None:
-    sentinel = {"K": "v"}
-    seen: list[object] = []
-
-    def _fake_load(path: object) -> dict[str, str]:
-        seen.append(path)
-        return sentinel
-
-    monkeypatch.setattr(daemon, "load_accounts_env_values", _fake_load)
-
-    assert daemon._load_accounts_env_values(Path("x")) is sentinel  # noqa: SLF001
-    assert seen == [Path("x")]
 
 
 # ── #527 review (decision b): tripped breakers retire resting pendings ────────

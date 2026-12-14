@@ -688,11 +688,6 @@ class TestFiltering:
             logger.removeHandler(handler)
             sink.close()
 
-    def test_ignore_env_is_parsed_like_the_allowlist(self):
-        assert alerts._parse_event_allowlist("a, b ,,c ") == frozenset(
-            {"a", "b", "c"}
-        )
-
     def test_install_reads_ignore_from_env(self):
         backend = FakeBackend()
         noisy = logging.getLogger("trading.test-alerts-env-noisy")

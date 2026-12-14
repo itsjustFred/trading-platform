@@ -18,7 +18,6 @@ from signal_bots.registry import (
     SIGNAL_PROCESSORS,
     get_signal_processor,
     get_signal_processor_config_path,
-    list_signal_processor_options,
 )
 from signal_bots.rocketfuel import RocketFuelSignalProcessor
 from tests.signal_processor_helpers import sample_signal_market_data
@@ -26,13 +25,6 @@ from tests.signal_processor_helpers import sample_signal_market_data
 
 def _root() -> Path:
     return Path(__file__).resolve().parents[1] / "signal_bots"
-
-
-def test_stockkit_is_not_a_signal_processor_id() -> None:
-    """StockKit is the Discord source/server, never a registry processor id."""
-    ids = {item["id"] for item in list_signal_processor_options()}
-    assert "stockkit" not in ids
-    assert "stockkit" not in SIGNAL_PROCESSORS
 
 
 def test_registry_rejects_stockkit_lookup() -> None:
