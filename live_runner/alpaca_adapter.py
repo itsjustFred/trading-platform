@@ -7637,21 +7637,34 @@ class AlpacaLiveAdapter(BaseLiveAdapter):
     def _best_stop(orders: list[Any], symbol: str) -> tuple[float | None, str | None]:
         """The stop to restore if a close is refused: ``(price, side)``.
 
-        ``side`` is the stop order's own side (``"sell"`` protects a long), or
-        ``None`` when it cannot be read. It names the position the stop was
-        cut from even when that position cannot be read afterwards (#692).
+        ``price`` is the first usable stop price in the book, protective or
+        not (the long-standing ``_best_stop_price`` choice).
 
-        Taken from the protection about to be cancelled, so the position is
-        restored to the stop the strategy chose rather than one invented from a
-        stale quote. A nested stop leg is checked too, because a bracket's stop
-        is sometimes only visible there. The book is already scoped to *symbol*
-        by the caller, and a held leg placed on it through its parent carries no
-        symbol of its own - so an empty top-level symbol is this symbol's order,
-        not another symbol's. The comparison runs on ``crypto_pair_key``: the
-        book spells a crypto order ``BTC/USD`` while *symbol* is the pair key
-        ``BTCUSD``, and a raw-name compare would skip the very stop this reads.
+        ``side`` is the side of the position the book's stops protect (a sell
+        stop protects a long), for when that position cannot be read (#692).
+        It is only a gate on a carried level - the restore itself is sided from
+        the live position - so it is reported only when it is unambiguous:
+        every usable stop in the book agrees on one side, and none of them is
+        an entry parent's own trigger (a stop-entry bracket/OTO, which opens
+        exposure on the other side). Anything else is ``None``, and the level
+        stays unsided, loud and never placed.
+
+        A nested ``stop_loss`` on an entry bracket/OTO parent reduces the
+        parent's fill, so its side is the opposite of the parent's. On any
+        other parent (an exit OCO) it is the parent's side.
+
+        A nested stop leg is checked too, because a bracket's stop is sometimes
+        only visible there. The book is already scoped to *symbol* by the
+        caller, and a held leg placed on it through its parent carries no
+        symbol of its own - so an empty top-level symbol is this symbol's
+        order, not another symbol's. The comparison runs on
+        ``crypto_pair_key``: the book spells a crypto order ``BTC/USD`` while
+        *symbol* is the pair key ``BTCUSD``, and a raw-name compare would skip
+        the very stop this reads.
         """
         wanted_key = crypto_pair_key(symbol)
+        first_price: float | None = None
+        sides: set[str | None] = set()
         for order in orders:
             if not _book_symbol_matches(_order_symbol(order), wanted_key):
                 continue
@@ -7659,21 +7672,28 @@ class AlpacaLiveAdapter(BaseLiveAdapter):
                 candidate_symbol = _order_symbol(candidate)
                 if not _book_symbol_matches(candidate_symbol, wanted_key):
                     continue
+                is_entry_parent = (
+                    candidate is order
+                    and _order_class_text(order) in _ENTRY_ORDER_CLASSES
+                )
                 price = _usable_stop_price(candidate)
                 if price is not None and price > 0:
-                    return price, _stop_side_text(candidate)
+                    if first_price is None:
+                        first_price = price
+                    # An entry parent's own stop is a trigger, not protection.
+                    sides.add(None if is_entry_parent else _stop_side_text(candidate))
+                    continue
                 nested = _order_attr(candidate, "stop_loss", None)
                 nested_price = _usable_stop_price(nested)
                 if nested_price is not None and nested_price > 0:
-                    # A bracket parent's ``stop_loss`` reduces the parent's
-                    # position: its side is the opposite of the parent's.
+                    if first_price is None:
+                        first_price = nested_price
                     parent_side = _stop_side_text(candidate)
-                    return nested_price, (
-                        {"buy": "sell", "sell": "buy"}.get(parent_side)
-                        if parent_side
-                        else None
-                    )
-        return None, None
+                    if parent_side is not None and is_entry_parent:
+                        parent_side = {"buy": "sell", "sell": "buy"}[parent_side]
+                    sides.add(parent_side)
+        side = next(iter(sides)) if len(sides) == 1 else None
+        return first_price, side
 
     def _load_stop_order_types(self) -> tuple[Any, Any, Any]:
         try:
