@@ -1013,5 +1013,5 @@ class TestAssertSlippageSupported:
     def test_none_declaration_is_allowed_everywhere(self):
         from runner.slippage import assert_slippage_supported
 
-        assert_slippage_supported("pynecore", {"slippage": "none"})
-        assert_slippage_supported("lean", None)
+        assert_slippage_supported("unknown_engine", {"slippage": "none"})
+        assert_slippage_supported("other_engine", None)
