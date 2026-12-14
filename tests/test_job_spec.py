@@ -1365,6 +1365,55 @@ def test_run_job_writes_artifacts_atomically(store, tmp_path, monkeypatch):
         assert path.is_file(), path
 
 
+def test_run_job_crash_mid_write_keeps_previous_generation(
+    store, tmp_path, monkeypatch
+):
+    """#671 item 3: a run killed while writing its outputs must never leave
+    a complete set of file names over an older generation's outputs — the
+    directory is staged and swapped in as a whole."""
+    data_root, sha = store
+    first = run_job(_spec(sha), tmp_path / "out", data_dir=data_root)
+    before = {
+        p.name: p.read_bytes() for p in first.directory.iterdir()
+    }
+    assert set(before) == {"trades.parquet", "stats.json", "result.json", "job.json"}
+
+    real_text = rjob.write_text_atomically
+
+    def _crash_on_job_json(path, text):
+        if Path(path).name == "job.json":
+            raise RuntimeError("killed mid-write")
+        return real_text(path, text)
+
+    monkeypatch.setattr(rjob, "write_text_atomically", _crash_on_job_json)
+    with pytest.raises(RuntimeError, match="killed mid-write"):
+        run_job(_spec(sha), tmp_path / "out", data_dir=data_root)
+
+    assert {p.name: p.read_bytes() for p in first.directory.iterdir()} == before
+    assert sorted(p.name for p in (tmp_path / "out").iterdir()) == [
+        first.directory.name
+    ]
+
+
+def test_run_job_rerun_replaces_directory_wholesale(store, tmp_path):
+    """A second run into the same job directory replaces the old generation
+    as a whole: no stray file from the earlier run survives."""
+    data_root, sha = store
+    first = run_job(_spec(sha), tmp_path / "out", data_dir=data_root)
+    (first.directory / "stray.txt").write_text("old generation", encoding="utf-8")
+
+    second = run_job(_spec(sha), tmp_path / "out", data_dir=data_root)
+
+    assert second.directory == first.directory
+    assert sorted(p.name for p in second.directory.iterdir()) == [
+        "job.json",
+        "result.json",
+        "stats.json",
+        "trades.parquet",
+    ]
+    assert second.trades_path.is_file()
+
+
 def test_run_job_records_strategy_sha256(store, tmp_path):
     """The artifact pins the strategy file's content hash next to its path,
     so a modified strategy cannot pass as the same run."""
