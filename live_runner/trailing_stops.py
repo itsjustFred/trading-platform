@@ -1096,7 +1096,7 @@ class LiveTrailingStopManager:
             message,
             extra={"data": {**context, "error": repr(exc)}},
         )
-        with contextlib.suppress(Exception):
+        with contextlib.suppress(Exception):  # except-kind: loop-survival - telemetry
             capture_exception(
                 exc,
                 service_name="live-runner",
@@ -1107,7 +1107,7 @@ class LiveTrailingStopManager:
     def _surface_message(message: str, context: Mapping[str, Any]) -> None:
         """Report a state an operator has to act on: an ERROR (which Sentry captures)."""
         logger.error(message, extra={"data": dict(context)})
-        with contextlib.suppress(Exception):
+        with contextlib.suppress(Exception):  # except-kind: loop-survival - telemetry
             capture_message(
                 message,
                 service_name="live-runner",

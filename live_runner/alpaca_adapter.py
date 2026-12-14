@@ -462,6 +462,12 @@ def _order_side(order: Any) -> str:
     return _enum_text(_order_attr(order, "side", ""))
 
 
+def _stop_side_text(order: Any) -> str | None:
+    """``"buy"``/``"sell"`` from an order's side, or ``None`` when unreadable."""
+    side = _order_side(order).strip().lower()
+    return side if side in ("buy", "sell") else None
+
+
 def _order_lookup_symbols(symbol: str) -> set[str]:
     """Every spelling *symbol* can carry in an order listing or held-leg scan.
 
@@ -7624,19 +7630,41 @@ class AlpacaLiveAdapter(BaseLiveAdapter):
 
     @staticmethod
     def _best_stop_price(orders: list[Any], symbol: str) -> float | None:
-        """The stop price to restore if a close is refused.
+        """The stop price to restore if a close is refused; see ``_best_stop``."""
+        return AlpacaLiveAdapter._best_stop(orders, symbol)[0]
 
-        Taken from the protection about to be cancelled, so the position is
-        restored to the stop the strategy chose rather than one invented from a
-        stale quote. A nested stop leg is checked too, because a bracket's stop
-        is sometimes only visible there. The book is already scoped to *symbol*
-        by the caller, and a held leg placed on it through its parent carries no
-        symbol of its own - so an empty top-level symbol is this symbol's order,
-        not another symbol's. The comparison runs on ``crypto_pair_key``: the
-        book spells a crypto order ``BTC/USD`` while *symbol* is the pair key
-        ``BTCUSD``, and a raw-name compare would skip the very stop this reads.
+    @staticmethod
+    def _best_stop(orders: list[Any], symbol: str) -> tuple[float | None, str | None]:
+        """The stop to restore if a close is refused: ``(price, side)``.
+
+        ``price`` is the first usable stop price in the book, protective or
+        not (the long-standing ``_best_stop_price`` choice).
+
+        ``side`` is the side of the position the book's stops protect (a sell
+        stop protects a long), for when that position cannot be read (#692).
+        It is only a gate on a carried level - the restore itself is sided from
+        the live position - so it is reported only when it is unambiguous:
+        every usable stop in the book agrees on one side, and none of them is
+        an entry parent's own trigger (a stop-entry bracket/OTO, which opens
+        exposure on the other side). Anything else is ``None``, and the level
+        stays unsided, loud and never placed.
+
+        A nested ``stop_loss`` on an entry bracket/OTO parent reduces the
+        parent's fill, so its side is the opposite of the parent's. On any
+        other parent (an exit OCO) it is the parent's side.
+
+        A nested stop leg is checked too, because a bracket's stop is sometimes
+        only visible there. The book is already scoped to *symbol* by the
+        caller, and a held leg placed on it through its parent carries no
+        symbol of its own - so an empty top-level symbol is this symbol's
+        order, not another symbol's. The comparison runs on
+        ``crypto_pair_key``: the book spells a crypto order ``BTC/USD`` while
+        *symbol* is the pair key ``BTCUSD``, and a raw-name compare would skip
+        the very stop this reads.
         """
         wanted_key = crypto_pair_key(symbol)
+        first_price: float | None = None
+        sides: set[str | None] = set()
         for order in orders:
             if not _book_symbol_matches(_order_symbol(order), wanted_key):
                 continue
@@ -7644,14 +7672,28 @@ class AlpacaLiveAdapter(BaseLiveAdapter):
                 candidate_symbol = _order_symbol(candidate)
                 if not _book_symbol_matches(candidate_symbol, wanted_key):
                     continue
+                is_entry_parent = (
+                    candidate is order
+                    and _order_class_text(order) in _ENTRY_ORDER_CLASSES
+                )
                 price = _usable_stop_price(candidate)
                 if price is not None and price > 0:
-                    return price
+                    if first_price is None:
+                        first_price = price
+                    # An entry parent's own stop is a trigger, not protection.
+                    sides.add(None if is_entry_parent else _stop_side_text(candidate))
+                    continue
                 nested = _order_attr(candidate, "stop_loss", None)
                 nested_price = _usable_stop_price(nested)
                 if nested_price is not None and nested_price > 0:
-                    return nested_price
-        return None
+                    if first_price is None:
+                        first_price = nested_price
+                    parent_side = _stop_side_text(candidate)
+                    if parent_side is not None and is_entry_parent:
+                        parent_side = {"buy": "sell", "sell": "buy"}[parent_side]
+                    sides.add(parent_side)
+        side = next(iter(sides)) if len(sides) == 1 else None
+        return first_price, side
 
     def _load_stop_order_types(self) -> tuple[Any, Any, Any]:
         try:
@@ -7883,6 +7925,7 @@ class AlpacaLiveAdapter(BaseLiveAdapter):
         reason: str,
         *,
         cancelled: Collection[str],
+        stop_side: str | None = None,
     ) -> str:
         """Report why a flatten stopped, restoring the stop if one was removed.
 
@@ -7899,8 +7942,11 @@ class AlpacaLiveAdapter(BaseLiveAdapter):
 
         The entry is stored durably (#686) with the side of the position the
         stop was cut from. It is dropped when the position is now on the other
-        side, and a level stored without a side (the position was unreadable)
-        is never placed - it is reported ``NO-STOP-RESTORED`` with a CRITICAL.
+        side, and a level stored without a side is never placed - it is
+        reported ``NO-STOP-RESTORED`` with a CRITICAL. ``stop_side`` is the
+        side of the stop this flatten cancelled: when the position cannot be
+        read, it still says which position the level protected, so the entry
+        is stored sided (#692). Only a level with neither is stored unsided.
         """
         await self._load_pending_stop_restores()
         key = _flatten_marker_key(symbol)
@@ -7925,6 +7971,10 @@ class AlpacaLiveAdapter(BaseLiveAdapter):
                 live_side = carried.stop_side
             if live_side is None:
                 live_side = (await self._live_position(symbol)).stop_side
+            if live_side is None and stop_price is not None:
+                # The position is unreadable, but the stop this flatten
+                # cancelled names the side it protected (#692).
+                live_side = stop_side
             restore = _PendingStopRestore(stop_price, settling, live_side)
         self._pending_stop_restores[key] = restore
         await self._persist_pending_stop_restores(put=(key,))
@@ -8137,10 +8187,11 @@ class AlpacaLiveAdapter(BaseLiveAdapter):
 
     async def _disarm_symbol_orders(
         self, client: Any, symbol: str
-    ) -> tuple[str | None, float | None, frozenset[str]]:
+    ) -> tuple[str | None, float | None, frozenset[str], str | None]:
         """Cancel this symbol's working orders, confirm the book is clear.
 
-        Returns ``(problem, stop_price, cancelled)``. ``problem`` is
+        Returns ``(problem, stop_price, cancelled, stop_side)``; ``stop_side``
+        is the side of the stop ``stop_price`` was read from (#692). ``problem`` is
         ``None`` when nothing rests on the symbol afterwards and a short
         reason when it does; ``stop_price`` is the best stop the cancelled
         book had, so the caller can restore it if its close fails; and
@@ -8162,7 +8213,7 @@ class AlpacaLiveAdapter(BaseLiveAdapter):
         its way out is exactly the case this sweep has to survive.
         """
         on_symbol = await self._working_book_on_symbol(client, symbol)
-        stop_price = self._best_stop_price(on_symbol, symbol)
+        stop_price, stop_side = self._best_stop(on_symbol, symbol)
 
         cancelled: set[str] = set()
         for order in on_symbol:
@@ -8172,6 +8223,7 @@ class AlpacaLiveAdapter(BaseLiveAdapter):
                     f"unreadable-order:{_order_attr(order, 'id', None)!r}",
                     stop_price,
                     frozenset(cancelled),
+                    stop_side,
                 )
             try:
                 await self._cancel_one(client, order_id)
@@ -8187,6 +8239,7 @@ class AlpacaLiveAdapter(BaseLiveAdapter):
                     f"cancel:{order_id}:{exc}",
                     stop_price,
                     frozenset(cancelled),
+                    stop_side,
                 )
             cancelled.add(order_id)
 
@@ -8203,7 +8256,7 @@ class AlpacaLiveAdapter(BaseLiveAdapter):
                 lambda orders: bool(orders),
             )
         except Exception as exc:  # except-kind: money-decision
-            return f"verify:{exc}", stop_price, frozenset(cancelled)
+            return f"verify:{exc}", stop_price, frozenset(cancelled), stop_side
         still_working = [
             _control_order_id(_order_attr(order, "id"))
             for order in remaining_orders
@@ -8214,8 +8267,9 @@ class AlpacaLiveAdapter(BaseLiveAdapter):
                 + ",".join(str(order_id) for order_id in still_working),
                 stop_price,
                 frozenset(cancelled),
+                stop_side,
             )
-        return None, stop_price, frozenset(cancelled)
+        return None, stop_price, frozenset(cancelled), stop_side
 
     async def _flatten_symbol_locked(
         self,
@@ -8235,7 +8289,7 @@ class AlpacaLiveAdapter(BaseLiveAdapter):
         the order cancel alone, and ``close_position`` on a flat symbol would
         only report a failure that can never resolve.
         """
-        problem, stop_price, cancelled = await self._disarm_symbol_orders(
+        problem, stop_price, cancelled, stop_side = await self._disarm_symbol_orders(
             client, symbol
         )
         if problem is not None:
@@ -8245,6 +8299,7 @@ class AlpacaLiveAdapter(BaseLiveAdapter):
                 stop_price,
                 problem,
                 cancelled=cancelled,
+                stop_side=stop_side,
             )
 
         # ``skip_close`` is the flat-symbol half of ``flatten_symbols``: the
@@ -8280,6 +8335,7 @@ class AlpacaLiveAdapter(BaseLiveAdapter):
                 stop_price,
                 f"close:{exc}",
                 cancelled=cancelled,
+                stop_side=stop_side,
             )
         self._remember_flatten_order(close_order, symbol=symbol)
         # The close was accepted: the position is on its way out, and a stop

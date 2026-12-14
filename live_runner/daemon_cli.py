@@ -83,9 +83,9 @@ def _leave_now(exit_code: int) -> NoReturn:
         for handler in getattr(logger, "handlers", []):
             # BaseException, not Exception: a KeyboardInterrupt landing inside ``flush()`` must
             # not skip the ``os._exit`` this function exists to reach.
-            with contextlib.suppress(BaseException):
+            with contextlib.suppress(BaseException):  # except-kind: loop-survival - exit path
                 handler.flush()
-    with contextlib.suppress(BaseException):
+    with contextlib.suppress(BaseException):  # except-kind: loop-survival - exit path
         # ``os._exit`` runs no ``atexit`` hook, so the Sentry client's own flush never happens:
         # give the queued CRITICAL event its last chance to leave. Imported here because this
         # module stays free of heavy imports until a start is certain, and the flush is a no-op
