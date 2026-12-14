@@ -142,7 +142,7 @@ def _connectivity_event_loop(enabled: bool) -> Iterator[asyncio.AbstractEventLoo
                 "Releasing Twisted reactor threads failed; the process may hang at exit",
                 exc_info=True,
             )
-        with contextlib.suppress(Exception):
+        with contextlib.suppress(Exception):  # except-kind: loop-survival - teardown
             loop.run_until_complete(loop.shutdown_asyncgens())
         loop.close()
 
@@ -169,7 +169,7 @@ def _run_broker_connectivity_check(
             connected = True
             return fetched_balance, fetched_equity, len(positions)
         finally:
-            with contextlib.suppress(Exception):
+            with contextlib.suppress(Exception):  # except-kind: loop-survival - teardown
                 await adapter.disconnect()
 
     try:

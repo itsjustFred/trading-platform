@@ -47,7 +47,7 @@ import hashlib
 import json
 import math
 import os
-from collections.abc import Awaitable, Callable, Iterable, Mapping
+from collections.abc import Awaitable, Callable, Iterable, Mapping, Sequence
 from dataclasses import dataclass, field
 from datetime import datetime, timedelta, timezone
 from pathlib import Path
@@ -1171,6 +1171,27 @@ async def _audit_entries_halt(
     )
 
 
+@dataclass(frozen=True, slots=True)
+class _LotClaimPass:
+    """What ``_resolve_lot_claims`` hands back to ``_position_findings``.
+
+    A return value rather than a context the helper mutates: the caller owns
+    the finding order and the later cross-claim / orphan stages read ``claims``
+    and ``unverified_lots`` from here. The lists and dict are the helper's own
+    fresh objects, handed over (``frozen`` only blocks rebinding); the caller
+    reads them and must not mutate them. The one input the helper does mutate
+    on purpose is the caller's ``pending`` set. The counters feed only the
+    pass's shape log line.
+    """
+
+    findings: list[ReconciliationFinding]
+    claims: dict[int, list[dict[str, Any]]]
+    unverified_lots: list[dict[str, Any]]
+    resolver_lookups: int
+    claims_via_persisted: int
+    claims_via_resolver: int
+
+
 class BrokerReconciliationManager:
     """Holds consecutive-mismatch streaks and the latest report per account."""
 
@@ -1462,6 +1483,304 @@ class BrokerReconciliationManager:
                 "in flight; the check is unverified"
             ),
             reason="read_in_flight",
+        )
+
+    async def _resolve_lot_claims(
+        self,
+        *,
+        account_id: str,
+        adapter: BaseLiveAdapter,
+        lots: Sequence[Mapping[str, Any]],
+        persisted_by_signal: Mapping[str, set[int]],
+        positions_by_id: Mapping[int, Mapping[str, Any]],
+        open_position_symbols: set[str],
+        pending: set[asyncio.Task[Any]],
+        resolver_deadline: float,
+        tolerance_for: Callable[[str], float],
+    ) -> _LotClaimPass:
+        """Map every open ledger lot to the broker position it claims (#422).
+
+        The resolver/claim half of ``_position_findings``: per lot (in a fixed
+        symbol / deployment / signal order, so the finding list is stable
+        between passes) it takes the persisted ``broker_position_id`` (#577)
+        or, absent one, spends the resolver budget on the adapter's opener
+        resolver, then records the claim and compares the quantities. It owns
+        the resolver budget (the lookup cap, ``resolver_deadline`` and the
+        in-flight ``pending`` reads), the ``unverified_lots`` accounting and the
+        degraded reasons ``resolver_budget_exhausted``, ``resolver_unreadable``
+        and ``resolver_no_match``.
+
+        ``resolver_deadline`` is the SAME absolute loop time the account-type
+        and ledger reads spent from, never a fresh window. The helper appends
+        to its own findings and leaves the caller's untouched, so the caller
+        decides where in the finding order they land; cross-claims and orphans
+        are derived from the returned claims by the caller.
+        """
+        loop_now = asyncio.get_running_loop().time
+        findings: list[ReconciliationFinding] = []
+        claims: dict[int, list[dict[str, Any]]] = {}
+        resolver_lookups = 0
+        claims_via_persisted = 0
+        claims_via_resolver = 0
+        # Lots the pass could not verify - the budget could not reach them,
+        # or the resolver answered ``None`` on a symbol that still shows open
+        # positions - with the signed quantity and the degraded reason the
+        # pass would have compared: their broker positions must not read as
+        # phantom orphans an operator would close.
+        unverified_lots: list[dict[str, Any]] = []
+        ordered_lots = sorted(
+            lots,
+            key=lambda lot: (
+                str(lot.get("symbol") or "").strip().upper(),
+                str(lot.get("deployment_id") or ""),
+                str(lot.get("signal_id") or ""),
+            ),
+        )
+        for lot in ordered_lots:
+            symbol = str(lot.get("symbol") or "").strip().upper()
+            deployment_id = str(lot.get("deployment_id") or "")
+            signal_id = str(lot.get("signal_id") or "")
+            action = str(lot.get("action") or "").strip().lower()
+            # ``None`` on an unparseable or non-finite quantity: a NaN/Inf
+            # residual must fail the comparison below (NaN compares False to
+            # everything) and must stay JSON-safe in the served report, so it
+            # is reported instead of parsed into a float.
+            lot_qty = self._position_row_qty(lot)
+            base_detail: dict[str, Any] = {
+                "account_id": account_id,
+                "deployment_id": deployment_id,
+                "symbol": symbol,
+                "signal_id": signal_id,
+                "lot_qty": lot_qty,
+            }
+            persisted = sorted(persisted_by_signal.get(signal_id, ()))
+            position_id: int | None = None
+            resolved_via = RESOLVED_VIA_PERSISTED
+            if len(persisted) > 1:
+                findings.append(
+                    _finding(
+                        "position_attribution_ambiguous",
+                        **base_detail,
+                        broker_position_ids=persisted,
+                    )
+                )
+                continue
+            if persisted:
+                position_id = persisted[0]
+            else:
+                resolved_via = RESOLVED_VIA_RESOLVER
+                resolver_budget_left = resolver_deadline - loop_now()
+                # Read once: the check, the reported cause and the later
+                # shielded read must all see the same in-flight set.
+                resolver_reads_pending = any(not task.done() for task in pending)
+                if (
+                    resolver_lookups >= MAX_POSITION_RESOLVER_LOOKUPS
+                    or resolver_budget_left <= 0
+                    or resolver_reads_pending
+                ):
+                    findings.append(
+                        _finding(
+                            "position_attribution_unreadable",
+                            **base_detail,
+                            error=(
+                                f"resolver budget exhausted for {symbol} lot "
+                                f"{signal_id}: at most "
+                                f"{MAX_POSITION_RESOLVER_LOOKUPS} opener "
+                                "resolver lookups or "
+                                f"{POSITION_RESOLVER_PHASE_TIMEOUT_SECONDS:g}s "
+                                "per pass; this lot stays unverified"
+                            ),
+                            reason="resolver_budget_exhausted",
+                            budget_cause=_resolver_budget_cause(
+                                seconds_left=resolver_budget_left,
+                                reads_pending=resolver_reads_pending,
+                            ),
+                        )
+                    )
+                    unverified_lots.append(
+                        {
+                            "symbol": symbol,
+                            "expected_signed_qty": _lot_side_sign(lot_qty, action),
+                            "signal_id": signal_id,
+                            "reason": "resolver_budget_exhausted",
+                        }
+                    )
+                    continue
+                resolver_lookups += 1
+                # The resolver answers from the adapter's symbol/volume book
+                # maps, which THIS pass's own ``get_positions`` read just wrote
+                # and which the live path may rewrite concurrently. An answer
+                # naming a position that left this pass's own snapshot is a
+                # missing position, never a match on the newer book.
+                try:
+                    resolved = await _shielded_read(
+                        adapter.resolve_exit_position_target(symbol, signal_id),
+                        min(resolver_budget_left, BROKER_READ_TIMEOUT_SECONDS),
+                        pending,
+                    )
+                except Exception as exc:  # except-kind: money-decision
+                    # A resolver read that failed or timed out degrades the
+                    # lot exactly like a ``None`` on a symbol with open
+                    # positions: it stays unverified and the matching orphan
+                    # names it as a possible owner, never an unqualified
+                    # "missing" plus a phantom orphan an operator would close.
+                    findings.append(
+                        _finding(
+                            "position_attribution_unreadable",
+                            **base_detail,
+                            error=f"{exc!r}",
+                            reason="resolver_unreadable",
+                        )
+                    )
+                    unverified_lots.append(
+                        {
+                            "symbol": symbol,
+                            "expected_signed_qty": _lot_side_sign(lot_qty, action),
+                            "signal_id": signal_id,
+                            "reason": "resolver_unreadable",
+                        }
+                    )
+                    continue
+                resolved_position_id: int | None = None
+                if resolved is not None:
+                    try:
+                        resolved_position_id = int(resolved)
+                    except (TypeError, ValueError):
+                        resolved_position_id = 0
+                if resolved_position_id is None or resolved_position_id <= 0:
+                    if symbol in open_position_symbols:
+                        # The resolver's ``None`` is a refusal, not proof: on a
+                        # symbol that still shows open positions the lot's
+                        # position may simply be one whose opener the
+                        # broker-default order window truncated (a legacy lot
+                        # is exactly the oldest position on the book). Report
+                        # the lot as unverified and let the matching orphan
+                        # name it as a possible owner, like a budget-skipped
+                        # lot - never an unqualified "missing" plus a phantom
+                        # orphan an operator would close.
+                        findings.append(
+                            _finding(
+                                "position_attribution_unreadable",
+                                **base_detail,
+                                broker_position_id=None,
+                                resolved_via=resolved_via,
+                                error=(
+                                    f"opener resolver found no position for "
+                                    f"{symbol} lot {signal_id} while the "
+                                    "symbol still shows open positions; the "
+                                    "lot stays unverified"
+                                ),
+                                reason="resolver_no_match",
+                            )
+                        )
+                        unverified_lots.append(
+                            {
+                                "symbol": symbol,
+                                "expected_signed_qty": _lot_side_sign(
+                                    lot_qty, action
+                                ),
+                                "signal_id": signal_id,
+                                "reason": "resolver_no_match",
+                            }
+                        )
+                    else:
+                        findings.append(
+                            _finding(
+                                "position_lot_missing",
+                                **base_detail,
+                                broker_position_id=None,
+                                resolved_via=resolved_via,
+                            )
+                        )
+                    continue
+                position_id = resolved_position_id
+            position_row = positions_by_id.get(position_id)
+            if position_row is None:
+                findings.append(
+                    _finding(
+                        "position_lot_missing",
+                        **base_detail,
+                        broker_position_id=position_id,
+                        resolved_via=resolved_via,
+                    )
+                )
+                continue
+            position_symbol = (
+                str(position_row.get("symbol") or "").strip().upper()
+            )
+            if position_symbol != symbol:
+                # A lot may only ever claim a position of its own symbol. The
+                # persisted ``broker_position_id`` is the one answer that is
+                # not scoped by symbol (#577 records what the fill's deal
+                # carried), so a recording bug or swapped sibling ids would
+                # otherwise claim another symbol's position whenever the
+                # quantities happen to match - the exact attribution error
+                # this pass exists to surface, and the exit path would pin its
+                # close to the same wrong id.
+                findings.append(
+                    _finding(
+                        "position_lot_missing",
+                        **base_detail,
+                        broker_position_id=position_id,
+                        resolved_via=resolved_via,
+                        reason=(
+                            f"recorded position {position_id} is open on "
+                            f"{position_symbol or 'an unknown symbol'}, not "
+                            f"{symbol}"
+                        ),
+                    )
+                )
+                continue
+            # Same-symbol swap limit: two lots of one deployment whose recorded
+            # ids name each other's positions produce identical symbol and equal
+            # qty, so neither this claim nor the tolerance comparison fires -
+            # the cost rule's documented blind spot (runbook); only the opener
+            # resolver's exclusivity check could prove one.
+            claims.setdefault(position_id, []).append(
+                {
+                    "deployment_id": deployment_id,
+                    "signal_id": signal_id,
+                    "resolved_via": resolved_via,
+                }
+            )
+            if resolved_via == RESOLVED_VIA_PERSISTED:
+                claims_via_persisted += 1
+            else:
+                claims_via_resolver += 1
+            broker_qty = self._position_row_qty(position_row)
+            expected_qty = _lot_side_sign(lot_qty, action)
+            tolerance = tolerance_for(symbol)
+            if (
+                expected_qty is None
+                or broker_qty is None
+                or abs(broker_qty - expected_qty) > tolerance
+            ):
+                findings.append(
+                    _finding(
+                        "position_lot_qty_mismatch",
+                        **base_detail,
+                        broker_position_id=position_id,
+                        broker_qty=broker_qty,
+                        ledger_qty=expected_qty,
+                        qty_tolerance=tolerance,
+                        # How the lot claimed the position, so an operator can
+                        # see whether the match is only the persisted
+                        # ``broker_position_id`` (trusted without an order-list
+                        # cross-check by design, #422 step 5 scope) or a proven
+                        # opener read. A persisted match that is simply wrong
+                        # is not cross-checked: the cost rule keeps the cheap
+                        # answer.
+                        resolved_via=resolved_via,
+                    )
+                )
+
+        return _LotClaimPass(
+            findings=findings,
+            claims=claims,
+            unverified_lots=unverified_lots,
+            resolver_lookups=resolver_lookups,
+            claims_via_persisted=claims_via_persisted,
+            claims_via_resolver=claims_via_resolver,
         )
 
     async def _position_findings(
@@ -1799,7 +2118,6 @@ class BrokerReconciliationManager:
             return _position_qty_tolerance_for(adapter, symbol, config)
 
         findings: list[ReconciliationFinding] = []
-        claims: dict[int, list[dict[str, Any]]] = {}
         # Symbols with at least one open broker position this pass: a
         # resolver ``None`` on one of them is not proof the lot's position is
         # gone (the broker-default order window can miss a months-old
@@ -1858,261 +2176,20 @@ class BrokerReconciliationManager:
         # The SAME deadline the account-type and ledger reads spent from: a
         # second, independent window here would let one account spend twice the
         # bound, and accounts reconcile sequentially.
-        resolver_deadline = phase_deadline
-        resolver_lookups = 0
-        claims_via_persisted = 0
-        claims_via_resolver = 0
-        # Lots the pass could not verify - the budget could not reach them,
-        # or the resolver answered ``None`` on a symbol that still shows open
-        # positions - with the signed quantity and the degraded reason the
-        # pass would have compared: their broker positions must not read as
-        # phantom orphans an operator would close.
-        unverified_lots: list[dict[str, Any]] = []
-        ordered_lots = sorted(
-            lots,
-            key=lambda lot: (
-                str(lot.get("symbol") or "").strip().upper(),
-                str(lot.get("deployment_id") or ""),
-                str(lot.get("signal_id") or ""),
-            ),
+        lot_pass = await self._resolve_lot_claims(
+            account_id=account_id,
+            adapter=adapter,
+            lots=lots,
+            persisted_by_signal=persisted_by_signal,
+            positions_by_id=positions_by_id,
+            open_position_symbols=open_position_symbols,
+            pending=pending,
+            resolver_deadline=phase_deadline,
+            tolerance_for=tolerance_for,
         )
-        for lot in ordered_lots:
-            symbol = str(lot.get("symbol") or "").strip().upper()
-            deployment_id = str(lot.get("deployment_id") or "")
-            signal_id = str(lot.get("signal_id") or "")
-            action = str(lot.get("action") or "").strip().lower()
-            # ``None`` on an unparseable or non-finite quantity: a NaN/Inf
-            # residual must fail the comparison below (NaN compares False to
-            # everything) and must stay JSON-safe in the served report, so it
-            # is reported instead of parsed into a float.
-            lot_qty = self._position_row_qty(lot)
-            base_detail: dict[str, Any] = {
-                "account_id": account_id,
-                "deployment_id": deployment_id,
-                "symbol": symbol,
-                "signal_id": signal_id,
-                "lot_qty": lot_qty,
-            }
-            persisted = sorted(persisted_by_signal.get(signal_id, ()))
-            position_id: int | None = None
-            resolved_via = RESOLVED_VIA_PERSISTED
-            if len(persisted) > 1:
-                findings.append(
-                    _finding(
-                        "position_attribution_ambiguous",
-                        **base_detail,
-                        broker_position_ids=persisted,
-                    )
-                )
-                continue
-            if persisted:
-                position_id = persisted[0]
-            else:
-                resolved_via = RESOLVED_VIA_RESOLVER
-                resolver_budget_left = resolver_deadline - loop_now()
-                # Read once: the check, the reported cause and the later
-                # shielded read must all see the same in-flight set.
-                resolver_reads_pending = any(not task.done() for task in pending)
-                if (
-                    resolver_lookups >= MAX_POSITION_RESOLVER_LOOKUPS
-                    or resolver_budget_left <= 0
-                    or resolver_reads_pending
-                ):
-                    findings.append(
-                        _finding(
-                            "position_attribution_unreadable",
-                            **base_detail,
-                            error=(
-                                f"resolver budget exhausted for {symbol} lot "
-                                f"{signal_id}: at most "
-                                f"{MAX_POSITION_RESOLVER_LOOKUPS} opener "
-                                "resolver lookups or "
-                                f"{POSITION_RESOLVER_PHASE_TIMEOUT_SECONDS:g}s "
-                                "per pass; this lot stays unverified"
-                            ),
-                            reason="resolver_budget_exhausted",
-                            budget_cause=_resolver_budget_cause(
-                                seconds_left=resolver_budget_left,
-                                reads_pending=resolver_reads_pending,
-                            ),
-                        )
-                    )
-                    unverified_lots.append(
-                        {
-                            "symbol": symbol,
-                            "expected_signed_qty": _lot_side_sign(lot_qty, action),
-                            "signal_id": signal_id,
-                            "reason": "resolver_budget_exhausted",
-                        }
-                    )
-                    continue
-                resolver_lookups += 1
-                # The resolver answers from the adapter's symbol/volume book
-                # maps, which THIS pass's own ``get_positions`` read just wrote
-                # and which the live path may rewrite concurrently. An answer
-                # naming a position that left this pass's own snapshot is a
-                # missing position, never a match on the newer book.
-                try:
-                    resolved = await _shielded_read(
-                        adapter.resolve_exit_position_target(symbol, signal_id),
-                        min(resolver_budget_left, BROKER_READ_TIMEOUT_SECONDS),
-                        pending,
-                    )
-                except Exception as exc:  # except-kind: money-decision
-                    # A resolver read that failed or timed out degrades the
-                    # lot exactly like a ``None`` on a symbol with open
-                    # positions: it stays unverified and the matching orphan
-                    # names it as a possible owner, never an unqualified
-                    # "missing" plus a phantom orphan an operator would close.
-                    findings.append(
-                        _finding(
-                            "position_attribution_unreadable",
-                            **base_detail,
-                            error=f"{exc!r}",
-                            reason="resolver_unreadable",
-                        )
-                    )
-                    unverified_lots.append(
-                        {
-                            "symbol": symbol,
-                            "expected_signed_qty": _lot_side_sign(lot_qty, action),
-                            "signal_id": signal_id,
-                            "reason": "resolver_unreadable",
-                        }
-                    )
-                    continue
-                resolved_position_id: int | None = None
-                if resolved is not None:
-                    try:
-                        resolved_position_id = int(resolved)
-                    except (TypeError, ValueError):
-                        resolved_position_id = 0
-                if resolved_position_id is None or resolved_position_id <= 0:
-                    if symbol in open_position_symbols:
-                        # The resolver's ``None`` is a refusal, not proof: on a
-                        # symbol that still shows open positions the lot's
-                        # position may simply be one whose opener the
-                        # broker-default order window truncated (a legacy lot
-                        # is exactly the oldest position on the book). Report
-                        # the lot as unverified and let the matching orphan
-                        # name it as a possible owner, like a budget-skipped
-                        # lot - never an unqualified "missing" plus a phantom
-                        # orphan an operator would close.
-                        findings.append(
-                            _finding(
-                                "position_attribution_unreadable",
-                                **base_detail,
-                                broker_position_id=None,
-                                resolved_via=resolved_via,
-                                error=(
-                                    f"opener resolver found no position for "
-                                    f"{symbol} lot {signal_id} while the "
-                                    "symbol still shows open positions; the "
-                                    "lot stays unverified"
-                                ),
-                                reason="resolver_no_match",
-                            )
-                        )
-                        unverified_lots.append(
-                            {
-                                "symbol": symbol,
-                                "expected_signed_qty": _lot_side_sign(
-                                    lot_qty, action
-                                ),
-                                "signal_id": signal_id,
-                                "reason": "resolver_no_match",
-                            }
-                        )
-                    else:
-                        findings.append(
-                            _finding(
-                                "position_lot_missing",
-                                **base_detail,
-                                broker_position_id=None,
-                                resolved_via=resolved_via,
-                            )
-                        )
-                    continue
-                position_id = resolved_position_id
-            position_row = positions_by_id.get(position_id)
-            if position_row is None:
-                findings.append(
-                    _finding(
-                        "position_lot_missing",
-                        **base_detail,
-                        broker_position_id=position_id,
-                        resolved_via=resolved_via,
-                    )
-                )
-                continue
-            position_symbol = (
-                str(position_row.get("symbol") or "").strip().upper()
-            )
-            if position_symbol != symbol:
-                # A lot may only ever claim a position of its own symbol. The
-                # persisted ``broker_position_id`` is the one answer that is
-                # not scoped by symbol (#577 records what the fill's deal
-                # carried), so a recording bug or swapped sibling ids would
-                # otherwise claim another symbol's position whenever the
-                # quantities happen to match - the exact attribution error
-                # this pass exists to surface, and the exit path would pin its
-                # close to the same wrong id.
-                findings.append(
-                    _finding(
-                        "position_lot_missing",
-                        **base_detail,
-                        broker_position_id=position_id,
-                        resolved_via=resolved_via,
-                        reason=(
-                            f"recorded position {position_id} is open on "
-                            f"{position_symbol or 'an unknown symbol'}, not "
-                            f"{symbol}"
-                        ),
-                    )
-                )
-                continue
-            # Same-symbol swap limit: two lots of one deployment whose recorded
-            # ids name each other's positions produce identical symbol and equal
-            # qty, so neither this claim nor the tolerance comparison fires -
-            # the cost rule's documented blind spot (runbook); only the opener
-            # resolver's exclusivity check could prove one.
-            claims.setdefault(position_id, []).append(
-                {
-                    "deployment_id": deployment_id,
-                    "signal_id": signal_id,
-                    "resolved_via": resolved_via,
-                }
-            )
-            if resolved_via == RESOLVED_VIA_PERSISTED:
-                claims_via_persisted += 1
-            else:
-                claims_via_resolver += 1
-            broker_qty = self._position_row_qty(position_row)
-            expected_qty = _lot_side_sign(lot_qty, action)
-            tolerance = tolerance_for(symbol)
-            if (
-                expected_qty is None
-                or broker_qty is None
-                or abs(broker_qty - expected_qty) > tolerance
-            ):
-                findings.append(
-                    _finding(
-                        "position_lot_qty_mismatch",
-                        **base_detail,
-                        broker_position_id=position_id,
-                        broker_qty=broker_qty,
-                        ledger_qty=expected_qty,
-                        qty_tolerance=tolerance,
-                        # How the lot claimed the position, so an operator can
-                        # see whether the match is only the persisted
-                        # ``broker_position_id`` (trusted without an order-list
-                        # cross-check by design, #422 step 5 scope) or a proven
-                        # opener read. A persisted match that is simply wrong
-                        # is not cross-checked: the cost rule keeps the cheap
-                        # answer.
-                        resolved_via=resolved_via,
-                    )
-                )
+        findings.extend(lot_pass.findings)
+        claims = lot_pass.claims
+        unverified_lots = lot_pass.unverified_lots
 
         cross_claimed: dict[int, dict[str, Any]] = {}
         for position_id, claimants in claims.items():
@@ -2246,14 +2323,14 @@ class BrokerReconciliationManager:
             extra={
                 "data": {
                     "account_id": account_id,
-                    "open_lots": len(ordered_lots),
+                    "open_lots": len(lots),
                     "attribution_rows": len(attributions),
                     "attribution_rows_unparseable": unparseable_attribution_rows,
                     "zero_volume_position_rows": len(zero_volume_position_ids),
                     "unreadable_position_rows": len(unreadable_rows),
-                    "resolver_lookups": resolver_lookups,
-                    "claims_via_persisted_id": claims_via_persisted,
-                    "claims_via_opener_resolver": claims_via_resolver,
+                    "resolver_lookups": lot_pass.resolver_lookups,
+                    "claims_via_persisted_id": lot_pass.claims_via_persisted,
+                    "claims_via_opener_resolver": lot_pass.claims_via_resolver,
                     "position_findings": len(findings),
                     "phase_seconds": round(
                         asyncio.get_running_loop().time() - phase_started, 3

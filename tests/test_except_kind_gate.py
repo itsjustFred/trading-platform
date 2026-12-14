@@ -56,6 +56,80 @@ def _broad_handlers(path: Path) -> list[ast.ExceptHandler]:
     ]
 
 
+def _is_broad_exception_arg(arg: ast.expr) -> bool:
+    """A ``suppress`` argument that can swallow ``Exception``/``BaseException``.
+
+    Literal tuples and starred literals are recursed into; a starred
+    non-literal (``*errors``) cannot be read statically and counts as broad,
+    so it needs a marker rather than slipping past the gate.
+    """
+    if isinstance(arg, ast.Name):
+        return arg.id in {"Exception", "BaseException"}
+    if isinstance(arg, ast.Attribute):
+        return arg.attr in {"Exception", "BaseException"}
+    if isinstance(arg, (ast.Tuple, ast.List)):
+        return any(_is_broad_exception_arg(element) for element in arg.elts)
+    if isinstance(arg, ast.Starred):
+        if isinstance(arg.value, (ast.Tuple, ast.List)):
+            return _is_broad_exception_arg(arg.value)
+        return True
+    return False
+
+
+def _suppress_names(tree: ast.AST) -> set[str]:
+    """Local names bound to ``contextlib.suppress`` (``from ... import suppress as s``,
+    ``s = contextlib.suppress``), plus the plain ``suppress``."""
+    names = {"suppress"}
+    for node in ast.walk(tree):
+        if isinstance(node, ast.ImportFrom) and node.module == "contextlib":
+            names.update(
+                alias.asname or alias.name for alias in node.names if alias.name == "suppress"
+            )
+        elif (
+            isinstance(node, ast.Assign)
+            and isinstance(node.value, ast.Attribute)
+            and node.value.attr == "suppress"
+        ):
+            names.update(t.id for t in node.targets if isinstance(t, ast.Name))
+    return names
+
+
+def _is_broad_suppress(item: ast.withitem, suppress_names: set[str]) -> bool:
+    """``contextlib.suppress(...)`` (any alias) with a broad argument (#466)."""
+    call = item.context_expr
+    if not isinstance(call, ast.Call):
+        return False
+    func = call.func
+    if isinstance(func, ast.Attribute):
+        if func.attr != "suppress":
+            return False
+    elif not (isinstance(func, ast.Name) and func.id in suppress_names):
+        return False
+    return any(_is_broad_exception_arg(arg) for arg in call.args)
+
+
+def _broad_suppresses(path: Path) -> list[ast.With | ast.AsyncWith]:
+    """``with`` statements that swallow broadly through ``contextlib.suppress``.
+
+    They swallow exactly like a broad ``except`` and carry the same marker on
+    the ``with`` header - but never ``propagate``: a suppress cannot re-raise.
+    """
+    tree = ast.parse(path.read_text(encoding="utf-8"))
+    names = _suppress_names(tree)
+    return [
+        node
+        for node in ast.walk(tree)
+        if isinstance(node, (ast.With, ast.AsyncWith))
+        and any(_is_broad_suppress(item, names) for item in node.items)
+    ]
+
+
+def _header_lines(node: ast.With | ast.AsyncWith) -> range:
+    """The ``with`` header's lines: a wrapped header may carry its marker on
+    any of them, the colon line included."""
+    return range(node.lineno, node.body[0].lineno)
+
+
 def _name_is_loaded(node: ast.AST, name: str) -> bool:
     return any(
         isinstance(inner, ast.Name) and inner.id == name and isinstance(inner.ctx, ast.Load)
@@ -139,7 +213,10 @@ def _violations(root: Path, valid_kinds: set[str] | None = None) -> tuple[
     for path in sorted(root.rglob("*.py")):
         lines = path.read_text(encoding="utf-8").splitlines()
         handlers = _broad_handlers(path)
-        handler_lines = {node.lineno for node in handlers}
+        suppresses = _broad_suppresses(path)
+        handler_lines = {node.lineno for node in handlers} | {
+            lineno for node in suppresses for lineno in _header_lines(node)
+        }
 
         for node in handlers:
             line = lines[node.lineno - 1]
@@ -153,6 +230,25 @@ def _violations(root: Path, valid_kinds: set[str] | None = None) -> tuple[
                 invalid.append(f"{rel} ({kind})")
             elif kind == "propagate" and not _handler_propagates(node):
                 invalid.append(f"{rel} (propagate but body never raises or uses the exception)")
+
+        for node in suppresses:
+            match = next(
+                (
+                    found
+                    for lineno in _header_lines(node)
+                    if (found := MARKER_RE.search(lines[lineno - 1]))
+                ),
+                None,
+            )
+            rel = f"{path.relative_to(root)}:{node.lineno}"
+            if match is None:
+                missing.append(rel)
+                continue
+            kind = match.group(1)
+            if kind not in valid_kinds:
+                invalid.append(f"{rel} ({kind})")
+            elif kind == "propagate":
+                invalid.append(f"{rel} (propagate on a suppress, which never re-raises)")
 
         for lineno, line in enumerate(lines, start=1):
             if "except-kind:" in line and lineno not in handler_lines:
@@ -306,3 +402,71 @@ def test_gate_flags_invalid_kind_and_stray_marker(tmp_path: Path) -> None:
     assert missing == []
     assert invalid == ["runner/bad.py:4 (vibes)"]
     assert stray == ["runner/bad.py:6"]
+
+
+def test_gate_flags_a_broad_contextlib_suppress(tmp_path: Path) -> None:
+    """#466: ``with contextlib.suppress(Exception):`` swallows exactly like a
+    broad ``except``, so it needs the same marker on its ``with`` line - in any
+    spelling (``contextlib.suppress``, a bare ``suppress``, a tuple argument,
+    ``BaseException``). A narrow suppress stays out of scope, and
+    ``propagate`` is a lie on a suppress, which never re-raises."""
+    pkg = tmp_path / "runner"
+    pkg.mkdir()
+    (pkg / "bad.py").write_text(
+        "import contextlib\n"
+        "from contextlib import suppress\n"
+        "def f():\n"
+        "    with contextlib.suppress(Exception):\n"
+        "        risky()\n"
+        "    with suppress(ValueError, BaseException):\n"
+        "        risky()\n"
+        "    with contextlib.suppress(KeyError):\n"
+        "        risky()\n"
+        "    with contextlib.suppress(Exception):  # except-kind: loop-survival - flush\n"
+        "        risky()\n"
+        "    with contextlib.suppress(Exception):  # except-kind: propagate - no\n"
+        "        risky()\n",
+        encoding="utf-8",
+    )
+    missing, invalid, stray = _violations(tmp_path)
+    assert missing == ["runner/bad.py:4", "runner/bad.py:6"]
+    assert invalid == ["runner/bad.py:12 (propagate on a suppress, which never re-raises)"]
+    assert stray == []
+
+
+def test_gate_sees_aliased_tuple_and_starred_suppresses(tmp_path: Path) -> None:
+    """#705 review: an aliased ``suppress``, a single tuple argument and a
+    starred argument swallow just as broadly; a wrapped ``with`` header may
+    carry its marker on its colon line."""
+    pkg = tmp_path / "runner"
+    pkg.mkdir()
+    (pkg / "bad.py").write_text(
+        "import contextlib\n"
+        "from contextlib import suppress as quiet\n"
+        "hush = contextlib.suppress\n"
+        "BROAD = (Exception,)\n"
+        "def f():\n"
+        "    with quiet(Exception):\n"
+        "        risky()\n"
+        "    with hush(KeyError, BaseException):\n"
+        "        risky()\n"
+        "    with contextlib.suppress((Exception, KeyError)):\n"
+        "        risky()\n"
+        "    with contextlib.suppress(*BROAD):\n"
+        "        risky()\n"
+        "    with contextlib.suppress(*(KeyError,)):\n"
+        "        risky()\n"
+        "    with contextlib.suppress(\n"
+        "        Exception,\n"
+        "    ):  # except-kind: loop-survival - wrapped header\n"
+        "        risky()\n",
+        encoding="utf-8",
+    )
+    missing, invalid, stray = _violations(tmp_path)
+    assert missing == [
+        "runner/bad.py:6",
+        "runner/bad.py:8",
+        "runner/bad.py:10",
+        "runner/bad.py:12",
+    ]
+    assert (invalid, stray) == ([], [])
