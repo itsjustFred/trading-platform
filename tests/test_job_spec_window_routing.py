@@ -732,9 +732,20 @@ def test_unregistered_strategy_path_falls_back(
     assert route.config.parameters["fast_length"] == 5
 
 
+class _NativeNamedDouble:
+    """Not the registry's NativeAdapter, so routing must keep it legacy.
+
+    The shared builder reads ``default_signal_exit_fill`` from the class body,
+    so the double declares it there (like every other engine double).
+    """
+
+    name = "native"
+    default_signal_exit_fill = "next_open"
+
+
 def test_non_native_engine_instance_falls_back(store_root: Path) -> None:
     route = job_trials.route_window_config(
-        _request(), strategy=STRATEGY_FILE, engine=SimpleNamespace(name="native")  # type: ignore[arg-type]
+        _request(), strategy=STRATEGY_FILE, engine=_NativeNamedDouble()  # type: ignore[arg-type]
     )
     assert (route.route, route.reason) == ("legacy", "engine_not_expressible")
 
