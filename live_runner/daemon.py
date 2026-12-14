@@ -7678,7 +7678,7 @@ async def _run_daemon_locked(
         logger.exception(
             "Live daemon failed to start" if startup_phase else "Live daemon crashed"
         )
-        with contextlib.suppress(Exception):
+        with contextlib.suppress(Exception):  # except-kind: loop-survival - telemetry
             capture_exception(
                 exc,
                 service_name="live-runner",
@@ -7877,7 +7877,7 @@ async def run_daemon(
         # ERROR records are the ones most likely to be sitting in the queue.
         # Covers startup failures and lock refusals too, where the task-cleanup
         # finally inside ``_run_daemon_locked`` never ran.
-        with contextlib.suppress(Exception):
+        with contextlib.suppress(Exception):  # except-kind: loop-survival - exit path
             close_alert_sink(timeout=SHUTDOWN_FLUSH_SECONDS)
 
 
@@ -7929,7 +7929,7 @@ def _leave_the_process(exit_code: int) -> None:
     flush_sentry(SENTRY_FLUSH_TIMEOUT_SECONDS)
     logging.shutdown()
     for stream in (sys.stdout, sys.stderr):
-        with contextlib.suppress(Exception):
+        with contextlib.suppress(Exception):  # except-kind: loop-survival - exit path
             stream.flush()
     os._exit(exit_code)
 
@@ -7976,7 +7976,7 @@ def main() -> None:
         # A crashed run leaves exactly the leftovers above, so the tail it gets
         # is the bounded one; the exception itself is reported below.
         crashed = exc
-        with contextlib.suppress(BaseException):
+        with contextlib.suppress(BaseException):  # except-kind: loop-survival - exit path
             exit_path_clean = loop.run_until_complete(
                 close_the_loop_bounded(EXIT_PATH_TIMEOUT_SECONDS)
             )
