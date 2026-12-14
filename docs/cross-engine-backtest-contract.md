@@ -98,6 +98,44 @@ non-finite or not > 0 - an all-NaN bar, or a zero print - is refused with a
   made realized P&L and every later equity point NaN and published the totals
   as null.
 
+**What counts as an unpriced cell.** Three readers decide it for the native
+engine - `runner/engines/_shared.py::bar_price` (whole bar; unpriced is NaN),
+`runner/engines/_shared.py::intrabar_price` (intrabar sub-bar; unpriced is
+`None`, "no chronology") and the ask-side reader
+`runner/engines/_shared.py::_row_value` - and all three delegate to one
+verdict, `runner/engines/_shared.py::_read_bar_cell` (#682), so they can never
+disagree about a spelling:
+
+- **unpriced**: exactly what pandas calls a missing cell - float/numpy `NaN`,
+  `pd.NA`, `pd.NaT`, `Decimal("NaN")`;
+- **a price**: any finite number, including a numeric string (`"100.5"`) or a
+  `Decimal`;
+- **refused** with a `ValueError` naming the field and bar: booleans, `+/-inf`,
+  an absent (`None`) cell on the whole-bar and intrabar reads, and anything
+  unparseable - including the *text* spellings of NaN (`"nan"`, `" NaN "`,
+  `"-nan"`) and `Decimal("sNaN")`. A string in a numeric column is corrupt
+  data, not a missing-bar marker, so the reader fails closed rather than
+  trading on it or silently skipping the sub-bar.
+
+The live money path has no unpriced concept: `shared/money.py::parse_money`
+refuses every NaN spelling, and the carve-out above sits in front of it in the
+bar readers only - it is not part of `parse_money`.
+
+A `level` signal exit reads the exit bar's high/low through `bar_price` as
+well (`runner/engine_pkg/trading_engine.py::TradeEngine._close_position`): an
+unpriced high/low makes the level unreachable (market fill, flagged
+`exit_level_unreachable`), a corrupt one refuses the run.
+
+**A window with no price at all refuses.** Since #636 a run whose frame has a
+required OHLC column (`open`, `high`, `low`, `close`) that is absent, or whose
+every bar of it is NaN, is refused up front with a `ValueError` naming the
+column(s) (`runner/engine_pkg/trading_engine.py::TradeEngine.run`), instead of
+completing with no intrabar stop/TP and NaN excursions. That is the dataset
+shape `shared/ohlcv_store.py::read_frame` produces for a column a dataset
+lacks. Gapped data - some NaN bars in a present column - still runs under the
+missing-bar convention above; one priced bar is enough. Pinned by
+`tests/test_nonfinite_coercions.py::test_native_engine_run_refuses_every_required_ohlc_column_entirely_unpriced`.
+
 ### Pending entry orders (stop/limit entries, #525)
 
 A native entry signal may rest as a pending order instead of filling at the

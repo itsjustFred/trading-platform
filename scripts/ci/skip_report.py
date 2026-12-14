@@ -194,6 +194,9 @@ MUST_NOT_SKIP_PATTERNS: tuple[re.Pattern[str], ...] = tuple(
         # The #704 unpriced-bar mark of the native engine's equity curve and
         # the breaker's pre-entry mark; a skip would hide a NaN equity point.
         r"^tests\.test_native_unpriced_mark",
+        # The pending stop/limit fill-price boundaries of the native engine
+        # (#682): a skip would hide a flipped >=/<= on a money-path fill.
+        r"^tests\.test_pending_stop_limit_fill_price",
         # Backtest runners/reporting and portfolio-level money metrics.
         # test_job_spec drives run_job end-to-end through the native engine,
         # so a silent skip would hide engine breakage behind spec plumbing.

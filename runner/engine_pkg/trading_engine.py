@@ -3401,13 +3401,24 @@ class TradeEngine:
                 # A-H4/A-L5: a SHORT exit buys the ask, so reachability is
                 # judged on the ask range when ask-side data is enabled —
                 # the same side _check_stops and _update_equity use.
-                bar_high = row.get("high")
-                bar_low = row.get("low")
-                if position.direction != "LONG":
-                    if ask_high is not None:
-                        bar_high = ask_high
-                    if ask_low is not None:
-                        bar_low = ask_low
+                # The bid cells go through ``bar_price`` like every other
+                # high/low read of the bar (#682): a boolean/inf/unparseable
+                # cell refuses instead of classifying the level against a
+                # fabricated range, NaN stays "unpriced" and fails closed to
+                # ``unreachable`` in ``exit_level_disposition``. Read only the
+                # side the exit trades on, so a SHORT whose ask range is
+                # stated never touches the bid cell.
+                short_side = position.direction != "LONG"
+                bar_high = (
+                    ask_high
+                    if short_side and ask_high is not None
+                    else bar_price(row, "high")
+                )
+                bar_low = (
+                    ask_low
+                    if short_side and ask_low is not None
+                    else bar_price(row, "low")
+                )
                 disposition = exit_level_disposition(
                     direction=position.direction,
                     level=position_level,
