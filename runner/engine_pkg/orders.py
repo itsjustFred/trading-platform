@@ -44,6 +44,13 @@ class Order:
     # private attribute — so copy/reconstruction cannot silently drop it
     # and degrade the fill-bar SL/TP check to the whole-bar fallback.
     entry_trigger_time: pd.Timestamp | None = None
+    # #533: which price a pending entry's fill was formed from — ``"open"``
+    # (gap-through / better-than-level open fill, in the execution model's
+    # own spelling), ``"stop"`` (the stop level) or ``"limit"`` (the limit
+    # level); ``None`` for MARKET orders, which always fill at the open. A
+    # real field for the same copy/reconstruction reason as
+    # ``entry_trigger_time``.
+    entry_price_side: str | None = None
     # #431: the broker-volume grid the order's last sizing call applied
     # (``None`` when no rule bound — e.g. a pending order's creation-time
     # estimate, which the fill re-size replaces). The fill publishes it
@@ -121,3 +128,9 @@ class Position:
     # fill-bar SL/TP re-check treats ``None`` as the pessimistic
     # whole-bar fallback.
     entry_trigger_time: pd.Timestamp | None = None
+    # #533: the order's ``entry_price_side`` (``None`` for MARKET fills).
+    entry_price_side: str | None = None
+    # #533: bar index whose MAE/MFE was already recorded over the post-trigger
+    # sub-bars only; ``_update_equity``'s whole-bar excursion must not widen it
+    # again on that bar.
+    excursion_scoped_index: int | None = None

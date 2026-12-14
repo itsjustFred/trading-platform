@@ -72,6 +72,15 @@ parent Cleanup 16 record.
   `ExecutionModelSettings.market_order_timing = "next_bar_open"` and
   `entry_price_side = "open"` document this on every native trade
   (`trade.meta["execution_model"]`, `trade.meta["entry_fill"]`).
+  `trade.meta["entry_fill"]["price_side"]` names the price the entry fill was
+  formed from: `"open"` (the execution model's `entry_price_side`) for MARKET
+  fills and for a pending fill at the bar's open (a gap-through stop, a limit
+  opening at or better than its level); `"stop"` for a STOP filled at its
+  stop level on an intrabar touch; `"limit"` for a LIMIT filled at its limit
+  level and for a STOP_LIMIT resting at its limit. The label is metadata
+  only: the fill price is decided first and never depends on it. Pending
+  fills on an expiry-clipped bar (`entry_expiry_time` inside the bar) are
+  labelled by the triggering sub-bar's open-vs-level rule.
 - Vectorbt: strategy output is shifted one bar by
   `_prepare_next_open_execution_data` and entries fill at the execution bar's
   open (`_resolve_entry_price`).
@@ -184,6 +193,16 @@ Fill semantics:
   the whole-bar check is the documented pessimistic fallback and the trade
   is counted in `result.stats["pending_entry_fill_bar_fallback"]`. MARKET
   fills open at the bar open and keep whole-bar semantics.
+- The position's MAE/MFE on a mid-bar fill bar follow the same rule
+  (reporting only — fills and P&L are untouched): with intrabar data the
+  excursion is measured over the sub-bars from `entry_fill["trigger_time"]`
+  onward (`runner/engine_pkg/trading_engine.py::TradeEngine._check_stops`
+  and `runner/engine_pkg/trading_engine.py::TradeEngine._record_bar_excursion`),
+  so prices printed before the entry do not count. The triggering sub-bar is
+  counted in full, so the resolution is one intrabar bar: a trigger sub-bar's
+  own pre-trigger part cannot be separated out. Without intrabar data (or
+  when the window is unusable), and for open-side fills, the whole fill bar
+  stays in the excursion, as before.
 
 Lifecycle:
 
