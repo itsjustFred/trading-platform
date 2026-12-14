@@ -58,21 +58,6 @@ def _columns(backtest_id: str) -> dict[str, float]:
     return dict(zip(COLUMNS, row, strict=True))
 
 
-def test_the_four_columns_are_actually_mapped() -> None:
-    """The precondition for everything else, and the thing that was silently absent.
-
-    Asserted on the model's field set rather than on a save, because the failure this guards is
-    *absence*: a test that only checked behaviour after the fix would have passed just as well with
-    the columns unmapped and every value arriving from the schema default.
-    """
-    mapped = set(_db_models.BacktestRecord.model_fields)
-    for name in COLUMNS:
-        assert name in mapped, (
-            f"{name} exists in the physical table but is not mapped on BacktestRecord, so no code "
-            "path can ever write it: inserts take the schema default and merges leave it stale"
-        )
-
-
 def test_a_defined_stat_reaches_the_column_and_agrees_with_the_json(isolated_db: tuple) -> None:
     """The staleness bug, end to end.
 

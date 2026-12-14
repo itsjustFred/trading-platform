@@ -159,16 +159,6 @@ class TestStrategiesAPI:
             assert "name" in s
             assert "file" in s
 
-    def test_get_strategy_detail(self, client):
-        resp = client.get("/api/strategies")
-        strategies = resp.json()
-        assert strategies, "Strategy registry must not be empty"
-        name = strategies[0]["name"]
-        resp2 = client.get(f"/api/strategies/{name}")
-        assert resp2.status_code == 200
-        detail = resp2.json()
-        assert "name" in detail
-
     def test_get_strategy_detail_includes_parameters(self, client):
         resp = client.get("/api/strategies")
         strategies = resp.json()
@@ -310,12 +300,11 @@ class TestBenchmarkAPI:
         assert isinstance(data["equity"], list)
         assert data["equity"], "Benchmark equity must not be empty for seeded data"
 
-    def test_benchmark_with_date_window_outside_data_is_empty_or_404(self, client):
-        """A window entirely before the seeded data yields 404 or empty equity."""
+    def test_benchmark_with_date_window_outside_data_is_404(self, client):
+        """A window entirely before the seeded data is a 404, not an empty curve."""
         resp = client.get("/api/benchmark/AAPL?start=2023-01-01&end=2023-06-01")
-        assert resp.status_code in (200, 404)
-        if resp.status_code == 200:
-            assert isinstance(resp.json().get("equity"), list)
+        assert resp.status_code == 404, resp.text
+        assert resp.json()["detail"] == "No data in range"
 
     def test_benchmark_nonexistent(self, client):
         resp = client.get("/api/benchmark/ZZZZZ_FAKE")

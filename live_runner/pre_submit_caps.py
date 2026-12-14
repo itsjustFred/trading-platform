@@ -91,13 +91,14 @@ from live_runner.base_adapter import (
     live_quote_time_rule,
     validate_live_quote_prices,
 )
-from live_runner.exit_signals import is_exit_order, round_exit_qty_down
+from live_runner.exit_signals import is_exit_order
 from live_runner.pending_entries import (
     is_pending_entry_signal,
     pending_entry_spec,
 )
 from risk.live import entry_gate_settings, resolve_live_levels
 from shared.logging import get_logger
+from shared.lot_grid import floor_qty_to_step
 from shared.models import LiveDeploymentConfig, LiveSignal
 from shared.money import MoneyParseError, is_bool_value, parse_money
 
@@ -823,7 +824,7 @@ async def enforce_pre_submit_caps(
             clamped_qty = (
                 max_qty_leverage
                 if step is None
-                else round_exit_qty_down(max_qty_leverage, step)
+                else floor_qty_to_step(max_qty_leverage, step)
             )
         except ValueError:
             clamped_qty = 0.0

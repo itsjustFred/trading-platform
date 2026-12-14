@@ -83,6 +83,23 @@ class TestStrategyRegression:
             equity += trade.pnl
 
 
+def _random_walk_frame():
+    import numpy as np
+    import pandas as pd
+
+    rng = np.random.default_rng(5)
+    close = pd.Series(100 * np.exp(np.cumsum(rng.normal(0, 0.02, 500))))
+    return pd.DataFrame(
+        {
+            "close": close,
+            "high": close * 1.005,
+            "low": close * 0.995,
+            "open": close.shift(1).fillna(close.iloc[0]),
+            "volume": 1_000_000.0,
+        }
+    )
+
+
 def _load_strategy():
     import importlib.util
     from pathlib import Path
@@ -97,12 +114,47 @@ def _load_strategy():
 
 class TestSourceFidelity:
     def test_no_atr_stop_by_default_opt_in_emits_stop(self):
+        mod = _load_strategy()
+        df = _random_walk_frame()
+        _, _, ind_default, _ = mod.generate_signals(df, {})
+        assert "ATR" not in ind_default
+        assert ind_default["sl_price"].dropna().empty
+        _, _, ind_stop, _ = mod.generate_signals(df, {"use_atr_stop": True})
+        assert "ATR" in ind_stop
+        assert not ind_stop["sl_price"].dropna().empty
+
+    def test_threshold_defaults_match_source(self):
+        """Empty params trade exactly like the source's thresholds spelled out."""
+        mod = _load_strategy()
+        df = _random_walk_frame()
+        source_defaults = {
+            "lookback": 60,
+            "entry_zscore": 2.0,
+            "exit_zscore": 0.5,
+            "stop_zscore": 4.0,
+        }
+        entries, exits, _, _ = mod.generate_signals(df, {})
+        assert entries.any() and exits.any(), "the frame must exercise both thresholds"
+        explicit_entries, explicit_exits, _, _ = mod.generate_signals(df, source_defaults)
+        assert entries.equals(explicit_entries)
+        assert exits.equals(explicit_exits)
+
+    def test_default_zscore_stop_fires_at_minus_four(self):
+        """A long entered near z = -2.5 is stopped out on the first bar at or below -4.0.
+
+        The random-walk frame never reaches -4, so the stop threshold gets
+        its own frame: calm bars, then a slow slide whose z-score steps
+        -2.52, -3.36, -3.87, -4.07, -4.08. Only a stop in (3.87, 4.07] exits
+        on exactly the -4.07 bar.
+        """
         import numpy as np
         import pandas as pd
 
         mod = _load_strategy()
-        rng = np.random.default_rng(5)
-        close = pd.Series(100 * np.exp(np.cumsum(rng.normal(0, 0.02, 500))))
+        log_returns = np.concatenate(
+            [0.002 * np.sin(np.arange(120)), np.full(15, -0.002), np.zeros(20)]
+        )
+        close = pd.Series(100 * np.exp(np.cumsum(log_returns)))
         df = pd.DataFrame(
             {
                 "close": close,
@@ -112,19 +164,13 @@ class TestSourceFidelity:
                 "volume": 1_000_000.0,
             }
         )
-        _, _, ind_default, _ = mod.generate_signals(df, {})
-        assert "ATR" not in ind_default
-        assert ind_default["sl_price"].dropna().empty
-        _, _, ind_stop, _ = mod.generate_signals(df, {"use_atr_stop": True})
-        assert "ATR" in ind_stop
-        assert not ind_stop["sl_price"].dropna().empty
 
-    def test_threshold_defaults_match_source(self):
-        import inspect
-
-        mod = _load_strategy()
-        src = inspect.getsource(mod.generate_signals)
-        assert 'params.get("lookback", 60)' in src
-        assert 'params.get("entry_zscore", 2.0)' in src
-        assert 'params.get("exit_zscore", 0.5)' in src
-        assert 'params.get("stop_zscore", 4.0)' in src
+        entries, exits, ind, _ = mod.generate_signals(df, {})
+        assert entries.any() and exits.any()
+        first_entry = int(entries.to_numpy().argmax())
+        first_exit = int(exits.to_numpy().argmax())
+        zscore = ind["ZScore"]
+        held = zscore.iloc[first_entry:first_exit]
+        assert (held > -4.0).all(), "the position must be held while z is above -4"
+        assert zscore.iloc[first_exit] <= -4.0
+        assert ind["exit_reason"].iloc[first_exit] == "zscore_stop"

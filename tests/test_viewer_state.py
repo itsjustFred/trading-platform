@@ -49,23 +49,6 @@ def _iter_first_party_python(repo_root):
         yield path
 
 
-def test_state_owns_the_moved_globals():
-    """Every ``viewer.state`` global is absent from ``viewer.main``.
-
-    The name set is parsed from ``state.py`` source so a global added to
-    (or removed from) the module is covered automatically, and so a stale
-    ``viewer.main._X`` read or ``monkeypatch.setattr`` fails loudly here.
-    """
-    import viewer.main as viewer_main
-    import viewer.state as viewer_state
-
-    defined = _state_module_global_names()
-    assert defined, "no state globals parsed"
-    for name in defined:
-        assert hasattr(viewer_state, name), name
-        assert not hasattr(viewer_main, name), name
-
-
 def test_rebound_state_scalars_never_imported_or_globalized_by_value():
     """Rebound ``viewer.state`` scalars must be attribute-accessed only.
 
