@@ -583,8 +583,12 @@ def _output_run_id(prefix: str, base_backtest_id: str, now: datetime) -> str:
     stem = f"{prefix}_{segment}_{now.strftime('%Y%m%d_%H%M%S')}_{uuid4().hex}"
     # The length half has the same bypass path as the charset half: enforce
     # the filename budget AT the interpolation site too, so a config that
-    # never met ``OptimizationConfig`` fails before the study runs instead of
-    # at its only persistence step (ENAMETOOLONG). Keep the arithmetic in
+    # never met ``OptimizationConfig`` fails here with a message naming the
+    # limit instead of as an opaque ENAMETOOLONG from the write. Both callers
+    # build the id after their search (the Optuna study, or the risk-parity
+    # covariance selection and OOS run), just before the payload is
+    # persisted, so that work is still lost - only ``OptimizationConfig``
+    # refuses such an id before anything runs. Keep the arithmetic in
     # sync with tests/test_optimizer.py::test_max_base_backtest_id_length_fits_the_filename_budget.
     if len(f"{stem}.json") + _STAGED_TEMP_SUFFIX_MAX > _FILENAME_COMPONENT_MAX:
         raise ValueError(
@@ -2135,6 +2139,7 @@ def _load_base_backtest(backtest_id: str) -> BacktestResult:
     # silent artifact fallback.
     loaded = backtest_store.load_backtest_result(safe_id)
     if loaded is not None:
+        logger.info("Optimization base backtest %s loaded from its SQLite row", safe_id)
         return loaded
     # The id goes through the store's contained id branch — a traversal-shaped
     # id resolves to None instead of joining a path outside BACKTESTS_DIR.
@@ -2157,6 +2162,7 @@ def _load_base_backtest(backtest_id: str) -> BacktestResult:
             "{strategy}_{ts}.trades.json artifact without a row is only "
             "found after the startup migrate_json_to_sqlite back-fill (#665)."
         )
+    logger.info("Optimization base backtest %s loaded from its artifact", safe_id)
     return loaded
 
 

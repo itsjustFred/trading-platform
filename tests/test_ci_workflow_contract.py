@@ -12,6 +12,7 @@ import re
 import tomllib
 from pathlib import Path
 
+import pytest
 import yaml
 
 ROOT = Path(__file__).resolve().parents[1]
@@ -211,10 +212,17 @@ def test_backtest_job_runner_override_matches_platform_pattern() -> None:
 
     inputs = _on_block(job)["workflow_dispatch"]["inputs"]
     assert "runner" in inputs, "backtest-job.yml needs the runner input"
-    platform_runner = _on_block(platform)["workflow_call"]["inputs"]["runner"]
+    platform_on = _on_block(platform)
     runner_input = inputs["runner"]
-    assert runner_input["description"] == platform_runner["description"]
-    assert runner_input.get("default") == platform_runner.get("default") == ""
+    # The WHOLE input block must match, not only description and default: a
+    # drifted `type` or `required` changes what a dispatch accepts. Both
+    # entry points of backtest-platform.yml carry the same block.
+    for entry in ("workflow_call", "workflow_dispatch"):
+        assert runner_input == platform_on[entry]["inputs"]["runner"], (
+            f"backtest-job.yml's runner input differs from backtest-platform.yml's "
+            f"{entry} runner input"
+        )
+    assert runner_input.get("default") == ""
 
     resolved_runner = "${{ inputs.runner || vars.BACKTEST_RUNNER || 'ubuntu-latest' }}"
     assert str(job["jobs"]["run"]["runs-on"]) == resolved_runner
@@ -269,6 +277,73 @@ def test_backtest_job_runner_override_matches_platform_pattern() -> None:
         "inputs.runner || vars.BACKTEST_RUNNER || 'ubuntu-latest'"
         in str(job["run-name"])
     )
+
+
+_RUN_NAME_EXPRESSION = re.compile(r"\$\{\{(.*?)\}\}", re.DOTALL)
+_CORRELATION_FORMAT = re.compile(
+    r"^\s*inputs\.correlation_id != ''\s*&&\s*format\('([^']*)',\s*"
+    r"inputs\.correlation_id\)\s*\|\|\s*''\s*$"
+)
+_RUNNER_EXPRESSION = "inputs.runner || vars.BACKTEST_RUNNER || 'ubuntu-latest'"
+
+
+def _render_run_name(run_name: str, *, correlation_id: str, runner: str) -> str:
+    """The title GitHub gives a run: ``run-name`` with its expressions evaluated.
+
+    Understands only the two expressions ``backtest-job.yml`` uses; any other
+    ``${{ }}`` fails loudly, so a changed run-name cannot slip past the
+    dispatcher contract unrendered.
+    """
+
+    def evaluate(match: re.Match[str]) -> str:
+        expression = match.group(1)
+        correlation = _CORRELATION_FORMAT.match(expression)
+        if correlation is not None:
+            # ``inputs.correlation_id != '' && format(...) || ''``
+            if not correlation_id:
+                return ""
+            return correlation.group(1).replace("{0}", correlation_id)
+        if expression.strip() == _RUNNER_EXPRESSION:
+            return runner
+        raise AssertionError(
+            f"run-name expression {expression.strip()!r} is not one this contract "
+            "test knows how to render; extend _render_run_name together with "
+            "scripts/dispatch_backtest_job.py::_wait_for_run"
+        )
+
+    return _RUN_NAME_EXPRESSION.sub(evaluate, run_name)
+
+
+def test_dispatcher_finds_the_run_title_the_workflow_produces(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    """The run title is derived from ``backtest-job.yml``, not a second literal.
+
+    ``scripts/dispatch_backtest_job.py::RUN_NAME_PREFIX`` and the workflow's
+    ``run-name`` are two spellings of one contract. Rendering the real
+    ``run-name`` and feeding it to the real ``_wait_for_run`` fails here when
+    either side is renamed, instead of as a 180 s "run did not appear" timeout
+    in a live dispatch.
+    """
+    from scripts import dispatch_backtest_job as dj
+
+    run_name = str(_workflow("backtest-job.yml")["run-name"])
+    correlation_id = "abc123def456"
+    title = _render_run_name(run_name, correlation_id=correlation_id, runner="ubuntu-latest")
+
+    assert title.startswith(f"{dj.RUN_NAME_PREFIX} [{correlation_id}]"), (
+        f"run-name renders {title!r}; the dispatcher matches "
+        f"{dj.RUN_NAME_PREFIX!r} + ' [<correlation id>]'"
+    )
+    assert "ubuntu-latest" in title, "the resolved runner label belongs in the title"
+    # A dispatch without an id must not fake the bracketed field.
+    assert not _render_run_name(
+        run_name, correlation_id="", runner="ubuntu-latest"
+    ).startswith(f"{dj.RUN_NAME_PREFIX} [")
+
+    monkeypatch.setattr(dj, "_run_titles", lambda ref, repo: {7: "other [zzz] on x", 42: title})
+    monkeypatch.setattr(dj, "_sleep", lambda seconds: None)
+    assert dj._wait_for_run(correlation_id, "main", "", polls=1, interval=0.0) == 42
 
 
 def test_ci_cancels_only_superseded_pr_runs() -> None:
@@ -608,3 +683,54 @@ def test_gitleaks_allowlist_stays_path_and_value_scoped() -> None:
         re.fullmatch(r"[A-Za-z0-9][A-Za-z0-9._~/-]*", r)
         for r in allowlist["regexes"]
     ), "value patterns must be exact literals, not regexes"
+
+
+def _ci_job_steps(job: str) -> list[dict]:
+    return _workflow("ci.yml")["jobs"][job]["steps"]
+
+
+def test_ci_lints_workflows_and_shell_scripts_as_blocking_steps() -> None:
+    """actionlint and shellcheck run in the `workflows` job, pinned by release
+    version and sha256, and neither step may be advisory (#239)."""
+    steps = _ci_job_steps("workflows")
+    by_name = {step["name"]: step for step in steps if "name" in step}
+    for name in ("Lint workflows", "Lint shell scripts"):
+        assert name in by_name, f"ci.yml `workflows` job lost its {name!r} step"
+        step = by_name[name]
+        assert not step.get("continue-on-error"), f"{name!r} must be blocking"
+        assert "if" not in step, f"{name!r} must not be conditional"
+    lint_script = by_name["Lint shell scripts"]["run"]
+    assert "shellcheck" in lint_script
+    # Every script is listed from git, not by a hand-kept list that rots.
+    assert "git ls-files" in lint_script and "scripts/*.sh" in lint_script
+    for tool in ("actionlint", "shellcheck"):
+        install = by_name[f"Install {tool}"]["run"]
+        assert re.search(rf"{tool}/releases/download/v\d+\.\d+\.\d+/", install), (
+            f"the {tool} download must name a pinned release version"
+        )
+        assert re.search(r"\b[0-9a-f]{64}\b.*sha256sum -c", install), (
+            f"the {tool} download must be verified against a pinned sha256"
+        )
+
+
+def test_ci_frontend_lint_covers_the_whole_frontend_and_is_blocking() -> None:
+    """ESLint runs on the whole frontend (`eslint .`), not a file subset (#239)."""
+    steps = _ci_job_steps("frontend")
+    lint = [s for s in steps if "eslint" in str(s.get("run", ""))]
+    assert len(lint) == 1, "the frontend job must run eslint exactly once"
+    assert not lint[0].get("continue-on-error")
+    command = lint[0]["run"].split()
+    assert command[-1] == ".", f"eslint must run on `.`, got {lint[0]['run']!r}"
+
+
+def test_shellcheck_config_follows_sourced_scripts() -> None:
+    """`scripts/gate-tests.sh` sources `scripts/lib/gate_runner.sh`; without
+    `.shellcheckrc` shellcheck cannot resolve it and reports SC1091/SC2154."""
+    rc = (ROOT / ".shellcheckrc").read_text(encoding="utf-8")
+    assert "external-sources=true" in rc
+    assert "source-path=SCRIPTDIR" in rc
+    # The rc is a repo-wide lever: a `disable=` here would silence a check for
+    # every script in a green build. Suppress per line, with a reason, instead.
+    assert not re.search(r"^\s*disable\s*=", rc, re.MULTILINE), (
+        ".shellcheckrc must not disable checks repo-wide"
+    )

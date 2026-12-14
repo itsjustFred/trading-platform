@@ -436,6 +436,7 @@ section (`{}`) is the rule-free run (`runner/engines/rules.py::normalize_rule_se
 | grid: `runner/backtest_grid.py::run_backtest_grid`, `python -m runner.cli grid`, `python -m runner.backtest_grid` | `rules=` / `--rules JSON`, applied on all three cell routes: the job-spec route (`runner/job_grid.py::probe_cell_job_spec` puts it on the cell spec), the legacy direct route, and `--subprocess` (forwarded to the `runner.cli run` child as the canonical JSON, `runner/engines/rules.py::canonical_rule_set`) |
 | matrix: `runner/backtest_matrix.py::run_backtest_matrix`, `python -m runner.cli matrix`, `python -m runner.backtest_matrix` | `rules=` / `--rules JSON`, handed to every strategy's grid |
 | walk-forward: `runner/walkforward.py::run_walkforward`, `python -m runner.cli walkforward` | `rules=` / `--rules JSON`, applied to every IS and OOS fold through `runner/job_trials.py::route_window_config` |
+| viewer: `POST /api/backtests/run` (`viewer/routers/backtests.py::run_backtest`) | the request's `rules` field, validated as `runner/engines/rules.py::BacktestRuleSet` (422 on an unknown rule or field), then the spec's `rules` section on the `runner.job_viewer` route (`runner/job_viewer.py::ViewerJobSpecRequest`) or `--rules JSON` on the legacy `runner.cli run` route; kept in the task's recovery spec. The Create Backtest form sets it in its collapsed "Additional settings" section (`frontend/src/lib/backtestRules.ts::buildBacktestRules`; a rule left switched off is not sent, so an untouched section sends no rules) |
 | optimizer (`runner/optimizer.py`) | taken from the base backtest's `meta.data["rules_config"]` and applied to every trial, validation and holdout window (#595) |
 
 Refused, not ignored:
@@ -506,18 +507,21 @@ supplied from outside, so it documents the run rather than gating it.
 block (`{"job_spec": n, "legacy": m, "fallback_reasons": {reason: count}}`,
 on the optimizer result and the walk-forward report) and logged once per
 reason at WARNING; a fallback caused by a routing or builder bug logs at
-ERROR with its traceback every time it happens. Reasons (`runner/job_trials.py`):
+ERROR with its traceback every time it happens. A window whose legacy build
+the builder then refuses is counted before the refusal propagates to the
+caller with its `__cause__` intact, and both the routing error that sent it
+there and the builder's refusal are logged. Reasons (`runner/job_trials.py`):
 
 | reason | when |
 | --- | --- |
 | `routing_disabled` | `ROUTING_ENABLED` is off (differential tests, escape hatch) |
 | `engine_not_expressible` | anything but the native adapter |
 | `symbols_not_single` | a multi-symbol window (a spec expands to one-symbol jobs; the shared-account `symbols_mode: together` form is #608) |
-| `engine_knob_not_in_spec` | `allow_fallback_stop` off, `reject_missing_stop`, `require_explicit_column_roles`, `fixed_risk_*`, or a `data_source` the spec has no field for |
+| `engine_knob_not_in_spec` | a knob the spec cannot express: a caller-chosen `data_source` (the spec pins the source itself) or a `signal_exit_fill` outside the spec's two values. `allow_fallback_stop`, `reject_missing_stop`, `require_explicit_column_roles` and `fixed_risk_*` are carried in the window spec payload (`runner/job_trials.py::_route`), not gated |
 | `strategy_unresolvable` | the strategy file is not a registered strategy under `strategies/` (or its slug resolves to another file) |
-| `data_shape` | no dataset, datasets under several sources, the pinned source selecting a different file than the unfiltered lookup (base or intrabar timeframe), or a single-price frame (`fills: bid_ask` cannot be honoured) |
+| `data_shape` | a timeframe outside the store's `STORE_TIMEFRAMES`, no dataset, datasets under several sources, the pinned source selecting a different file than the unfiltered lookup (base or intrabar timeframe), or a single-price frame (`fills: bid_ask` cannot be honoured) |
 | `store_fault` | a store/manifest/frame read raised (`OSError`/`ValueError`); the legacy path reports its own error. Any other exception type is a routing bug: still marked, but logged at ERROR with its traceback |
-| `spec_invalid` | the assembled spec failed validation (e.g. a naive or non-UTC window bound). A valid spec the shared builder then refuses is a builder bug: logged at ERROR with its traceback |
+| `spec_invalid` | the assembled spec failed validation (e.g. a naive or non-UTC window bound, a `modeling_resolution` the spec refuses). A valid spec the shared builder then refuses, or an engine-config build the spec's own request fails, is a routing bug: the window keeps the legacy build and the error is logged at ERROR with its traceback |
 | `request_not_canonical` | the spec cannot reproduce the request's own spelling of a carried field (`eurusd` symbol, a `...Z` window bound, a `strategy_name` that is not the registry slug), or drops one — `runner/job_trials.py::_not_echoed` compares every `EngineRunRequest` field the spec carries, so the routed config can never differ from the legacy one by spelling or by a dropped field |
 
 `tests/test_job_spec_window_routing.py::test_every_engine_run_request_field_is_carried_or_falls_back`
@@ -819,8 +823,18 @@ artifact is an allowlist — `summary.json` at the root and the four
 `run_job` output names one level down, nothing else — and every result
 directory must carry all four outputs (with `result.json` a JSON object), match the `summary.json` jobs
 index exactly (a truncated upload that dropped a whole directory is
-refused), and have its `job.json` verified against the dispatched spec,
-all inside the download temp dir — before anything is copied into
+refused), and have its `job.json` verified against the dispatched spec.
+Each directory is then cross-checked against its own `summary.json` entry
+(`scripts/dispatch_backtest_job.py::_verify_job_contents`): the entry's
+`strategy`/`symbol`/`timeframe` must equal the directory's `job.json`, its
+`stats` must equal `stats.json` (compared as canonical JSON, so identical
+`NaN`s match) and its `trade_count` must equal the row count of the fully read
+`trades.parquet`; a missing, mistyped or differing field — or a directory
+listed twice — is refused, naming the directory and the field. Whole-dict
+equality on `stats` is sound because the sanitizer filters both copies
+through the same `_sanitize_stats` (keyed on the same timeframe once the
+identity check has passed), so no key subset is needed. All of this runs
+inside the download temp dir — before anything is copied into
 `--out` — and a mismatch fails loudly leaving the destination untouched.
 
 ```bash

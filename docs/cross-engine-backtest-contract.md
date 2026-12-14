@@ -81,6 +81,61 @@ parent Cleanup 16 record.
   records `signal_timestamp`, `fill_timestamp`, `fill_delay_seconds` and
   `slippage_bps` so the difference stays auditable.
 
+### Unpriced fill bars (native)
+
+A NaN OHLC cell is the missing-bar convention (`runner/engines/_shared.py::bar_price`):
+comparisons against it stay False, so a level checked against that cell does
+not trigger. That is per cell and per side: on a two-sided frame a level the
+order trades on the ask is checked against the `ask_*` columns, so a NaN bid
+cell does not suppress it while the ask is priced. A fill price that comes out
+non-finite or not > 0 - an all-NaN bar, or a zero print - is refused with a
+`ValueError` naming the bar, instead of booking a NaN entry or exit:
+
+- an entry fill (`runner/engine_pkg/trading_engine.py::TradeEngine._fill_pending_orders`);
+- any exit leg (`runner/engine_pkg/trading_engine.py::TradeEngine._close_partial`,
+  #647): a parked signal exit landing on an all-NaN bar, or an end-of-data
+  close on an unpriced last close. A NaN exit used to set `pnl=NaN`, which
+  made realized P&L and every later equity point NaN and published the totals
+  as null.
+
+**What counts as an unpriced cell.** Three readers decide it for the native
+engine - `runner/engines/_shared.py::bar_price` (whole bar; unpriced is NaN),
+`runner/engines/_shared.py::intrabar_price` (intrabar sub-bar; unpriced is
+`None`, "no chronology") and the ask-side reader
+`runner/engines/_shared.py::_row_value` - and all three delegate to one
+verdict, `runner/engines/_shared.py::_read_bar_cell` (#682), so they can never
+disagree about a spelling:
+
+- **unpriced**: exactly what pandas calls a missing cell - float/numpy `NaN`,
+  `pd.NA`, `pd.NaT`, `Decimal("NaN")`;
+- **a price**: any finite number, including a numeric string (`"100.5"`) or a
+  `Decimal`;
+- **refused** with a `ValueError` naming the field and bar: booleans, `+/-inf`,
+  an absent (`None`) cell on the whole-bar and intrabar reads, and anything
+  unparseable - including the *text* spellings of NaN (`"nan"`, `" NaN "`,
+  `"-nan"`) and `Decimal("sNaN")`. A string in a numeric column is corrupt
+  data, not a missing-bar marker, so the reader fails closed rather than
+  trading on it or silently skipping the sub-bar.
+
+The live money path has no unpriced concept: `shared/money.py::parse_money`
+refuses every NaN spelling, and the carve-out above sits in front of it in the
+bar readers only - it is not part of `parse_money`.
+
+A `level` signal exit reads the exit bar's high/low through `bar_price` as
+well (`runner/engine_pkg/trading_engine.py::TradeEngine._close_position`): an
+unpriced high/low makes the level unreachable (market fill, flagged
+`exit_level_unreachable`), a corrupt one refuses the run.
+
+**A window with no price at all refuses.** Since #636 a run whose frame has a
+required OHLC column (`open`, `high`, `low`, `close`) that is absent, or whose
+every bar of it is NaN, is refused up front with a `ValueError` naming the
+column(s) (`runner/engine_pkg/trading_engine.py::TradeEngine.run`), instead of
+completing with no intrabar stop/TP and NaN excursions. That is the dataset
+shape `shared/ohlcv_store.py::read_frame` produces for a column a dataset
+lacks. Gapped data - some NaN bars in a present column - still runs under the
+missing-bar convention above; one priced bar is enough. Pinned by
+`tests/test_nonfinite_coercions.py::test_native_engine_run_refuses_every_required_ohlc_column_entirely_unpriced`.
+
 ### Pending entry orders (stop/limit entries, #525)
 
 A native entry signal may rest as a pending order instead of filling at the
@@ -782,7 +837,20 @@ so cross-engine stat comparisons must account for the different curve basis:
   (total return is identical to the old realized-only curve);
 - multi-symbol runs build ONE portfolio curve from the shared-equity-replayed
   trades; per-symbol paths are never summed;
-- a NaN close is not an observation: the last valid close stays the mark;
+- a NaN close is not an observation: the last valid close stays the mark.
+  The engine's own per-bar equity point follows the same rule
+  (`runner/engine_pkg/trading_engine.py::TradeEngine._mark_close`, #704): on an
+  unpriced bar (an all-NaN frame, a NaN close, or a bid/ask frame whose bid
+  close is blank - an all-NaN ask side alone is still a normal observation)
+  an open position keeps the last finite close as its mark, so the bar still
+  gets an equity point, equal to the previous one when nothing else changed,
+  and never a NaN. `TradeEngine._update_equity` (the curve point) and
+  `TradeEngine._mark_to_market_equity` (the loss breaker's pre-entry mark)
+  both read that one mark through `TradeEngine._unrealized_pnl`. Before any
+  close has been seen the position is marked at its entry price (zero
+  unrealized), the same fallback `runner/engines/mtm_equity.py::build_mark_to_market_curve`
+  uses. Per-position MAE/MFE skip an unpriced high/low rather than recording
+  it. Pinned by `tests/test_native_unpriced_mark.py`;
 - runs of unchanged equity with no open position at the running equity peak
   are thinned to their end points (lossless for the daily resampling every
   ratio uses and for drawdown); underwater flat bars are kept, so

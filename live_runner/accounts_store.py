@@ -5,6 +5,7 @@ Split out of ``shared/database.py`` by owner (S01).
 from __future__ import annotations
 
 from collections.abc import (
+    Callable,
     Mapping,
 )
 from typing import (
@@ -13,6 +14,7 @@ from typing import (
 
 from sqlmodel import (
     Session,
+    col,
     select,
 )
 
@@ -119,6 +121,46 @@ def set_live_adapter_state(
 
 
 
+def update_live_adapter_state(
+    account_id: str,
+    key: str,
+    update: Callable[[dict[str, Any] | None], Mapping[str, Any]],
+) -> dict[str, Any]:
+    """Read-modify-write ``(account_id, key)`` in ONE ``BEGIN IMMEDIATE`` transaction.
+
+    ``update`` receives the stored value (``None`` when unset) and returns the
+    value to write. Holding the write lock across the read is what lets two
+    writers that each merge their own part keep each other's (#692); a plain
+    :func:`set_live_adapter_state` is last-writer-wins. ``update`` runs inside
+    the transaction, so it must be quick and must not touch the database.
+    Returns the written value.
+    """
+    normalized_account_id = _adapter_state_part(account_id, "account_id")
+    normalized_key = _adapter_state_part(key, "key")
+    init_db()
+    state_id = _adapter_state_id(normalized_account_id, normalized_key)
+    with get_session() as session:
+        session.connection().exec_driver_sql(_SQLITE_BEGIN_IMMEDIATE)
+        record = session.get(LiveAdapterStateModel, state_id)
+        current = (
+            dict(record.value_json)
+            if record is not None and isinstance(record.value_json, dict)
+            else None
+        )
+        value = dict(update(current))
+        if record is None:
+            record = LiveAdapterStateModel(
+                id=state_id,
+                account_id=normalized_account_id,
+                key=normalized_key,
+            )
+        record.value_json = value
+        record.updated_at = _utcnow_naive()
+        session.add(record)
+        session.commit()
+    return dict(value)
+
+
 def save_live_balance(record: LiveBalanceRecord) -> None:
     init_db()
     with get_session() as session:
@@ -132,7 +174,7 @@ def save_live_balance(record: LiveBalanceRecord) -> None:
 def list_live_accounts() -> list[LiveAccountConfig]:
     init_db()
     with get_session() as session:
-        rows = session.exec(select(LiveAccountModel).order_by(LiveAccountModel.id.asc())).all()
+        rows = session.exec(select(LiveAccountModel).order_by(col(LiveAccountModel.id).asc())).all()
     return [row.to_live_account() for row in rows]
 
 
@@ -355,7 +397,7 @@ def list_live_balances(account_id: str) -> list[LiveBalanceRecord]:
         rows = session.exec(
             select(LiveBalanceModel)
             .where(LiveBalanceModel.account_id == account_id)
-            .order_by(LiveBalanceModel.timestamp.asc(), LiveBalanceModel.id.asc())
+            .order_by(col(LiveBalanceModel.timestamp).asc(), col(LiveBalanceModel.id).asc())
         ).all()
     return [row.to_live_balance() for row in rows]
 
@@ -373,7 +415,7 @@ def get_latest_live_balance(account_id: str) -> LiveBalanceRecord | None:
         row = session.exec(
             select(LiveBalanceModel)
             .where(LiveBalanceModel.account_id == normalized_account_id)
-            .order_by(LiveBalanceModel.timestamp.desc(), LiveBalanceModel.id.desc())
+            .order_by(col(LiveBalanceModel.timestamp).desc(), col(LiveBalanceModel.id).desc())
             .limit(1)
         ).first()
     if row is None:
@@ -410,8 +452,8 @@ def get_latest_live_balances(account_ids: list[str]) -> dict[str, LiveBalanceRec
         row_budget = max(len(normalized_ids) * _LATEST_BALANCES_ROW_BUDGET, 1)
         rows = session.exec(
             select(LiveBalanceModel)
-            .where(LiveBalanceModel.account_id.in_(normalized_ids))
-            .order_by(LiveBalanceModel.timestamp.desc(), LiveBalanceModel.id.desc())
+            .where(col(LiveBalanceModel.account_id).in_(normalized_ids))
+            .order_by(col(LiveBalanceModel.timestamp).desc(), col(LiveBalanceModel.id).desc())
             .limit(row_budget)
         ).all()
 
