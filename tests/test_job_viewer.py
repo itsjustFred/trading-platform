@@ -28,6 +28,7 @@ from typing import Any
 import pandas as pd
 import pytest
 
+import shared.backtest_store
 from runner.cli import cmd_run
 from runner.engines.registry import get_engine
 from runner.fees import ZeroFeeModel
@@ -40,7 +41,6 @@ from runner.job import (
 )
 from runner.run_request import EngineRunRequest, build_backtest_config
 from shared import ohlcv_store
-import shared.backtest_store
 from shared.models import BacktestResult, IndicatorSeries
 from shared.strategy_registry import DEFAULT_STRATEGIES_DIR
 from tests.helpers import deterministic_ohlcv_frame, two_sided_ohlcv_frame
@@ -1448,6 +1448,11 @@ def test_job_viewer_persists_through_the_store(store, tmp_path, monkeypatch):
         )
 
     assert len(store_saves) == 1, "the job-path child must persist via the store"
+    # A healthy store must not raise the SQLite caveat: the warning belongs to
+    # the failing-SQLite path pinned by the next test.
+    assert not [r for r in records if r.levelname == "WARNING"], [
+        r.getMessage() for r in records if r.levelname == "WARNING"
+    ]
     result, written = store_saves[0]
     assert result.meta.id.startswith("native-")
     assert written == output_path
@@ -1480,7 +1485,7 @@ def test_job_viewer_survives_a_sqlite_persist_failure(store, tmp_path, monkeypat
 
     def save_without_sqlite(result, **kwargs):
         kwargs["sqlite"] = False
-        written = real_save(result, **kwargs)
+        real_save(result, **kwargs)
         raise shared.backtest_store.BacktestSqlitePersistError("database is locked")
 
     monkeypatch.setattr(shared.backtest_store, "save", save_without_sqlite)

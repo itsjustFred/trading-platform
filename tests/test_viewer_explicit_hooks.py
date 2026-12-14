@@ -19,7 +19,7 @@ def _read(path: str) -> str:
     return (Path(__file__).resolve().parents[1] / path).read_text(encoding="utf-8")
 
 
-def test_legacy_hook_injection_is_explicit_not_import_time():
+def test_legacy_hook_injection_is_explicit_not_import_time(monkeypatch):
     import viewer.main as viewer_main
 
     # The module-level statements are gone; injection happens via a function.
@@ -53,8 +53,14 @@ def test_legacy_hook_injection_is_explicit_not_import_time():
     # And installing the hooks wires the wrappers into the legacy module.
     import viewer.core as legacy
 
-    before = legacy._create_task_record
+    # Start from a known un-installed state (restored by monkeypatch) so the
+    # assertions below prove the call rewired the module, rather than passing
+    # because another test already installed the hooks in this process.
+    before = object()
+    monkeypatch.setattr(viewer_main._viewer_state, "_LEGACY_HOOKS_INSTALLED", False)
+    monkeypatch.setattr(legacy, "_create_task_record", before)
     viewer_main.install_legacy_task_hooks()
+    assert legacy._create_task_record is not before
     assert legacy._create_task_record is viewer.http_helpers._create_task_record
     assert legacy._get_task is viewer.http_helpers._get_task
     assert legacy._update_task_fields is viewer.http_helpers._update_task_fields

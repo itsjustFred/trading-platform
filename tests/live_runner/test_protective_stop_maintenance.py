@@ -200,8 +200,7 @@ def test_run_daemon_starts_the_protective_maintenance_loop(
     """The daemon must actually create the protective-stop maintenance
     task: removing it would leave expired and aged-out stops unhealed
     until the next adapter connect."""
-    from live_runner import daemon
-    from live_runner import daemon_supervisor
+    from live_runner import daemon, daemon_supervisor
 
     calls: list[object] = []
 
@@ -255,8 +254,7 @@ def test_run_daemon_wires_protective_maintenance_own_eligibility(
     helper, not ``_trailing_eligible_adapters``: swapping them back would
     silently drop every real-money adapter from protective coverage once
     the platform block is lifted (M48/M49)."""
-    from live_runner import daemon
-    from live_runner import daemon_supervisor
+    from live_runner import daemon, daemon_supervisor
 
     calls: list[object] = []
 
