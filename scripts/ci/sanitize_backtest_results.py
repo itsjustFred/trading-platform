@@ -244,10 +244,24 @@ def sanitize_tree(root: Path) -> list[Path]:
     failed before ``runner.job`` wrote anything still reaches the upload
     step, which warns on no files). Invalid JSON fails loudly — a corrupt
     result file must not ship silently — and so does any file outside
-    ``_ALLOWED_FILE_NAMES``.
+    ``_ALLOWED_FILE_NAMES`` or a leftover ``.swap-*`` directory of a killed
+    ``run_job``.
     """
     if not root.is_dir():
         return []
+    # ``shared.atomic_io::replace_directory_atomically`` stages and parks job
+    # directories as hidden ``.swap-*`` siblings; a run killed mid-swap leaves
+    # them behind holding a full generation under allow-listed file names.
+    leftovers = sorted(
+        str(path.relative_to(root))
+        for path in root.rglob(".swap-*")
+        if path.is_dir()
+    )
+    if leftovers:
+        raise ValueError(
+            "refusing to sanitize: leftover directory-swap siblings of a "
+            f"killed run would ship as job directories: {', '.join(leftovers)}"
+        )
     stray = sorted(
         str(path.relative_to(root))
         for path in root.rglob("*")
