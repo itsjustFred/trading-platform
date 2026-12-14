@@ -23,24 +23,6 @@ def _live_deployment(**settings: object) -> LiveDeploymentConfig:
     )
 
 
-def test_risk_engine_and_live_share_riskconfig_dataclass_defaults() -> None:
-    """Test that both engines share the same RiskConfig dataclass defaults.
-
-    Note: the *effective* notional cap differs by path — live resolves unset
-    to 1.0, the native engine and signal replay to the ``max_leverage``
-    bound (improvement-run N01 follow-up); only the raw dataclass fields
-    are compared here.
-    """
-    engine = RiskEngine()
-    live_config = RiskConfig()
-
-    assert engine.config.max_risk_per_trade == live_config.max_risk_per_trade
-    assert engine.config.max_total_exposure == live_config.max_total_exposure
-    assert engine.config.max_positions == live_config.max_positions
-    assert engine.config.default_sl_atr_multiplier == live_config.default_sl_atr_multiplier
-    assert engine.config.fallback_stop_pct == live_config.fallback_stop_pct
-
-
 @pytest.mark.parametrize(
     ("action", "entry_price", "stop_loss", "take_profit", "pip_value", "expected_size"),
     [

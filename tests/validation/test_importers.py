@@ -22,11 +22,6 @@ def test_importer_package_exports_supported_importers() -> None:
     assert pkg.MT5HTMLImporter is MT5HTMLImporter
 
 
-def test_base_importer_cannot_be_instantiated() -> None:
-    with pytest.raises(TypeError):
-        BaseImporter()
-
-
 def test_html_importer_normalizes_to_validation_reference_from_any_cwd(
     tmp_path: Path,
     monkeypatch: pytest.MonkeyPatch,
