@@ -742,6 +742,11 @@ class LiveTrailingStopManager:
             resized = await self._resize_stop(adapter, current)
             if resized is None:
                 # Shutting down: the resize was refused before it started.
+                logger.warning(
+                    "Protective-stop resize refused during shutdown; the "
+                    "broker-side stop stays as it is and the resize is retried",
+                    extra={"data": dict(context)},
+                )
                 return True
             if resized:
                 logger.info(

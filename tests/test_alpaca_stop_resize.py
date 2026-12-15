@@ -234,3 +234,38 @@ def test_a_failed_resize_placement_puts_a_stop_back(monkeypatch) -> None:
     assert client.cancelled == ["bracket-stop-1"]
     assert restored == [(_SYMBOL, 141.0)]
     assert "place_failed" in _alert_reasons(audits)
+
+
+def test_a_stop_on_the_wrong_side_of_the_position_is_not_touched(monkeypatch) -> None:
+    """A buy stop never protects a long: it is not this position's stop to resize."""
+    client, adapter, _audits, _entry_id, stop = _oversized_bracket(monkeypatch)
+    wrong_side = ProtectiveStop(
+        order_id=stop.order_id,
+        symbol=stop.symbol,
+        side="buy",
+        stop_price=stop.stop_price,
+        qty=stop.qty,
+    )
+
+    assert _resize(adapter, wrong_side) is False
+    assert client.cancelled == []
+    assert client.submitted == []
+
+
+def test_a_busy_account_lock_skips_the_resize(monkeypatch, caplog) -> None:
+    """A submit section holding the account lock is waited out, then skipped."""
+    client, adapter, _audits, _entry_id, stop = _oversized_bracket(monkeypatch)
+    monkeypatch.setattr(alpaca_module, "_EXPIRED_STOP_HEAL_LOCK_TIMEOUT_SECONDS", 0.05)
+
+    async def _scenario() -> bool:
+        async with alpaca_module.account_order_placement(
+            adapter.order_placement_account_id
+        ):
+            return await adapter.resize_protective_stop(stop)
+
+    with caplog.at_level(logging.WARNING):
+        assert asyncio.run(_scenario()) is False
+
+    assert client.cancelled == []
+    assert client.submitted == []
+    assert any("lock stayed busy" in record.getMessage() for record in caplog.records)

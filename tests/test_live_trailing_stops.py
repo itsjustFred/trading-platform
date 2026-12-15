@@ -2374,6 +2374,47 @@ def test_a_resize_that_did_not_happen_keeps_the_pause_and_is_retried(
     assert manager._schedules[ACCOUNT].retry_at is None
 
 
+def test_a_second_oversized_stop_after_a_resize_is_reported_again(
+    live: _Live, surfaced, monkeypatch
+) -> None:
+    """A resize ends the reported pause, so the next mismatch alerts again."""
+    outcome = {"value": False}
+    calls: list[ProtectiveStop] = []
+
+    async def _resize(stop: ProtectiveStop) -> bool:
+        calls.append(stop)
+        if not outcome["value"]:
+            return False
+        held = abs(float(live.client.positions[0].qty))
+        live.client.orders = [
+            _FakeOrder(
+                f"stop-{len(calls)}", "AAPL", "sell", order_type="stop",
+                qty=held, stop_price=stop.stop_price,
+            ),
+        ]
+        return True
+
+    monkeypatch.setattr(live.adapter, "resize_protective_stop", _resize)
+    live.client.positions = [_FakePosition("AAPL", 6)]
+    manager = LiveTrailingStopManager()
+
+    # Refused first: the pause is reported once.
+    live.feed(manager, [100.0])
+    assert [message for message, _ in surfaced] == [_OVERSIZED_STOP_REPORT]
+
+    # Resized on the next bar, then a second partial fill halves the position
+    # again while the next resize is refused: that mismatch is a new transition.
+    outcome["value"] = True
+    live.feed(manager, [101.0])
+    outcome["value"] = False
+    live.client.positions = [_FakePosition("AAPL", 3)]
+    live.feed(manager, [102.0])
+
+    assert [message for message, _ in surfaced] == [_OVERSIZED_STOP_REPORT] * 2
+    assert surfaced[1][1]["stop_qty"] == 6.0
+    assert surfaced[1][1]["position_qty"] == 3.0
+
+
 def test_a_resize_that_raises_is_a_trailing_failure(
     live: _Live, surfaced, monkeypatch
 ) -> None:

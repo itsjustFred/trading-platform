@@ -10614,6 +10614,35 @@ class AlpacaLiveAdapter(BaseLiveAdapter):
                 and self._heal_quote_gap_is_structural(symbol)
                 and order_id not in self._heal_replace_quote_warned
             )
+            if purpose == _REPLACE_PURPOSE_RESIZE:
+                # The resize has no aged cancel to fall back on: the oversized
+                # stop stays in force and untrailed, and the trailing loop
+                # asks again on its next bar. A structural quote gap (crypto)
+                # means it never runs, so an operator has to resize by hand.
+                if warn_structural:
+                    self._heal_replace_quote_warned.add(order_id)
+                    logger.warning(
+                        "Alpaca protective-stop resize of %s on %s deferred "
+                        "(%s); the quote feed is structurally unavailable for "
+                        "this asset class, so the resize can never run - the "
+                        "oversized stop stays in force and untrailed until it "
+                        "is resized by hand",
+                        order_id,
+                        symbol,
+                        defer_reason,
+                        extra={"data": extra_data},
+                    )
+                else:
+                    logger.info(
+                        "Alpaca protective-stop resize of %s on %s deferred "
+                        "(%s); the stop stays in force and the trailing loop "
+                        "retries on its next bar",
+                        order_id,
+                        symbol,
+                        defer_reason,
+                        extra={"data": extra_data},
+                    )
+                return False
             if warn_structural:
                 self._heal_replace_quote_warned.add(order_id)
                 logger.warning(

@@ -292,7 +292,11 @@ opt-in is refused the same way. There is no path where the mode is silently igno
   close it skipped (up to 50). The pause also ends any failure run that was recorded before it,
   and clears a give-up: the pass that finds the oversized stop did reach the broker, so it counts
   as a success like any other pass. A resize that raises is a failed pass like any other (reported,
-  retried with backoff). A stop the broker reports no quantity for is trailed as usual.
+  retried with backoff, and - like any repeated failure - given up on after 40 minutes).
+  Crypto positions are never resized automatically: the quote feed the safety checks need is
+  stock-only, so the resize defers for good (one WARNING per stop,
+  `Alpaca protective-stop resize of <order> on <symbol> deferred ... structurally unavailable`)
+  and the stop stays untrailed until it is resized by hand. A stop the broker reports no quantity for is trailed as usual.
   A plain partial sell while the bracket legs rest is refused by Alpaca (`insufficient qty`: the
   legs reserve every share), and the live partial exit re-protects the remainder with an OCO of
   the exact quantity, so a signal-driven partial exit does not leave an oversized stop.
