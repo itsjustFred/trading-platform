@@ -67,6 +67,7 @@ from live_runner.base_adapter import (
     BaseLiveAdapter,
     ProtectiveStop,
     adapter_implements,
+    protective_stop_is_oversized,
 )
 from live_runner.ledger.store import find_latest_filled_live_entry_signals
 from live_runner.shutdown import BrokerMutationGate
@@ -115,12 +116,6 @@ TRAILING_GIVEN_UP_PROBE_SECONDS = 15 * 60
 #: (night, weekend, holiday), not late: the pass waits for the next boundary
 #: instead of hammering the broker every few minutes.
 TRAILING_BAR_GRACE_SECONDS = 900
-#: Slack allowed when comparing a stop order's quantity with the position's.
-#: Alpaca reports fractional quantities as floats (0.000143382 and friends), so
-#: a stop that matches the position to the last of its own digits must not be
-#: mistaken for one that covers more than is held.
-_STOP_QTY_TOLERANCE = 1e-9
-
 EntrySignalLoader = Callable[[list[str], list[str]], dict[str, dict[str, Any]]]
 
 
@@ -1023,8 +1018,7 @@ class LiveTrailingStopManager:
         A stop the broker reports no quantity for is trailed - nothing is known
         to be wrong with it.
         """
-        held = abs(_position_qty(position))
-        return stop.qty is not None and stop.qty > held + _STOP_QTY_TOLERANCE
+        return protective_stop_is_oversized(stop.qty, _position_qty(position))
 
     async def _resize_stop(
         self, adapter: BaseLiveAdapter, stop: ProtectiveStop

@@ -588,6 +588,24 @@ class OwnedPositionsResolution:
         )
 
 
+#: Slack allowed when comparing a protective stop's quantity with the position's
+#: (#258). Alpaca reports fractional quantities as floats (0.000143382 and
+#: friends), so a stop that matches the position to the last of its own digits
+#: must not be mistaken for one that covers more than is held. The trailing loop
+#: (which asks for a resize) and the adapter (which re-checks before it cancels)
+#: share this one number, so they cannot disagree about what "oversized" means.
+PROTECTIVE_STOP_QTY_TOLERANCE = 1e-9
+
+
+def protective_stop_is_oversized(stop_qty: float | None, held: float) -> bool:
+    """Whether a stop covering ``stop_qty`` covers more than ``held`` (#258).
+
+    A stop the broker reports no quantity for is not oversized - nothing is
+    known to be wrong with it.
+    """
+    return stop_qty is not None and stop_qty > abs(held) + PROTECTIVE_STOP_QTY_TOLERANCE
+
+
 @dataclass(frozen=True)
 class ProtectiveStop:
     """One working broker-side stop order that protects an open position.
@@ -988,6 +1006,15 @@ class BaseLiveAdapter(ABC):
         places: a broker that cannot change an order's quantity in place can
         only resize by cancel and re-place, and the implementation then owns
         putting protection back when the placement fails.
+
+        An implementation that cancels first must re-establish, under its own
+        order locks and before the cancel: a fresh read of the working book
+        and the position, that the stop is still working and still oversized
+        (``protective_stop_is_oversized``), that nothing else (an exit in
+        flight, a pending re-protection) is moving the position, and that the
+        replacement can be placed now (open session, stop not through the
+        market). The cancel must be recoverable after a crash, and a failed
+        placement must put protection back.
         """
         raise NotImplementedError(f"{type(self).__name__} cannot resize protective stops")
 

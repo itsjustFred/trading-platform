@@ -65,6 +65,7 @@ from live_runner.base_adapter import (
     is_unbounded_tp,
     live_quote_time_rule,
     order_not_submitted,
+    protective_stop_is_oversized,
     validate_live_quote_prices,
 )
 from live_runner.brokers.alpaca import (
@@ -213,6 +214,7 @@ _EXPIRED_STOP_REPLACE_CANCEL_ACTION = "alpaca_expired_stop_replace_cancel"
 #: loop resizes one that covers more than the position holds (#258).
 _REPLACE_PURPOSE_AGED = "aged_replace"
 _REPLACE_PURPOSE_RESIZE = "resize"
+_REPLACE_PURPOSES = frozenset({_REPLACE_PURPOSE_AGED, _REPLACE_PURPOSE_RESIZE})
 #: How long a replace-cancel intent stays heal-eligible proof. The cancel
 #: and the replacement are seconds apart, but the intent must outlive any
 #: plausible restart gap - a week covers outages and long weekends. It
@@ -9675,6 +9677,23 @@ class AlpacaLiveAdapter(BaseLiveAdapter):
                 },
             )
             return False
+        # The broker can accept the call and still answer with a terminal
+        # order (rejected/canceled on arrival): that is no protection, so it
+        # is a failed placement and the caller puts a stop back.
+        status = _order_status(order)
+        if status in {"rejected", "canceled", "expired", "done_for_day", "replaced"}:
+            await self._expired_stop_heal_alert(
+                symbol,
+                "place_failed",
+                {
+                    "leg_order_ids": leg_ids,
+                    "entry_signal_id": entry_signal_id,
+                    "stop_price": stop_price,
+                    "take_profit_price": take_profit_price,
+                    "order_status": status,
+                },
+            )
+            return False
         await self._register_reprotect_attribution(
             client,
             {"entry_signal_id": entry_signal_id, "symbol": symbol, "side": side},
@@ -9712,7 +9731,9 @@ class AlpacaLiveAdapter(BaseLiveAdapter):
             outcome,
             extra={
                 "data": {
-                    "alert": "expired_entry_stop_reprotect",
+                    # ``shared/alerts.py`` routes a record carrying the ``alert``
+                    # marker past its level floor: a routine resize is no page.
+                    **({} if routine else {"alert": "expired_entry_stop_reprotect"}),
                     "account_id": self.account_id,
                     "symbol": symbol,
                     "entry_signal_id": entry_signal_id,
@@ -10497,6 +10518,10 @@ class AlpacaLiveAdapter(BaseLiveAdapter):
         placement differ - a resize is routine, not a lost order. Returns
         whether the replacement was placed.
         """
+        if purpose not in _REPLACE_PURPOSES:
+            # An unknown purpose must not silently inherit either log level:
+            # the aged replace is an ALERT, the resize is routine.
+            raise ValueError(f"unknown protective-stop replace purpose {purpose!r}")
         leg_ids = sorted(
             {
                 str(
@@ -10609,10 +10634,16 @@ class AlpacaLiveAdapter(BaseLiveAdapter):
             # recorded level: up to one maintenance interval with no
             # working stop. That gap is designed, but it must not stay
             # silent: WARNING once per order, INFO after.
+            # The resize keeps its own dedupe key: its warning says something
+            # different (no aged-cancel fallback is coming soon), so an aged
+            # warning for the same order must not swallow it.
+            warned_key = (
+                f"resize:{order_id}" if purpose == _REPLACE_PURPOSE_RESIZE else order_id
+            )
             warn_structural = (
                 quote_unusable is not None
                 and self._heal_quote_gap_is_structural(symbol)
-                and order_id not in self._heal_replace_quote_warned
+                and warned_key not in self._heal_replace_quote_warned
             )
             if purpose == _REPLACE_PURPOSE_RESIZE:
                 # The resize has no aged cancel to fall back on: the oversized
@@ -10620,13 +10651,15 @@ class AlpacaLiveAdapter(BaseLiveAdapter):
                 # asks again on its next bar. A structural quote gap (crypto)
                 # means it never runs, so an operator has to resize by hand.
                 if warn_structural:
-                    self._heal_replace_quote_warned.add(order_id)
+                    self._heal_replace_quote_warned.add(warned_key)
                     logger.warning(
                         "Alpaca protective-stop resize of %s on %s deferred "
                         "(%s); the quote feed is structurally unavailable for "
                         "this asset class, so the resize can never run - the "
                         "oversized stop stays in force and untrailed until it "
-                        "is resized by hand",
+                        "is resized by hand (or Alpaca's ~90-day aged cancel "
+                        "lets the lost-stop heal re-place it over the held "
+                        "quantity)",
                         order_id,
                         symbol,
                         defer_reason,
@@ -10797,6 +10830,11 @@ class AlpacaLiveAdapter(BaseLiveAdapter):
                 else "stop_replaced_before_aged_cancel"
             )
         if request is None:
+            # The old order is already canceled and the builder alerted why
+            # no replacement can be built: put *some* stop back rather than
+            # leave the position naked.
+            if stop_price is not None:
+                await self._restore_stop(client, symbol, stop_price)
             return False
         placed = await self._submit_reprotect_stop(
             client,
@@ -11400,9 +11438,7 @@ class AlpacaLiveAdapter(BaseLiveAdapter):
                     stop_qty = parse_optional(_order_attr(item, "qty", None))
                 except MoneyParseError:
                     return False
-                if stop_qty is None or stop_qty <= abs(qty) + self.position_qty_tolerance(
-                    symbol
-                ):
+                if not protective_stop_is_oversized(stop_qty, qty):
                     # Nothing to resize any more (a leg filled, or the stop was
                     # resized elsewhere since the caller read it).
                     return False
@@ -11441,7 +11477,7 @@ class AlpacaLiveAdapter(BaseLiveAdapter):
         for parent, item in AlpacaLiveAdapter._iter_working_items(orders, symbol):
             if _control_order_id(_order_attr(item, "id")) != order_id:
                 continue
-            if "stop" not in _order_type(item):
+            if _order_type(item) not in {"stop", "stop_limit"}:
                 return None
             return (None if item is parent else parent), item
         return None

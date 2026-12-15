@@ -272,10 +272,12 @@ opt-in is refused the same way. There is no path where the mode is silently igno
   is waited out of the book, the position is re-read and one GTC replacement is placed over the
   quantity held - an `oco` with the recorded stop and take-profit when a take-profit still rested,
   otherwise a plain stop. A crash after the cancel leaves a cancel the next maintenance pass reads
-  as its own and heals; a refused placement puts a stop back at the recorded level. A successful
+  as its own and heals; a failed placement - refused by the broker, answered with a terminal
+  order, or a replacement that cannot be built - puts a stop back at the recorded level. A successful
   resize is logged at INFO (`Resized an oversized live protective stop to the quantity held`) and
   audited (`alpaca_expired_entry_stop_heal`, outcome `oco_resized_to_position` or
-  `stop_resized_to_position`); the pass asks for an early retry, which trails the resized stop and
+  `stop_resized_to_position`) without the `data.alert` marker, so it does not page; the pass
+  asks for an early retry, which trails the resized stop and
   applies every close the resize pass left unprocessed.
   Until a resize goes through - deferred (closed session, unusable quote, stop through the
   market), refused by a safety check (alerted by the adapter as
@@ -296,7 +298,9 @@ opt-in is refused the same way. There is no path where the mode is silently igno
   Crypto positions are never resized automatically: the quote feed the safety checks need is
   stock-only, so the resize defers for good (one WARNING per stop,
   `Alpaca protective-stop resize of <order> on <symbol> deferred ... structurally unavailable`)
-  and the stop stays untrailed until it is resized by hand. A stop the broker reports no quantity for is trailed as usual.
+  and the stop stays untrailed until it is resized by hand. Without that, Alpaca's ~90-day aged
+  cancel is the eventual fallback: the lost-stop heal then re-places the stop over the held
+  quantity. A stop the broker reports no quantity for is trailed as usual.
   A plain partial sell while the bracket legs rest is refused by Alpaca (`insufficient qty`: the
   legs reserve every share), and the live partial exit re-protects the remainder with an OCO of
   the exact quantity, so a signal-driven partial exit does not leave an oversized stop.

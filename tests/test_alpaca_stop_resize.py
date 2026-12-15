@@ -134,8 +134,14 @@ def test_an_oversized_bracket_stop_is_resized_to_the_held_quantity_as_one_oco(
         row.get("detail", {}).get("outcome") == "oco_resized_to_position"
         for row in audits
     )
-    # A routine resize is not an alert.
+    # A routine resize is not an alert: no ERROR, and no ``data.alert`` marker
+    # (which the ops alert sink would page on whatever the level).
     assert not [record for record in caplog.records if record.levelno >= logging.ERROR]
+    assert not [
+        record
+        for record in caplog.records
+        if (getattr(record, "data", None) or {}).get("alert")
+    ]
 
 
 def test_the_resize_cancel_is_durable_before_it_is_sent(monkeypatch) -> None:
@@ -269,3 +275,126 @@ def test_a_busy_account_lock_skips_the_resize(monkeypatch, caplog) -> None:
     assert client.cancelled == []
     assert client.submitted == []
     assert any("lock stayed busy" in record.getMessage() for record in caplog.records)
+
+
+def _stub_restore(monkeypatch, adapter) -> list[tuple[str, float]]:
+    restored: list[tuple[str, float]] = []
+
+    async def _restore_stop(_client, symbol, stop_price, **_kwargs):
+        restored.append((symbol, stop_price))
+        return True
+
+    monkeypatch.setattr(adapter, "_restore_stop", _restore_stop)
+    return restored
+
+
+def test_a_replacement_rejected_on_arrival_puts_a_stop_back(monkeypatch) -> None:
+    """An accepted call answered with a terminal order is no protection."""
+    client, adapter, audits, _entry_id, stop = _oversized_bracket(monkeypatch)
+    restored = _stub_restore(monkeypatch, adapter)
+    submitted: list[object] = []
+
+    def _submit(order_data):
+        submitted.append(order_data)
+        return _FakeOrder("rejected-1", _SYMBOL, "sell", qty=_HELD, status="rejected")
+
+    client.submit_order = _submit
+
+    assert _resize(adapter, stop) is False
+    assert len(submitted) == 1
+    assert restored == [(_SYMBOL, 141.0)]
+    assert "place_failed" in _alert_reasons(audits)
+
+
+def test_an_unbuildable_replacement_puts_a_stop_back(monkeypatch) -> None:
+    """A standalone stop-limit whose limit nobody can read cannot be rebuilt.
+
+    The cancel has already landed by then, so the position must not be left
+    without any stop.
+    """
+    entry_id = str(uuid4())
+    stop_limit = _FakeOrder(
+        "standalone-sl-1",
+        _SYMBOL,
+        "sell",
+        order_type="stop_limit",
+        qty=_ENTRY_QTY,
+        stop_price=141.0,
+        status="new",
+    )
+    stop_limit.limit_price = None
+    client = _FakeTradingClient(
+        positions=[_FakePosition(_SYMBOL, _HELD)], orders=[stop_limit]
+    )
+    audits, adapter = _patch_heal_ledger(
+        monkeypatch, ledger_qty=_HELD, entry_signal_id=entry_id
+    )
+    adapter._trading_client = client
+    restored = _stub_restore(monkeypatch, adapter)
+
+    stop = ProtectiveStop(
+        order_id="standalone-sl-1",
+        symbol=_SYMBOL,
+        side="sell",
+        stop_price=141.0,
+        qty=_ENTRY_QTY,
+    )
+    assert _resize(adapter, stop) is False
+    assert client.cancelled == ["standalone-sl-1"]
+    assert client.submitted == []
+    assert restored == [(_SYMBOL, 141.0)]
+    assert "unusable_stop_level" in _alert_reasons(audits)
+
+
+def test_the_resize_defers_while_the_stop_is_through_the_market(monkeypatch) -> None:
+    """A stop at or above the bid would fill on arrival: the old stop stays."""
+    client, adapter, _audits, _entry_id, stop = _oversized_bracket(monkeypatch)
+
+    async def _quote(_symbol):
+        return 140.0, 140.5, None
+
+    monkeypatch.setattr(adapter, "_heal_usable_quote", _quote)
+
+    assert _resize(adapter, stop) is False
+    assert client.cancelled == []
+    assert client.submitted == []
+
+
+def test_a_structural_quote_gap_defers_the_resize_and_warns_once(
+    monkeypatch, caplog
+) -> None:
+    """Crypto: the quote the checks need never comes, so the operator is told once."""
+    client, adapter, _audits, _entry_id, stop = _oversized_bracket(monkeypatch)
+
+    async def _quote(_symbol):
+        return 0.0, 0.0, "get_quote is stock-only"
+
+    monkeypatch.setattr(adapter, "_heal_usable_quote", _quote)
+    monkeypatch.setattr(adapter, "_heal_quote_gap_is_structural", lambda _symbol: True)
+    # An earlier aged-replace warning for the same order must not swallow it.
+    adapter._heal_replace_quote_warned.add("bracket-stop-1")
+
+    with caplog.at_level(logging.INFO):
+        assert _resize(adapter, stop) is False
+        assert _resize(adapter, stop) is False
+
+    assert client.cancelled == []
+    assert client.submitted == []
+    warnings = [
+        record
+        for record in caplog.records
+        if record.levelno == logging.WARNING and "resized by hand" in record.getMessage()
+    ]
+    assert len(warnings) == 1
+
+
+def test_an_unknown_replace_purpose_is_refused(monkeypatch) -> None:
+    """Neither log level may be inherited silently by a purpose nobody handled."""
+    client, adapter, _audits, _entry_id, _stop = _oversized_bracket(monkeypatch)
+
+    with pytest.raises(ValueError, match="unknown protective-stop replace purpose"):
+        asyncio.run(
+            adapter._replace_expiring_stop(
+                client, _SYMBOL, (_HELD, "sell"), [], purpose="reprice"
+            )
+        )
