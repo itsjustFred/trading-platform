@@ -77,12 +77,14 @@ ALPACA_OVERRIDES = frozenset(
         "listen_executions",
         "pending_entry_order_types",
         "position_qty_tolerance",
+        "resize_protective_stop",
         "round_pending_entry_level",
         "round_stop_price",
         "submit_order",
         "supports_cancel_orders",
         "supports_flatten",
         "supports_market_data_timeframe",
+        "supports_protective_stop_resize",
         "supports_stop_amendment",
         "working_order_ids",
     }
@@ -152,7 +154,8 @@ CTRADER_OVERRIDES = frozenset(
 
 #: Members cTrader deliberately INHERITS: it cannot amend broker-side stops
 #: (``supports_stop_amendment`` stays ``False`` and the amendment/listing
-#: methods keep their ``NotImplementedError`` defaults), stop prices need no
+#: methods keep their ``NotImplementedError`` defaults, and so does the #258
+#: resize of a stop that covers more than the position holds), stop prices need no
 #: rounding hook, ``backfill_commissions`` is a no-op, and the order-lock
 #: members keep the base implementation.
 CTRADER_INHERITED = frozenset(
@@ -163,7 +166,9 @@ CTRADER_INHERITED = frozenset(
         "list_protective_stops",
         "order_placement_account_id",
         "order_placement_lock",
+        "resize_protective_stop",
         "round_stop_price",
+        "supports_protective_stop_resize",
         "supports_stop_amendment",
     }
 )
@@ -237,6 +242,7 @@ def test_real_adapter_member_matches_the_declared_default_matrix(
         lambda a: a.list_reconciliation_orders(),
         lambda a: a.get_order_state("ord-1"),
         lambda a: a.amend_protective_stop(_STOP, 90.0),
+        lambda a: a.resize_protective_stop(_STOP),
         lambda a: a.flatten_symbols(["AAPL"]),
     ],
     ids=[
@@ -250,6 +256,7 @@ def test_real_adapter_member_matches_the_declared_default_matrix(
         "list_reconciliation_orders",
         "get_order_state",
         "amend_protective_stop",
+        "resize_protective_stop",
         "flatten_symbols",
     ],
 )
@@ -283,6 +290,7 @@ def test_base_default_queries_return_cannot_say_values() -> None:
 
     assert adapter.supports_market_data_timeframe("1m") is True
     assert adapter.supports_stop_amendment is False
+    assert adapter.supports_protective_stop_resize is False
     assert asyncio.run(adapter.account_type()) is None
     assert asyncio.run(adapter.resolve_exit_position_target("AAPL", "sig-1")) is None
     assert asyncio.run(adapter.get_max_leverage("AAPL")) is None

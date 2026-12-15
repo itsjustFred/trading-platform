@@ -251,33 +251,51 @@ opt-in is refused the same way. There is no path where the mode is silently igno
 - Cleanup: in-memory progress is dropped as soon as the position is gone at the broker (stop or
   take profit hit, exit signal, manual close) or its deployment is no longer ACTIVE. A partial
   exit keeps the trail on the remaining quantity — see the stop-quantity rule below for the one
-  case where it pauses. A partially filled bracket parent is the same shape: while its stop leg
-  keeps the *order* quantity (which is what a partial parent fill leaves behind), the trail is
-  paused for the whole trade, not just for the filled part, and only a resize of that leg ends
-  it. Whether Alpaca sizes a partially filled bracket's stop leg to the filled quantity or to the
-  order quantity is unverified — it is part of the paper run the "Paper verification pending"
-  note below is waiting for.
-- Stop quantity: an amendment moves a stop's price, never its quantity. After a partial exit a
-  bracket stop leg can still be sized to the original entry, and what Alpaca does when such a stop
-  triggers (cap, oversell, reject) has **not** been verified on paper (#258). A stop whose
-  quantity the broker reports as larger than the position holds is therefore left **untrailed**:
-  the loop reports it (`Protective stop quantity exceeds the open position; the stop is left
-  untrailed until it is resized to the quantity held`, with account, symbol, signal, stop order
-  id, stop quantity and position quantity) as an ERROR (which Sentry captures,
-  `component=live_trailing_stops`) on every transition into the mismatch — so a second partial
-  exit after a resize is reported again — and amends nothing. The pause covers the whole trade,
-  not only the over-covered part: while the stop cannot sell the position it protects, nothing
-  about it is trusted, so no close is trailed at all until the leg is resized. A repeat while the
-  mismatch lasts is silent: the state has not changed and one report per transition is the alert.
-  Only a manual resize ends the pause, which is why the transition is an ERROR rather than a
-  WARNING: nobody reads a warning that says a live position is no longer trailed. It is not a
-  failure: no retry, no give-up, and no bar is consumed, so the moment the stop is resized to the
-  quantity held (by hand today) the trail resumes and applies every close it skipped (up to 50).
-  The pause also ends any failure run that was recorded before it, and clears a
-  give-up: the pass that finds the oversized stop did reach the broker, so it counts as a success
-  like any other pass.
-  A stop the broker reports no quantity for is trailed as usual. Resizing the stop on the trail
-  itself (a replace carrying `qty=`) is the follow-up, gated on the paper probe of #258.
+  case where the stop is resized first (and the trail pauses until it is). A partially filled
+  bracket parent is the same shape if its stop leg keeps the *order* quantity: the leg is resized
+  to the filled quantity, and until that goes through the trail is paused for the whole trade, not
+  just for the filled part. Whether Alpaca sizes a partially filled bracket's stop leg to the
+  filled quantity or to the order quantity is unverified (#258).
+- Stop quantity: an amendment moves a stop's price, never its quantity, and Alpaca refuses a
+  quantity change on a bracket or OCO leg outright (paper probe 2026-12-14, #258:
+  `42210000 qty cannot be changed for advanced orders`). A stop whose quantity the broker reports
+  as larger than the position holds - a bracket stop leg left at the entry's quantity by a
+  partially filled take-profit leg - is therefore **resized by cancel and re-place** before
+  anything is trailed: `live_runner/trailing_stops.py::LiveTrailingStopManager._resize_stop`
+  calls `live_runner/alpaca_adapter.py::AlpacaLiveAdapter.resize_protective_stop` under the
+  shutdown drain guard, which runs the protective-stop maintenance's aged-stop replacement
+  (`live_runner/alpaca_adapter.py::AlpacaLiveAdapter._replace_expiring_stop`) on that one stop.
+  Every safety check of the heal applies (no other stop working, no exit in flight, no pending
+  exit re-protection marker, the ledger proves the position is one deployment's open lot, a usable
+  quote, an open session, the stop not through the market); then a durable cancel intent is
+  written, the stop is cancelled, the whole protection group (the take-profit sibling goes with it)
+  is waited out of the book, the position is re-read and one GTC replacement is placed over the
+  quantity held - an `oco` with the recorded stop and take-profit when a take-profit still rested,
+  otherwise a plain stop. A crash after the cancel leaves a cancel the next maintenance pass reads
+  as its own and heals; a refused placement puts a stop back at the recorded level. A successful
+  resize is logged at INFO (`Resized an oversized live protective stop to the quantity held`) and
+  audited (`alpaca_expired_entry_stop_heal`, outcome `oco_resized_to_position` or
+  `stop_resized_to_position`); the pass asks for an early retry, which trails the resized stop and
+  applies every close the resize pass left unprocessed.
+  Until a resize goes through - deferred (closed session, unusable quote, stop through the
+  market), refused by a safety check (alerted by the adapter as
+  `ALERT: Alpaca protective-stop maintenance on <symbol> needs attention (<reason>)`), or on an
+  adapter without `supports_protective_stop_resize` - the stop is left **untrailed**: what Alpaca
+  does when an oversized stop triggers (cap, oversell, reject) has never been observed, so nothing
+  about it is trusted and its price is not moved either. The loop reports the pause
+  (`Protective stop quantity exceeds the open position; the stop is left untrailed until it is
+  resized to the quantity held`, with account, symbol, signal, stop order id, stop quantity and
+  position quantity) as an ERROR (which Sentry captures, `component=live_trailing_stops`) on every
+  transition into the mismatch, and retries the resize on every bar; a repeat while the mismatch
+  lasts is silent. The pause is not a failure: no give-up, and no bar is consumed, so once the
+  stop matches the position (resized automatically or by hand) the trail resumes and applies every
+  close it skipped (up to 50). The pause also ends any failure run that was recorded before it,
+  and clears a give-up: the pass that finds the oversized stop did reach the broker, so it counts
+  as a success like any other pass. A resize that raises is a failed pass like any other (reported,
+  retried with backoff). A stop the broker reports no quantity for is trailed as usual.
+  A plain partial sell while the bracket legs rest is refused by Alpaca (`insufficient qty`: the
+  legs reserve every share), and the live partial exit re-protects the remainder with an OCO of
+  the exact quantity, so a signal-driven partial exit does not leave an oversized stop.
 
 **Limits to know when operating it**
 
@@ -470,16 +488,15 @@ clean-up.
 - `PATCH /v2/orders/{id}` on the `held` stop leg is accepted: the response is a new order id,
   `held`, with the new `stop_price`; the parent's `legs` then show the new stop and the unchanged
   take-profit leg. Through the adapter the stop moved 11.35 -> 11.52 with the take profit intact.
-- Still **not** covered (#258): a replace that carries `qty=` on that `held` stop leg, and whether
-  the replacement is still visible as a held leg / open order after a second amend. Until that
-  probe runs (a bracket entry, a partial exit, then a trail trigger, in market hours), a stop that
-  covers more than the position holds is left untrailed rather than resized — see "Stop quantity"
-  above.
-- Still **not** covered (#258): how a *partially filled* bracket parent sizes its stop leg — to the
-  quantity that filled or to the quantity that was ordered. The first pauses the trail for the whole
-  trade (the leg covers more than the position holds) and only a resize ends it; the second leaves
-  the leg matching the position and the trail continues. The probe above has to observe it, so the
-  bracket entry of that run is filled in two parts.
+- Verified on paper on 2026-12-14 (#258, 17:31-17:32 UTC regular session, SPY): a replace that
+  carries `qty=` on a bracket stop leg or an OCO stop leg is refused
+  (`42210000 qty cannot be changed for advanced orders`); price-only replaces are accepted
+  repeatedly and the replacement stays `held` and linked to its parent (`replaces`). This is why
+  the stop-quantity rule above resizes by cancel and re-place.
+- Still **not** covered (#258): how a *partially filled* bracket parent sizes its stop leg - to the
+  quantity that filled or to the quantity that was ordered. The first is the oversized shape the
+  resize above handles; the second leaves the leg matching the position and the trail continues.
+  The resize itself (cancel and re-place of an oversized leg) has not been run on paper either.
 
 ## Internal strategy live runner (#348)
 

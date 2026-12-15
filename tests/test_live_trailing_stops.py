@@ -50,8 +50,13 @@ T0 = datetime(2026, 1, 5, 15, 0, tzinfo=timezone.utc)
 MINUTE = timedelta(minutes=1)
 ACCOUNT = "acc-alpaca"
 #: The report the loop raises on every transition into the stop-quantity
-#: mismatch (#258): an ERROR (which Sentry captures), because only an operator can
-#: end that pause.
+#: mismatch (#258) that a resize did not end: an ERROR (which Sentry captures),
+#: because the pause can outlast every automatic retry. In the ``_Live`` fixture
+#: the real Alpaca resize always refuses (the take-profit there is a plain limit
+#: order, an exit in flight to its safety checks, and the ledger still books the
+#: whole entry), so the tests that shrink the position exercise the pause; the
+#: resize itself is stubbed in the tests that use ``_stub_resize`` and covered
+#: against the broker double in ``tests/test_alpaca_stop_resize.py``.
 _OVERSIZED_STOP_REPORT = (
     "Protective stop quantity exceeds the open position; the stop is left "
     "untrailed until it is resized to the quantity held"
@@ -160,6 +165,9 @@ class _Live:
             ],
         )
         self.adapter = _adapter(self.client)
+        # A daemon adapter always knows its account; the #258 resize takes the
+        # account order-placement lock, which needs it.
+        self.adapter.account_id = ACCOUNT
         self.closes: list[float] = []
         self.market_data_calls = 0
 
@@ -2280,6 +2288,140 @@ def test_the_pause_is_an_error_once_per_transition(
     assert live.client.replace_calls == [("stop-1+", 109.89)]
     assert live.client.stop_prices() == [109.89]
     assert "Trailed live stop" in list(infos)
+
+
+def _stub_resize(live: _Live, monkeypatch, outcome) -> list[ProtectiveStop]:
+    """Stand in for the broker-side resize; returns the stops it was asked to resize.
+
+    ``outcome`` is ``True`` (the broker now holds a stop sized to the position:
+    the stop is swapped for one over the held quantity, as the cancel and
+    re-place would leave it), ``False`` (nothing was resized) or an exception.
+    The resize itself is covered against the broker double in
+    ``tests/test_alpaca_stop_resize.py``.
+    """
+    calls: list[ProtectiveStop] = []
+
+    async def _resize(stop: ProtectiveStop) -> bool:
+        calls.append(stop)
+        if isinstance(outcome, Exception):
+            raise outcome
+        if outcome:
+            held = abs(float(live.client.positions[0].qty))
+            live.client.orders = [
+                _FakeOrder(
+                    "stop-2",
+                    "AAPL",
+                    stop.side,
+                    order_type="stop",
+                    qty=held,
+                    stop_price=stop.stop_price,
+                ),
+            ]
+        return bool(outcome)
+
+    monkeypatch.setattr(live.adapter, "resize_protective_stop", _resize)
+    return calls
+
+
+def test_an_oversized_stop_is_resized_and_the_trail_resumes(
+    live: _Live, surfaced, monkeypatch
+) -> None:
+    """#258 option 1: the trail resizes the stop instead of pausing on it."""
+    resized = _stub_resize(live, monkeypatch, True)
+    live.client.positions = [_FakePosition("AAPL", 6)]
+    manager = LiveTrailingStopManager()
+
+    live.feed(manager, [103.0])
+
+    assert [stop.order_id for stop in resized] == ["stop-1"]
+    assert resized[0].qty == 10.0
+    # A resize that went through is not an alert, and nothing was amended on
+    # the oversized stop itself.
+    assert surfaced == []
+    assert live.client.replace_calls == []
+    # The pass asks to come back early, so the trail does not wait a whole bar
+    # to move the resized stop.
+    assert manager._schedules[ACCOUNT].retry_at is not None
+
+    # The next pass trails the resized stop and catches up on the close the
+    # resize pass left unprocessed: 104 * 0.99 = 102.96.
+    live.feed(manager, [104.0])
+
+    assert len(resized) == 1
+    assert live.client.replace_calls == [("stop-2", 102.96)]
+    assert live.client.stop_prices() == [102.96]
+    assert surfaced == []
+
+
+def test_a_resize_that_did_not_happen_keeps_the_pause_and_is_retried(
+    live: _Live, surfaced, monkeypatch
+) -> None:
+    """A deferred or refused resize leaves the stop as the broker has it.
+
+    The adapter alerts its own refusals; the trail reports the pause once per
+    transition, as before, and tries the resize again on the next bar.
+    """
+    resized = _stub_resize(live, monkeypatch, False)
+    live.client.positions = [_FakePosition("AAPL", 6)]
+    manager = LiveTrailingStopManager()
+
+    live.feed(manager, [103.0, 104.0])
+
+    assert len(resized) == 2
+    assert [message for message, _ in surfaced] == [_OVERSIZED_STOP_REPORT]
+    assert live.client.replace_calls == []
+    assert live.client.stop_prices() == [98.0]
+    assert manager._schedules[ACCOUNT].retry_at is None
+
+
+def test_a_resize_that_raises_is_a_trailing_failure(
+    live: _Live, surfaced, monkeypatch
+) -> None:
+    resized = _stub_resize(live, monkeypatch, RuntimeError("broker unreachable"))
+    live.client.positions = [_FakePosition("AAPL", 6)]
+    manager = LiveTrailingStopManager()
+
+    live.feed(manager, [103.0])
+
+    assert len(resized) == 1
+    assert [message for message, _ in surfaced] == [_RETRY_REPORT]
+    assert "broker unreachable" in surfaced[0][1]["error"]
+    assert manager._trails[(ACCOUNT, "AAPL")].outage.failures == 1
+    assert live.client.stop_prices() == [98.0]
+
+
+def test_a_resize_is_refused_once_shutdown_was_requested(
+    live: _Live, surfaced, monkeypatch
+) -> None:
+    """The resize cancels and places orders: it must not START after the stop flag."""
+    resized = _stub_resize(live, monkeypatch, True)
+    coordinator = ShutdownCoordinator(force_exit_fn=lambda code: None)
+    current_runtime().active_shutdown = coordinator
+    coordinator.request("SIGTERM")
+    live.client.positions = [_FakePosition("AAPL", 6)]
+    manager = LiveTrailingStopManager(mutation_gate=daemon._broker_mutation)
+
+    live.feed(manager, [103.0])
+
+    assert resized == []
+    assert live.client.stop_prices() == [98.0]
+
+
+def test_an_adapter_without_the_resize_capability_is_never_asked_to_resize(
+    live: _Live, surfaced, monkeypatch
+) -> None:
+    resized = _stub_resize(live, monkeypatch, True)
+    monkeypatch.setattr(
+        AlpacaLiveAdapter,
+        "supports_protective_stop_resize",
+        property(lambda _self: False),
+    )
+    live.client.positions = [_FakePosition("AAPL", 6)]
+
+    live.feed(LiveTrailingStopManager(), [103.0])
+
+    assert resized == []
+    assert [message for message, _ in surfaced] == [_OVERSIZED_STOP_REPORT]
 
 
 def test_alpaca_reports_the_stop_quantity_and_keeps_it_through_an_amend() -> None:

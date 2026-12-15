@@ -208,6 +208,11 @@ _EXPIRED_STOP_HEAL_AUDIT_ACTION = "alpaca_expired_entry_stop_heal"
 #: that a later ``canceled`` order was canceled BY US for replacement, so the
 #: next process heals it instead of reading an unproven operator cancel.
 _EXPIRED_STOP_REPLACE_CANCEL_ACTION = "alpaca_expired_stop_replace_cancel"
+#: Why ``_replace_expiring_stop`` cancels and re-places a working stop: the
+#: maintenance pass replaces one nearing Alpaca's aged cancel, the trailing
+#: loop resizes one that covers more than the position holds (#258).
+_REPLACE_PURPOSE_AGED = "aged_replace"
+_REPLACE_PURPOSE_RESIZE = "resize"
 #: How long a replace-cancel intent stays heal-eligible proof. The cancel
 #: and the replacement are seconds apart, but the intent must outlive any
 #: plausible restart gap - a week covers outages and long weekends. It
@@ -8752,6 +8757,10 @@ class AlpacaLiveAdapter(BaseLiveAdapter):
     def supports_stop_amendment(self) -> bool:
         return True
 
+    @property
+    def supports_protective_stop_resize(self) -> bool:
+        return True
+
     def supports_market_data_timeframe(self, timeframe: str) -> bool:
         """Whether :meth:`get_market_data` can serve ``timeframe`` (no retry can change that)."""
         try:
@@ -9642,8 +9651,14 @@ class AlpacaLiveAdapter(BaseLiveAdapter):
         outcome: str,
         take_profit_price: float | None = None,
         nested_lookup: bool = False,
+        routine: bool = False,
     ) -> bool:
-        """Submit the re-protect order, attribute it, audit and alert once."""
+        """Submit the re-protect order, attribute it, audit and alert once.
+
+        ``routine`` marks a replacement nobody needs to act on (the #258
+        resize of an oversized stop): it is audited the same way but logged
+        at INFO rather than raised as an ALERT.
+        """
         _qty, side = position
         try:
             order = await asyncio.to_thread(client.submit_order, order_data=request)
@@ -9686,8 +9701,11 @@ class AlpacaLiveAdapter(BaseLiveAdapter):
                 "take_profit_price": take_profit_price,
             },
         )
-        logger.error(
-            "ALERT: Alpaca position %s protective order %s was lost or "
+        (logger.info if routine else logger.error)(
+            "Alpaca position %s protective order %s was resized to the "
+            "position; replacement outcome: %s"
+            if routine
+            else "ALERT: Alpaca position %s protective order %s was lost or "
             "expiring; replacement outcome: %s",
             symbol,
             leg_ids,
@@ -10456,7 +10474,9 @@ class AlpacaLiveAdapter(BaseLiveAdapter):
         symbol: str,
         position: tuple[float, str],
         found: list[tuple[Any, Any]],
-    ) -> None:
+        *,
+        purpose: str = _REPLACE_PURPOSE_AGED,
+    ) -> bool:
         """Cancel-then-replace a working stop inside the aged-cancel window.
 
         The replacement is placed only after the old order provably left the
@@ -10467,6 +10487,15 @@ class AlpacaLiveAdapter(BaseLiveAdapter):
         alerts; once the cancel has landed, a failed replacement restores a
         stop at the recorded level - and if THAT restore fails too, the
         position really is naked, which is why every step alerts.
+
+        ``purpose`` names why the stop is replaced. The aged replace (the
+        maintenance pass) and the resize of a stop that covers more than the
+        position holds (#258, ``resize_protective_stop``) share every step:
+        the replacement always covers the position re-read after the cancel,
+        so the same cancel-then-place is a resize when the old stop was
+        oversized. Only the audit outcome and the log level of a successful
+        placement differ - a resize is routine, not a lost order. Returns
+        whether the replacement was placed.
         """
         leg_ids = sorted(
             {
@@ -10484,7 +10513,7 @@ class AlpacaLiveAdapter(BaseLiveAdapter):
                 "ambiguous_expiring_stop_orders",
                 {"leg_order_ids": leg_ids, "candidate_count": len(found)},
             )
-            return
+            return False
         parent, order = found[0]
         order_id = _control_order_id(_order_attr(order, "id"))
         if order_id is None:
@@ -10493,7 +10522,7 @@ class AlpacaLiveAdapter(BaseLiveAdapter):
                 "unreadable_order_id",
                 {"leg_order_ids": leg_ids},
             )
-            return
+            return False
         status, ctx = await self._verify_heal_context(
             client,
             symbol,
@@ -10503,7 +10532,7 @@ class AlpacaLiveAdapter(BaseLiveAdapter):
             ignore_working_ids=frozenset({order_id}),
         )
         if status != "ok" or ctx is None:
-            return
+            return False
         # The candidate itself must still be resting in the fresh book.
         still_working = any(
             _control_order_id(_order_attr(candidate, "id")) == order_id
@@ -10511,7 +10540,7 @@ class AlpacaLiveAdapter(BaseLiveAdapter):
             for candidate in (book_order, *_order_legs(book_order))
         )
         if not still_working:
-            return
+            return False
         # B1: the stop may be one leg of a bracket/OCO protection group.
         # Canceling it cancels EVERY remaining order in the group at the
         # broker - including the take-profit - so the replacement must
@@ -10542,7 +10571,7 @@ class AlpacaLiveAdapter(BaseLiveAdapter):
                 "ambiguous_protection_group",
                 {"leg_order_ids": leg_ids},
             )
-            return
+            return False
         take_profit_price = tp_candidates[0] if tp_candidates else None
         # B2: never cancel a working stop into a through-market print, a
         # closed session, or on a quote we cannot trust. The replacement at
@@ -10555,7 +10584,7 @@ class AlpacaLiveAdapter(BaseLiveAdapter):
         # days of lead left before the aged cancel - a later pass re-decides.
         stop_price = _usable_stop_price(order)
         if stop_price is None:
-            return
+            return False
         defer_reason: str | None = None
         bid, ask, quote_unusable = await self._heal_usable_quote(symbol)
         if quote_unusable is not None:
@@ -10610,7 +10639,7 @@ class AlpacaLiveAdapter(BaseLiveAdapter):
                     defer_reason,
                     extra={"data": extra_data},
                 )
-            return
+            return False
         # Durable intent BEFORE the cancel: ``_heal_replaced_order_ids`` is
         # in-memory, so a crash while the cancel call is in flight (cancel
         # applied, response never processed) would otherwise leave the
@@ -10635,13 +10664,13 @@ class AlpacaLiveAdapter(BaseLiveAdapter):
             await self._cancel_one(client, order_id)
         except Exception as exc:  # except-kind: money-decision
             if await self._cancel_already_gone(client, order_id):
-                return
+                return False
             await self._expired_stop_heal_alert(
                 symbol,
                 "replace_cancel_failed",
                 {"leg_order_ids": leg_ids, "error": repr(exc)},
             )
-            return
+            return False
         # Every id the broker canceled with the group is ours: a canceled
         # sibling stop leg must read as our replace cancel on the next scan,
         # never as an unproven operator cancel.
@@ -10655,7 +10684,7 @@ class AlpacaLiveAdapter(BaseLiveAdapter):
                     "replace_cancel_pending",
                     {"leg_order_ids": leg_ids, "error": repr(exc)},
                 )
-                return
+                return False
             still_grouped = {
                 book_id
                 for book_order in remaining
@@ -10676,7 +10705,7 @@ class AlpacaLiveAdapter(BaseLiveAdapter):
                 "replace_cancel_pending",
                 {"leg_order_ids": leg_ids},
             )
-            return
+            return False
         # The position may have moved while the cancel settled; re-read it.
         # The old stop is already gone, so an unreadable quantity is a
         # possibly-naked position - alert, never return silently.
@@ -10688,9 +10717,9 @@ class AlpacaLiveAdapter(BaseLiveAdapter):
                 "replace_position_unreadable",
                 {"leg_order_ids": leg_ids, "error": repr(exc)},
             )
-            return
+            return False
         if qty is None or _is_flat(qty):
-            return
+            return False
         position = (qty, "sell" if qty > 0 else "buy")
         nested_lookup = False
         if take_profit_price is not None:
@@ -10718,7 +10747,11 @@ class AlpacaLiveAdapter(BaseLiveAdapter):
                 abs(qty),
                 signal_id=order_id,
             )
-            outcome = "oco_replaced_before_aged_cancel"
+            outcome = (
+                "oco_resized_to_position"
+                if purpose == _REPLACE_PURPOSE_RESIZE
+                else "oco_replaced_before_aged_cancel"
+            )
             nested_lookup = True
         else:
             request = await self._build_reprotect_request(
@@ -10729,9 +10762,13 @@ class AlpacaLiveAdapter(BaseLiveAdapter):
                 leg_key=order_id,
                 entry_signal_id=ctx["entry_signal_id"],
             )
-            outcome = "stop_replaced_before_aged_cancel"
+            outcome = (
+                "stop_resized_to_position"
+                if purpose == _REPLACE_PURPOSE_RESIZE
+                else "stop_replaced_before_aged_cancel"
+            )
         if request is None:
-            return
+            return False
         placed = await self._submit_reprotect_stop(
             client,
             symbol,
@@ -10743,6 +10780,7 @@ class AlpacaLiveAdapter(BaseLiveAdapter):
             outcome=outcome,
             take_profit_price=take_profit_price,
             nested_lookup=nested_lookup,
+            routine=purpose == _REPLACE_PURPOSE_RESIZE,
         )
         if not placed:
             if take_profit_price is not None:
@@ -10761,6 +10799,7 @@ class AlpacaLiveAdapter(BaseLiveAdapter):
                 # The old order is already canceled; put *some* stop back at
                 # the recorded level rather than leaving the position naked.
                 await self._restore_stop(client, symbol, stop_price)
+        return placed
 
     async def _alert_unproven_canceled_stop(
         self,
@@ -11288,6 +11327,95 @@ class AlpacaLiveAdapter(BaseLiveAdapter):
                 or ""
             ),
         )
+
+    async def resize_protective_stop(self, stop: ProtectiveStop) -> bool:
+        """Resize a stop that covers more than the position holds (#258).
+
+        Alpaca refuses a quantity change on a bracket or OCO leg (paper probe
+        2026-12-14: ``42210000 qty cannot be changed for advanced orders``),
+        so the resize is the maintenance pass's aged-stop replacement run on
+        this one stop: every safety check of the heal (working book, exit in
+        flight, pending exit marker, ledger proof, entry attribution, quote,
+        session, through-market), a durable cancel intent, the cancel, a wait
+        for the whole protection group to leave the book, a re-read of the
+        position and one replacement - an ``oco`` when a take-profit sibling
+        still rests - over the quantity actually held. A crash after the
+        cancel leaves a cancel the next maintenance pass heals as its own;
+        a refused placement puts a stop back at the recorded level.
+
+        Takes the account order-placement lock (bounded wait) and then
+        ``_order_book_lock``, the order every Alpaca order-placing path uses.
+        """
+        symbol = str(stop.symbol or "").strip().upper()
+        client = await self._require_trading_client()
+        try:
+            async with account_order_placement(
+                self.order_placement_account_id,
+                timeout=_EXPIRED_STOP_HEAL_LOCK_TIMEOUT_SECONDS,
+            ), self._order_book_lock():
+                qty = await self._symbol_position_qty(symbol)
+                if qty is None or _is_flat(qty):
+                    return False
+                position = (qty, "sell" if qty > 0 else "buy")
+                if position[1] != stop.side:
+                    return False
+                found = self._resize_candidate(
+                    await self._listed_working_orders(client, {symbol}),
+                    symbol,
+                    stop.order_id,
+                )
+                if found is None:
+                    return False
+                parent, item = found
+                try:
+                    stop_qty = parse_optional(_order_attr(item, "qty", None))
+                except MoneyParseError:
+                    return False
+                if stop_qty is None or stop_qty <= abs(qty) + self.position_qty_tolerance(
+                    symbol
+                ):
+                    # Nothing to resize any more (a leg filled, or the stop was
+                    # resized elsewhere since the caller read it).
+                    return False
+                return await self._replace_expiring_stop(
+                    client,
+                    symbol,
+                    position,
+                    [(parent, item)],
+                    purpose=_REPLACE_PURPOSE_RESIZE,
+                )
+        except AccountOrderLockTimeoutError:
+            logger.warning(
+                "Alpaca protective-stop resize skipped: the account "
+                "order-placement lock stayed busy; the caller retries",
+                extra={
+                    "data": {
+                        "account_id": self.account_id,
+                        "symbol": symbol,
+                        "stop_order_id": stop.order_id,
+                    }
+                },
+            )
+            return False
+
+    @staticmethod
+    def _resize_candidate(
+        orders: list[Any], symbol: str, order_id: str
+    ) -> tuple[Any | None, Any] | None:
+        """``(parent, stop)`` for the working stop ``order_id`` on ``symbol``.
+
+        ``parent`` is the order the stop is a leg of (a filled bracket, or an
+        ``oco`` whose parent is the take-profit) and ``None`` for a
+        standalone stop - the protection group ``_replace_expiring_stop``
+        cancels and re-places together.
+        """
+        for parent, item in AlpacaLiveAdapter._iter_working_items(orders, symbol):
+            if _control_order_id(_order_attr(item, "id")) != order_id:
+                continue
+            if "stop" not in _order_type(item):
+                return None
+            return (None if item is parent else parent), item
+        return None
 
     async def get_positions(self) -> list[dict[str, Any]]:
         """Return open positions with pricing and unrealized PnL."""

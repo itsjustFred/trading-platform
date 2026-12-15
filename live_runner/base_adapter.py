@@ -603,8 +603,8 @@ class ProtectiveStop:
     stop_price: float
     #: Quantity the stop order covers, when the broker reports it. Informational
     #: (excluded from equality): an amendment moves the price only, so the caller
-    #: can only compare it with the position — and, when the stop covers more
-    #: than is held, leave it untrailed rather than correct it (#258).
+    #: compares it with the position and, when the stop covers more than is held,
+    #: asks ``resize_protective_stop`` to correct it before trailing (#258).
     qty: float | None = field(default=None, compare=False)
     #: The order's client order id as the broker knows it, so an amendment can
     #: carry it through a replace instead of losing its attribution marker.
@@ -971,6 +971,25 @@ class BaseLiveAdapter(ABC):
         confirmed.
         """
         raise NotImplementedError(f"{type(self).__name__} cannot amend protective stops")
+
+    @property
+    def supports_protective_stop_resize(self) -> bool:
+        """Whether :meth:`resize_protective_stop` is implemented for this broker (#258)."""
+        return False
+
+    async def resize_protective_stop(self, stop: ProtectiveStop) -> bool:
+        """Resize a stop that covers more than the position holds to the held quantity.
+
+        ``True`` when the broker now holds protection sized to the position;
+        ``False`` when nothing was resized this time (the stop no longer
+        covers more than is held, it left the book, or a safety check deferred
+        or refused the resize - the implementation alerts on the refusals
+        itself). Unlike :meth:`amend_protective_stop` this may cancel before it
+        places: a broker that cannot change an order's quantity in place can
+        only resize by cancel and re-place, and the implementation then owns
+        putting protection back when the placement fails.
+        """
+        raise NotImplementedError(f"{type(self).__name__} cannot resize protective stops")
 
     # ── Operator safety controls ──────────────────────────────────────────────────────────────
     #
