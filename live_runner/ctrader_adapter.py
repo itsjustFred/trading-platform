@@ -7299,7 +7299,7 @@ class CTraderLiveAdapter(BaseLiveAdapter, CTraderBrokerCloseScan):
                     # today; but an accepted close that cannot be tracked
                     # must be reported, never dropped from the outcome - a
                     # silently untracked position reads as a complete sweep.
-                    unidentified.append(f"{label}:close-untracked")
+                    unidentified.append(f"position:{label}:close-untracked")
             elif bucket == "unidentified":
                 unidentified.append(label)
             elif bucket == "failed":

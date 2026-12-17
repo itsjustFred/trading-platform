@@ -588,7 +588,7 @@ def test_an_accepted_close_that_cannot_be_tracked_is_reported_not_dropped(
     outcome = _run_sweep(adapter, sweep, [10])
 
     assert outcome.completed == 0
-    assert "10:close-untracked" in outcome.unidentified
+    assert "position:10:close-untracked" in outcome.unidentified
     assert not outcome.complete
 
 
