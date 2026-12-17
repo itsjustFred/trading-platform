@@ -1,4 +1,5 @@
 import asyncio
+import math
 import time
 from contextlib import contextmanager
 from pathlib import Path
@@ -4119,18 +4120,33 @@ def test_an_unreadable_cumulative_volume_is_not_treated_as_a_quantity() -> None:
         )
         == 0.0
     )
-    assert (
-        CTraderLiveAdapter._resolve_order_cumulative_volume(
-            SimpleNamespace(executedVolume="not-a-number")
-        )
-        == 0.0
-    )
+    # Present but not a number is not "no cap": it raises (#721, see
+    # ``test_an_unparseable_cumulative_volume_raises_instead_of_lifting_the_cap``).
     assert (
         CTraderLiveAdapter._resolve_order_cumulative_volume(
             SimpleNamespace(executedVolume=500_000)
         )
         == 500_000.0
     )
+
+
+def test_an_unparseable_cumulative_volume_raises_instead_of_lifting_the_cap() -> None:
+    """#721: ``executedVolume="not-a-number"`` used to collapse to ``0.0``, the "no cumulative
+    stated" answer, so the persistence cap and the dedupe key silently dropped it."""
+    order = SimpleNamespace(executedVolume="not-a-number")
+    with pytest.raises(MoneyParseError):
+        CTraderLiveAdapter._resolve_order_cumulative_volume(order)
+    with pytest.raises(MoneyParseError):
+        CTraderLiveAdapter._stated_order_cumulative_volume(order)
+
+
+def test_requested_qty_is_unknown_not_zero_when_the_trade_volume_is_unreadable() -> None:
+    """``requested_qty`` is informational: an unreadable (or non-finite) requested volume is
+    the same "unknown" as an absent one, never a fabricated size (#721)."""
+    adapter = _execution_adapter()
+    for bad in ("junk", math.inf, math.nan, 0, -5, None):
+        order = SimpleNamespace(tradeData=SimpleNamespace(volume=bad))
+        assert adapter._requested_order_qty(order, "EURUSD") is None, bad
 
 
 # ─── Reconciliation parity with the stream path, and commission scaling ──────
@@ -8246,3 +8262,89 @@ def test_resolve_owned_positions_reraises_terminal_auth_and_lost_connection(
             asyncio.run(
                 adapter.resolve_owned_positions({str(_uuid.uuid4())})
             )
+
+
+# ─── An unreadable fill quantity is retained, never read as "nothing filled" (#721) ──────────
+
+
+def test_stream_fill_with_an_unparseable_volume_parks_budget_free_and_books_nothing(
+    isolated_db,
+) -> None:
+    """The stream path used to read ``filledVolume="junk"`` as 0.0 and raise the generic
+    "no positive executed volume" ValueError, spending the retry budget until the listener
+    died. It now raises the budget-free retention the listener parks for reconciliation."""
+    from live_runner.ctrader_adapter import _BudgetFreeFillRetentionError
+
+    database = isolated_db[0]
+    signal_id = "77777777-7777-4777-8777-777777777777"
+    _seed_signal(database, signal_id)
+    adapter = _execution_adapter()
+
+    with pytest.raises(_BudgetFreeFillRetentionError, match="unreadable executed volume"):
+        asyncio.run(
+            adapter._persist_execution_event(
+                _fill_event(signal_id=signal_id, deal_id=4001, volume="junk")  # type: ignore[arg-type]
+            )
+        )
+
+    assert _rows(database) == []
+
+
+def test_stream_fill_with_an_unparseable_order_cumulative_is_retained_not_stored_uncapped(
+    isolated_db,
+) -> None:
+    from live_runner.ctrader_adapter import _BudgetFreeFillRetentionError
+
+    database = isolated_db[0]
+    signal_id = "88888888-8888-4888-8888-888888888888"
+    _seed_signal(database, signal_id)
+    adapter = _execution_adapter()
+    event = _fill_event(signal_id=signal_id, deal_id=4002, volume=500_000)
+    event.order = SimpleNamespace(
+        orderId=45678, clientOrderId=signal_id, executedVolume="junk"
+    )
+
+    with pytest.raises(_BudgetFreeFillRetentionError):
+        asyncio.run(adapter._persist_execution_event(event))
+
+    assert _rows(database) == []
+
+
+def test_reconciliation_skips_a_deal_with_an_unparseable_volume_and_books_the_rest(
+    isolated_db, caplog
+) -> None:
+    """One unreadable deal must not end the pass or be booked as nothing: it is alerted and
+    left for the next pass, while the readable deal beside it is recovered."""
+    database = isolated_db[0]
+    signal_id = "99999999-9999-4999-8999-999999999999"
+    _seed_signal(database, signal_id)
+    adapter = _reconcile_adapter()
+    bad = _recovered_deal(5001, 400_000)
+    bad.filledVolume = "junk"
+    good = _recovered_deal(5002, 400_000)
+
+    with caplog.at_level("ERROR"):
+        recovered = _reconcile(adapter, signal_id, [bad, good], None)
+
+    assert recovered == 1
+    assert [row[0] for row in _rows(database)] == ["ctrader:deal:5002"]
+    alerts = [
+        record
+        for record in caplog.records
+        if getattr(record, "data", {}).get("alert") == "unreadable_broker_fill"
+    ]
+    assert len(alerts) == 1
+
+
+def test_reconciliation_skips_a_deal_when_the_order_cumulative_is_unparseable(
+    isolated_db,
+) -> None:
+    database = isolated_db[0]
+    signal_id = "aaaaaaaa-aaaa-4aaa-8aaa-aaaaaaaaaaaa"
+    _seed_signal(database, signal_id)
+    adapter = _reconcile_adapter()
+
+    recovered = _reconcile(adapter, signal_id, [_recovered_deal(5003, 400_000)], "junk")  # type: ignore[arg-type]
+
+    assert recovered == 0
+    assert _rows(database) == []
