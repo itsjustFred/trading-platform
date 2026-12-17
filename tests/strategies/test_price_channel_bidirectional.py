@@ -21,6 +21,8 @@ so its close always sits within ``[min low, max high]`` (pinned by
 signals through the channel reachability of the *next* bar and the filters.
 """
 
+from pathlib import Path
+
 import numpy as np
 import pandas as pd
 import pytest
@@ -333,15 +335,16 @@ def test_atr_is_prefix_stable_no_lookahead():
     # The forming-day ATR must not read bars after the current one: the value
     # on the first 1400 bars of a long frame is identical when they are loaded
     # on their own (regression guard for the day-window shift).
-    from pathlib import Path
-
     from shared import ohlcv_store
+    from tests.helpers import resolve_ohlcv_root, resolve_store_data_root
 
-    data_root = Path(__file__).parent.parent.parent / "tests" / "fixtures"
-    if not (data_root / "ohlcv").exists():  # pragma: no cover - data-gated
-        pytest.skip("no local OHLCV fixture store")
+    data_root = resolve_ohlcv_root(Path(__file__).parent.parent.parent / "tests" / "fixtures")
+    if not (data_root / "dukascopy").is_dir():  # pragma: no cover - data-gated
+        pytest.skip("no local OHLCV store (set TP_TEST_OHLCV_DIR)")
     df = ohlcv_store.read_frame(
-        ohlcv_store.find_dataset(data_root / "ohlcv", "EURUSD", "1h"),
+        ohlcv_store.find_dataset(
+            resolve_store_data_root(data_root), "EURUSD", "1h", data_source="dukascopy"
+        ),
         start="2024-01-01",
         end="2024-04-01",
     )

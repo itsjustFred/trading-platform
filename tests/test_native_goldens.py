@@ -27,6 +27,7 @@ EXPECTED_STRATEGIES = {
     "qg_30min_es_breakout_strategy",
     "gold_momentum",
     "intraday_volatility_breakout",
+    "price_channel_bidirectional",
 }
 
 
