@@ -44,8 +44,11 @@ Scope limits (deliberate, documented in ``docs/live-deploy-runbook.md``):
   among the account's ACTIVE deployments. Exactly one amendable protective
   stop per symbol is required; anything else is reported and left alone.
 * A stop that covers more than the position still holds — a bracket stop leg
-  left at the entry's quantity by a partial exit — is left untrailed: moving
-  its price is verified, resizing it is not (#258).
+  left at the entry's quantity by a partially filled take-profit leg — is
+  resized to the held quantity first, where the adapter declares
+  ``supports_protective_stop_resize`` (Alpaca: cancel and re-place, because a
+  quantity replace on a bracket or OCO leg is refused), and trailed from the
+  next pass on. Until a resize goes through, the stop is left untrailed (#258).
 """
 from __future__ import annotations
 
@@ -64,6 +67,7 @@ from live_runner.base_adapter import (
     BaseLiveAdapter,
     ProtectiveStop,
     adapter_implements,
+    protective_stop_is_oversized,
 )
 from live_runner.ledger.store import find_latest_filled_live_entry_signals
 from live_runner.shutdown import BrokerMutationGate
@@ -112,12 +116,6 @@ TRAILING_GIVEN_UP_PROBE_SECONDS = 15 * 60
 #: (night, weekend, holiday), not late: the pass waits for the next boundary
 #: instead of hammering the broker every few minutes.
 TRAILING_BAR_GRACE_SECONDS = 900
-#: Slack allowed when comparing a stop order's quantity with the position's.
-#: Alpaca reports fractional quantities as floats (0.000143382 and friends), so
-#: a stop that matches the position to the last of its own digits must not be
-#: mistaken for one that covers more than is held.
-_STOP_QTY_TOLERANCE = 1e-9
-
 EntrySignalLoader = Callable[[list[str], list[str]], dict[str, dict[str, Any]]]
 
 
@@ -210,8 +208,8 @@ class _Trail:
     signal_id: str
     last_bar_time: datetime | None = None
     outage: _Outage = field(default_factory=_Outage)
-    #: Whether the last pass found the broker's stop covering more than the
-    #: position holds (#258). Losing it costs one repeated report at most.
+    #: Whether the pause on a stop covering more than the position holds was
+    #: reported and still lasts (#258). Losing it costs one repeated report at most.
     stop_qty_oversized: bool = False
     #: Open times of unusable-close bars already reported, so a bad bar that
     #: stays the newest closed bar does not warn on every pass (#601).
@@ -719,20 +717,51 @@ class LiveTrailingStopManager:
         current = self._single_stop(stops, symbol, reducing_side)
         context["stop_order_id"] = current.order_id
         context["current_stop"] = current.stop_price
-        if self._stop_covers_more_than_held(trail, current, position, context):
-            # #258: the stop's quantity cannot be corrected on an unverified
-            # replace, so nothing is sent to the broker. Not a failure: no
-            # retry, no alert, and no bar is consumed, so the trail catches up
-            # on every close it skipped once the stop matches the position.
-            # The pass itself did work — the broker's positions and stops were
-            # read — so it ends a failure run like any other successful pass.
-            # Skipping that would let a run recorded before the pause survive
-            # into the resumed trail, where the first failure after the resize
-            # is measured against a first failure from hours earlier and gives
-            # the position up on the spot (and a given-up outage would stay
-            # given up through a pause only an operator can end).
+        if self._stop_is_oversized(current, position):
+            # #258: the stop covers more than the position holds. Its price is
+            # never moved as it is: the trail would keep amending a stop that
+            # cannot sell the position it protects. An adapter that can resize
+            # it does so first (Alpaca: cancel and re-place over the held
+            # quantity - a qty replace is refused on advanced orders); a
+            # resize that went through asks for an early retry, which trails
+            # the resized stop. Otherwise the stop is left as the broker has
+            # it and the trail pauses. No bar is consumed either way, so the
+            # trail catches up on every close it skipped once the stop matches
+            # the position. The pass itself did work - the broker's positions
+            # and stops were read - so it ends a failure run like any other
+            # successful pass. Skipping that would let a run recorded before
+            # the pause survive into the resumed trail, where the first
+            # failure after the resize is measured against a first failure
+            # from hours earlier and gives the position up on the spot (and a
+            # given-up outage would stay given up through a pause).
+            resized = await self._resize_stop(adapter, current)
+            if resized is None:
+                # Shutting down: the resize was refused before it started.
+                logger.warning(
+                    "Protective-stop resize refused during shutdown; the "
+                    "broker-side stop stays as it is and the resize is retried",
+                    extra={"data": dict(context)},
+                )
+                return True
+            if resized:
+                logger.info(
+                    "Resized an oversized live protective stop to the quantity "
+                    "held; the trail continues on the resized stop",
+                    extra={
+                        "data": {
+                            **context,
+                            "stop_qty": current.qty,
+                            "position_qty": abs(_position_qty(position)),
+                        }
+                    },
+                )
+                trail.stop_qty_oversized = False
+                self._resume(trail.outage, context)
+                return True
+            self._report_oversized_transition(trail, current, position, context)
             self._resume(trail.outage, context)
             return False
+        trail.stop_qty_oversized = False
 
         get_market_data = self._market_data_source(adapter, timeframe)
         frame = await get_market_data(symbol, timeframe=timeframe, limit=TRAILING_BAR_LOOKBACK)
@@ -982,45 +1011,70 @@ class LiveTrailingStopManager:
             )
         return symbol_stops[0]
 
-    def _stop_covers_more_than_held(
+    @staticmethod
+    def _stop_is_oversized(stop: ProtectiveStop, position: Mapping[str, Any]) -> bool:
+        """Whether the stop covers more than the position holds (#258).
+
+        A stop the broker reports no quantity for is trailed - nothing is known
+        to be wrong with it.
+        """
+        return protective_stop_is_oversized(stop.qty, _position_qty(position))
+
+    async def _resize_stop(
+        self, adapter: BaseLiveAdapter, stop: ProtectiveStop
+    ) -> bool | None:
+        """Resize an oversized stop under the shutdown drain guard (#258).
+
+        ``False`` when the adapter cannot resize or nothing was resized this
+        time, ``None`` when the daemon refused to start the broker mutation
+        because it is shutting down. A failure raises and is recorded like any
+        other failed pass.
+        """
+        if adapter.supports_protective_stop_resize is not True:
+            return False
+        if self._mutation_gate is None:
+            return await adapter.resize_protective_stop(stop)
+        async with self._mutation_gate() as may_mutate:
+            if not may_mutate:
+                return None
+            return await adapter.resize_protective_stop(stop)
+
+    def _report_oversized_transition(
         self,
         trail: _Trail,
         stop: ProtectiveStop,
         position: Mapping[str, Any],
         context: Mapping[str, Any],
-    ) -> bool:
-        """Whether the stop covers more than the position holds, and is left untrailed.
+    ) -> None:
+        """Report a stop left untrailed because it covers more than is held.
 
-        An amendment moves a stop's price; it does not change its quantity. After a
-        partial exit a bracket stop leg can still be sized to the original entry, and
-        what the broker does when such a stop triggers (cap, oversell, reject) has
-        never been observed. Resizing it needs a replace carrying ``qty``, which the
-        paper probe for #258 has not verified, so a stop that covers more than the
-        position holds is left exactly as the broker has it: the price is not moved
-        either, because the trail would otherwise keep amending a stop that cannot
-        sell the position it protects. A stop the broker reports no quantity for is
-        trailed — nothing is known to be wrong with it.
+        Reached when the adapter cannot resize the stop or the resize did not
+        go through this pass (deferred to an open session, refused by a safety
+        check - the adapter alerts its own refusals). What the broker does when
+        such a stop triggers (cap, oversell, reject) has never been observed,
+        so the stop is left exactly as the broker has it: the price is not
+        moved either.
 
-        The result is compared with the previous pass, so the report is raised on
-        every transition into the mismatch (a second partial exit after a resize is
-        reported again) rather than once per position. Only an operator can end the
-        pause, and a WARNING nobody reads would leave a live position untrailed
-        indefinitely, so the transition is an ERROR (which Sentry captures); a
-        repeat while the mismatch lasts is silent, because the state has not
-        changed and one report per transition is the alert.
+        The report is raised on every transition into the mismatch (a second
+        partial exit after a resize is reported again) rather than once per
+        position. The pause can outlast every automatic retry, and a WARNING
+        nobody reads would leave a live position untrailed indefinitely, so the
+        transition is an ERROR (which Sentry captures); a repeat while the
+        mismatch lasts is silent, because the state has not changed and one
+        report per transition is the alert.
         """
-        held = abs(_position_qty(position))
-        oversized = stop.qty is not None and stop.qty > held + _STOP_QTY_TOLERANCE
-        if oversized == trail.stop_qty_oversized:
-            return oversized
-        trail.stop_qty_oversized = oversized
-        if oversized:
-            self._surface_message(
-                "Protective stop quantity exceeds the open position; the stop is left "
-                "untrailed until it is resized to the quantity held",
-                {**context, "stop_qty": stop.qty, "position_qty": held},
-            )
-        return oversized
+        if trail.stop_qty_oversized:
+            return
+        trail.stop_qty_oversized = True
+        self._surface_message(
+            "Protective stop quantity exceeds the open position; the stop is left "
+            "untrailed until it is resized to the quantity held",
+            {
+                **context,
+                "stop_qty": stop.qty,
+                "position_qty": abs(_position_qty(position)),
+            },
+        )
 
     @staticmethod
     def _new_closed_bars(

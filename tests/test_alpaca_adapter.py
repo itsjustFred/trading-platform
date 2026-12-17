@@ -10676,7 +10676,7 @@ def test_maintain_protective_stops_lock_timeout_skips_without_throttle(
     assert len(client.submitted) == 1
 
 
-def test_protective_stop_near_aged_expiry_is_replaced(monkeypatch) -> None:
+def test_protective_stop_near_aged_expiry_is_replaced(monkeypatch, caplog) -> None:
     """Decision 3: a working GTC stop inside the lead window before its
     ~90-day aged cancel is canceled and re-placed at the same level."""
     entry_id = str(uuid4())
@@ -10695,9 +10695,16 @@ def test_protective_stop_near_aged_expiry_is_replaced(monkeypatch) -> None:
     )
     adapter._trading_client = client
 
-    _run_heal(adapter)
+    with caplog.at_level("ERROR"):
+        _run_heal(adapter)
 
     assert "expiring-stop-1" in client.cancelled
+    # The aged replacement is an ALERT, unlike the routine #258 resize that
+    # shares its code path.
+    assert any(
+        record.levelname == "ERROR" and "was lost or expiring" in record.getMessage()
+        for record in caplog.records
+    )
     assert len(client.submitted) == 1
     request = client.submitted[0]
     assert _tif_text(request) == "gtc"

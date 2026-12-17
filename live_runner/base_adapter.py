@@ -588,6 +588,24 @@ class OwnedPositionsResolution:
         )
 
 
+#: Slack allowed when comparing a protective stop's quantity with the position's
+#: (#258). Alpaca reports fractional quantities as floats (0.000143382 and
+#: friends), so a stop that matches the position to the last of its own digits
+#: must not be mistaken for one that covers more than is held. The trailing loop
+#: (which asks for a resize) and the adapter (which re-checks before it cancels)
+#: share this one number, so they cannot disagree about what "oversized" means.
+PROTECTIVE_STOP_QTY_TOLERANCE = 1e-9
+
+
+def protective_stop_is_oversized(stop_qty: float | None, held: float) -> bool:
+    """Whether a stop covering ``stop_qty`` covers more than ``held`` (#258).
+
+    A stop the broker reports no quantity for is not oversized - nothing is
+    known to be wrong with it.
+    """
+    return stop_qty is not None and stop_qty > abs(held) + PROTECTIVE_STOP_QTY_TOLERANCE
+
+
 @dataclass(frozen=True)
 class ProtectiveStop:
     """One working broker-side stop order that protects an open position.
@@ -603,8 +621,8 @@ class ProtectiveStop:
     stop_price: float
     #: Quantity the stop order covers, when the broker reports it. Informational
     #: (excluded from equality): an amendment moves the price only, so the caller
-    #: can only compare it with the position — and, when the stop covers more
-    #: than is held, leave it untrailed rather than correct it (#258).
+    #: compares it with the position and, when the stop covers more than is held,
+    #: asks ``resize_protective_stop`` to correct it before trailing (#258).
     qty: float | None = field(default=None, compare=False)
     #: The order's client order id as the broker knows it, so an amendment can
     #: carry it through a replace instead of losing its attribution marker.
@@ -971,6 +989,34 @@ class BaseLiveAdapter(ABC):
         confirmed.
         """
         raise NotImplementedError(f"{type(self).__name__} cannot amend protective stops")
+
+    @property
+    def supports_protective_stop_resize(self) -> bool:
+        """Whether :meth:`resize_protective_stop` is implemented for this broker (#258)."""
+        return False
+
+    async def resize_protective_stop(self, stop: ProtectiveStop) -> bool:
+        """Resize a stop that covers more than the position holds to the held quantity.
+
+        ``True`` when the broker now holds protection sized to the position;
+        ``False`` when nothing was resized this time (the stop no longer
+        covers more than is held, it left the book, or a safety check deferred
+        or refused the resize - the implementation alerts on the refusals
+        itself). Unlike :meth:`amend_protective_stop` this may cancel before it
+        places: a broker that cannot change an order's quantity in place can
+        only resize by cancel and re-place, and the implementation then owns
+        putting protection back when the placement fails.
+
+        An implementation that cancels first must re-establish, under its own
+        order locks and before the cancel: a fresh read of the working book
+        and the position, that the stop is still working and still oversized
+        (``protective_stop_is_oversized``), that nothing else (an exit in
+        flight, a pending re-protection) is moving the position, and that the
+        replacement can be placed now (open session, stop not through the
+        market). The cancel must be recoverable after a crash, and a failed
+        placement must put protection back.
+        """
+        raise NotImplementedError(f"{type(self).__name__} cannot resize protective stops")
 
     # ── Operator safety controls ──────────────────────────────────────────────────────────────
     #
