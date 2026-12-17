@@ -1334,17 +1334,6 @@ def _optional_display_money(value: Any, entry: dict[str, Any], field: str) -> fl
         return None
 
 
-def _to_float(value: Any, *, default: float = 0.0) -> float:
-    if value is None:
-        return default
-    if isinstance(value, Decimal):
-        return float(value)
-    try:
-        return float(value)
-    except (TypeError, ValueError):
-        return default
-
-
 def _positive_finite(value: Any) -> float | None:
     """``value`` as a finite, positive float, or ``None`` when it is missing or unusable."""
     if value is None or isinstance(value, bool):
@@ -2875,14 +2864,19 @@ class AlpacaLiveAdapter(BaseLiveAdapter):
             if entry_signal_id is None:
                 for item in targets:
                     item_status = _order_status(item)
-                    item_filled = _to_float(
-                        _order_attr(item, "filled_qty", None), default=0.0
-                    )
-                    if (
-                        item_status in {"filled", "partially_filled"}
-                        and math.isfinite(item_filled)
-                        and item_filled > 0.0
-                    ):
+                    if item_status not in {"filled", "partially_filled"}:
+                        continue
+                    try:
+                        item_filled = parse_optional(
+                            _order_attr(item, "filled_qty", None)
+                        )
+                    except MoneyParseError:
+                        # A fill-status order whose quantity cannot be read is a fill we
+                        # cannot size, not an unfilled one: flag it like any other
+                        # unattributed fill instead of reading it as 0.0 and moving on
+                        # (#721). The flag is once per broker order id.
+                        item_filled = math.inf
+                    if item_filled is not None and item_filled > 0.0:
                         flag_key = (
                             _bracket_leg_key(_order_attr(item, "id"))
                             or _control_order_id(_order_attr(item, "id"))
@@ -3822,7 +3816,6 @@ class AlpacaLiveAdapter(BaseLiveAdapter):
         # OCO container an exit re-places, #145) goes too, while a terminal one
         # (a filled bracket parent) cannot be cancelled and is skipped.
         cancel_ids = _ancestor_ids_excluding_terminal(order_id, ancestors)
-        qty = _to_float(_order_attr(order, "qty", None), default=0.0)
         found[order_id] = {
             "order_id": order_id,
             "cancel_ids": cancel_ids,
@@ -3830,7 +3823,10 @@ class AlpacaLiveAdapter(BaseLiveAdapter):
             "order_type": order_type,
             "stop_price": _positive_finite(_order_attr(order, "stop_price", None)),
             "limit_price": _positive_finite(_order_attr(order, "limit_price", None)),
-            "qty": qty if math.isfinite(qty) and qty > 0 else None,
+            # ``None`` is "unreadable" (absent, unparseable, non-finite or non-positive): the
+            # re-protect path alerts and keeps its marker pending rather than counting it as
+            # covered or as zero (#350, #721).
+            "qty": _positive_finite(_order_attr(order, "qty", None)),
         }
 
     async def _exit_protection_candidates(
@@ -4944,7 +4940,19 @@ class AlpacaLiveAdapter(BaseLiveAdapter):
             or not math.isfinite(float(exit_qty))
         ):
             return
-        filled_qty = _to_float(_order_attr(fresh, "filled_qty", None), default=0.0)
+        try:
+            filled_qty = parse_money(_order_attr(fresh, "filled_qty", None))
+        except MoneyParseError as exc:
+            # Neither a full nor a short fill is proven: the marker stays for the connect
+            # replay, and the log says the quantity was unreadable rather than letting it
+            # pass as an under-fill of 0.0 (#721).
+            logger.warning(
+                "Alpaca exit marker for %s stays pending: the exit order's "
+                "filled_qty is unreadable: %r",
+                plan.get("symbol"),
+                exc,
+            )
+            return
         if filled_qty + self.position_qty_tolerance(str(plan.get("symbol") or "")) < float(
             exit_qty
         ):
@@ -11625,12 +11633,19 @@ class AlpacaLiveAdapter(BaseLiveAdapter):
         # status - means shares may be naked until the next connect's
         # replay (or an operator) acts.
         exit_qty = marker.get("exit_qty")
-        filled_qty = _to_float(_order_attr(order, "filled_qty", None), default=0.0)
+        filled_qty: float | None
+        try:
+            filled_qty = parse_money(_order_attr(order, "filled_qty", None))
+        except MoneyParseError:
+            # Unreadable is not "filled 0.0" and not "filled in full": it is never quiet
+            # (``fully_filled`` needs a number) and the alert reports it as unknown (#721).
+            filled_qty = None
         tolerance = (
             self.position_qty_tolerance(symbol) if symbol else 0.0
         )
         fully_filled = (
             status == "filled"
+            and filled_qty is not None
             and isinstance(exit_qty, (int, float))
             and math.isfinite(float(exit_qty))
             and filled_qty + tolerance >= float(exit_qty)

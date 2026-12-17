@@ -522,7 +522,8 @@ def test_unparseable_execution_price_is_sent_bad_never_observed() -> None:
 def test_unparseable_timestamp_is_unreadable_like_a_missing_one() -> None:
     deal = _deal(executionTimestamp="junk", utcLastUpdateTimestamp=222.0)
     assert payload.resolve_execution_timestamp_ms(order=None, deal=deal) == 222
-    assert payload.resolve_execution_timestamp_ms(order=None, deal=_deal(executionTimestamp="x")) == 0
+    unreadable = _deal(executionTimestamp="x")
+    assert payload.resolve_execution_timestamp_ms(order=None, deal=unreadable) == 0
 
 
 # ─── single entry point (#539 pre-mortem) ────────────────────────────────────
