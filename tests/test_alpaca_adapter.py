@@ -15049,3 +15049,198 @@ def test_a_restore_stored_while_the_position_was_unreadable_keeps_the_stops_side
     restored = [order for order in client.submitted if order.stop_price == 190.0]
     assert len(restored) == 1, client.submitted
     assert str(getattr(restored[0].side, "value", restored[0].side)).lower() == "sell"
+
+
+# ─── An unparseable order quantity is never read as "nothing filled" (#721) ──────────────────
+#
+# ``_to_float(..., default=0.0)`` on ``qty`` / ``filled_qty`` turned a value the broker sent and
+# the adapter could not parse into 0.0 - an unfilled order, an uncounted protection leg.
+
+
+def _reprotect_reconcile_adapter(monkeypatch, orders: list[_FakeOrder]):
+    monkeypatch.setattr(alpaca_module, "get_live_adapter_state", lambda _a, _k: None)
+    monkeypatch.setattr(alpaca_module, "set_live_adapter_state", lambda _a, _k, _v: None)
+    # No signal row: the ``-reprotect`` id verifies no entry, so a fill is unattributed.
+    monkeypatch.setattr(alpaca_module, "get_live_signal_metadata", lambda _sid: None)
+    adapter = _adapter(_FakeTradingClient(orders=orders))
+    flagged: list[str] = []
+    monkeypatch.setattr(
+        adapter,
+        "_flag_reprotect_fill_unattributed",
+        lambda item, _coid, _key, **_kw: flagged.append(str(item.id)),
+    )
+    return adapter, flagged
+
+
+def _unattributed_reprotect_order(*, status: str, filled_qty: object) -> _FakeOrder:
+    return _FakeOrder(
+        id=str(uuid4()),
+        symbol="AAPL",
+        side="sell",
+        order_type="stop",
+        qty=6.0,
+        stop_price=190.0,
+        status=status,
+        filled_qty=filled_qty,
+        client_order_id=f"{uuid4()}-reprotect-{uuid4()}",
+    )
+
+
+@pytest.mark.parametrize(
+    ("status", "filled_qty", "flagged"),
+    [
+        # Controls: readable values keep their meaning.
+        ("filled", "6", True),
+        ("partially_filled", 2.0, True),
+        ("filled", "0", False),
+        ("new", "junk", False),
+        # #721: a filled-status order whose quantity cannot be read IS a fill we cannot size.
+        ("filled", "junk", True),
+        ("partially_filled", "junk", True),
+        ("filled", float("nan"), True),
+    ],
+)
+def test_reprotect_reconcile_flags_a_filled_order_with_an_unreadable_filled_qty(
+    monkeypatch, status: str, filled_qty: object, flagged: bool
+) -> None:
+    order = _unattributed_reprotect_order(status=status, filled_qty=filled_qty)
+    adapter, flagged_ids = _reprotect_reconcile_adapter(monkeypatch, [order])
+
+    asyncio.run(adapter._reconcile_reprotect_orders())
+
+    assert (flagged_ids == [str(order.id)]) is flagged
+
+
+def test_exit_protection_candidate_with_an_unparseable_qty_is_unreadable_not_zero() -> None:
+    """The candidate keeps ``qty=None`` ("unreadable": the re-protect path alerts and keeps its
+    marker pending) rather than a number; a positive readable qty is untouched."""
+    junk = _FakeOrder("junk-stop", "AAPL", "sell", order_type="stop", status="new", qty="junk")  # type: ignore[arg-type]
+    good = _FakeOrder("good-stop", "AAPL", "sell", order_type="stop", status="new", qty=3.0)
+    adapter = _adapter(_FakeTradingClient())
+
+    candidates = adapter._exit_protection_candidates_from_orders(
+        [junk, good], symbol="AAPL", side="sell"
+    )
+
+    assert {c["order_id"]: c["qty"] for c in candidates} == {
+        "junk-stop": None,
+        "good-stop": 3.0,
+    }
+
+
+def test_marker_stays_and_says_why_when_the_re_read_filled_qty_is_unparseable(
+    monkeypatch, caplog
+) -> None:
+    """``filled_qty="junk"`` used to read as 0.0 and fall into the quiet "short fill" return.
+    The marker still stays, but the unreadable value is now logged instead of looking like an
+    under-fill."""
+    client = _FakeTradingClient(
+        orders=[
+            _FakeOrder(
+                id="exit-junk",
+                symbol="AAPL",
+                side="sell",
+                order_type="market",
+                qty=4.0,
+                status="filled",
+                filled_qty="junk",
+            )
+        ],
+        positions=[],
+    )
+    adapter = _adapter(client)
+    cleared = _patch_marker_clears(monkeypatch)
+    plan = {"symbol": "AAPL", "side": "sell", "exit_qty": 4.0, "reprotect_qty": 0.0}
+
+    with caplog.at_level("WARNING"):
+        asyncio.run(
+            adapter._maybe_clear_exit_marker_on_full_fill(
+                client, client.orders[0], plan, signal_id="sig-1"
+            )
+        )
+
+    assert cleared == []
+    assert any("filled_qty is unreadable" in record.getMessage() for record in caplog.records)
+
+
+@pytest.mark.parametrize(
+    ("filled_qty", "expect_cleared"),
+    [
+        # Control: a readable 0.0 against a planned exit_qty of 0.0 is a proven full fill, so
+        # this setup does reach the clear - the unreadable case below is therefore held back
+        # by the early return and by nothing else.
+        (0.0, True),
+        ("junk", False),
+    ],
+)
+def test_an_unreadable_filled_qty_never_reaches_the_marker_clear(
+    monkeypatch, filled_qty: object, expect_cleared: bool
+) -> None:
+    """The early return on an unreadable ``filled_qty`` is what keeps the marker: reading it
+    as 0.0 instead would clear it whenever ``exit_qty`` is within tolerance of zero, spending
+    the re-protection marker without a proven full fill (#721)."""
+    client = _FakeTradingClient(
+        orders=[
+            _FakeOrder(
+                id="exit-zero",
+                symbol="AAPL",
+                side="sell",
+                order_type="market",
+                qty=0.0,
+                status="filled",
+                filled_qty=filled_qty,
+            )
+        ],
+        positions=[],
+    )
+    adapter = _adapter(client)
+    cleared = _patch_marker_clears(monkeypatch)
+    plan = {"symbol": "AAPL", "side": "sell", "exit_qty": 0.0, "reprotect_qty": 0.0}
+
+    asyncio.run(
+        adapter._maybe_clear_exit_marker_on_full_fill(
+            client, client.orders[0], plan, signal_id="sig-1"
+        )
+    )
+
+    assert bool(cleared) is expect_cleared
+
+
+def test_stream_watchdog_alert_reports_an_unreadable_filled_qty_as_unknown(
+    monkeypatch, caplog
+) -> None:
+    client = _FakeTradingClient(orders=[], positions=[])
+    adapter = _adapter(client)
+    signal_id = str(uuid4())
+    monkeypatch.setattr(
+        alpaca_module,
+        "get_live_signal_metadata",
+        lambda sid: {
+            "risk_sizing_mode": "exit_only",
+            "signal_intent": "exit",
+            "exit_reprotection": {"exit_qty": 4.0},
+        },
+    )
+    _patch_own_account(monkeypatch, adapter)
+    data = SimpleNamespace(
+        order=SimpleNamespace(
+            id="exit-1",
+            client_order_id=signal_id,
+            status="filled",
+            symbol="AAPL",
+            filled_qty="junk",
+        )
+    )
+
+    with caplog.at_level("ERROR"):
+        asyncio.run(adapter._maybe_watchdog_exit_reprotection(data))
+
+    alerts = [
+        record
+        for record in caplog.records
+        if record.__dict__.get("data", {}).get("alert") == "exit_reprotection_pending"
+    ]
+    # A "filled" status with an unreadable quantity is NOT proof of a full fill: it alerts,
+    # and the alert says the quantity is unknown rather than reporting a fabricated 0.0.
+    assert len(alerts) == 1
+    assert alerts[0].__dict__["data"]["filled_qty"] is None
