@@ -838,10 +838,17 @@ deployment, the daemon first asks the adapter to prove the account hedges
   reads refuses the same way. The re-read narrows that resume race rather
   than closing it: a resume landing after the re-read and before the
   flatten is still unseen, but the resumed sibling cannot submit until the
-  sweep releases the account order lock. On cTrader a close the broker
-  accepted counts as closed, so a close accepted and then rejected or only
-  partly filled is not caught by the re-read (the same as the hedged scoped
-  and lone-deployment sweeps). Any `account_type` other than a proven
+  sweep releases the account order lock. On cTrader a close counts as
+  closed only once the broker confirms it (#627), the same in the netted,
+  hedged scoped and lone-deployment sweeps (`live_runner/ctrader_adapter.py::CTraderLiveAdapter._close_positions_confirmed`):
+  `ORDER_ACCEPTED` is an acknowledgement, not a fill, so after the closes are
+  sent the adapter re-reads the position book for up to
+  `_CLOSE_CONFIRM_SETTLE_SECONDS` (10 s). A position still listed when the
+  window ends - the broker rejected the close, filled it only partly (the
+  label names the remaining volume) or never filled it - is reported
+  `failed` and logged at ERROR (so the ops alert pages), and an unreadable
+  confirmation read is reported `unknown`; either way the deployment is not
+  stamped and the next sweep retries. Any `account_type` other than a proven
   `netted` on a broker that exposes one (cTrader) - unreadable or
   `spread_betting` - refuses rather than nets: the account type is the only proof of
   per-position ownership, and the netted sweep closes every position on an
