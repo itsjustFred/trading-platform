@@ -57,9 +57,10 @@ def test_published_does_not_resolve_symbol_aliases() -> None:
 
 def test_requirements_unions_goldens_and_fetchable_modules() -> None:
     req = reqs.requirements(ROOT)
-    # Golden pairs (EURUSD/1h, XAUUSD/1h) plus the four XAUUSD/1h gated
+    # Golden pairs (EURUSD/1h plus the price_channel_bidirectional golden's
+    # 1m intrabar frame, XAUUSD/1h) plus the four XAUUSD/1h gated
     # modules — all already covered by the golden fetch set.
-    assert req["pairs"] == ["EURUSD:1h", "XAUUSD:1h"]
+    assert req["pairs"] == ["EURUSD:1h", "EURUSD:1m", "XAUUSD:1h"]
     assert req["uncovered"] == EXPECTED_UNCOVERED
 
 
@@ -138,6 +139,47 @@ def _stage_repo(root: Path) -> None:
     (tests_dir / "test_ungated.py").write_text("def test_x(): pass\n")
 
 
+def test_requirements_fetches_the_golden_intrabar_timeframe(tmp_path: Path) -> None:
+    """A golden whose ``modeling_resolution`` names a finer frame consumes a
+    SECOND dataset per run, so its pair must join the fetch list."""
+    _stage_repo(tmp_path)
+    golden = tmp_path / "strategies" / "gold" / "reference" / "native_golden.json"
+    golden.write_text(
+        json.dumps(
+            {
+                "job": {
+                    "symbols": ["XAUUSD"],
+                    "timeframes": ["1h"],
+                    "modeling_resolution": "1m",
+                }
+            }
+        ),
+        encoding="utf-8",
+    )
+    req = reqs.requirements(tmp_path)
+    assert "XAUUSD:1h" in req["pairs"]
+    assert "XAUUSD:1m" in req["pairs"]
+
+
+def test_requirements_skips_intrabar_for_open_close_modeling(tmp_path: Path) -> None:
+    _stage_repo(tmp_path)
+    golden = tmp_path / "strategies" / "gold" / "reference" / "native_golden.json"
+    golden.write_text(
+        json.dumps(
+            {
+                "job": {
+                    "symbols": ["XAUUSD"],
+                    "timeframes": ["1h"],
+                    "modeling_resolution": "open_close",
+                }
+            }
+        ),
+        encoding="utf-8",
+    )
+    req = reqs.requirements(tmp_path)
+    assert req["pairs"] == ["NAS100:1h", "XAUUSD:1h"]
+
+
 def test_requirements_includes_slice_pin_pairs(tmp_path: Path) -> None:
     """``ohlcv_slice_pins.json`` windows are consumed by the synced dataset
     without declaring the gate constants, so their pairs must be fetched
@@ -186,7 +228,7 @@ def test_github_output_lists_pairs_and_uncovered_modules(
 ) -> None:
     assert reqs.main(["--github-output"]) == 0
     out_lines = capsys.readouterr().out.splitlines()
-    assert out_lines[0] == "pairs=EURUSD:1h XAUUSD:1h"
+    assert out_lines[0] == "pairs=EURUSD:1h EURUSD:1m XAUUSD:1h"
     assert out_lines[1].startswith("uncovered_modules=tests/strategies/")
     assert "test_channel_breakout.py" in out_lines[1]
 
