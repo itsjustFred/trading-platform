@@ -1083,6 +1083,13 @@ def _control_adapter(*, orders=(), positions=()):
     async def _send(request, **_kwargs):
         adapter.sent.append(request)
         target = int(getattr(request, "orderId", 0) or getattr(request, "positionId", 0) or 0)
+        if isinstance(request, ProtoOAClosePositionReq):
+            # The broker fills every close it is sent (#627: a sweep counts a close only once
+            # a fresh position read no longer lists the position). Whether the adapter
+            # *classifies* the answer as accepted or refused is what the tests below vary.
+            for index in reversed(range(len(snapshot.position))):
+                if int(snapshot.position[index].positionId) == target:
+                    del snapshot.position[index]
         if target in adapter.exec_event:
             return adapter.exec_event[target]
         if target in adapter.refuse:

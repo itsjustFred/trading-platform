@@ -910,6 +910,7 @@ def test_the_real_adapter_submits_and_closes_through_the_fake() -> None:
             FakeCTraderBroker,
             FakeCTraderSymbol,
             fake_ctrader_transport,
+            broker_fills_in_background,
         )
         from live_runner.ctrader_adapter import CTraderLiveAdapter
         from shared.models import LiveSignal
@@ -952,7 +953,8 @@ def test_the_real_adapter_submits_and_closes_through_the_fake() -> None:
                 positions = await adapter.get_positions()
                 assert positions and positions[0]["qty"] > 0
 
-                outcome = await adapter.close_all_positions()
+                async with broker_fills_in_background(broker):
+                    outcome = await adapter.close_all_positions()
                 assert outcome.failed == ()
                 assert outcome.unidentified == ()
                 broker.advance(1.0)
@@ -985,6 +987,7 @@ def test_flatten_symbols_scopes_the_sweep_to_the_named_symbol() -> None:
             FakeCTraderBroker,
             FakeCTraderSymbol,
             fake_ctrader_transport,
+            broker_fills_in_background,
         )
         from live_runner.ctrader_adapter import CTraderLiveAdapter
 
@@ -1027,7 +1030,8 @@ def test_flatten_symbols_scopes_the_sweep_to_the_named_symbol() -> None:
 
             async def main():
                 await adapter.connect()
-                outcome = await adapter.flatten_symbols(["EURUSD"])
+                async with broker_fills_in_background(broker):
+                    outcome = await adapter.flatten_symbols(["EURUSD"])
                 assert outcome.failed == ()
                 assert outcome.unknown == ()
                 broker.advance(1.0)
@@ -1213,6 +1217,7 @@ def test_flatten_symbols_reports_an_order_that_arrives_during_the_sweep() -> Non
             FakeCTraderBroker,
             FakeCTraderSymbol,
             fake_ctrader_transport,
+            broker_fills_in_background,
             _ORDER_TYPE_LIMIT,
         )
         from live_runner.ctrader_adapter import CTraderLiveAdapter
@@ -1261,7 +1266,8 @@ def test_flatten_symbols_reports_an_order_that_arrives_during_the_sweep() -> Non
 
             async def main():
                 await adapter.connect()
-                outcome = await adapter.flatten_symbols(["EURUSD"])
+                async with broker_fills_in_background(broker):
+                    outcome = await adapter.flatten_symbols(["EURUSD"])
                 assert not outcome.complete, outcome.describe()
                 assert outcome.failed, outcome.describe()
                 assert any(
@@ -1302,6 +1308,7 @@ def test_flatten_symbols_reports_every_wanted_symbol_when_the_post_close_order_r
             FakeCTraderBroker,
             FakeCTraderSymbol,
             fake_ctrader_transport,
+            broker_fills_in_background,
         )
         from live_runner.ctrader_adapter import CTraderLiveAdapter
 
@@ -1368,9 +1375,10 @@ def test_flatten_symbols_reports_every_wanted_symbol_when_the_post_close_order_r
 
                 adapter._still_working_wanted_orders = _still
 
-                outcome = await adapter.flatten_symbols(
-                    ["EURUSD", "GBPUSD"]
-                )
+                async with broker_fills_in_background(broker):
+                    outcome = await adapter.flatten_symbols(
+                        ["EURUSD", "GBPUSD"]
+                    )
                 assert not outcome.complete, outcome.describe()
                 unreadable = sorted(
                     item.split(":", 1)[0]
@@ -1413,6 +1421,7 @@ def test_flatten_symbols_reports_a_post_close_order_whose_symbol_cannot_be_resol
             FakeCTraderBroker,
             FakeCTraderSymbol,
             fake_ctrader_transport,
+            broker_fills_in_background,
             _ORDER_TYPE_LIMIT,
         )
         from live_runner.ctrader_adapter import CTraderLiveAdapter
@@ -1460,7 +1469,8 @@ def test_flatten_symbols_reports_a_post_close_order_whose_symbol_cannot_be_resol
 
             async def main():
                 await adapter.connect()
-                outcome = await adapter.flatten_symbols(["EURUSD"])
+                async with broker_fills_in_background(broker):
+                    outcome = await adapter.flatten_symbols(["EURUSD"])
                 assert not outcome.complete, outcome.describe()
                 assert any(
                     item.startswith("order:")
@@ -1502,6 +1512,7 @@ def test_flatten_symbols_reports_a_position_that_arrives_during_the_closes() -> 
             FakeCTraderBroker,
             FakeCTraderSymbol,
             fake_ctrader_transport,
+            broker_fills_in_background,
         )
         from live_runner.ctrader_adapter import CTraderLiveAdapter
 
@@ -1546,7 +1557,8 @@ def test_flatten_symbols_reports_a_position_that_arrives_during_the_closes() -> 
 
             async def main():
                 await adapter.connect()
-                outcome = await adapter.flatten_symbols(["EURUSD"])
+                async with broker_fills_in_background(broker):
+                    outcome = await adapter.flatten_symbols(["EURUSD"])
                 assert not outcome.complete, outcome.describe()
                 assert any(
                     item.startswith("EURUSD:still-open:600001")
@@ -1589,6 +1601,7 @@ def test_flatten_symbols_leaves_a_foreign_symbols_working_order_alone() -> None:
             FakeCTraderBroker,
             FakeCTraderSymbol,
             fake_ctrader_transport,
+            broker_fills_in_background,
             _ORDER_TYPE_LIMIT,
         )
         from live_runner.ctrader_adapter import CTraderLiveAdapter
@@ -1636,7 +1649,8 @@ def test_flatten_symbols_leaves_a_foreign_symbols_working_order_alone() -> None:
                 foreign = broker._accept_order(req, spec)
                 foreign_id = int(foreign.proto.orderId)
 
-                outcome = await adapter.flatten_symbols(["EURUSD"])
+                async with broker_fills_in_background(broker):
+                    outcome = await adapter.flatten_symbols(["EURUSD"])
                 assert outcome.failed == (), outcome.describe()
                 assert outcome.unknown == (), outcome.describe()
                 broker.advance(1.0)
@@ -1685,6 +1699,7 @@ def test_flatten_symbols_fails_closed_when_the_post_close_position_read_fails() 
             FakeCTraderBroker,
             FakeCTraderSymbol,
             fake_ctrader_transport,
+            broker_fills_in_background,
         )
         from live_runner.ctrader_adapter import CTraderLiveAdapter
 
@@ -1716,21 +1731,23 @@ def test_flatten_symbols_fails_closed_when_the_post_close_position_read_fails() 
             async def main():
                 await adapter.connect()
                 # Fail only the position read that follows the closes: the
-                # same read inside the close half still answers, so the
-                # closes themselves land.
+                # reads inside the close half (the sweep's pre-close read and
+                # the close confirmation, #627) still answer, so the closes
+                # themselves land.
                 reads = 0
                 real_fetch = adapter._fetch_open_positions
 
                 async def _fetch_then_outage():
                     nonlocal reads
                     reads += 1
-                    if reads == 1:
+                    if reads <= 2:
                         return await real_fetch()
                     raise RuntimeError("post-close position book unreadable")
 
                 adapter._fetch_open_positions = _fetch_then_outage
 
-                outcome = await adapter.flatten_symbols(["EURUSD"])
+                async with broker_fills_in_background(broker):
+                    outcome = await adapter.flatten_symbols(["EURUSD"])
                 adapter._fetch_open_positions = real_fetch
                 assert not outcome.complete, outcome.describe()
                 unreadable = [
