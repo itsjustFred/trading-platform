@@ -56,8 +56,8 @@ from runner.job import (
     load_spec,
     run_job,
 )
-from shared import ohlcv_store
 from shared import backtest_store as _backtest_store
+from shared import ohlcv_store
 from shared.backtest_store import BACKTESTS_DIR
 from shared.constants import DATA_DIR
 from shared.logging import get_logger

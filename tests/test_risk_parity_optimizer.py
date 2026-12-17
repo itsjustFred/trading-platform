@@ -7,7 +7,6 @@ from runner.risk_parity_optimizer import (
     risk_contributions,
     score_risk_parity_universe,
     select_best_risk_parity_universe,
-    shrink_covariance,
     solve_risk_parity_weights,
 )
 
