@@ -1,6 +1,6 @@
 """
-Migrate existing CSV data into the configured DATA_DIR (default: <repo>/data)
-as Parquet.
+Migrate existing CSV data into the configured DATA_DIR (resolved once at import
+from the environment; default: <repo>/data) as Parquet.
 
 Sources:
   1. custom_lean_integration/data/ — XAUUSD (Dukascopy), US equities H1/M15/daily
