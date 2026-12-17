@@ -408,8 +408,8 @@ already holds for open positions (`adapter.get_used_margin` - cTrader sums the
 broker-reported `ProtoOAPosition.usedMargin` over all open positions, Alpaca reads
 `account.initial_margin` and falls back to Σ |Market Value| / effective leverage
 without it); the notional ceiling is `free_margin × broker_maximum`. An unknown broker
-leverage fails closed to 1x; an **unknown used margin refuses**
-(`broker_facts_unavailable`) - unlike the leverage, "assume lower" is the unsafe
+leverage fails closed to 1x; an **unknown used margin** causes the order to be
+refused (`broker_facts_unavailable`) - unlike the leverage, "assume lower" is the unsafe
 direction here, because too small a used margin overestimates free margin. If free
 margin is exhausted, the clamp leaves less than one lot step and the order is refused
 (`broker_leverage_cap`) - live has no silent skip like the backtest, and the refusal
@@ -439,9 +439,9 @@ margin in falling markets, the unsafe direction. `get_balance()[1]` stays the
 unrealized part. The caps are therefore not a second sizing but a hard backstop against
 broken sizes on the same MTM basis.
 
-In addition, every **unverifiability** refuses: missing stop, invalid cap settings,
-quote/pip value/equity/used margin unavailable or unusable, in particular a quote
-without a usable broker time or with a stale one (`stale_quote`, the same rule as the
+In addition, any **unverifiable condition** refuses the order: missing stop, invalid
+cap settings, quote/pip value/equity/used margin unavailable or unusable, in particular
+a quote without a usable broker time or with a stale one (`stale_quote`, the same rule as the
 entry gate, `max_entry_quote_age_seconds`) (`broker_facts_unavailable` /
 `broker_facts_unusable` / `stale_quote` / `invalid_cap_config` /
 `invalid_entry_gate_config` / `missing_stop_loss` / `unresolved_levels` /
