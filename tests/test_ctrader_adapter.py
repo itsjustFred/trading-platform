@@ -8398,14 +8398,21 @@ def test_reconciliation_skips_a_deal_with_an_unparseable_volume_and_books_the_re
 
 
 def test_reconciliation_skips_a_deal_when_the_order_cumulative_is_unparseable(
-    isolated_db,
+    isolated_db, caplog
 ) -> None:
     database = isolated_db[0]
     signal_id = "aaaaaaaa-aaaa-4aaa-8aaa-aaaaaaaaaaaa"
     _seed_signal(database, signal_id)
     adapter = _reconcile_adapter()
 
-    recovered = _reconcile(adapter, signal_id, [_recovered_deal(5003, 400_000)], "junk")  # type: ignore[arg-type]
+    with caplog.at_level("ERROR"):
+        recovered = _reconcile(adapter, signal_id, [_recovered_deal(5003, 400_000)], "junk")  # type: ignore[arg-type]
 
     assert recovered == 0
     assert _rows(database) == []
+    alerts = [
+        record
+        for record in caplog.records
+        if getattr(record, "data", {}).get("alert") == "unreadable_broker_fill"
+    ]
+    assert len(alerts) == 1
