@@ -396,7 +396,7 @@ opt-in is refused the same way. There is no path where the mode is silently igno
   failure on every pass and nothing is amended.
 - Real-money accounts are never amended: the loop only receives connected demo/paper adapters,
   the same hard block that applies to orders.
-**Verified on Alpaca paper (2026-11-16, parts re-checked 2026-11-20 and 2026-12-03)**
+**Verified on Alpaca paper (2026-11-16, parts re-checked 2026-11-20, 2026-12-03, 2026-12-04 and 2026-12-14)**
 
 Probe on a paper account (endpoint host checked as `paper-api.alpaca.markets`): 1 share of `F`
 as a market bracket entry (stop 3 % below, take profit 5 % above), then listings, a replace and a
@@ -544,8 +544,8 @@ clean-up.
   take-profit leg takes the stop leg with it, and both then read back by id as `canceled`. The
   run left no working order and no position behind. The flatten and the stop restore on the
   recorded (filled-parent) shape are pinned by `tests/test_alpaca_adapter.py`, which reproduces
-  it. Re-run the sweep check at the next regular session to confirm on the live shape
-  (tracked in #322).
+  it. The sweep check was re-run on the live shape in the regular sessions of 2026-12-03,
+  2026-12-04 and 2026-12-14 (#322, below).
 - Paper run of the filled-bracket shape (2026-12-03, regular session, soak account with one
   deployment and no SPY exposure, symbol SPY qty 1 market brackets TP +5 % / SL -5 %, driven
   through the real `AlpacaLiveAdapter` on main `5423e05f`; account verified flat with no open
@@ -563,8 +563,14 @@ clean-up.
   2026-12-04 (#322): the cancels and the verify re-read cleared on both runs and the symbol was
   flat with no orders 3 s later, but `close_all_positions()` still reported
   `refused ['SPY']` because its post-close position read ran before the market close filled -
-  fixed by the same bounded re-read on the position listing (#591). One more paper run after
-  that fix closes #322.
+  fixed by the same bounded re-read on the position listing (#591). Re-verified on paper on
+  2026-12-14 (#322, 15:01-15:02 UTC regular session, SPY qty 1 brackets, two runs): `close_all_positions()` reported
+  `1 completed, nothing outstanding` (`complete=True`) on both runs, the first read after the
+  flatten showed no positions and no open orders, `cancel_orphaned_protections()` on the flat
+  symbol was complete, and the daemon raised no ledger flag. The STOPPED / kill-switch FLATTEN
+  path now closes an Alpaca bracket position in one pass. Still not exercised on paper: an
+  orphaned `held` leg on a flat symbol (the OCO cancels the stop together with the take profit)
+  and the refused-cancel branch (`live_runner/alpaca_adapter.py::AlpacaLiveAdapter._cancel_already_gone`).
 - `PATCH /v2/orders/{id}` on the `held` stop leg is accepted: the response is a new order id,
   `held`, with the new `stop_price`; the parent's `legs` then show the new stop and the unchanged
   take-profit leg. Through the adapter the stop moved 11.35 -> 11.52 with the take profit intact.
