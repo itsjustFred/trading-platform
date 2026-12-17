@@ -627,10 +627,28 @@ class TestValidateHolidayCalendar:
             session={"start": "09:30", "end": "16:00"},
         ) == "overnight"
 
-    def test_validate_uses_shared_timeframe_step_mapping(self) -> None:
+    @pytest.mark.parametrize(
+        ("timeframe", "step_minutes"),
+        [("1m", 1), ("5m", 5), ("15m", 15), ("30m", 30), ("1h", 60), ("4h", 240)],
+    )
+    def test_observed_session_window_uses_the_bar_length(
+        self, timeframe: str, step_minutes: int
+    ) -> None:
+        """Bars every ``step`` from 08:00 to 15:xx close the session at 16:00.
+
+        The window's end is the last bar's open plus validate's step for the
+        timeframe. A step that drifted from the bar length moves the inferred
+        close, and with it which intraday gaps count as outside the session.
+        """
         import data_tools.validate as validate_module
 
-        assert validate_module.TIMEFRAME_MINUTES is auto_download.TIMEFRAME_MINUTES
+        timestamps = [
+            day + pd.Timedelta(hours=8) + pd.Timedelta(minutes=offset)
+            for day in pd.bdate_range("2024-01-08", periods=5, tz="UTC")
+            for offset in range(0, 8 * 60, step_minutes)
+        ]
+        window = validate_module._observed_session_window(timestamps, timeframe)  # noqa: SLF001
+        assert window == (480, 960)
 
     def test_july4_gap_skipped_for_equity(self, tmp_path, monkeypatch) -> None:
         import data_tools.validate as validate_module

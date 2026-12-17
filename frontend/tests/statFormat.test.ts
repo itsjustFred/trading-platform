@@ -23,6 +23,7 @@ test("percent and number formatting round-trip through Number semantics", () => 
 
 test("non-numeric labels pass through, empty values become unavailable", () => {
   assert.equal(formatStatCardValue("n/a", "currency"), "n/a");
+  assert.equal(formatStatCardValue("pending", "number"), "pending");
   // An empty value used to render as "", which is indistinguishable from a
   // blank/zero tile. It now renders as the explicit unavailable marker.
   assert.equal(formatStatCardValue("", "percent"), "—");
@@ -69,12 +70,6 @@ test("a genuine zero still renders as zero", () => {
   assert.equal(formatStatCardValue(0, "number"), "0");
   assert.equal(formatStatCardValue("0", "currency"), "$0");
   assert.notEqual(formatStatCardValue(0, "currency"), "—");
-});
-
-test("deliberate non-numeric labels pass through unchanged", () => {
-  // "n/a" is the caller labelling the metric, not a missing value.
-  assert.equal(formatStatCardValue("n/a", "currency"), "n/a");
-  assert.equal(formatStatCardValue("pending", "number"), "pending");
 });
 
 test("isUnavailableStatValue separates missing from zero and from labels", () => {

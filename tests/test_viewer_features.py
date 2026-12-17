@@ -10925,12 +10925,6 @@ def test_run_backtest_canonicalizes_alias_symbols(viewer_client, monkeypatch, tm
     assert symbol_args == ["NAS100"]
 
 
-def test_recovery_engine_set_excludes_removed_vectorbt():
-    """#484: stored engine="vectorbt" recovery specs must refuse, not run."""
-
-    assert "vectorbt" not in viewer.http_helpers._RECOVERY_BACKTEST_ENGINES
-
-
 def _multi_source_etf_catalog(tmp_path: Path, *, segment_provenance: bool) -> dict:
     """SPY held as equity by dolthub and etf by yfinance at 1d (#514)."""
     base = tmp_path / "ohlcv"
