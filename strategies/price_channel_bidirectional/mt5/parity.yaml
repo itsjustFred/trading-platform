@@ -6,14 +6,15 @@ reason: >-
   mean-reversion port. The EA trades every tick while the native port can
   only rest one-directional limit orders per bar, so trade divergence is
   expected — this run measures how the parity report presents that class
-  of approximation. One month per run keeps the Windows tester time
-  bounded while covering several channel crossings.
+  of approximation. The first one-month windows gave 0-1 trades, too few
+  to judge the port, so the runs are widened to the skill's limits (two
+  years on H1, six months on M15) to get enough trades to compare.
 runs:
   - symbol: EURUSD
     tf: H1
-    from: "2018-03-01"
-    to: "2018-03-31"
+    from: "2018-01-01"
+    to: "2019-12-31"
   - symbol: NAS100
     tf: M15
-    from: "2018-03-01"
-    to: "2018-03-31"
+    from: "2018-01-01"
+    to: "2018-06-30"
