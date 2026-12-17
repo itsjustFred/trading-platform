@@ -20,7 +20,7 @@ Configuration (all optional, read from the process environment, i.e. the
 systemd ``EnvironmentFile`` shared by the daemon and the checker):
 
 - ``DAEMON_HEARTBEAT_PATH``: the file; default ``<DATA_DIR>/daemon.heartbeat``.
-- ``DAEMON_HEARTBEAT_INTERVAL_SECONDS``: write cadence; default 30.
+- ``DAEMON_HEARTBEAT_INTERVAL_SECONDS``: write cadence; default 30, floor 1.
 - ``DAEMON_HEARTBEAT_STALE_SECONDS``: age past which the checker alerts;
   default 300. Keep it several intervals wide, or a single slow tick pages.
 - ``DAEMON_HEARTBEAT_STATE_PATH``: the checker's once-per-episode state file;
@@ -45,6 +45,11 @@ DEFAULT_HEARTBEAT_FILENAME = "daemon.heartbeat"
 DEFAULT_STATE_FILENAME = "daemon.heartbeat.alert-state.json"
 DEFAULT_INTERVAL_SECONDS = 30.0
 DEFAULT_STALE_SECONDS = 300.0
+
+
+#: Floor for the write cadence: a typo such as ``0.001`` must not turn the beat into a
+#: hot loop of file writes on the daemon's event loop.
+MIN_INTERVAL_SECONDS = 1.0
 
 
 def _positive_float(raw: str | None, default: float) -> float:
@@ -88,7 +93,10 @@ def heartbeat_state_path(env: Mapping[str, str] | None = None) -> Path:
 
 def heartbeat_interval_seconds(env: Mapping[str, str] | None = None) -> float:
     values = env if env is not None else os.environ
-    return _positive_float(values.get(HEARTBEAT_INTERVAL_ENV), DEFAULT_INTERVAL_SECONDS)
+    return max(
+        MIN_INTERVAL_SECONDS,
+        _positive_float(values.get(HEARTBEAT_INTERVAL_ENV), DEFAULT_INTERVAL_SECONDS),
+    )
 
 
 def heartbeat_stale_seconds(env: Mapping[str, str] | None = None) -> float:
@@ -129,11 +137,13 @@ def heartbeat_age_seconds(path: Path, *, now: float | None = None) -> float | No
     """Seconds since the file's mtime, or ``None`` when it does not exist.
 
     Never negative: an mtime in the future (clock skew) reads as age 0, i.e.
-    fresh - a skewed clock must not page by itself.
+    fresh - a skewed clock must not page by itself. Only "no such file" maps to
+    ``None``; any other ``OSError`` (permissions, I/O) propagates so the caller
+    can say the file is unreadable rather than missing.
     """
     try:
         mtime = path.stat().st_mtime
-    except OSError:
+    except (FileNotFoundError, NotADirectoryError):
         return None
     return max(0.0, (time.time() if now is None else now) - mtime)
 
@@ -171,3 +181,25 @@ async def run_heartbeat_loop(
                 failing = False
                 logger.info("Daemon heartbeat write recovered")
         await asyncio.sleep(period)
+
+
+#: How long the daemon waits for a cancelled heartbeat task to finish.
+STOP_TIMEOUT_SECONDS = 5.0
+
+
+async def stop_heartbeat(task: asyncio.Task[None], *, timeout: float = STOP_TIMEOUT_SECONDS) -> None:
+    """Cancel the heartbeat task and wait (bounded) for it to end.
+
+    Used from the daemon's ``finally``. Two properties matter there:
+
+    - It never swallows the *caller's* cancellation. The usual
+      ``with suppress(CancelledError): await task`` also eats a cancel aimed at
+      the awaiting coroutine, so a daemon cancelled during shutdown would carry on
+      as if nothing happened. ``asyncio.wait`` does not raise the child's
+      ``CancelledError`` and lets the caller's through.
+    - It cannot wedge shutdown. A task that ignored the cancel would otherwise
+      hold the daemon's exit forever; the wait gives up after ``timeout`` and
+      leaves the (daemon-owned, file-only) task behind.
+    """
+    task.cancel()
+    await asyncio.wait({task}, timeout=timeout)

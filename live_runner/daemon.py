@@ -263,7 +263,7 @@ from shared.alpaca_symbols import crypto_pair_key
 from shared.constants import normalize_timeframe
 from shared.db.core import DatabaseFileUnresolvableError
 from shared.fill_keys import canonical_utc_timestamp
-from shared.heartbeat import run_heartbeat_loop
+from shared.heartbeat import run_heartbeat_loop, stop_heartbeat
 from shared.logging import ensure_log_dir, get_logger
 from shared.lot_grid import floor_qty_to_step
 from shared.models import (
@@ -7781,19 +7781,21 @@ async def _run_daemon_locked(
             runtime.shutdown.request("run_daemon_exit")
         if stop_waiter is not None and not stop_waiter.done():
             stop_waiter.cancel()
-        cleanup_ok = await shutdown_cleanup(
-            loop_tasks=loop_tasks,
-            active_listener_tasks=active_listener_tasks,
-            active_adapters=active_adapters,
-            scheduler=scheduler,
-            shutdown=shutdown,
-            drain_timeout=drain_timeout_seconds,
-            cleanup_timeout=cleanup_timeout_seconds,
-        )
-        if heartbeat_task is not None:
-            heartbeat_task.cancel()
-            with contextlib.suppress(asyncio.CancelledError):
-                await heartbeat_task
+        try:
+            cleanup_ok = await shutdown_cleanup(
+                loop_tasks=loop_tasks,
+                active_listener_tasks=active_listener_tasks,
+                active_adapters=active_adapters,
+                scheduler=scheduler,
+                shutdown=shutdown,
+                drain_timeout=drain_timeout_seconds,
+                cleanup_timeout=cleanup_timeout_seconds,
+            )
+        finally:
+            # The beat outlives the drain (a daemon still draining is alive) but
+            # must not outlive the run, whatever the cleanup did.
+            if heartbeat_task is not None:
+                await stop_heartbeat(heartbeat_task)
         shutdown.restore_signal_handlers()
         # Only after the cleanup has awaited every in-flight submission's
         # ``_end_submission``: the last submission of this run must still be

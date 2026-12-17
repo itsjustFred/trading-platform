@@ -23,7 +23,8 @@ fresh                 ok / none      nothing
 The state changes only after the alert is delivered (or alerting is disabled), so an
 undeliverable page is retried on the next run instead of being swallowed. A missing
 heartbeat file counts as stale: a daemon that never started, or a path the daemon and
-the checker disagree on, must not look healthy. A daemon stopped on purpose pages too
+the checker disagree on, must not look healthy; so does one the checker cannot read
+(the page then says "cannot be read", not "does not exist"). A daemon stopped on purpose pages too
 once the threshold passes - stop ``trading-daemon-heartbeat.timer`` for a planned
 outage (``docs/live-deploy-runbook.md``, "Ops Alert Channel (#304)").
 
@@ -81,8 +82,16 @@ def _write_state(path: Path, state: str, *, now: float) -> None:
     atomic_write_text(path, json.dumps({"state": state, "since": now}))
 
 
-def _stale_alert(age: float | None, threshold: float, pid: int | None) -> dict[str, Any]:
-    if age is None:
+def _stale_alert(
+    age: float | None,
+    threshold: float,
+    pid: int | None,
+    *,
+    unreadable: OSError | None = None,
+) -> dict[str, Any]:
+    if unreadable is not None:
+        detail = f"the heartbeat file cannot be read ({type(unreadable).__name__})"
+    elif age is None:
         detail = "the heartbeat file does not exist"
     else:
         detail = f"last beat {age:.0f}s ago"
@@ -136,12 +145,20 @@ def main(
     state_path = heartbeat_state_path(values)
     threshold = heartbeat_stale_seconds(values)
 
-    age = heartbeat_age_seconds(beat_path, now=current)
+    unreadable: OSError | None = None
+    try:
+        age = heartbeat_age_seconds(beat_path, now=current)
+    except OSError as exc:
+        # Permissions or I/O: liveness cannot be verified, which is stale, but the
+        # page must not claim the file is missing.
+        age, unreadable = None, exc
     stale = age is None or age > threshold
     recorded = read_state(state_path)
 
     if stale and recorded != STATE_STALE:
-        payload = _stale_alert(age, threshold, read_heartbeat_pid(beat_path))
+        payload = _stale_alert(
+            age, threshold, read_heartbeat_pid(beat_path), unreadable=unreadable
+        )
         marker, new_state = STALE_MARKER, STATE_STALE
     elif not stale and recorded == STATE_STALE:
         assert age is not None

@@ -102,6 +102,31 @@ def test_path_and_cadence_are_configurable_with_safe_defaults(tmp_path, monkeypa
         ) == 30.0
 
 
+def test_a_tiny_configured_interval_is_floored_not_a_hot_loop():
+    for tiny in ("0.001", "0.5", "1e-9"):
+        assert heartbeat.heartbeat_interval_seconds(
+            {heartbeat.HEARTBEAT_INTERVAL_ENV: tiny}
+        ) == heartbeat.MIN_INTERVAL_SECONDS
+    assert heartbeat.heartbeat_interval_seconds(
+        {heartbeat.HEARTBEAT_INTERVAL_ENV: "45"}
+    ) == 45.0
+
+
+def test_an_unreadable_file_is_not_reported_as_missing(tmp_path: Path):
+    if os.geteuid() == 0:
+        pytest.skip("root bypasses directory permissions")
+    locked = tmp_path / "locked"
+    locked.mkdir()
+    path = locked / "beat"
+    _beat(path, age=1.0)
+    locked.chmod(0)
+    try:
+        with pytest.raises(PermissionError):
+            heartbeat.heartbeat_age_seconds(path, now=NOW)
+    finally:
+        locked.chmod(0o700)
+
+
 def test_the_age_is_the_file_mtime_and_never_negative(tmp_path: Path):
     path = tmp_path / "beat"
     assert heartbeat.heartbeat_age_seconds(path, now=NOW) is None
@@ -174,7 +199,8 @@ def test_the_daemon_starts_the_heartbeat_and_keeps_it_out_of_the_supervised_loop
     Structural half; the behavioural half (the file really appears during a daemon run)
     is pinned in ``tests/test_live_daemon_shutdown.py`` next to the loop roster. The loop
     is not one of ``loop_tasks``: those end the daemon when one of them ends, and the
-    cleanup cancels them before the drain - the beat must outlive that.
+    cleanup cancels them before the drain - the beat must outlive that. The drain
+    continuity itself is behavioural, in ``tests/test_live_daemon_shutdown.py``.
     """
     import inspect
 
@@ -184,7 +210,77 @@ def test_the_daemon_starts_the_heartbeat_and_keeps_it_out_of_the_supervised_loop
     assert "run_heartbeat_loop()" in source
     assert 'name="daemon-heartbeat"' in source
     assert "heartbeat_task," not in source.split("loop_tasks = (", 1)[1].split(")", 1)[0]
-    assert source.index("await shutdown_cleanup(") < source.index("heartbeat_task.cancel()")
+    assert source.index("await shutdown_cleanup(") < source.index("stop_heartbeat(heartbeat_task)")
+
+
+# ── stopping the daemon-side loop ────────────────────────────────────────────
+
+
+def test_stop_heartbeat_ends_the_task():
+    async def scenario() -> bool:
+        task = asyncio.create_task(heartbeat.run_heartbeat_loop(None, 0.01))
+        await asyncio.sleep(0.02)
+        await heartbeat.stop_heartbeat(task)
+        return task.done()
+
+    assert asyncio.run(scenario())
+
+
+def test_stop_heartbeat_does_not_swallow_the_callers_cancellation():
+    """The stop runs in the daemon's ``finally``: a cancel aimed at it must propagate."""
+
+    async def scenario() -> str:
+        started = asyncio.Event()
+
+        async def stubborn() -> None:
+            # Ignores the first cancel, so ``stop_heartbeat`` is still waiting on it
+            # when the caller itself is cancelled.
+            while True:
+                try:
+                    started.set()
+                    await asyncio.sleep(10)
+                except asyncio.CancelledError:
+                    await asyncio.sleep(10)
+
+        task = asyncio.create_task(stubborn())
+        await started.wait()
+        stopper = asyncio.create_task(heartbeat.stop_heartbeat(task, timeout=30))
+        await asyncio.sleep(0.05)
+        stopper.cancel()
+        try:
+            await stopper
+        except asyncio.CancelledError:
+            outcome = "cancelled"
+        else:
+            outcome = "swallowed"
+        task.cancel()
+        return outcome
+
+    assert asyncio.run(scenario()) == "cancelled"
+
+
+def test_stop_heartbeat_gives_up_on_a_task_that_ignores_cancellation():
+    async def scenario() -> float:
+        release = False
+
+        async def stubborn() -> None:
+            while not release:
+                try:
+                    await asyncio.sleep(0.02)
+                except asyncio.CancelledError:
+                    pass
+
+        task = asyncio.create_task(stubborn())
+        await asyncio.sleep(0)
+        started = asyncio.get_running_loop().time()
+        await heartbeat.stop_heartbeat(task, timeout=0.1)
+        elapsed = asyncio.get_running_loop().time() - started
+        assert not task.done()
+        release = True  # let the stubborn task end so ``asyncio.run`` can close
+        await task
+        return elapsed
+
+    assert asyncio.run(scenario()) < 2.0
 
 
 # ── the checker ──────────────────────────────────────────────────────────────

@@ -2348,6 +2348,116 @@ def test_the_exit_codes_are_the_values_the_service_manager_sees() -> None:
     assert EXIT_CRASH != EXIT_OK
 
 
+
+# ─── the watchdog heartbeat across the shutdown drain (#304) ───────────────────
+
+
+def _stub_every_daemon_loop(monkeypatch: pytest.MonkeyPatch) -> None:
+    """Run ``_run_daemon_locked`` with every supervised loop ending at once."""
+
+    async def _done() -> None:
+        return None
+
+    def _loop(*_args: Any, **_kwargs: Any) -> Any:
+        return _done()
+
+    class _Scheduler:
+        async def start(self) -> None:
+            return None
+
+        async def stop(self) -> None:
+            return None
+
+    monkeypatch.setattr(daemon, "_recover_failed_services", lambda *_a, **_k: [])
+    monkeypatch.setattr(daemon, "ServiceScheduler", _Scheduler)
+    monkeypatch.setattr(daemon, "sync_deployments_loop", _loop)
+    monkeypatch.setattr(supervisor, "sync_services_loop", _loop)
+    monkeypatch.setattr(
+        daemon, "_start_balance_poller", lambda *_a, **_k: asyncio.ensure_future(_done())
+    )
+    for name in (
+        "run_trailing_stops_loop",
+        "_backfill_commissions_loop",
+        "run_broker_reconciliation_loop",
+        "run_internal_strategy_loop",
+        "run_protective_stop_maintenance_loop",
+    ):
+        monkeypatch.setattr(daemon, name, _loop)
+
+
+def _fast_heartbeat(monkeypatch: pytest.MonkeyPatch, path: Path) -> None:
+    """Beat every 20 ms instead of the 1 s floor of the configured interval."""
+    from functools import partial
+
+    from shared import heartbeat
+
+    monkeypatch.setenv("DAEMON_HEARTBEAT_PATH", str(path))
+    monkeypatch.setattr(
+        daemon, "run_heartbeat_loop", partial(heartbeat.run_heartbeat_loop, interval=0.02)
+    )
+
+
+def test_the_heartbeat_keeps_beating_through_the_shutdown_drain_and_stops_after_it(
+    isolated_db_sandbox: Any, monkeypatch: pytest.MonkeyPatch, tmp_path: Path
+) -> None:
+    """A daemon that is still draining is alive: its beat must not stop with the loops."""
+    beat = tmp_path / "daemon.heartbeat"
+    _fast_heartbeat(monkeypatch, beat)
+    _stub_every_daemon_loop(monkeypatch)
+    _db_core.init_db()
+    seen: dict[str, Any] = {}
+    real_cleanup = daemon.shutdown_cleanup
+
+    async def _slow_drain(**kwargs: Any) -> bool:
+        seen["before"] = beat.stat().st_mtime_ns
+        await asyncio.sleep(0.3)  # a drain waiting on an in-flight broker call
+        seen["during"] = beat.stat().st_mtime_ns
+        return await real_cleanup(**kwargs)
+
+    monkeypatch.setattr(daemon, "shutdown_cleanup", _slow_drain)
+
+    async def scenario() -> list[str]:
+        code = await _run_daemon(_new_coordinator())
+        assert code == EXIT_OK
+        return [
+            task.get_name()
+            for task in asyncio.all_tasks()
+            if task.get_name() == "daemon-heartbeat" and not task.done()
+        ]
+
+    leftover = asyncio.run(scenario())
+
+    assert seen["during"] != seen["before"], "the beat stopped while the drain was running"
+    assert leftover == [], "the heartbeat task outlived the daemon run"
+    stopped_at = beat.stat().st_mtime_ns
+    time.sleep(0.1)
+    assert beat.stat().st_mtime_ns == stopped_at, "the beat continued after the daemon exited"
+
+
+def test_a_failing_shutdown_cleanup_still_stops_the_heartbeat_task(
+    isolated_db_sandbox: Any, monkeypatch: pytest.MonkeyPatch, tmp_path: Path
+) -> None:
+    _fast_heartbeat(monkeypatch, tmp_path / "daemon.heartbeat")
+    _stub_every_daemon_loop(monkeypatch)
+    _db_core.init_db()
+
+    async def _broken_cleanup(**_kwargs: Any) -> bool:
+        raise RuntimeError("cleanup blew up")
+
+    monkeypatch.setattr(daemon, "shutdown_cleanup", _broken_cleanup)
+
+    async def scenario() -> list[str]:
+        with pytest.raises(RuntimeError, match="cleanup blew up"):
+            await _run_daemon(_new_coordinator())
+        return [
+            task.get_name()
+            for task in asyncio.all_tasks()
+            if task.get_name() == "daemon-heartbeat" and not task.done()
+        ]
+
+    assert asyncio.run(scenario()) == []
+
+
 # ─── the loop_tasks roster: every broker mutation sits on the shutdown ledger ───
 #
 # ``_run_daemon_locked`` builds ``loop_tasks`` from eight loop factories. The
