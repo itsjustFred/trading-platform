@@ -146,60 +146,6 @@ def _spread_series(
     return pd.Series(0.0, index=df.index)
 
 
-def _partial_day_atr(
-    high: pd.Series,
-    low: pd.Series,
-    close: pd.Series,
-    day: pd.Series,
-    period: int,
-) -> pd.Series:
-    """MT5 ``iATR(_Symbol, PERIOD_D1, period)`` read at the forming D1 bar.
-
-    MT5's built-in ATR is the simple moving average of the true range over the
-    last ``period`` D1 bars, and the EA reads it at buffer shift 0 — the
-    *forming* day. On the CI custom symbol D1 bars are built on the UTC clock
-    from the same M1 bars the run timeframe aggregates, so the forming day's
-    true range is the running day high/low of the frame through each bar, and
-    the window is the last ``period`` *existing* days (a calendar day without
-    bars has no D1 bar and takes no window slot).
-
-    Returns the ATR value at every bar: for bars inside day ``d`` it is
-    ``mean(TR[d-period+1 .. d-1], TR_partial(d))``. ``NaN`` while fewer than
-    ``period`` days of history exist.
-    """
-    period = max(1, int(period))
-
-    # Running (partial) day range through each bar, and the true range of the
-    # forming day against the previous existing day's close. ``max`` skips the
-    # NaN gap terms of the frame's very first day (no previous D1 close), which
-    # is exactly MT5's first-bar TR = high - low.
-    day_high = high.groupby(day).cummax()
-    day_low = low.groupby(day).cummin()
-    day_close = close.groupby(day).last()
-    prev_close = day_close.shift(1)
-    prev_close_bar = day.map(prev_close)
-    with np.errstate(invalid="ignore"):
-        candidates = [
-            day_high - day_low,
-            (day_high - prev_close_bar).abs(),
-            (day_low - prev_close_bar).abs(),
-        ]
-        tr_partial = pd.concat(candidates, axis=1).max(axis=1)
-
-    if period == 1:
-        return tr_partial
-
-    # Completed days' final true range; the window is the last period-1 days
-    # BEFORE the current one, plus the current day's partial TR. The shift on
-    # the day-indexed series is load-bearing: without it a bar inside day d
-    # would read day d's *final* TR (bars after d's current bar) — look-ahead.
-    day_tr_final = tr_partial.groupby(day).last()
-    window_sum = day_tr_final.rolling(period - 1).sum().shift(1)
-    completed_sum = day.map(window_sum)
-    atr = (completed_sum + tr_partial) / float(period)
-    return atr
-
-
 def generate_signals(df: pd.DataFrame, params: dict):
     # --- parameters --------------------------------------------------------
     channel_period = int(params.get("channel_period", 20))
@@ -252,17 +198,17 @@ def generate_signals(df: pd.DataFrame, params: dict):
     # on bar s rests against the window that INCLUDES bar s (the window the EA
     # evaluates during bar s+1); the level exit on bar e uses the window that
     # EXCLUDES bar e (what the EA evaluates during bar e itself).
-    channel_upper_entry = high.rolling(channel_period, min_periods=channel_period).max()
-    channel_lower_entry = low.rolling(channel_period, min_periods=channel_period).min()
+    channel_upper_entry = presets.rolling_max(high, channel_period)
+    channel_lower_entry = presets.rolling_min(low, channel_period)
     channel_upper_exit = channel_upper_entry.shift(1)
     channel_lower_exit = channel_lower_entry.shift(1)
 
     # MT5 iMA(MODE_EMA, PRICE_CLOSE) on the bid series: SMA-seeded recursion.
     ema = presets.ema(close, ema_period, seed="sma")
-    sma = close.rolling(sma_period, min_periods=sma_period).mean()
+    sma = presets.sma(close, sma_period)
     sma_prev = sma.shift(1)
 
-    atr_d1 = _partial_day_atr(high, low, close, day, atr_period)
+    atr_d1 = presets.atr_mt5_d1_forming(high, low, close, day, atr_period)
     atr_distance = atr_d1 * atr_multiplier
 
     # --- signal state machine ------------------------------------------------

@@ -17,9 +17,13 @@ from shared.indicators.core import (
     atr_from_tr,
     bbands,
     ema,
+    forming_group_atr,
+    forming_group_true_range,
     lagged,
     macd,
     rma,
+    rolling_max,
+    rolling_min,
     rsi,
     sma,
     supertrend,
@@ -782,3 +786,168 @@ class TestWarmupNaN:
             assert not (result.lower_band == 0.0).any()
             assert not (result.upper_band == 0.0).any()
             assert result.trend.dropna().isin([-1.0, 1.0]).all()
+
+
+class TestRollingMinMax:
+    def test_rolling_min_max_warm_up_and_values(self):
+        s = pd.Series([3.0, 1.0, 4.0, 1.5, 5.0, 2.0])
+        assert rolling_min(s, 3).iloc[:2].isna().all()
+        assert rolling_min(s, 3).iloc[2:].tolist() == [1.0, 1.0, 1.5, 1.5]
+        assert rolling_max(s, 3).iloc[2:].tolist() == [4.0, 4.0, 5.0, 5.0]
+        assert rolling_min(s, 1).tolist() == s.tolist()
+        assert rolling_max(s, 1).tolist() == s.tolist()
+
+    def test_rolling_min_max_reject_non_positive_window(self):
+        s = pd.Series([1.0, 2.0])
+        for bad in (0, -1):
+            with pytest.raises(ValueError):
+                rolling_min(s, bad)
+            with pytest.raises(ValueError):
+                rolling_max(s, bad)
+
+
+def _day_frame():
+    """Three existing UTC days, 6 four-hour bars each.
+
+    Each day keeps a constant high/low across its bars (the running day range
+    is then constant all day) and the closes step up through the day, so the
+    day true ranges and the window means are easy to state by hand:
+    day 0 TR = 0.6 (no previous day), day 1 TR = 0.9, day 2 TR = 1.5.
+    """
+    specs = [
+        # (first close, close step, high, low)
+        (100.0, 0.1, 100.4, 99.8),
+        (100.6, 0.1, 101.4, 100.7),
+        (101.2, 0.1, 102.0, 100.5),
+    ]
+    stamps, bars = [], []
+    for day, (first, step, high, low) in enumerate(specs):
+        for i in range(6):
+            close = first + step * i
+            stamps.append(pd.Timestamp(f"2024-01-{2 + day:02d} {4 * i:02d}:00", tz="UTC"))
+            bars.append((close, high, low, close))
+    frame = pd.DataFrame(
+        {
+            "timestamp": stamps,
+            "open": [b[0] for b in bars],
+            "high": [b[1] for b in bars],
+            "low": [b[2] for b in bars],
+            "close": [b[3] for b in bars],
+        }
+    )
+    day = pd.Series(
+        pd.to_datetime(frame["timestamp"], utc=True).dt.normalize().to_numpy(),
+        index=frame.index,
+    )
+    return (
+        pd.Series(frame["high"].astype(float).to_numpy(), index=frame.index),
+        pd.Series(frame["low"].astype(float).to_numpy(), index=frame.index),
+        pd.Series(frame["close"].astype(float).to_numpy(), index=frame.index),
+        day,
+    )
+
+
+def _legacy_forming_group_atr(high, low, close, day, period):
+    """Reference semantics: partial-day TR + the last ``period`` existing days."""
+    keys = list(dict.fromkeys(day.tolist()))
+    day_index = {key: i for i, key in enumerate(keys)}
+    partial = []
+    for bar in range(len(day)):
+        current = day_index[day.iloc[bar]]
+        seen = [
+            (day.iloc[j], high.iloc[j], low.iloc[j], close.iloc[j])
+            for j in range(bar + 1)
+            if day.iloc[j] == keys[current]
+        ]
+        group_high = max(row[1] for row in seen)
+        group_low = min(row[2] for row in seen)
+        if current == 0:
+            partial.append(group_high - group_low)
+            continue
+        prev_close = next(
+            row[3]
+            for row in reversed(list(zip(day, high, low, close, strict=True)))
+            if row[0] == keys[current - 1]
+        )
+        partial.append(
+            max(
+                group_high - group_low,
+                abs(group_high - prev_close),
+                abs(group_low - prev_close),
+            )
+        )
+    finals = {}
+    for bar in range(len(day)):
+        if bar + 1 == len(day) or day.iloc[bar + 1] != day.iloc[bar]:
+            finals[day.iloc[bar]] = partial[bar]
+    out = []
+    for bar in range(len(day)):
+        current = day_index[day.iloc[bar]]
+        window = [
+            finals[keys[i]] for i in range(max(0, current - period + 1), current)
+        ]
+        if len(window) < period - 1:
+            out.append(np.nan)
+        else:
+            out.append((sum(window) + partial[bar]) / period)
+    return pd.Series(out, index=day.index, dtype=float)
+
+
+class TestFormingGroupAtr:
+    @pytest.mark.parametrize("period", [1, 2, 3])
+    def test_matches_the_reference_semantics(self, period):
+        high, low, close, day = _day_frame()
+        atr = forming_group_atr(high, low, close, day, period)
+        reference = _legacy_forming_group_atr(high, low, close, day, period)
+        pd.testing.assert_series_equal(atr, reference, check_names=False)
+
+    def test_day_ranges_are_hand_checkable(self):
+        high, low, close, day = _day_frame()
+        atr = forming_group_atr(high, low, close, day, 1)
+        # Day 0 TR = 0.6 (no previous day), day 1 TR = max(.7, .9, .2) = 0.9,
+        # day 2 TR = max(1.5, .9, .6) = 1.5.
+        for block, expected in ((slice(0, 6), 0.6), (slice(6, 12), 0.9), (slice(12, None), 1.5)):
+            assert atr.iloc[block].tolist() == pytest.approx([expected] * 6)
+
+    def test_window_spans_existing_groups_only(self):
+        high, low, close, day = _day_frame()
+        atr = forming_group_atr(high, low, close, day, 2)
+        # Day 1 alone cannot fill a 2-group window.
+        assert atr.iloc[:6].isna().all()
+        # Day 2: mean(day0 TR 0.6, day1 partial 0.9) = 0.75;
+        # day 3: mean(day1 TR 0.9, day2 partial 1.5) = 1.2.
+        assert atr.iloc[6:12].tolist() == pytest.approx([0.75] * 6)
+        assert atr.iloc[12:].tolist() == pytest.approx([1.2] * 6)
+
+    def test_no_lookahead_across_group_boundary(self):
+        high, low, close, day = _day_frame()
+        full = forming_group_atr(high, low, close, day, 2)
+        # The value at any bar must not depend on later bars: recomputing on
+        # the prefix ending at that bar gives the same number.
+        for cut in (6, 7, 12, 17):
+            prefix = forming_group_atr(
+                high.iloc[: cut + 1],
+                low.iloc[: cut + 1],
+                close.iloc[: cut + 1],
+                day.iloc[: cut + 1],
+                2,
+            )
+            assert prefix.iloc[-1] == pytest.approx(full.iloc[cut])
+
+    def test_missing_group_key_is_refused(self):
+        high, low, close, day = _day_frame()
+        broken = day.copy()
+        broken.iloc[3] = pd.NaT
+        with pytest.raises(ValueError, match="group key"):
+            forming_group_atr(high, low, close, broken, 2)
+        with pytest.raises(ValueError, match="group key"):
+            forming_group_true_range(high, low, close, broken)
+
+
+class TestFormingGroupTrueRange:
+    def test_partial_range_tracks_the_forming_group(self):
+        high, low, close, day = _day_frame()
+        tr = forming_group_true_range(high, low, close, day)
+        assert tr.iloc[0:6].tolist() == pytest.approx([0.6] * 6)
+        assert tr.iloc[6:12].tolist() == pytest.approx([0.9] * 6)
+        assert tr.iloc[12:].tolist() == pytest.approx([1.5] * 6)

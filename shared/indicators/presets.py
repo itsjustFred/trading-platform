@@ -32,12 +32,14 @@ from typing import Callable
 import numpy as np
 import pandas as pd
 
+from . import core
 from .core import (
     SupertrendResult,
     TrFirstBar,
     atr,
     atr_from_tr,
     ema,
+    forming_group_atr,
     rma,
     rsi,
     sma,
@@ -93,6 +95,36 @@ def atr_wilder_sma_seed(true_range: pd.Series, period: int) -> pd.Series:
     return atr_from_tr(
         true_range, period, smoothing="wilder", seed="sma", skipna=True
     )
+
+
+def atr_mt5_d1_forming(
+    high: pd.Series,
+    low: pd.Series,
+    close: pd.Series,
+    day: pd.Series,
+    period: int,
+) -> pd.Series:
+    """MT5 ``iATR(_Symbol, PERIOD_D1, period)`` read at the forming D1 bar.
+
+    For an EA that sizes at order time from the *current* (partial) day, read
+    from a lower-timeframe frame: the day key is
+    ``timestamps.dt.normalize()`` (UTC), and on the CI custom symbol the D1
+    bars are built on the symbol's UTC clock from the same M1 bars the run
+    timeframe aggregates, so the running day range through each bar is the
+    forming D1 bar's range. See ``core.forming_group_atr`` for the window
+    semantics (last ``period`` existing days, partial day included).
+    """
+    return forming_group_atr(high, low, close, day, period)
+
+
+def rolling_min(series: pd.Series, window: int) -> pd.Series:
+    """Rolling minimum (price-channel style), NaN until ``window`` bars exist."""
+    return core.rolling_min(series, window)
+
+
+def rolling_max(series: pd.Series, window: int) -> pd.Series:
+    """Rolling maximum (price-channel style), NaN until ``window`` bars exist."""
+    return core.rolling_max(series, window)
 
 
 def atr_sma_tr(
