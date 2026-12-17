@@ -49,6 +49,12 @@ class _ScriptedBroker:
         self.fail_reads_after_close = False
         self._closes_sent = 0
         self.reads = 0
+        #: position id -> symbol id (default 1, EURUSD)
+        self.symbol_ids: dict[int, int] = {}
+        #: A stale read: from this read number on, ``ghosts`` are listed again
+        #: although their close was already confirmed gone.
+        self.ghosts: dict[int, int] = {}
+        self.ghosts_from_read: int | None = None
         #: A mutated confirmation loop that never stops must fail the test,
         #: not hang it: past this many reads the broker raises (which the
         #: adapter reports as an unreadable confirmation).
@@ -77,13 +83,20 @@ class _ScriptedBroker:
             if self._reads_since_close[position_id] > action[1]:
                 self.volumes.pop(position_id, None)
                 del self._reads_since_close[position_id]
+        listed = dict(self.volumes)
+        if self.ghosts_from_read is not None and self.reads >= self.ghosts_from_read:
+            listed.update(self.ghosts)
         return [
             SimpleNamespace(
                 positionId=position_id,
                 price=1.085,
-                tradeData=SimpleNamespace(symbolId=1, volume=volume, tradeSide=0),
+                tradeData=SimpleNamespace(
+                    symbolId=self.symbol_ids.get(position_id, 1),
+                    volume=volume,
+                    tradeSide=0,
+                ),
             )
-            for position_id, volume in self.volumes.items()
+            for position_id, volume in listed.items()
         ]
 
 
@@ -97,7 +110,7 @@ def _adapter(
     adapter._authenticated = True
     adapter._ProtoOATradeSide = SimpleNamespace(SELL=1)
     adapter._ProtoOAClosePositionReq = SimpleNamespace
-    adapter._symbol_name_to_id = {"EURUSD": 1}
+    adapter._symbol_name_to_id = {"EURUSD": 1, "GBPUSD": 2}
 
     async def _fetch_open_positions() -> list[Any]:
         return broker.read()
@@ -643,3 +656,61 @@ def test_an_unreadable_volume_is_reported_unidentified_by_every_sweep(
     assert "position:10:volume" in outcome.unidentified
     assert outcome.completed == 0
     assert broker.close_requests == []
+
+
+# ── #740 mutation round 2: the post-close book rebuild ─────────────────────
+
+
+@pytest.mark.parametrize("sweep", ("close_positions", "flatten_symbols"))
+def test_the_scoped_sweeps_rebuild_the_book_maps_after_confirming_the_closes(
+    sweep: str, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    """The stale pre-sweep maps are replaced by the post-close book.
+
+    Closed 10 drops out (map and orders cache), the foreign GBPUSD position
+    11 survives, and 12 - advertised by the stale maps but absent from the
+    fresh read - is gone from the maps while its orders-cache entry stays
+    (only this sweep's own closes are evicted).
+    """
+    broker = _ScriptedBroker({10: 5000, 11: 6000})
+    broker.symbol_ids = {11: 2}
+    adapter = _adapter(broker, monkeypatch)
+    _settle(monkeypatch, window=0.0)
+    adapter._position_ids_by_symbol = {"EURUSD": (10, 12), "GBPUSD": (11,)}
+    adapter._position_volumes = {10: 5000, 11: 6000, 12: 7000}
+    adapter._position_open_ms = {10: 1, 11: 2, 12: 3}
+    for position_id in (10, 11, 12):
+        adapter._position_orders_cache[position_id] = (0.0, object(), 1, None)
+
+    outcome = _run_sweep(adapter, sweep, [10])
+
+    assert outcome.completed == 1
+    assert outcome.complete
+    assert adapter._position_ids_by_symbol == {"GBPUSD": (11,)}
+    assert adapter._position_volumes == {11: 6000}
+    assert set(adapter._position_orders_cache) == {11, 12}
+
+
+@pytest.mark.parametrize("sweep", ("close_positions", "flatten_symbols"))
+def test_a_confirmed_close_is_not_resurrected_by_a_stale_rebuild_read(
+    sweep: str, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    """The rebuild skips ids this sweep confirmed closed.
+
+    The confirmation read saw position 10 gone; a later, lagging read lists
+    it again. Rebuilding from that row would pin exits to a dead id, and make
+    ``flatten_symbols`` report a symbol the broker already flattened.
+    """
+    broker = _ScriptedBroker({10: 5000})
+    broker.ghosts = {10: 5000}
+    # read 1 pre-close, read 2 the confirmation, read 3 the rebuild
+    broker.ghosts_from_read = 3
+    adapter = _adapter(broker, monkeypatch)
+    _settle(monkeypatch, window=0.0)
+
+    outcome = _run_sweep(adapter, sweep, [10])
+
+    assert outcome.completed == 1
+    assert outcome.complete
+    assert adapter._position_ids_by_symbol == {}
+    assert adapter._position_volumes == {}
