@@ -126,7 +126,10 @@ daemon that runs longer than the interval between its crashes never trips the li
 still pages through the daemon's own `ERROR` alert (`Live daemon crashed`). The notifier exits 0
 when `OPS_ALERT_WEBHOOK_URL` is unset ("alerting disabled") and 1 when the webhook did not accept the
 alert, so a broken channel shows in `systemctl --failed`; the template has no `OnFailure=` of its own,
-so a broken webhook cannot loop.
+so a broken webhook cannot loop. **With no webhook configured the start limit is silent:** a crash
+loop ends `failed` and stays stopped with nothing pushed (`setup_services.sh` prints a warning at
+install time when `OPS_ALERT_WEBHOOK_URL` is not set in `.env` or `.accounts.env`; set it before
+enabling the units).
 
 **2. A missed daemon heartbeat pages (dead-man check).** The daemon touches one small file from its
 event loop every `DAEMON_HEARTBEAT_INTERVAL_SECONDS` (default 30)
@@ -141,8 +144,11 @@ A dead process stops beating, and so does an event loop blocked in a synchronous
 `DAEMON_HEARTBEAT_STALE_SECONDS` (default 300, keep it several intervals wide) and keeps a state
 file: it pages `daemon_heartbeat_stale` **once per stale episode** and `daemon_heartbeat_recovered`
 once when the beat returns; the state changes only after the alert is delivered, so an undeliverable
-page is retried on the next run. A missing heartbeat file counts as stale (a daemon that never
-started, or a path the daemon and the checker disagree on, must not look healthy). The path is
+page is retried on the next run. A missing or unreadable heartbeat file counts as stale (a daemon that never
+started, or a path the daemon and the checker disagree on, must not look healthy). The timer's
+first check is `OnBootSec=6min`, longer than the stale threshold: the file left from before a
+reboot is hours old, so an earlier check would page "dead" and then "recovered" on every reboot
+whose daemon start outlasts it. `DAEMON_HEARTBEAT_INTERVAL_SECONDS` has a floor of 1 second. The path is
 `DAEMON_HEARTBEAT_PATH` (default `<DATA_DIR>/daemon.heartbeat`); the state file is
 `DAEMON_HEARTBEAT_STATE_PATH` (default `<DATA_DIR>/daemon.heartbeat.alert-state.json`). Limits: the
 heartbeat proves the daemon process and its event loop are alive, not that every trading loop is
@@ -192,8 +198,8 @@ writes `/etc/systemd/system` and is never run by tests or CI:
 sudo bash scripts/setup_services.sh                   # writes the units, daemon-reload
 sudo systemctl enable --now trading-daemon-heartbeat.timer
 sudo systemctl restart trading-daemon.service          # picks up OnFailure= and the heartbeat
-sudo systemctl start trading-alert@trading-daemon.service   # one test alert (reports the unit's
-                                                       # current state, so "Result=success")
+sudo systemctl start trading-alert@trading-daemon.service.service   # one test alert (reports the
+                                                       # unit's current state, so "Result=success")
 ```
 
 `OnFailure=` needs no `enable`: it is part of each platform unit. Verify the heartbeat by stopping

@@ -2570,8 +2570,9 @@ def test_the_loop_roster_puts_every_broker_mutation_on_the_shutdown_ledger(
     code = asyncio.run(_run_daemon(coordinator))
 
     assert code == EXIT_OK
-    # The roster also carries the watchdog heartbeat (#304): not a broker loop
-    # (it is not stubbed and takes no gate), it touches only its own file.
+    # The watchdog heartbeat (#304) runs alongside the roster, not in it: it is no
+    # broker loop (not stubbed, takes no gate), is not supervised like the trading
+    # loops, and touches only its own file.
     assert heartbeat_file.is_file(), "the daemon never wrote its heartbeat file"
     assert set(captured) == {
         "sync_deployments_loop",

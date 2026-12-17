@@ -145,6 +145,25 @@ def test_an_invalid_unit_name_is_refused_before_any_command_runs(bad_unit, capsy
     assert backend.sent == []
 
 
+@pytest.mark.parametrize(
+    "escaped_unit",
+    [r"mnt-data\x2dvolume.mount", r"trading-alert@trading\x2ddaemon.service.service"],
+)
+def test_systemd_escaped_unit_names_are_accepted(escaped_unit):
+    """``\\`` is a legal unit-name character (``systemd-escape`` writes ``-`` as ``\\x2d``),
+    so a failed ``mnt-data\\x2dvolume.mount`` must still page, not exit 2."""
+    assert notify.valid_unit_name(escaped_unit)
+    calls: list[list[str]] = []
+    backend = _Backend()
+
+    code = notify.main(
+        [escaped_unit], env={}, runner=_runner(calls=calls), backend=backend, host="h"
+    )
+
+    assert code == notify.EXIT_OK
+    assert calls and calls[0][-2:] == ["--", escaped_unit]
+
+
 def test_a_delivery_failure_exits_nonzero(capsys):
     backend = _Backend(fail=True)
 

@@ -337,6 +337,22 @@ def test_the_threshold_is_configurable(env):
     assert backend.sent[0]["data"]["threshold_seconds"] == 30.0
 
 
+def test_an_unreadable_heartbeat_pages_as_unreadable_not_missing(env, monkeypatch):
+    backend = _Backend()
+
+    def denied(path: Path, *, now: float | None = None) -> float | None:
+        raise PermissionError("denied")
+
+    monkeypatch.setattr(checker, "heartbeat_age_seconds", denied)
+
+    assert _check(env, backend) == checker.EXIT_OK
+
+    assert [alert["alert"] for alert in backend.sent] == ["daemon_heartbeat_stale"]
+    message = backend.sent[0]["message"]
+    assert "cannot be read" in message and "PermissionError" in message
+    assert "does not exist" not in message
+
+
 def test_a_missing_heartbeat_file_is_stale(env):
     backend = _Backend()
 

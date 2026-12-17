@@ -650,8 +650,12 @@ def send_alert_once(
         webhook_url = str(values.get(WEBHOOK_URL_ENV) or "").strip()
         if not webhook_url:
             return ONESHOT_DISABLED
+        # Strictly inside the flush budget, so the worker can record a backend
+        # timeout as ``failed`` before ``close`` gives up on it (a floor of 1 s
+        # would equal or exceed a caller's budget of 1 s or less).
+        flush_budget = float(timeout)
         resolved_backend = DiscordWebhookBackend(
-            webhook_url, timeout=max(1.0, float(timeout) - 1.0)
+            webhook_url, timeout=max(flush_budget / 2.0, flush_budget - 1.0)
         )
     try:
         sink = AlertSink(resolved_backend, dedup_seconds=0.0)

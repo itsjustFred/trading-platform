@@ -128,7 +128,7 @@ WantedBy=multi-user.target
 EOF
 
 # The failure notifier OnFailure= starts: a template, %i is the failed unit's name
-# (trading-alert@trading-daemon.service). It carries no OnFailure= of its own, so a
+# (OnFailure= passes %n, so trading-alert@trading-daemon.service.service). It carries no OnFailure= of its own, so a
 # broken webhook cannot loop. A missing OPS_ALERT_WEBHOOK_URL exits 0 ("alerting
 # disabled"); a failed delivery exits 1 and shows in "systemctl --failed".
 cat <<EOF > /etc/systemd/system/trading-alert@.service
@@ -167,12 +167,16 @@ ExecStart=${PROJECT_ROOT}/.venv/bin/python -m scripts.ops.check_daemon_heartbeat
 TimeoutStartSec=60
 EOF
 
+# OnBootSec must exceed the stale threshold (shared.heartbeat.DEFAULT_STALE_SECONDS,
+# 300 s) plus the daemon's startup: a pre-reboot heartbeat file is hours old, so an
+# earlier first check would page "daemon is dead" and then "recovered" on every reboot
+# whose daemon start (live-DB migrations, broker connects) outlasts it.
 cat <<EOF > /etc/systemd/system/trading-daemon-heartbeat.timer
 [Unit]
 Description=Run the Trading Live Daemon heartbeat check every minute
 
 [Timer]
-OnBootSec=2min
+OnBootSec=6min
 OnUnitActiveSec=1min
 AccuracySec=10s
 Unit=trading-daemon-heartbeat.service
@@ -200,4 +204,10 @@ echo "  sudo systemctl status trading-backend.service trading-daemon.service tra
 echo
 echo "Ops alerts (set OPS_ALERT_WEBHOOK_URL in ${PROJECT_ROOT}/.env or .accounts.env first):"
 echo "  sudo systemctl enable --now trading-daemon-heartbeat.timer"
-echo "  sudo systemctl start trading-alert@trading-daemon.service   # sends one test alert; OnFailure= needs no enabling"
+echo "  sudo systemctl start trading-alert@trading-daemon.service.service   # sends one test alert; OnFailure= needs no enabling"
+if ! grep -qs '^OPS_ALERT_WEBHOOK_URL=.' "${PROJECT_ROOT}/.env" "${PROJECT_ROOT}/.accounts.env"; then
+  echo
+  echo "WARNING: OPS_ALERT_WEBHOOK_URL is not set in ${PROJECT_ROOT}/.env or .accounts.env."
+  echo "  Without it nothing pages, and a crash-looping unit now ends 'failed' and STAYS stopped"
+  echo "  (StartLimitBurst) with no notification. Set it before enabling these units."
+fi
