@@ -7070,8 +7070,9 @@ class CTraderLiveAdapter(BaseLiveAdapter, CTraderBrokerCloseScan):
                 executed |= order_refs
                 logger.error(
                     "ALERT: cTrader named cancel found a working order with an "
-                    "unreadable executed volume; cancelling it and counting it as "
-                    "executed (not a fill-less retirement)",
+                    "unreadable executed volume; counting it as executed (not a "
+                    "fill-less retirement) and attempting the cancel",
+                    exc_info=exc,
                     extra={
                         "data": {
                             "alert": "unreadable_broker_order",
