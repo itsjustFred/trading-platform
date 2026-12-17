@@ -187,7 +187,9 @@ async def run_heartbeat_loop(
 STOP_TIMEOUT_SECONDS = 5.0
 
 
-async def stop_heartbeat(task: asyncio.Task[None], *, timeout: float = STOP_TIMEOUT_SECONDS) -> None:
+async def stop_heartbeat(
+    task: asyncio.Task[None], *, timeout: float = STOP_TIMEOUT_SECONDS
+) -> None:
     """Cancel the heartbeat task and wait (bounded) for it to end.
 
     Used from the daemon's ``finally``. Two properties matter there:
