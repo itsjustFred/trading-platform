@@ -519,6 +519,17 @@ def test_unparseable_execution_price_is_sent_bad_never_observed() -> None:
     assert payload.execution_price_presence(order=order, deal=deal) == "sent_bad"
 
 
+@pytest.mark.parametrize("flag", [True, False])
+def test_a_boolean_is_never_a_price_or_a_timestamp(flag: bool) -> None:
+    """``float(True)`` is 1.0, which read as an ``observed`` price of 1.0 and a 1 ms
+    timestamp. The repo's one boolean rule (``shared.money.is_bool_value``) applies here too."""
+    deal = _deal(executionPrice=flag, executionTimestamp=flag, utcLastUpdateTimestamp=222.0)
+    assert payload.resolve_execution_price(order=None, deal=deal) == 0.0
+    assert payload.execution_price_presence(order=None, deal=deal) == "sent_bad"
+    assert payload.resolve_execution_timestamp_ms(order=None, deal=deal) == 222
+    assert payload.read_usable_float(flag) is None
+
+
 def test_unparseable_timestamp_is_unreadable_like_a_missing_one() -> None:
     deal = _deal(executionTimestamp="junk", utcLastUpdateTimestamp=222.0)
     assert payload.resolve_execution_timestamp_ms(order=None, deal=deal) == 222

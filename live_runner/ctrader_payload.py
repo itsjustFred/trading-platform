@@ -50,10 +50,11 @@ def read_usable_float(value: Any) -> float | None:
     Deliberately lenient and only for the fields whose "unusable" answer is already a stated,
     non-fabricating one: a price (``0.0`` plus ``sent_bad``, see ``execution_price_presence``)
     and a timestamp (``0``, which the callers flag as ``UNUSABLE_TIMESTAMP`` or stamp
-    explicitly). A quantity must go through ``read_stated_float`` instead.
+    explicitly). A boolean is unusable here as everywhere (``is_bool_value``: ``float(True)``
+    is 1.0, which is not a price). A quantity must go through ``read_stated_float`` instead.
     """
     try:
-        number = None if value is None else float(value)
+        number = None if value is None or is_bool_value(value) else float(value)
     except (TypeError, ValueError, OverflowError):
         return None
     if number is None or not math.isfinite(number) or number <= 0:

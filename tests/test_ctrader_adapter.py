@@ -4120,8 +4120,6 @@ def test_an_unreadable_cumulative_volume_is_not_treated_as_a_quantity() -> None:
         )
         == 0.0
     )
-    # Present but not a number is not "no cap": it raises (#721, see
-    # ``test_an_unparseable_cumulative_volume_raises_instead_of_lifting_the_cap``).
     assert (
         CTraderLiveAdapter._resolve_order_cumulative_volume(
             SimpleNamespace(executedVolume=500_000)
@@ -7724,6 +7722,62 @@ def test_close_position_proto_reports_an_unreadable_position_id() -> None:
         assert bucket == "unidentified", bad_id
 
     assert sent == []
+
+
+# ── #721: an unreadable executedVolume must not abort a cancel sweep ───────────────────────
+
+
+def _book_order_with_executed(order_id: int, executed: object, **kwargs: int) -> SimpleNamespace:
+    order = _book_order(order_id, **kwargs)
+    order.executedVolume = executed
+    return order
+
+
+def test_cancel_orders_by_symbol_reports_an_unreadable_executed_volume_and_keeps_going(
+    monkeypatch, caplog
+) -> None:
+    """#721: ``executedVolume="junk"`` on one named order used to be read as 0.0; after the
+    payload change it raises, and without a per-item handler that raise aborted the sweep for
+    every ref (the daemon's catch-all recorded all of them ``unknown``). The bad order is now
+    reported ``unknown`` - never cancelled, never "executed" - and the clean order beside it
+    is still cancelled."""
+    adapter, cancelled = _cancel_test_adapter(
+        monkeypatch,
+        [
+            _book_order_with_executed(1, "junk"),
+            _book_order_with_executed(2, 0),
+        ],
+    )
+
+    with caplog.at_level("ERROR"):
+        outcome = asyncio.run(adapter.cancel_orders_by_symbol({"EURUSD": {"1", "2"}}))
+
+    assert cancelled == [2]
+    assert outcome.completed == 1
+    assert outcome.unknown == ("order:1",)
+    assert outcome.executed == ()
+    assert outcome.unmatched == ()
+    assert outcome.complete is False
+    assert any("unreadable executed volume" in record.getMessage() for record in caplog.records)
+
+
+def test_cancel_orders_reports_an_unreadable_executed_volume_and_keeps_going(
+    monkeypatch,
+) -> None:
+    adapter, cancelled = _cancel_test_adapter(
+        monkeypatch,
+        [
+            _book_order_with_executed(1, "junk"),
+            _book_order_with_executed(2, 500_000),
+        ],
+    )
+
+    outcome = asyncio.run(adapter.cancel_orders({"1", "2"}, symbol="EURUSD"))
+
+    assert cancelled == [2]
+    assert outcome.unknown == ("order:1",)
+    # A readable positive executed volume is still reported executed, as before.
+    assert outcome.executed == ("2",)
 
 
 # ── #422 round 2: mutation-survivor pins ─────────────────────────────────────

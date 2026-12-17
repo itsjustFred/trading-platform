@@ -15163,6 +15163,49 @@ def test_marker_stays_and_says_why_when_the_re_read_filled_qty_is_unparseable(
     assert any("filled_qty is unreadable" in record.getMessage() for record in caplog.records)
 
 
+@pytest.mark.parametrize(
+    ("filled_qty", "expect_cleared"),
+    [
+        # Control: a readable 0.0 against a planned exit_qty of 0.0 is a proven full fill, so
+        # this setup does reach the clear - the unreadable case below is therefore held back
+        # by the early return and by nothing else.
+        (0.0, True),
+        ("junk", False),
+    ],
+)
+def test_an_unreadable_filled_qty_never_reaches_the_marker_clear(
+    monkeypatch, filled_qty: object, expect_cleared: bool
+) -> None:
+    """The early return on an unreadable ``filled_qty`` is what keeps the marker: reading it
+    as 0.0 instead would clear it whenever ``exit_qty`` is within tolerance of zero, spending
+    the re-protection marker without a proven full fill (#721)."""
+    client = _FakeTradingClient(
+        orders=[
+            _FakeOrder(
+                id="exit-zero",
+                symbol="AAPL",
+                side="sell",
+                order_type="market",
+                qty=0.0,
+                status="filled",
+                filled_qty=filled_qty,
+            )
+        ],
+        positions=[],
+    )
+    adapter = _adapter(client)
+    cleared = _patch_marker_clears(monkeypatch)
+    plan = {"symbol": "AAPL", "side": "sell", "exit_qty": 0.0, "reprotect_qty": 0.0}
+
+    asyncio.run(
+        adapter._maybe_clear_exit_marker_on_full_fill(
+            client, client.orders[0], plan, signal_id="sig-1"
+        )
+    )
+
+    assert bool(cleared) is expect_cleared
+
+
 def test_stream_watchdog_alert_reports_an_unreadable_filled_qty_as_unknown(
     monkeypatch, caplog
 ) -> None:

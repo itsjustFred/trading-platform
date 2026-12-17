@@ -7059,7 +7059,29 @@ class CTraderLiveAdapter(BaseLiveAdapter, CTraderBrokerCloseScan):
             if matched_by_id:
                 order_refs.add(str(order_id))
             named |= order_refs
-            stated_executed = self._stated_order_cumulative_volume(order)
+            try:
+                stated_executed = self._stated_order_cumulative_volume(order)
+            except MoneyParseError as exc:
+                # One order whose executed volume cannot be read must not abort the sweep
+                # for every other ref (#721). It is neither cancelled - an unreadable volume
+                # cannot show it is fill-less - nor reported ``executed`` (which would read
+                # as a proven fill): it is ``unknown``, so the sweep is incomplete and
+                # retried, and the rest of the refs are still acted on.
+                unknown.append(order_label)
+                logger.error(
+                    "ALERT: cTrader named cancel found a working order with an "
+                    "unreadable executed volume; leaving it uncancelled and "
+                    "reporting it unknown",
+                    extra={
+                        "data": {
+                            "alert": "unreadable_broker_order",
+                            "account_id": self.account_config_id,
+                            "order_id": order_id,
+                            "error": str(exc),
+                        }
+                    },
+                )
+                continue
             if stated_executed is not None and (
                 not math.isfinite(stated_executed) or stated_executed > 0
             ):
