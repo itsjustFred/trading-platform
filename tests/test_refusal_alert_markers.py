@@ -587,3 +587,39 @@ def test_a_marked_refusal_reaches_the_sink_at_the_default_level_floor():
 
     assert [alert["alert"] for alert in backend.sent] == ["entry_quote_unavailable"]
     assert backend.sent[0]["level"] == "WARNING"
+
+
+def test_the_risk_engine_missing_stop_refusal_reaches_the_sink_through_a_trading_logger():
+    """The alert handler is attached to ``trading.*`` loggers only.
+
+    ``risk/engine.py`` used to log through ``logging.getLogger(__name__)``
+    (``risk.engine``), so its marked refusal never reached the sink even though
+    the record carried ``data.alert``.
+    """
+    from shared.logging import get_logger
+
+    backend = _Backend()
+    sink = AlertSink(backend, dedup_seconds=0)
+    handler = AlertLogHandler(sink)
+    # What ``install_alert_sink`` does to every managed logger of the daemon process.
+    logger = get_logger("risk")
+    logger.addHandler(handler)
+    signal = TradeSignal(
+        action="buy",
+        symbol="AAPL",
+        entry_price=100.0,
+        stop_loss=None,
+        take_profit=110.0,
+        timeframe="1h",
+        metadata={},
+    )
+    try:
+        RiskEngine().calculate_position_size(
+            signal, 100_000.0, 1.0, 0.0, reject_missing_stop=True
+        )
+    finally:
+        logger.removeHandler(handler)
+        sink.close()
+
+    assert [alert["alert"] for alert in backend.sent] == ["risk_refused_missing_stop"]
+    assert backend.sent[0]["level"] == "WARNING"
