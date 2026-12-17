@@ -20,6 +20,7 @@ from __future__ import annotations
 
 import asyncio
 import logging
+import time
 from collections.abc import Callable
 from types import SimpleNamespace
 from typing import Any
@@ -47,6 +48,11 @@ class _ScriptedBroker:
         self._reads_since_close: dict[int, int] = {}
         self.fail_reads_after_close = False
         self._closes_sent = 0
+        self.reads = 0
+        #: A mutated confirmation loop that never stops must fail the test,
+        #: not hang it: past this many reads the broker raises (which the
+        #: adapter reports as an unreadable confirmation).
+        self.max_reads = 10_000
 
     def on_close(self, position_id: int, volume: int) -> None:
         self.close_requests.append((position_id, volume))
@@ -60,6 +66,9 @@ class _ScriptedBroker:
             self._reads_since_close[position_id] = 0
 
     def read(self) -> list[Any]:
+        self.reads += 1
+        if self.reads > self.max_reads:
+            raise AssertionError("the confirmation loop did not stop")
         if self.fail_reads_after_close and self._closes_sent:
             raise RuntimeError("reconcile unavailable")
         for position_id in list(self._reads_since_close):
@@ -117,6 +126,15 @@ def _settle(
     monkeypatch.setattr(ctrader_module, "_CLOSE_CONFIRM_POLL_SECONDS", poll)
 
 
+def _confirm_labels(labels: tuple[str, ...]) -> tuple[str, ...]:
+    """The labels the close confirmation produced.
+
+    ``flatten_symbols`` additionally names a symbol its post-close re-read
+    still finds open (``EURUSD:still-open:...``); those are not under test.
+    """
+    return tuple(label for label in labels if label.startswith("position:"))
+
+
 def _run_sweep(adapter: CTraderLiveAdapter, sweep: str, ids: list[int]) -> ControlOutcome:
     runners: dict[str, Callable[[], Any]] = {
         "close_all_positions": adapter.close_all_positions,
@@ -170,7 +188,7 @@ def test_an_accepted_then_rejected_close_is_not_closed(
 
     assert outcome.completed == 0
     assert not outcome.complete
-    assert any("position:10" in label for label in outcome.failed)
+    assert _confirm_labels(outcome.failed) == ("position:10:close-not-confirmed",)
     assert any(
         r.levelno == logging.ERROR and "10" in r.getMessage() for r in caplog.records
     )
@@ -190,7 +208,9 @@ def test_a_partly_filled_close_reports_the_remaining_volume(
 
     assert outcome.completed == 0
     assert not outcome.complete
-    assert any("position:10" in label and "2000" in label for label in outcome.failed)
+    assert _confirm_labels(outcome.failed) == (
+        "position:10:close-partial:remaining=2000",
+    )
     assert any(
         r.levelno == logging.ERROR and "2000" in r.getMessage() for r in caplog.records
     )
@@ -243,7 +263,383 @@ def test_an_unreadable_confirmation_is_not_closed(
 
     assert outcome.completed == 0
     assert not outcome.complete
+    assert _confirm_labels(outcome.unknown) == (
+        "position:10:close-confirm-unreadable",
+    )
 
 
 def test_the_default_settle_window_is_ten_seconds() -> None:
     assert ctrader_module._CLOSE_CONFIRM_SETTLE_SECONDS == 10.0
+
+
+# ── #740 mutation round: boundaries, buckets, logs, labels ─────────────────
+
+
+class _FakeClock:
+    """A deterministic ``time.monotonic`` / ``asyncio.sleep`` for the adapter module.
+
+    Only the adapter module's own ``time`` and ``asyncio`` names are replaced
+    (never the real modules, which the event loop itself uses). ``sleep``
+    advances the clock instead of waiting, so the real settle window and poll
+    interval can be exercised without any real time passing.
+    """
+
+    def __init__(self, monkeypatch: pytest.MonkeyPatch) -> None:
+        self.now = 1000.0
+        self.sleeps: list[float] = []
+        clock = self
+
+        class _Time:
+            def __getattr__(self, name: str) -> Any:
+                return getattr(time, name)
+
+            @staticmethod
+            def monotonic() -> float:
+                return clock.now
+
+        class _Asyncio:
+            def __getattr__(self, name: str) -> Any:
+                return getattr(asyncio, name)
+
+            @staticmethod
+            async def sleep(delay: float) -> None:
+                clock.sleeps.append(delay)
+                clock.now += delay
+
+        monkeypatch.setattr(ctrader_module, "time", _Time())
+        monkeypatch.setattr(ctrader_module, "asyncio", _Asyncio())
+
+
+@pytest.mark.parametrize("sweep", SWEEPS)
+def test_a_close_is_judged_at_the_deadline_with_one_read_and_no_sleep(
+    sweep: str, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    """A frozen clock sits exactly on the deadline: ``now >= deadline``.
+
+    With a zero window the confirmation reads once and stops - a loop that
+    needed ``now > deadline`` would keep polling (and the broker guard fails
+    it) instead of reporting the unconfirmed close.
+    """
+    broker = _ScriptedBroker({10: 5000})
+    broker.script[10] = "reject"
+    broker.max_reads = 6
+    adapter = _adapter(broker, monkeypatch)
+    _settle(monkeypatch, window=0.0)
+    clock = _FakeClock(monkeypatch)
+
+    outcome = _run_sweep(adapter, sweep, [10])
+
+    assert _confirm_labels(outcome.failed) == ("position:10:close-not-confirmed",)
+    assert not _confirm_labels(outcome.unknown)
+    assert clock.sleeps == []
+
+
+@pytest.mark.parametrize("sweep", SWEEPS)
+def test_a_fill_seen_by_the_first_confirmation_read_ends_the_wait(
+    sweep: str, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    broker = _ScriptedBroker({10: 5000})
+    adapter = _adapter(broker, monkeypatch)
+    clock = _FakeClock(monkeypatch)
+
+    outcome = _run_sweep(adapter, sweep, [10])
+
+    assert outcome.completed == 1
+    assert outcome.complete
+    assert clock.sleeps == []
+
+
+@pytest.mark.parametrize("sweep", SWEEPS)
+def test_the_default_window_counts_a_fill_before_ten_seconds(
+    sweep: str, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    """Default constants: the 19th confirmation read lands at t=9.0 s."""
+    broker = _ScriptedBroker({10: 5000})
+    broker.script[10] = ("fill_after", 18)
+    adapter = _adapter(broker, monkeypatch)
+    clock = _FakeClock(monkeypatch)
+
+    outcome = _run_sweep(adapter, sweep, [10])
+
+    assert outcome.completed == 1
+    assert outcome.complete
+    assert clock.sleeps
+    assert set(clock.sleeps) == {ctrader_module._CLOSE_CONFIRM_POLL_SECONDS}
+
+
+@pytest.mark.parametrize("sweep", SWEEPS)
+def test_the_default_window_ends_at_ten_seconds(
+    sweep: str, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    """Default constants: the read at t=10.0 s is the last one.
+
+    The 22nd read would land at t=10.5 s; a window that is longer, shorter or
+    exclusive of its own deadline changes the answer.
+    """
+    broker = _ScriptedBroker({10: 5000})
+    broker.script[10] = ("fill_after", 21)
+    adapter = _adapter(broker, monkeypatch)
+    clock = _FakeClock(monkeypatch)
+
+    outcome = _run_sweep(adapter, sweep, [10])
+
+    assert outcome.completed == 0
+    assert _confirm_labels(outcome.failed) == ("position:10:close-not-confirmed",)
+    assert clock.now - 1000.0 == 10.0
+
+
+@pytest.mark.parametrize("sweep", SWEEPS)
+def test_a_volume_that_did_not_shrink_is_not_a_partial_fill(
+    sweep: str, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    """Remaining == requested is an unconfirmed close, and so is a larger one.
+
+    On a netted account a sibling's entry can grow the position while the
+    close is pending; that is not a partial fill of ours.
+    """
+    for remaining in (5000, 8000):
+        broker = _ScriptedBroker({10: 5000})
+        broker.script[10] = ("partial", remaining)
+        adapter = _adapter(broker, monkeypatch)
+        _settle(monkeypatch, window=0.0)
+
+        outcome = _run_sweep(adapter, sweep, [10])
+
+        assert _confirm_labels(outcome.failed) == (
+            "position:10:close-not-confirmed",
+        ), remaining
+
+
+@pytest.mark.parametrize("sweep", ("close_all_positions", "flatten_symbols"))
+def test_unconfirmed_closes_are_reported_in_position_id_order(
+    sweep: str, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    broker = _ScriptedBroker({12: 7000, 10: 5000, 11: 6000})
+    for position_id in (10, 11, 12):
+        broker.script[position_id] = "reject"
+    adapter = _adapter(broker, monkeypatch)
+    _settle(monkeypatch, window=0.0)
+
+    outcome = _run_sweep(adapter, sweep, [10, 11, 12])
+
+    assert _confirm_labels(outcome.failed) == (
+        "position:10:close-not-confirmed",
+        "position:11:close-not-confirmed",
+        "position:12:close-not-confirmed",
+    )
+
+
+@pytest.mark.parametrize("sweep", ("close_all_positions", "flatten_symbols"))
+def test_unreadable_confirmations_are_reported_in_position_id_order(
+    sweep: str, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    broker = _ScriptedBroker({12: 7000, 10: 5000, 11: 6000})
+    broker.fail_reads_after_close = True
+    adapter = _adapter(broker, monkeypatch)
+    _settle(monkeypatch, window=0.0)
+
+    outcome = _run_sweep(adapter, sweep, [10, 11, 12])
+
+    assert _confirm_labels(outcome.unknown) == (
+        "position:10:close-confirm-unreadable",
+        "position:11:close-confirm-unreadable",
+        "position:12:close-confirm-unreadable",
+    )
+
+
+@pytest.mark.parametrize("sweep", SWEEPS)
+def test_an_unreadable_confirmation_is_logged_at_error_per_position(
+    sweep: str, monkeypatch: pytest.MonkeyPatch, caplog: pytest.LogCaptureFixture
+) -> None:
+    broker = _ScriptedBroker({10: 5000, 11: 6000})
+    broker.fail_reads_after_close = True
+    adapter = _adapter(broker, monkeypatch)
+    _settle(monkeypatch, window=0.0)
+
+    with caplog.at_level(logging.DEBUG, logger=ctrader_module.logger.name):
+        _run_sweep(adapter, sweep, [10, 11])
+
+    errors = [
+        r
+        for r in caplog.records
+        if r.levelno == logging.ERROR and "could not be confirmed" in r.getMessage()
+    ]
+    assert sorted(r.data["position_id"] for r in errors) == [10, 11]  # type: ignore[attr-defined]
+    assert all(
+        r.data["account_id"] == adapter.account_config_id  # type: ignore[attr-defined]
+        for r in errors
+    )
+
+
+@pytest.mark.parametrize("sweep", SWEEPS)
+def test_an_unconfirmed_close_logs_its_volumes_as_structured_data(
+    sweep: str, monkeypatch: pytest.MonkeyPatch, caplog: pytest.LogCaptureFixture
+) -> None:
+    broker = _ScriptedBroker({10: 5000})
+    broker.script[10] = ("partial", 2000)
+    adapter = _adapter(broker, monkeypatch)
+    _settle(monkeypatch, window=0.0)
+
+    with caplog.at_level(logging.DEBUG, logger=ctrader_module.logger.name):
+        _run_sweep(adapter, sweep, [10])
+
+    [record] = [
+        r
+        for r in caplog.records
+        if r.levelno == logging.ERROR and "did not confirm" in r.getMessage()
+    ]
+    assert record.data == {  # type: ignore[attr-defined]
+        "account_id": adapter.account_config_id,
+        "position_id": 10,
+        "requested_volume": 5000,
+        "remaining_volume": 2000,
+    }
+
+
+def test_confirming_no_accepted_closes_reads_and_sleeps_nothing(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    broker = _ScriptedBroker({10: 5000})
+    adapter = _adapter(broker, monkeypatch)
+    clock = _FakeClock(monkeypatch)
+
+    result = asyncio.run(adapter._confirm_closes({}))
+
+    assert result == (set(), [], [])
+    assert broker.reads == 0
+    assert clock.sleeps == []
+
+
+@pytest.mark.parametrize("sweep", SWEEPS)
+def test_a_close_that_is_never_sent_is_not_confirmed_against_the_book(
+    sweep: str, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    """Every close refused: nothing is awaited, so the book is not re-read."""
+    broker = _ScriptedBroker({10: 5000})
+    adapter = _adapter(broker, monkeypatch)
+
+    async def _refuse(_position: Any) -> tuple[str, str]:
+        return "failed", "position:10"
+
+    adapter._close_position_proto = _refuse  # type: ignore[method-assign]
+    clock = _FakeClock(monkeypatch)
+    reads_before = broker.reads
+
+    outcome = _run_sweep(adapter, sweep, [10])
+
+    assert outcome.completed == 0
+    assert "position:10" in outcome.failed
+    assert clock.sleeps == []
+    # close_positions / flatten_symbols read the book for their own pre-close
+    # snapshot and post-close rebuild, never for a confirmation.
+    assert broker.reads - reads_before <= 3
+
+
+@pytest.mark.parametrize("sweep", SWEEPS)
+def test_each_unsuccessful_close_bucket_lands_in_its_own_outcome_field(
+    sweep: str, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    broker = _ScriptedBroker({10: 5000, 11: 6000, 12: 7000, 13: 8000})
+    adapter = _adapter(broker, monkeypatch)
+    _settle(monkeypatch, window=0.0)
+    buckets = {
+        10: ("unidentified", "position:10:volume"),
+        11: ("failed", "position:11"),
+        12: ("unknown", "position:12"),
+    }
+    real = adapter._close_position_proto
+
+    async def _scripted(position: Any) -> tuple[str, str]:
+        if position.positionId in buckets:
+            return buckets[position.positionId]
+        return await real(position)
+
+    adapter._close_position_proto = _scripted  # type: ignore[method-assign]
+
+    outcome = _run_sweep(adapter, sweep, [10, 11, 12, 13])
+
+    assert outcome.completed == 1  # only 13 was sent and confirmed
+    assert "position:10:volume" in outcome.unidentified
+    assert "position:11" in outcome.failed
+    assert "position:12" in outcome.unknown
+    assert not outcome.complete
+
+
+@pytest.mark.parametrize("sweep", SWEEPS)
+def test_an_accepted_close_that_cannot_be_tracked_is_reported_not_dropped(
+    sweep: str, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    """Defensive: ``accepted`` for a position whose volume cannot be read.
+
+    ``_close_position_proto`` never does this today, but a position that is
+    accepted yet untracked must not vanish from the outcome - that would read
+    as a complete sweep over exposure nobody confirmed.
+    """
+    broker = _ScriptedBroker({10: 5000})
+    adapter = _adapter(broker, monkeypatch)
+    _settle(monkeypatch, window=0.0)
+
+    async def _accepted(_position: Any) -> tuple[str, str]:
+        return "accepted", "10"
+
+    adapter._close_position_proto = _accepted  # type: ignore[method-assign]
+    adapter._position_volume = lambda _position: None  # type: ignore[method-assign]
+
+    outcome = _run_sweep(adapter, sweep, [10])
+
+    assert outcome.completed == 0
+    assert "10:close-untracked" in outcome.unidentified
+    assert not outcome.complete
+
+
+def _pos(position_id: Any, volume: Any) -> Any:
+    return SimpleNamespace(
+        positionId=position_id,
+        tradeData=None if volume is None else SimpleNamespace(volume=volume),
+    )
+
+
+@pytest.mark.parametrize(
+    ("position", "label"),
+    [
+        (_pos("bad", 5000), "position:'bad'"),
+        (_pos(0, 5000), "position:0"),
+        (_pos(10, "bad"), "position:10:volume"),
+        (_pos(10, 0), "position:10:volume"),
+        (_pos(10, None), "position:10:volume"),
+    ],
+)
+def test_a_position_with_an_unreadable_id_or_volume_is_never_sent_a_close(
+    position: Any, label: str, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    broker = _ScriptedBroker({})
+    adapter = _adapter(broker, monkeypatch)
+
+    bucket, got = asyncio.run(adapter._close_position_proto(position))
+
+    assert (bucket, got) == ("unidentified", label)
+    assert broker.close_requests == []
+
+
+@pytest.mark.parametrize("sweep", SWEEPS)
+def test_an_unreadable_volume_is_reported_unidentified_by_every_sweep(
+    sweep: str, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    broker = _ScriptedBroker({10: 5000})
+    adapter = _adapter(broker, monkeypatch)
+    _settle(monkeypatch, window=0.0)
+    real_read = broker.read
+
+    def _read() -> list[Any]:
+        rows = real_read()
+        for row in rows:
+            row.tradeData.volume = "junk"
+        return rows
+
+    broker.read = _read  # type: ignore[method-assign]
+
+    outcome = _run_sweep(adapter, sweep, [10])
+
+    assert "position:10:volume" in outcome.unidentified
+    assert outcome.completed == 0
+    assert broker.close_requests == []

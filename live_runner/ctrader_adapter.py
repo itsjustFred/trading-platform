@@ -7291,9 +7291,15 @@ class CTraderLiveAdapter(BaseLiveAdapter, CTraderBrokerCloseScan):
             if bucket == "accepted":
                 position_id = self._positive_int(getattr(position, "positionId", 0))
                 requested = self._position_volume(position)
-                # ``_close_position_proto`` accepted it, so both were readable.
                 if position_id is not None and requested is not None:
                     awaiting[position_id] = requested
+                else:
+                    # ``_close_position_proto`` only accepts a position whose
+                    # id and volume it could read, so this is unreachable
+                    # today; but an accepted close that cannot be tracked
+                    # must be reported, never dropped from the outcome - a
+                    # silently untracked position reads as a complete sweep.
+                    unidentified.append(f"{label}:close-untracked")
             elif bucket == "unidentified":
                 unidentified.append(label)
             elif bucket == "failed":
