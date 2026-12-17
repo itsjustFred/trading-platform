@@ -7063,15 +7063,15 @@ class CTraderLiveAdapter(BaseLiveAdapter, CTraderBrokerCloseScan):
                 stated_executed = self._stated_order_cumulative_volume(order)
             except MoneyParseError as exc:
                 # One order whose executed volume cannot be read must not abort the sweep
-                # for every other ref (#721). It is neither cancelled - an unreadable volume
-                # cannot show it is fill-less - nor reported ``executed`` (which would read
-                # as a proven fill): it is ``unknown``, so the sweep is incomplete and
-                # retried, and the rest of the refs are still acted on.
-                unknown.append(order_label)
+                # for every other ref (#721), and a sweep must still stop the exposure: the
+                # order is cancelled like any other. An unreadable volume cannot show it was
+                # fill-less, so it counts as ``executed`` - the runner never frees its cap
+                # slot - the same fail-closed reading as Alpaca's ``_order_has_executed_qty``.
+                executed |= order_refs
                 logger.error(
                     "ALERT: cTrader named cancel found a working order with an "
-                    "unreadable executed volume; leaving it uncancelled and "
-                    "reporting it unknown",
+                    "unreadable executed volume; cancelling it and counting it as "
+                    "executed (not a fill-less retirement)",
                     extra={
                         "data": {
                             "alert": "unreadable_broker_order",
@@ -7081,11 +7081,11 @@ class CTraderLiveAdapter(BaseLiveAdapter, CTraderBrokerCloseScan):
                         }
                     },
                 )
-                continue
-            if stated_executed is not None and (
-                not math.isfinite(stated_executed) or stated_executed > 0
-            ):
-                executed |= order_refs
+            else:
+                if stated_executed is not None and (
+                    not math.isfinite(stated_executed) or stated_executed > 0
+                ):
+                    executed |= order_refs
             if matched_by_id and not matched_by_client:
                 # Reaching here with an id-only match means the order's
                 # clientOrderId is empty, so nothing on the order itself

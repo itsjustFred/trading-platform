@@ -7733,14 +7733,15 @@ def _book_order_with_executed(order_id: int, executed: object, **kwargs: int) ->
     return order
 
 
-def test_cancel_orders_by_symbol_reports_an_unreadable_executed_volume_and_keeps_going(
+def test_cancel_orders_by_symbol_cancels_an_unreadable_executed_volume_as_executed(
     monkeypatch, caplog
 ) -> None:
     """#721: ``executedVolume="junk"`` on one named order used to be read as 0.0; after the
     payload change it raises, and without a per-item handler that raise aborted the sweep for
-    every ref (the daemon's catch-all recorded all of them ``unknown``). The bad order is now
-    reported ``unknown`` - never cancelled, never "executed" - and the clean order beside it
-    is still cancelled."""
+    every ref. A sweep must still stop the exposure, so the order is CANCELLED, and since an
+    unreadable volume cannot show it was fill-less it is reported ``executed`` (the runner does
+    not free its cap slot, as with Alpaca's ``_order_has_executed_qty``). The clean order beside
+    it is cancelled as before and stays out of ``executed``."""
     adapter, cancelled = _cancel_test_adapter(
         monkeypatch,
         [
@@ -7752,16 +7753,21 @@ def test_cancel_orders_by_symbol_reports_an_unreadable_executed_volume_and_keeps
     with caplog.at_level("ERROR"):
         outcome = asyncio.run(adapter.cancel_orders_by_symbol({"EURUSD": {"1", "2"}}))
 
-    assert cancelled == [2]
-    assert outcome.completed == 1
-    assert outcome.unknown == ("order:1",)
-    assert outcome.executed == ()
+    assert sorted(cancelled) == [1, 2]
+    assert outcome.completed == 2
+    assert outcome.executed == ("1",)
+    assert outcome.unknown == ()
     assert outcome.unmatched == ()
-    assert outcome.complete is False
-    assert any("unreadable executed volume" in record.getMessage() for record in caplog.records)
+    assert outcome.complete is True
+    alerts = [
+        record
+        for record in caplog.records
+        if getattr(record, "data", {}).get("alert") == "unreadable_broker_order"
+    ]
+    assert len(alerts) == 1
 
 
-def test_cancel_orders_reports_an_unreadable_executed_volume_and_keeps_going(
+def test_cancel_orders_cancels_an_unreadable_executed_volume_and_keeps_going(
     monkeypatch,
 ) -> None:
     adapter, cancelled = _cancel_test_adapter(
@@ -7769,15 +7775,16 @@ def test_cancel_orders_reports_an_unreadable_executed_volume_and_keeps_going(
         [
             _book_order_with_executed(1, "junk"),
             _book_order_with_executed(2, 500_000),
+            _book_order_with_executed(3, 0),
         ],
     )
 
-    outcome = asyncio.run(adapter.cancel_orders({"1", "2"}, symbol="EURUSD"))
+    outcome = asyncio.run(adapter.cancel_orders({"1", "2", "3"}, symbol="EURUSD"))
 
-    assert cancelled == [2]
-    assert outcome.unknown == ("order:1",)
-    # A readable positive executed volume is still reported executed, as before.
-    assert outcome.executed == ("2",)
+    assert sorted(cancelled) == [1, 2, 3]
+    assert outcome.completed == 3
+    # The unreadable order and the readable partial fill are both "executed"; the clean one is not.
+    assert outcome.executed == ("1", "2")
 
 
 # ── #422 round 2: mutation-survivor pins ─────────────────────────────────────
