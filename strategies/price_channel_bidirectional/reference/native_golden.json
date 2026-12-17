@@ -1,0 +1,2141 @@
+{
+  "expected": {
+    "stats": {
+      "avg_holding_bars": 25.0,
+      "avg_loser": -878.45,
+      "avg_winner": 417.14,
+      "cagr": -0.082428,
+      "calmar_ratio": -1.7155,
+      "daily_return_count": 182,
+      "daily_returns": [
+        {
+          "date": "2024-01-01",
+          "equity": 100000.0,
+          "return": 0.0
+        },
+        {
+          "date": "2024-01-02",
+          "equity": 100000.0,
+          "return": 0.0
+        },
+        {
+          "date": "2024-01-03",
+          "equity": 100000.0,
+          "return": 0.0
+        },
+        {
+          "date": "2024-01-04",
+          "equity": 100000.0,
+          "return": 0.0
+        },
+        {
+          "date": "2024-01-05",
+          "equity": 100000.0,
+          "return": 0.0
+        },
+        {
+          "date": "2024-01-06",
+          "equity": 100000.0,
+          "return": 0.0
+        },
+        {
+          "date": "2024-01-07",
+          "equity": 100000.0,
+          "return": 0.0
+        },
+        {
+          "date": "2024-01-08",
+          "equity": 100000.0,
+          "return": 0.0
+        },
+        {
+          "date": "2024-01-09",
+          "equity": 100000.0,
+          "return": 0.0
+        },
+        {
+          "date": "2024-01-10",
+          "equity": 100000.0,
+          "return": 0.0
+        },
+        {
+          "date": "2024-01-11",
+          "equity": 100000.0,
+          "return": 0.0
+        },
+        {
+          "date": "2024-01-12",
+          "equity": 100000.0,
+          "return": 0.0
+        },
+        {
+          "date": "2024-01-13",
+          "equity": 100000.0,
+          "return": 0.0
+        },
+        {
+          "date": "2024-01-14",
+          "equity": 100000.0,
+          "return": 0.0
+        },
+        {
+          "date": "2024-01-15",
+          "equity": 100000.0,
+          "return": 0.0
+        },
+        {
+          "date": "2024-01-16",
+          "equity": 100000.0,
+          "return": 0.0
+        },
+        {
+          "date": "2024-01-17",
+          "equity": 100000.0,
+          "return": 0.0
+        },
+        {
+          "date": "2024-01-18",
+          "equity": 100000.0,
+          "return": 0.0
+        },
+        {
+          "date": "2024-01-19",
+          "equity": 99870.02,
+          "return": -0.0012997999999999593
+        },
+        {
+          "date": "2024-01-20",
+          "equity": 99870.02,
+          "return": 0.0
+        },
+        {
+          "date": "2024-01-21",
+          "equity": 99947.62,
+          "return": 0.0007770099575427267
+        },
+        {
+          "date": "2024-01-22",
+          "equity": 100172.66,
+          "return": 0.0022515793772779
+        },
+        {
+          "date": "2024-01-23",
+          "equity": 100172.66,
+          "return": 0.0
+        },
+        {
+          "date": "2024-01-24",
+          "equity": 100172.66,
+          "return": 0.0
+        },
+        {
+          "date": "2024-01-25",
+          "equity": 100172.66,
+          "return": 0.0
+        },
+        {
+          "date": "2024-01-26",
+          "equity": 100172.66,
+          "return": 0.0
+        },
+        {
+          "date": "2024-01-27",
+          "equity": 100172.66,
+          "return": 0.0
+        },
+        {
+          "date": "2024-01-28",
+          "equity": 100172.66,
+          "return": 0.0
+        },
+        {
+          "date": "2024-01-29",
+          "equity": 100172.66,
+          "return": 0.0
+        },
+        {
+          "date": "2024-01-30",
+          "equity": 100172.66,
+          "return": 0.0
+        },
+        {
+          "date": "2024-01-31",
+          "equity": 100172.66,
+          "return": 0.0
+        },
+        {
+          "date": "2024-02-01",
+          "equity": 100172.66,
+          "return": 0.0
+        },
+        {
+          "date": "2024-02-02",
+          "equity": 98827.46,
+          "return": -0.013428813810075494
+        },
+        {
+          "date": "2024-02-03",
+          "equity": 98827.46,
+          "return": 0.0
+        },
+        {
+          "date": "2024-02-04",
+          "equity": 98733.65,
+          "return": -0.0009492301026456839
+        },
+        {
+          "date": "2024-02-05",
+          "equity": 98050.43,
+          "return": -0.006919829257806241
+        },
+        {
+          "date": "2024-02-06",
+          "equity": 98353.1,
+          "return": 0.003086880904041041
+        },
+        {
+          "date": "2024-02-07",
+          "equity": 98353.1,
+          "return": 0.0
+        },
+        {
+          "date": "2024-02-08",
+          "equity": 98353.1,
+          "return": 0.0
+        },
+        {
+          "date": "2024-02-09",
+          "equity": 98356.72,
+          "return": 3.680616065986068e-05
+        },
+        {
+          "date": "2024-02-10",
+          "equity": 98356.72,
+          "return": 0.0
+        },
+        {
+          "date": "2024-02-11",
+          "equity": 98070.74,
+          "return": -0.0029075796752880325
+        },
+        {
+          "date": "2024-02-12",
+          "equity": 98630.03,
+          "return": 0.005702924236117659
+        },
+        {
+          "date": "2024-02-13",
+          "equity": 98630.03,
+          "return": 0.0
+        },
+        {
+          "date": "2024-02-14",
+          "equity": 98411.02,
+          "return": -0.002220520464203395
+        },
+        {
+          "date": "2024-02-15",
+          "equity": 97674.35,
+          "return": -0.007485645408410544
+        },
+        {
+          "date": "2024-02-16",
+          "equity": 97962.14,
+          "return": 0.0029464234980831057
+        },
+        {
+          "date": "2024-02-17",
+          "equity": 97962.14,
+          "return": 0.0
+        },
+        {
+          "date": "2024-02-18",
+          "equity": 97962.14,
+          "return": 0.0
+        },
+        {
+          "date": "2024-02-19",
+          "equity": 97962.14,
+          "return": 0.0
+        },
+        {
+          "date": "2024-02-20",
+          "equity": 97962.14,
+          "return": 0.0
+        },
+        {
+          "date": "2024-02-21",
+          "equity": 97962.14,
+          "return": 0.0
+        },
+        {
+          "date": "2024-02-22",
+          "equity": 97962.14,
+          "return": 0.0
+        },
+        {
+          "date": "2024-02-23",
+          "equity": 98026.93,
+          "return": 0.0006613779568310124
+        },
+        {
+          "date": "2024-02-24",
+          "equity": 98026.93,
+          "return": 0.0
+        },
+        {
+          "date": "2024-02-25",
+          "equity": 98060.37,
+          "return": 0.00034113074845863614
+        },
+        {
+          "date": "2024-02-26",
+          "equity": 98430.3,
+          "return": 0.0037724719986270455
+        },
+        {
+          "date": "2024-02-27",
+          "equity": 98430.3,
+          "return": 0.0
+        },
+        {
+          "date": "2024-02-28",
+          "equity": 98430.3,
+          "return": 0.0
+        },
+        {
+          "date": "2024-02-29",
+          "equity": 99179.1,
+          "return": 0.007607413570821209
+        },
+        {
+          "date": "2024-03-01",
+          "equity": 98882.7,
+          "return": -0.0029885328662995403
+        },
+        {
+          "date": "2024-03-02",
+          "equity": 98882.7,
+          "return": 0.0
+        },
+        {
+          "date": "2024-03-03",
+          "equity": 98773.26,
+          "return": -0.001106765895348755
+        },
+        {
+          "date": "2024-03-04",
+          "equity": 98488.26,
+          "return": -0.002885396310701905
+        },
+        {
+          "date": "2024-03-05",
+          "equity": 98764.14,
+          "return": 0.002801146045224118
+        },
+        {
+          "date": "2024-03-06",
+          "equity": 98764.14,
+          "return": 0.0
+        },
+        {
+          "date": "2024-03-07",
+          "equity": 98764.14,
+          "return": 0.0
+        },
+        {
+          "date": "2024-03-08",
+          "equity": 98764.14,
+          "return": 0.0
+        },
+        {
+          "date": "2024-03-09",
+          "equity": 98764.14,
+          "return": 0.0
+        },
+        {
+          "date": "2024-03-10",
+          "equity": 98764.14,
+          "return": 0.0
+        },
+        {
+          "date": "2024-03-11",
+          "equity": 98697.45,
+          "return": -0.0006752450838938336
+        },
+        {
+          "date": "2024-03-12",
+          "equity": 98914.81,
+          "return": 0.002202285874660395
+        },
+        {
+          "date": "2024-03-13",
+          "equity": 98914.81,
+          "return": 0.0
+        },
+        {
+          "date": "2024-03-14",
+          "equity": 98914.81,
+          "return": 0.0
+        },
+        {
+          "date": "2024-03-15",
+          "equity": 98914.81,
+          "return": 0.0
+        },
+        {
+          "date": "2024-03-16",
+          "equity": 98914.81,
+          "return": 0.0
+        },
+        {
+          "date": "2024-03-17",
+          "equity": 98914.81,
+          "return": 0.0
+        },
+        {
+          "date": "2024-03-18",
+          "equity": 98914.81,
+          "return": 0.0
+        },
+        {
+          "date": "2024-03-19",
+          "equity": 98914.81,
+          "return": 0.0
+        },
+        {
+          "date": "2024-03-20",
+          "equity": 98914.81,
+          "return": 0.0
+        },
+        {
+          "date": "2024-03-21",
+          "equity": 98914.81,
+          "return": 0.0
+        },
+        {
+          "date": "2024-03-22",
+          "equity": 98914.81,
+          "return": 0.0
+        },
+        {
+          "date": "2024-03-23",
+          "equity": 98914.81,
+          "return": 0.0
+        },
+        {
+          "date": "2024-03-24",
+          "equity": 98914.81,
+          "return": 0.0
+        },
+        {
+          "date": "2024-03-25",
+          "equity": 98914.81,
+          "return": 0.0
+        },
+        {
+          "date": "2024-03-26",
+          "equity": 99081.31,
+          "return": 0.0016832666412643364
+        },
+        {
+          "date": "2024-03-27",
+          "equity": 99081.31,
+          "return": 0.0
+        },
+        {
+          "date": "2024-03-28",
+          "equity": 99081.31,
+          "return": 0.0
+        },
+        {
+          "date": "2024-03-29",
+          "equity": 99081.31,
+          "return": 0.0
+        },
+        {
+          "date": "2024-03-30",
+          "equity": 99081.31,
+          "return": 0.0
+        },
+        {
+          "date": "2024-03-31",
+          "equity": 99081.31,
+          "return": 0.0
+        },
+        {
+          "date": "2024-04-01",
+          "equity": 99081.31,
+          "return": 0.0
+        },
+        {
+          "date": "2024-04-02",
+          "equity": 99081.31,
+          "return": 0.0
+        },
+        {
+          "date": "2024-04-03",
+          "equity": 99081.31,
+          "return": 0.0
+        },
+        {
+          "date": "2024-04-04",
+          "equity": 99081.31,
+          "return": 0.0
+        },
+        {
+          "date": "2024-04-05",
+          "equity": 99355.06,
+          "return": 0.0027628823236188543
+        },
+        {
+          "date": "2024-04-06",
+          "equity": 99355.06,
+          "return": 0.0
+        },
+        {
+          "date": "2024-04-07",
+          "equity": 99234.61,
+          "return": -0.0012123187284069589
+        },
+        {
+          "date": "2024-04-08",
+          "equity": 99525.88,
+          "return": 0.002935165462936813
+        },
+        {
+          "date": "2024-04-09",
+          "equity": 99525.88,
+          "return": 0.0
+        },
+        {
+          "date": "2024-04-10",
+          "equity": 96952.0,
+          "return": -0.02586141413670499
+        },
+        {
+          "date": "2024-04-11",
+          "equity": 97265.3,
+          "return": 0.0032314959980196687
+        },
+        {
+          "date": "2024-04-12",
+          "equity": 97265.3,
+          "return": 0.0
+        },
+        {
+          "date": "2024-04-13",
+          "equity": 97265.3,
+          "return": 0.0
+        },
+        {
+          "date": "2024-04-14",
+          "equity": 97265.3,
+          "return": 0.0
+        },
+        {
+          "date": "2024-04-15",
+          "equity": 97265.3,
+          "return": 0.0
+        },
+        {
+          "date": "2024-04-16",
+          "equity": 97265.3,
+          "return": 0.0
+        },
+        {
+          "date": "2024-04-17",
+          "equity": 97265.3,
+          "return": 0.0
+        },
+        {
+          "date": "2024-04-18",
+          "equity": 97265.3,
+          "return": 0.0
+        },
+        {
+          "date": "2024-04-19",
+          "equity": 97265.3,
+          "return": 0.0
+        },
+        {
+          "date": "2024-04-20",
+          "equity": 97265.3,
+          "return": 0.0
+        },
+        {
+          "date": "2024-04-21",
+          "equity": 97265.3,
+          "return": 0.0
+        },
+        {
+          "date": "2024-04-22",
+          "equity": 97265.3,
+          "return": 0.0
+        },
+        {
+          "date": "2024-04-23",
+          "equity": 96506.91,
+          "return": -0.007797128061086527
+        },
+        {
+          "date": "2024-04-24",
+          "equity": 96894.25,
+          "return": 0.0040135986117470395
+        },
+        {
+          "date": "2024-04-25",
+          "equity": 96894.25,
+          "return": 0.0
+        },
+        {
+          "date": "2024-04-26",
+          "equity": 96894.25,
+          "return": 0.0
+        },
+        {
+          "date": "2024-04-27",
+          "equity": 96894.25,
+          "return": 0.0
+        },
+        {
+          "date": "2024-04-28",
+          "equity": 96894.25,
+          "return": 0.0
+        },
+        {
+          "date": "2024-04-29",
+          "equity": 96894.25,
+          "return": 0.0
+        },
+        {
+          "date": "2024-04-30",
+          "equity": 96415.09,
+          "return": -0.004945185085802341
+        },
+        {
+          "date": "2024-05-01",
+          "equity": 96765.55,
+          "return": 0.0036349081870898675
+        },
+        {
+          "date": "2024-05-02",
+          "equity": 96765.55,
+          "return": 0.0
+        },
+        {
+          "date": "2024-05-03",
+          "equity": 96765.55,
+          "return": 0.0
+        },
+        {
+          "date": "2024-05-04",
+          "equity": 96765.55,
+          "return": 0.0
+        },
+        {
+          "date": "2024-05-05",
+          "equity": 96765.55,
+          "return": 0.0
+        },
+        {
+          "date": "2024-05-06",
+          "equity": 96765.55,
+          "return": 0.0
+        },
+        {
+          "date": "2024-05-07",
+          "equity": 96765.55,
+          "return": 0.0
+        },
+        {
+          "date": "2024-05-08",
+          "equity": 96765.55,
+          "return": 0.0
+        },
+        {
+          "date": "2024-05-09",
+          "equity": 96203.95,
+          "return": -0.005803718368779031
+        },
+        {
+          "date": "2024-05-10",
+          "equity": 96489.43,
+          "return": 0.0029674457233824177
+        },
+        {
+          "date": "2024-05-11",
+          "equity": 96489.43,
+          "return": 0.0
+        },
+        {
+          "date": "2024-05-12",
+          "equity": 96505.59,
+          "return": 0.0001674794845404672
+        },
+        {
+          "date": "2024-05-13",
+          "equity": 96879.29,
+          "return": 0.0038723145467531683
+        },
+        {
+          "date": "2024-05-14",
+          "equity": 97408.25,
+          "return": 0.005459990468551188
+        },
+        {
+          "date": "2024-05-15",
+          "equity": 97408.25,
+          "return": 0.0
+        },
+        {
+          "date": "2024-05-16",
+          "equity": 97408.25,
+          "return": 0.0
+        },
+        {
+          "date": "2024-05-17",
+          "equity": 97408.25,
+          "return": 0.0
+        },
+        {
+          "date": "2024-05-18",
+          "equity": 97408.25,
+          "return": 0.0
+        },
+        {
+          "date": "2024-05-19",
+          "equity": 97408.25,
+          "return": 0.0
+        },
+        {
+          "date": "2024-05-20",
+          "equity": 97408.25,
+          "return": 0.0
+        },
+        {
+          "date": "2024-05-21",
+          "equity": 97485.68,
+          "return": 0.000794901869194786
+        },
+        {
+          "date": "2024-05-22",
+          "equity": 96711.38,
+          "return": -0.007942705020880897
+        },
+        {
+          "date": "2024-05-23",
+          "equity": 97290.77,
+          "return": 0.005990918545470031
+        },
+        {
+          "date": "2024-05-24",
+          "equity": 97290.77,
+          "return": 0.0
+        },
+        {
+          "date": "2024-05-25",
+          "equity": 97290.77,
+          "return": 0.0
+        },
+        {
+          "date": "2024-05-26",
+          "equity": 97290.77,
+          "return": 0.0
+        },
+        {
+          "date": "2024-05-27",
+          "equity": 97770.42,
+          "return": 0.004930066850123544
+        },
+        {
+          "date": "2024-05-28",
+          "equity": 97921.47,
+          "return": 0.001544945802626223
+        },
+        {
+          "date": "2024-05-29",
+          "equity": 97921.47,
+          "return": 0.0
+        },
+        {
+          "date": "2024-05-30",
+          "equity": 97921.47,
+          "return": 0.0
+        },
+        {
+          "date": "2024-05-31",
+          "equity": 97921.47,
+          "return": 0.0
+        },
+        {
+          "date": "2024-06-01",
+          "equity": 97921.47,
+          "return": 0.0
+        },
+        {
+          "date": "2024-06-02",
+          "equity": 97921.47,
+          "return": 0.0
+        },
+        {
+          "date": "2024-06-03",
+          "equity": 98479.72,
+          "return": 0.005700996931520738
+        },
+        {
+          "date": "2024-06-04",
+          "equity": 98479.72,
+          "return": 0.0
+        },
+        {
+          "date": "2024-06-05",
+          "equity": 98479.72,
+          "return": 0.0
+        },
+        {
+          "date": "2024-06-06",
+          "equity": 98479.72,
+          "return": 0.0
+        },
+        {
+          "date": "2024-06-07",
+          "equity": 96692.2,
+          "return": -0.018151148277026012
+        },
+        {
+          "date": "2024-06-08",
+          "equity": 96692.2,
+          "return": 0.0
+        },
+        {
+          "date": "2024-06-09",
+          "equity": 96170.08,
+          "return": -0.005399815083326218
+        },
+        {
+          "date": "2024-06-10",
+          "equity": 95816.68,
+          "return": -0.0036747395863662453
+        },
+        {
+          "date": "2024-06-11",
+          "equity": 95919.28,
+          "return": 0.0010707947718498056
+        },
+        {
+          "date": "2024-06-12",
+          "equity": 95919.28,
+          "return": 0.0
+        },
+        {
+          "date": "2024-06-13",
+          "equity": 95919.28,
+          "return": 0.0
+        },
+        {
+          "date": "2024-06-14",
+          "equity": 95919.28,
+          "return": 0.0
+        },
+        {
+          "date": "2024-06-15",
+          "equity": 95919.28,
+          "return": 0.0
+        },
+        {
+          "date": "2024-06-16",
+          "equity": 95919.28,
+          "return": 0.0
+        },
+        {
+          "date": "2024-06-17",
+          "equity": 95359.48,
+          "return": -0.005836157235542249
+        },
+        {
+          "date": "2024-06-18",
+          "equity": 95804.08,
+          "return": 0.004662357638695239
+        },
+        {
+          "date": "2024-06-19",
+          "equity": 95804.08,
+          "return": 0.0
+        },
+        {
+          "date": "2024-06-20",
+          "equity": 95804.08,
+          "return": 0.0
+        },
+        {
+          "date": "2024-06-21",
+          "equity": 95804.08,
+          "return": 0.0
+        },
+        {
+          "date": "2024-06-22",
+          "equity": 95804.08,
+          "return": 0.0
+        },
+        {
+          "date": "2024-06-23",
+          "equity": 95804.08,
+          "return": 0.0
+        },
+        {
+          "date": "2024-06-24",
+          "equity": 95804.08,
+          "return": 0.0
+        },
+        {
+          "date": "2024-06-25",
+          "equity": 95804.08,
+          "return": 0.0
+        },
+        {
+          "date": "2024-06-26",
+          "equity": 95804.08,
+          "return": 0.0
+        },
+        {
+          "date": "2024-06-27",
+          "equity": 95804.08,
+          "return": 0.0
+        },
+        {
+          "date": "2024-06-28",
+          "equity": 95804.08,
+          "return": 0.0
+        },
+        {
+          "date": "2024-06-29",
+          "equity": 95804.08,
+          "return": 0.0
+        },
+        {
+          "date": "2024-06-30",
+          "equity": 95804.08,
+          "return": 0.0
+        }
+      ],
+      "duplicate_equity_timestamps": 0,
+      "equity_return_frequency": "daily",
+      "equity_return_periods_per_year": 252.0,
+      "losers": 10,
+      "max_consecutive_losses": 4,
+      "max_consecutive_wins": 3,
+      "max_drawdown_duration": 150,
+      "max_drawdown_pct": -0.048049,
+      "max_drawdown_realized_pct": -0.043611,
+      "p_value": 0.825874,
+      "pending_entry_fill_bar_fallback": 0,
+      "pending_entry_orders": {
+        "cancelled": 1203,
+        "expired": 197,
+        "filled": 21,
+        "skipped": 0
+      },
+      "price_basis": {
+        "EURUSD": "bid_ask"
+      },
+      "profit_factor": 0.5223,
+      "psr": 0.1404,
+      "risk_free_rate": 0.0,
+      "ruin_time": null,
+      "ruined": false,
+      "sharpe_ratio": -1.3057,
+      "sortino_ratio": -1.4399,
+      "total_pnl": -4195.92,
+      "total_return": -0.041959,
+      "total_trades": 21,
+      "undefined_metrics": [],
+      "win_rate": 0.5238,
+      "winners": 11
+    },
+    "trades": [
+      {
+        "direction": "SHORT",
+        "entry_price": 1.08893,
+        "entry_time": "2024-01-19T11:00:00+00:00",
+        "exits": [
+          {
+            "pnl": 172.65999999996805,
+            "price": 1.0880400000000001,
+            "quantity": 194000.0,
+            "reason": "signal",
+            "time": "2024-01-22T13:00:00+00:00"
+          }
+        ],
+        "fees": 0.0,
+        "holding_bars": 26,
+        "id": 1,
+        "mae": -395.7600000000081,
+        "meta": {
+          "entry_fill": {
+            "order_type": "limit",
+            "price": 1.08893,
+            "price_side": "limit",
+            "requested_price": 1.08893,
+            "timestamp": "2024-01-19T11:00:00+00:00",
+            "trigger_time": "2024-01-19T11:29:00+00:00"
+          },
+          "equity_at_entry": 100000.0,
+          "equity_proportional_sizing": true,
+          "execution_model": {
+            "entry_price_side": "open",
+            "intrabar_resolution": "1m",
+            "lower_timeframe_replay": true,
+            "market_order_timing": "next_bar_open",
+            "protective_gap_fill": "open",
+            "same_bar_order": "stop_first",
+            "signal_exit_fill": "next_open",
+            "stop_trigger_side": "bar_low_high",
+            "take_profit_trigger_side": "bar_high_low"
+          },
+          "exit_order_type": "level",
+          "exit_reason": "signal",
+          "sizing_stop_loss": 1.094077857142857
+        },
+        "mfe": 455.8999999999713,
+        "net_pnl": 172.65999999996805,
+        "pnl": 172.65999999996805,
+        "pnl_pct": 0.08173160809233242,
+        "quantity": 194000.0,
+        "r_multiple": 0.17288747051474512,
+        "symbol": "EURUSD",
+        "tags": [
+          "native"
+        ]
+      },
+      {
+        "direction": "LONG",
+        "entry_price": 1.08609,
+        "entry_time": "2024-02-02T13:00:00+00:00",
+        "exits": [
+          {
+            "pnl": -1819.5600000000118,
+            "price": 1.07581,
+            "quantity": 177000.0,
+            "reason": "signal",
+            "time": "2024-02-06T07:00:00+00:00"
+          }
+        ],
+        "fees": 0.0,
+        "holding_bars": 42,
+        "id": 2,
+        "mae": -2439.059999999983,
+        "meta": {
+          "entry_fill": {
+            "order_type": "limit",
+            "price": 1.08609,
+            "price_side": "limit",
+            "requested_price": 1.08609,
+            "timestamp": "2024-02-02T13:00:00+00:00",
+            "trigger_time": "2024-02-02T13:30:00+00:00"
+          },
+          "equity_at_entry": 100172.66,
+          "equity_proportional_sizing": true,
+          "execution_model": {
+            "entry_price_side": "open",
+            "intrabar_resolution": "1m",
+            "lower_timeframe_replay": true,
+            "market_order_timing": "next_bar_open",
+            "protective_gap_fill": "open",
+            "same_bar_order": "stop_first",
+            "signal_exit_fill": "next_open",
+            "stop_trigger_side": "bar_low_high",
+            "take_profit_trigger_side": "bar_high_low"
+          },
+          "exit_order_type": "level",
+          "exit_reason": "signal",
+          "sizing_stop_loss": 1.08046
+        },
+        "mfe": 405.3299999999829,
+        "net_pnl": -1819.5600000000118,
+        "pnl": -1819.5600000000118,
+        "pnl_pct": -0.946514561408361,
+        "quantity": 177000.0,
+        "r_multiple": -1.8259325044405015,
+        "symbol": "EURUSD",
+        "tags": [
+          "native"
+        ]
+      },
+      {
+        "direction": "SHORT",
+        "entry_price": 1.07823,
+        "entry_time": "2024-02-09T07:00:00+00:00",
+        "exits": [
+          {
+            "pnl": 276.9300000000057,
+            "price": 1.0767,
+            "quantity": 181000.0,
+            "reason": "signal",
+            "time": "2024-02-12T11:00:00+00:00"
+          }
+        ],
+        "fees": 0.0,
+        "holding_bars": 28,
+        "id": 3,
+        "mae": -425.35000000001344,
+        "meta": {
+          "entry_fill": {
+            "order_type": "limit",
+            "price": 1.07823,
+            "price_side": "limit",
+            "requested_price": 1.07823,
+            "timestamp": "2024-02-09T07:00:00+00:00",
+            "trigger_time": "2024-02-09T07:56:00+00:00"
+          },
+          "equity_at_entry": 98353.1,
+          "equity_proportional_sizing": true,
+          "execution_model": {
+            "entry_price_side": "open",
+            "intrabar_resolution": "1m",
+            "lower_timeframe_replay": true,
+            "market_order_timing": "next_bar_open",
+            "protective_gap_fill": "open",
+            "same_bar_order": "stop_first",
+            "signal_exit_fill": "next_open",
+            "stop_trigger_side": "bar_low_high",
+            "take_profit_trigger_side": "bar_high_low"
+          },
+          "exit_order_type": "level",
+          "exit_reason": "signal",
+          "sizing_stop_loss": 1.083735
+        },
+        "mfe": 362.00000000000034,
+        "net_pnl": 276.9300000000057,
+        "pnl": 276.9300000000057,
+        "pnl_pct": 0.141899223727779,
+        "quantity": 181000.0,
+        "r_multiple": 0.2779291553133637,
+        "symbol": "EURUSD",
+        "tags": [
+          "native"
+        ]
+      },
+      {
+        "direction": "SHORT",
+        "entry_price": 1.07198,
+        "entry_time": "2024-02-14T14:00:00+00:00",
+        "exits": [
+          {
+            "pnl": -667.8899999999948,
+            "price": 1.07567,
+            "quantity": 181000.0,
+            "reason": "signal",
+            "time": "2024-02-16T13:00:00+00:00"
+          }
+        ],
+        "fees": 0.0,
+        "holding_bars": 47,
+        "id": 4,
+        "mae": -1180.1200000000147,
+        "meta": {
+          "entry_fill": {
+            "order_type": "limit",
+            "price": 1.07198,
+            "price_side": "limit",
+            "requested_price": 1.07198,
+            "timestamp": "2024-02-14T14:00:00+00:00",
+            "trigger_time": "2024-02-14T14:31:00+00:00"
+          },
+          "equity_at_entry": 98630.03,
+          "equity_proportional_sizing": true,
+          "execution_model": {
+            "entry_price_side": "open",
+            "intrabar_resolution": "1m",
+            "lower_timeframe_replay": true,
+            "market_order_timing": "next_bar_open",
+            "protective_gap_fill": "open",
+            "same_bar_order": "stop_first",
+            "signal_exit_fill": "next_open",
+            "stop_trigger_side": "bar_low_high",
+            "take_profit_trigger_side": "bar_high_low"
+          },
+          "exit_order_type": "level",
+          "exit_reason": "signal",
+          "sizing_stop_loss": 1.0774899999999998
+        },
+        "mfe": 115.83999999999529,
+        "net_pnl": -667.8899999999948,
+        "pnl": -667.8899999999948,
+        "pnl_pct": -0.3442228399783552,
+        "quantity": 181000.0,
+        "r_multiple": -0.669691470054453,
+        "symbol": "EURUSD",
+        "tags": [
+          "native"
+        ]
+      },
+      {
+        "direction": "LONG",
+        "entry_price": 1.0814300000000001,
+        "entry_time": "2024-02-23T15:00:00+00:00",
+        "exits": [
+          {
+            "pnl": 468.15999999995773,
+            "price": 1.08367,
+            "quantity": 209000.0,
+            "reason": "signal",
+            "time": "2024-02-26T09:00:00+00:00"
+          }
+        ],
+        "fees": 0.0,
+        "holding_bars": 18,
+        "id": 5,
+        "mae": -54.34000000003114,
+        "meta": {
+          "entry_fill": {
+            "order_type": "limit",
+            "price": 1.0814300000000001,
+            "price_side": "limit",
+            "requested_price": 1.0814300000000001,
+            "timestamp": "2024-02-23T15:00:00+00:00",
+            "trigger_time": "2024-02-23T15:46:00+00:00"
+          },
+          "equity_at_entry": 97962.14,
+          "equity_proportional_sizing": true,
+          "execution_model": {
+            "entry_price_side": "open",
+            "intrabar_resolution": "1m",
+            "lower_timeframe_replay": true,
+            "market_order_timing": "next_bar_open",
+            "protective_gap_fill": "open",
+            "same_bar_order": "stop_first",
+            "signal_exit_fill": "next_open",
+            "stop_trigger_side": "bar_low_high",
+            "take_profit_trigger_side": "bar_high_low"
+          },
+          "exit_order_type": "level",
+          "exit_reason": "signal",
+          "sizing_stop_loss": 1.0766592857142858
+        },
+        "mfe": 543.3999999999866,
+        "net_pnl": 468.15999999995773,
+        "pnl": 468.15999999995773,
+        "pnl_pct": 0.20713314777653638,
+        "quantity": 209000.0,
+        "r_multiple": 0.4695313669710602,
+        "symbol": "EURUSD",
+        "tags": [
+          "native"
+        ]
+      },
+      {
+        "direction": "LONG",
+        "entry_price": 1.0822,
+        "entry_time": "2024-02-29T15:00:00+00:00",
+        "exits": [
+          {
+            "pnl": 748.8000000000214,
+            "price": 1.0854000000000001,
+            "quantity": 234000.0,
+            "reason": "signal",
+            "time": "2024-02-29T15:00:00+00:00"
+          }
+        ],
+        "fees": 0.0,
+        "holding_bars": 0,
+        "id": 6,
+        "mae": -70.19999999999227,
+        "meta": {
+          "entry_fill": {
+            "order_type": "limit",
+            "price": 1.0822,
+            "price_side": "limit",
+            "requested_price": 1.0822,
+            "timestamp": "2024-02-29T15:00:00+00:00",
+            "trigger_time": "2024-02-29T15:53:00+00:00"
+          },
+          "equity_at_entry": 98430.3,
+          "equity_proportional_sizing": true,
+          "execution_model": {
+            "entry_price_side": "open",
+            "intrabar_resolution": "1m",
+            "lower_timeframe_replay": true,
+            "market_order_timing": "next_bar_open",
+            "protective_gap_fill": "open",
+            "same_bar_order": "stop_first",
+            "signal_exit_fill": "next_open",
+            "stop_trigger_side": "bar_low_high",
+            "take_profit_trigger_side": "bar_high_low"
+          },
+          "exit_order_type": "level",
+          "exit_reason": "signal",
+          "sizing_stop_loss": 1.0779357142857142
+        },
+        "mfe": 70.19999999999227,
+        "net_pnl": 748.8000000000214,
+        "pnl": 748.8000000000214,
+        "pnl_pct": 0.29569395675476723,
+        "quantity": 234000.0,
+        "r_multiple": 0.7504187604690126,
+        "symbol": "EURUSD",
+        "tags": [
+          "native"
+        ]
+      },
+      {
+        "direction": "SHORT",
+        "entry_price": 1.0823800000000001,
+        "entry_time": "2024-03-01T15:00:00+00:00",
+        "exits": [
+          {
+            "pnl": -414.9599999999847,
+            "price": 1.0842,
+            "quantity": 228000.0,
+            "reason": "signal",
+            "time": "2024-03-05T14:00:00+00:00"
+          }
+        ],
+        "fees": 0.0,
+        "holding_bars": 47,
+        "id": 7,
+        "mae": -980.3999999999933,
+        "meta": {
+          "entry_fill": {
+            "order_type": "limit",
+            "price": 1.0823800000000001,
+            "price_side": "limit",
+            "requested_price": 1.0823800000000001,
+            "timestamp": "2024-03-01T15:00:00+00:00",
+            "trigger_time": "2024-03-01T15:15:00+00:00"
+          },
+          "equity_at_entry": 99179.1,
+          "equity_proportional_sizing": true,
+          "execution_model": {
+            "entry_price_side": "open",
+            "intrabar_resolution": "1m",
+            "lower_timeframe_replay": true,
+            "market_order_timing": "next_bar_open",
+            "protective_gap_fill": "open",
+            "same_bar_order": "stop_first",
+            "signal_exit_fill": "next_open",
+            "stop_trigger_side": "bar_low_high",
+            "take_profit_trigger_side": "bar_high_low"
+          },
+          "exit_order_type": "level",
+          "exit_reason": "signal",
+          "sizing_stop_loss": 1.0867492857142858
+        },
+        "mfe": 77.52000000005222,
+        "net_pnl": -414.9599999999847,
+        "pnl": -414.9599999999847,
+        "pnl_pct": -0.16814797021378192,
+        "quantity": 228000.0,
+        "r_multiple": -0.41654405754454055,
+        "symbol": "EURUSD",
+        "tags": [
+          "native"
+        ]
+      },
+      {
+        "direction": "LONG",
+        "entry_price": 1.09331,
+        "entry_time": "2024-03-11T12:00:00+00:00",
+        "exits": [
+          {
+            "pnl": 150.66999999999985,
+            "price": 1.09392,
+            "quantity": 247000.0,
+            "reason": "signal",
+            "time": "2024-03-12T12:00:00+00:00"
+          }
+        ],
+        "fees": 0.0,
+        "holding_bars": 24,
+        "id": 8,
+        "mae": -753.3499999999993,
+        "meta": {
+          "entry_fill": {
+            "order_type": "limit",
+            "price": 1.09331,
+            "price_side": "limit",
+            "requested_price": 1.09331,
+            "timestamp": "2024-03-11T12:00:00+00:00",
+            "trigger_time": "2024-03-11T12:56:00+00:00"
+          },
+          "equity_at_entry": 98764.14,
+          "equity_proportional_sizing": true,
+          "execution_model": {
+            "entry_price_side": "open",
+            "intrabar_resolution": "1m",
+            "lower_timeframe_replay": true,
+            "market_order_timing": "next_bar_open",
+            "protective_gap_fill": "open",
+            "same_bar_order": "stop_first",
+            "signal_exit_fill": "next_open",
+            "stop_trigger_side": "bar_low_high",
+            "take_profit_trigger_side": "bar_high_low"
+          },
+          "exit_order_type": "level",
+          "exit_reason": "signal",
+          "sizing_stop_loss": 1.089265
+        },
+        "mfe": 264.2899999999764,
+        "net_pnl": 150.66999999999985,
+        "pnl": 150.66999999999985,
+        "pnl_pct": 0.05579387364974247,
+        "quantity": 247000.0,
+        "r_multiple": 0.1508034610630378,
+        "symbol": "EURUSD",
+        "tags": [
+          "native"
+        ]
+      },
+      {
+        "direction": "SHORT",
+        "entry_price": 1.0842200000000002,
+        "entry_time": "2024-03-26T00:00:00+00:00",
+        "exits": [
+          {
+            "pnl": 166.50000000009157,
+            "price": 1.0834799999999998,
+            "quantity": 225000.0,
+            "reason": "signal",
+            "time": "2024-03-26T15:00:00+00:00"
+          }
+        ],
+        "fees": 0.0,
+        "holding_bars": 15,
+        "id": 9,
+        "mae": -499.499999999975,
+        "meta": {
+          "entry_fill": {
+            "order_type": "limit",
+            "price": 1.0842200000000002,
+            "price_side": "limit",
+            "requested_price": 1.0842200000000002,
+            "timestamp": "2024-03-26T00:00:00+00:00",
+            "trigger_time": "2024-03-26T00:56:00+00:00"
+          },
+          "equity_at_entry": 98914.81,
+          "equity_proportional_sizing": true,
+          "execution_model": {
+            "entry_price_side": "open",
+            "intrabar_resolution": "1m",
+            "lower_timeframe_replay": true,
+            "market_order_timing": "next_bar_open",
+            "protective_gap_fill": "open",
+            "same_bar_order": "stop_first",
+            "signal_exit_fill": "next_open",
+            "stop_trigger_side": "bar_low_high",
+            "take_profit_trigger_side": "bar_high_low"
+          },
+          "exit_order_type": "level",
+          "exit_reason": "signal",
+          "sizing_stop_loss": 1.0886478571428573
+        },
+        "mfe": 380.25000000004303,
+        "net_pnl": 166.50000000009157,
+        "pnl": 166.50000000009157,
+        "pnl_pct": 0.06825183080928288,
+        "quantity": 225000.0,
+        "r_multiple": 0.16712372963390565,
+        "symbol": "EURUSD",
+        "tags": [
+          "native"
+        ]
+      },
+      {
+        "direction": "LONG",
+        "entry_price": 1.08227,
+        "entry_time": "2024-04-05T12:00:00+00:00",
+        "exits": [
+          {
+            "pnl": 444.56999999994616,
+            "price": 1.0842999999999998,
+            "quantity": 219000.0,
+            "reason": "signal",
+            "time": "2024-04-08T13:00:00+00:00"
+          }
+        ],
+        "fees": 0.0,
+        "holding_bars": 25,
+        "id": 10,
+        "mae": -687.6600000000312,
+        "meta": {
+          "entry_fill": {
+            "order_type": "limit",
+            "price": 1.08227,
+            "price_side": "limit",
+            "requested_price": 1.08227,
+            "timestamp": "2024-04-05T12:00:00+00:00",
+            "trigger_time": "2024-04-05T12:30:00+00:00"
+          },
+          "equity_at_entry": 99081.31,
+          "equity_proportional_sizing": true,
+          "execution_model": {
+            "entry_price_side": "open",
+            "intrabar_resolution": "1m",
+            "lower_timeframe_replay": true,
+            "market_order_timing": "next_bar_open",
+            "protective_gap_fill": "open",
+            "same_bar_order": "stop_first",
+            "signal_exit_fill": "next_open",
+            "stop_trigger_side": "bar_low_high",
+            "take_profit_trigger_side": "bar_high_low"
+          },
+          "exit_order_type": "level",
+          "exit_reason": "signal",
+          "sizing_stop_loss": 1.0777235714285716
+        },
+        "mfe": 670.1399999999651,
+        "net_pnl": 444.56999999994616,
+        "pnl": 444.56999999994616,
+        "pnl_pct": 0.18756872129872898,
+        "quantity": 219000.0,
+        "r_multiple": 0.44650432050270167,
+        "symbol": "EURUSD",
+        "tags": [
+          "native"
+        ]
+      },
+      {
+        "direction": "LONG",
+        "entry_price": 1.0847799999999999,
+        "entry_time": "2024-04-10T12:00:00+00:00",
+        "exits": [
+          {
+            "pnl": -2260.5799999999863,
+            "price": 1.0754,
+            "quantity": 241000.0,
+            "reason": "signal",
+            "time": "2024-04-11T13:00:00+00:00"
+          }
+        ],
+        "fees": 0.0,
+        "holding_bars": 25,
+        "id": 11,
+        "mae": -3200.47999999999,
+        "meta": {
+          "entry_fill": {
+            "order_type": "limit",
+            "price": 1.0847799999999999,
+            "price_side": "limit",
+            "requested_price": 1.0847799999999999,
+            "timestamp": "2024-04-10T12:00:00+00:00",
+            "trigger_time": "2024-04-10T12:30:00+00:00"
+          },
+          "equity_at_entry": 99525.88,
+          "equity_proportional_sizing": true,
+          "execution_model": {
+            "entry_price_side": "open",
+            "intrabar_resolution": "1m",
+            "lower_timeframe_replay": true,
+            "market_order_timing": "next_bar_open",
+            "protective_gap_fill": "open",
+            "same_bar_order": "stop_first",
+            "signal_exit_fill": "next_open",
+            "stop_trigger_side": "bar_low_high",
+            "take_profit_trigger_side": "bar_high_low"
+          },
+          "exit_order_type": "level",
+          "exit_reason": "signal",
+          "sizing_stop_loss": 1.0806435714285714
+        },
+        "mfe": 356.68000000003565,
+        "net_pnl": -2260.5799999999863,
+        "pnl": -2260.5799999999863,
+        "pnl_pct": -0.8646914581758463,
+        "quantity": 241000.0,
+        "r_multiple": -2.2676567086859256,
+        "symbol": "EURUSD",
+        "tags": [
+          "native"
+        ]
+      },
+      {
+        "direction": "SHORT",
+        "entry_price": 1.0660500000000002,
+        "entry_time": "2024-04-23T07:00:00+00:00",
+        "exits": [
+          {
+            "pnl": -371.049999999939,
+            "price": 1.0680999999999998,
+            "quantity": 181000.0,
+            "reason": "signal",
+            "time": "2024-04-24T12:00:00+00:00"
+          }
+        ],
+        "fees": 0.0,
+        "holding_bars": 29,
+        "id": 12,
+        "mae": -977.3999999999727,
+        "meta": {
+          "entry_fill": {
+            "order_type": "limit",
+            "price": 1.0660500000000002,
+            "price_side": "limit",
+            "requested_price": 1.0660500000000002,
+            "timestamp": "2024-04-23T07:00:00+00:00",
+            "trigger_time": "2024-04-23T07:25:00+00:00"
+          },
+          "equity_at_entry": 97265.3,
+          "equity_proportional_sizing": true,
+          "execution_model": {
+            "entry_price_side": "open",
+            "intrabar_resolution": "1m",
+            "lower_timeframe_replay": true,
+            "market_order_timing": "next_bar_open",
+            "protective_gap_fill": "open",
+            "same_bar_order": "stop_first",
+            "signal_exit_fill": "next_open",
+            "stop_trigger_side": "bar_low_high",
+            "take_profit_trigger_side": "bar_high_low"
+          },
+          "exit_order_type": "level",
+          "exit_reason": "signal",
+          "sizing_stop_loss": 1.0715728571428573
+        },
+        "mfe": 128.5100000000381,
+        "net_pnl": -371.049999999939,
+        "pnl": -371.049999999939,
+        "pnl_pct": -0.1922986726701058,
+        "quantity": 181000.0,
+        "r_multiple": -0.37118468701494023,
+        "symbol": "EURUSD",
+        "tags": [
+          "native"
+        ]
+      },
+      {
+        "direction": "LONG",
+        "entry_price": 1.0690100000000002,
+        "entry_time": "2024-04-30T12:00:00+00:00",
+        "exits": [
+          {
+            "pnl": -128.7000000000078,
+            "price": 1.0683600000000002,
+            "quantity": 198000.0,
+            "reason": "signal",
+            "time": "2024-05-01T13:00:00+00:00"
+          }
+        ],
+        "fees": 0.0,
+        "holding_bars": 25,
+        "id": 13,
+        "mae": -805.8600000000475,
+        "meta": {
+          "entry_fill": {
+            "order_type": "limit",
+            "price": 1.0690100000000002,
+            "price_side": "limit",
+            "requested_price": 1.0690100000000002,
+            "timestamp": "2024-04-30T12:00:00+00:00",
+            "trigger_time": "2024-04-30T12:31:00+00:00"
+          },
+          "equity_at_entry": 96894.25,
+          "equity_proportional_sizing": true,
+          "execution_model": {
+            "entry_price_side": "open",
+            "intrabar_resolution": "1m",
+            "lower_timeframe_replay": true,
+            "market_order_timing": "next_bar_open",
+            "protective_gap_fill": "open",
+            "same_bar_order": "stop_first",
+            "signal_exit_fill": "next_open",
+            "stop_trigger_side": "bar_low_high",
+            "take_profit_trigger_side": "bar_high_low"
+          },
+          "exit_order_type": "level",
+          "exit_reason": "signal",
+          "sizing_stop_loss": 1.0639650000000003
+        },
+        "mfe": 582.1199999999446,
+        "net_pnl": -128.7000000000078,
+        "pnl": -128.7000000000078,
+        "pnl_pct": -0.06080392138521055,
+        "quantity": 198000.0,
+        "r_multiple": -0.12884043607533077,
+        "symbol": "EURUSD",
+        "tags": [
+          "native"
+        ]
+      },
+      {
+        "direction": "SHORT",
+        "entry_price": 1.07547,
+        "entry_time": "2024-05-09T12:00:00+00:00",
+        "exits": [
+          {
+            "pnl": -328.64000000002846,
+            "price": 1.07705,
+            "quantity": 208000.0,
+            "reason": "signal",
+            "time": "2024-05-10T12:00:00+00:00"
+          }
+        ],
+        "fees": 0.0,
+        "holding_bars": 24,
+        "id": 14,
+        "mae": -667.6800000000327,
+        "meta": {
+          "entry_fill": {
+            "order_type": "limit",
+            "price": 1.07547,
+            "price_side": "limit",
+            "requested_price": 1.07547,
+            "timestamp": "2024-05-09T12:00:00+00:00",
+            "trigger_time": "2024-05-09T12:38:00+00:00"
+          },
+          "equity_at_entry": 96765.55,
+          "equity_proportional_sizing": true,
+          "execution_model": {
+            "entry_price_side": "open",
+            "intrabar_resolution": "1m",
+            "lower_timeframe_replay": true,
+            "market_order_timing": "next_bar_open",
+            "protective_gap_fill": "open",
+            "same_bar_order": "stop_first",
+            "signal_exit_fill": "next_open",
+            "stop_trigger_side": "bar_low_high",
+            "take_profit_trigger_side": "bar_high_low"
+          },
+          "exit_order_type": "level",
+          "exit_reason": "signal",
+          "sizing_stop_loss": 1.0802557142857143
+        },
+        "mfe": 83.19999999999084,
+        "net_pnl": -328.64000000002846,
+        "pnl": -328.64000000002846,
+        "pnl_pct": -0.14691251266889238,
+        "quantity": 208000.0,
+        "r_multiple": -0.3301492537313645,
+        "symbol": "EURUSD",
+        "tags": [
+          "native"
+        ]
+      },
+      {
+        "direction": "LONG",
+        "entry_price": 1.0766799999999999,
+        "entry_time": "2024-05-10T14:00:00+00:00",
+        "exits": [
+          {
+            "pnl": 442.38000000007236,
+            "price": 1.0788700000000002,
+            "quantity": 202000.0,
+            "reason": "signal",
+            "time": "2024-05-13T11:00:00+00:00"
+          }
+        ],
+        "fees": 0.0,
+        "holding_bars": 21,
+        "id": 15,
+        "mae": -131.29999999996312,
+        "meta": {
+          "entry_fill": {
+            "order_type": "limit",
+            "price": 1.0766799999999999,
+            "price_side": "limit",
+            "requested_price": 1.0766799999999999,
+            "timestamp": "2024-05-10T14:00:00+00:00",
+            "trigger_time": "2024-05-10T14:26:00+00:00"
+          },
+          "equity_at_entry": 96436.91,
+          "equity_proportional_sizing": true,
+          "execution_model": {
+            "entry_price_side": "open",
+            "intrabar_resolution": "1m",
+            "lower_timeframe_replay": true,
+            "market_order_timing": "next_bar_open",
+            "protective_gap_fill": "open",
+            "same_bar_order": "stop_first",
+            "signal_exit_fill": "next_open",
+            "stop_trigger_side": "bar_low_high",
+            "take_profit_trigger_side": "bar_high_low"
+          },
+          "exit_order_type": "level",
+          "exit_reason": "signal",
+          "sizing_stop_loss": 1.0717385714285712
+        },
+        "mfe": 557.5200000000193,
+        "net_pnl": 442.38000000007236,
+        "pnl": 442.38000000007236,
+        "pnl_pct": 0.203403053832184,
+        "quantity": 202000.0,
+        "r_multiple": 0.44319167389425435,
+        "symbol": "EURUSD",
+        "tags": [
+          "native"
+        ]
+      },
+      {
+        "direction": "LONG",
+        "entry_price": 1.07755,
+        "entry_time": "2024-05-14T12:00:00+00:00",
+        "exits": [
+          {
+            "pnl": 528.9600000000228,
+            "price": 1.07987,
+            "quantity": 228000.0,
+            "reason": "signal",
+            "time": "2024-05-14T12:00:00+00:00"
+          }
+        ],
+        "fees": 0.0,
+        "holding_bars": 0,
+        "id": 16,
+        "mae": -196.0800000000189,
+        "meta": {
+          "entry_fill": {
+            "order_type": "limit",
+            "price": 1.07755,
+            "price_side": "limit",
+            "requested_price": 1.07755,
+            "timestamp": "2024-05-14T12:00:00+00:00",
+            "trigger_time": "2024-05-14T12:30:00+00:00"
+          },
+          "equity_at_entry": 96879.29,
+          "equity_proportional_sizing": true,
+          "execution_model": {
+            "entry_price_side": "open",
+            "intrabar_resolution": "1m",
+            "lower_timeframe_replay": true,
+            "market_order_timing": "next_bar_open",
+            "protective_gap_fill": "open",
+            "same_bar_order": "stop_first",
+            "signal_exit_fill": "next_open",
+            "stop_trigger_side": "bar_low_high",
+            "take_profit_trigger_side": "bar_high_low"
+          },
+          "exit_order_type": "level",
+          "exit_reason": "signal",
+          "sizing_stop_loss": 1.07317
+        },
+        "mfe": 798.0000000000134,
+        "net_pnl": 528.9600000000228,
+        "pnl": 528.9600000000228,
+        "pnl_pct": 0.21530323418867803,
+        "quantity": 228000.0,
+        "r_multiple": 0.5296803652968204,
+        "symbol": "EURUSD",
+        "tags": [
+          "native"
+        ]
+      },
+      {
+        "direction": "LONG",
+        "entry_price": 1.08511,
+        "entry_time": "2024-05-21T13:00:00+00:00",
+        "exits": [
+          {
+            "pnl": -117.4800000000582,
+            "price": 1.0846699999999998,
+            "quantity": 267000.0,
+            "reason": "signal",
+            "time": "2024-05-23T09:00:00+00:00"
+          }
+        ],
+        "fees": 0.0,
+        "holding_bars": 44,
+        "id": 17,
+        "mae": -1033.2900000000107,
+        "meta": {
+          "entry_fill": {
+            "order_type": "limit",
+            "price": 1.08511,
+            "price_side": "limit",
+            "requested_price": 1.08511,
+            "timestamp": "2024-05-21T13:00:00+00:00",
+            "trigger_time": "2024-05-21T13:00:00+00:00"
+          },
+          "equity_at_entry": 97408.25,
+          "equity_proportional_sizing": true,
+          "execution_model": {
+            "entry_price_side": "open",
+            "intrabar_resolution": "1m",
+            "lower_timeframe_replay": true,
+            "market_order_timing": "next_bar_open",
+            "protective_gap_fill": "open",
+            "same_bar_order": "stop_first",
+            "signal_exit_fill": "next_open",
+            "stop_trigger_side": "bar_low_high",
+            "take_profit_trigger_side": "bar_high_low"
+          },
+          "exit_order_type": "level",
+          "exit_reason": "signal",
+          "sizing_stop_loss": 1.0813764285714287
+        },
+        "mfe": 325.73999999999967,
+        "net_pnl": -117.4800000000582,
+        "pnl": -117.4800000000582,
+        "pnl_pct": -0.04054888444491508,
+        "quantity": 267000.0,
+        "r_multiple": -0.11784962693711888,
+        "symbol": "EURUSD",
+        "tags": [
+          "native"
+        ]
+      },
+      {
+        "direction": "LONG",
+        "entry_price": 1.08433,
+        "entry_time": "2024-05-27T12:00:00+00:00",
+        "exits": [
+          {
+            "pnl": 630.7000000000129,
+            "price": 1.08671,
+            "quantity": 265000.0,
+            "reason": "signal",
+            "time": "2024-05-28T00:00:00+00:00"
+          }
+        ],
+        "fees": 0.0,
+        "holding_bars": 12,
+        "id": 18,
+        "mae": -74.20000000001536,
+        "meta": {
+          "entry_fill": {
+            "order_type": "limit",
+            "price": 1.08433,
+            "price_side": "limit",
+            "requested_price": 1.08433,
+            "timestamp": "2024-05-27T12:00:00+00:00",
+            "trigger_time": "2024-05-27T12:05:00+00:00"
+          },
+          "equity_at_entry": 97290.77,
+          "equity_proportional_sizing": true,
+          "execution_model": {
+            "entry_price_side": "open",
+            "intrabar_resolution": "1m",
+            "lower_timeframe_replay": true,
+            "market_order_timing": "next_bar_open",
+            "protective_gap_fill": "open",
+            "same_bar_order": "stop_first",
+            "signal_exit_fill": "next_open",
+            "stop_trigger_side": "bar_low_high",
+            "take_profit_trigger_side": "bar_high_low"
+          },
+          "exit_order_type": "level",
+          "exit_reason": "signal",
+          "sizing_stop_loss": 1.0805607142857143
+        },
+        "mfe": 662.4999999999859,
+        "net_pnl": 630.7000000000129,
+        "pnl": 630.7000000000129,
+        "pnl_pct": 0.21949037654588996,
+        "quantity": 265000.0,
+        "r_multiple": 0.6314193670646359,
+        "symbol": "EURUSD",
+        "tags": [
+          "native"
+        ]
+      },
+      {
+        "direction": "LONG",
+        "entry_price": 1.0839900000000002,
+        "entry_time": "2024-06-03T07:00:00+00:00",
+        "exits": [
+          {
+            "pnl": 558.2499999999324,
+            "price": 1.08602,
+            "quantity": 275000.0,
+            "reason": "signal",
+            "time": "2024-06-03T14:00:00+00:00"
+          }
+        ],
+        "fees": 0.0,
+        "holding_bars": 7,
+        "id": 19,
+        "mae": -332.75000000004275,
+        "meta": {
+          "entry_fill": {
+            "order_type": "limit",
+            "price": 1.0839900000000002,
+            "price_side": "limit",
+            "requested_price": 1.0839900000000002,
+            "timestamp": "2024-06-03T07:00:00+00:00",
+            "trigger_time": "2024-06-03T07:59:00+00:00"
+          },
+          "equity_at_entry": 97921.47,
+          "equity_proportional_sizing": true,
+          "execution_model": {
+            "entry_price_side": "open",
+            "intrabar_resolution": "1m",
+            "lower_timeframe_replay": true,
+            "market_order_timing": "next_bar_open",
+            "protective_gap_fill": "open",
+            "same_bar_order": "stop_first",
+            "signal_exit_fill": "next_open",
+            "stop_trigger_side": "bar_low_high",
+            "take_profit_trigger_side": "bar_high_low"
+          },
+          "exit_level_gapped": true,
+          "exit_order_type": "level",
+          "exit_reason": "signal",
+          "sizing_stop_loss": 1.0803564285714289
+        },
+        "mfe": 1171.4999999999197,
+        "net_pnl": 558.2499999999324,
+        "pnl": 558.2499999999324,
+        "pnl_pct": 0.1872711002868803,
+        "quantity": 275000.0,
+        "r_multiple": 0.5586789856496401,
+        "symbol": "EURUSD",
+        "tags": [
+          "native"
+        ]
+      },
+      {
+        "direction": "LONG",
+        "entry_price": 1.08801,
+        "entry_time": "2024-06-07T12:00:00+00:00",
+        "exits": [
+          {
+            "pnl": -2560.439999999966,
+            "price": 1.07678,
+            "quantity": 228000.0,
+            "reason": "signal",
+            "time": "2024-06-11T01:00:00+00:00"
+          }
+        ],
+        "fees": 0.0,
+        "holding_bars": 37,
+        "id": 20,
+        "mae": -3360.7199999999943,
+        "meta": {
+          "entry_fill": {
+            "order_type": "limit",
+            "price": 1.08801,
+            "price_side": "limit",
+            "requested_price": 1.08801,
+            "timestamp": "2024-06-07T12:00:00+00:00",
+            "trigger_time": "2024-06-07T12:30:00+00:00"
+          },
+          "equity_at_entry": 98479.72,
+          "equity_proportional_sizing": true,
+          "execution_model": {
+            "entry_price_side": "open",
+            "intrabar_resolution": "1m",
+            "lower_timeframe_replay": true,
+            "market_order_timing": "next_bar_open",
+            "protective_gap_fill": "open",
+            "same_bar_order": "stop_first",
+            "signal_exit_fill": "next_open",
+            "stop_trigger_side": "bar_low_high",
+            "take_profit_trigger_side": "bar_high_low"
+          },
+          "exit_order_type": "level",
+          "exit_reason": "signal",
+          "sizing_stop_loss": 1.0836314285714286
+        },
+        "mfe": 481.08000000001283,
+        "net_pnl": -2560.439999999966,
+        "pnl": -2560.439999999966,
+        "pnl_pct": -1.032159630885732,
+        "quantity": 228000.0,
+        "r_multiple": -2.5647634584013215,
+        "symbol": "EURUSD",
+        "tags": [
+          "native"
+        ]
+      },
+      {
+        "direction": "SHORT",
+        "entry_price": 1.07087,
+        "entry_time": "2024-06-17T07:00:00+00:00",
+        "exits": [
+          {
+            "pnl": -115.1999999999953,
+            "price": 1.07151,
+            "quantity": 180000.0,
+            "reason": "signal",
+            "time": "2024-06-18T11:00:00+00:00"
+          }
+        ],
+        "fees": 0.0,
+        "holding_bars": 28,
+        "id": 21,
+        "mae": -583.1999999999837,
+        "meta": {
+          "entry_fill": {
+            "order_type": "limit",
+            "price": 1.07087,
+            "price_side": "limit",
+            "requested_price": 1.07087,
+            "timestamp": "2024-06-17T07:00:00+00:00",
+            "trigger_time": "2024-06-17T07:28:00+00:00"
+          },
+          "equity_at_entry": 95919.28,
+          "equity_proportional_sizing": true,
+          "execution_model": {
+            "entry_price_side": "open",
+            "intrabar_resolution": "1m",
+            "lower_timeframe_replay": true,
+            "market_order_timing": "next_bar_open",
+            "protective_gap_fill": "open",
+            "same_bar_order": "stop_first",
+            "signal_exit_fill": "next_open",
+            "stop_trigger_side": "bar_low_high",
+            "take_profit_trigger_side": "bar_high_low"
+          },
+          "exit_order_type": "level",
+          "exit_reason": "signal",
+          "sizing_stop_loss": 1.076417857142857
+        },
+        "mfe": 293.4000000000037,
+        "net_pnl": -115.1999999999953,
+        "pnl": -115.1999999999953,
+        "pnl_pct": -0.05976449055440659,
+        "quantity": 180000.0,
+        "r_multiple": -0.11535985580017634,
+        "symbol": "EURUSD",
+        "tags": [
+          "native"
+        ]
+      }
+    ]
+  },
+  "job": {
+    "data": {
+      "source": "dukascopy"
+    },
+    "engine": "platform",
+    "fees": "zero",
+    "fills": "bid_ask",
+    "initial_capital": 100000.0,
+    "max_leverage": 100.0,
+    "modeling_resolution": "1m",
+    "params": {
+      "lot_step": 1000.0,
+      "max_lot": 10000000.0,
+      "min_lot": 1000.0,
+      "tick_size": 1e-05,
+      "tick_value": 1e-05
+    },
+    "range": {
+      "from": "2024-01-01",
+      "to": "2024-06-30"
+    },
+    "slippage": "none",
+    "strategy": "price_channel_bidirectional",
+    "symbols": [
+      "EURUSD"
+    ],
+    "timeframes": [
+      "1h"
+    ],
+    "version": 1
+  },
+  "regenerated": {
+    "date": "2026-12-17",
+    "reason": "initial golden",
+    "trades_after": 21,
+    "trades_before": 0
+  },
+  "slice": {
+    "end": "2024-06-30",
+    "sha256": "41d30dfbaa36b02b45654fe0f202dcc2e29099115063c7905c3ba88b2c3a5b0c",
+    "source": "dukascopy",
+    "start": "2024-01-01",
+    "symbol": "EURUSD",
+    "timeframe": "1h"
+  },
+  "strategy": "price_channel_bidirectional",
+  "version": 1
+}

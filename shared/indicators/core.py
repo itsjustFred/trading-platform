@@ -133,6 +133,98 @@ def sma(series: pd.Series, window: int) -> pd.Series:
     ).mean()
 
 
+def rolling_min(series: pd.Series, window: int) -> pd.Series:
+    """Rolling minimum; NaN until ``window`` observations exist."""
+    window = _positive_int(window, "window")
+    return _as_float_series(series, series.name).rolling(
+        window, min_periods=window
+    ).min()
+
+
+def rolling_max(series: pd.Series, window: int) -> pd.Series:
+    """Rolling maximum; NaN until ``window`` observations exist."""
+    window = _positive_int(window, "window")
+    return _as_float_series(series, series.name).rolling(
+        window, min_periods=window
+    ).max()
+
+
+def forming_group_true_range(
+    high: pd.Series, low: pd.Series, close: pd.Series, group: pd.Series
+) -> pd.Series:
+    """True range of the *forming* group (e.g. the current UTC day), per bar.
+
+    MT5 builds higher-timeframe bars on the symbol's own clock and an EA can
+    read the forming bar (``CopyBuffer(..., 0, ...)``): the value then sees
+    the group's running high/low through the current bar. This helper
+    reproduces that series bar by bar: the group's cumulative max/min
+    against the previous existing group's final close, so the first bar of a
+    new group re-bases and the gap terms of :func:`true_range` apply per
+    group. The frame's very first group has no previous close and keeps the
+    plain range (``max(axis=1)`` skips the NaN gap terms).
+
+    ``group`` is a Series of group keys (e.g. ``timestamps.dt.normalize()``)
+    aligned with the price series.
+    """
+    if group.isna().any():
+        raise ValueError("forming_group_true_range requires a group key on every bar")
+    keys = _as_float_series(group, "group")
+    group_high = high.groupby(keys).cummax()
+    group_low = low.groupby(keys).cummin()
+    group_close = close.groupby(keys).last()
+    prev_close = group_close.shift(1)
+    prev_close_bar = keys.map(prev_close)
+    with np.errstate(invalid="ignore"):
+        tr = pd.concat(
+            [
+                group_high - group_low,
+                (group_high - prev_close_bar).abs(),
+                (group_low - prev_close_bar).abs(),
+            ],
+            axis=1,
+        ).max(axis=1)
+    return _as_float_series(tr, "true_range")
+
+
+def forming_group_atr(
+    high: pd.Series,
+    low: pd.Series,
+    close: pd.Series,
+    group: pd.Series,
+    period: int,
+) -> pd.Series:
+    """ATR of the forming group, as an ``iATR(<group TF>, period)`` read at
+    buffer shift 0 returns it.
+
+    MT5's built-in ATR is the simple moving average of the true range over
+    the last ``period`` bars of the higher timeframe, and shift 0 reads the
+    *forming* bar: the window is therefore the last ``period - 1`` completed
+    groups plus the current group's partial true range
+    (:func:`forming_group_true_range`). A calendar group without bars takes
+    no window slot — MT5's series only holds groups that traded. ``NaN``
+    until ``period - 1`` completed groups exist, and ``period == 1`` is the
+    partial true range itself.
+    """
+    period = _positive_int(period, "period")
+    # Check the RAW keys before the float conversion: a NaT timestamp key
+    # coerces to an integer nanosecond value, not NaN, so a check on the
+    # converted series would never fire.
+    if group.isna().any():
+        raise ValueError("forming_group_atr requires a group key on every bar")
+    keys = _as_float_series(group, "group")
+    tr_partial = forming_group_true_range(high, low, close, group)
+    if period == 1:
+        return tr_partial
+    group_tr_final = tr_partial.groupby(keys).last()
+    # The shift is load-bearing: without it a bar inside group g would read
+    # group g's FINAL true range (bars after the current one) — look-ahead.
+    completed_sum = group_tr_final.rolling(period - 1).sum().shift(1)
+    window_sum = keys.map(completed_sum)
+    return _as_float_series(
+        (window_sum + tr_partial) / float(period), "atr"
+    )
+
+
 def _valid_positions(values: pd.Series) -> tuple[np.ndarray, np.ndarray]:
     """(values, positions) of the non-NaN entries, in order."""
     arr = values.to_numpy(dtype=float)

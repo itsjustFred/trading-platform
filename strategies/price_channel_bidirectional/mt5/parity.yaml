@@ -1,0 +1,19 @@
+version: 1
+ea: Price_Channel_Strategy_Bidirectional.mq5
+model: 1
+warmup_days: 0
+runs:
+  - {symbol: EURUSD, tf: H1, from: 2024-01-01, to: 2024-06-30}
+  - {symbol: NAS100, tf: M15, from: 2024-09-01, to: 2024-12-31}
+reason: >-
+  warmup_days: 0 on purpose: the EA's trend filters and the D1 ATR then cold-
+  start at the window on BOTH sides, and the port's one-position-at-a-time
+  state machine starts flat exactly where the engine starts trading (a wider
+  warm-up pit can leave a simulated warm-up fill in the state — README D11).
+  Windows: EURUSD H1 2024-01..06 covers the US March DST switch, Friday/Sunday
+  session gaps and the year-end FX holidays; NAS100 M15 2024-09..12 covers the
+  October DST switch on an index (different digits, spread and M15 bar shapes)
+  and US election-volatility channel breaks. The EA uses no clock times and no
+  stops, so the edge-case risk sits in the session gaps around the D1 ATR
+  resample and in both trade directions, which both windows exercise. No
+  setfile: every input keeps its compiled default.

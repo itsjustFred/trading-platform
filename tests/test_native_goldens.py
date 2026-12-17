@@ -27,6 +27,7 @@ EXPECTED_STRATEGIES = {
     "qg_30min_es_breakout_strategy",
     "gold_momentum",
     "intraday_volatility_breakout",
+    "price_channel_bidirectional",
 }
 
 
@@ -290,8 +291,10 @@ def test_ci_requirements_cover_exactly_the_golden_slices() -> None:
     req = requirements.requirements(ROOT)
     # Pairs, not a symbols x timeframes cross product: once goldens span
     # two timeframes the cross product would demand pairs that do not
-    # exist and abort the fetch (#563).
-    assert req == {"pairs": ["EURUSD:1h", "XAUUSD:1h"]}
+    # exist and abort the fetch (#563). The price_channel_bidirectional
+    # golden models at 1m, so its run also consumes EURUSD M1 — the
+    # intrabar frame joins the fetch list (native_golden_requirements).
+    assert req == {"pairs": ["EURUSD:1h", "EURUSD:1m", "XAUUSD:1h"]}
 
 
 def _stage_golden_job(
@@ -341,7 +344,7 @@ def test_requirements_handles_missing_symbols_timeframes(
 def test_requirements_github_output_format(capsys: pytest.CaptureFixture[str]) -> None:
     assert requirements.main(["--github-output"]) == 0
     assert capsys.readouterr().out.splitlines() == [
-        "pairs=EURUSD:1h XAUUSD:1h",
+        "pairs=EURUSD:1h EURUSD:1m XAUUSD:1h",
     ]
 
 

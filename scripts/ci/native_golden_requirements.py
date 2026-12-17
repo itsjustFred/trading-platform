@@ -22,6 +22,8 @@ import json
 import sys
 from pathlib import Path
 
+from runner.engines.contract import resolve_intrabar_timeframe
+
 ROOT = Path(__file__).resolve().parents[2]
 GOLDEN_GLOB = "strategies/*/reference/native_golden.json"
 
@@ -40,9 +42,18 @@ def pairs(root: Path = ROOT) -> list[tuple[str, str]]:
         # The cross product belongs to the job spec, not to the union across
         # goldens: each golden's own symbols x timeframes is exactly what its
         # run_job consumes.
+        # ``modeling_resolution`` loads a SECOND dataset per run (the intrabar
+        # frame the engine fills pending orders and stops from); without it
+        # here the R2 sync would not fetch that pair and the golden run would
+        # die on a missing file. The JobSpec default (absent key) is
+        # ``open_close``, which resolves to no intrabar frame.
+        resolution = str(job.get("modeling_resolution") or "open_close")
         for symbol in symbols:
             for timeframe in timeframes:
                 found.add((symbol, timeframe))
+                intrabar = resolve_intrabar_timeframe(timeframe, resolution)
+                if intrabar:
+                    found.add((symbol, str(intrabar).lower()))
     return sorted(found)
 
 

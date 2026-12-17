@@ -277,6 +277,7 @@ _ENTRY_EXIT_EXPECTED.update(
     {
         "us100_scalper": ("Scalp Long", "Exit", 200),
         "mean_reversion_rsi_bb": ("Gap fade", "Exit", 200),
+        "price_channel_bidirectional": ("Entry", "Exit", 30),
     }
 )
 
