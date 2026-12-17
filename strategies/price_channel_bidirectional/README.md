@@ -1,8 +1,9 @@
 # Price Channel Bidirectional
 
 Mean reversion against a 20-bar price channel, long and short, with an
-EMA trend filter and an SMA confluence filter; position sizing risks 1% of the
-balance over a daily-ATR distance.
+EMA trend filter and an SMA confluence filter. The source sizes at 1% of the
+live balance over a daily-ATR distance; the port sizes the same intent as a
+fixed risk amount (deviation D4).
 
 - Source: MQL5 EA `Price_Channel_Strategy_Bidirectional.mq5`
   (`strategies/price_channel_bidirectional/mt5/Price_Channel_Strategy_Bidirectional.mq5`).
@@ -50,7 +51,7 @@ the level is crossed, with `ORDER_FILLING_FOK` and `InpSlippage`=50 points.
 | `lot_size` | `InpLotSize` | 0.1 | see deviation D6 — inert while money management is on |
 | `magic_number` | `InpMagicNumber` | 13579 | no native counterpart (D6) |
 | `use_money_management` | `InpUseMoneyManagement` | true | see D6 |
-| `risk_percent` | `InpRiskPercent` | 1.0 | folded into `fixed_risk_amount` (D5) |
+| `risk_percent` | `InpRiskPercent` | 1.0 | folded into `fixed_risk_amount` (D4) |
 | `atr_period` | `InpATRPeriod` | 14 | D1 |
 | `atr_multiplier` | `InpATRMultiplier` | 1.0 | |
 | `slippage_points` | `InpSlippage` | 50 | inert: parity and golden run with `slippage: none` (D6) |
@@ -64,7 +65,11 @@ the level is crossed, with `ORDER_FILLING_FOK` and `InpSlippage`=50 points.
   - the entry is a **resting limit order** at `bound +/- the bar spread` with
     `entry_expiry_bars = 1`, re-signalled while the EA would still be flat —
     the engine's ask-side trigger for a long (`ask_low <= level`) is the same
-    crossing as the EA's `bid < lower` (contract §1 "Pending entry orders");
+    crossing as the EA's `bid < lower` (contract §1 "Pending entry orders"),
+    except that the engine's limit trigger is INCLUSIVE while the EA needs a
+    strict cross: a bar whose low touches the bound exactly fills in the port
+    and does not in the EA (measured on EURUSD H1 2024-01..06: 10 exact touches
+    vs 358 strict crossings, ~2.7% of trigger bars);
   - the exit is a **level exit** (`exit_order_type="level"`) at the opposite
     bound, raised on the bar whose traded range reaches the level, so it
     fills intrabar on the signal bar (contract §2) — the EA closes at the
@@ -74,9 +79,12 @@ the level is crossed, with `ORDER_FILLING_FOK` and `InpSlippage`=50 points.
   the bound gives the EA a better fill than the level), and the level offset
   uses the *signal* bar's spread while the EA pays the *fill* tick's spread.
 - **D2 — indicator shift.** The EA reads EMA200/SMA9 at the forming bar
-  (buffer shift 0); the port reads the last *completed* bar (the EA's shift 1
-  spelling), the non-look-ahead bar-level equivalent. A filter can therefore
-  flip one bar earlier/later than the EA on borderline bars.
+  (`CopyBuffer(..., 0, ...)`); the port reads the last *completed* bar (the
+  shift-1 equivalent), the non-look-ahead bar-level equivalent. A filter can
+  therefore flip one bar earlier/later than the EA on borderline bars — and for
+  this EA it is structural, not marginal: at a strict channel break the EA's
+  forming-bar SMA read contradicts its own trigger (see the PR comment), so
+  the EA as coded blocks nearly all entries while the port trades.
 - **D3 — D1 ATR of the forming day.** The EA reads `iATR(PERIOD_D1, 14)` at
   shift 0 — the *forming* UTC day (the custom symbol builds D1 bars on the UTC
   clock from the same M1 bars the run timeframe aggregates). The port
@@ -111,7 +119,20 @@ the level is crossed, with `ORDER_FILLING_FOK` and `InpSlippage`=50 points.
   the order MT5 derives from the bar's shape", `references/mt5.md`) decides
   whether the EA's exit could happen at all after its entry tick.
 - **D9 — pre-existing positions.** The EA's `OnInit` adopts positions already
-  open on the symbol; a backtest cannot express that, both sides start flat.
+  open on the symbol and carrying `InpMagicNumber`; a backtest cannot express
+  that, both sides start flat.
+- **D11 — position state runs over the loaded frame.** The port replays the
+  EA's one-position-at-a-time bookkeeping across the whole frame the engine
+  loads, but the engine only creates orders from `start_date` and ignores
+  signal rows in the warm-up window (`warmup_start`). A fill the port predicts
+  inside the warm-up window can therefore leave the simulated state long/short
+  into the trading window and suppress entries the flat engine would have
+  placed. The strategy contract gives `generate_signals` no trading boundary,
+  so this is a platform-level gap, not a port bug: the strategy cannot know
+  which bars the engine will skip. Parity avoids it for this strategy by
+  running with `warmup_days: 0` (both sides cold-start at the window), and the
+  golden runs without `warmup_start` — under which the simulated state is
+  flat exactly where the engine starts trading.
 - **D10 — trace-only EA edit.** `TE_Trace(...)` calls (channel bounds, prev
   close, bid/ask, EMA, SMA, D1 ATR) were added to the `.mq5` for the CI
   parity debug loop. `tools/mt5_ci/TradeExport.mqh` is injected into a copy

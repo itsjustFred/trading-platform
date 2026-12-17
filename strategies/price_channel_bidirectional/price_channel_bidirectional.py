@@ -99,16 +99,15 @@ STRATEGY_META = {
 
 
 def _normalize_trade_direction(value) -> str:
+    # ``ENUM_TRADE_DIRECTION`` in the EA: LONG_ONLY = 0, SHORT_ONLY = 1,
+    # BOTH = 2.
     normalized = str(value).strip().lower()
-    if normalized in {"0", "both", "all"}:
+    if normalized in {"2", "both", "all"}:
         return "both"
-    if normalized in {"1", "long", "long_only", "buy"}:
+    if normalized in {"0", "long", "long_only", "buy"}:
         return "long_only"
-    if normalized in {"2", "-1", "short", "short_only", "sell"}:
+    if normalized in {"1", "short", "short_only", "sell"}:
         return "short_only"
-    if normalized in {"trade_direction_long_only", "trade_direction_short_only"}:
-        # MQL5 enum spellings (TRADE_DIRECTION_LONG_ONLY / _SHORT_ONLY).
-        return "long_only" if "long" in normalized else "short_only"
     raise ValueError(
         "trade_direction must be 'both', 'long_only' or 'short_only'; "
         f"got {value!r}"
@@ -124,17 +123,26 @@ def _timestamps_utc(df: pd.DataFrame) -> pd.Series:
     return pd.Series(ts, index=df.index)
 
 
-def _spread_series(df: pd.DataFrame, close: pd.Series) -> pd.Series:
-    """Per-bar ask-minus-bid spread (0 on a one-sided frame).
+def _spread_series(
+    df: pd.DataFrame, close: pd.Series, spread_price_col: str = ""
+) -> pd.Series:
+    """Per-bar spread in price units, mirroring the engine's own resolution.
 
     The EA's custom symbol quotes ask = bid + the bar's spread, so its market
-    orders pay/spread; the port carries that spread into the resting levels so
-    the engine's ask-side trigger lines up with the EA's bid-side crossing.
+    orders pay the spread and its bid-side crossings happen a spread below the
+    ask side; the port carries that spread into the resting levels so the
+    engine's ask-side trigger lines up with the EA's crossing. Resolution
+    order mirrors ``runner.engines._shared.resolve_bar_spread`` and the
+    engine's ``_ask_bar`` fallback: explicit ``ask_*`` columns quote their own
+    spread, a configured ``spread_price_col`` is the one-sided-frame spread,
+    and a frame with neither prices zero.
     """
     if "ask_close" in df.columns:
         ask_close = pd.to_numeric(df["ask_close"], errors="coerce").astype(float)
-        spread = ask_close - close
-        return spread.fillna(0.0)
+        return (ask_close - close).fillna(0.0)
+    col = str(spread_price_col or "").strip().lower()
+    if col and col in df.columns:
+        return pd.to_numeric(df[col], errors="coerce").astype(float).fillna(0.0)
     return pd.Series(0.0, index=df.index)
 
 
@@ -204,6 +212,9 @@ def generate_signals(df: pd.DataFrame, params: dict):
     require_sma_filter = bool(params.get("require_sma_filter", True))
     atr_period = int(params.get("atr_period", 14))
     atr_multiplier = float(params.get("atr_multiplier", 1.0))
+    # One-sided frames price the ask off this column
+    # (``runner.engines._shared.resolve_bar_spread``).
+    spread_price_col = str(params.get("spread_price_col") or "")
 
     allow_long = trade_direction in ("both", "long_only")
     allow_short = trade_direction in ("both", "short_only")
@@ -216,10 +227,14 @@ def generate_signals(df: pd.DataFrame, params: dict):
         if "ask_close" in df.columns
         else close
     )
+    # A partial two-sided frame (ask_open/ask_close present, ask_low missing)
+    # must price the missing ask side off the row's own quoted spread, not
+    # off the bid — the same derivation the engine's ``_ask_bar`` makes, so
+    # the state machine's fill prediction stays on the engine's side.
     ask_low = (
         pd.to_numeric(df["ask_low"], errors="coerce").astype(float)
         if "ask_low" in df.columns
-        else low
+        else low + _spread_series(df, close, spread_price_col)
     )
 
     ts = _timestamps_utc(df)
@@ -230,7 +245,7 @@ def generate_signals(df: pd.DataFrame, params: dict):
     # UTC day key (the custom symbol's D1 bars are built on the UTC clock).
     day = ts.dt.normalize()
 
-    spread = _spread_series(df, close)
+    spread = _spread_series(df, close, spread_price_col)
 
     # --- indicators ---------------------------------------------------------
     # Channel over the last `channel_period` completed bars. The entry signal

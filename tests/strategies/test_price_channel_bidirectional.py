@@ -358,13 +358,19 @@ def test_atr_is_prefix_stable_no_lookahead():
 
 
 def test_atr_multiplier_scales_the_sizing_distance():
-    frame = make_frame([(1.1, 1.1, 1.1, 1.1)] * 40)
+    # A non-degenerate range: a zero-range frame would leave every ATR at 0
+    # and make the ratio assertion vacuously true.
+    bars = [(1.1, 1.101, 1.099, 1.1)] * 40
+    frame = make_frame(bars)
     _, _, plain, _ = generate_signals(frame, {"atr_period": 1})
     _, _, scaled, _ = generate_signals(
         frame, {"atr_period": 1, "atr_multiplier": 2.5}
     )
+    assert plain["atr_sizing_distance"].abs().max() > 0
     ratio = scaled["atr_sizing_distance"] / plain["atr_sizing_distance"]
-    assert ratio.dropna().eq(2.5).all()
+    finite = ratio.dropna()
+    assert not finite.empty
+    assert finite.eq(2.5).all()
 
 
 def test_no_protective_stop_is_published():
@@ -426,6 +432,20 @@ def test_trade_direction_short_only_allows_the_short_setup():
     out = signals(frame, params)
     assert out["entries"].sum() > 0
     assert set(out["entry_dirs"]) == {"SHORT"}
+
+
+def test_numeric_direction_aliases_follow_the_ea_enum():
+    # ENUM_TRADE_DIRECTION: LONG_ONLY = 0, SHORT_ONLY = 1, BOTH = 2.
+    prices = [1.1010 - i * 0.0003 for i in range(25)]
+    frame = make_frame([(p, p + 0.0005, p - 0.0005, p) for p in prices])
+    assert signals(frame, dict(SHORT_PARAMS, trade_direction="0"))[
+        "entries"
+    ].sum() == 0
+    short_only = signals(frame, dict(SHORT_PARAMS, trade_direction="1"))
+    assert short_only["entries"].sum() > 0
+    assert set(short_only["entry_dirs"]) == {"SHORT"}
+    both = signals(frame, dict(SHORT_PARAMS, trade_direction="2"))
+    assert set(both["entry_dirs"]) <= {"LONG", "SHORT"}
 
 
 def test_long_signal_wins_when_both_sides_trigger_on_one_bar():
@@ -503,17 +523,30 @@ def test_missing_calendar_day_takes_no_atr_window_slot():
 
 def test_dst_switch_keeps_the_day_grouping_on_utc():
     # The EA has no clock-time logic, but the D1 ATR day grouping must stay on
-    # the UTC clock across the US March switch (2024-03-10): two full UTC days
-    # either side of the switch have identical ranges.
-    bars = [(100.0, 100.3, 99.7, 100.0)] * 23 + [(100.0, 100.3, 99.7, 100.0)] * 24
-    stamps = pd.date_range("2024-03-09 01:00", periods=23, freq="h", tz="UTC").append(
-        pd.date_range("2024-03-11 00:00", periods=24, freq="h", tz="UTC")
+    # the UTC clock across the US March switch (2024-03-10). Distinct daily
+    # ranges plus a 2-day window make the assignment observable: a local-clock
+    # grouping would fold the 02:00-05:00 UTC bars of 2024-03-09 (still
+    # 2024-03-08 evening in America/New_York) into the previous day and shift
+    # the window.
+    def day(low, high, day_str, hours):
+        return [
+            (100.0, high, low, 100.0) if h == 0 else (100.0, high, low, high)
+            for h in range(hours)
+        ], pd.date_range(f"{day_str} 00:00", periods=hours, freq="h", tz="UTC")
+
+    before, stamps_before = day(99.0, 101.0, "2024-03-09", 24)
+    after, stamps_after = day(98.0, 102.0, "2024-03-11", 24)
+    frame = make_frame(
+        before + after, stamps=stamps_before.append(stamps_after)
     )
-    frame = make_frame(bars, stamps=stamps)
-    _, _, indicators, _ = generate_signals(frame, {"atr_period": 1})
-    assert indicators["atr_d1"].iloc[22] == pytest.approx(0.6)   # before
-    assert indicators["atr_d1"].iloc[23] == pytest.approx(0.6)   # after
-    assert indicators["atr_d1"].iloc[-1] == pytest.approx(0.6)
+    _, _, indicators, _ = generate_signals(frame, {"atr_period": 2})
+    atr = indicators["atr_d1"]
+    # Day 1 (2024-03-09 UTC): TR = 2.0, no previous UTC day in the frame.
+    assert pd.isna(atr.iloc[23])
+    # Day 2 (2024-03-11 UTC, the switch day has no bars): the window is the
+    # two existing UTC days, TR 2.0 and 4.0 → 3.0.
+    assert atr.iloc[24] == pytest.approx(3.0)
+    assert atr.iloc[-1] == pytest.approx(3.0)
 
 
 # ── source-fidelity characterizations ─────────────────────────────────────────
