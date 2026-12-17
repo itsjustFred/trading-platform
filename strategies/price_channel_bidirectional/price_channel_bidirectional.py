@@ -162,7 +162,9 @@ def _partial_day_atr(
     period = max(1, int(period))
 
     # Running (partial) day range through each bar, and the true range of the
-    # forming day against the previous existing day's close.
+    # forming day against the previous existing day's close. ``max`` skips the
+    # NaN gap terms of the frame's very first day (no previous D1 close), which
+    # is exactly MT5's first-bar TR = high - low.
     day_high = high.groupby(day).cummax()
     day_low = low.groupby(day).cummin()
     day_close = close.groupby(day).last()
@@ -175,18 +177,16 @@ def _partial_day_atr(
             (day_low - prev_close_bar).abs(),
         ]
         tr_partial = pd.concat(candidates, axis=1).max(axis=1)
-    # No previous day (the first day in the frame): TR is the plain range.
-    first_day = day != day.shift(1)
-    first_day.iloc[0] = True
-    tr_partial = tr_partial.where(~first_day, day_high - day_low)
 
     if period == 1:
         return tr_partial
 
-    # Completed days' final true range; the window is the last period-1 of
-    # them before the current day, plus the current day's partial TR.
+    # Completed days' final true range; the window is the last period-1 days
+    # BEFORE the current one, plus the current day's partial TR. The shift on
+    # the day-indexed series is load-bearing: without it a bar inside day d
+    # would read day d's *final* TR (bars after d's current bar) — look-ahead.
     day_tr_final = tr_partial.groupby(day).last()
-    window_sum = day_tr_final.rolling(period - 1).sum()
+    window_sum = day_tr_final.rolling(period - 1).sum().shift(1)
     completed_sum = day.map(window_sum)
     atr = (completed_sum + tr_partial) / float(period)
     return atr
