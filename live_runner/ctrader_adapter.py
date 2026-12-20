@@ -104,7 +104,7 @@ from shared.constants import DATA_DIR
 from shared.logging import get_logger
 from shared.lot_grid import STEP_NOISE, floor_qty_to_step
 from shared.models import LiveExecution, LiveSignal
-from shared.money import parse_money, parse_optional
+from shared.money import MoneyParseError, parse_money, parse_optional
 
 logger = get_logger("live-runner")
 
@@ -192,6 +192,19 @@ class _PositionOrdersUnreadableRetentionError(_BudgetFreeFillRetentionError):
     """
 
     park_reason = "the position's order list is unreadable"
+
+
+class _UnreadableFillRetentionError(_BudgetFreeFillRetentionError):
+    """A fill retained because the broker sent a quantity this process cannot read (#721).
+
+    ``ctrader_payload`` raises ``MoneyParseError`` for a deal/order volume that is present but
+    not a number, instead of reading it as ``0.0`` ("nothing filled"). The stream path must
+    neither drop the fill nor spend ``EXECUTION_RETRY_LIMIT`` on it: the next reconciliation
+    pass re-reads the deal from the broker and can book it from a readable payload, so the
+    event parks budget-free and the listener keeps serving every other fill on the account.
+    """
+
+    park_reason = "its executed volume is unreadable"
 
 
 def _to_datetime_from_ms(timestamp_ms: int | float | None) -> datetime:
@@ -3362,8 +3375,10 @@ class CTraderLiveAdapter(BaseLiveAdapter, CTraderBrokerCloseScan):
         if order is None:
             return None
         trade_data = getattr(order, "tradeData", None)
-        volume = _payload._to_float(getattr(trade_data, "volume", 0), default=0.0)
-        if volume <= 0.0:
+        # Informational only (never sizes or caps anything): an unreadable requested volume is
+        # the same "unknown" as an absent one, and ``None`` says so without inventing a size.
+        volume = _payload.read_usable_float(getattr(trade_data, "volume", None))
+        if volume is None:
             return None
         return _broker_volume_to_qty(volume, self._scale_for(symbol).volume_per_qty)
 
@@ -4405,13 +4420,23 @@ class CTraderLiveAdapter(BaseLiveAdapter, CTraderBrokerCloseScan):
         if isinstance(details_order, (list, tuple)):
             details_order = details_order[0] if details_order else None
         for deal in getattr(details_res, "deal", []):
-            execution = self._build_reconciled_execution(
-                deal,
-                signal_uuid=signal_uuid,
-                broker_order_id=broker_order_id,
-                order=details_order,
-            )
-            if execution is None:
+            try:
+                execution = self._build_reconciled_execution(
+                    deal,
+                    signal_uuid=signal_uuid,
+                    broker_order_id=broker_order_id,
+                    order=details_order,
+                )
+                if execution is None:
+                    continue
+                stated_volume = self._stated_order_cumulative_volume(details_order)
+            except MoneyParseError as exc:
+                # One deal with an unreadable quantity is skipped, not booked as "nothing
+                # filled" and not allowed to end the pass for every other signal (#721).
+                # Nothing is written, so the next pass re-reads it from the broker.
+                self._alert_unreadable_fill(
+                    exc, deal=deal, order_id=self._coerce_broker_order_id(broker_order_id)
+                )
                 continue
             # Same semantics as the stream path: when the order states its cumulative executed
             # volume, persist only what that cumulative still lacks. Plain `save_live_execution`
@@ -4419,7 +4444,6 @@ class CTraderLiveAdapter(BaseLiveAdapter, CTraderBrokerCloseScan):
             # smaller volume and has since been amended upward would never grow here - and a deal
             # skipped by the stream's cumulative cap (out-of-order delivery) is healed here
             # because the order's *final* cumulative leaves room for it.
-            stated_volume = self._stated_order_cumulative_volume(details_order)
             deal_symbol = (
                 self._reconciled_deal_symbol(
                     deal, broker_order_id=broker_order_id, order=details_order
@@ -7053,11 +7077,34 @@ class CTraderLiveAdapter(BaseLiveAdapter, CTraderBrokerCloseScan):
             if matched_by_id:
                 order_refs.add(str(order_id))
             named |= order_refs
-            stated_executed = self._stated_order_cumulative_volume(order)
-            if stated_executed is not None and (
-                not math.isfinite(stated_executed) or stated_executed > 0
-            ):
+            try:
+                stated_executed = self._stated_order_cumulative_volume(order)
+            except MoneyParseError as exc:
+                # One order whose executed volume cannot be read must not abort the sweep
+                # for every other ref (#721), and a sweep must still stop the exposure: the
+                # order is cancelled like any other. An unreadable volume cannot show it was
+                # fill-less, so it counts as ``executed`` - the runner never frees its cap
+                # slot - the same fail-closed reading as Alpaca's ``_order_has_executed_qty``.
                 executed |= order_refs
+                logger.error(
+                    "ALERT: cTrader named cancel found a working order with an "
+                    "unreadable executed volume; counting it as executed (not a "
+                    "fill-less retirement) and attempting the cancel",
+                    exc_info=exc,
+                    extra={
+                        "data": {
+                            "alert": "unreadable_broker_order",
+                            "account_id": self.account_config_id,
+                            "order_id": order_id,
+                            "error": str(exc),
+                        }
+                    },
+                )
+            else:
+                if stated_executed is not None and (
+                    not math.isfinite(stated_executed) or stated_executed > 0
+                ):
+                    executed |= order_refs
             if matched_by_id and not matched_by_client:
                 # Reaching here with an id-only match means the order's
                 # clientOrderId is empty, so nothing on the order itself
@@ -7852,6 +7899,42 @@ class CTraderLiveAdapter(BaseLiveAdapter, CTraderBrokerCloseScan):
             "open_ms": open_ms,
         }
 
+    def _alert_unreadable_fill(
+        self,
+        exc: MoneyParseError,
+        *,
+        deal: Any | None,
+        order_id: int | None,
+    ) -> None:
+        """The ERROR alert for a fill whose quantity the payload would not parse (#721)."""
+        logger.error(
+            "ALERT: cTrader fill carries an unreadable executed volume; it is "
+            "left for reconciliation instead of being read as nothing filled",
+            extra={
+                "data": {
+                    "alert": "unreadable_broker_fill",
+                    "account_id": self.account_config_id,
+                    "order_id": str(order_id or ""),
+                    "deal_id": _deal_id_or_none(deal),
+                    "error": str(exc),
+                }
+            },
+        )
+
+    def _unreadable_fill_retention(
+        self,
+        exc: MoneyParseError,
+        *,
+        deal: Any | None,
+        order_id: int | None,
+    ) -> _UnreadableFillRetentionError:
+        """Alert, and build the budget-free retention the stream listener parks (#721)."""
+        self._alert_unreadable_fill(exc, deal=deal, order_id=order_id)
+        return _UnreadableFillRetentionError(
+            "cTrader fill carries an unreadable executed volume; retaining "
+            "the event for reconciliation."
+        )
+
     async def _persist_execution_event(self, event: Any) -> None:
         execution_type = int(event.executionType)
         if execution_type not in {
@@ -7956,7 +8039,17 @@ class CTraderLiveAdapter(BaseLiveAdapter, CTraderBrokerCloseScan):
             )
 
         timestamp_ms = self._resolve_execution_timestamp_ms(order=order, deal=deal)
-        filled_volume = self._resolve_filled_volume(order=order, deal=deal)
+        try:
+            filled_volume = self._resolve_filled_volume(order=order, deal=deal)
+            # Read here, with the fill volume, so every unreadable quantity of the event is
+            # one retention: an unparseable order cumulative would otherwise lift the
+            # persistence cap (it used to read as 0.0 = "no cap").
+            cumulative_volume = self._resolve_order_cumulative_volume(order)
+            stated_cumulative_volume = self._stated_order_cumulative_volume(order)
+        except MoneyParseError as exc:
+            raise self._unreadable_fill_retention(
+                exc, deal=deal, order_id=order_id
+            ) from exc
         if filled_volume <= 0:
             raise ValueError(
                 "cTrader fill carries no positive executed volume; retaining "
@@ -7981,9 +8074,8 @@ class CTraderLiveAdapter(BaseLiveAdapter, CTraderBrokerCloseScan):
         # it is the only quantity the broker states that lets `save_live_execution_up_to_cumulative`
         # tell a redelivery from an amendment. Converted with the same symbol scale as the fill so
         # the cap and the stored rows are in one unit.
-        cumulative_volume = self._resolve_order_cumulative_volume(order)
         cumulative_qty = self._cumulative_qty_for_write(
-            self._stated_order_cumulative_volume(order), fill_symbol
+            stated_cumulative_volume, fill_symbol
         )
         execution = LiveExecution(
             signal_id=signal_id,
@@ -8473,13 +8565,17 @@ class CTraderLiveAdapter(BaseLiveAdapter, CTraderBrokerCloseScan):
         non-finite value, which ``record_fill`` refuses rather than storing
         uncapped. ``_resolve_order_cumulative_volume`` keeps its sanitized
         ``0.0`` contract for the dedupe key and the broker-close cap, where
-        "unreadable" and "absent" are the same answer.
+        "absent" and "sent zero/negative/non-finite" are the same answer. A
+        value that is present but not even a number raises ``MoneyParseError``
+        from both (#721).
         """
         if order is None or not CTraderLiveAdapter._has_proto_field(
             order, "executedVolume"
         ):
             return None
-        return _payload._to_float(getattr(order, "executedVolume", 0.0))
+        # Stated but unparseable raises ``MoneyParseError`` (#721): it used to read as ``0.0``,
+        # which ``record_fill`` refuses - the same refusal, now loud and attributable.
+        return _payload.read_stated_float(getattr(order, "executedVolume", None))
 
     def _cumulative_qty_for_write(
         self, stated_volume: float | None, symbol: str | None

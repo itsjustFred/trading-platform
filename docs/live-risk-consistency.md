@@ -326,76 +326,66 @@ live, so its receive time bounds its age).
 Persisted on the signal metadata: `entry_quote_bid`, `entry_quote_ask`,
 `entry_quote_side`, `entry_quote_price`, `entry_quote_time` (ISO-8601),
 `entry_quote_time_source` (`broker` / `receive`), `entry_quote_age_seconds`,
-`max_entry_quote_age_seconds`, `entry_quote_source`, `entry_deviation_sl_fraction` (mit Vorzeichen),
+`max_entry_quote_age_seconds`, `entry_quote_source`, `entry_deviation_sl_fraction` (signed),
 `entry_deviation_direction` (`toward_stop_loss` / `away_from_stop_loss` / `none`),
-`max_entry_deviation_sl_fraction`, `entry_gate_rejection_rule` (`None` bei
-akzeptierten Signalen).
-Bei Entries werden Payload-Werte unter diesen Keys überschrieben; bei Exits (die kein Gate durchlaufen) werden sie entfernt.
+`max_entry_deviation_sl_fraction`, `entry_gate_rejection_rule` (`None` for accepted
+signals).
+On entries, payload values under these keys are overwritten; on exits (which never pass
+the gate) they are removed.
 
-Seit #134 ist das Quote-Snapshot zusätzlich als eigene Spalten auf
-`live_signals` projiziert (`entry_quote_bid/ask/side/price/time/source`,
-`entry_quote_time_source`), zusammen mit der Timing-Kette `producer_at`
-(Produktionszeitpunkt, z. B. Discord `created_at`), `message_received_at`
-(lokaler Empfang im Daemon) sowie `order_submitted_at`/`broker_ack_at`, die
-die Broker-Adapter um den Submit-Aufruf setzen und über
-`set_live_signal_broker_order_id` persistieren. Abgelehnte Signale landen in
-einer eigenen Tabelle `live_signal_rejections` (gleiche Quote-/Timing-Spalten,
-plus `stage`, `reason`, `gate_rejection_rule` und `dedupe_key`), nie in
-`live_signals` - eine Signal-Zeile behauptet, dass eine Order existieren
-kann, was Dedupe, Reconciliation und Recovery voraussetzen. Die Persistenz
-der Rejections ist best-effort: ein Fehler wird geloggt und ändert die
-Ablehnung nicht. Pro Fill werden `live_executions.order_type` und
-`requested_qty` gespeichert, soweit die Broker-Payload sie liefert.
-`list_live_signal_executions_for_deployments` zerlegt den Legacy-Slippage
-(`actual - theoretical`) in `signal_delay_bps` (Quote beim Submit vs.
-Signalpreis), `execution_slippage_bps` (Fill vs. dasselbe Quote) und
-`spread_bps` (die Spreadbreite, nicht additiv); alle drei sind
-adverse-positiv und einzeln `NULL`, wenn ihre Eingaben fehlen. Nur
-`signal_delay_bps + execution_slippage_bps` ergibt die Gesamtkosten - die
-Spread liegt in beiden Termen und würde doppelt gezählt. Ein Fill ohne nutzbares Quote-Snapshot setzt
-`quote_snapshot_missing=true` - fehlende Daten werden markiert, nie als 0
-gedeutet.
+Since #134 the quote snapshot is also projected onto its own columns of `live_signals`
+(`entry_quote_bid/ask/side/price/time/source`, `entry_quote_time_source`), together with
+the timing chain `producer_at` (production time, e.g. Discord `created_at`),
+`message_received_at` (local receipt in the daemon) and
+`order_submitted_at`/`broker_ack_at`, which the broker adapters set around the submit
+call and persist via `set_live_signal_broker_order_id`. Rejected signals land in their
+own table `live_signal_rejections` (the same quote/timing columns, plus `stage`,
+`reason`, `gate_rejection_rule` and `dedupe_key`), never in `live_signals` - a signal
+row claims that an order may exist, which dedupe, reconciliation and recovery rely on.
+Persisting rejections is best-effort: an error is logged and does not change the
+rejection. Per fill, `live_executions.order_type` and `requested_qty` are stored where
+the broker payload carries them. `list_live_signal_executions_for_deployments` splits
+the legacy slippage (`actual - theoretical`) into `signal_delay_bps` (quote at submit
+vs. signal price), `execution_slippage_bps` (fill vs. the same quote) and `spread_bps`
+(the spread width, not additive); all three are adverse-positive and individually
+`NULL` when their inputs are missing. Only `signal_delay_bps + execution_slippage_bps`
+gives the total cost - the spread sits in both terms and would be counted twice. A fill
+without a usable quote snapshot sets `quote_snapshot_missing=true` - missing data is
+marked, never read as 0.
 
-## Pre-Submit-Hart-Caps (#302)
+## Pre-Submit Hard Caps (#302)
 
-`live_runner/pre_submit_caps.py::enforce_pre_submit_caps()` ist die letzte
-Cap-Prüfung vor dem Broker-Submit der Daemon-Pfade — nach dem Sizing, nach dem
-Submission-Claim; danach läuft der entries-only Halt-Recheck, dann
-`adapter.submit_order()`. Sie wird an beiden
-Submit-Chokepoints aufgerufen (`submit_order_with_risk()` und der Discord-
-Dispatch in `_prepare_claim_and_submit_signal()`). Innerhalb von
-`scripts/live_smoke.py` laufen nur die direkten Order-Calls an den Caps
-vorbei: die `submit_order`-Aufrufe in
-`scripts/live_smoke.py::_ctrader_order_worker` (Einstieg),
-`scripts/live_smoke.py::_alpaca_roundtrip_check` (Einstieg) und
-`scripts/live_smoke.py::_close_filled_alpaca_position` (Close) sowie die
-cTrader-Close-Requests per `ProtoOAClosePositionReq`. Der Aufruf über
-`submit_order_with_risk` in `scripts/live_smoke.py::_ctrader_strategy_e2e_worker`
-unterliegt ihnen wie jeder Daemon-Pfad.
-`live_runner/test_signal_trigger.py::_run` ist ein weiterer direkter
-Submit. Alles Operator-Werkzeuge für manuelle Tests, kein Daemon-Pfad; ein
-Fehler dort hat damit kein Cap-Backstop.
-**Unabhängig vom Sizing-Code** sind die Broker-Fakten: Quote, Pip-Value,
-Equity, die benutzte Marge (`get_used_margin`, #359) und die maximale
-Hebel des Brokers für Account und Asset
-(`get_max_leverage`; cTrader über `ProtoOASymbol.leverageId` +
-`GetDynamicLeverageByID` — der Tier-Wert steht in Cents wie
-`leverageInCents`, 1:200 = 20000, und wird vor der Nutzung durch 100
-gerechnet — geklemmt an die eigene Account-Hebel `leverageInCents` aus
-`ProtoOATrader`, wie Spotwares Beispiel mit `min(trader, tier)`;
-`ProtoOATrader.maxLeverage` wird bewusst nicht gelesen — es ist ein
-uint32 ohne „InCents“-Suffix, nur die Obergrenze für *Änderungen* der
-Hebel, gegen die `leverageInCents` bereits validiert wird; fehlt dem
-Symbol eine `leverageId`, ist die Account-Hebel allein die Obergrenze;
-Alpaca über `min(account.multiplier, 2)` — der 4x-Multiplikator ist nur
-Intraday-Buying-Power, über Nacht gilt Reg T mit 2x, und kein Plattform-Order
-ist als intraday-only markiert; Crypto bleibt bei
-1x; unbekannt → 1x). Die Tier-Hebel ist eine Obergrenze: bei cTrader sinkt
-die Hebel mit dem Volumen, daher gilt der erste (kleinste) Tier — der
-tatsächlich angewandte Hebel kann niedriger sein und wird vom Broker
-weiter erzwungen.
-Menge und Preislevel stammen
-dagegen aus dem gesizeten Signal — nichts wird aus dem Payload neu erfunden.
+`live_runner/pre_submit_caps.py::enforce_pre_submit_caps()` is the last cap check before
+the broker submit on the daemon paths - after sizing, after the submission claim; after
+it the entries-only halt re-check runs, then `adapter.submit_order()`. It is called at
+both submit choke points (`submit_order_with_risk()` and the Discord dispatch in
+`_prepare_claim_and_submit_signal()`). Inside `scripts/live_smoke.py` only the direct
+order calls bypass the caps: the `submit_order` calls in
+`scripts/live_smoke.py::_ctrader_order_worker` (entry),
+`scripts/live_smoke.py::_alpaca_roundtrip_check` (entry) and
+`scripts/live_smoke.py::_close_filled_alpaca_position` (close), plus the cTrader close
+requests via `ProtoOAClosePositionReq`. The call through `submit_order_with_risk` in
+`scripts/live_smoke.py::_ctrader_strategy_e2e_worker` is subject to them like any daemon
+path. `live_runner/test_signal_trigger.py::_run` is another direct submit. All of these
+are operator tools for manual tests, not daemon paths; an error there therefore has no
+cap backstop.
+**Independent of the sizing code** are the broker facts: quote, pip value, equity, the
+used margin (`get_used_margin`, #359) and the broker's maximum leverage for account and
+asset (`get_max_leverage`; on cTrader via `ProtoOASymbol.leverageId` +
+`GetDynamicLeverageByID` - the tier value is in cents like `leverageInCents`, 1:200 =
+20000, and is divided by 100 before use - clamped to the account's own leverage
+`leverageInCents` from `ProtoOATrader`, like Spotware's example with
+`min(trader, tier)`; `ProtoOATrader.maxLeverage` is deliberately not read - it is a
+uint32 without the "InCents" suffix, only the upper bound for *changes* of the
+leverage, against which `leverageInCents` is already validated; if a symbol has no
+`leverageId`, the account leverage alone is the upper bound; on Alpaca via
+`min(account.multiplier, 2)` - the 4x multiplier is intraday buying power only, Reg T's
+2x applies overnight, and no platform order is marked intraday-only; crypto stays at
+1x; unknown → 1x). The tier leverage is an upper bound: on cTrader leverage falls with
+volume, so the first (smallest) tier applies - the leverage actually applied can be
+lower and is further enforced by the broker.
+Quantity and price levels, by contrast, come from the sized signal - nothing is
+reinvented from the payload.
 
 Refused (fail-closed, ERROR alert `pre_submit_cap_refusal` plus an audit entry via
 `record_live_control_audit`) when
@@ -407,70 +397,59 @@ Refused (fail-closed, ERROR alert `pre_submit_cap_refusal` plus an audit entry v
 | `notional_cap` | `qty * quote * pip_value > pre_submit_max_notional_equity_fraction * equity` (only when the fraction is explicitly configured) |
 | `stop_risk` | `qty * |entry - stop| * pip_value > pre_submit_max_risk_multiple * (max_risk_per_trade * equity)` |
 
-Die Caps fügen **keine eigene Notional-Obergrenze unter dem Broker-Maximum
-hinzu** — die einzige Notional-Obergrenze dieses Moduls ist die maximale
-Hebel des Brokers für Account und Asset (#240, Entscheidung auf #329):
-braucht ein korrekt gesizter Order mehr Hebel als der Broker
-erlaubt, wird die Menge **auf die freie Marge geklemmt** (abgerundet auf
-den Lot-Step) statt abgelehnt — verbleibende Caps laufen gegen die geklemmte
-Größe. Die freie Marge ist MT5-Stil und entspricht der Backtest-Regel aus
-#355 (#359, die Live-Hälfte von #347): `equity − used_margin`, also das
-Account-Equity minus der Marge, die der Broker bereits für offene Positionen
-hält (`adapter.get_used_margin` — cTrader summiert das broker-gemeldete
-`ProtoOAPosition.usedMargin` über alle offenen Positionen, Alpaca liest
-`account.initial_margin` und fällt ohne ihn auf Σ |Market Value| /
-Effektiv-Hebel zurück); die Notional-Obergrenze ist
-`freie_Marge × Broker-Maximum`. Eine unbekannte Broker-Hebel failt closed
-auf 1x; eine **unbekannte Used Margin lehnt ab** (`broker_facts_unavailable`)
-— anders als bei der Hebel ist „niedriger ansetzen“ hier die unsichere
-Richtung, weil eine zu kleine Used Margin die freie Marge überschätzt. Ist
-die freie Marge aufgebraucht, bleibt nach der Klemme weniger als ein
-Lot-Step und der Order wird abgelehnt (`broker_leverage_cap`) — live gibt
-es kein stilles Überspringen wie im Backtest, die Verweigerung gibt das
-Submission-Lease frei. **Bekannte Grenze:** noch nicht ausgefüllte
-Entry-Orders reservieren in keiner der beiden Margin-Größen Marge —
-weder cTrader-`usedMargin` noch Alpaca-`initial_margin` sind für offene
-Orders belastet. Zwei gleichzeitige Entries sehen daher jeweils die volle
-freie Marge; der Broker lehnt den zweiten ab, statt ihn zu klemmen.
-Die Klemme wird
-mit WARNING geloggt und als `pre_submit_leverage_clamp` auditiert (das Feld
-`broker_max_leverage_is_upper_bound` markiert die Obergrenzen-Eigenschaft;
-die Audit-Daten tragen `used_margin`, `free_margin` und `leverage_ceiling`;
-folgt auf die Klemme eine Verweigerung durch einen anderen Cap, entstehen
-bewusst zwei Audit-Zeilen — Klemme und Verweigerung); lässt die
-freie Marge nicht einmal einen Lot-Step zu, wird abgelehnt
-(`broker_leverage_cap`). Die Klemme ist damit ein Backstop gegen eine
-kaputte Größe, keine Platform-Notional-Policy: das Sizing deckelt den
-Notional pro Order bei `max_notional_per_trade` (Default 1.0; `RiskConfig`
-erlaubt seit #240 Werte > 1) — die effektive Obergrenze ist
-`min(konfiguriert, broker_max_leverage)`, bei unbestimmtem Broker-Maximum
-fail-closed 1× (`risk.config.effective_max_notional_per_trade`).
+The caps add **no notional ceiling of their own below the broker maximum** - the only
+notional ceiling of this module is the broker's maximum leverage for account and asset
+(#240, decision on #329): if a correctly sized order needs more leverage than the
+broker allows, the quantity is **clamped to the free margin** (rounded down to the lot
+step) instead of being refused - the remaining caps then run against the clamped size.
+Free margin is MT5-style and matches the backtest rule from #355 (#359, the live half
+of #347): `equity − used_margin`, i.e. the account equity minus the margin the broker
+already holds for open positions (`adapter.get_used_margin` - cTrader sums the
+broker-reported `ProtoOAPosition.usedMargin` over all open positions, Alpaca reads
+`account.initial_margin` and falls back to Σ |Market Value| / effective leverage
+without it); the notional ceiling is `free_margin × broker_maximum`. An unknown broker
+leverage fails closed to 1x; an **unknown used margin** causes the order to be
+refused (`broker_facts_unavailable`) - unlike the leverage, "assume lower" is the unsafe
+direction here, because too small a used margin overestimates free margin. If free
+margin is exhausted, the clamp leaves less than one lot step and the order is refused
+(`broker_leverage_cap`) - live has no silent skip like the backtest, and the refusal
+releases the submission lease. **Known limit:** not-yet-filled entry orders reserve
+margin in neither of the two margin figures - neither cTrader `usedMargin` nor Alpaca
+`initial_margin` is charged for working orders. Two simultaneous entries therefore each
+see the full free margin; the broker refuses the second instead of clamping it.
+The clamp is logged at WARNING and audited as `pre_submit_leverage_clamp` (the
+`broker_max_leverage_is_upper_bound` field marks the upper-bound property; the audit
+data carries `used_margin`, `free_margin` and `leverage_ceiling`; if a refusal by
+another cap follows the clamp, two audit rows are written deliberately - clamp and
+refusal); if free margin does not allow even one lot step, the order is refused
+(`broker_leverage_cap`). The clamp is therefore a backstop against a broken size, not a
+platform notional policy: sizing caps the notional per order at
+`max_notional_per_trade` (default 1.0; `RiskConfig` allows values > 1 since #240) - the
+effective ceiling is `min(configured, broker_max_leverage)`, fail-closed 1× when the
+broker maximum is undetermined (`risk.config.effective_max_notional_per_trade`).
 
-Notional und Stop-Risk rechnen gegen das Account-**Equity** — und zwar gegen
-den **Mark-to-Market**-Wert über `adapter.get_equity()`: auf Alpaca ist das
-das Broker-Equity (`account.equity`), auf cTrader der realisierte `balance`
-plus die Summe der broker-gemeldeten `netUnrealizedPnL` aus
-`ProtoOAGetPositionUnrealizedPnLReq` (netto = brutto + Swap + Kommission,
-also die konservativere Seite). Eine unlesbare PnL-Antwort lässt
-`get_equity` fehlschlagen — ein gemeldeter realisierter Balance-Wert allein
-würde die freie Marge in fallenden Märkten überschätzen, die unsichere
-Richtung. `get_balance()[1]` bleibt dabei der **realisierte** Wert
-(#267-Entscheidung: das Sizing liest ihn); nur `get_equity` trägt den
-unrealized-Anteil. Die Caps sind damit kein zweites Sizing, sondern ein
-hartes Backstop gegen kaputte Größen auf derselben MTM-Basis.
+Notional and stop risk are measured against the account **equity** - and against the
+**mark-to-market** value via `adapter.get_equity()`: on Alpaca that is the broker equity
+(`account.equity`), on cTrader the realized `balance` plus the sum of the
+broker-reported `netUnrealizedPnL` from `ProtoOAGetPositionUnrealizedPnLReq` (net =
+gross + swap + commission, i.e. the more conservative side). An unreadable PnL response
+makes `get_equity` fail - a reported realized balance alone would overestimate free
+margin in falling markets, the unsafe direction. `get_balance()[1]` stays the
+**realized** value (the #267 decision: sizing reads it); only `get_equity` carries the
+unrealized part. The caps are therefore not a second sizing but a hard backstop against
+broken sizes on the same MTM basis.
 
-Zusätzlich lehnt jede **Nicht-Verifizierbarkeit** ab: fehlender Stop, ungültige
-Cap-Settings, Quote/Pip-Value/Equity/Used-Margin nicht abrufbar oder unbrauchbar,
-insbesondere eine Quote ohne verwertbare oder veraltete Broker-Zeit
-(`stale_quote`, gleiche Regel wie das Entry-Gate, `max_entry_quote_age_seconds`)
-(`broker_facts_unavailable` / `broker_facts_unusable` / `stale_quote` /
-`invalid_cap_config` / `invalid_entry_gate_config` / `missing_stop_loss` /
-`unresolved_levels` / `invalid_qty`). Ob ein Order ein Exit ist, entscheidet
-`is_exit_order` — dieselbe Klassifikation, nach der das Sizing dispatched —
-nie ein Payload-Marker: ein Entry mit `risk_sizing_mode="exit_only"` wird
-normal gecappt, und der Entry-Pfad entfernt `exit_only`/`risk_sizing_mode`
-vor dem Adapter. Exit-Orders laufen nie durch die Caps — sie reduzieren
-Exposure, und eine Cap darf einen Flatten nicht blockieren.
+In addition, any **unverifiable condition** refuses the order: missing stop, invalid
+cap settings, quote/pip value/equity/used margin unavailable or unusable, in particular
+a quote without a usable broker time or with a stale one (`stale_quote`, the same rule as the
+entry gate, `max_entry_quote_age_seconds`) (`broker_facts_unavailable` /
+`broker_facts_unusable` / `stale_quote` / `invalid_cap_config` /
+`invalid_entry_gate_config` / `missing_stop_loss` / `unresolved_levels` /
+`invalid_qty`). Whether an order is an exit is decided by `is_exit_order` - the same
+classification the sizing dispatches on - never by a payload marker: an entry with
+`risk_sizing_mode="exit_only"` is capped normally, and the entry path removes
+`exit_only`/`risk_sizing_mode` before the adapter. Exit orders never pass the caps -
+they reduce exposure, and a cap must not block a flatten.
 
 Settings per deployment (deployment = account + symbols, i.e. the per-account /
 per-symbol scope), validated at creation (`validate_pre_submit_cap_settings` in
