@@ -1,40 +1,19 @@
-import { memo, useEffect, useMemo, useRef, useState } from "react";
+import { useEffect, useMemo, useState } from "react";
 import { useQueryClient } from "@tanstack/react-query";
-import { Link, useParams } from "react-router-dom";
+import { useParams } from "react-router-dom";
 import { ArrowLeft, Radio } from "lucide-react";
-import {
-  CandlestickSeries,
-  ColorType,
-  createChart,
-  CrosshairMode,
-  createSeriesMarkers,
-  HistogramSeries,
-  LineStyle,
-} from "lightweight-charts";
-import type {
-  IChartApi,
-  IPriceLine,
-  ISeriesApi,
-  ISeriesMarkersPluginApi,
-  Time,
-  UTCTimestamp,
-} from "lightweight-charts";
+import type { Time } from "lightweight-charts";
 
 import { getLiveAccounts, getLiveDeployments, getLiveTrades } from "../api/client";
 import { useLivePositions, useLiveQuotes, useLiveSignalLog } from "../api/queries";
+import { StatCard } from "../components/StatCard";
+import { liveAccountLabel } from "../lib/liveAccount";
 import { toChartTime as toChartTimeUnix } from "../lib/liveChartTime";
 import { describeError } from "../lib/errorMessage";
-import { formatSignedPercent, formatSignedUsd, formatUsd } from "../lib/statFormat";
-import {
-  formatMetricValue,
-  metricValue,
-  metricValueTooltip,
-  type MetricValue,
-} from "../lib/metricValue";
-import { stringifyUnknownValue } from "../lib/unknownValue";
+import { formatSignedPercent } from "../lib/statFormat";
+import { metricValue, metricValueTooltip, type MetricValue } from "../lib/metricValue";
 import {
   closedTradePnlSummary,
-  positionPnlPercent,
   toTradeHistoryRows,
   unknownLegLabel,
   type ViewerTrade,
@@ -48,13 +27,30 @@ import type {
   LiveAccount,
   LiveDeploymentConfig,
   LivePosition,
-  LiveQuoteBar,
   LiveSignalLog,
   LiveTradeSlippage,
 } from "../api/types";
-import { TradeTable, type TradeTableRow } from "../components/TradeTable";
-
-type ViewerTone = "neutral" | "positive" | "negative";
+import type { LiveTradeRow } from "../lib/liveTradeRows";
+import { LiveCandlestickChart, type TradeMarker } from "../features/live-viewer/LiveCandlestickChart";
+import { LivePositionsList } from "../features/live-viewer/LivePositionsList";
+import { LiveSignalLogTable } from "../features/live-viewer/LiveSignalLogTable";
+import { LiveTradesTable } from "../features/live/LiveTradesTable";
+import { formatLivePrice } from "../features/live/liveFormat";
+import {
+  Badge,
+  ButtonLink,
+  Card,
+  CardBody,
+  CardHeader,
+  CHART_COLORS,
+  EmptyState,
+  ErrorState,
+  Notice,
+  PageBody,
+  PageHeader,
+  Select,
+  Spinner,
+} from "../ui";
 
 type AccountHeaderStats = {
   balance: number | null;
@@ -64,23 +60,9 @@ type AccountHeaderStats = {
   dailyPnlPct: number | null;
 };
 
-type TradeMarker = {
-  id: string;
-  time: Time;
-  position: "aboveBar" | "belowBar";
-  color: string;
-  shape: "arrowUp" | "arrowDown";
-  text: string;
-};
-
 const LIVE_VIEWER_FALLBACK_POLL_MS = 30_000;
-const DEFAULT_BARS_LIMIT = 500;
-
-function resolveChartLocale(): string {
-  if (typeof navigator === "undefined") return "en-US";
-  const language = String(navigator.language || "").trim();
-  return language && language !== "undefined" ? language : "en-US";
-}
+/** Explicit neutral for balance and equity tiles, which StatCard would otherwise colour by sign. */
+const NEUTRAL_TEXT = "var(--color-foreground)";
 
 /** Chart marker for one live signal arrow. */
 function signalMarker(signal: LiveSignalLog): TradeMarker | null {
@@ -88,7 +70,9 @@ function signalMarker(signal: LiveSignalLog): TradeMarker | null {
   if (t === null) return null;
   const side =
     String(signal.action || "").toLowerCase() === "sell" ? "SELL" : "BUY";
-  const qty = Number(signal.signal_metadata?.qty ?? signal.filled_qty ?? 0);
+  // An unstated size is unknown, not 0 (G22): no qty text rather than "0.00".
+  const rawQty = signal.signal_metadata?.qty ?? signal.filled_qty;
+  const qty = rawQty === null || rawQty === undefined ? Number.NaN : Number(rawQty);
   // A broker-side close (#144) has no theoretical price of ours (0.0); its
   // marker shows the fill's actual price instead.
   const price =
@@ -99,9 +83,9 @@ function signalMarker(signal: LiveSignalLog): TradeMarker | null {
     id: `signal-${signal.signal_id}`,
     time: t,
     position: side === "BUY" ? "belowBar" : "aboveBar",
-    color: side === "BUY" ? "#22c55e" : "#f87171",
+    color: side === "BUY" ? CHART_COLORS.success : CHART_COLORS.danger,
     shape: side === "BUY" ? "arrowUp" : "arrowDown",
-    text: `${side} ${Number.isFinite(qty) ? qty.toFixed(2) : "0.00"} @ ${formatPrice(price)}`,
+    text: `${side} ${Number.isFinite(qty) ? qty.toFixed(2) : "—"} @ ${formatLivePrice(price)}`,
   };
 }
 
@@ -114,9 +98,9 @@ function exitMarker(trade: ViewerTrade): TradeMarker | null {
     id: `exit-${trade.id}`,
     time: t,
     position: trade.side === "BUY" ? "aboveBar" : "belowBar",
-    color: "#eab308",
+    color: CHART_COLORS.warning,
     shape: trade.side === "BUY" ? "arrowDown" : "arrowUp",
-    text: `EXIT ${trade.size === null ? "—" : trade.size.toFixed(2)} @ ${formatPrice(trade.exit)} · ${trade.exitReason}`,
+    text: `EXIT ${trade.size === null ? "—" : trade.size.toFixed(2)} @ ${formatLivePrice(trade.exit)} · ${trade.exitReason}`,
   };
 }
 
@@ -135,6 +119,10 @@ function buildTradeMarkers(
     if (marker) out.push(marker);
   }
   return out.sort((left, right) => Number(left.time) - Number(right.time));
+}
+
+function toChartTime(value: number): Time | null {
+  return toChartTimeUnix(value) as Time | null;
 }
 
 export function LiveViewerPage() {
@@ -326,7 +314,7 @@ export function LiveViewerPage() {
     () => trades.filter((trade) => trade.symbol.toUpperCase() === effectiveSymbol.toUpperCase()),
     [trades, effectiveSymbol],
   );
-  const selectedTradeRows = useMemo<TradeTableRow[]>(
+  const selectedTradeRows = useMemo<LiveTradeRow[]>(
     () =>
       selectedTrades.map((trade) => ({
         id: trade.id,
@@ -419,691 +407,195 @@ export function LiveViewerPage() {
     };
   }, [account, positions, positionsPayload, trades]);
 
+
+  // Markers are derived from the same filtered rows the chart and the trade
+  // history show. Declared before the early returns: hooks must not be conditional.
+  const markers = useMemo(
+    () => buildTradeMarkers(selectedSignals, selectedTrades),
+    [selectedSignals, selectedTrades],
+  );
+
+  const detailHref = "/live/" + encodeURIComponent(accountId);
+  const backButton = (
+    <ButtonLink to={detailHref} variant="outline" icon={<ArrowLeft className="h-3.5 w-3.5" />}>
+      Account
+    </ButtonLink>
+  );
+
   if (loadingHeader) {
     return (
-      <div style={{ padding: "24px", color: "var(--color-text-muted)" }}>
-        Loading live viewer...
+      <div className="flex min-h-full flex-col">
+        <PageHeader title="Live viewer" actions={backButton} />
+        <PageBody>
+          <Spinner label="Loading live viewer…" />
+        </PageBody>
       </div>
     );
   }
 
   if (headerError) {
     return (
-      <div style={{ padding: "24px", color: "var(--color-red)" }}>
-        Error: {headerError}
+      <div className="flex min-h-full flex-col">
+        <PageHeader title="Live viewer" actions={backButton} />
+        <PageBody>
+          <ErrorState title="Could not load live viewer" error={headerError} />
+        </PageBody>
       </div>
     );
   }
 
-  const accountName = account?.name?.trim() || accountId;
+  const accountTitle = account ? liveAccountLabel(account) : "Live viewer";
   const accountBroker = account?.broker ?? "unknown";
   const isRealtimeConnected =
     positionsStream.isConnected && signalsStream.isConnected && executionsStream.isConnected;
 
   return (
-    <div style={{ padding: "20px 24px 26px" }}>
-      <section
-        style={{
-          borderRadius: "16px",
-          border: "1px solid rgba(56, 189, 248, 0.24)",
-          background:
-            "radial-gradient(circle at 16% 20%, rgba(56, 189, 248, 0.17), transparent 46%), linear-gradient(145deg, rgba(13, 18, 28, 0.98), rgba(19, 28, 44, 0.94))",
-          padding: "18px",
-          marginBottom: "14px",
-        }}
-      >
-        <div
-          style={{
-            display: "flex",
-            justifyContent: "space-between",
-            gap: "14px",
-            flexWrap: "wrap",
-            alignItems: "center",
-          }}
-        >
-          <div style={{ display: "flex", alignItems: "center", gap: "10px" }}>
-            <Link
-              to={"/live/" + encodeURIComponent(accountId)}
-              style={iconButtonStyle}
-              title="Back to account details"
-            >
-              <ArrowLeft size={15} />
-            </Link>
-            <div>
-              <h1 style={{ margin: 0, fontSize: "1.35rem", fontWeight: 700 }}>
-                {accountName}
-              </h1>
-              <p style={{ margin: "3px 0 0", color: "var(--color-text-muted)", fontSize: "0.84rem" }}>
-                {accountBroker.toUpperCase()} · Live Viewer · Realtime via WebSocket{" "}
-                {isRealtimeConnected ? "· connected" : "· fallback polling"}
-              </p>
-            </div>
-          </div>
-          <div style={{ display: "inline-flex", alignItems: "center", gap: "8px", color: "#7dd3fc" }}>
-            <Radio size={14} />
-            <span style={{ fontSize: "0.76rem", letterSpacing: "0.06em", textTransform: "uppercase" }}>
-              LIVE
-            </span>
-          </div>
-        </div>
-        <div
-          style={{
-            marginTop: "14px",
-            display: "grid",
-            gridTemplateColumns: "repeat(5, minmax(0, 1fr))",
-            gap: "8px",
-          }}
-        >
-          <HeaderStatCard label="Balance" value={formatUsd(headerStats.balance)} />
-          <HeaderStatCard
+    <div className="flex min-h-full flex-col">
+      <PageHeader
+        title={accountTitle}
+        description={`${accountBroker.toUpperCase()} · Live viewer · ${
+          isRealtimeConnected ? "realtime via WebSocket" : "fallback polling"
+        }`}
+        actions={
+          <>
+            <Badge tone={isRealtimeConnected ? "success" : "warning"}>
+              <Radio className="h-3 w-3" />
+              {isRealtimeConnected ? "Live" : "Polling"}
+            </Badge>
+            {backButton}
+          </>
+        }
+      />
+
+      <PageBody>
+        <div className="grid grid-cols-2 gap-3 md:grid-cols-3 xl:grid-cols-5">
+          <StatCard
+            label="Balance"
+            value={headerStats.balance}
+            format="currency"
+            color={NEUTRAL_TEXT}
+            title={headerStats.balance === null ? "account balance not loaded" : undefined}
+          />
+          <StatCard
             label="Equity"
-            value={formatUsd(headerStats.equity)}
-            title={
-              headerStats.equity === null
-                ? "an open position has an unknown unrealized P&L"
-                : undefined
-            }
+            value={headerStats.equity}
+            format="currency"
+            color={NEUTRAL_TEXT}
+            title={headerStats.equity === null ? "an open position has an unknown unrealized P&L" : undefined}
           />
-          <HeaderStatCard
+          <StatCard
             label="Daily P&L"
-            value={
-              headerStats.dailyPnl.value === null
-                ? formatMetricValue(headerStats.dailyPnl, (v) => formatSignedUsd(v))
-                : `${formatSignedUsd(headerStats.dailyPnl.value)} (${formatSignedPercent(headerStats.dailyPnlPct)})`
-            }
+            value={headerStats.dailyPnl.value}
+            format="currency"
+            subtitle={formatSignedPercent(headerStats.dailyPnlPct)}
             title={metricValueTooltip(headerStats.dailyPnl)}
-            tone={pnlTone(headerStats.dailyPnl.value)}
           />
-          <HeaderStatCard
+          <StatCard
             label="Total P&L"
-            value={formatMetricValue(headerStats.totalPnl, (v) => formatSignedUsd(v))}
+            value={headerStats.totalPnl.value}
+            format="currency"
             title={metricValueTooltip(headerStats.totalPnl)}
-            tone={pnlTone(headerStats.totalPnl.value)}
           />
-          <HeaderStatCard
-            label="Open Positions"
-            value={String(positions.length)}
-            subtitle={positionsFetching ? "Refreshing..." : "Live"}
+          <StatCard
+            label="Open positions"
+            value={positions.length}
+            format="number"
+            subtitle={positionsFetching ? "Refreshing…" : "Live"}
           />
         </div>
-      </section>
 
-      <section
-        style={{
-          display: "grid",
-          gridTemplateColumns: "minmax(0, 7fr) minmax(320px, 3fr)",
-          gap: "12px",
-          marginBottom: "12px",
-        }}
-      >
-        <div
-          style={{
-            border: "1px solid var(--color-border)",
-            borderRadius: "14px",
-            background: "linear-gradient(180deg, rgba(12, 16, 24, 0.96), rgba(11, 16, 26, 0.9))",
-            padding: "12px",
-          }}
-        >
-          <div
-            style={{
-              display: "flex",
-              justifyContent: "space-between",
-              alignItems: "center",
-              gap: "10px",
-              flexWrap: "wrap",
-              marginBottom: "10px",
-            }}
-          >
-            <h2 style={{ margin: 0, fontSize: "0.96rem", fontWeight: 600 }}>
-              Live Chart
-            </h2>
-            <div style={{ display: "inline-flex", alignItems: "center", gap: "8px" }}>
-              <span style={{ fontSize: "0.76rem", color: "var(--color-text-muted)" }}>Symbol</span>
-              <select
-                value={effectiveSymbol}
-                onChange={(event) => setSelectedSymbol(event.target.value)}
-                style={symbolSelectStyle}
-              >
-                {symbols.length === 0 ? (
-                  <option value="">No symbols</option>
-                ) : (
-                  symbols.map((symbol) => (
-                    <option key={symbol} value={symbol}>
-                      {symbol}
-                    </option>
-                  ))
-                )}
-              </select>
-            </div>
-          </div>
-          <LiveCandlestickChart
-            symbol={effectiveSymbol}
-            bars={chartBars}
-            signals={selectedSignals}
-            trades={selectedTrades}
+        <div className="grid gap-3 xl:grid-cols-[minmax(0,7fr)_minmax(320px,3fr)]">
+          <Card>
+            <CardHeader
+              title="Live chart"
+              actions={
+                <label className="flex items-center gap-2 text-xs text-muted-foreground">
+                  Symbol
+                  <Select
+                    className="w-32 font-mono"
+                    value={effectiveSymbol}
+                    onChange={(event) => setSelectedSymbol(event.target.value)}
+                  >
+                    {symbols.length === 0 ? (
+                      <option value="">No symbols</option>
+                    ) : (
+                      symbols.map((symbol) => (
+                        <option key={symbol} value={symbol}>
+                          {symbol}
+                        </option>
+                      ))
+                    )}
+                  </Select>
+                </label>
+              }
+            />
+            <CardBody>
+              <LiveCandlestickChart
+                symbol={effectiveSymbol}
+                bars={chartBars}
+                signals={selectedSignals}
+                markers={markers}
+              />
+              {quoteError ? (
+                <p className="pt-2 text-xs text-destructive">
+                  {describeError(quoteError, "No live quote bars available")}
+                </p>
+              ) : null}
+              {!quoteError && quoteFetching ? (
+                <p className="pt-2 text-xs text-muted-foreground">Refreshing chart…</p>
+              ) : null}
+            </CardBody>
+          </Card>
+
+          <Card>
+            <CardHeader title="Open positions" description={String(positions.length)} />
+            <CardBody>
+              {positions.length === 0 ? (
+                <EmptyState title="No open positions" />
+              ) : (
+                <LivePositionsList
+                  positions={positions}
+                  activeSymbol={effectiveSymbol}
+                  onSelect={setSelectedSymbol}
+                />
+              )}
+            </CardBody>
+          </Card>
+        </div>
+
+        <Card>
+          <CardHeader title="Signal log" description={`${signals.length} entries`} />
+          <CardBody>
+            {signals.length === 0 ? (
+              <EmptyState title="No signal entries" />
+            ) : (
+              <LiveSignalLogTable signals={signals} loading={signalsFetching} />
+            )}
+          </CardBody>
+        </Card>
+
+        <Card>
+          <CardHeader
+            title="Trade history"
+            description={effectiveSymbol ? `${selectedTrades.length} for ${effectiveSymbol}` : "no symbol"}
           />
-          {quoteError && (
-            <div style={{ marginTop: "8px", color: "#fca5a5", fontSize: "0.76rem" }}>
-              {describeError(quoteError, "No live quote bars available")}
-            </div>
-          )}
-          {!quoteError && quoteFetching && (
-            <div style={{ marginTop: "8px", color: "var(--color-text-muted)", fontSize: "0.76rem" }}>
-              Refreshing chart...
-            </div>
-          )}
-        </div>
-
-        <div
-          style={{
-            border: "1px solid var(--color-border)",
-            borderRadius: "14px",
-            background: "linear-gradient(180deg, rgba(16, 22, 34, 0.96), rgba(13, 18, 28, 0.92))",
-            padding: "12px",
-          }}
-        >
-          <h2 style={{ margin: "2px 0 10px", fontSize: "0.95rem", fontWeight: 600 }}>
-            Open Positions
-          </h2>
-          {positions.length === 0 ? (
-            <EmptyState label="No open positions" />
-          ) : (
-            <div style={{ display: "grid", gap: "8px", maxHeight: "520px", overflowY: "auto", paddingRight: "2px" }}>
-              {positions.map((position) => {
-                const pnlPct = positionPnlPercent(position);
-                return (
-                <button
-                  key={`${position.symbol}-${position.qty}`}
-                  type="button"
-                  onClick={() => setSelectedSymbol(position.symbol)}
-                  style={positionCardStyle(position, effectiveSymbol)}
-                >
-                  <div style={{ display: "flex", justifyContent: "space-between", alignItems: "center" }}>
-                    <strong style={{ fontSize: "0.9rem" }}>{position.symbol}</strong>
-                    <span style={sideBadgeStyle(position.qty ?? 0)}>
-                      {positionSideLabel(position.qty)}
-                    </span>
-                  </div>
-                  <div style={positionGridStyle}>
-                    <MiniMetric label="Size" value={formatQty(position.qty)} />
-                    <MiniMetric label="Entry" value={formatPrice(position.entry_price)} />
-                    <MiniMetric label="Current" value={formatPrice(position.current_price)} />
-                    <MiniMetric
-                      label="P&L"
-                      value={formatSignedUsd(position.unrealized_pnl)}
-                      tone={unrealizedPnlTone(position.unrealized_pnl)}
-                    />
-                    <MiniMetric
-                      label="P&L%"
-                      value={formatSignedPercent(pnlPct)}
-                      tone={unrealizedPnlTone(pnlPct)}
-                    />
-                  </div>
-                </button>
-                );
-              })}
-            </div>
-          )}
-        </div>
-      </section>
-
-      <section
-        style={{
-          display: "grid",
-          gridTemplateColumns: "minmax(0, 7fr) minmax(0, 3fr)",
-          gap: "12px",
-        }}
-      >
-        <div
-          style={{
-            border: "1px solid var(--color-border)",
-            borderRadius: "14px",
-            background: "var(--color-surface)",
-            padding: "12px",
-          }}
-        >
-          <h2 style={{ margin: "2px 0 10px", fontSize: "0.95rem", fontWeight: 600 }}>
-            Signal Log
-          </h2>
-          {signals.length === 0 ? (
-            <EmptyState label="No signal entries" />
-          ) : (
-            <SignalLogTable signals={signals} loading={signalsFetching} />
-          )}
-        </div>
-
-        <div
-          style={{
-            border: "1px solid var(--color-border)",
-            borderRadius: "14px",
-            background: "var(--color-surface)",
-            padding: "12px",
-          }}
-        >
-          <h2 style={{ margin: "2px 0 10px", fontSize: "0.95rem", fontWeight: 600 }}>
-            Trade History
-          </h2>
-          {fillsError && (
-            <div
-              role="alert"
-              style={{ color: "var(--color-red)", fontSize: "0.8rem", marginBottom: "8px" }}
-            >
-              Trade history refresh failed: {fillsError}
-            </div>
-          )}
-          {selectedTrades.length === 0 ? (
-            <EmptyState label="No completed trades" />
-          ) : (
-            <TradeTable trades={selectedTradeRows} />
-          )}
-        </div>
-      </section>
+          <CardBody>
+            {fillsError ? (
+              <div role="alert" className="pb-3">
+                <Notice tone="danger">Trade history refresh failed: {fillsError}</Notice>
+              </div>
+            ) : null}
+            {selectedTrades.length === 0 ? (
+              <EmptyState title="No completed trades" />
+            ) : (
+              <LiveTradesTable trades={selectedTradeRows} />
+            )}
+          </CardBody>
+        </Card>
+      </PageBody>
     </div>
   );
 }
-
-function LiveCandlestickChart({
-  symbol,
-  bars,
-  signals,
-  trades,
-}: Readonly<{
-  symbol: string;
-  bars: LiveQuoteBar[];
-  signals: LiveSignalLog[];
-  trades: ViewerTrade[];
-}>) {
-  const containerRef = useRef<HTMLDivElement>(null);
-  const chartRef = useRef<IChartApi | null>(null);
-  const candleSeriesRef = useRef<ISeriesApi<"Candlestick", Time> | null>(null);
-  const volumeSeriesRef = useRef<ISeriesApi<"Histogram", Time> | null>(null);
-  const markersRef = useRef<ISeriesMarkersPluginApi<Time> | null>(null);
-  const priceLinesRef = useRef<IPriceLine[]>([]);
-
-  const normalizedBars = useMemo(
-    () =>
-      bars
-        .slice(-DEFAULT_BARS_LIMIT)
-        .map((bar) => ({
-          time: toChartTime(bar.time),
-          open: asFinite(bar.open, 0),
-          high: asFinite(bar.high, 0),
-          low: asFinite(bar.low, 0),
-          close: asFinite(bar.close, 0),
-          volume: asFinite(bar.volume, 0),
-        }))
-        .filter((bar) => bar.time !== null)
-        .map((bar) => ({
-          time: bar.time as UTCTimestamp,
-          open: bar.open,
-          high: bar.high,
-          low: bar.low,
-          close: bar.close,
-          volume: bar.volume,
-        })),
-    [bars],
-  );
-
-  const markers = useMemo<TradeMarker[]>(
-    () => buildTradeMarkers(signals, trades),
-    [signals, trades],
-  );
-
-  useEffect(() => {
-    if (!containerRef.current) return;
-    const container = containerRef.current;
-    if (chartRef.current) {
-      chartRef.current.remove();
-      chartRef.current = null;
-    }
-
-    const chart = createChart(container, {
-      width: container.clientWidth || 960,
-      height: 470,
-      localization: { locale: resolveChartLocale() },
-      layout: {
-        background: { type: ColorType.Solid, color: "#0d1117" },
-        textColor: "#a8b3c6",
-      },
-      grid: {
-        vertLines: { color: "rgba(148, 163, 184, 0.08)" },
-        horzLines: { color: "rgba(148, 163, 184, 0.08)" },
-      },
-      crosshair: { mode: CrosshairMode.Normal },
-      rightPriceScale: { borderColor: "rgba(148, 163, 184, 0.25)" },
-      timeScale: {
-        borderColor: "rgba(148, 163, 184, 0.25)",
-        timeVisible: true,
-        secondsVisible: false,
-      },
-    });
-
-    const candleSeries = chart.addSeries(CandlestickSeries, {
-      upColor: "#22c55e",
-      downColor: "#ef4444",
-      wickUpColor: "#22c55e",
-      wickDownColor: "#ef4444",
-      borderVisible: false,
-      priceLineVisible: false,
-    });
-    const volumeSeries = chart.addSeries(HistogramSeries, {
-      priceFormat: { type: "volume" },
-      color: "rgba(56, 189, 248, 0.32)",
-      priceScaleId: "",
-      lastValueVisible: false,
-      priceLineVisible: false,
-    });
-    volumeSeries.priceScale().applyOptions({
-      scaleMargins: {
-        top: 0.8,
-        bottom: 0,
-      },
-    });
-
-    chartRef.current = chart;
-    candleSeriesRef.current = candleSeries;
-    volumeSeriesRef.current = volumeSeries;
-    markersRef.current = createSeriesMarkers(candleSeries, []);
-
-    const resizeObserver = new ResizeObserver(() => {
-      if (container.clientWidth > 0) {
-        chart.resize(container.clientWidth, 470);
-      }
-    });
-    resizeObserver.observe(container);
-
-    return () => {
-      resizeObserver.disconnect();
-      chart.remove();
-      chartRef.current = null;
-      candleSeriesRef.current = null;
-      volumeSeriesRef.current = null;
-      markersRef.current = null;
-      priceLinesRef.current = [];
-    };
-  }, []);
-
-  useEffect(() => {
-    const candle = candleSeriesRef.current;
-    const volume = volumeSeriesRef.current;
-    const chart = chartRef.current;
-    if (!candle || !volume || !chart) return;
-
-    candle.setData(
-      normalizedBars.map((bar) => ({
-        time: bar.time,
-        open: bar.open,
-        high: bar.high,
-        low: bar.low,
-        close: bar.close,
-      })),
-    );
-    volume.setData(
-      normalizedBars.map((bar) => ({
-        time: bar.time,
-        value: bar.volume,
-        color: bar.close >= bar.open ? "rgba(34, 197, 94, 0.35)" : "rgba(239, 68, 68, 0.35)",
-      })),
-    );
-    chart.timeScale().fitContent();
-  }, [normalizedBars, symbol]);
-
-  useEffect(() => {
-    const markerPrimitive = markersRef.current;
-    if (!markerPrimitive) return;
-    markerPrimitive.setMarkers(
-      markers.map((entry) => ({
-        id: entry.id,
-        time: entry.time,
-        position: entry.position,
-        color: entry.color,
-        shape: entry.shape,
-        text: entry.text,
-      })),
-    );
-  }, [markers]);
-
-  useEffect(() => {
-    const candle = candleSeriesRef.current;
-    if (!candle) return;
-    for (const line of priceLinesRef.current) {
-      candle.removePriceLine(line);
-    }
-    priceLinesRef.current = [];
-
-    const latestSignal = signals
-      .filter((entry) => entry.symbol.toUpperCase() === symbol.toUpperCase())
-      .slice(0, 10);
-    for (const signal of latestSignal) {
-      const metadata = signal.signal_metadata ?? {};
-      const slRaw = Number(metadata.stop_loss ?? metadata.sl_price ?? metadata.resolved_stop_loss);
-      const tpRaw = Number(metadata.take_profit ?? metadata.tp_price);
-      if (Number.isFinite(slRaw) && slRaw > 0) {
-        priceLinesRef.current.push(
-          candle.createPriceLine({
-            price: slRaw,
-            color: "#ef4444",
-            lineWidth: 1,
-            lineStyle: LineStyle.Dashed,
-            axisLabelVisible: true,
-            title: "SL",
-          }),
-        );
-      }
-      if (Number.isFinite(tpRaw) && tpRaw > 0) {
-        priceLinesRef.current.push(
-          candle.createPriceLine({
-            price: tpRaw,
-            color: "#22c55e",
-            lineWidth: 1,
-            lineStyle: LineStyle.Dashed,
-            axisLabelVisible: true,
-            title: "TP",
-          }),
-        );
-      }
-    }
-  }, [signals, symbol]);
-
-  return (
-    <div style={{ position: "relative" }}>
-      <div ref={containerRef} style={{ width: "100%", height: "470px" }} />
-      {!symbol ? (
-        <div
-          style={{
-            position: "absolute",
-            inset: 0,
-            display: "grid",
-            placeItems: "center",
-            color: "var(--color-text-muted)",
-            background: "linear-gradient(180deg, rgba(2, 6, 23, 0.48), rgba(2, 6, 23, 0.52))",
-            borderRadius: "10px",
-            pointerEvents: "none",
-          }}
-        >
-          Select a symbol to stream live bars.
-        </div>
-      ) : null}
-    </div>
-  );
-}
-
-/** Equity is balance + unrealized P&L; unknown stays unknown (G22). */
-function headerEquity(
-  balance: number | null,
-  unrealizedPnl: number | null,
-  positionCount: number,
-  positionsKnown: boolean,
-): number | null {
-  if (balance === null || !positionsKnown) return null;
-  if (positionCount === 0) return balance;
-  if (unrealizedPnl === null) return null;
-  return balance + unrealizedPnl;
-}
-
-/** Side badge text: an unstated size is unknown, not a direction (G22). */
-function positionSideLabel(qty: number | null): string {
-  if (qty === null) return "—";
-  return qty >= 0 ? "LONG" : "SHORT";
-}
-
-/** Sign tone for a PnL that may be unknown; unknown is neutral, never green. */
-function pnlTone(value: number | null): ViewerTone {
-  if (value == null) return "neutral";
-  return value >= 0 ? "positive" : "negative";
-}
-
-/** Shared tone color for viewer status chips. */
-function viewerToneColor(tone: ViewerTone | undefined): string {
-  if (tone === "positive") {
-    return "#86efac";
-  }
-  if (tone === "negative") {
-    return "#fecaca";
-  }
-  return "#dbeafe";
-}
-
-/** Renders an unknown metadata cell without `[object Object]`. */
-function SignalLogTable({
-  signals,
-  loading,
-}: Readonly<{ signals: LiveSignalLog[]; loading: boolean }>) {
-  return (
-    <div style={{ maxHeight: "350px", overflowY: "auto", border: "1px solid var(--color-border)", borderRadius: "10px" }}>
-      <table style={tableStyle}>
-        <thead>
-          <tr>
-            <th style={thStyle}>Time</th>
-            <th style={thStyle}>Source</th>
-            <th style={thStyle}>Signal</th>
-            <th style={thStyle}>Symbol</th>
-            <th style={thStyle}>Status</th>
-            <th style={thStyle}>Message</th>
-          </tr>
-        </thead>
-        <tbody>
-          {signals.slice(0, 200).map((signal) => (
-            <tr key={signal.signal_id}>
-              <td style={tdStyle}>{formatTableTime(signal.signal_timestamp)}</td>
-              <td style={tdStyle}>
-                {signal.source === "discord"
-                  ? "Discord"
-                  : signal.source === "broker_close"
-                    ? "Broker"
-                    : "Internal"}
-              </td>
-              <td style={tdStyle}>{String(signal.action || "").toUpperCase()}</td>
-              <td style={tdStyle}>{signal.symbol}</td>
-              <td style={tdStyle}>
-                <span style={statusBadgeStyle(signal.status)}>
-                  {signal.status}
-                  {signal.status === "Waiting" && signal.waiting_countdown_seconds != null
-                    ? ` (${formatCountdown(signal.waiting_countdown_seconds)})`
-                    : ""}
-                </span>
-              </td>
-              <td style={tdStyleMessage}>
-                {signal.raw_message ||
-                  stringifyUnknownValue(
-                    signal.signal_metadata?.discord_content ?? signal.signal_metadata?.source,
-                  ) || "—"}
-              </td>
-            </tr>
-          ))}
-        </tbody>
-      </table>
-      {loading ? (
-        <div style={{ padding: "8px 10px", color: "var(--color-text-muted)", fontSize: "0.74rem" }}>
-          Refreshing signal log...
-        </div>
-      ) : null}
-    </div>
-  );
-}
-
-const HeaderStatCard = memo(function HeaderStatCard({
-  label,
-  value,
-  subtitle,
-  tone = "neutral",
-  title,
-}: {
-  label: string;
-  value: string;
-  subtitle?: string;
-  tone?: ViewerTone;
-  title?: string;
-}) {
-  const toneColor = viewerToneColor(tone);
-  return (
-    <div
-      style={{
-        border: "1px solid rgba(148, 163, 184, 0.2)",
-        borderRadius: "10px",
-        background: "rgba(8, 14, 24, 0.54)",
-        padding: "9px 10px",
-      }}
-    >
-      <div style={{ fontSize: "0.68rem", color: "var(--color-text-muted)", textTransform: "uppercase", letterSpacing: "0.05em" }}>
-        {label}
-      </div>
-      <div style={{ marginTop: "5px", fontWeight: 700, fontSize: "0.96rem", color: toneColor }} title={title}>
-        {value}
-      </div>
-      {subtitle ? (
-        <div style={{ marginTop: "2px", fontSize: "0.7rem", color: "var(--color-text-muted)" }}>
-          {subtitle}
-        </div>
-      ) : null}
-    </div>
-  );
-});
-
-const MiniMetric = memo(function MiniMetric({
-  label,
-  value,
-  tone = "neutral",
-}: {
-  label: string;
-  value: string;
-  tone?: ViewerTone;
-}) {
-  return (
-    <div style={{ display: "grid", gap: "3px" }}>
-      <span style={{ fontSize: "0.67rem", color: "var(--color-text-muted)", textTransform: "uppercase", letterSpacing: "0.05em" }}>
-        {label}
-      </span>
-      <span
-        style={{
-          fontSize: "0.82rem",
-          color: viewerToneColor(tone),
-          fontWeight: 600,
-        }}
-      >
-        {value}
-      </span>
-    </div>
-  );
-});
-
-const EmptyState = memo(function EmptyState({ label }: { label: string }) {
-  return (
-    <div
-      style={{
-        minHeight: "110px",
-        border: "1px dashed var(--color-border)",
-        borderRadius: "10px",
-        display: "grid",
-        placeItems: "center",
-        color: "var(--color-text-muted)",
-        fontSize: "0.83rem",
-      }}
-    >
-      {label}
-    </div>
-  );
-});
 
 function sortLiveTrades(rows: LiveTradeSlippage[]): LiveTradeSlippage[] {
   return [...rows].sort((left, right) => right.execution_time - left.execution_time);
@@ -1133,145 +625,22 @@ function uniqueSymbols(
   return [...values].sort((a, b) => a.localeCompare(b));
 }
 
-function positionCardStyle(position: LivePosition, selectedSymbol: string): React.CSSProperties {
-  const active = position.symbol.toUpperCase() === selectedSymbol.toUpperCase();
-  return {
-    width: "100%",
-    border: active ? "1px solid rgba(56, 189, 248, 0.55)" : "1px solid rgba(148, 163, 184, 0.24)",
-    borderRadius: "10px",
-    background: active ? "rgba(56, 189, 248, 0.12)" : "rgba(2, 6, 23, 0.38)",
-    color: "var(--color-text)",
-    padding: "8px 10px",
-    cursor: "pointer",
-    textAlign: "left",
-    display: "grid",
-    gap: "7px",
-  };
+/** Equity is balance + unrealized P&L; unknown stays unknown (G22). */
+function headerEquity(
+  balance: number | null,
+  unrealizedPnl: number | null,
+  positionCount: number,
+  positionsKnown: boolean,
+): number | null {
+  if (balance === null || !positionsKnown) return null;
+  if (positionCount === 0) return balance;
+  if (unrealizedPnl === null) return null;
+  return balance + unrealizedPnl;
 }
 
-const positionGridStyle: React.CSSProperties = {
-  display: "grid",
-  gridTemplateColumns: "repeat(2, minmax(0, 1fr))",
-  gap: "7px 10px",
-};
-
-function sideBadgeStyle(qty: number): React.CSSProperties {
-  const positive = qty >= 0;
-  return {
-    borderRadius: "999px",
-    padding: "2px 8px",
-    border: positive
-      ? "1px solid rgba(34, 197, 94, 0.45)"
-      : "1px solid rgba(248, 113, 113, 0.45)",
-    background: positive ? "rgba(34, 197, 94, 0.15)" : "rgba(248, 113, 113, 0.14)",
-    color: positive ? "#86efac" : "#fecaca",
-    fontSize: "0.7rem",
-    letterSpacing: "0.04em",
-    fontWeight: 700,
-  };
-}
-
-const iconButtonStyle: React.CSSProperties = {
-  border: "1px solid rgba(56, 189, 248, 0.3)",
-  background: "rgba(56, 189, 248, 0.12)",
-  color: "#bfdbfe",
-  width: "34px",
-  height: "34px",
-  borderRadius: "10px",
-  cursor: "pointer",
-};
-
-const symbolSelectStyle: React.CSSProperties = {
-  borderRadius: "8px",
-  border: "1px solid var(--color-border)",
-  background: "rgba(2, 6, 23, 0.5)",
-  color: "var(--color-text)",
-  fontSize: "0.84rem",
-  padding: "6px 9px",
-};
-
-const tableStyle: React.CSSProperties = {
-  width: "100%",
-  borderCollapse: "collapse",
-  fontSize: "0.75rem",
-  fontVariantNumeric: "tabular-nums",
-};
-
-const thStyle: React.CSSProperties = {
-  position: "sticky",
-  top: 0,
-  textAlign: "left",
-  background: "var(--color-surface2)",
-  color: "var(--color-text-muted)",
-  borderBottom: "1px solid var(--color-border)",
-  fontWeight: 600,
-  padding: "7px 8px",
-  zIndex: 1,
-};
-
-const tdStyle: React.CSSProperties = {
-  padding: "7px 8px",
-  borderBottom: "1px solid rgba(148, 163, 184, 0.12)",
-  whiteSpace: "nowrap",
-  verticalAlign: "top",
-};
-
-const tdStyleMessage: React.CSSProperties = {
-  ...tdStyle,
-  whiteSpace: "normal",
-  maxWidth: "480px",
-  color: "#cbd5e1",
-  lineHeight: 1.35,
-};
-
-function statusBadgeStyle(status: string): React.CSSProperties {
-  const normalized = status.toLowerCase();
-  if (normalized === "filled" || normalized === "executed") {
-    return {
-      borderRadius: "999px",
-      padding: "2px 7px",
-      border: "1px solid rgba(34, 197, 94, 0.45)",
-      background: "rgba(34, 197, 94, 0.13)",
-      color: "#86efac",
-      fontSize: "0.68rem",
-      fontWeight: 700,
-    };
-  }
-  if (normalized === "failed") {
-    return {
-      borderRadius: "999px",
-      padding: "2px 7px",
-      border: "1px solid rgba(248, 113, 113, 0.45)",
-      background: "rgba(248, 113, 113, 0.13)",
-      color: "#fecaca",
-      fontSize: "0.68rem",
-      fontWeight: 700,
-    };
-  }
-  if (normalized === "waiting") {
-    return {
-      borderRadius: "999px",
-      padding: "2px 7px",
-      border: "1px solid rgba(234, 179, 8, 0.45)",
-      background: "rgba(234, 179, 8, 0.13)",
-      color: "#fde68a",
-      fontSize: "0.68rem",
-      fontWeight: 700,
-    };
-  }
-  return {
-    borderRadius: "999px",
-    padding: "2px 7px",
-    border: "1px solid rgba(148, 163, 184, 0.45)",
-    background: "rgba(148, 163, 184, 0.13)",
-    color: "#cbd5e1",
-    fontSize: "0.68rem",
-    fontWeight: 700,
-  };
-}
-
-function toChartTime(value: number): UTCTimestamp | null {
-  return toChartTimeUnix(value) as UTCTimestamp | null;
+/** Anything that is not a finite number is an unstated unrealized P&L (G22). */
+function unrealizedPnlIsUnknown(value: unknown): boolean {
+  return typeof value !== "number" || !Number.isFinite(value);
 }
 
 function asFinite(value: unknown, fallback: number): number {
@@ -1281,43 +650,4 @@ function asFinite(value: unknown, fallback: number): number {
     if (Number.isFinite(numeric)) return numeric;
   }
   return fallback;
-}
-
-function formatPrice(value: number | null): string {
-  if (value === null || !Number.isFinite(value)) return "—";
-  return value.toLocaleString("en-US", {
-    minimumFractionDigits: 2,
-    maximumFractionDigits: 5,
-  });
-}
-
-function formatQty(value: number | null): string {
-  if (value === null || !Number.isFinite(value)) return "—";
-  return value.toLocaleString("en-US", {
-    minimumFractionDigits: 2,
-    maximumFractionDigits: 4,
-  });
-}
-
-function formatTableTime(value: string): string {
-  const parsed = Date.parse(value);
-  if (!Number.isFinite(parsed)) return "—";
-  return new Date(parsed).toISOString().slice(0, 19).replace("T", " ");
-}
-
-/** Anything that is not a finite number is an unstated unrealized P&L (G22). */
-function unrealizedPnlIsUnknown(value: unknown): boolean {
-  return typeof value !== "number" || !Number.isFinite(value);
-}
-
-function unrealizedPnlTone(value: number | null): ViewerTone {
-  if (value === null) return "neutral";
-  return value >= 0 ? "positive" : "negative";
-}
-
-function formatCountdown(totalSeconds: number): string {
-  const seconds = Math.max(0, Math.floor(totalSeconds));
-  const mins = Math.floor(seconds / 60);
-  const secs = seconds % 60;
-  return `${String(mins).padStart(2, "0")}:${String(secs).padStart(2, "0")}`;
 }
