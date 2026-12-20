@@ -65,6 +65,15 @@ const LiveDetailPage = lazy(() =>
 const LiveViewerPage = lazy(() =>
   import("./pages/LiveViewer").then((mod) => ({ default: mod.LiveViewerPage })),
 );
+const NewBacktestPage = lazy(() =>
+  import("./pages/NewBacktestPage").then((mod) => ({ default: mod.NewBacktestPage })),
+);
+const NewOptimizationPage = lazy(() =>
+  import("./pages/NewOptimizationPage").then((mod) => ({ default: mod.NewOptimizationPage })),
+);
+const NewDeploymentPage = lazy(() =>
+  import("./pages/NewDeploymentPage").then((mod) => ({ default: mod.NewDeploymentPage })),
+);
 const TaskHubPage = lazy(() =>
   import("./pages/TaskHub").then((mod) => ({ default: mod.TaskHubPage })),
 );
@@ -82,14 +91,17 @@ export default function App() {
               <Route path="/" element={<Navigate to="/strategies" replace />} />
               <Route path="/data" element={<DataManagementPage />} />
               <Route path="/backtests" element={<BacktestsPage />} />
+              <Route path="/backtests/new" element={<NewBacktestPage />} />
               <Route path="/backtests/compare" element={<ComparePage />} />
               <Route path="/backtests/:id" element={<BacktestDetailPage />} />
               <Route path="/backtests/:id/trade/:nr" element={<TradeChartPage />} />
               <Route path="/matrix-grid" element={<MatrixGridPage />} />
               <Route path="/optimizations" element={<OptimizationsPage />} />
+              <Route path="/optimizations/new" element={<NewOptimizationPage />} />
               <Route path="/optimizations/:id" element={<OptimizationResultsPage />} />
               <Route path="/live" element={<LiveHubPage />} />
               <Route path="/services" element={<ServicesPage />} />
+              <Route path="/live/new" element={<NewDeploymentPage />} />
               <Route path="/live/:accountId" element={<LiveDetailPage />} />
               <Route path="/live/:accountId/viewer" element={<LiveViewerPage />} />
               <Route path="/strategies" element={<StrategiesPage />} />
