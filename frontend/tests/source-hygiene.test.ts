@@ -27,8 +27,9 @@ test("live deployment controls sit above the card overlay link and offer resume"
 });
 
 test("live hub surfaces a broker-reconciliation entry halt", async () => {
+  // The halt badge moved with the deployments table (features/live/); only the path changed.
   const types = stripComments(await read("../src/api/types.ts"));
-  const liveHub = await read("../src/pages/LiveHub.tsx");
+  const liveHub = await read("../src/features/live/DeploymentsTable.tsx");
 
   for (const field of [
     "entries_halted",

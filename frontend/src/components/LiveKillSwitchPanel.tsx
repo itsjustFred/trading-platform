@@ -266,42 +266,33 @@ export function LiveKillSwitchPanel({
     : "";
 
   return (
-    <div
-      style={{
-        border: "1px solid rgba(248, 113, 113, 0.28)",
-        borderRadius: "12px",
-        padding: "14px 16px",
-        marginBottom: "18px",
-        background: "rgba(127, 29, 29, 0.08)",
-        display: "grid",
-        gap: "10px",
-      }}
-    >
-      <div style={{ display: "flex", alignItems: "center", justifyContent: "space-between", gap: "10px", flexWrap: "wrap" }}>
-        <div style={{ display: "flex", alignItems: "center", gap: "8px" }}>
-          <OctagonX size={16} color="#fca5a5" />
-          <strong style={{ fontSize: "0.9rem" }}>Kill Switch</strong>
+    <div className="mb-4 grid gap-2.5 rounded-md border border-destructive/30 bg-destructive/5 px-4 py-3.5">
+      <div className="flex flex-wrap items-center justify-between gap-2.5">
+        <div className="flex items-center gap-2">
+          <OctagonX className="h-4 w-4 text-destructive" aria-hidden="true" />
+          <strong className="text-sm">Kill Switch</strong>
           {state && !state.readable && (
-            <span style={unreadableChipStyle} title={state.unreadable_reason ?? undefined}>
+            <span className={CHIP_WARNING} title={state.unreadable_reason ?? undefined}>
               STATE UNREADABLE - FAIL CLOSED
             </span>
           )}
           {state?.readable && state.global_halted && (
-            <span style={haltedChipStyle}>GLOBAL HALT IN FORCE</span>
+            <span className={CHIP_DANGER}>GLOBAL HALT IN FORCE</span>
           )}
           {state && stale && (
-            <span style={staleChipStyle} title="A refresh failed; this is the last state the server confirmed.">
+            <span
+              className={CHIP_CAUTION}
+              title="A refresh failed; this is the last state the server confirmed."
+            >
               STATE STALE{staleSince ? ` - last read ${formatReadTime(staleSince)}` : ""}
             </span>
           )}
         </div>
-        {loadError && (
-          <span style={{ color: "var(--color-red)", fontSize: "0.78rem" }}>{loadError}</span>
-        )}
+        {loadError && <span className="text-xs text-destructive">{loadError}</span>}
       </div>
 
       {state && !state.readable && (
-        <div style={{ color: "#fecaca", fontSize: "0.8rem" }}>
+        <div className="text-xs text-destructive">
           The halt state could not be read
           {state.unreadable_reason ? `: ${state.unreadable_reason}` : ""}. The daemon
           treats this as halted and refuses new entries. Halt controls stay
@@ -311,9 +302,7 @@ export function LiveKillSwitchPanel({
       )}
 
       {!state && !loadError && (
-        <div style={{ color: "var(--color-text-muted)", fontSize: "0.8rem" }}>
-          Loading kill-switch state…
-        </div>
+        <div className="text-xs text-muted-foreground">Loading kill-switch state…</div>
       )}
 
       {state &&
@@ -325,38 +314,29 @@ export function LiveKillSwitchPanel({
           const haltModes = haltModesForScope(ownMode);
           const showResume = ownMode !== null && state.readable;
           const controlsDisabled = busy;
+          const statusTone = ownMode
+            ? "text-destructive"
+            : coveredByGlobal
+              ? "text-warning"
+              : "text-muted-foreground";
           return (
             <div
               key={scope}
               data-kill-switch-scope={scope}
-              style={{
-                display: "flex",
-                alignItems: "center",
-                justifyContent: "space-between",
-                gap: "10px",
-                flexWrap: "wrap",
-                borderTop: "1px solid rgba(148, 163, 184, 0.16)",
-                paddingTop: "8px",
-              }}
+              className="flex flex-wrap items-center justify-between gap-2.5 border-t border-border/60 pt-2"
             >
-              <div style={{ minWidth: "220px", fontSize: "0.84rem" }}>
-                <div style={{ fontWeight: 600 }}>{label}</div>
-                <div
-                  style={{
-                    fontSize: "0.74rem",
-                    color: ownMode ? "#fecaca" : coveredByGlobal ? "#fde68a" : "var(--color-text-muted)",
-                    marginTop: "2px",
-                  }}
-                >
+              <div className="min-w-[220px] text-sm">
+                <div className="font-semibold">{label}</div>
+                <div className={`mt-0.5 text-xs ${statusTone}`}>
                   {rowStatusText(state, ownMode, coveredByGlobal, detail, stale)}
                 </div>
               </div>
-              <div style={{ display: "flex", gap: "6px", alignItems: "center" }}>
+              <div className="flex items-center gap-1.5">
                 {showResume && (
                   <button
                     type="button"
                     onClick={() => requestResume(scope)}
-                    style={resumeBtnStyle}
+                    className={BTN_RESUME}
                     disabled={controlsDisabled || stale}
                     title="Lift the halt on this scope. Re-enables trading; requires confirmation. Disabled while the state is stale."
                   >
@@ -371,7 +351,7 @@ export function LiveKillSwitchPanel({
                       key={mode}
                       type="button"
                       onClick={() => requestHalt(scope, mode)}
-                      style={mode === "flatten" ? flattenBtnStyle : haltBtnStyle}
+                      className={mode === "flatten" ? BTN_FLATTEN : BTN_HALT}
                       disabled={controlsDisabled}
                       title={
                         ownMode
@@ -400,30 +380,30 @@ export function LiveKillSwitchPanel({
         width="520px"
       >
         {pending && (
-          <div style={{ display: "grid", gap: "12px" }}>
-            <p style={{ margin: 0, fontSize: "0.86rem", color: "var(--color-text)" }}>
+          <div className="grid gap-3">
+            <p className="m-0 text-sm text-foreground">
               {pendingDescription(pending, pendingLabel)}
             </p>
             {pending.kind === "halt" && (
-              <label style={dialogFieldLabelStyle}>
+              <label className="grid gap-1.5 text-xs text-muted-foreground">
                 Reason (optional){" "}
                 <input
                   type="text"
                   value={reason}
                   onChange={(event) => setReason(event.target.value)}
-                  style={dialogInputStyle}
+                  className={DIALOG_INPUT}
                   placeholder="e.g. incident 42, broker discrepancy"
                 />
               </label>
             )}
-            <div style={{ display: "flex", justifyContent: "flex-end", gap: "8px" }}>
+            <div className="flex justify-end gap-2">
               <button
                 type="button"
                 onClick={() => {
                   setPending(null);
                   setReason("");
                 }}
-                style={dialogSecondaryBtnStyle}
+                className={BTN_DIALOG_SECONDARY}
                 disabled={busy}
               >
                 Cancel
@@ -431,10 +411,10 @@ export function LiveKillSwitchPanel({
               <button
                 type="button"
                 onClick={confirmPending}
-                style={
+                className={
                   pending.kind === "halt" && pending.mode === "flatten"
-                    ? flattenConfirmBtnStyle
-                    : dialogDangerBtnStyle
+                    ? BTN_DIALOG_FLATTEN
+                    : BTN_DIALOG_DANGER
                 }
                 disabled={busy}
               >
@@ -487,102 +467,23 @@ function pendingDescription(
   );
 }
 
-const unreadableChipStyle: React.CSSProperties = {
-  fontSize: "0.68rem",
-  borderRadius: "999px",
-  padding: "3px 8px",
-  border: "1px solid rgba(251, 146, 60, 0.5)",
-  background: "rgba(251, 146, 60, 0.16)",
-  color: "#fdba74",
-  letterSpacing: "0.04em",
-};
+const CHIP_BASE =
+  "rounded-full border px-2 py-0.5 text-[11px] tracking-wider whitespace-nowrap";
+const CHIP_WARNING = `${CHIP_BASE} border-warning/50 bg-warning/15 text-warning`;
+const CHIP_DANGER = `${CHIP_BASE} border-destructive/50 bg-destructive/15 text-destructive`;
+const CHIP_CAUTION = `${CHIP_BASE} border-warning/50 bg-warning/15 text-warning`;
 
-const haltedChipStyle: React.CSSProperties = {
-  fontSize: "0.68rem",
-  borderRadius: "999px",
-  padding: "3px 8px",
-  border: "1px solid rgba(248, 113, 113, 0.5)",
-  background: "rgba(248, 113, 113, 0.18)",
-  color: "#fecaca",
-  letterSpacing: "0.04em",
-};
+const BTN_BASE =
+  "rounded-md border px-2.5 py-1 text-xs cursor-pointer disabled:cursor-not-allowed disabled:opacity-50";
+const BTN_HALT = `${BTN_BASE} border-destructive/35 bg-destructive/10 text-destructive`;
+const BTN_FLATTEN = `${BTN_BASE} border-destructive/60 bg-destructive/20 font-semibold text-destructive`;
+const BTN_RESUME = `${BTN_BASE} border-warning/45 bg-warning/15 text-warning`;
 
-const staleChipStyle: React.CSSProperties = {
-  fontSize: "0.68rem",
-  borderRadius: "999px",
-  padding: "3px 8px",
-  border: "1px solid rgba(234, 179, 8, 0.5)",
-  background: "rgba(234, 179, 8, 0.16)",
-  color: "#fde68a",
-  letterSpacing: "0.04em",
-};
-
-const haltBtnStyle: React.CSSProperties = {
-  border: "1px solid rgba(248, 113, 113, 0.35)",
-  background: "rgba(248, 113, 113, 0.1)",
-  color: "#fecaca",
-  borderRadius: "8px",
-  padding: "5px 10px",
-  fontSize: "0.76rem",
-  cursor: "pointer",
-};
-
-const flattenBtnStyle: React.CSSProperties = {
-  ...haltBtnStyle,
-  border: "1px solid rgba(248, 113, 113, 0.6)",
-  background: "rgba(248, 113, 113, 0.2)",
-  fontWeight: 600,
-};
-
-const resumeBtnStyle: React.CSSProperties = {
-  border: "1px solid rgba(234, 179, 8, 0.45)",
-  background: "rgba(234, 179, 8, 0.14)",
-  color: "#fde68a",
-  borderRadius: "8px",
-  padding: "5px 10px",
-  fontSize: "0.76rem",
-  cursor: "pointer",
-};
-
-const dialogFieldLabelStyle: React.CSSProperties = {
-  display: "grid",
-  gap: "6px",
-  fontSize: "0.82rem",
-  color: "var(--color-text-muted)",
-};
-
-const dialogInputStyle: React.CSSProperties = {
-  width: "100%",
-  borderRadius: "10px",
-  border: "1px solid var(--color-border)",
-  background: "rgba(2, 6, 23, 0.42)",
-  color: "var(--color-text)",
-  padding: "10px 12px",
-  fontSize: "0.87rem",
-  outline: "none",
-};
-
-const dialogSecondaryBtnStyle: React.CSSProperties = {
-  border: "1px solid var(--color-border)",
-  background: "rgba(148, 163, 184, 0.08)",
-  color: "var(--color-text)",
-  borderRadius: "10px",
-  padding: "8px 12px",
-  cursor: "pointer",
-};
-
-const dialogDangerBtnStyle: React.CSSProperties = {
-  border: "1px solid rgba(248, 113, 113, 0.55)",
-  background: "rgba(248, 113, 113, 0.18)",
-  color: "#fecaca",
-  borderRadius: "10px",
-  padding: "8px 12px",
-  cursor: "pointer",
-  fontWeight: 600,
-};
-
-const flattenConfirmBtnStyle: React.CSSProperties = {
-  ...dialogDangerBtnStyle,
-  border: "1px solid rgba(220, 38, 38, 0.7)",
-  background: "rgba(220, 38, 38, 0.28)",
-};
+const DIALOG_INPUT =
+  "w-full rounded-md border border-border bg-input/60 px-3 py-2 text-sm text-foreground placeholder:text-muted-foreground/70 focus:border-primary focus:outline-none";
+const BTN_DIALOG_SECONDARY =
+  "rounded-md border border-border bg-muted/40 px-3 py-2 text-sm text-foreground cursor-pointer disabled:cursor-not-allowed disabled:opacity-50";
+const BTN_DIALOG_DANGER =
+  "rounded-md border border-destructive/55 bg-destructive/20 px-3 py-2 text-sm font-semibold text-destructive cursor-pointer disabled:cursor-not-allowed disabled:opacity-50";
+const BTN_DIALOG_FLATTEN =
+  "rounded-md border border-destructive/70 bg-destructive/30 px-3 py-2 text-sm font-semibold text-destructive cursor-pointer disabled:cursor-not-allowed disabled:opacity-50";
