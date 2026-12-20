@@ -724,6 +724,14 @@ export interface LiveDeploymentConfig {
   entries_halted?: boolean;
   entries_halted_at?: string | null;
   entries_halted_by?: string | null;
+  /**
+   * Unresolved broker order id conflicts for this deployment (#126). `null` when
+   * the response did not read the conflict ledger, `[]` when it read none.
+   */
+  broker_order_conflicts?: Record<string, unknown>[] | null;
+  broker_order_conflicts_truncated?: boolean;
+  /** Not ACTIVE and carrying a broker order id conflict: the pause is not the operator's. */
+  halted_for_broker_order_conflict?: boolean;
   signal_source_type?: LiveSignalSource;
   signal_source_id?: string | null;
   symbol_filter?: string[];
