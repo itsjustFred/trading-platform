@@ -100,6 +100,54 @@ runs: [{{{_RUN_OK}}}]
         mt5_parity.load_parity(path)
 
 
+def test_load_parity_risk_per_trade_pct_reaches_job_spec(tmp_path: Path) -> None:
+    body = """
+version: 1
+ea: DemoEA.mq5
+reason: test parity run
+risk_per_trade_pct: 0.01
+runs:
+  - {symbol: EURUSD, tf: H1, from: "2024-01-02", to: "2024-01-31"}
+"""
+    config = mt5_parity.load_parity(_write_parity(tmp_path, body=body))
+    assert config.risk_per_trade_pct == pytest.approx(0.01)
+    out = tmp_path / "specs"
+    mt5_parity.write_platform_specs(
+        config, manifest_sha="x", source="dukascopy", out_dir=out
+    )
+    spec = yaml.safe_load((out / "run_000.yaml").read_text(encoding="utf-8"))
+    assert spec["risk_per_trade_pct"] == pytest.approx(0.01)
+
+
+def test_write_platform_specs_omits_risk_per_trade_pct_when_unset(
+    tmp_path: Path,
+) -> None:
+    config = mt5_parity.load_parity(_write_parity(tmp_path))
+    assert config.risk_per_trade_pct is None
+    out = tmp_path / "specs"
+    mt5_parity.write_platform_specs(
+        config, manifest_sha="x", source="dukascopy", out_dir=out
+    )
+    spec = yaml.safe_load((out / "run_000.yaml").read_text(encoding="utf-8"))
+    assert "risk_per_trade_pct" not in spec
+
+
+@pytest.mark.parametrize("value", ["0", "-0.5", "1.5", "true", "'x'", "1e999"])
+def test_load_parity_rejects_bad_risk_per_trade_pct(
+    tmp_path: Path, value: str
+) -> None:
+    body = f"""
+version: 1
+ea: DemoEA.mq5
+reason: x
+risk_per_trade_pct: {value}
+runs: [{{{_RUN_OK}}}]
+"""
+    path = _write_parity(tmp_path, body=body)
+    with pytest.raises(mt5_parity.ParityError, match="risk_per_trade_pct"):
+        mt5_parity.load_parity(path)
+
+
 def _bad_body(*, head: str = "", run: str) -> str:
     return f"ea: DemoEA.mq5\n{head}reason: x\nruns: [{{{run}}}]\n"
 

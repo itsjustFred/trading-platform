@@ -477,6 +477,18 @@ def wavetrend_vumanchu(
     return wt1.rename("wt1"), wt2.rename("wt2")
 
 
+def donchian_channel(
+    high: pd.Series, low: pd.Series, period: int
+) -> tuple[pd.Series, pd.Series]:
+    """``(upper, lower)`` Donchian channel over the ``period`` bars BEFORE
+    each bar — the MT5 ``DonchianBreakoutATR`` loop bounds (highest high /
+    lowest low of the ``breakout`` bars preceding the signal bar), ported
+    verbatim from ``strategies/donchian_breakout_atr``."""
+    upper = high.shift(1).rolling(period, min_periods=period).max()
+    lower = low.shift(1).rolling(period, min_periods=period).min()
+    return upper.rename("channel_hi"), lower.rename("channel_lo")
+
+
 # ── Registry of presets ────────────────────────────────────────────────
 
 PRESETS: dict[str, Callable] = {
@@ -500,4 +512,5 @@ PRESETS: dict[str, Callable] = {
     "supertrend_pine_dema": supertrend_pine_dema,
     "superosc_luxalgo": superosc_luxalgo,
     "wavetrend_vumanchu": wavetrend_vumanchu,
+    "donchian_channel": donchian_channel,
 }
