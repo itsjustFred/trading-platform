@@ -400,8 +400,9 @@ def test_an_unknown_replace_purpose_is_refused(monkeypatch) -> None:
             client, _SYMBOL, (_HELD, "sell"), [], purpose="reprice"
         )
 
+    replace = _replace()
     with pytest.raises(ValueError, match="unknown protective-stop replace purpose"):
-        asyncio.run(_replace())
+        asyncio.run(replace)
 
 
 def test_an_unreadable_stop_quantity_skips_the_resize_with_a_warning(
