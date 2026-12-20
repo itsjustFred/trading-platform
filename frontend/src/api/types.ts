@@ -1066,6 +1066,7 @@ export interface BacktestListItem {
 export interface BacktestMetadataItem {
   id: string;
   strategy_name: string;
+  strategy_slug?: string;
   symbols: string[];
   timeframe: string;
   total_return: number | null;

@@ -1,725 +1,272 @@
-import { useEffect, useMemo, useState } from "react";
-import { Link, useNavigate, useParams } from "react-router-dom";
-import ReactMarkdown from "react-markdown";
-import { ArrowLeft, PencilLine, Plus, ScrollText } from "lucide-react";
-import { getStrategyDetail, renameStrategy } from "../api/client";
-import type { StrategyDetail } from "../api/types";
-import { describeError } from "../lib/errorMessage";
-import { psrTone } from "../lib/statFormat";
+import { useMemo, useState } from "react";
+import { useParams, useSearchParams } from "react-router-dom";
+import { ArrowLeft, ExternalLink, PencilLine, Plus } from "lucide-react";
+
+import { useQueryClient } from "@tanstack/react-query";
+
+import { renameStrategy } from "../api/client";
+import { useBacktestsAll, useOptimizations, useStrategyDetail } from "../api/queries";
+import { StatCard } from "../components/StatCard";
 import { RenameModal } from "../components/RenameModal";
-import { ButtonLink } from "../ui";
+import { describeError } from "../lib/errorMessage";
+import {
+  buildStrategyBacktestRows,
+  filterOptimizationsForStrategy,
+  isMeasured,
+} from "../lib/strategyList";
+import { StrategyLabels } from "../features/strategies/StrategyLabels";
+import { StrategyBacktestsTable } from "../features/strategies/StrategyBacktestsTable";
+import { StrategyMatrix } from "../features/strategies/StrategyMatrix";
+import { StrategyOptimizationsList } from "../features/strategies/StrategyOptimizationsList";
+import { StrategyOverview } from "../features/strategies/StrategyOverview";
+import { StrategyPortfoliosList } from "../features/strategies/StrategyPortfoliosList";
+import {
+  Button,
+  ButtonLink,
+  Card,
+  CardBody,
+  ErrorState,
+  PageBody,
+  PageHeader,
+  Spinner,
+  Tabs,
+  buttonClass,
+  type TabItem,
+} from "../ui";
 
-interface MarkdownCodeProps {
-  inline?: boolean;
-  children?: React.ReactNode;
-}
+type DetailTab = "backtests" | "optimizations" | "portfolios" | "matrix";
 
-/** Shared react-markdown `code` renderer used by the notes/markdown panels. */
-// Only `className` is forwarded: react-markdown also passes the hast `node`,
-// which must never reach the DOM.
-function markdownCodeRenderer({
-  inline,
-  children,
-  className,
-}: MarkdownCodeProps & React.ComponentProps<"code">) {
-  return inline ? (
-    <code
-      style={{
-        background: "rgba(88,166,255,0.1)",
-        color: "#79c0ff",
-        borderRadius: "6px",
-        padding: "2px 6px",
-        fontSize: "0.8rem",
-      }}
-      className={className}
-    >
-      {children}
-    </code>
-  ) : (
-    <code
-      style={{
-        display: "block",
-        background: "#0d1117",
-        border: "1px solid var(--color-border)",
-        borderRadius: "10px",
-        padding: "12px",
-        overflowX: "auto",
-        color: "#c9d1d9",
-        fontSize: "0.82rem",
-      }}
-      className={className}
-    >
-      {children}
-    </code>
-  );
-}
-
-const compactMarkdownComponents = {
-  p: (props: React.ComponentProps<"p">) => (
-    <p
-      style={{
-        margin: "0 0 10px",
-        color: "var(--color-text-muted)",
-        lineHeight: 1.65,
-      }}
-      {...props}
-    />
-  ),
-  ul: (props: React.ComponentProps<"ul">) => (
-    <ul style={{ margin: "0 0 10px", paddingLeft: "18px" }} {...props} />
-  ),
-  li: (props: React.ComponentProps<"li">) => (
-    <li
-      style={{
-        color: "var(--color-text-muted)",
-        marginBottom: "4px",
-      }}
-      {...props}
-    />
-  ),
-  a: (props: React.ComponentProps<"a">) => (
-    <a target="_blank" rel="noreferrer" style={{ color: "#58a6ff" }} {...props} />
-  ),
-  code: markdownCodeRenderer,
-};
-
-const richMarkdownComponents = {
-  h1: (props: React.ComponentProps<"h1">) => (
-    <h2
-      style={{
-        fontSize: "1.35rem",
-        margin: "0 0 14px",
-        letterSpacing: "-0.02em",
-      }}
-      {...props}
-    />
-  ),
-  h2: (props: React.ComponentProps<"h2">) => (
-    <h3
-      style={{
-        fontSize: "1.05rem",
-        margin: "24px 0 10px",
-        color: "#c9d1d9",
-      }}
-      {...props}
-    />
-  ),
-  h3: (props: React.ComponentProps<"h3">) => (
-    <h4
-      style={{
-        fontSize: "0.92rem",
-        margin: "18px 0 8px",
-        color: "#c9d1d9",
-      }}
-      {...props}
-    />
-  ),
-  p: (props: React.ComponentProps<"p">) => (
-    <p
-      style={{
-        color: "var(--color-text-muted)",
-        lineHeight: 1.75,
-        margin: "0 0 14px",
-      }}
-      {...props}
-    />
-  ),
-  ul: (props: React.ComponentProps<"ul">) => (
-    <ul style={{ margin: "0 0 14px", paddingLeft: "18px" }} {...props} />
-  ),
-  ol: (props: React.ComponentProps<"ol">) => (
-    <ol style={{ margin: "0 0 14px", paddingLeft: "18px" }} {...props} />
-  ),
-  li: (props: React.ComponentProps<"li">) => (
-    <li
-      style={{
-        color: "var(--color-text-muted)",
-        lineHeight: 1.7,
-        marginBottom: "6px",
-      }}
-      {...props}
-    />
-  ),
-  a: (props: React.ComponentProps<"a">) => (
-    <a
-      target="_blank"
-      rel="noreferrer"
-      style={{ color: "#58a6ff" }}
-      {...props}
-    />
-  ),
-  code: markdownCodeRenderer,
-  pre: (props: React.ComponentProps<"pre">) => (
-    <pre style={{ margin: "0 0 14px", whiteSpace: "pre-wrap" }} {...props} />
-  ),
-  blockquote: (props: React.ComponentProps<"blockquote">) => (
-    <blockquote
-      style={{
-        margin: "0 0 14px",
-        padding: "12px 16px",
-        borderLeft: "3px solid #58a6ff",
-        background: "rgba(88,166,255,0.06)",
-        color: "#c9d1d9",
-      }}
-      {...props}
-    />
-  ),
-};
+const TAB_VALUES: readonly DetailTab[] = ["backtests", "optimizations", "portfolios", "matrix"];
 
 export function StrategyDetailPage() {
   const { name } = useParams<{ name: string }>();
-  const navigate = useNavigate();
-  const [detail, setDetail] = useState<StrategyDetail | null>(null);
-  const [loading, setLoading] = useState(true);
-  const [showRenameModal, setShowRenameModal] = useState(false);
-  const [renameError, setRenameError] = useState("");
+  const [searchParams, setSearchParams] = useSearchParams();
+  const [renameOpen, setRenameOpen] = useState(false);
   const [savingRename, setSavingRename] = useState(false);
+  const [renameError, setRenameError] = useState("");
+  const queryClient = useQueryClient();
 
-  useEffect(() => {
-    if (!name) return;
-    setLoading(true);
-    getStrategyDetail(name)
-      .then((data) => {
-        setDetail(data);
-        setRenameError("");
-      })
-      .catch(() => {
-        setDetail(null);
-      })
-      .finally(() => setLoading(false));
-  }, [name]);
+  const detailQuery = useStrategyDetail(name ?? "");
+  const detail = detailQuery.data;
 
-  const renderedMarkdown = useMemo(
-    () => (detail?.documentation_markdown || "").trim(),
-    [detail?.documentation_markdown],
+  // The embedded backtest summaries carry ids and descriptors; the measured
+  // metrics come from the unpaged metadata list joined by id. Missing metrics
+  // stay null and render as "—".
+  const metadataQuery = useBacktestsAll();
+  const optimizationsQuery = useOptimizations();
+
+  const rows = useMemo(
+    () => (detail ? buildStrategyBacktestRows(detail, metadataQuery.data) : []),
+    [detail, metadataQuery.data],
   );
-  const sourceUrl = useMemo(
-    () => (detail?.source_url || detail?.tags?.link || "").trim(),
-    [detail?.source_url, detail?.tags?.link],
+
+  const strategyOptimizations = useMemo(
+    () =>
+      detail
+        ? filterOptimizationsForStrategy(
+            optimizationsQuery.data ?? [],
+            rows.map((row) => row.id),
+          )
+        : [],
+    [detail, optimizationsQuery.data, rows],
   );
-  const renderedNotes = useMemo(
-    () => (detail?.notes || "").trim(),
-    [detail?.notes],
+
+  const measuredSharpe = rows.map((row) => row.sharpe).filter(isMeasured);
+  const measuredPsr = rows.map((row) => row.psr).filter(isMeasured);
+  const measuredPValues = rows.map((row) => row.pValue).filter(isMeasured);
+  const bestSharpe = measuredSharpe.length > 0 ? Math.max(...measuredSharpe) : null;
+  const bestPsr = measuredPsr.length > 0 ? Math.max(...measuredPsr) : null;
+  const lowestPValue = measuredPValues.length > 0 ? Math.min(...measuredPValues) : null;
+
+  const tabParam = searchParams.get("tab");
+  const tab: DetailTab = TAB_VALUES.includes(tabParam as DetailTab)
+    ? (tabParam as DetailTab)
+    : "backtests";
+
+  const setTab = (next: DetailTab) => {
+    setSearchParams(
+      (previous) => {
+        const params = new URLSearchParams(previous);
+        params.set("tab", next);
+        return params;
+      },
+      { replace: true },
+    );
+  };
+
+  const portfolioCount = detail?.portfolios.length ?? 0;
+
+  const tabItems = useMemo<TabItem<DetailTab>[]>(
+    () => [
+      { value: "backtests", label: "Backtests", count: rows.length },
+      {
+        value: "optimizations",
+        label: "Optimizations",
+        count: optimizationsQuery.data ? strategyOptimizations.length : undefined,
+      },
+      { value: "portfolios", label: "Portfolios", count: portfolioCount },
+      { value: "matrix", label: "Matrix" },
+    ],
+    [rows.length, optimizationsQuery.data, strategyOptimizations.length, portfolioCount],
   );
 
   const handleRename = async (nextName: string) => {
-    if (!detail?.slug) return;
+    if (!detail) return;
     setSavingRename(true);
     setRenameError("");
     try {
-      const updated = await renameStrategy(detail.slug, nextName);
-      setDetail(updated);
-      setShowRenameModal(false);
+      await renameStrategy(detail.slug, nextName);
+      await Promise.all([
+        queryClient.invalidateQueries({ queryKey: ["strategy-detail", detail.slug] }),
+        queryClient.invalidateQueries({ queryKey: ["strategies"] }),
+      ]);
+      setRenameOpen(false);
     } catch (error: unknown) {
-      setRenameError(
-        describeError(error, "Could not rename strategy"),
-      );
+      setRenameError(describeError(error, "Could not rename strategy"));
     } finally {
       setSavingRename(false);
     }
   };
 
-  if (loading)
+  if (!name) {
     return (
-      <div style={{ padding: "20px", color: "var(--color-text-muted)" }}>
-        Loading...
-      </div>
+      <PageBody>
+        <ErrorState
+          title="Strategy not found"
+          error="The strategy route is missing a strategy name."
+          action={<ButtonLink variant="outline" size="sm" to="/strategies">Back to strategies</ButtonLink>}
+        />
+      </PageBody>
     );
-  if (!detail)
-    return (
-      <div style={{ padding: "20px", color: "var(--color-red)" }}>
-        Strategy not found
-      </div>
-    );
+  }
 
-  const titleButtonStyle: React.CSSProperties = {
-    display: "inline-flex",
-    alignItems: "center",
-    justifyContent: "center",
-    width: "34px",
-    height: "34px",
-    borderRadius: "999px",
-    border: "1px solid rgba(88,166,255,0.18)",
-    background: "rgba(88,166,255,0.08)",
-    color: "#58a6ff",
-    cursor: "pointer",
-  };
+  if (detailQuery.isLoading) {
+    return (
+      <PageBody>
+        <Spinner label="Loading strategy…" />
+      </PageBody>
+    );
+  }
+
+  if (detailQuery.error || !detail) {
+    return (
+      <PageBody>
+        <ErrorState
+          title="Strategy not found"
+          error={describeError(detailQuery.error, "The strategy could not be loaded.")}
+          action={<ButtonLink variant="outline" size="sm" to="/strategies">Back to strategies</ButtonLink>}
+        />
+      </PageBody>
+    );
+  }
+
+  const sourceUrl = (detail.source_url || detail.tags?.link || detail.link || "").trim();
 
   return (
-    <div style={{ padding: "24px" }}>
-      <div
-        style={{
-          background:
-            "radial-gradient(circle at top right, rgba(88,166,255,0.12), transparent 40%), var(--color-surface)",
-          border: "1px solid var(--color-border)",
-          borderRadius: "14px",
-          padding: "24px",
-          marginBottom: "20px",
-          boxShadow: "0 12px 32px rgba(0, 0, 0, 0.16)",
-        }}
-      >
-        <div
-          style={{
-            display: "flex",
-            alignItems: "start",
-            justifyContent: "space-between",
-            gap: "16px",
-            flexWrap: "wrap",
-            marginBottom: "16px",
-          }}
-        >
-          <div
-            style={{
-              display: "flex",
-              alignItems: "start",
-              gap: "12px",
-              flexWrap: "wrap",
-            }}
-          >
-            <button
-              type="button"
-              onClick={() => navigate(-1)}
-              style={{
-                background: "none",
-                border: "none",
-                color: "var(--color-text-muted)",
-                cursor: "pointer",
-                padding: "4px",
-              }}
-            >
-              <ArrowLeft size={20} />
-            </button>
-            <div style={{ display: "grid", gap: "10px" }}>
-              <div
-                style={{
-                  display: "flex",
-                  alignItems: "center",
-                  gap: "10px",
-                  flexWrap: "wrap",
-                }}
-              >
-                <h1
-                  style={{
-                    fontSize: "1.75rem",
-                    lineHeight: 1.05,
-                    margin: 0,
-                    fontWeight: 700,
-                    letterSpacing: "-0.03em",
-                  }}
-                >
-                  {detail.name}
-                </h1>
-                <button
-                  type="button"
-                  onClick={() => setShowRenameModal(true)}
-                  style={titleButtonStyle}
-                  aria-label="Rename strategy"
-                >
-                  <PencilLine size={15} />
-                </button>
-                <span
-                  style={{
-                    background: "var(--color-surface2)",
-                    border: "1px solid var(--color-border)",
-                    padding: "3px 10px",
-                    borderRadius: "999px",
-                    fontSize: "0.72rem",
-                    color: "var(--color-text-muted)",
-                  }}
-                >
-                  v{detail.version || "1.0.0"}
-                </span>
-                <span
-                  style={{
-                    background: "rgba(88,166,255,0.12)",
-                    color: "#58a6ff",
-                    padding: "3px 10px",
-                    borderRadius: "999px",
-                    fontSize: "0.72rem",
-                    border: "1px solid rgba(88,166,255,0.18)",
-                  }}
-                >
-                  slug: {detail.slug}
-                </span>
-              </div>
-
-              <div style={{ display: "flex", gap: "6px", flexWrap: "wrap" }}>
-                {(detail.tags?.type || []).map((tag: string) => (
-                  <span
-                    key={tag}
-                    style={{
-                      background: "rgba(88,166,255,0.12)",
-                      color: "#58a6ff",
-                      fontSize: "0.72rem",
-                      padding: "4px 10px",
-                      borderRadius: "999px",
-                    }}
-                  >
-                    {tag}
-                  </span>
-                ))}
-                {(detail.tags?.asset_class || []).map((asset: string) => (
-                  <span
-                    key={asset}
-                    style={{
-                      background: "rgba(63,185,80,0.12)",
-                      color: "#3fb950",
-                      fontSize: "0.72rem",
-                      padding: "4px 10px",
-                      borderRadius: "999px",
-                    }}
-                  >
-                    {asset}
-                  </span>
-                ))}
-                {detail.tags?.complexity && (
-                  <span
-                    style={{
-                      background: "rgba(210,153,34,0.12)",
-                      color: "#d29922",
-                      fontSize: "0.72rem",
-                      padding: "4px 10px",
-                      borderRadius: "999px",
-                    }}
-                  >
-                    {detail.tags.complexity}
-                  </span>
-                )}
-                {detail.tags?.source && (
-                  <span
-                    style={{
-                      background: "var(--color-surface2)",
-                      color: "var(--color-text-muted)",
-                      fontSize: "0.72rem",
-                      padding: "4px 10px",
-                      borderRadius: "999px",
-                    }}
-                  >
-                    {detail.tags.source}
-                  </span>
-                )}
-              </div>
-
-              <div
-                style={{
-                  display: "flex",
-                  gap: "10px",
-                  flexWrap: "wrap",
-                  color: "var(--color-text-muted)",
-                  fontSize: "0.78rem",
-                }}
-              >
-                {detail.created_at ? (
-                  <span>
-                    Added {new Date(detail.created_at).toLocaleDateString("en-US")}
-                  </span>
-                ) : null}
-                <span>{detail.backtest_count || 0} backtests</span>
-                <span>{detail.engine}</span>
-                <span>{detail.file}</span>
-              </div>
-            </div>
-          </div>
-
-          <ButtonLink
-            to={`/backtests/new?strategy=${encodeURIComponent(detail.slug || detail.name)}`}
-            variant="primary"
-            size="md"
-            icon={<Plus size={16} />}
-          >
-            Run Backtest
+    <>
+      <PageHeader
+        breadcrumb={
+          <ButtonLink variant="ghost" size="sm" icon={<ArrowLeft className="h-3.5 w-3.5" />} to="/strategies">
+            Strategies
           </ButtonLink>
-        </div>
-
-        {sourceUrl ? (
-          <div
-            style={{
-              marginTop: "6px",
-              padding: "10px 12px",
-              borderRadius: "10px",
-              background: "rgba(88,166,255,0.08)",
-              border: "1px solid rgba(88,166,255,0.2)",
-            }}
-          >
-            <div
-              style={{
-                fontSize: "0.7rem",
-                letterSpacing: "0.08em",
-                textTransform: "uppercase",
-                color: "#79c0ff",
-                marginBottom: "6px",
-              }}
+        }
+        title={detail.name}
+        description={`${detail.slug} · ${detail.version || "1.0.0"} · ${detail.engine}`}
+        actions={
+          <>
+            {sourceUrl ? (
+              <a href={sourceUrl} target="_blank" rel="noreferrer" className={buttonClass("outline", "sm")}>
+                <ExternalLink className="h-3.5 w-3.5" />
+                Source
+              </a>
+            ) : null}
+            <Button
+              variant="outline"
+              size="sm"
+              icon={<PencilLine className="h-3.5 w-3.5" />}
+              onClick={() => setRenameOpen(true)}
             >
-              Source URL
-            </div>
-            <a
-              href={sourceUrl}
-              target="_blank"
-              rel="noreferrer"
-              style={{
-                color: "#58a6ff",
-                fontSize: "0.9rem",
-                textDecoration: "none",
-                wordBreak: "break-all",
-              }}
+              Rename
+            </Button>
+            <ButtonLink
+              variant="primary"
+              size="sm"
+              icon={<Plus className="h-3.5 w-3.5" />}
+              to={`/backtests/new?strategy=${encodeURIComponent(detail.slug)}`}
             >
-              {sourceUrl}
-            </a>
-          </div>
-        ) : null}
-
-        {renderedNotes ? (
-          <div
-            style={{
-              marginTop: "14px",
-              padding: "14px 16px",
-              borderRadius: "12px",
-              background: "rgba(210,153,34,0.08)",
-              border: "1px solid rgba(210,153,34,0.22)",
-            }}
-          >
-            <div
-              style={{
-                fontSize: "0.72rem",
-                letterSpacing: "0.1em",
-                textTransform: "uppercase",
-                color: "#d29922",
-                marginBottom: "8px",
-              }}
-            >
-              Strategy Notes
-            </div>
-            <ReactMarkdown components={compactMarkdownComponents}>
-              {renderedNotes}
-            </ReactMarkdown>
-          </div>
-        ) : null}
-      </div>
-
-      {renderedMarkdown ? (
-        <div
-          style={{
-            background: "var(--color-surface)",
-            border: "1px solid var(--color-border)",
-            borderRadius: "14px",
-            padding: "22px",
-            marginBottom: "20px",
-            overflow: "hidden",
-          }}
-        >
-          <div
-            style={{
-              display: "flex",
-              alignItems: "center",
-              gap: "10px",
-              marginBottom: "16px",
-              color: "var(--color-text-muted)",
-              textTransform: "uppercase",
-              letterSpacing: "0.12em",
-              fontSize: "0.72rem",
-            }}
-          >
-            <ScrollText size={15} color="#58a6ff" />
-            Strategy Dossier
-          </div>
-          <div
-            style={{
-              padding: "18px",
-              borderRadius: "12px",
-              background:
-                "linear-gradient(180deg, rgba(13,17,23,0.25), rgba(13,17,23,0.05))",
-              border: "1px solid rgba(255,255,255,0.03)",
-            }}
-          >
-            <ReactMarkdown components={richMarkdownComponents}>
-              {renderedMarkdown}
-            </ReactMarkdown>
-          </div>
-        </div>
-      ) : null}
-
-      <div
-        style={{
-          background: "var(--color-surface)",
-          border: "1px solid var(--color-border)",
-          borderRadius: "12px",
-          padding: "20px",
-          marginBottom: detail.portfolios?.length ? "20px" : 0,
-        }}
+              New backtest
+            </ButtonLink>
+          </>
+        }
       >
-        <div
-          style={{
-            display: "flex",
-            justifyContent: "space-between",
-            alignItems: "center",
-            marginBottom: "16px",
-          }}
-        >
-          <h2 style={{ fontSize: "1rem", fontWeight: 600, margin: 0 }}>
-            Backtests ({detail.backtests?.length || 0})
-          </h2>
+        <div className="flex flex-wrap items-center gap-1.5 pt-1">
+          <StrategyLabels strategy={detail} />
+          <span className="rounded border border-border px-1.5 py-0.5 font-mono text-[10px] text-muted-foreground" title="Strategy file">
+            {detail.file}
+          </span>
         </div>
-        {detail.backtests?.length > 0 ? (
-          <div
-            style={{
-              display: "grid",
-              gridTemplateColumns: "repeat(auto-fill, minmax(280px, 1fr))",
-              gap: "10px",
-            }}
-          >
-            {detail.backtests.map((backtest) => (
-              <Link
-                key={backtest.id}
-                to={`/backtests/${backtest.id}`}
-                style={{
-                  background: "var(--color-surface2)",
-                  border: "1px solid var(--color-border)",
-                  borderRadius: "10px",
-                  padding: "14px",
-                  textDecoration: "none",
-                  color: "inherit",
-                }}
-              >
-                <div
-                  style={{
-                    display: "flex",
-                    justifyContent: "space-between",
-                    gap: "10px",
-                    marginBottom: "8px",
-                  }}
-                >
-                  <span style={{ fontSize: "0.9rem", fontWeight: 600 }}>
-                    {backtest.title || backtest.id}
-                  </span>
-                  <span
-                    style={{
-                      fontSize: "0.72rem",
-                      color: "var(--color-text-muted)",
-                    }}
-                  >
-                    {backtest.trade_count} trades
-                  </span>
-                </div>
-                <div
-                  style={{
-                    fontSize: "0.75rem",
-                    color: "var(--color-text-muted)",
-                    marginBottom: "8px",
-                  }}
-                >
-                  {backtest.symbols?.join(", ")} • {(backtest.timeframes || []).join(", ")}
-                </div>
-                <div
-                  style={{
-                    display: "flex",
-                    justifyContent: "space-between",
-                    gap: "10px",
-                    fontSize: "0.72rem",
-                    color: "var(--color-text-muted)",
-                  }}
-                >
-                  <span>{backtest.engine}</span>
-                  <span>
-                    {backtest.created_at
-                      ? new Date(backtest.created_at).toLocaleDateString("en-US")
-                      : ""}
-                  </span>
-                </div>
-                <div
-                  style={{
-                    marginTop: "8px",
-                    display: "flex",
-                    gap: "8px",
-                    flexWrap: "wrap",
-                  }}
-                >
-                  {backtest.psr != null ? (
-                    <span
-                      style={{
-                        borderRadius: "999px",
-                        border: "1px solid rgba(148, 163, 184, 0.32)",
-                        padding: "3px 8px",
-                        fontSize: "0.7rem",
-                        fontFamily: '"SFMono-Regular", "Cascadia Code", ui-monospace, monospace',
-                        color: psrTone(Number(backtest.psr)) ?? "var(--color-text-muted)",
-                      }}
-                    >
-                      PSR {(Number(backtest.psr) * 100).toFixed(0)}%
-                    </span>
-                  ) : null}
-                  {backtest.p_value != null ? (
-                    <span
-                      style={{
-                        borderRadius: "999px",
-                        border: "1px solid rgba(148, 163, 184, 0.32)",
-                        padding: "3px 8px",
-                        fontSize: "0.7rem",
-                        fontFamily: '"SFMono-Regular", "Cascadia Code", ui-monospace, monospace',
-                        color: Number(backtest.p_value) <= 0.05 ? "#3fb950" : "#f85149",
-                      }}
-                    >
-                      p-Value {Number(backtest.p_value).toFixed(3)}
-                    </span>
-                  ) : null}
-                </div>
-              </Link>
-            ))}
-          </div>
-        ) : (
-          <div style={{ color: "var(--color-text-muted)", fontSize: "0.85rem" }}>
-            No backtests yet
-          </div>
-        )}
-      </div>
+      </PageHeader>
 
-      {detail.portfolios?.length ? (
-        <div
-          style={{
-            background: "var(--color-surface)",
-            border: "1px solid var(--color-border)",
-            borderRadius: "12px",
-            padding: "20px",
-          }}
-        >
-          <h2 style={{ fontSize: "1rem", fontWeight: 600, margin: "0 0 16px" }}>
-            Portfolios ({detail.portfolios.length})
-          </h2>
-          <div style={{ display: "flex", gap: "10px", flexWrap: "wrap" }}>
-            {detail.portfolios.map((portfolio) => (
-              <Link
-                key={portfolio.id}
-                to={`/portfolios/${portfolio.id}`}
-                style={{
-                  textDecoration: "none",
-                  color: "inherit",
-                  background: "var(--color-surface2)",
-                  border: "1px solid var(--color-border)",
-                  borderRadius: "999px",
-                  padding: "8px 12px",
-                  fontSize: "0.82rem",
-                }}
-              >
-                {portfolio.name || portfolio.id}
-              </Link>
-            ))}
-          </div>
+      <PageBody>
+        <div className="grid grid-cols-2 gap-3 md:grid-cols-3 xl:grid-cols-6">
+          <StatCard label="Backtests" value={rows.length} format="number" />
+          <StatCard label="Best Sharpe" value={bestSharpe} format="number" />
+          <StatCard label="Best PSR" value={bestPsr} format="number" />
+          <StatCard label="Lowest p-value" value={lowestPValue} format="number" />
+          <StatCard label="Portfolios" value={detail.portfolios.length} format="number" />
+          <StatCard
+            label="Optimizations"
+            value={optimizationsQuery.data ? strategyOptimizations.length : null}
+            format="number"
+          />
         </div>
-      ) : null}
+
+        <StrategyOverview strategy={detail} />
+
+        <Card>
+          <div className="flex flex-wrap items-center justify-between gap-2 border-b border-border px-4 py-2.5">
+            <Tabs<DetailTab> items={tabItems} value={tab} onChange={setTab} />
+            <span className="text-[11px] text-muted-foreground">
+              {tab === "backtests"
+                ? `${rows.length} run${rows.length === 1 ? "" : "s"}`
+                : tab === "optimizations"
+                  ? `${strategyOptimizations.length} optimization${strategyOptimizations.length === 1 ? "" : "s"}`
+                  : tab === "portfolios"
+                    ? `${detail.portfolios.length} portfolio${detail.portfolios.length === 1 ? "" : "s"}`
+                    : "Best Sharpe by symbol and timeframe"}
+            </span>
+          </div>
+          <CardBody>
+            {tab === "backtests" ? (
+              <StrategyBacktestsTable backtests={rows} metricsError={metadataQuery.error} />
+            ) : null}
+            {tab === "optimizations" ? (
+              <StrategyOptimizationsList
+                optimizations={strategyOptimizations}
+                isLoading={optimizationsQuery.isLoading}
+                error={optimizationsQuery.error}
+              />
+            ) : null}
+            {tab === "portfolios" ? <StrategyPortfoliosList portfolios={detail.portfolios} /> : null}
+            {tab === "matrix" ? <StrategyMatrix backtests={rows} strategySlug={detail.slug} /> : null}
+          </CardBody>
+        </Card>
+
+      </PageBody>
 
       <RenameModal
-        open={showRenameModal}
+        open={renameOpen}
         title="Rename Strategy"
         label="Displayed strategy name"
         value={detail.name}
-        helperText={renameError || "This updates STRATEGY_META.name while keeping the strategy slug stable."}
+        helperText={renameError || `This updates the display name while keeping the slug ${detail.slug} stable.`}
         saving={savingRename}
         onClose={() => {
-          setShowRenameModal(false);
+          setRenameOpen(false);
           setRenameError("");
         }}
         onSave={handleRename}
       />
-
-    </div>
+    </>
   );
 }
