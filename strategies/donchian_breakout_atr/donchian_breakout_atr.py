@@ -457,6 +457,18 @@ def _record_entry(
     take_profit_out.iloc[i] = decision["tp"]
 
 
+def _advance_position(
+    pending: dict | None, position: dict | None, i: int, ctx: _SignalContext
+) -> tuple[dict | None, dict | None]:
+    """Fill a pending entry due at bar ``i``, then drop a position closed on ``i``."""
+    if pending is not None and i == pending["fill_bar"]:
+        position = _fill_pending(pending, i, ctx)
+        pending = None
+    if position is not None and i >= position["fill_idx"] and _position_closed(position, i, ctx):
+        position = None
+    return pending, position
+
+
 def generate_signals(df: pd.DataFrame, params: dict | None = None):
     ctx = _resolve_context(df, params)
 
@@ -471,13 +483,7 @@ def generate_signals(df: pd.DataFrame, params: dict | None = None):
     position: dict | None = None
 
     for i in range(ctx.warmup, ctx.n):
-        if pending is not None and i == pending["fill_bar"]:
-            position = _fill_pending(pending, i, ctx)
-            pending = None
-
-        if position is not None and i >= position["fill_idx"]:
-            if _position_closed(position, i, ctx):
-                position = None
+        pending, position = _advance_position(pending, position, i, ctx)
 
         # The EA decides on the first tick of bar i+1: it needs a fill bar.
         if i >= ctx.n - 1 or position is not None:
