@@ -4,14 +4,18 @@ model: 1
 # InpRiskPct = 1.0 sizes every trade at 1% of balance; the platform's
 # percent-risk channel is the job-level risk_per_trade_pct (a fraction).
 risk_per_trade_pct: 0.01
+# warmup_days must stay 0: the engine passes warm-up bars to
+# generate_signals, so the one-position state machine would advance over
+# them and could hold a phantom position at range.from (README deviations).
+# Both sides then cold-start the EMA-200/channel at the window start,
+# which keeps them symmetric (same trade-off as #743).
+warmup_days: 0
 reason: >-
   DonchianBreakoutATR is direction-symmetric with ATR stops and RR targets,
   so parity needs windows that exercise both sides, the broker minimum-stop
   clamp, session gaps and DST shifts.  EURUSD H1 over two years covers both
   DST switches and liquid 24h sessions; XAUUSD H1 over ~18 months adds a
-  metals CFD with wider spreads and a daily break.  warmup_days=30 gives the
-  H1 frames ~720 bars before range.from, enough for the EMA-200 filter and
-  the 20-bar channel on both sides.
+  metals CFD with wider spreads and a daily break.
 runs:
   - symbol: EURUSD
     tf: H1

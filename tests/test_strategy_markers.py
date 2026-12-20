@@ -292,6 +292,10 @@ _SIGNAL_EXPECTED = {
         ("aboveBar", "triangleDown", "#ef4444", "Short Signal", 200),
         ("aboveBar", "arrowDown", "#f59e0b", "Exit", 200),
     ],
+    "donchian_breakout_atr": [
+        ("belowBar", "arrowUp", "#22c55e", "Long", 30),
+        ("aboveBar", "arrowDown", "#f97316", "Short", 30),
+    ],
 }
 
 

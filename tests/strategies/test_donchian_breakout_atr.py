@@ -9,6 +9,7 @@ and the broker minimum-stop clamp.
 from __future__ import annotations
 
 import importlib.util
+import sys
 from pathlib import Path
 
 import numpy as np
@@ -28,6 +29,8 @@ def _load():
         "donchian_breakout_atr", STRATEGY_PATH
     )
     module = importlib.util.module_from_spec(spec)
+    # dataclass introspection resolves cls.__module__ through sys.modules.
+    sys.modules[spec.name] = module
     spec.loader.exec_module(module)
     return module
 
@@ -247,6 +250,65 @@ def test_no_entry_on_last_bar():
     entries, _, _, _ = generate_signals(df, dict(BASE_PARAMS))
     # Breakout on the final bar cannot fill (no next bar) -> suppressed.
     assert not entries.iloc[-1]
+
+
+def test_position_survives_weekend_gap():
+    """A position opened Friday stays armed over the weekend: the EA holds
+    it (HasPosition) and Monday breakouts are blocked until SL/TP hits."""
+    rows = _flat(6)
+    rows.append((10.0, 10.5, 9.5, 10.0))   # bar 6 Fri: long signal
+    rows.append((10.0, 10.3, 9.8, 10.2))   # bar 7 Fri: fill, TP ~15
+    rows.append((10.2, 10.5, 9.9, 10.2))   # Mon bar 8: no hit
+    rows.append((10.3, 11.5, 10.1, 11.0))  # Mon bar 9: breakout close but
+    # position still open -> blocked (the phantom-reentry case).
+    rows.append((10.4, 10.6, 10.0, 10.4))  # Mon bar 10: flat
+    rows.append((10.5, 15.5, 10.2, 10.8))  # Mon bar 11: TP (15.0) hit
+    rows.append((16.0, 16.5, 15.5, 16.0))  # Mon bar 12: breakout -> entry
+    rows += _flat(2, 16.0)
+    df = _frame(rows)
+    # Wed-Thu bars, then Friday evening, then the Monday reopen — a ~51h
+    # gap with no bars, like a real FX weekend.
+    df["timestamp"] = pd.to_datetime(
+        [
+            "2024-01-03 18:00",
+            "2024-01-03 19:00",
+            "2024-01-03 20:00",
+            "2024-01-03 21:00",
+            "2024-01-03 22:00",
+            "2024-01-03 23:00",
+            "2024-01-05 20:00",
+            "2024-01-05 21:00",
+            "2024-01-08 00:00",
+            "2024-01-08 01:00",
+            "2024-01-08 02:00",
+            "2024-01-08 03:00",
+            "2024-01-08 04:00",
+            "2024-01-08 05:00",
+            "2024-01-08 06:00",
+        ],
+        utc=True,
+    )
+    entries, _, _, _ = generate_signals(df, dict(BASE_PARAMS))
+    assert entries.iloc[6]
+    # The Monday breakout at bar 9 must NOT fire while the Friday position
+    # is still open; the post-TP breakout at bar 12 does.
+    assert not entries.iloc[9]
+    assert entries.iloc[12]
+    assert list(entries).count(True) == 2
+
+
+def test_parity_yaml_disables_engine_warmup():
+    """Regression pin: ``warmup_days`` must stay 0. The engine feeds
+    warm-up bars to ``generate_signals``, so the one-position state
+    machine would advance over them and could arm a phantom position at
+    ``range.from`` that blocks the first trading-window entries (the
+    first XAUUSD divergence in the PR #745 parity runs)."""
+    import yaml
+
+    cfg = yaml.safe_load(
+        (STRATEGY_PATH.parent / "mt5" / "parity.yaml").read_text()
+    )
+    assert cfg["warmup_days"] == 0
 
 
 def test_sl_hit_frees_slot_for_later_breakout():

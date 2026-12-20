@@ -23,6 +23,7 @@ from tests.helpers import deterministic_ohlcv_frame, two_sided_ohlcv_frame
 ROOT = Path(__file__).resolve().parents[1]
 EXPECTED_STRATEGIES = {
     "custom_swings_supertrend",
+    "donchian_breakout_atr",
     "pine_superosc_vumanchu",
     "qg_30min_es_breakout_strategy",
     "gold_momentum",

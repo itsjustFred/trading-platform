@@ -35,6 +35,7 @@ from the first bar (``ema_first_seed``).
 from __future__ import annotations
 
 import math
+from typing import NamedTuple
 
 import numpy as np
 import pandas as pd
@@ -229,7 +230,43 @@ def _hit_stop_take(position: dict, i: int, ask_high, ask_low, high, low) -> bool
     return bool(sl_hit or tp_hit)
 
 
-def generate_signals(df: pd.DataFrame, params: dict | None = None):
+class _SignalContext(NamedTuple):
+    """Resolved params and per-bar series for one ``generate_signals`` run.
+
+    Bundled so ``_evaluate_entry`` and the position-state helpers stay under
+    the parameter-count/complexity limits without threading a dozen locals.
+    NamedTuple, not dataclass: strategy modules are loaded via
+    ``spec_from_file_location`` without a ``sys.modules`` entry, which
+    breaks ``dataclass`` field resolution.
+    """
+
+    n: int
+    warmup: int
+    open_: pd.Series
+    high: pd.Series
+    low: pd.Series
+    close: pd.Series
+    hours: np.ndarray
+    channel_hi: pd.Series
+    channel_lo: pd.Series
+    atr: pd.Series
+    ema: pd.Series | None
+    ask_open: pd.Series | None
+    bid_open: pd.Series | None
+    ask_high: pd.Series | None
+    ask_low: pd.Series | None
+    ask_close: pd.Series | None
+    bid_close: pd.Series | None
+    sl_atr: float
+    rr: float
+    max_spread: float
+    start_hour: int
+    end_hour: int
+    min_distance: float
+    point: float
+
+
+def _resolve_context(df: pd.DataFrame, params: dict | None) -> _SignalContext:
     p = params or {}
     breakout = _param_int(p, "breakout", 20)
     ema_period = _param_int(p, "ema_period", 200)
@@ -251,30 +288,145 @@ def generate_signals(df: pd.DataFrame, params: dict | None = None):
     if ema_period < 0:
         raise ValueError(f"ema_period must be >= 0, got {ema_period}")
 
-    n = len(df)
     open_ = pd.to_numeric(df["open"], errors="coerce").astype(float)
     high = pd.to_numeric(df["high"], errors="coerce").astype(float)
     low = pd.to_numeric(df["low"], errors="coerce").astype(float)
     close = pd.to_numeric(df["close"], errors="coerce").astype(float)
 
-    ask_open = _col(df, "ask_open")
-    bid_open = _col(df, "bid_open")
-    ask_high = _col(df, "ask_high")
-    ask_low = _col(df, "ask_low")
-    ask_close = _col(df, "ask_close")
-    bid_close = _col(df, "bid_close")
-
     tr = core.true_range(high, low, close, first_bar="hl")
     atr = presets.atr_mt5_iatr(tr, atr_period)
-    channel_hi = high.shift(1).rolling(breakout, min_periods=breakout).max()
-    channel_lo = low.shift(1).rolling(breakout, min_periods=breakout).min()
+    channel_hi, channel_lo = presets.donchian_channel(high, low, breakout)
     ema = presets.ema_first_seed(close, ema_period) if ema_period > 0 else None
-    hours = _bar_hours(df)
 
     # Broker minimum stop distance: (STOPS_LEVEL + 1) * point.  The parity
     # custom symbol sets STOPS_LEVEL = 0, i.e. one point; live symbols may
     # carry a larger value via ``stops_level_points``.
     min_distance = (stops_level_points + 1.0) * point if point > 0 else 0.0
+
+    return _SignalContext(
+        n=len(df),
+        warmup=max(breakout, atr_period),
+        open_=open_,
+        high=high,
+        low=low,
+        close=close,
+        hours=_bar_hours(df),
+        channel_hi=channel_hi,
+        channel_lo=channel_lo,
+        atr=atr,
+        ema=ema,
+        ask_open=_col(df, "ask_open"),
+        bid_open=_col(df, "bid_open"),
+        ask_high=_col(df, "ask_high"),
+        ask_low=_col(df, "ask_low"),
+        ask_close=_col(df, "ask_close"),
+        bid_close=_col(df, "bid_close"),
+        sl_atr=sl_atr,
+        rr=rr,
+        max_spread=max_spread,
+        start_hour=start_hour,
+        end_hour=end_hour,
+        min_distance=min_distance,
+        point=point,
+    )
+
+
+def _entry_window_ok(ctx: _SignalContext, i: int, j: int) -> bool:
+    """Session-hour and spread gates evaluated at the entry bar's open."""
+    hour_raw = float(ctx.hours[j])
+    if not _finite(hour_raw):
+        return False
+    hour = int(hour_raw)
+    if hour < ctx.start_hour or hour >= ctx.end_hour:
+        return False
+    return _spread_ok(
+        ctx.ask_open,
+        ctx.bid_open,
+        ctx.ask_close,
+        ctx.bid_close,
+        i,
+        j,
+        ctx.point,
+        ctx.max_spread,
+    )
+
+
+def _ema_gate(ctx: _SignalContext, i: int, close_i: float) -> tuple[bool, bool]:
+    """``(long_ok, short_ok)`` against the optional EMA trend filter."""
+    if ctx.ema is None:
+        return True, True
+    e = ctx.ema.iloc[i]
+    if not _finite(e):
+        return False, False
+    return close_i > e, close_i < e
+
+
+def _evaluate_entry(ctx: _SignalContext, i: int) -> dict | None:
+    """Evaluate the EA's entry decision for signal bar ``i`` (fill bar
+    ``i + 1``). Returns the emitted levels or ``None``."""
+    hi = ctx.channel_hi.iloc[i]
+    lo = ctx.channel_lo.iloc[i]
+    a = ctx.atr.iloc[i]
+    c1 = ctx.close.iloc[i]
+    if not (_finite(hi) and _finite(lo) and _finite(a) and _finite(c1)):
+        return None
+    sl_dist_raw = ctx.sl_atr * a
+    if sl_dist_raw <= 0:
+        return None
+
+    # Filters the EA applies at order time (first tick of bar i+1).
+    if not _entry_window_ok(ctx, i, i + 1):
+        return None
+
+    long_ok, short_ok = _ema_gate(ctx, i, c1)
+    is_long = c1 > hi and long_ok
+    is_short = (not is_long) and c1 < lo and short_ok
+    if not (is_long or is_short):
+        return None
+
+    ask_ref, bid_ref = _entry_refs(
+        ctx.ask_open, ctx.bid_open, ctx.open_, i + 1
+    )
+    sl_level, tp = _order_levels(
+        is_long, ask_ref, bid_ref, sl_dist_raw, ctx.rr, ctx.min_distance, ctx.point
+    )
+    return {
+        "dir": "LONG" if is_long else "SHORT",
+        "sl": sl_level,
+        "tp": tp,
+        # Raw slD: the EA's LotsForRisk sizes from it before the clamp, and
+        # the engine re-anchors the armed SL at fill -/+ this distance.
+        "sizing_dist": sl_dist_raw,
+    }
+
+
+def _fill_pending(
+    pending: dict, i: int, ctx: _SignalContext
+) -> dict:
+    """Arm the position a bar-``i-1`` signal fills at bar ``i``'s open,
+    using the prices the engine will use (fill -/+ stop distance for the
+    SL, the emitted level for the TP)."""
+    is_long_fill = pending["dir"] == "LONG"
+    fill = _fill_price(is_long_fill, ctx.ask_open, ctx.bid_open, ctx.open_, i)
+    sign = -1.0 if is_long_fill else 1.0
+    return {
+        "dir": pending["dir"],
+        "sl": fill + sign * pending["sizing_dist"],
+        "tp": pending["tp"],
+        "fill_idx": i,
+    }
+
+
+def _position_closed(position: dict, i: int, ctx: _SignalContext) -> bool:
+    """Whether bar ``i`` touches the armed SL or TP (engine trigger
+    sides): flat again at the next bar's open."""
+    return _hit_stop_take(
+        position, i, ctx.ask_high, ctx.ask_low, ctx.high, ctx.low
+    )
+
+
+def generate_signals(df: pd.DataFrame, params: dict | None = None):
+    ctx = _resolve_context(df, params)
 
     entries = pd.Series(False, index=df.index)
     exits = pd.Series(False, index=df.index)
@@ -283,60 +435,23 @@ def generate_signals(df: pd.DataFrame, params: dict | None = None):
     stop_distance_out = pd.Series(np.nan, index=df.index, dtype=float)
     take_profit_out = pd.Series(np.nan, index=df.index, dtype=float)
 
-    warmup = max(breakout, atr_period)
     pending: dict | None = None
     position: dict | None = None
 
-    for i in range(warmup, n):
-        # A signal emitted on bar i-1 fills at bar i's open: arm the
-        # position with the prices the engine will use (fill +- stop
-        # distance for the SL, the emitted level for the TP).
+    for i in range(ctx.warmup, ctx.n):
         if pending is not None and i == pending["fill_bar"]:
-            is_long_fill = pending["dir"] == "LONG"
-            fill = _fill_price(is_long_fill, ask_open, bid_open, open_, i)
-            sign = -1.0 if is_long_fill else 1.0
-            # The engine arms SL = fill -/+ stop_distance (the raw slD);
-            # identical to the EA's clamped level unless the broker minimum
-            # binds, which only happens for degenerate ATR distances.
-            position = {
-                "dir": pending["dir"],
-                "sl": fill + sign * pending["sizing_dist"],
-                "tp": pending["tp"],
-                "fill_idx": i,
-            }
+            position = _fill_pending(pending, i, ctx)
             pending = None
 
-        # SL/TP manage the exit; the position is flat again at the next
-        # bar's open once either level was touched on bar i.
         if position is not None and i >= position["fill_idx"]:
-            if _hit_stop_take(position, i, ask_high, ask_low, high, low):
+            if _position_closed(position, i, ctx):
                 position = None
 
         # The EA decides on the first tick of bar i+1: it needs a fill bar.
-        if i >= n - 1 or position is not None:
+        if i >= ctx.n - 1 or position is not None:
             continue
 
-        decision = _evaluate_entry(
-            i=i,
-            hours=hours,
-            channel_hi=channel_hi,
-            channel_lo=channel_lo,
-            atr=atr,
-            close=close,
-            ema=ema,
-            open_=open_,
-            ask_open=ask_open,
-            bid_open=bid_open,
-            ask_close=ask_close,
-            bid_close=bid_close,
-            sl_atr=sl_atr,
-            rr=rr,
-            max_spread=max_spread,
-            start_hour=start_hour,
-            end_hour=end_hour,
-            min_distance=min_distance,
-            point=point,
-        )
+        decision = _evaluate_entry(ctx, i)
         if decision is None:
             continue
 
@@ -353,16 +468,16 @@ def generate_signals(df: pd.DataFrame, params: dict | None = None):
         }
 
     indicators_dict = {
-        "channel_hi": channel_hi,
-        "channel_lo": channel_lo,
-        "atr": atr,
+        "channel_hi": ctx.channel_hi,
+        "channel_lo": ctx.channel_lo,
+        "atr": ctx.atr,
         "direction": direction,
         "stop_loss": stop_loss_out,
         "stop_distance": stop_distance_out,
         "take_profit": take_profit_out,
     }
-    if ema is not None:
-        indicators_dict["ema"] = ema
+    if ctx.ema is not None:
+        indicators_dict["ema"] = ctx.ema
 
     drawings = signal_markers(
         df,
@@ -373,78 +488,3 @@ def generate_signals(df: pd.DataFrame, params: dict | None = None):
     )
 
     return entries, exits, indicators_dict, drawings
-
-
-def _evaluate_entry(
-    *,
-    i: int,
-    hours: np.ndarray,
-    channel_hi: pd.Series,
-    channel_lo: pd.Series,
-    atr: pd.Series,
-    close: pd.Series,
-    ema: pd.Series | None,
-    open_: pd.Series,
-    ask_open: pd.Series | None,
-    bid_open: pd.Series | None,
-    ask_close: pd.Series | None,
-    bid_close: pd.Series | None,
-    sl_atr: float,
-    rr: float,
-    max_spread: float,
-    start_hour: int,
-    end_hour: int,
-    min_distance: float,
-    point: float,
-) -> dict | None:
-    """Evaluate the EA's entry decision for signal bar ``i`` (fill bar
-    ``i + 1``). Returns the emitted levels or ``None``."""
-    hi = channel_hi.iloc[i]
-    lo = channel_lo.iloc[i]
-    a = atr.iloc[i]
-    c1 = close.iloc[i]
-    if not (_finite(hi) and _finite(lo) and _finite(a) and _finite(c1)):
-        return None
-    sl_dist_raw = sl_atr * a
-    if sl_dist_raw <= 0:
-        return None
-
-    # Filters the EA applies at order time (first tick of bar i+1).
-    j = i + 1
-    hour_raw = float(hours[j])
-    if not _finite(hour_raw):
-        return None
-    hour = int(hour_raw)
-    if hour < start_hour or hour >= end_hour:
-        return None
-    if not _spread_ok(
-        ask_open, bid_open, ask_close, bid_close, i, j, point, max_spread
-    ):
-        return None
-
-    if ema is not None:
-        e = ema.iloc[i]
-        if not _finite(e):
-            return None
-        long_ok = c1 > e
-        short_ok = c1 < e
-    else:
-        long_ok = short_ok = True
-
-    is_long = c1 > hi and long_ok
-    is_short = (not is_long) and c1 < lo and short_ok
-    if not (is_long or is_short):
-        return None
-
-    ask_ref, bid_ref = _entry_refs(ask_open, bid_open, open_, j)
-    sl_level, tp = _order_levels(
-        is_long, ask_ref, bid_ref, sl_dist_raw, rr, min_distance, point
-    )
-    return {
-        "dir": "LONG" if is_long else "SHORT",
-        "sl": sl_level,
-        "tp": tp,
-        # Raw slD: the EA's LotsForRisk sizes from it before the clamp, and
-        # the engine re-anchors the armed SL at fill -/+ this distance.
-        "sizing_dist": sl_dist_raw,
-    }
