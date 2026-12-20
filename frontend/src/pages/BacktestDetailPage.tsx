@@ -1,19 +1,8 @@
 import { useCallback, useMemo, useState } from "react";
 import { useNavigate, useParams, useSearchParams } from "react-router-dom";
-import { keepPreviousData, useQuery } from "@tanstack/react-query";
 
-import {
-  deleteBacktest,
-  getBacktestCapm,
-  getBacktestEquity,
-  getBacktestInfo,
-  getBacktestStats,
-  getBacktestTrades,
-  getBenchmark,
-  renameBacktest,
-} from "../api/client";
+import { deleteBacktest, renameBacktest } from "../api/client";
 import { requireMetricScale } from "../api/metricScale";
-import type { BacktestStats } from "../api/types";
 import { ConfirmDialog } from "../components/ConfirmDialog";
 import { RenameModal } from "../components/RenameModal";
 import { StatCard } from "../components/StatCard";
@@ -34,7 +23,6 @@ import {
   formatFixed,
   formatRatioStat,
   formatSignedUsd,
-  isUnavailableStatValue,
   psrTone,
   sharpeTone,
   UNAVAILABLE_STAT_TEXT,
@@ -43,56 +31,27 @@ import { formatPValue, pValueColor } from "../utils/stats";
 import {
   breakerCountersFromStats,
   extractBacktestConfig,
+  finiteNumber,
   parseBacktestDetailTab,
   parseTradePage,
-  toEquityPoints,
   type BacktestDetailTab,
 } from "../lib/backtestDetail";
+import {
+  calmarTone,
+  profitFactorTone,
+  sortinoTone,
+  winRateTone,
+} from "../features/backtest-detail/kpiTones";
+import {
+  TRADE_PAGE_SIZE,
+  useBacktestDetailData,
+} from "../features/backtest-detail/useBacktestDetailData";
 import { BacktestCapmTab } from "../features/backtest-detail/BacktestCapmTab";
 import { BacktestConfigTab } from "../features/backtest-detail/BacktestConfigTab";
 import { BacktestDetailHeader } from "../features/backtest-detail/BacktestDetailHeader";
 import { BacktestEquityCard } from "../features/backtest-detail/BacktestEquityCard";
 import { BacktestTradeStatsTab } from "../features/backtest-detail/BacktestTradeStatsTab";
 import { BacktestTradesTab } from "../features/backtest-detail/BacktestTradesTab";
-
-const TRADE_PAGE_SIZE = 100;
-
-function profitFactorTone(value: number | null | undefined): string | undefined {
-  if (isUnavailableStatValue(value)) return undefined;
-  return (value as number) > 1
-    ? "var(--color-success)"
-    : "var(--color-destructive)";
-}
-
-function winRateTone(value: number | null | undefined): string | undefined {
-  if (isUnavailableStatValue(value)) return undefined;
-  return (value as number) > 50
-    ? "var(--color-success)"
-    : "var(--color-destructive)";
-}
-
-function sortinoTone(value: number | null | undefined): string | undefined {
-  if (isUnavailableStatValue(value)) return undefined;
-  return (value as number) > 1
-    ? "var(--color-success)"
-    : "var(--color-warning)";
-}
-
-function calmarTone(value: number | null | undefined): string | undefined {
-  if (isUnavailableStatValue(value)) return undefined;
-  return (value as number) > 1
-    ? "var(--color-success)"
-    : "var(--color-warning)";
-}
-
-function toNumberOrNull(value: unknown): number | null {
-  if (typeof value === "number" && Number.isFinite(value)) return value;
-  if (typeof value === "string" && value.trim()) {
-    const parsed = Number(value);
-    if (Number.isFinite(parsed)) return parsed;
-  }
-  return null;
-}
 
 export function BacktestDetailPage() {
   const { id } = useParams<{ id: string }>();
@@ -125,66 +84,25 @@ export function BacktestDetailPage() {
     [setSearchParams],
   );
 
-  const infoQuery = useQuery({
-    queryKey: ["backtest-info", id],
-    queryFn: () => getBacktestInfo(id as string),
-    enabled: Boolean(id),
-  });
-  const statsQuery = useQuery({
-    queryKey: ["backtest-stats", id],
-    queryFn: () => getBacktestStats(id as string),
-    enabled: Boolean(id),
-  });
-  const equityQuery = useQuery({
-    queryKey: ["backtest-equity", id],
-    queryFn: () =>
-      getBacktestEquity(id as string, { max_points: 4000, sampling: "minmax" }),
-    enabled: Boolean(id),
-  });
-  const tradesQuery = useQuery({
-    queryKey: ["backtest-trades", id, tradePage],
-    queryFn: () =>
-      getBacktestTrades(id as string, {
-        offset: (tradePage - 1) * TRADE_PAGE_SIZE,
-        limit: TRADE_PAGE_SIZE,
-      }),
-    enabled: Boolean(id),
-    placeholderData: keepPreviousData,
-  });
+  const {
+    infoQuery,
+    statsQuery,
+    equityQuery,
+    tradesQuery,
+    benchmarkQuery,
+    capmQuery,
+    info,
+    stats,
+    trades,
+    equityPoints,
+    benchmarkPoints,
+    hasMoreTrades,
+  } = useBacktestDetailData(id, tradePage, benchmarkSymbol);
 
-  const info = infoQuery.data ?? null;
-  const stats: BacktestStats | null = statsQuery.data ?? null;
-  const start = info?.timeframe?.start?.slice(0, 10) || "";
-  const end = info?.timeframe?.end?.slice(0, 10) || "";
-
-  const benchmarkQuery = useQuery({
-    queryKey: ["benchmark", benchmarkSymbol, start, end],
-    queryFn: () => getBenchmark(benchmarkSymbol, start, end),
-    enabled: Boolean(benchmarkSymbol && info),
-    retry: false,
-  });
-  const capmQuery = useQuery({
-    queryKey: ["backtest-capm", id, benchmarkSymbol],
-    queryFn: () => getBacktestCapm(id as string, benchmarkSymbol || undefined),
-    enabled: Boolean(id && info),
-    retry: false,
-  });
-
-  const equityPoints = useMemo(
-    () => toEquityPoints(equityQuery.data),
-    [equityQuery.data],
-  );
-  const benchmarkPoints = useMemo(
-    () => toEquityPoints(benchmarkQuery.data?.equity),
-    [benchmarkQuery.data],
-  );
-
-  const trades = tradesQuery.data ?? [];
   const hasTrades =
     (typeof stats?.total_trades === "number"
       ? stats.total_trades
       : info?.trade_count ?? 0) > 0;
-  const hasMoreTrades = trades.length >= TRADE_PAGE_SIZE;
 
   // Whole-backtest figures come from the stats payload; the loaded trade
   // table is a single page (TRADE_PAGE_SIZE rows), so page-derived values
@@ -252,10 +170,10 @@ export function BacktestDetailPage() {
       ? formatSignedUsd(tradeStats.worstTrade)
       : UNAVAILABLE_STAT_TEXT;
   const avgWin =
-    toNumberOrNull(stats?.avg_winner) ?? toNumberOrNull(stats?.avg_win);
+    finiteNumber(stats?.avg_winner) ?? finiteNumber(stats?.avg_win);
   const avgLoss =
-    toNumberOrNull(stats?.avg_loser) ?? toNumberOrNull(stats?.avg_loss);
-  const avgBarsHeld = toNumberOrNull(stats?.avg_bars_held);
+    finiteNumber(stats?.avg_loser) ?? finiteNumber(stats?.avg_loss);
+  const avgBarsHeld = finiteNumber(stats?.avg_bars_held);
   const pageScopedNote = `long/short counts cover the ${tradeStats.pageTrades} loaded trades of ${tradeStats.totalTrades}`;
 
   const counters = useMemo(() => breakerCountersFromStats(stats), [stats]);

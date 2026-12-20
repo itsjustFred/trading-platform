@@ -36,7 +36,12 @@ export function BacktestDetailHeader({
   const timeframe = info.data_timeframe || info.timeframes?.[0] || "—";
   const start = formatDate(info.timeframe?.start);
   const end = formatDate(info.timeframe?.end);
-  const description = `${symbols} · ${timeframe} · ${start} → ${end} · ${info.id}`;
+  const customTitle =
+    info.title && info.title !== displayName && info.title !== info.id
+      ? info.title
+      : "";
+  const summary = `${symbols} · ${timeframe} · ${start} → ${end} · ${info.id}`;
+  const description = customTitle ? `${customTitle} · ${summary}` : summary;
 
   const title = slug ? (
     <Link
