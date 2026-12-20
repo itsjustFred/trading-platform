@@ -8,6 +8,8 @@ Adds to the steps in `SKILL.md` when the source is an MT5 Expert Advisor. The po
 - **Inputs.** Every `input` becomes a `STRATEGY_META["parameters"]` entry with the same default. When the run uses non-default inputs, add a setfile (`<SYMBOL>_<TF>.set`) beside the `.mq5`.
 - **Signal trace (optional, recommended for anything with more than two indicators).** Add `TE_Trace("<name>", value)` calls for the values that drive decisions (indicator values, levels, filter states), once per bar. The workflow injects `tools/mt5_ci/TradeExport.mqh` and the `OnDeinit` hook into a copy (see `docs/mt5_trade_export.md` for the shapes it cannot handle); leave the EA's logic untouched. The trace lands in the run's artifacts (`te_trace.csv`); log the same values from the native port while debugging, so you can find the **first divergent bar** behind the first divergent trade the comment reports.
 
+**Read the logic before you port it.** If the EA's entry conditions contradict each other (e.g. "close below the 20-bar low while SMA9 rises", which needs close above close[t−9] at the same time), it barely trades (that example is impossible on bid alone: a close below the prior 20-bar low is also below close[t−9]), and MT5's few trades are spread or session artifacts. Do not re-engineer the logic into a strategy that trades: stop and report it, because the port would no longer be this EA.
+
 ## parity.yaml
 
 Lives at `strategies/<name>/mt5/parity.yaml`:
@@ -33,7 +35,20 @@ Choose runs by **edge-case risk**, not by where the strategy looks good. Cover w
 
 Keep it small: two to four runs, each at most about two years on H1 and a few months on M1–M15 (the MT5 tester job has a 120-minute timeout, `.github/workflows/backtest-mt5.yml`). More data finds the same bugs more slowly. `reason` says which edge case each run covers.
 
-Each run also needs **enough trades to compare**: aim for 20 or more per run. Below 10 across both sides the parity comment warns "too few to say much" (`scripts/parity_compare.py::_LOW_TRADE_WARNING`), and a run with 0–3 trades cannot tell a faithful port from a dead one. Before you push, run the port natively on each window and count its trades; a strategy that trades rarely needs a longer window or a busier instrument or timeframe.
+Each run also needs **enough trades to compare**: aim for 20 or more per run. Below 10 across both sides the parity comment warns "too few to say much" (`scripts/parity_compare.py::_LOW_TRADE_WARNING`), and a run with 0–3 trades cannot tell a faithful port from a dead one. Before you push, check the file with `python -m scripts.mt5_parity plan --parity strategies/<name>/mt5/parity.yaml` (it validates the YAML and prints the runs CI will start), then run the port natively on each window the way `.github/workflows/backtest-platform.yml` does and count its trades:
+
+```bash
+rm -rf /tmp/<name>-specs /tmp/<name>-jobs   # stale run_*.yaml from an earlier window would run too
+sha=$(python -m runner.job manifest-sha --source dukascopy --data-dir <ohlcv data root>)
+python -m scripts.mt5_parity write-platform-specs --parity strategies/<name>/mt5/parity.yaml \
+    --manifest-sha "$sha" --source dukascopy --out-dir /tmp/<name>-specs
+python -m runner.job run --data-dir <ohlcv data root> --out /tmp/<name>-jobs \
+    $(for f in /tmp/<name>-specs/run_*.yaml; do printf -- '--spec %s ' "$f"; done)
+```
+
+A strategy that trades rarely needs a longer window or a busier instrument or timeframe.
+
+**Warm-up.** The platform runs the strategy over `warmup_days` (default 30) before `from`, and the strategy is not told where trading starts (#748). A port with its own position state (one position at a time, a simulated pending fill) can then hold a phantom position at `from` that blocks the first real entry. Until #748 lands, set `warmup_days: 0` for such ports and reproduce MT5's indicator history gate instead (see "Indicator history" below); check that each run's first trade matches.
 
 ## Tester quirks ("1 minute OHLC", `model: 1`)
 
@@ -44,7 +59,9 @@ The MT5 tester builds a custom symbol from our Dukascopy M1 bid bars plus a per-
 - **Gaps.** The tester fills a stop that gaps at the next synthetic tick, i.e. the bar's open; the native engine does the same (gap rule, contract §1). A gap fill at the level on one side and at the open on the other is a port bug.
 - **Missing bars.** Where Dukascopy has no M1 bar the custom symbol has none either; the EA's `iTime`/`iBarShift` arithmetic can then skip a bar the port does not, or vice versa. D1 bars are built on the custom symbol's clock (UTC), not a broker's GMT+2/+3 clock: an EA relying on broker-day D1 bars changes behaviour, and the README records the mapping.
 - **Indicator shift.** `iATR(…, 1)`, `CopyBuffer(…, 1, …)` read the last *closed* bar; index 0 is the forming bar. Array direction depends on `ArraySetAsSeries`. Get this right first: it causes most one-bar offsets.
+- **Indicator history.** An MT5 indicator has no value until it has its full period of bars: `iMA(…, 200, …)` returns nothing for the first 200 bars, so `CopyBuffer` fails and a typical EA returns early and does not trade. Presets that seed from bar 0 (e.g. `ema_first_seed`) emit values from the start, so gate the port's entries on the same history (`i >= period - 1`) and pin the exact first eligible bar in a unit test. The first trade of each run is the check.
 - **New-bar logic.** EAs usually act in `OnTick` behind a "new bar" check. The first tick of bar N+1 is where the EA acts on bar N's close, which is exactly the native next-open fill. An EA acting on every tick (`SYMBOL_LAST`, `SymbolInfoDouble(SYMBOL_BID)`) inside a bar has no exact bar-level equivalent; port it as a pending order (stop/limit at the level) and record the deviation.
+- **Known harness gaps** (accept with the issue number until fixed): the custom symbol has no sessions, so the tester skips Sunday-open bars the native side trades (#747); native percent-risk sizes are not floored to the volume step, so matched trades differ by under one lot step and balance-based sizing compounds it into the P&L (#746).
 - **Broker constraints.** `SYMBOL_TRADE_STOPS_LEVEL`, volume steps and `NormalizeDouble` rounding come from the custom symbol's spec, which CI sets; differences in the last digit of a price are not deviations.
 
 ## Judging the parity comment
