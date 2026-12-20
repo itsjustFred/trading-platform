@@ -8,7 +8,7 @@ Adds to the steps in `SKILL.md` when the source is an MT5 Expert Advisor. The po
 - **Inputs.** Every `input` becomes a `STRATEGY_META["parameters"]` entry with the same default. When the run uses non-default inputs, add a setfile (`<SYMBOL>_<TF>.set`) beside the `.mq5`.
 - **Signal trace (optional, recommended for anything with more than two indicators).** Add `TE_Trace("<name>", value)` calls for the values that drive decisions (indicator values, levels, filter states), once per bar. The workflow injects `tools/mt5_ci/TradeExport.mqh` and the `OnDeinit` hook into a copy (see `docs/mt5_trade_export.md` for the shapes it cannot handle); leave the EA's logic untouched. The trace lands in the run's artifacts (`te_trace.csv`); log the same values from the native port while debugging, so you can find the **first divergent bar** behind the first divergent trade the comment reports.
 
-**Read the logic before you port it.** If the EA's entry conditions contradict each other (e.g. "close below the 20-bar low while SMA9 rises", which needs close above close[t−9] at the same time), it barely trades, and MT5's few trades are spread or session artifacts. Do not re-engineer the logic into a strategy that trades: stop and report it, because the port would no longer be this EA.
+**Read the logic before you port it.** If the EA's entry conditions contradict each other (e.g. "close below the 20-bar low while SMA9 rises", which needs close above close[t−9] at the same time), it barely trades (that example is impossible on bid alone: a close below the prior 20-bar low is also below close[t−9]), and MT5's few trades are spread or session artifacts. Do not re-engineer the logic into a strategy that trades: stop and report it, because the port would no longer be this EA.
 
 ## parity.yaml
 
@@ -35,7 +35,17 @@ Choose runs by **edge-case risk**, not by where the strategy looks good. Cover w
 
 Keep it small: two to four runs, each at most about two years on H1 and a few months on M1–M15 (the MT5 tester job has a 120-minute timeout, `.github/workflows/backtest-mt5.yml`). More data finds the same bugs more slowly. `reason` says which edge case each run covers.
 
-Each run also needs **enough trades to compare**: aim for 20 or more per run. Below 10 across both sides the parity comment warns "too few to say much" (`scripts/parity_compare.py::_LOW_TRADE_WARNING`), and a run with 0–3 trades cannot tell a faithful port from a dead one. Before you push, check the file with `python -m scripts.mt5_parity plan --parity strategies/<name>/mt5/parity.yaml` (it validates the YAML and prints the runs CI will start), then run the port natively on each window with `python -m runner.job run` and count its trades; a strategy that trades rarely needs a longer window or a busier instrument or timeframe.
+Each run also needs **enough trades to compare**: aim for 20 or more per run. Below 10 across both sides the parity comment warns "too few to say much" (`scripts/parity_compare.py::_LOW_TRADE_WARNING`), and a run with 0–3 trades cannot tell a faithful port from a dead one. Before you push, check the file with `python -m scripts.mt5_parity plan --parity strategies/<name>/mt5/parity.yaml` (it validates the YAML and prints the runs CI will start), then run the port natively on each window the way `.github/workflows/backtest-platform.yml` does and count its trades:
+
+```bash
+sha=$(python -m runner.job manifest-sha --source dukascopy --data-dir <ohlcv data root>)
+python -m scripts.mt5_parity write-platform-specs --parity strategies/<name>/mt5/parity.yaml \
+    --manifest-sha "$sha" --source dukascopy --out-dir /tmp/<name>-specs
+python -m runner.job run --data-dir <ohlcv data root> --out /tmp/<name>-jobs \
+    $(for f in /tmp/<name>-specs/run_*.yaml; do printf -- '--spec %s ' "$f"; done)
+```
+
+A strategy that trades rarely needs a longer window or a busier instrument or timeframe.
 
 **Warm-up.** The platform runs the strategy over `warmup_days` (default 30) before `from`, and the strategy is not told where trading starts (#748). A port with its own position state (one position at a time, a simulated pending fill) can then hold a phantom position at `from` that blocks the first real entry. Until #748 lands, set `warmup_days: 0` for such ports and reproduce MT5's indicator history gate instead (see "Indicator history" below); check that each run's first trade matches.
 
