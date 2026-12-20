@@ -6,6 +6,7 @@
 
 // Explicit `.ts` so `node --test` can load this module directly.
 import { toPercentPoints } from "../api/metricScale.ts";
+import { rulesFormFromRuleSet } from "./backtestRules.ts";
 import type { BacktestInfo, BacktestStats, Trade } from "../api/types.ts";
 import { normalizeEquitySeries, type EquityChartPoint } from "../ui/charts/equitySeries.ts";
 import { formatSignedPercent, formatSignedUsd, UNAVAILABLE_STAT_TEXT } from "./statFormat.ts";
@@ -161,10 +162,10 @@ export const DEFAULT_MAX_DRAWDOWN_FRACTION = 0.2;
 
 export interface LossBreakerSummary {
   enabled: boolean;
-  /** Percent points (5 = 5%). */
-  dailyLossPct: number;
-  /** Percent points (20 = 20%). */
-  maxDrawdownPct: number;
+  /** Percent points (5 = 5%); null when that limit is off. */
+  dailyLossPct: number | null;
+  /** Percent points (20 = 20%); null when that limit is off. */
+  maxDrawdownPct: number | null;
   flattenOnTrip: boolean;
 }
 
@@ -231,24 +232,30 @@ function findRawRules(info: BacktestInfo): Record<string, unknown> | null {
   return null;
 }
 
+function parsePercentText(text: string): number | null {
+  if (!text.trim()) return null;
+  const numeric = finiteNumber(text);
+  return numeric === null ? null : numeric;
+}
+
 function parseLossBreaker(block: Record<string, unknown>): LossBreakerSummary {
-  const dailyFraction = finiteNumber(block.daily_loss_fraction) ?? DEFAULT_DAILY_LOSS_FRACTION;
-  const drawdownFraction =
-    finiteNumber(block.max_drawdown_fraction) ?? DEFAULT_MAX_DRAWDOWN_FRACTION;
+  const form = rulesFormFromRuleSet({ loss_breaker: block });
+  const dailyLossPct = parsePercentText(form.dailyLossPct);
+  const maxDrawdownPct = parsePercentText(form.maxDrawdownPct);
   return {
-    enabled: block.enabled !== false,
-    dailyLossPct: toPercentPoints(dailyFraction, "fraction") ?? 0,
-    maxDrawdownPct: toPercentPoints(drawdownFraction, "fraction") ?? 0,
-    flattenOnTrip: block.flatten_on_trip === true,
+    enabled: block.enabled !== false && (dailyLossPct !== null || maxDrawdownPct !== null),
+    dailyLossPct,
+    maxDrawdownPct,
+    flattenOnTrip: form.flattenOnTrip,
   };
 }
 
 function parseBrokerVolume(block: Record<string, unknown>): BrokerVolumeSummary {
-  const mode = nonEmptyString(block.mode) ?? "refuse";
+  const form = rulesFormFromRuleSet({ broker_volume: block });
   return {
-    mode,
-    minVolume: finiteNumber(block.min_volume),
-    volumeStep: finiteNumber(block.volume_step),
+    mode: form.volumeMode || "refuse",
+    minVolume: finiteNumber(form.minVolume),
+    volumeStep: finiteNumber(form.volumeStep),
   };
 }
 
@@ -257,26 +264,35 @@ export function extractRuleSummary(
   stats?: Partial<BacktestStats> | null,
 ): RuleSummary {
   const raw = findRawRules(info);
+  const hasCounters = breakerCountersFromStats(stats).length > 0;
   if (raw) {
     const hasLossBlock = isRecord(raw.loss_breaker);
     const hasVolumeBlock = isRecord(raw.broker_volume);
-    if (!hasLossBlock && !hasVolumeBlock) {
-      return { kind: Object.keys(raw).length === 0 ? "none" : "unknown", lossBreaker: null, brokerVolume: null };
+    if (hasLossBlock || hasVolumeBlock) {
+      return {
+        kind: "configured",
+        lossBreaker: hasLossBlock
+          ? parseLossBreaker(raw.loss_breaker as Record<string, unknown>)
+          : null,
+        brokerVolume: hasVolumeBlock
+          ? parseBrokerVolume(raw.broker_volume as Record<string, unknown>)
+          : null,
+      };
     }
+    const empty = Object.keys(raw).length === 0;
+    // Rule counters on stats are evidence that a rule ran, so never claim
+    // "none" beside a counter when the payload records no rule set.
     return {
-      kind: "configured",
-      lossBreaker: hasLossBlock ? parseLossBreaker(raw.loss_breaker as Record<string, unknown>) : null,
-      brokerVolume: hasVolumeBlock
-        ? parseBrokerVolume(raw.broker_volume as Record<string, unknown>)
-        : null,
+      kind: empty && !hasCounters ? "none" : "unknown",
+      lossBreaker: null,
+      brokerVolume: null,
     };
   }
-  // The info payload does not carry the rule set; rule counters on stats are
-  // evidence that a rule ran, so never claim "none" beside a counter.
-  if (breakerCountersFromStats(stats).length > 0) {
-    return { kind: "unknown", lossBreaker: null, brokerVolume: null };
-  }
-  return { kind: "none", lossBreaker: null, brokerVolume: null };
+  return {
+    kind: hasCounters ? "unknown" : "none",
+    lossBreaker: null,
+    brokerVolume: null,
+  };
 }
 
 /* ── Config summary ────────────────────────────────────────────────────── */
@@ -334,8 +350,26 @@ function formatFees(record: Record<string, unknown>, params: Record<string, unkn
   return typeof direct === "string" && direct.trim() ? direct.trim() : null;
 }
 
-function formatSlippage(record: Record<string, unknown>, params: Record<string, unknown>): string | null {
-  const base = nonEmptyString(params.slippage);
+function describeSlippageModel(model: unknown): string | null {
+  if (!isRecord(model)) return nonEmptyString(model);
+  const name = nonEmptyString(model.model);
+  if (!name) return null;
+  if (name === "none") return "None";
+  const bps = finiteNumber(model.bps);
+  const parts = [name];
+  if (bps !== null) parts.push(`@ ${bps} bps`);
+  const reason = nonEmptyString(model.reason);
+  if (reason) parts.push(`(${reason})`);
+  return parts.join(" ");
+}
+
+/** Slippage from explicit parameters, else the resolved per-symbol models. */
+function formatSlippage(
+  record: Record<string, unknown>,
+  params: Record<string, unknown>,
+  resolved: unknown,
+): string | null {
+  const base = nonEmptyString(params.slippage ?? params.slippage_model);
   const bps = finiteNumber(params.slippage_bps);
   const defaultBps = finiteNumber(params.slippage_default_bps);
   if (base) {
@@ -346,6 +380,28 @@ function formatSlippage(record: Record<string, unknown>, params: Record<string, 
   }
   if (bps !== null) return `${bps} bps`;
   if (defaultBps !== null) return `default ${defaultBps} bps`;
+  if (isRecord(resolved)) {
+    const models = resolved.models;
+    if (isRecord(models) && Object.keys(models).length > 0) {
+      const entries = Object.entries(models)
+        .sort(([left], [right]) => left.localeCompare(right))
+        .map(([symbol, model]) => {
+          const text = describeSlippageModel(model);
+          return text ? `${symbol}: ${text}` : null;
+        })
+        .filter((entry): entry is string => entry !== null);
+      if (entries.length > 0) {
+        const unique = new Set(entries.map((entry) => entry.slice(entry.indexOf(": "))));
+        return unique.size === 1 && entries.length > 3
+          ? `${entries.length} symbols${[...unique][0]}`
+          : entries.join(" · ");
+      }
+    }
+    const note = nonEmptyString(resolved.note);
+    if (note) return note;
+    const described = describeSlippageModel(resolved);
+    if (described) return described;
+  }
   const direct = record.slippage;
   if (typeof direct === "string" && direct.trim()) return direct.trim();
   return null;
@@ -388,12 +444,15 @@ export function extractBacktestConfig(
       nonEmptyString(riskConfig.modeling_resolution) ??
       nonEmptyString(record.modeling_resolution),
     fees: formatFees(record, params),
-    slippage: formatSlippage(record, params),
+    slippage: formatSlippage(record, params, info.slippage),
     engine: nonEmptyString(info.engine),
     parameters,
     rules: extractRuleSummary(info, stats),
   };
 }
+
+/** Buy-and-hold benchmark choices offered as equity overlays. */
+export const BENCHMARK_SYMBOLS = ["SPY", "QQQ", "IWM", "DIA", "GLD", "TLT", "XAUUSD"];
 
 /* ── URL param parsing ─────────────────────────────────────────────────── */
 
