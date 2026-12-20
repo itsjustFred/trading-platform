@@ -261,15 +261,61 @@ type StrategyBacktestSource = StrategyDetail["backtests"][number] & {
  * list (`/api/backtests/all`) by id. Metrics the payload already carries win;
  * everything unmeasured stays null (never 0).
  */
+function strategyMetadataMatches(
+  detail: { slug: string; name: string },
+  backtest: StrategyBacktestSource,
+  item: BacktestMetadataItem,
+): boolean {
+  const wanted = new Set(
+    [detail.slug, detail.name, backtest.strategy_slug, backtest.title]
+      .filter((value): value is string => Boolean(value))
+      .map((value) => value.trim().toLowerCase()),
+  );
+  const actual = [item.strategy_slug, item.strategy_name]
+    .filter((value): value is string => Boolean(value))
+    .map((value) => value.trim().toLowerCase());
+  return actual.some((value) => wanted.has(value));
+}
+
+/**
+ * The embedded strategy payload and `/api/backtests/all` use different ids for
+ * the same run (and sometimes different name spellings), so join on the stable
+ * run identity first and fall back to strategy + period + symbol/timeframe +
+ * trade count. A miss leaves the metrics null rather than inventing a match.
+ */
+function findMetadataForBacktest(
+  detail: { slug: string; name: string },
+  backtest: StrategyBacktestSource,
+  metadata: readonly BacktestMetadataItem[],
+): BacktestMetadataItem | null {
+  const byId = metadata.find((item) => item.id === backtest.id);
+  if (byId) return byId;
+  const start = (backtest.backtest_start ?? "").slice(0, 10);
+  const end = (backtest.backtest_end ?? "").slice(0, 10);
+  const timeframe = backtest.timeframes.length === 1 ? backtest.timeframes[0] : "";
+  return (
+    metadata.find((item) => {
+      if ((item.start_date ?? "").slice(0, 10) !== start) return false;
+      if ((item.end_date ?? "").slice(0, 10) !== end) return false;
+      if (item.trade_count !== backtest.trade_count) return false;
+      if (timeframe && item.timeframe !== timeframe) return false;
+      if (backtest.symbols.length === 1 && !item.symbols.includes(backtest.symbols[0])) {
+        return false;
+      }
+      return strategyMetadataMatches(detail, backtest, item);
+    }) ?? null
+  );
+}
+
 export function buildStrategyBacktestRows(
-  detail: Pick<StrategyDetail, "slug"> & { backtests: readonly StrategyBacktestSource[] },
+  detail: Pick<StrategyDetail, "slug" | "name"> & {
+    backtests: readonly StrategyBacktestSource[];
+  },
   metadata: readonly BacktestMetadataItem[] | null | undefined,
 ): StrategyBacktestRow[] {
-  const metadataById = new Map(
-    (metadata ?? []).map((item) => [item.id, item] as const),
-  );
+  const metadataList = metadata ?? [];
   return detail.backtests.map((backtest) => {
-    const item = metadataById.get(backtest.id);
+    const item = findMetadataForBacktest(detail, backtest, metadataList);
     const sharpe = isMeasured(backtest.sharpe)
       ? backtest.sharpe
       : isMeasured(item?.sharpe_ratio)

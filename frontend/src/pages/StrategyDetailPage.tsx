@@ -52,8 +52,8 @@ export function StrategyDetailPage() {
   // The embedded backtest summaries carry ids and descriptors; the measured
   // metrics come from the unpaged metadata list joined by id. Missing metrics
   // stay null and render as "—".
-  const metadataQuery = useBacktestsAll({ enabled: Boolean(detail) });
-  const optimizationsQuery = useOptimizations({ enabled: Boolean(detail) });
+  const metadataQuery = useBacktestsAll();
+  const optimizationsQuery = useOptimizations();
 
   const rows = useMemo(
     () => (detail ? buildStrategyBacktestRows(detail, metadataQuery.data) : []),
