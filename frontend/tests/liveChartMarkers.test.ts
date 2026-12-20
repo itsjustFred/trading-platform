@@ -61,7 +61,7 @@ test("parameter field ids stay non-empty for degenerate names", () => {
 test("optimize modal labels reference the per-parameter id helper, not static ids", async () => {
   const modal = stripComments(
     await readFile(
-      new URL("../src/components/OptimizeModal.tsx", import.meta.url),
+      new URL("../src/features/optimizations/ParameterRangesSection.tsx", import.meta.url),
       "utf8",
     ),
   );
