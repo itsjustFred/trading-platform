@@ -461,8 +461,7 @@ def _stub_the_daemons_loops(monkeypatch: Any, adapter: _StreamAdapterStub) -> No
     task, exactly as the running daemon does, then stops (raises) so the shutdown path under test
     runs. Everything else is idle, so the ``gather`` ends on the first task - the one that matters.
     """
-    from live_runner import daemon
-    from live_runner import daemon_supervisor
+    from live_runner import daemon, daemon_supervisor
 
     async def _sync_loop(
         active_adapters: dict[str, Any],

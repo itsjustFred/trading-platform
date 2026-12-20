@@ -1084,3 +1084,29 @@ class TestFormatting:
             "allowed_mentions": {"parse": []},
         }
         assert captured["timeout"] == alerts.DEFAULT_BACKEND_TIMEOUT_SECONDS
+
+
+@pytest.mark.parametrize("timeout", [0.5, 1.0, 1.5, 3.0, 10.0])
+def test_send_alert_once_gives_the_backend_less_time_than_the_flush(monkeypatch, timeout):
+    """The worker must be able to report a backend timeout before ``close`` gives up."""
+    from shared import alerts
+
+    seen: dict[str, float] = {}
+
+    class _Recording:
+        def __init__(self, url: str, *, timeout: float) -> None:
+            seen["timeout"] = timeout
+
+        def send(self, alert: Any) -> None:
+            return None
+
+    monkeypatch.setattr(alerts, "DiscordWebhookBackend", _Recording)
+
+    alerts.send_alert_once(
+        {"message": "x"},
+        dedup_key="k",
+        env={alerts.WEBHOOK_URL_ENV: "https://example.invalid/hook"},
+        timeout=timeout,
+    )
+
+    assert 0 < seen["timeout"] < timeout

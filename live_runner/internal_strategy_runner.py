@@ -3104,6 +3104,7 @@ class InternalStrategyRunner:
                         "Internal strategy entry has an unresolvable direction; skipping",
                         extra={
                             "data": {
+                                "alert": "internal_entry_direction_unresolvable",
                                 "deployment_id": state_key[0],
                                 "symbol": symbol,
                                 "bar_open": _iso(open_time),
@@ -3119,6 +3120,7 @@ class InternalStrategyRunner:
                         "Internal strategy entry levels are unreadable; skipping",
                         extra={
                             "data": {
+                                "alert": "internal_entry_levels_unreadable",
                                 "deployment_id": state_key[0],
                                 "symbol": symbol,
                                 "bar_open": _iso(open_time),
