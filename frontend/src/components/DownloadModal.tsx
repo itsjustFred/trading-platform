@@ -1,6 +1,7 @@
 import { useCallback, useEffect, useMemo, useRef, useState } from "react";
-import type { CSSProperties } from "react";
 import { ArrowRight, Download, Loader2, RotateCcw } from "lucide-react";
+
+import { Button, Field, FormSection, Input, Notice, Select, cn } from "../ui";
 
 import {
   downloadData,
@@ -204,7 +205,6 @@ interface DownloadSourceFieldsProps {
   symbols: string;
   onSourceChange: (value: string) => void;
   onSymbolsChange: (value: string) => void;
-  inputStyle: CSSProperties;
   isDukascopy: boolean;
   symbolsPlaceholder: string;
   dukascopyInstruments: DukascopyInstrument[] | null;
@@ -216,77 +216,60 @@ function DownloadSourceFields({
   symbols,
   onSourceChange,
   onSymbolsChange,
-  inputStyle,
   isDukascopy,
   symbolsPlaceholder,
   dukascopyInstruments,
   dukascopyRegistryFailed,
 }: Readonly<DownloadSourceFieldsProps>) {
   return (
-    <div
-      style={{
-        display: "grid",
-        gridTemplateColumns: "1.1fr 1fr",
-        gap: "14px",
-      }}
-    >
-      <div style={{ display: "grid", gap: "8px" }}>
-        <label htmlFor="download-source" style={fieldLabelStyle}>
-          Source
-        </label>
-        <select
-          id="download-source"
-          value={source}
-          onChange={(e) => onSourceChange(e.target.value)}
-          style={inputStyle}
-        >
-          <option value="dukascopy">Dukascopy</option>
-          <option value="yfinance">Yahoo Finance</option>
-          <option value="huggingface">HuggingFace (OHLCV-1m)</option>
-          <option value="alpaca">Alpaca</option>
-          <option value="dolthub">Dolthub (Update All)</option>
-        </select>
-      </div>
-      <div style={{ display: "grid", gap: "8px" }}>
-        <label htmlFor="download-symbols" style={fieldLabelStyle}>
-          {isDukascopy ? "Instrument set" : "Symbols"}
-        </label>
-        <input
-          id="download-symbols"
-          value={symbols}
-          onChange={(e) => onSymbolsChange(e.target.value)}
-          list={isDukascopy ? "dukascopy-instruments" : undefined}
-          placeholder={symbolsPlaceholder}
-          style={inputStyle}
-          disabled={source === "dolthub"}
-        />
-        {isDukascopy && (
-          <datalist id="dukascopy-instruments">
-            {dukascopyInstruments
-              ? dukascopyInstruments.map((inst) => (
-                  <option
-                    key={inst.symbol}
-                    value={inst.symbol}
-                    label={`${inst.name} · ${inst.asset_class}`}
-                  />
-                ))
-              : DUKASCOPY_INSTRUMENTS.map((inst) => (
-                  <option key={inst} value={inst} />
-                ))}
-          </datalist>
+    <div className="grid gap-3 md:grid-cols-2">
+      <Field label="Provider" help="Where the bars come from. Each provider keeps its own history depth.">
+        {(id) => (
+          <Select id={id} value={source} onChange={(event) => onSourceChange(event.target.value)}>
+            <option value="dukascopy">Dukascopy</option>
+            <option value="yfinance">Yahoo Finance</option>
+            <option value="huggingface">HuggingFace (OHLCV-1m)</option>
+            <option value="alpaca">Alpaca</option>
+            <option value="dolthub">Dolthub (Update All)</option>
+          </Select>
         )}
-        {isDukascopy && dukascopyInstruments === null && dukascopyRegistryFailed && (
-          <span
-            style={{
-              fontSize: "0.72rem",
-              color: "var(--color-text-muted)",
-            }}
-          >
-            Instrument suggestions unavailable — type any Dukascopy symbol
-            (e.g. EURUSD); the backend validates on submit.
-          </span>
+      </Field>
+      <Field
+        label={isDukascopy ? "Instrument set" : "Symbols"}
+        help={
+          source === "dolthub"
+            ? "Dolthub always updates the full dataset; symbols are ignored."
+            : "Comma-separated, e.g. EURUSD, XAUUSD."
+        }
+      >
+        {(id) => (
+          <>
+            <Input
+              id={id}
+              value={symbols}
+              onChange={(event) => onSymbolsChange(event.target.value)}
+              list={isDukascopy ? "dukascopy-instruments" : undefined}
+              placeholder={symbolsPlaceholder}
+              disabled={source === "dolthub"}
+            />
+            {isDukascopy && (
+              <datalist id="dukascopy-instruments">
+                {dukascopyInstruments
+                  ? dukascopyInstruments.map((inst) => (
+                      <option key={inst.symbol} value={inst.symbol} label={`${inst.name} · ${inst.asset_class}`} />
+                    ))
+                  : DUKASCOPY_INSTRUMENTS.map((inst) => <option key={inst} value={inst} />)}
+              </datalist>
+            )}
+          </>
         )}
-      </div>
+      </Field>
+      {isDukascopy && dukascopyInstruments === null && dukascopyRegistryFailed && (
+        <Notice tone="warning" className="md:col-span-2">
+          Instrument suggestions unavailable — type any Dukascopy symbol (e.g. EURUSD); the backend validates on
+          submit.
+        </Notice>
+      )}
     </div>
   );
 }
@@ -297,7 +280,6 @@ interface DownloadDateFieldsProps {
   minStart: string | undefined;
   onStartDateChange: (value: string) => void;
   onEndDateChange: (value: string) => void;
-  inputStyle: CSSProperties;
 }
 
 function DownloadDateFields({
@@ -306,59 +288,43 @@ function DownloadDateFields({
   minStart,
   onStartDateChange,
   onEndDateChange,
-  inputStyle,
 }: Readonly<DownloadDateFieldsProps>) {
   return (
-    <div
-      style={{
-        display: "grid",
-        gridTemplateColumns: "1fr 1fr",
-        gap: "14px",
-      }}
-    >
-      <div style={{ display: "grid", gap: "8px" }}>
-        <label htmlFor="download-start-date" style={fieldLabelStyle}>
-          Start date
-        </label>
-        <input
-          id="download-start-date"
-          type="date"
-          value={startDate}
-          min={minStart}
-          onChange={(e) => onStartDateChange(e.target.value)}
-          style={inputStyle}
-        />
-      </div>
-      <div style={{ display: "grid", gap: "8px" }}>
-        <label htmlFor="download-end-date" style={fieldLabelStyle}>
-          End date
-        </label>
-        <input
-          id="download-end-date"
-          type="date"
-          value={endDate}
-          onChange={(e) => onEndDateChange(e.target.value)}
-          style={inputStyle}
-        />
-      </div>
+    <div className="grid gap-3 md:grid-cols-2">
+      <Field
+        label="Start date"
+        help={
+          minStart
+            ? `On or after ${minStart}, the earliest Dukascopy coverage for the selection.`
+            : "Empty = the earliest known date for each timeframe."
+        }
+      >
+        {(id) => (
+          <Input
+            id={id}
+            type="date"
+            value={startDate}
+            min={minStart}
+            onChange={(event) => onStartDateChange(event.target.value)}
+          />
+        )}
+      </Field>
+      <Field label="End date">
+        {(id) => (
+          <Input id={id} type="date" value={endDate} onChange={(event) => onEndDateChange(event.target.value)} />
+        )}
+      </Field>
     </div>
   );
 }
 
-function tfButtonStyle(active: boolean): CSSProperties {
-  return {
-    border: `1px solid ${active ? "rgba(96, 165, 250, 0.5)" : "rgba(148, 163, 184, 0.18)"}`,
-    background: active
-      ? "linear-gradient(135deg, rgba(59, 130, 246, 0.22), rgba(14, 165, 233, 0.08))"
-      : "rgba(15, 23, 42, 0.56)",
-    color: active ? "#dbeafe" : "var(--color-text-muted)",
-    borderRadius: "999px",
-    padding: "6px 11px",
-    fontSize: "0.74rem",
-    cursor: "pointer",
-    fontWeight: 700,
-    letterSpacing: "0.04em",
-  };
+function tfButtonClass(active: boolean): string {
+  return cn(
+    "h-7 cursor-pointer rounded-full border px-3 font-mono text-xs font-semibold uppercase tracking-wider transition-colors",
+    active
+      ? "border-primary/50 bg-primary/15 text-primary"
+      : "border-border text-muted-foreground hover:text-foreground",
+  );
 }
 
 interface DukascopyCoveragePanelProps {
@@ -373,21 +339,12 @@ interface DukascopyCoveragePanelProps {
   error: string;
 }
 
-const coverageBadgeStyle = (available: boolean): CSSProperties => ({
-  display: "inline-flex",
-  alignItems: "center",
-  gap: "6px",
-  padding: "6px 10px",
-  borderRadius: "999px",
-  border: `1px solid ${
-    available ? "rgba(34, 197, 94, 0.28)" : "rgba(148, 163, 184, 0.18)"
-  }`,
-  background: available ? "rgba(34, 197, 94, 0.12)" : "rgba(15, 23, 42, 0.72)",
-  color: available ? "#bbf7d0" : "var(--color-text-muted)",
-  fontSize: "0.74rem",
-  fontWeight: 700,
-  whiteSpace: "nowrap",
-});
+function coverageBadgeClass(available: boolean): string {
+  return cn(
+    "inline-flex items-center gap-1.5 whitespace-nowrap rounded-full border px-2.5 py-1 font-mono text-[11px] font-semibold",
+    available ? "border-success/30 bg-success/15 text-success" : "border-border bg-background/60 text-muted-foreground",
+  );
+}
 
 function DukascopyCoveragePanel({
   coverageRows,
@@ -399,160 +356,70 @@ function DukascopyCoveragePanel({
 }: Readonly<DukascopyCoveragePanelProps>) {
   if (!loaded) {
     return (
-      <div
-        style={{
-          display: "inline-flex",
-          alignItems: "center",
-          gap: "8px",
-          fontSize: "0.82rem",
-          color: "var(--color-text-muted)",
-        }}
-      >
-        <Loader2 size={14} className="animate-spin" />
+      <div className="inline-flex items-center gap-2 text-xs text-muted-foreground">
+        <Loader2 className="h-3.5 w-3.5 animate-spin" />
         Loading timeframe coverage…
       </div>
     );
   }
   if (error) {
-    return <div style={{ fontSize: "0.82rem", color: "#fca5a5" }}>{error}</div>;
+    return <div className="text-xs text-destructive">{error}</div>;
   }
   if (coverageRows.length === 0) {
     return (
-      <div
-        style={{
-          fontSize: "0.8rem",
-          color: "var(--color-text-muted)",
-        }}
-      >
-        Enter one or more instruments and select at least one timeframe to
-        inspect coverage.
+      <div className="text-xs text-muted-foreground">
+        Enter one or more instruments and select at least one timeframe to inspect coverage.
       </div>
     );
   }
   return (
-    <>
-      <div style={{ display: "grid", gap: "10px" }}>
-        {coverageRows.map((row) => (
-          <div
-            key={row.timeframe}
-            style={{
-              padding: "12px",
-              borderRadius: "14px",
-              border: "1px solid rgba(148, 163, 184, 0.12)",
-              background: "rgba(2, 6, 23, 0.32)",
-              display: "grid",
-              gap: "10px",
-            }}
-          >
-            <div
-              style={{
-                display: "flex",
-                justifyContent: "space-between",
-                gap: "10px",
-                alignItems: "center",
-                flexWrap: "wrap",
-              }}
-            >
-              <div
-                style={{
-                  display: "inline-flex",
-                  alignItems: "center",
-                  gap: "8px",
-                  fontWeight: 800,
-                  color: "#e2e8f0",
-                }}
-              >
-                <span
-                  style={{
-                    ...coverageBadgeStyle(row.available),
-                    textTransform: "uppercase",
-                    letterSpacing: "0.08em",
-                  }}
-                >
-                  {formatCoverageTimeframe(row.timeframe)}
-                </span>
-                <span style={{ fontSize: "0.8rem" }}>
-                  {row.availableCount}/{row.symbolCount} available
-                </span>
-              </div>
-              <div
-                style={{
-                  fontSize: "0.78rem",
-                  color: "var(--color-text-muted)",
-                }}
-              >
-                {row.start ? `Available since ${row.start}` : "Not found"}
-              </div>
+    <div className="flex flex-col gap-3">
+      {coverageRows.map((row) => (
+        <div key={row.timeframe} className="flex flex-col gap-2 rounded-md border border-border bg-background/60 p-3">
+          <div className="flex flex-wrap items-center justify-between gap-2">
+            <div className="flex items-center gap-2">
+              <span className={cn(coverageBadgeClass(row.available), "uppercase tracking-wider")}>
+                {formatCoverageTimeframe(row.timeframe)}
+              </span>
+              <span className="font-mono text-xs tabular-nums">
+                {row.availableCount}/{row.symbolCount} available
+              </span>
             </div>
-
-            <div
-              style={{
-                display: "flex",
-                flexWrap: "wrap",
-                gap: "8px",
-              }}
-            >
-              {symbols.map((symbol) => {
-                const coverage = coverageBySymbol[symbol]?.[row.timeframe];
-                const available = Boolean(
-                  coverage?.available && coverage?.start,
-                );
-                return (
-                  <span
-                    key={`${symbol}-${row.timeframe}`}
-                    style={coverageBadgeStyle(available)}
-                  >
-                    {symbol} · {available ? coverage?.start : "Not found"}
-                  </span>
-                );
-              })}
+            <div className="text-xs text-muted-foreground">
+              {row.start ? `Available since ${row.start}` : "Not found"}
             </div>
-
-            {!row.available && row.missingSymbols.length > 0 && (
-              <div
-                style={{
-                  fontSize: "0.74rem",
-                  color: "var(--color-text-muted)",
-                }}
-                title={row.missingSymbols.join(", ")}
-              >
-                Missing: {formatMissingSymbols(row.missingSymbols)}
-              </div>
-            )}
           </div>
-        ))}
-      </div>
+          <div className="flex flex-wrap gap-1.5">
+            {symbols.map((symbol) => {
+              const coverage = coverageBySymbol[symbol]?.[row.timeframe];
+              const available = Boolean(coverage?.available && coverage?.start);
+              return (
+                <span key={`${symbol}-${row.timeframe}`} className={coverageBadgeClass(available)}>
+                  {symbol} · {available ? coverage?.start : "Not found"}
+                </span>
+              );
+            })}
+          </div>
+          {!row.available && row.missingSymbols.length > 0 && (
+            <div className="text-[11px] text-muted-foreground" title={row.missingSymbols.join(", ")}>
+              Missing: {formatMissingSymbols(row.missingSymbols)}
+            </div>
+          )}
+        </div>
+      ))}
       {minStart ? (
-        <div
-          style={{
-            fontSize: "0.78rem",
-            color: "#bfdbfe",
-          }}
-        >
-          Explicit Start Date must be on or after <strong>{minStart}</strong>{" "}
-          for selected timeframe entries with known Dukascopy coverage.
+        <div className="text-xs text-primary">
+          Explicit Start Date must be on or after <strong>{minStart}</strong> for selected timeframe entries with known
+          Dukascopy coverage.
         </div>
       ) : (
-        <div
-          style={{
-            fontSize: "0.78rem",
-            color: "var(--color-text-muted)",
-          }}
-        >
-          No known Dukascopy start dates for the selected instrument/timeframe
-          scope.
+        <div className="text-xs text-muted-foreground">
+          No known Dukascopy start dates for the selected instrument/timeframe scope.
         </div>
       )}
-    </>
+    </div>
   );
 }
-
-const fieldLabelStyle: CSSProperties = {
-  fontSize: "0.76rem",
-  letterSpacing: "0.08em",
-  textTransform: "uppercase",
-  color: "var(--color-text-muted)",
-};
 
 export function DownloadModal({
   open,
@@ -846,15 +713,6 @@ export function DownloadModal({
     [jobId, onTaskFinished],
   );
 
-  const inputStyle: CSSProperties = {
-    background: "rgba(15, 23, 42, 0.75)",
-    border: "1px solid rgba(148, 163, 184, 0.18)",
-    color: "var(--color-text)",
-    padding: "11px 12px",
-    borderRadius: "12px",
-    width: "100%",
-  };
-
   const toggleTimeframe = (tf: string) => {
     setSelectedTimeframes((prev) =>
       prev.includes(tf) ? prev.filter((x) => x !== tf) : [...prev, tf],
@@ -932,347 +790,141 @@ export function DownloadModal({
       title="Download Data"
       width={isStreaming ? "860px" : "760px"}
     >
-      <div style={{ display: "grid", gap: "18px" }}>
-        {!isStreaming ? (
-          <>
-            <div
-              style={{
-                display: "grid",
-                gap: "14px",
-                padding: "18px",
-                borderRadius: "18px",
-                border: "1px solid rgba(96, 165, 250, 0.14)",
-                background:
-                  "linear-gradient(135deg, rgba(15, 23, 42, 0.86), rgba(17, 24, 39, 0.94))",
-              }}
-            >
-              <div
-                style={{
-                  display: "flex",
-                  justifyContent: "space-between",
-                  gap: "12px",
-                  alignItems: "center",
-                }}
-              >
-                <div>
-                  <div
-                    style={{
-                      fontSize: "0.75rem",
-                      textTransform: "uppercase",
-                      letterSpacing: "0.18em",
-                      color: "#7dd3fc",
-                    }}
+      {!isStreaming ? (
+        <div className="flex flex-col gap-4">
+          <FormSection
+            title="Scope"
+            description="Pick a provider, the instruments and the timeframes to fetch."
+          >
+            <DownloadSourceFields
+              source={source}
+              symbols={symbols}
+              onSourceChange={handleSourceChange}
+              onSymbolsChange={setSymbols}
+              isDukascopy={isDukascopy}
+              symbolsPlaceholder={symbolsPlaceholder}
+              dukascopyInstruments={dukascopyInstruments}
+              dukascopyRegistryFailed={dukascopyRegistryFailed}
+            />
+
+            {source !== "dolthub" && (
+              <>
+                <div className="flex flex-col gap-1.5">
+                  <span
+                    id="download-timeframes"
+                    className="text-[11px] font-medium uppercase tracking-wider text-muted-foreground"
                   >
-                    Remote ingestion
-                  </div>
-                  <div style={{ fontSize: "1.18rem", fontWeight: 700 }}>
-                    Queue a new market data import
-                  </div>
-                </div>
-                <div
-                  style={{
-                    fontSize: "0.78rem",
-                    color: "var(--color-text-muted)",
-                    maxWidth: "220px",
-                    textAlign: "right",
-                  }}
-                >
-                  Pick a source, define the symbol scope, then stream the
-                  backend logs inline.
-                </div>
-              </div>
-
-              <DownloadSourceFields
-                source={source}
-                symbols={symbols}
-                onSourceChange={handleSourceChange}
-                onSymbolsChange={setSymbols}
-                inputStyle={inputStyle}
-                isDukascopy={isDukascopy}
-                symbolsPlaceholder={symbolsPlaceholder}
-                dukascopyInstruments={dukascopyInstruments}
-                dukascopyRegistryFailed={dukascopyRegistryFailed}
-              />
-
-              {source !== "dolthub" && (
-                <>
-                  <div style={{ display: "grid", gap: "8px" }}>
-                    <span
-                      id="download-timeframes"
-                      style={{
-                        fontSize: "0.76rem",
-                        letterSpacing: "0.08em",
-                        textTransform: "uppercase",
-                        color: "var(--color-text-muted)",
-                      }}
-                    >
-                      Timeframes
-                    </span>
-                    <fieldset
-                      aria-labelledby="download-timeframes"
-                      style={{
-                        display: "flex",
-                        flexWrap: "wrap",
-                        gap: "8px",
-                        border: "none",
-                        margin: 0,
-                        padding: 0,
-                      }}
-                    >
-                      {timeframeOptions.map((tf) => (
+                    Timeframes
+                  </span>
+                  <fieldset aria-labelledby="download-timeframes" className="m-0 flex flex-wrap gap-1.5 border-0 p-0">
+                    {timeframeOptions.map((tf) => {
+                      const active = selectedTimeframes.includes(tf);
+                      return (
                         <button
                           key={tf}
                           type="button"
+                          aria-pressed={active}
                           onClick={() => toggleTimeframe(tf)}
-                          style={tfButtonStyle(selectedTimeframes.includes(tf))}
+                          className={tfButtonClass(active)}
                         >
                           {tf}
                         </button>
-                      ))}
-                    </fieldset>
-                  </div>
-
-                  {isDukascopy && (
-                    <div
-                      style={{
-                        fontSize: "0.8rem",
-                        color: "var(--color-text-muted)",
-                        lineHeight: 1.6,
-                      }}
-                    >
-                      Dukascopy downloads run the in-repo pipeline: minute
-                      data is fetched once and every selected timeframe is
-                      published with both bid and ask sides. Tick and
-                      1-second bars come from the hourly tick feed; 30-minute
-                      and monthly bars are resampled like the rest.
-                    </div>
-                  )}
-
-                  <DownloadDateFields
-                    startDate={startDate}
-                    endDate={endDate}
-                    minStart={
-                      isDukascopy && dukascopyMinStart
-                        ? dukascopyMinStart
-                        : undefined
-                    }
-                    onStartDateChange={setStartDate}
-                    onEndDateChange={setEndDate}
-                    inputStyle={inputStyle}
-                  />
-                </>
-              )}
-            </div>
-
-            {isDukascopy &&
-              parsedSymbols.length > 0 &&
-              requestedTimeframes.length > 0 && (
-                <div
-                  style={{
-                    display: "grid",
-                    gap: "10px",
-                    padding: "12px",
-                    borderRadius: "14px",
-                    background: "rgba(15, 23, 42, 0.56)",
-                    border: "1px solid rgba(148, 163, 184, 0.16)",
-                  }}
-                >
-                  <div style={fieldLabelStyle}>
-                    Dukascopy coverage by timeframe
-                  </div>
-                  <DukascopyCoveragePanel
-                    coverageRows={dukascopyTimeframeCoverage}
-                    coverageBySymbol={dukascopyCoverage}
-                    symbols={parsedSymbols}
-                    minStart={dukascopyMinStart}
-                    loaded={dukascopyCoverageLoaded}
-                    error={dukascopyCoverageError}
-                  />
+                      );
+                    })}
+                  </fieldset>
                 </div>
-              )}
-            {isDukascopy && !startDate && !requestsTickScope && (
-              <div
-                style={{
-                  fontSize: "0.78rem",
-                  color: "var(--color-text-muted)",
-                }}
-              >
-                If Start Date is empty, the download will start from the
-                earliest known date for each timeframe (or provider default when
-                coverage is unknown).
-              </div>
-            )}
-            {isDukascopy && requestsTickScope && (
-              <div
-                style={{
-                  fontSize: "0.78rem",
-                  color: "var(--color-text-muted)",
-                }}
-              >
-                Tick and 1-second downloads require an explicit start date —
-                the field is pre-filled with the last {TICK_SCOPE_LOOKBACK_DAYS}{" "}
-                days; adjust it to widen or narrow the window.
-              </div>
-            )}
-            {error && (
-              <div style={{ color: "#fca5a5", fontSize: "0.82rem" }}>
-                {error}
-              </div>
-            )}
 
-            <div
-              style={{
-                display: "flex",
-                justifyContent: "space-between",
-                alignItems: "center",
-                gap: "12px",
-              }}
-            >
-              <div
-                style={{ fontSize: "0.8rem", color: "var(--color-text-muted)" }}
-              >
-                Starting the job will hand it off to the global Task Manager.
-              </div>
-              <div style={{ display: "flex", gap: "10px" }}>
-                <button
-                  type="button"
-                  onClick={onClose}
-                  style={{
-                    padding: "10px 14px",
-                    borderRadius: "12px",
-                    border: "1px solid var(--color-border)",
-                    background: "transparent",
-                    color: "var(--color-text)",
-                    cursor: "pointer",
-                  }}
-                >
-                  Cancel
-                </button>
-                <button
-                  type="button"
-                  onClick={handleSubmit}
-                  style={{
-                    display: "inline-flex",
-                    alignItems: "center",
-                    gap: "10px",
-                    padding: "10px 16px",
-                    borderRadius: "12px",
-                    border: "none",
-                    background: "linear-gradient(135deg, #2563eb, #0ea5e9)",
-                    color: "#eff6ff",
-                    cursor: "pointer",
-                    fontWeight: 700,
-                  }}
-                >
-                  <Download size={16} /> Start download
-                </button>
-              </div>
-            </div>
-          </>
-        ) : (
-          <>
-            <div
-              style={{
-                display: "flex",
-                justifyContent: "space-between",
-                alignItems: "center",
-                gap: "12px",
-              }}
-            >
-              <div
-                style={{ display: "flex", alignItems: "center", gap: "10px" }}
-              >
-                {statusIcon}
-                <div>
-                  <div
-                    style={{
-                      fontSize: "0.82rem",
-                      textTransform: "uppercase",
-                      letterSpacing: "0.16em",
-                      color: "var(--color-text-muted)",
-                    }}
-                  >
-                    Task stream
-                  </div>
-                  <div style={{ fontSize: "1.05rem", fontWeight: 700 }}>
-                    Download task is {jobStatus}
-                  </div>
-                </div>
-              </div>
-              <div
-                style={{
-                  fontSize: "0.8rem",
-                  color: "var(--color-text-muted)",
-                  textAlign: "right",
-                }}
-              >
-                Inputs are locked while the backend job is active.
-              </div>
-            </div>
-
-            <LiveTerminal jobId={jobId} onStatusChange={handleStatusChange} />
-
-            <div
-              style={{
-                display: "flex",
-                justifyContent: "space-between",
-                alignItems: "center",
-                gap: "12px",
-              }}
-            >
-              <div
-                style={{ fontSize: "0.8rem", color: "var(--color-text-muted)" }}
-              >
-                You can keep this window open to tail the logs or close it and
-                continue elsewhere.
-              </div>
-              <div style={{ display: "flex", gap: "10px" }}>
-                {isTerminalTaskStatus(jobStatus) && (
-                  <button
-                    type="button"
-                    onClick={resetStream}
-                    style={{
-                      display: "inline-flex",
-                      alignItems: "center",
-                      gap: "8px",
-                      padding: "10px 14px",
-                      borderRadius: "12px",
-                      border: "1px solid var(--color-border)",
-                      background: "transparent",
-                      color: "var(--color-text)",
-                      cursor: "pointer",
-                    }}
-                  >
-                    <RotateCcw size={15} /> Queue another
-                  </button>
+                {isDukascopy && (
+                  <p className="text-xs leading-relaxed text-muted-foreground">
+                    Dukascopy downloads run the in-repo pipeline: minute data is fetched once and every selected
+                    timeframe is published with both bid and ask sides. Tick and 1-second bars come from the hourly
+                    tick feed; 30-minute and monthly bars are resampled like the rest.
+                  </p>
                 )}
-                <button
-                  type="button"
-                  onClick={onClose}
-                  style={{
-                    display: "inline-flex",
-                    alignItems: "center",
-                    gap: "8px",
-                    padding: "10px 14px",
-                    borderRadius: "12px",
-                    border: "none",
-                    background:
-                      "linear-gradient(135deg, rgba(37, 99, 235, 0.9), rgba(14, 165, 233, 0.9))",
-                    color: "#eff6ff",
-                    cursor: "pointer",
-                    fontWeight: 700,
-                  }}
-                >
-                  {isTerminalTaskStatus(jobStatus)
-                    ? "Close terminal"
-                    : "Hide terminal"}
-                  <ArrowRight size={15} />
-                </button>
+
+                <DownloadDateFields
+                  startDate={startDate}
+                  endDate={endDate}
+                  minStart={isDukascopy && dukascopyMinStart ? dukascopyMinStart : undefined}
+                  onStartDateChange={setStartDate}
+                  onEndDateChange={setEndDate}
+                />
+              </>
+            )}
+          </FormSection>
+
+          {isDukascopy && parsedSymbols.length > 0 && requestedTimeframes.length > 0 && (
+            <FormSection title="Dukascopy coverage by timeframe">
+              <DukascopyCoveragePanel
+                coverageRows={dukascopyTimeframeCoverage}
+                coverageBySymbol={dukascopyCoverage}
+                symbols={parsedSymbols}
+                minStart={dukascopyMinStart}
+                loaded={dukascopyCoverageLoaded}
+                error={dukascopyCoverageError}
+              />
+            </FormSection>
+          )}
+
+          {isDukascopy && !startDate && !requestsTickScope && (
+            <p className="text-xs text-muted-foreground">
+              If Start Date is empty, the download will start from the earliest known date for each timeframe (or
+              provider default when coverage is unknown).
+            </p>
+          )}
+          {isDukascopy && requestsTickScope && (
+            <Notice tone="warning">
+              Tick and 1-second downloads require an explicit start date — the field is pre-filled with the last{" "}
+              {TICK_SCOPE_LOOKBACK_DAYS} days; adjust it to widen or narrow the window.
+            </Notice>
+          )}
+          {error && <Notice tone="danger">{error}</Notice>}
+
+          <div className="flex flex-wrap items-center justify-between gap-3 border-t border-border pt-4">
+            <p className="text-xs text-muted-foreground">Starting the job hands it to the global Task Manager.</p>
+            <div className="flex gap-2">
+              <Button variant="outline" onClick={onClose}>
+                Cancel
+              </Button>
+              <Button variant="primary" onClick={handleSubmit} icon={<Download className="h-3.5 w-3.5" />}>
+                Start download
+              </Button>
+            </div>
+          </div>
+        </div>
+      ) : (
+        <div className="flex flex-col gap-4">
+          <div className="flex flex-wrap items-center justify-between gap-3">
+            <div className="flex items-center gap-2.5">
+              {statusIcon}
+              <div>
+                <div className="text-[10px] uppercase tracking-widest text-muted-foreground">Task stream</div>
+                <div className="text-sm font-semibold">Download task is {jobStatus}</div>
               </div>
             </div>
-          </>
-        )}
-      </div>
+            <p className="text-xs text-muted-foreground">Inputs are locked while the backend job is active.</p>
+          </div>
+
+          <LiveTerminal jobId={jobId} onStatusChange={handleStatusChange} />
+
+          <div className="flex flex-wrap items-center justify-between gap-3 border-t border-border pt-4">
+            <p className="text-xs text-muted-foreground">
+              You can keep this window open to tail the logs or close it and continue elsewhere.
+            </p>
+            <div className="flex gap-2">
+              {isTerminalTaskStatus(jobStatus) && (
+                <Button variant="outline" onClick={resetStream} icon={<RotateCcw className="h-3.5 w-3.5" />}>
+                  Queue another
+                </Button>
+              )}
+              <Button variant="primary" onClick={onClose}>
+                {isTerminalTaskStatus(jobStatus) ? "Close terminal" : "Hide terminal"}
+                <ArrowRight className="h-3.5 w-3.5" />
+              </Button>
+            </div>
+          </div>
+        </div>
+      )}
     </Modal>
   );
 }
