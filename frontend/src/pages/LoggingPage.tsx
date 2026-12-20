@@ -257,7 +257,7 @@ export function LoggingPage() {
   const activeLabel = activeLogFile === ALL_LOGS ? "All logs" : activeLogFile || "No file";
 
   return (
-    <div className="flex min-h-0 flex-col">
+    <div className="flex h-screen min-h-0 flex-col">
       <PageHeader
         title="Logs"
         description={`${fileCount} files · ${lines.length.toLocaleString("en-US")} lines loaded`}
@@ -306,7 +306,7 @@ export function LoggingPage() {
         />
       </PageHeader>
 
-      <PageBody className="min-h-0 flex-1">
+      <PageBody className="flex min-h-0 flex-1 flex-col">
         <div className="grid min-h-0 flex-1 gap-4 md:grid-cols-[240px_minmax(0,1fr)]">
           <LogFileList
             files={visibleFiles}
