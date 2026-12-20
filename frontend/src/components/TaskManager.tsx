@@ -6,7 +6,7 @@ import { listDataTasks } from "../api/client";
 import type { DataTaskStatusResponse } from "../api/types";
 import { isActiveTaskStatus } from "../lib/taskStatus";
 
-export function TaskManager() {
+export function TaskManager({ collapsed = false }: { collapsed?: boolean } = {}) {
   const [tasks, setTasks] = useState<DataTaskStatusResponse[]>([]);
 
   useEffect(() => {
@@ -54,59 +54,25 @@ export function TaskManager() {
   const summaryLabel = `${runningCount} running · ${tasks.length} total`;
 
   return (
-    <div style={{ display: "grid", gap: "10px", alignSelf: "start" }}>
-      <Link
-        to="/tasks"
-        style={{
-          display: "flex",
-          justifyContent: "space-between",
-          alignItems: "center",
-          gap: "14px",
-          width: "100%",
-          padding: "14px 16px",
-          borderRadius: "18px",
-          border: "1px solid rgba(96, 165, 250, 0.18)",
-          background:
-            "linear-gradient(135deg, rgba(15, 23, 42, 0.94), rgba(17, 24, 39, 0.98))",
-          color: "var(--color-text)",
-          boxShadow: "0 16px 40px rgba(0, 0, 0, 0.18)",
-          textDecoration: "none",
-        }}
-      >
-        <div style={{ display: "flex", alignItems: "center", gap: "12px" }}>
-          <div
-            style={{
-              display: "inline-flex",
-              alignItems: "center",
-              justifyContent: "center",
-              width: "40px",
-              height: "40px",
-              borderRadius: "14px",
-              background: "rgba(37, 99, 235, 0.16)",
-              color: runningCount > 0 ? "#67e8f9" : "#cbd5f5",
-              flexShrink: 0,
-            }}
-          >
-            <Activity size={18} />
-          </div>
-          <div>
-            <div
-              style={{
-                fontSize: "0.72rem",
-                letterSpacing: "0.16em",
-                textTransform: "uppercase",
-                color: "var(--color-text-muted)",
-              }}
-            >
-              Task Hub
-            </div>
-            <div style={{ marginTop: "4px", fontSize: "0.9rem", fontWeight: 700 }}>
-              {summaryLabel}
-            </div>
-          </div>
-        </div>
-        <div style={{ color: "#7dd3fc", fontWeight: 700, fontSize: "0.8rem" }}>Open</div>
-      </Link>
-    </div>
+    <Link
+      to="/tasks"
+      title={`Tasks: ${summaryLabel}`}
+      className={`flex items-center gap-2 rounded-md px-2 py-1.5 text-xs text-muted-foreground hover:bg-sidebar-accent hover:text-foreground ${
+        collapsed ? "justify-center" : ""
+      }`}
+    >
+      <span className="relative inline-flex">
+        <Activity size={14} className={runningCount > 0 ? "text-primary" : undefined} />
+        {runningCount > 0 ? (
+          <span className="absolute -right-1 -top-1 h-1.5 w-1.5 rounded-full bg-primary" />
+        ) : null}
+      </span>
+      {collapsed ? null : (
+        <>
+          <span>Tasks</span>
+          <span className="ml-auto font-mono text-[10px]">{summaryLabel}</span>
+        </>
+      )}
+    </Link>
   );
 }
