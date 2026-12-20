@@ -38,6 +38,7 @@ Keep it small: two to four runs, each at most about two years on H1 and a few mo
 Each run also needs **enough trades to compare**: aim for 20 or more per run. Below 10 across both sides the parity comment warns "too few to say much" (`scripts/parity_compare.py::_LOW_TRADE_WARNING`), and a run with 0–3 trades cannot tell a faithful port from a dead one. Before you push, check the file with `python -m scripts.mt5_parity plan --parity strategies/<name>/mt5/parity.yaml` (it validates the YAML and prints the runs CI will start), then run the port natively on each window the way `.github/workflows/backtest-platform.yml` does and count its trades:
 
 ```bash
+rm -rf /tmp/<name>-specs /tmp/<name>-jobs   # stale run_*.yaml from an earlier window would run too
 sha=$(python -m runner.job manifest-sha --source dukascopy --data-dir <ohlcv data root>)
 python -m scripts.mt5_parity write-platform-specs --parity strategies/<name>/mt5/parity.yaml \
     --manifest-sha "$sha" --source dukascopy --out-dir /tmp/<name>-specs
