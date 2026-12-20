@@ -20,7 +20,15 @@ import {
   type BacktestFormState,
 } from "../src/lib/backtestForm.ts";
 import { EMPTY_RULES_FORM } from "../src/lib/backtestRules.ts";
-import type { DataSymbolEntry } from "../src/api/types.ts";
+import {
+  overlayParameterPrefill,
+  prefillFromBacktest,
+} from "../src/features/backtests/prefillFromBacktest.ts";
+import type {
+  BacktestInfo,
+  DataSymbolEntry,
+  StrategyMeta,
+} from "../src/api/types.ts";
 
 function baseForm(overrides: Partial<BacktestFormState> = {}): BacktestFormState {
   return {
@@ -371,4 +379,243 @@ test("summary line and short capital formatting", () => {
     formatBacktestSummary(baseForm({ symbols: "", timeframe: "1d", start: "", end: "" })),
     "No symbol · 1d · earliest → latest · $100k",
   );
+});
+
+test("explicit cost fields replace conflicting strategy cost parameters", () => {
+  const costParameters = {
+    fee_rate: { kind: "number" as const, value: "0.0002" },
+    fee_flat_per_trade: { kind: "number" as const, value: "1" },
+    fee_model: { kind: "string" as const, value: "maker" },
+    fees: { kind: "string" as const, value: "zero" },
+    slippage: { kind: "string" as const, value: "spread" },
+    slippage_bps: { kind: "number" as const, value: "3" },
+    slippage_defaults: { kind: "string" as const, value: "fx=1" },
+    period: { kind: "number" as const, value: "20" },
+  };
+
+  // Unspecified slippage keeps the strategy's slippage parameters.
+  const zero = payloadOf({ feesMode: "zero", parameters: costParameters });
+  assert.equal(zero.fees, "zero");
+  assert.deepEqual(zero.parameters, {
+    slippage: "spread",
+    slippage_bps: 3,
+    slippage_defaults: "fx=1",
+    period: 20,
+  });
+
+  const custom = payloadOf({
+    feesMode: "custom",
+    feeRatePct: "0.02",
+    parameters: costParameters,
+  });
+  assert.deepEqual(custom.fees, { rate: 0.0002 });
+  assert.deepEqual(custom.parameters, {
+    slippage: "spread",
+    slippage_bps: 3,
+    slippage_defaults: "fx=1",
+    period: 20,
+  });
+
+  // Strategy default omits `fees` and sends the strategy's own fee parameters.
+  const strategy = payloadOf(
+    { feesMode: "strategy", parameters: costParameters },
+    { strategyFeeDefaults: true },
+  );
+  assert.equal("fees" in strategy, false);
+  assert.equal(strategy.parameters?.fee_rate, 0.0002);
+  assert.equal(strategy.parameters?.fee_model, "maker");
+
+  // An explicit slippage field owns the whole slippage parameter group.
+  const explicitSlippage = payloadOf({
+    feesMode: "zero",
+    parameters: costParameters,
+    slippage: "bps",
+    slippageBps: "2.5",
+  });
+  assert.equal(explicitSlippage.slippage, "bps");
+  assert.equal(explicitSlippage.slippage_bps, 2.5);
+  assert.deepEqual(explicitSlippage.parameters, { period: 20 });
+
+  // Replaced cost parameters are not validated because they are not sent.
+  const ignored = payloadOf({
+    feesMode: "zero",
+    parameters: {
+      ...costParameters,
+      fee_rate: { kind: "number", value: "not-a-number" },
+    },
+  });
+  assert.equal(ignored.parameters?.fee_rate, undefined);
+  assert.equal(ignored.parameters?.period, 20);
+
+  // With the strategy's own fee it is still validated like any parameter.
+  const invalidStrategyCost = errorsOf(
+    {
+      feesMode: "strategy",
+      parameters: {
+        ...costParameters,
+        fee_rate: { kind: "number", value: "not-a-number" },
+      },
+    },
+    { strategyFeeDefaults: true },
+  );
+  assert.match(invalidStrategyCost.parameters?.fee_rate ?? "", /valid number/);
+});
+
+function makeStrategy(overrides: Partial<StrategyMeta> = {}): StrategyMeta {
+  return {
+    slug: "example-sma",
+    name: "Example SMA",
+    version: "1.0.0",
+    file: "strategies/example_sma/example_sma.py",
+    created_at: "2026-01-01T00:00:00Z",
+    source_url: "",
+    notes: "",
+    tags: {},
+    type: [],
+    source: "",
+    asset_class: [],
+    complexity: "",
+    engine: "native",
+    parameters: { period: 20 },
+    backtest_count: 0,
+    best_sharpe: null,
+    ...overrides,
+  };
+}
+
+function makeInfo(overrides: Partial<BacktestInfo> = {}): BacktestInfo {
+  return {
+    id: "bt_123",
+    title: "Old run",
+    notes: "",
+    strategy: "example-sma",
+    strategy_slug: "example-sma",
+    strategy_display_name: "Example SMA",
+    strategy_file: "strategies/example_sma/example_sma.py",
+    engine: "native",
+    symbols: ["NAS100", "AAPL"],
+    timeframe: { start: "2020-01-01T00:00:00+00:00", end: "2025-06-30T21:00:00+00:00" },
+    data_timeframe: "1h",
+    timeframes: ["1h"],
+    initial_capital: 50000,
+    created_at: "2026-01-02T00:00:00Z",
+    trade_count: 10,
+    parameters: {},
+    has_equity_curve: true,
+    has_indicators: false,
+    ...overrides,
+  };
+}
+
+test("prefillFromBacktest maps an old run's settings and costs", () => {
+  const info = makeInfo({
+    risk_config: {
+      risk_per_trade_pct: 0.02,
+      max_position_exposure_pct: 1.5,
+      max_leverage: 20,
+      modeling_resolution: "1m",
+    },
+    parameters: {
+      period: 30,
+      use_filter: false,
+      fee_rate: 0.0005,
+      fee_flat_per_trade: 1,
+      slippage: "bps",
+      slippage_bps: 2.5,
+    },
+  });
+  const prefill = prefillFromBacktest(info, [makeStrategy()]);
+  assert.equal(prefill.patch.strategy, "strategies/example_sma/example_sma.py");
+  assert.equal(prefill.patch.symbols, "NAS100, AAPL");
+  assert.equal(prefill.patch.timeframe, "1h");
+  assert.equal(prefill.patch.start, "2020-01-01");
+  assert.equal(prefill.patch.end, "2025-06-30");
+  assert.equal(prefill.patch.capital, "50000");
+  assert.equal(prefill.patch.riskPct, "2");
+  assert.equal(prefill.patch.maxPositionPct, "1.5");
+  assert.equal(prefill.patch.maxLeverage, "20");
+  assert.equal(prefill.patch.modelingResolution, "1m");
+  assert.equal(prefill.patch.feesMode, "custom");
+  assert.equal(prefill.patch.feeRatePct, "0.05");
+  assert.equal(prefill.patch.feeFlat, "1");
+  assert.equal(prefill.patch.slippage, "bps");
+  assert.equal(prefill.patch.slippageBps, "2.5");
+  assert.equal(prefill.leveragePrefilled, true);
+  assert.equal(prefill.modelingPrefilled, true);
+  assert.deepEqual(prefill.parameterOverrides, {
+    period: 30,
+    use_filter: false,
+  });
+});
+
+test("prefillFromBacktest handles zero fees, strategy fee params and missing risk config", () => {
+  const zeroFees = prefillFromBacktest(
+    makeInfo({
+      parameters: { fees: "zero", slippage: "zero" },
+    }),
+    [makeStrategy()],
+  );
+  assert.equal(zeroFees.patch.feesMode, "zero");
+  assert.equal(zeroFees.patch.slippage, "none");
+  assert.equal(zeroFees.leveragePrefilled, false);
+  assert.equal(zeroFees.modelingPrefilled, false);
+  assert.equal("maxLeverage" in zeroFees.patch, false);
+  assert.deepEqual(zeroFees.parameterOverrides, {});
+
+  // A run with no cost keys stays unselected so the form demands a declaration.
+  const noCosts = prefillFromBacktest(makeInfo(), [makeStrategy()]);
+  assert.equal("feesMode" in noCosts.patch, false);
+  assert.equal("slippage" in noCosts.patch, false);
+
+  const feeModel = prefillFromBacktest(
+    makeInfo({ parameters: { fee_model: "custom-model" } }),
+    [makeStrategy()],
+  );
+  assert.equal(feeModel.patch.feesMode, "strategy");
+  assert.deepEqual(feeModel.parameterOverrides, {});
+
+  const zeroRate = prefillFromBacktest(
+    makeInfo({ parameters: { fee_rate: 0 } }),
+    [makeStrategy()],
+  );
+  assert.equal(zeroRate.patch.feesMode, "custom");
+  assert.equal(zeroRate.patch.feeRatePct, "0");
+
+  // Precision noise from fraction -> percent is trimmed.
+  assert.equal(
+    prefillFromBacktest(
+      makeInfo({ risk_config: { risk_per_trade_pct: 0.01, modeling_resolution: "open_close" } }),
+      [makeStrategy()],
+    ).patch.riskPct,
+    "1",
+  );
+  const openClose = prefillFromBacktest(
+    makeInfo({ risk_config: { modeling_resolution: "open_close" } }),
+    [makeStrategy()],
+  );
+  assert.equal(openClose.modelingPrefilled, false);
+  assert.equal("modelingResolution" in openClose.patch, false);
+});
+
+test("overlayParameterPrefill only overlays matching existing parameter types", () => {
+  const inputs = {
+    period: { kind: "number" as const, value: "20" },
+    use_filter: { kind: "boolean" as const, value: true },
+    mode: { kind: "string" as const, value: "fast" },
+    optional: { kind: "null" as const, value: "" },
+  };
+  const merged = overlayParameterPrefill(inputs, {
+    period: 50,
+    use_filter: false,
+    mode: 123,
+    optional: null,
+    unknown: "ignored",
+  });
+  assert.deepEqual(merged, {
+    period: { kind: "number", value: "50" },
+    use_filter: { kind: "boolean", value: false },
+    mode: { kind: "string", value: "fast" },
+    optional: { kind: "null", value: "" },
+  });
+  assert.deepEqual(overlayParameterPrefill(inputs, null), inputs);
 });

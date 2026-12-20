@@ -52,7 +52,7 @@ export interface RunBacktestRequest {
   max_position_pct?: number;
   max_leverage?: number;
   modeling_resolution?: string;
-  parameters?: Record<string, number | string>;
+  parameters?: Record<string, number | string | boolean>;
   /** Explicit cost declarations (#635), shaped like the job spec's cost
    * fields. Omit for today's behaviour; declaring the same cost in
    * `parameters` too is refused with a 422. */
@@ -289,6 +289,13 @@ export interface BacktestInfo {
   created_at: string;
   trade_count: number;
   parameters: Record<string, StrategyParameterValue>;
+  /** Risk settings recorded by the run (used to prefill `?from=<backtest_id>`). */
+  risk_config?: {
+    risk_per_trade_pct?: number | null;
+    max_position_exposure_pct?: number | null;
+    max_leverage?: number | null;
+    modeling_resolution?: string | null;
+  };
   has_equity_curve: boolean;
   has_indicators: boolean;
 }

@@ -44,7 +44,6 @@ import type {
 } from "../api/types";
 import { BacktestFromSignalsModal } from "../components/BacktestFromSignalsModal";
 import { ConfirmDialog } from "../components/ConfirmDialog";
-import { CreateBacktestModal } from "../components/CreateBacktestModal";
 import { DualRangeSlider } from "../components/DualRangeSlider";
 import { DuplicateGroupsModal } from "../components/DuplicateGroupsModal";
 import { DryRunConfirmModal } from "../components/DryRunConfirmModal";
@@ -55,6 +54,7 @@ import { useToast } from "../components/toastContext";
 import { useDryRunConfirm } from "../hooks/useDryRunConfirm";
 import { queryClient } from "../lib/queryClient";
 import { formatPValue, pValueColor } from "../utils/stats";
+import { ButtonLink } from "../ui";
 
 type SortField =
   | "created_at"
@@ -672,7 +672,6 @@ export function BacktestsPage() {
   const [items, setItems] = useState<BacktestCardModel[]>([]);
   const [previewById, setPreviewById] = useState<Record<string, number[]>>({});
   const [loading, setLoading] = useState(false);
-  const [showCreateModal, setShowCreateModal] = useState(false);
   const [showSignalsModal, setShowSignalsModal] = useState(false);
 
   const [nameFilter, setNameFilter] = useState("");
@@ -1478,25 +1477,14 @@ export function BacktestsPage() {
             >
               Backtest from Signals
             </button>
-            <button
-              type="button"
-              onClick={() => setShowCreateModal(true)}
-              style={{
-                borderRadius: "10px",
-                border: "1px solid rgba(88, 166, 255, 0.5)",
-                background: "rgba(88, 166, 255, 0.16)",
-                color: "#dbeafe",
-                padding: "8px 12px",
-                fontSize: "0.76rem",
-                cursor: "pointer",
-                display: "inline-flex",
-                alignItems: "center",
-                gap: "6px",
-              }}
+            <ButtonLink
+              to="/backtests/new"
+              variant="primary"
+              size="sm"
+              icon={<Plus size={13} />}
             >
-              <Plus size={13} />
               New Backtest
-            </button>
+            </ButtonLink>
           </div>
         </div>
 
@@ -2082,11 +2070,6 @@ export function BacktestsPage() {
         confirmLabel="Delete"
         busy={bulkDeleteBusy}
         busyLabel="Deleting..."
-      />
-      <CreateBacktestModal
-        open={showCreateModal}
-        onClose={() => setShowCreateModal(false)}
-        onTaskStarted={() => setShowCreateModal(false)}
       />
       <BacktestFromSignalsModal
         open={showSignalsModal}

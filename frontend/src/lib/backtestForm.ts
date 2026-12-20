@@ -78,8 +78,40 @@ export const DEFAULT_RISK_PCT = "1";
 export type FeesMode = "" | "zero" | "custom" | "strategy";
 export type SlippageChoice = "" | "none" | "spread" | "bps" | "auto";
 
-/** Fee parameter keys that let a run fall back to the strategy's own costs. */
-const STRATEGY_FEE_KEYS = ["fee_rate", "fee_flat_per_trade", "fee_model"] as const;
+/**
+ * Strategy parameter keys `resolve_fee_model` consumes as fee declarations
+ * (`runner/fees.py`). An explicit `fees` field owns this whole group, so the
+ * backend refuses a request that also lists any of them in `parameters`.
+ */
+export const FEE_PARAMETER_KEYS = [
+  "fees",
+  "fee_rate",
+  "fee_flat_per_trade",
+  "fee_model",
+] as const;
+
+/**
+ * Strategy parameter keys `resolve_slippage_model` consumes as slippage
+ * declarations (`runner/slippage.py::SLIPPAGE_COST_PARAM_KEYS`). An explicit
+ * `slippage`/`slippage_bps` field conflicts with them in `parameters`.
+ */
+export const SLIPPAGE_PARAMETER_KEYS = [
+  "slippage_model",
+  "slippage",
+  "slippage_bps",
+  "slippage_default_bps",
+  "slippage_defaults",
+] as const;
+
+const COST_PARAMETER_KEYS = new Set<string>([
+  ...FEE_PARAMETER_KEYS,
+  ...SLIPPAGE_PARAMETER_KEYS,
+]);
+
+/** True for reserve fee/slippage parameter keys owned by the cost fields. */
+export function isCostParameterKey(key: string): boolean {
+  return COST_PARAMETER_KEYS.has(key);
+}
 
 export interface BacktestFormState {
   /** Strategy identifier (the registry slug or relative file). */
@@ -288,12 +320,49 @@ export function findSymbolCoverage(
   };
 }
 
+/** Normalise a catalog date/timestamp into the `YYYY-MM-DD` an input[type=date] takes. */
+export function toDateInput(value: string | null | undefined): string {
+  const trimmed = String(value ?? "").trim();
+  if (!/^\d{4}-\d{2}-\d{2}/.test(trimmed)) return "";
+  return trimmed.slice(0, 10);
+}
+
+/**
+ * Warn when the requested period is outside the data catalog's coverage for the
+ * primary symbol and timeframe. Returns null when covered or unknown.
+ */
+export function coverageWarning(
+  symbol: string,
+  timeframe: string,
+  requestedStart: string,
+  requestedEnd: string,
+  coverage: SymbolCoverage | null,
+): string | null {
+  if (!coverage || !symbol || !timeframe) return null;
+  const availableStart = coverage.timeframeStart;
+  const availableEnd = coverage.timeframeEnd;
+  if (!availableStart || !availableEnd) {
+    const others = coverage.timeframes.filter((tf) => tf !== timeframe);
+    const suffix = others.length > 0 ? ` Data exists for: ${others.join(", ")}.` : "";
+    return `No ${timeframe} data for ${symbol}.${suffix}`;
+  }
+  const problems: string[] = [];
+  if (requestedStart !== "" && requestedStart < availableStart) {
+    problems.push(`starts before ${availableStart}`);
+  }
+  if (requestedEnd !== "" && requestedEnd > availableEnd) {
+    problems.push(`ends after ${availableEnd}`);
+  }
+  if (problems.length === 0) return null;
+  return `Requested range ${problems.join(" and ")} (available ${availableStart} → ${availableEnd}). The run may fail with missing data.`;
+}
+
 /** True when the strategy's default parameters already declare trading costs. */
 export function hasStrategyFeeDefaults(
   parameters: Record<string, StrategyParameterValue> | null | undefined,
 ): boolean {
   if (!parameters) return false;
-  return STRATEGY_FEE_KEYS.some((key) => {
+  return FEE_PARAMETER_KEYS.some((key) => {
     const value = parameters[key];
     return value !== undefined && value !== null;
   });
@@ -370,10 +439,14 @@ function isValidIsoDate(text: string): boolean {
 
 function buildParameters(
   inputs: Record<string, ParameterInput>,
+  replacedCostKeys: ReadonlySet<string>,
 ): { values: Record<string, number | string | boolean>; errors: Record<string, string> } {
   const values: Record<string, number | string | boolean> = {};
   const errors: Record<string, string> = {};
   for (const [key, input] of Object.entries(inputs)) {
+    // A cost declared as an explicit request field replaces the strategy's
+    // same-named cost parameter; sending both is a 422.
+    if (replacedCostKeys.has(key)) continue;
     if (input.kind === "boolean") {
       values[key] = Boolean(input.value);
       continue;
@@ -521,7 +594,15 @@ export function buildBacktestPayload(
     }
   }
 
-  const parameters = buildParameters(form.parameters);
+  const replacedCostKeys = new Set<string>();
+  if (form.feesMode === "zero" || form.feesMode === "custom") {
+    for (const key of FEE_PARAMETER_KEYS) replacedCostKeys.add(key);
+  }
+  if (form.slippage !== "") {
+    for (const key of SLIPPAGE_PARAMETER_KEYS) replacedCostKeys.add(key);
+  }
+
+  const parameters = buildParameters(form.parameters, replacedCostKeys);
   if (Object.keys(parameters.errors).length > 0) {
     errors.parameters = parameters.errors;
   }
@@ -544,6 +625,7 @@ export function buildBacktestPayload(
   }
 
   const rules = buildBacktestRules(form.rules);
+  const builtRules = rules.ok ? rules.rules : undefined;
   if (!rules.ok) {
     errors.rules = rules.error;
   }
@@ -570,7 +652,7 @@ export function buildBacktestPayload(
   if (fees.fees !== undefined) payload.fees = fees.fees;
   if (form.slippage !== "") payload.slippage = form.slippage;
   if (slippageBps !== undefined) payload.slippage_bps = slippageBps;
-  if (rules.rules !== undefined) payload.rules = rules.rules;
+  if (builtRules !== undefined) payload.rules = builtRules;
   return { ok: true, payload };
 }
 
