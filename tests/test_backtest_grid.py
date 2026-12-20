@@ -305,7 +305,7 @@ def test_in_process_reports_missing_sqlite_row_without_failing(monkeypatch, tmp_
 
     def save_without_sqlite(result, **kwargs):
         kwargs["sqlite"] = False
-        written = real_save(result, **kwargs)
+        real_save(result, **kwargs)
         raise bg.backtest_store.BacktestSqlitePersistError("database is locked")
 
     monkeypatch.setattr(bg.backtest_store, "save", save_without_sqlite)
@@ -737,6 +737,7 @@ def test_grid_tasks_carry_keep_indicators(tmp_path, monkeypatch):
 def _write_frame(data_dir, source: str = "yfinance", *, periods: int = 5):
     """One AAPL/1d dataset under ``data_dir`` via the manifest store."""
     import pandas as pd
+
     from shared import ohlcv_store
 
     closes = [float(index + 1) for index in range(periods)]

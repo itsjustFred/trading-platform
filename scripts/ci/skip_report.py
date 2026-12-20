@@ -137,6 +137,13 @@ MUST_NOT_SKIP_PATTERNS: tuple[re.Pattern[str], ...] = tuple(
         r"^tests\.test_viewer_live_stats_module",
         r"^tests\.test_market_data_stream",
         r"^tests\.test_shutdown_budget",
+        # The #304 ops-alert surface: the WARNING-level fail-closed refusals
+        # must carry their alert marker (a skip would silently un-page a
+        # refusal on the order path), and the failure notifier, heartbeat
+        # checker and unit files are the only thing that can report a dead
+        # or crash-looping daemon.
+        r"^tests\.test_refusal_alert_markers",
+        r"^tests\.test_ops_",
         # Live signal-level resolution shared by the broker adapters
         # (risk.signal_levels / risk.live).
         r"^tests\.test_signal_levels",

@@ -35,7 +35,12 @@ environment before go-live, not just present in the tree.
   accepted.
 - [ ] **Ops alerting** — ERROR-and-above records page a webhook
   (`OPS_ALERT_*`, #304; PR #331; runbook "Ops Alert Channel"). Verify an
-  induced error actually arrives.
+  induced error actually arrives. Also install the systemd alert units
+  (`scripts/setup_services.sh`, `trading-daemon-heartbeat.timer` enabled) and
+  send the test alert (`systemctl start trading-alert@trading-daemon.service.service`),
+  verify that stopping the daemon pages within about six minutes and that
+  starting it again sends the recovery page (runbook "Failed services, missed
+  heartbeats and fail-closed refusals").
 - [ ] **Backup / restore / rollback** — SQLite live-DB backup, guarded
   restore and the release/rollback procedure (#305; PR #333; runbook
   "Release / rollback"). Verify a restore into a scratch DB once before

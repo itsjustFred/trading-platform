@@ -31,7 +31,9 @@ Choose runs by **edge-case risk**, not by where the strategy looks good. Cover w
 - both directions, and the reverse/fade mode if the EA has one;
 - an instrument from each asset class the strategy targets.
 
-Keep it small: two to four runs, each at most about two years on H1 and a few months on M1/M5. More data finds the same bugs more slowly. `reason` says which edge case each run covers.
+Keep it small: two to four runs, each at most about two years on H1 and a few months on M1–M15 (the MT5 tester job has a 120-minute timeout, `.github/workflows/backtest-mt5.yml`). More data finds the same bugs more slowly. `reason` says which edge case each run covers.
+
+Each run also needs **enough trades to compare**: aim for 20 or more per run. Below 10 across both sides the parity comment warns "too few to say much" (`scripts/parity_compare.py::_LOW_TRADE_WARNING`), and a run with 0–3 trades cannot tell a faithful port from a dead one. Before you push, run the port natively on each window and count its trades; a strategy that trades rarely needs a longer window or a busier instrument or timeframe.
 
 ## Tester quirks ("1 minute OHLC", `model: 1`)
 
@@ -49,12 +51,13 @@ The MT5 tester builds a custom symbol from our Dukascopy M1 bid bars plus a per-
 
 The comment shows matched trade pairs with time and price deltas, unmatched trades on each side, the first divergent trade, and both stats tables computed by the same code.
 
-1. Start at the **first divergent bar** (or trade). Everything after it can be a consequence; never explain a later difference before the first one is understood.
-2. Classify it: a **port bug** (fix the port, push, let parity run again), a **documented engine difference** (same-bar priority, spread granularity, tick synthesis: accept with a reason), or a **data difference** (missing bar, D1 clock: accept with a reason or change the run window).
-3. Repeat from the next divergence until the remaining ones are all accepted.
-4. Record each accepted deviation in the PR: trade or bar, size of the difference, class, reason. "Small" is not a reason; "same-bar SL/TP on 2024-03-12 14:31, tester tick order hit TP first, contract §3" is.
+1. **Check the trade counts first.** If the comment warns "too few to say much" for a run, that run gives no verdict yet: widen its window up to the limits above (or move it to a busier instrument or timeframe), say why in `reason`, push, and judge the new comment. Only if the widest allowed window still has too few trades, keep it and say in the PR that this path is covered by unit tests only.
+2. Start at the **first divergent bar** (or trade). Everything after it can be a consequence; never explain a later difference before the first one is understood.
+3. Classify it: a **port bug** (fix the port, push, let parity run again), a **documented engine difference** (same-bar priority, spread granularity, tick synthesis: accept with a reason), or a **data difference** (missing bar, D1 clock: accept with a reason or change the run window).
+4. Repeat from the next divergence until the remaining ones are all accepted.
+5. Record each accepted deviation in the PR: trade or bar, size of the difference, class, reason. "Small" is not a reason; "same-bar SL/TP on 2024-03-12 14:31, tester tick order hit TP first, contract §3" is.
 
-Done when the trade counts match or every unmatched trade is explained, and no divergence class is left unexplained.
+Done when every run has enough trades to judge (or the PR says why it cannot), the trade counts match or every unmatched trade is explained, and no divergence class is left unexplained.
 
 ## Debug loop
 
