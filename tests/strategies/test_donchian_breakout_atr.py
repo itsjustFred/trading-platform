@@ -297,6 +297,23 @@ def test_position_survives_weekend_gap():
     assert list(entries).count(True) == 2
 
 
+def test_ema_gate_waits_for_full_period_history():
+    """MT5 ``iMA(period)`` has no value until ``period`` bars of history
+    exist — the EA's ``CopyBuffer`` fails and it returns early. The
+    first-seeded preset emits values from bar 0, so the gate must stay
+    shut for signal bars ``i < ema_period - 1``."""
+    rows = _flat(6)
+    rows.append((10.0, 10.5, 9.5, 10.0))   # bar 6: breakout, i < 9 -> blocked
+    rows += _flat(5, 10.0)                  # bars 7-11
+    rows.append((16.0, 16.5, 15.5, 16.0))   # bar 12: breakout -> entry
+    rows += _flat(2, 16.0)
+    df = _frame(rows)
+    entries, _, _, _ = generate_signals(df, dict(BASE_PARAMS, ema_period=10))
+    assert not entries.iloc[6]
+    assert entries.iloc[12]
+    assert list(entries).count(True) == 1
+
+
 def test_parity_yaml_disables_engine_warmup():
     """Regression pin: ``warmup_days`` must stay 0. The engine feeds
     warm-up bars to ``generate_signals``, so the one-position state

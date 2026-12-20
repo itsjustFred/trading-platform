@@ -251,6 +251,7 @@ class _SignalContext(NamedTuple):
     channel_lo: pd.Series
     atr: pd.Series
     ema: pd.Series | None
+    ema_period: int
     ask_open: pd.Series | None
     bid_open: pd.Series | None
     ask_high: pd.Series | None
@@ -315,6 +316,7 @@ def _resolve_context(df: pd.DataFrame, params: dict | None) -> _SignalContext:
         channel_lo=channel_lo,
         atr=atr,
         ema=ema,
+        ema_period=ema_period,
         ask_open=_col(df, "ask_open"),
         bid_open=_col(df, "bid_open"),
         ask_high=_col(df, "ask_high"),
@@ -352,9 +354,17 @@ def _entry_window_ok(ctx: _SignalContext, i: int, j: int) -> bool:
 
 
 def _ema_gate(ctx: _SignalContext, i: int, close_i: float) -> tuple[bool, bool]:
-    """``(long_ok, short_ok)`` against the optional EMA trend filter."""
+    """``(long_ok, short_ok)`` against the optional EMA trend filter.
+
+    MT5's ``iMA`` has no value until ``ema_period`` bars of history exist —
+    the EA's ``CopyBuffer`` fails and it returns early — so the gate stays
+    shut for signal bars ``i < ema_period - 1`` even though the
+    first-seeded preset already emits values from bar 0.
+    """
     if ctx.ema is None:
         return True, True
+    if i < ctx.ema_period - 1:
+        return False, False
     e = ctx.ema.iloc[i]
     if not _finite(e):
         return False, False
@@ -425,6 +435,22 @@ def _position_closed(position: dict, i: int, ctx: _SignalContext) -> bool:
     )
 
 
+def _record_entry(
+    i: int,
+    decision: dict,
+    entries: pd.Series,
+    direction: pd.Series,
+    stop_loss_out: pd.Series,
+    stop_distance_out: pd.Series,
+    take_profit_out: pd.Series,
+) -> None:
+    entries.iloc[i] = True
+    direction.iloc[i] = decision["dir"]
+    stop_loss_out.iloc[i] = decision["sl"]
+    stop_distance_out.iloc[i] = decision["sizing_dist"]
+    take_profit_out.iloc[i] = decision["tp"]
+
+
 def generate_signals(df: pd.DataFrame, params: dict | None = None):
     ctx = _resolve_context(df, params)
 
@@ -454,12 +480,8 @@ def generate_signals(df: pd.DataFrame, params: dict | None = None):
         decision = _evaluate_entry(ctx, i)
         if decision is None:
             continue
-
-        entries.iloc[i] = True
-        direction.iloc[i] = decision["dir"]
-        stop_loss_out.iloc[i] = decision["sl"]
-        stop_distance_out.iloc[i] = decision["sizing_dist"]
-        take_profit_out.iloc[i] = decision["tp"]
+        _record_entry(i, decision, entries, direction, stop_loss_out,
+                      stop_distance_out, take_profit_out)
         pending = {
             "dir": decision["dir"],
             "sizing_dist": decision["sizing_dist"],
