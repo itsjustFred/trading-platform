@@ -1,0 +1,374 @@
+import assert from "node:assert/strict";
+import test from "node:test";
+
+import {
+  buildBacktestPayload,
+  categoryForSymbol,
+  createDefaultForm,
+  DEFAULT_CAPITAL,
+  DEFAULT_RISK_PCT,
+  DEFAULT_START_DATE,
+  defaultLeverageForCategory,
+  defaultLeverageForSymbol,
+  defaultModelingResolution,
+  findSymbolCoverage,
+  formatBacktestSummary,
+  formatCapitalShort,
+  hasStrategyFeeDefaults,
+  initialParameterInputs,
+  modelingTimeframes,
+  type BacktestFormState,
+} from "../src/lib/backtestForm.ts";
+import { EMPTY_RULES_FORM } from "../src/lib/backtestRules.ts";
+import type { DataSymbolEntry } from "../src/api/types.ts";
+
+function baseForm(overrides: Partial<BacktestFormState> = {}): BacktestFormState {
+  return {
+    ...createDefaultForm(),
+    strategy: "strategies/example_sma/example_sma.py",
+    symbols: "NAS100",
+    timeframe: "1h",
+    modelingResolution: "1m",
+    end: "2026-12-01",
+    feesMode: "zero",
+    ...overrides,
+  };
+}
+
+function errorsOf(
+  overrides: Partial<BacktestFormState>,
+  options?: Parameters<typeof buildBacktestPayload>[1],
+) {
+  const result = buildBacktestPayload(baseForm(overrides), options);
+  assert.equal(result.ok, false, "expected the form to be refused");
+  return result.ok ? {} : result.errors;
+}
+
+function payloadOf(
+  overrides: Partial<BacktestFormState>,
+  options?: Parameters<typeof buildBacktestPayload>[1],
+) {
+  const result = buildBacktestPayload(baseForm(overrides), options);
+  assert.equal(result.ok, true, result.ok ? "" : JSON.stringify(result.errors));
+  if (!result.ok) throw new Error("unreachable");
+  return result.payload;
+}
+
+test("form defaults: 2018 start, 100k capital, required 1 % risk, no fee preselected", () => {
+  const form = createDefaultForm();
+  assert.equal(form.start, DEFAULT_START_DATE);
+  assert.equal(form.start, "2018-01-01");
+  assert.equal(form.capital, DEFAULT_CAPITAL);
+  assert.equal(form.capital, "100000");
+  assert.equal(form.riskPct, DEFAULT_RISK_PCT);
+  assert.equal(form.riskPct, "1");
+  assert.equal(form.timeframe, "1d");
+  // No fee option is preselected: the run must declare costs explicitly.
+  assert.equal(form.feesMode, "");
+  assert.equal(form.slippage, "");
+  assert.equal(form.maxLeverage, "1");
+  assert.deepEqual(form.parameters, {});
+});
+
+test("no fee selected is refused with the trading-costs error", () => {
+  const errors = errorsOf({ feesMode: "" });
+  assert.equal(errors.fees, "Declare the trading costs");
+});
+
+test("risk per trade is required and converted from percent to fraction", () => {
+  assert.equal(payloadOf({ riskPct: "1" }).risk_per_trade_pct, 0.01);
+  assert.equal(payloadOf({ riskPct: "2.5" }).risk_per_trade_pct, 0.025);
+  assert.equal(payloadOf({ riskPct: "0.1" }).risk_per_trade_pct, 0.001);
+  for (const bad of ["", "0", "-1", "100", "150", "abc", "5%", "Infinity", "0x10"]) {
+    const errors = errorsOf({ riskPct: bad });
+    assert.match(errors.riskPct ?? "", /Risk per trade must be above 0 % and below 100 %/, bad);
+  }
+  // A value whose fraction underflows to 0 is refused, not sent as 0.
+  assert.match(errorsOf({ riskPct: "5e-324" }).riskPct ?? "", /too small/);
+});
+
+test("leverage defaults come from the asset class of the symbol", () => {
+  assert.equal(defaultLeverageForCategory("forex"), "30");
+  assert.equal(defaultLeverageForCategory("indices"), "20");
+  assert.equal(defaultLeverageForCategory("metals"), "10");
+  assert.equal(defaultLeverageForCategory("energy"), "10");
+  assert.equal(defaultLeverageForCategory("commodities"), "10");
+  assert.equal(defaultLeverageForCategory("equity"), "5");
+  assert.equal(defaultLeverageForCategory("stocks"), "5");
+  assert.equal(defaultLeverageForCategory("crypto"), "2");
+  assert.equal(defaultLeverageForCategory("other"), "1");
+  assert.equal(defaultLeverageForCategory(null), "1");
+
+  const categories = {
+    forex: ["EURUSD", "USDJPY"],
+    indices: ["NAS100", "US500"],
+    metals: ["XAUUSD"],
+    equity: ["AAPL", "MSFT"],
+    crypto: ["BTCUSD"],
+  };
+  assert.equal(categoryForSymbol(categories, "nas100"), "indices");
+  assert.equal(defaultLeverageForSymbol("NAS100", categories), "20");
+  assert.equal(defaultLeverageForSymbol("EURUSD", categories), "30");
+  assert.equal(defaultLeverageForSymbol("XAUUSD", categories), "10");
+  assert.equal(defaultLeverageForSymbol("AAPL", categories), "5");
+  assert.equal(defaultLeverageForSymbol("BTCUSD", categories), "2");
+  assert.equal(defaultLeverageForSymbol("UNKNOWN", categories), "1");
+});
+
+test("fees: zero / custom / strategy default", () => {
+  assert.equal(payloadOf({ feesMode: "zero" }).fees, "zero");
+
+  // Rate is entered in percent per side and sent as a fraction.
+  assert.deepEqual(
+    payloadOf({ feesMode: "custom", feeRatePct: "0.05", feeFlat: "1.5" }).fees,
+    { rate: 0.0005, flat_per_trade: 1.5 },
+  );
+  // Either side alone is accepted; blank optional keys are not sent.
+  assert.deepEqual(payloadOf({ feesMode: "custom", feeRatePct: "0.1" }).fees, { rate: 0.001 });
+  assert.deepEqual(payloadOf({ feesMode: "custom", feeFlat: "2" }).fees, { flat_per_trade: 2 });
+  assert.deepEqual(
+    payloadOf({ feesMode: "custom", feeRatePct: "0", feeFlat: "0" }).fees,
+    { rate: 0, flat_per_trade: 0 },
+  );
+
+  // Custom without any value must still declare costs.
+  assert.match(
+    errorsOf({ feesMode: "custom" }).fees ?? "",
+    /Declare the trading costs/,
+  );
+  for (const bad of ["-0.1", "abc", "1e999", "0x10"]) {
+    assert.match(
+      errorsOf({ feesMode: "custom", feeRatePct: bad }).feeRatePct ?? "",
+      /Fee rate must be a number of 0 or more/,
+      bad,
+    );
+    assert.match(
+      errorsOf({ feesMode: "custom", feeFlat: bad }).feeFlat ?? "",
+      /Flat fee must be a number of 0 or more/,
+      bad,
+    );
+  }
+});
+
+test("strategy default fees are omitted only when the strategy declares a fee key", () => {
+  assert.equal(hasStrategyFeeDefaults({ fee_rate: 0.0002 }), true);
+  assert.equal(hasStrategyFeeDefaults({ fee_flat_per_trade: 1 }), true);
+  assert.equal(hasStrategyFeeDefaults({ fee_model: "x" }), true);
+  assert.equal(hasStrategyFeeDefaults({ period: 14, fee_rate: null }), false);
+  assert.equal(hasStrategyFeeDefaults({ period: 14 }), false);
+  assert.equal(hasStrategyFeeDefaults({}), false);
+  assert.equal(hasStrategyFeeDefaults(null), false);
+
+  // Allowed: `fees` is omitted from the payload entirely.
+  const omitted = payloadOf({ feesMode: "strategy" }, { strategyFeeDefaults: true });
+  assert.equal("fees" in omitted, false);
+
+  // Not allowed: refused with the same trading-costs error.
+  assert.equal(errorsOf({ feesMode: "strategy" }).fees, "Declare the trading costs");
+  assert.equal(
+    errorsOf({ feesMode: "strategy" }, { strategyFeeDefaults: false }).fees,
+    "Declare the trading costs",
+  );
+});
+
+test("slippage choices map to the accepted shape; bps requires a value", () => {
+  const unspecified = payloadOf({});
+  assert.equal("slippage" in unspecified, false);
+  assert.equal("slippage_bps" in unspecified, false);
+
+  for (const choice of ["none", "spread", "auto"] as const) {
+    const payload = payloadOf({ slippage: choice, slippageBps: "3" });
+    assert.equal(payload.slippage, choice);
+    assert.equal("slippage_bps" in payload, false, "bps must not ride along with another model");
+  }
+
+  const bps = payloadOf({ slippage: "bps", slippageBps: "1.5" });
+  assert.equal(bps.slippage, "bps");
+  assert.equal(bps.slippage_bps, 1.5);
+
+  assert.equal(payloadOf({ slippage: "bps", slippageBps: "0" }).slippage_bps, 0);
+
+  for (const bad of ["", "-1", "abc", "1e999", "0x10"]) {
+    assert.match(
+      errorsOf({ slippage: "bps", slippageBps: bad }).slippageBps ?? "",
+      /basis points/,
+      bad,
+    );
+  }
+});
+
+test("invalid numbers are refused: capital, leverage, position size", () => {
+  for (const bad of ["", "0", "-100", "abc", "1,000", "Infinity", "1e999"]) {
+    assert.match(
+      errorsOf({ capital: bad }).capital ?? "",
+      /Starting capital must be a number greater than 0/,
+      bad,
+    );
+  }
+  for (const bad of ["", "0", "-2", "abc"]) {
+    assert.match(
+      errorsOf({ maxLeverage: bad }).maxLeverage ?? "",
+      /Max leverage must be a number greater than 0/,
+      bad,
+    );
+  }
+  for (const bad of ["0", "-2", "abc"]) {
+    assert.match(
+      errorsOf({ maxPositionPct: bad }).maxPositionPct ?? "",
+      /Max position must be a number greater than 0/,
+      bad,
+    );
+  }
+  // Blank max position is the documented "bounded by leverage" default.
+  assert.equal("max_position_pct" in payloadOf({ maxPositionPct: "" }), false);
+  assert.equal(payloadOf({ maxPositionPct: "1.5" }).max_position_pct, 1.5);
+});
+
+test("strategy and symbols are required; symbols are canonicalised and deduped", () => {
+  assert.match(errorsOf({ strategy: "  " }).strategy ?? "", /Select a strategy/);
+  assert.match(errorsOf({ symbols: " , " }).symbols ?? "", /Enter at least one symbol/);
+  assert.deepEqual(payloadOf({ symbols: " nas100, nas100 ,  EURUSD " }).symbols, [
+    "NAS100",
+    "EURUSD",
+  ]);
+});
+
+test("dates: valid ISO accepted, inverted range refused, blank end allowed", () => {
+  const payload = payloadOf({ start: "2018-01-01", end: "2026-12-01" });
+  assert.equal(payload.start, "2018-01-01");
+  assert.equal(payload.end, "2026-12-01");
+
+  assert.equal(payloadOf({ start: "", end: "" }).start, "");
+  assert.match(errorsOf({ start: "01/02/2018" }).start ?? "", /valid start date/);
+  assert.match(errorsOf({ start: "2018-02-30" }).start ?? "", /valid start date/);
+  assert.match(errorsOf({ end: "2026-13-01" }).end ?? "", /valid end date/);
+  assert.match(
+    errorsOf({ start: "2026-12-02", end: "2026-12-01" }).end ?? "",
+    /End date must be on or after the start date/,
+  );
+});
+
+test("modeling resolution: 1m when available, else finest available, else timeframe", () => {
+  assert.deepEqual(modelingTimeframes("4h"), ["tick", "s1", "1m", "5m", "15m", "30m", "1h", "4h"]);
+  assert.deepEqual(modelingTimeframes("bogus"), []);
+
+  const withMinute = ["1m", "5m", "15m", "1h", "4h", "1d"];
+  assert.equal(defaultModelingResolution("1d", withMinute), "1m");
+  assert.equal(defaultModelingResolution("1h", withMinute), "1m");
+  assert.equal(defaultModelingResolution("15m", withMinute), "1m");
+  assert.equal(defaultModelingResolution("1d", ["1h", "4h", "1d"]), "1h");
+  assert.equal(defaultModelingResolution("1d", ["4h", "1d"]), "4h");
+  assert.equal(defaultModelingResolution("1d", ["1d"]), "1d");
+  assert.equal(defaultModelingResolution("1d"), "1d");
+  assert.equal(defaultModelingResolution("1d", []), "1d");
+  assert.equal(defaultModelingResolution("5m", ["1m"]), "1m");
+  assert.equal(defaultModelingResolution("s1", ["tick", "s1"]), "tick");
+  assert.equal(defaultModelingResolution("tick", ["tick"]), "tick");
+
+  assert.equal(
+    payloadOf({ timeframe: "1h", modelingResolution: "1m" }).modeling_resolution,
+    "1m",
+  );
+  // Coarser than the backtest timeframe is refused.
+  assert.match(
+    errorsOf({ timeframe: "1h", modelingResolution: "4h" }).modelingResolution ?? "",
+    /coarser/,
+  );
+  // Blank modeling resolution is omitted (backend default).
+  assert.equal("modeling_resolution" in payloadOf({ modelingResolution: "" }), false);
+});
+
+test("data coverage lookup finds the symbol and timeframe range", () => {
+  const entries: DataSymbolEntry[] = [
+    { symbol: "NAS100", timeframe: "1m", path: "a", size_mb: 1, source: "dukascopy", start: "2019-01-01", end: "2026-06-01" },
+    { symbol: "NAS100", timeframe: "1h", path: "b", size_mb: 1, source: "dukascopy", start: "2015-01-01", end: "2026-12-01" },
+    { symbol: "EURUSD", timeframe: "1h", path: "c", size_mb: 1, source: "dukascopy", start: "2010-01-01", end: "2026-01-01" },
+  ];
+  const coverage = findSymbolCoverage(entries, "nas100", "1h");
+  assert.ok(coverage);
+  assert.equal(coverage.start, "2015-01-01");
+  assert.equal(coverage.end, "2026-12-01");
+  assert.equal(coverage.timeframeStart, "2015-01-01");
+  assert.equal(coverage.timeframeEnd, "2026-12-01");
+  assert.deepEqual(coverage.timeframes.sort(), ["1h", "1m"]);
+  // Unknown timeframe falls back to the symbol-wide range and no exact match.
+  const otherTf = findSymbolCoverage(entries, "NAS100", "4h");
+  assert.ok(otherTf);
+  assert.equal(otherTf.timeframeStart, null);
+  assert.equal(findSymbolCoverage(entries, "UNKNOWN", "1h"), null);
+  assert.equal(findSymbolCoverage(entries, "", "1h"), null);
+});
+
+test("strategy parameters: defaults, bools, numbers and resets", () => {
+  const defaults = {
+    period: 20,
+    use_filter: true,
+    mode: "fast",
+    optional: null,
+  };
+  const inputs = initialParameterInputs(defaults);
+  assert.deepEqual(inputs, {
+    period: { kind: "number", value: "20" },
+    use_filter: { kind: "boolean", value: true },
+    mode: { kind: "string", value: "fast" },
+    optional: { kind: "null", value: "" },
+  });
+
+  const payload = payloadOf({ parameters: inputs });
+  assert.deepEqual(payload.parameters, {
+    period: 20,
+    use_filter: true,
+    mode: "fast",
+  });
+
+  const invalid = errorsOf({
+    parameters: { ...inputs, period: { kind: "number", value: "20x" } },
+  });
+  assert.match(invalid.parameters?.period ?? "", /Parameter 'period' must be a valid number/);
+
+  const edited = errorsOf({
+    parameters: { ...inputs, period: { kind: "number", value: "" } },
+  });
+  assert.match(edited.parameters?.period ?? "", /valid number/);
+});
+
+test("rules are built through lib/backtestRules and validation errors surface inline", () => {
+  const withRules = payloadOf({
+    rules: { ...EMPTY_RULES_FORM, lossBreakerEnabled: true, dailyLossPct: "5", maxDrawdownPct: "20" },
+  });
+  assert.deepEqual(withRules.rules, {
+    loss_breaker: { daily_loss_fraction: 0.05, max_drawdown_fraction: 0.2, flatten_on_trip: false },
+  });
+  assert.equal("rules" in payloadOf({}), false);
+
+  const invalid = errorsOf({
+    rules: { ...EMPTY_RULES_FORM, lossBreakerEnabled: true, dailyLossPct: "0" },
+  });
+  assert.match(invalid.rules ?? "", /must be a positive number/);
+});
+
+test("engine defaults to native and is forwarded when the strategy needs pynecore", () => {
+  assert.equal(payloadOf({}).engine, "native");
+  assert.equal(payloadOf({}, { engine: "pynecore" }).engine, "pynecore");
+});
+
+test("summary line and short capital formatting", () => {
+  assert.equal(formatCapitalShort("100000"), "$100k");
+  assert.equal(formatCapitalShort("250000"), "$250k");
+  assert.equal(formatCapitalShort("1500000"), "$1.5M");
+  assert.equal(formatCapitalShort("1500"), "$1.5k");
+  assert.equal(formatCapitalShort("500"), "$500");
+  assert.equal(formatCapitalShort("abc"), "$—");
+  assert.equal(
+    formatBacktestSummary(baseForm({ symbols: "NAS100", timeframe: "1h", start: "2018-01-01", end: "2026-12-01" })),
+    "NAS100 · 1h · 2018-01-01 → 2026-12-01 · $100k",
+  );
+  assert.equal(
+    formatBacktestSummary(baseForm({ symbols: "AAPL, MSFT, NVDA", end: "" })),
+    "AAPL +2 · 1h · 2018-01-01 → latest · $100k",
+  );
+  assert.equal(
+    formatBacktestSummary(baseForm({ symbols: "", timeframe: "1d", start: "", end: "" })),
+    "No symbol · 1d · earliest → latest · $100k",
+  );
+});
