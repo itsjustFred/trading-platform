@@ -10,3 +10,6 @@ export { Input, Select, Textarea, Field, Checkbox, FormSection } from "./Field";
 export { Table, THead, Th, SortTh, Tr, Td, type SortDir } from "./Table";
 export { Spinner, Skeleton, EmptyState, ErrorState, ComingSoon, Notice } from "./States";
 export { KeyValueList } from "./KeyValue";
+export { EquityChart, type EquityChartOverlay } from "./charts/EquityChart";
+export { normalizeEquitySeries, type EquityChartPoint } from "./charts/equitySeries";
+export { CHART_COLORS, chartLocale } from "./charts/chartTheme";
