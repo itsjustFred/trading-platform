@@ -52,15 +52,17 @@ export function targetMetricDirectionHint(metric: OptimizationTargetMetric): str
 export type BoolChoiceMode = "true" | "false" | "vary";
 export type NumericKind = "int" | "float";
 
+export type NumericParameterDraft = {
+  kind: NumericKind;
+  currentValue: number;
+  enabled: boolean;
+  min: string;
+  max: string;
+  step: string;
+};
+
 export type ParameterDraft =
-  | {
-      kind: NumericKind;
-      currentValue: number;
-      enabled: boolean;
-      min: string;
-      max: string;
-      step: string;
-    }
+  | NumericParameterDraft
   | { kind: "bool"; currentValue: boolean; mode: BoolChoiceMode }
   | { kind: "categorical"; currentValue: string; choices: string[] }
   | { kind: "unsupported"; currentValue: StrategyParameterValue };
@@ -111,7 +113,7 @@ type RangeOutcome =
   | { kind: "error"; error: string }
   | { kind: "range"; range: OptimizationParameterRange };
 
-function numericRange(draft: Extract<ParameterDraft, { kind: NumericKind }>): RangeOutcome {
+function numericRange(draft: NumericParameterDraft): RangeOutcome {
   const min = parseFiniteNumber(draft.min);
   if (min === null) {
     return { kind: "error", error: "Enter a minimum value." };
