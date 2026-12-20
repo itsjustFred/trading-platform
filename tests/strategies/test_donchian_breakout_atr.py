@@ -301,16 +301,31 @@ def test_ema_gate_waits_for_full_period_history():
     """MT5 ``iMA(period)`` has no value until ``period`` bars of history
     exist — the EA's ``CopyBuffer`` fails and it returns early. The
     first-seeded preset emits values from bar 0, so the gate must stay
-    shut for signal bars ``i < ema_period - 1``."""
-    rows = _flat(6)
-    rows.append((10.0, 10.5, 9.5, 10.0))   # bar 6: breakout, i < 9 -> blocked
-    rows += _flat(5, 10.0)                  # bars 7-11
-    rows.append((16.0, 16.5, 15.5, 16.0))   # bar 12: breakout -> entry
-    rows += _flat(2, 16.0)
+    shut for signal bars ``i < ema_period - 1`` and open exactly at
+    ``i == ema_period - 1``."""
+    rows = _flat(8)
+    rows.append((6.0, 6.5, 5.8, 6.2))   # bar 8: breakout, i < 9 -> blocked
+    rows.append((6.3, 7.0, 6.0, 6.6))   # bar 9: breakout, first eligible
+    rows += _flat(2, 6.6)
     df = _frame(rows)
     entries, _, _, _ = generate_signals(df, dict(BASE_PARAMS, ema_period=10))
-    assert not entries.iloc[6]
-    assert entries.iloc[12]
+    assert not entries.iloc[8]
+    assert entries.iloc[9]
+    assert list(entries).count(True) == 1
+
+
+def test_atr_warmup_allows_first_valid_atr_bar():
+    """``iATR``'s first value lands at index ``atr_period - 1``; with
+    ``atr_period > breakout`` the loop must not skip that bar (the EA's
+    ``CopyBuffer`` succeeds there)."""
+    rows = _flat(4)
+    rows.append((6.0, 6.5, 5.8, 6.2))   # bar 4: breakout, ATR first valid
+    rows += _flat(2, 6.2)
+    df = _frame(rows)
+    entries, _, _, _ = generate_signals(
+        df, dict(BASE_PARAMS, breakout=2, atr_period=5, ema_period=0)
+    )
+    assert entries.iloc[4]
     assert list(entries).count(True) == 1
 
 

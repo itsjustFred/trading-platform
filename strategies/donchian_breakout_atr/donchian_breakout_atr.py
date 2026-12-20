@@ -306,7 +306,13 @@ def _resolve_context(df: pd.DataFrame, params: dict | None) -> _SignalContext:
 
     return _SignalContext(
         n=len(df),
-        warmup=max(breakout, atr_period),
+        # First bar the EA could possibly trade: the channel needs
+        # ``breakout`` prior bars (i >= breakout) and iATR's first value
+        # lands at index ``atr_period - 1`` — ``max`` of the two, NOT
+        # ``atr_period`` which would skip the first valid ATR bar when
+        # atr_period > breakout. The EMA boundary is enforced in
+        # ``_ema_gate`` (the preset emits values before MT5's iMA does).
+        warmup=max(breakout, atr_period - 1),
         open_=open_,
         high=high,
         low=low,
