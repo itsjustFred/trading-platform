@@ -132,7 +132,7 @@ def test_write_platform_specs_omits_risk_per_trade_pct_when_unset(
     assert "risk_per_trade_pct" not in spec
 
 
-@pytest.mark.parametrize("value", ["0", "-0.5", "1.5", "true", "'x'"])
+@pytest.mark.parametrize("value", ["0", "-0.5", "1.5", "true", "'x'", "1e999"])
 def test_load_parity_rejects_bad_risk_per_trade_pct(
     tmp_path: Path, value: str
 ) -> None:

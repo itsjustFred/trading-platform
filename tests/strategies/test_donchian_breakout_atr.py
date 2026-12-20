@@ -128,7 +128,8 @@ def test_one_position_at_a_time_until_tp_hit():
     entries, _, _indicators, _ = generate_signals(df, dict(BASE_PARAMS))
 
     assert list(entries).count(True) == 2
-    assert entries.iloc[6] and entries.iloc[11]
+    assert entries.iloc[6]
+    assert entries.iloc[11]
     # No entries while the first position is open (bars 7-10).
     assert not entries.iloc[7:11].any()
 
@@ -200,18 +201,33 @@ def test_max_spread_filter():
     assert entries2.iloc[6]
 
 
-def test_stops_level_clamp_widens_tiny_atr_stop():
+def test_nan_spread_rejects_entry_when_filter_on():
     rows = [*_flat(6), (10.0, 10.5, 9.5, 10.0), *_flat(3, 10.0)]
-    # Two-sided spread 0.02, point 0.01 -> minD = 0.01, spread_ref + minD = 0.03.
+    df = _frame(rows, two_sided_spread=0.02)
+    # Corrupt the entry bar's (index 7) ask open -> NaN spread.
+    df.loc[df.index[7], "ask_open"] = np.nan
+    entries, _, _, _ = generate_signals(df, dict(BASE_PARAMS, max_spread=10))
+    # NaN > max_spread is False in IEEE — the filter must reject, not bypass.
+    assert not entries.iloc[6]
+    # With the filter off the same frame still enters.
+    entries2, _, _, _ = generate_signals(df, dict(BASE_PARAMS))
+    assert entries2.iloc[6]
+
+
+def test_stops_level_clamp_widens_stop_but_not_sizing_distance():
+    rows = [*_flat(6), (10.0, 10.5, 9.5, 10.0), *_flat(3, 10.0)]
+    # Two-sided spread 0.02, point 0.01 -> minD = 0.01, spread + minD = 0.03.
     df = _frame(rows, two_sided_spread=0.02)
     entries, _, indicators, _ = generate_signals(
         df, dict(BASE_PARAMS, sl_atr=0.00001)
     )
     assert entries.iloc[6]
-    # slD ~ 2.5e-5 << 0.03 -> stop distance clamps to spread + minD.
-    assert indicators["stop_distance"].iloc[6] == pytest.approx(0.03)
-    # sl = min(ask - slD, bid - minD) = min(~10.02, 10.00 - 0.01) = 9.99
+    # The armed SL clamps to the broker minimum: sl = min(ask - slD,
+    # bid - minD) = min(~10.02, 10.00 - 0.01) = 9.99.
     assert indicators["stop_loss"].iloc[6] == pytest.approx(9.99)
+    # But sizing distance stays the RAW slD = 0.00001 * atr(2.5) = 2.5e-5:
+    # the EA's LotsForRisk runs before the broker clamp.
+    assert indicators["stop_distance"].iloc[6] == pytest.approx(2.5e-5)
 
 
 def test_two_sided_tp_uses_ask_side_for_long():

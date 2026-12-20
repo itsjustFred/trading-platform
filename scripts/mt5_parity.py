@@ -25,6 +25,7 @@ from __future__ import annotations
 
 import argparse
 import json
+import math
 import re
 import sys
 
@@ -259,6 +260,31 @@ def _check_contract_specs(runs: list[ParityRun]) -> None:
             raise ParityError(str(exc)) from exc
 
 
+def _load_risk_per_trade_pct(raw: dict[str, Any], parity_path: Path) -> float | None:
+    """Optional percent-of-equity risk fraction for the platform job spec."""
+    risk_raw = raw.get("risk_per_trade_pct")
+    if risk_raw is None:
+        return None
+    if isinstance(risk_raw, bool):
+        raise ParityError(
+            f"{parity_path}: risk_per_trade_pct must be a number, "
+            f"got {risk_raw!r}"
+        )
+    try:
+        risk_per_trade_pct = float(risk_raw)
+    except (TypeError, ValueError, OverflowError) as exc:
+        raise ParityError(
+            f"{parity_path}: risk_per_trade_pct must be a number, "
+            f"got {risk_raw!r}"
+        ) from exc
+    if not math.isfinite(risk_per_trade_pct) or not 0.0 < risk_per_trade_pct <= 1.0:
+        raise ParityError(
+            f"{parity_path}: risk_per_trade_pct must be in (0, 1], "
+            f"got {risk_raw!r}"
+        )
+    return risk_per_trade_pct
+
+
 def load_parity(path: str | Path) -> ParityConfig:
     """Load and validate ``strategies/<name>/mt5/parity.yaml``."""
     parity_path = Path(path)
@@ -303,26 +329,7 @@ def load_parity(path: str | Path) -> ParityConfig:
             f"{parity_path}: warmup_days must be a non-negative integer"
         )
 
-    risk_per_trade_pct: float | None = None
-    risk_raw = raw.get("risk_per_trade_pct")
-    if risk_raw is not None:
-        if isinstance(risk_raw, bool):
-            raise ParityError(
-                f"{parity_path}: risk_per_trade_pct must be a number, "
-                f"got {risk_raw!r}"
-            )
-        try:
-            risk_per_trade_pct = float(risk_raw)
-        except (TypeError, ValueError) as exc:
-            raise ParityError(
-                f"{parity_path}: risk_per_trade_pct must be a number, "
-                f"got {risk_raw!r}"
-            ) from exc
-        if not 0.0 < risk_per_trade_pct <= 1.0:
-            raise ParityError(
-                f"{parity_path}: risk_per_trade_pct must be in (0, 1], "
-                f"got {risk_raw!r}"
-            )
+    risk_per_trade_pct = _load_risk_per_trade_pct(raw, parity_path)
 
     runs_raw = raw.get("runs")
     if not isinstance(runs_raw, list) or not runs_raw:
