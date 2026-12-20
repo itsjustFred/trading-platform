@@ -4,10 +4,10 @@ import ReactMarkdown from "react-markdown";
 import { ArrowLeft, PencilLine, Plus, ScrollText } from "lucide-react";
 import { getStrategyDetail, renameStrategy } from "../api/client";
 import type { StrategyDetail } from "../api/types";
-import { CreateBacktestModal } from "../components/CreateBacktestModal";
 import { describeError } from "../lib/errorMessage";
 import { psrTone } from "../lib/statFormat";
 import { RenameModal } from "../components/RenameModal";
+import { ButtonLink } from "../ui";
 
 interface MarkdownCodeProps {
   inline?: boolean;
@@ -171,7 +171,6 @@ export function StrategyDetailPage() {
   const navigate = useNavigate();
   const [detail, setDetail] = useState<StrategyDetail | null>(null);
   const [loading, setLoading] = useState(true);
-  const [showCreateModal, setShowCreateModal] = useState(false);
   const [showRenameModal, setShowRenameModal] = useState(false);
   const [renameError, setRenameError] = useState("");
   const [savingRename, setSavingRename] = useState(false);
@@ -422,25 +421,14 @@ export function StrategyDetailPage() {
             </div>
           </div>
 
-          <button
-            type="button"
-            onClick={() => setShowCreateModal(true)}
-            style={{
-              display: "inline-flex",
-              alignItems: "center",
-              gap: "8px",
-              background: "linear-gradient(135deg, #58a6ff, #7c3aed)",
-              color: "#fff",
-              border: "none",
-              borderRadius: "10px",
-              padding: "10px 16px",
-              fontSize: "0.85rem",
-              cursor: "pointer",
-              boxShadow: "0 12px 28px rgba(88, 166, 255, 0.22)",
-            }}
+          <ButtonLink
+            to={`/backtests/new?strategy=${encodeURIComponent(detail.slug || detail.name)}`}
+            variant="primary"
+            size="md"
+            icon={<Plus size={16} />}
           >
-            <Plus size={16} /> Run Backtest
-          </button>
+            Run Backtest
+          </ButtonLink>
         </div>
 
         {sourceUrl ? (
@@ -732,11 +720,6 @@ export function StrategyDetailPage() {
         onSave={handleRename}
       />
 
-      <CreateBacktestModal
-        open={showCreateModal}
-        onClose={() => setShowCreateModal(false)}
-        preselectedStrategy={detail.name}
-      />
     </div>
   );
 }
