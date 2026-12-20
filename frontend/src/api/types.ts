@@ -312,10 +312,45 @@ export interface OptimizationParameterRange {
   choices?: Array<number | string | boolean>;
 }
 
-export interface OptimizationRunRequest {
+/**
+ * Every objective spelling `runner/optimizer.py::TARGET_METRIC_ALIASES` accepts.
+ * `p_value` is the only minimise-direction metric.
+ */
+export type OptimizationTargetMetric =
+  | "sharpe"
+  | "sharpe_ratio"
+  | "sortino"
+  | "sortino_ratio"
+  | "calmar"
+  | "calmar_ratio"
+  | "net_profit"
+  | "total_pnl"
+  | "cagr"
+  | "win_rate"
+  | "profit_factor"
+  | "psr"
+  | "p_value"
+  | "total_return";
+
+/** Optional tuning knobs of `OptimizationConfig`; omitted keys use the backend default. */
+export interface OptimizationTuningFields {
+  risk_adjust_objective?: boolean;
+  min_trades_for_full_credit?: number;
+  drawdown_penalty_weight?: number;
+  embargo_days?: number;
+  embargo_pct?: number;
+  walk_forward_splits?: number;
+  test_top_fraction?: number;
+  max_train_validation_degradation?: number;
+  min_deflated_sharpe?: number;
+  min_oos_daily_observations?: number;
+}
+
+export interface OptimizationRunRequest extends OptimizationTuningFields {
   base_backtest_id: string;
-  target_metric: "sharpe" | "net_profit" | "calmar" | "cagr" | "win_rate";
+  target_metric: OptimizationTargetMetric;
   n_trials: number;
+  /** Fractions in [0, 1]; the three split fields sum to 1. */
   train_split_pct: number;
   validation_split_pct?: number;
   test_split_pct?: number;
