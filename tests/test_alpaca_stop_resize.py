@@ -44,6 +44,8 @@ def _oversized_bracket(
     ledger_qty: float | None = None,
     market_state: str = "open",
     submit_error: Exception | None = None,
+    stop_type: str = "stop",
+    cancel_settles: bool = True,
 ):
     """A filled bracket whose take-profit leg filled 35 of 135 shares.
 
@@ -56,7 +58,7 @@ def _oversized_bracket(
         "bracket-stop-1",
         "",
         "sell",
-        order_type="stop",
+        order_type=stop_type,
         order_class="bracket",
         qty=_ENTRY_QTY,
         stop_price=141.0,
@@ -89,6 +91,7 @@ def _oversized_bracket(
         parents=[parent],
         orders=[tp_leg],
         submit_error=submit_error,
+        cancel_settles=cancel_settles,
     )
     audits, adapter = _patch_heal_ledger(
         monkeypatch,
@@ -392,9 +395,129 @@ def test_an_unknown_replace_purpose_is_refused(monkeypatch) -> None:
     """Neither log level may be inherited silently by a purpose nobody handled."""
     client, adapter, _audits, _entry_id, _stop = _oversized_bracket(monkeypatch)
 
-    with pytest.raises(ValueError, match="unknown protective-stop replace purpose"):
-        asyncio.run(
-            adapter._replace_expiring_stop(
-                client, _SYMBOL, (_HELD, "sell"), [], purpose="reprice"
-            )
+    async def _replace() -> bool:
+        return await adapter._replace_expiring_stop(
+            client, _SYMBOL, (_HELD, "sell"), [], purpose="reprice"
         )
+
+    with pytest.raises(ValueError, match="unknown protective-stop replace purpose"):
+        asyncio.run(_replace())
+
+
+def test_an_unreadable_stop_quantity_skips_the_resize_with_a_warning(
+    monkeypatch, caplog
+) -> None:
+    """A qty the broker sent but nobody can read is not "no over-coverage".
+
+    The resize refuses (the caller retries on the next bar), but the skip is
+    logged with the raw value - a silent False would leave the operator no
+    trace of why the oversized stop was never corrected.
+    """
+    client, adapter, _audits, _entry_id, stop = _oversized_bracket(monkeypatch)
+    stop_leg = next(
+        leg for leg in client.parents[0].legs if leg.id == "bracket-stop-1"
+    )
+    stop_leg.qty = "abc"  # type: ignore[assignment]
+
+    with caplog.at_level(logging.WARNING):
+        assert _resize(adapter, stop) is False
+
+    assert client.cancelled == []
+    assert client.submitted == []
+    assert any(
+        record.levelno == logging.WARNING and "unreadable" in record.getMessage()
+        for record in caplog.records
+    )
+
+
+def test_the_resize_refuses_when_the_position_is_gone(monkeypatch) -> None:
+    """Flat (or unreadable-as-flat) at resize time: nothing to protect."""
+    client, adapter, _audits, _entry_id, stop = _oversized_bracket(monkeypatch)
+    client.positions = []
+
+    assert _resize(adapter, stop) is False
+    assert client.cancelled == []
+    assert client.submitted == []
+
+
+def test_the_resize_candidate_rejects_a_non_stop_order(monkeypatch) -> None:
+    """The id match is not enough: only a stop or stop-limit may be resized.
+
+    A take-profit-shaped order that happens to carry the stop's id must not
+    be cancelled and re-placed as protection.
+    """
+    client, adapter, _audits, _entry_id, stop = _oversized_bracket(
+        monkeypatch, stop_type="limit"
+    )
+
+    assert _resize(adapter, stop) is False
+    assert client.cancelled == []
+    assert client.submitted == []
+
+
+def test_the_resize_waits_for_the_cancel_to_settle(monkeypatch) -> None:
+    """A cancel still ``pending_cancel`` keeps reserving the quantity.
+
+    Re-placing before it settles would be refused by the broker (or orphan
+    the replacement), so the resize gives up and alerts instead.
+    """
+    client, adapter, audits, _entry_id, stop = _oversized_bracket(
+        monkeypatch, cancel_settles=False
+    )
+
+    assert _resize(adapter, stop) is False
+    assert client.cancelled == ["bracket-stop-1"]
+    assert client.submitted == []
+    assert "replace_cancel_pending" in _alert_reasons(audits)
+
+
+def test_the_resize_replaces_over_the_position_reread_after_the_cancel(
+    monkeypatch,
+) -> None:
+    """The position can move while the cancel settles; the replacement must
+    cover the quantity held *then*, not the one read before the cancel."""
+    client, adapter, _audits, _entry_id, stop = _oversized_bracket(monkeypatch)
+    new_held = _HELD - 10.0
+    real_get_all_positions = client.get_all_positions
+
+    def _positions():
+        if client.cancelled:
+            return [_FakePosition(_SYMBOL, new_held)]
+        return real_get_all_positions()
+
+    client.get_all_positions = _positions  # type: ignore[method-assign]
+
+    assert _resize(adapter, stop) is True
+    assert len(client.submitted) == 1
+    assert float(client.submitted[0].qty) == pytest.approx(new_held)
+
+
+def test_the_resize_refuses_when_the_stop_left_the_book_after_the_context_check(
+    monkeypatch,
+) -> None:
+    """The candidate must still rest in the fresh working book.
+
+    A stop canceled or filled between the listing that found it and the
+    context read is not there to protect anything: replacing it would
+    re-place protection for an order that no longer exists.
+    """
+    client, adapter, _audits, _entry_id, stop = _oversized_bracket(monkeypatch)
+    real_working_book = adapter._working_book_on_symbol
+    reads = {"count": 0}
+
+    async def _book_missing_the_stop_once(client_arg, symbol):
+        reads["count"] += 1
+        book = await real_working_book(client_arg, symbol)
+        if reads["count"] > 1:
+            return book
+        return [
+            order
+            for order in book
+            if getattr(order, "id", None) != "bracket-stop-1"
+        ]
+
+    monkeypatch.setattr(adapter, "_working_book_on_symbol", _book_missing_the_stop_once)
+
+    assert _resize(adapter, stop) is False
+    assert client.cancelled == []
+    assert client.submitted == []

@@ -590,11 +590,13 @@ class OwnedPositionsResolution:
 
 #: Slack allowed when comparing a protective stop's quantity with the position's
 #: (#258). Alpaca reports fractional quantities as floats (0.000143382 and
-#: friends), so a stop that matches the position to the last of its own digits
-#: must not be mistaken for one that covers more than is held. The trailing loop
-#: (which asks for a resize) and the adapter (which re-checks before it cancels)
-#: share this one number, so they cannot disagree about what "oversized" means.
-PROTECTIVE_STOP_QTY_TOLERANCE = 1e-9
+#: friends) on a 9-decimal quantity step, and its declared position tolerance
+#: is half a step, so the slack is half a step too: a stop one full step over
+#: the held quantity is a real over-coverage, not broker float noise. The
+#: trailing loop (which asks for a resize) and the adapter (which re-checks
+#: before it cancels) share this one number, so they cannot disagree about
+#: what "oversized" means.
+PROTECTIVE_STOP_QTY_TOLERANCE = 5e-10
 
 
 def protective_stop_is_oversized(stop_qty: float | None, held: float) -> bool:

@@ -1991,12 +1991,14 @@ def test_a_stop_quantity_within_qty_tolerance_is_still_trailed(live: _Live, surf
     ("stop_qty", "trailed"),
     [
         # Inside the tolerance: a stop that covers more than the position only
-        # by the broker's own float noise is the position's stop. Exactly one
-        # tolerance over still counts as matching (the slack is inclusive).
+        # by broker float noise is the position's stop. Exactly one tolerance
+        # over still counts as matching (the slack is inclusive).
+        (10.0000000004, True),
         (10.0000000005, True),
-        (10.000000001, True),
-        # Outside it: one more than a ten-thousandth of a unit over is a real
-        # over-coverage, and the stop is left alone.
+        # One full Alpaca quantity step (1e-9) over is past the half-step
+        # slack: a real over-coverage, and the stop is left alone.
+        (10.000000001, False),
+        # And so is anything larger.
         (10.00001, False),
     ],
 )

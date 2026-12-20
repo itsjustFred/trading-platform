@@ -11445,6 +11445,24 @@ class AlpacaLiveAdapter(BaseLiveAdapter):
                 try:
                     stop_qty = parse_optional(_order_attr(item, "qty", None))
                 except MoneyParseError:
+                    # A present-but-unreadable quantity is not "no
+                    # over-coverage": refuse the resize, but leave a trace -
+                    # the caller only sees False and the trailing loop's
+                    # pause would not say why.
+                    logger.warning(
+                        "Alpaca protective-stop resize of %s on %s skipped: "
+                        "the stop's quantity is unreadable",
+                        stop.order_id,
+                        symbol,
+                        extra={
+                            "data": {
+                                "account_id": self.account_id,
+                                "symbol": symbol,
+                                "order_id": stop.order_id,
+                                "qty_raw": _order_attr(item, "qty", None),
+                            }
+                        },
+                    )
                     return False
                 if not protective_stop_is_oversized(stop_qty, qty):
                     # Nothing to resize any more (a leg filled, or the stop was
