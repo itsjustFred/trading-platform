@@ -5,6 +5,7 @@ import {
   activeRuleCount,
   buildBacktestRules,
   EMPTY_RULES_FORM,
+  rulesFormFromRuleSet,
   type BacktestRulesForm,
   withLossBreakerEnabled,
 } from "../src/lib/backtestRules.ts";
@@ -132,4 +133,32 @@ test("both rules together, and the active count reflects them", () => {
   assert.deepEqual(Object.keys(result.ok ? (result.rules ?? {}) : {}).sort(), ["broker_volume", "loss_breaker"]);
   assert.equal(activeRuleCount(both), 2);
   assert.equal(activeRuleCount(form({ dailyLossPct: "5", flattenOnTrip: true })), 0);
+});
+
+test("a recorded rule set maps back onto the form and round-trips", () => {
+  const form = rulesFormFromRuleSet({
+    loss_breaker: { enabled: true, daily_loss_fraction: 0.03, max_drawdown_fraction: 1, flatten_on_trip: true },
+    broker_volume: { mode: "refuse", min_volume: 0.01 },
+  });
+  assert.equal(form.lossBreakerEnabled, true);
+  assert.equal(form.dailyLossPct, "3");
+  // 1 (100 %) is how a blank limit is sent: it comes back blank, not as "100".
+  assert.equal(form.maxDrawdownPct, "");
+  assert.equal(form.flattenOnTrip, true);
+  assert.equal(form.volumeMode, "refuse");
+  assert.equal(form.minVolume, "0.01");
+  assert.equal(form.volumeStep, "");
+
+  const rebuilt = buildBacktestRules(form);
+  assert.ok(rebuilt.ok);
+  assert.deepEqual(rebuilt.rules, {
+    loss_breaker: { daily_loss_fraction: 0.03, max_drawdown_fraction: 1, flatten_on_trip: true },
+    broker_volume: { mode: "refuse", min_volume: 0.01 },
+  });
+});
+
+test("no or malformed recorded rules leave every rule off", () => {
+  assert.deepEqual(rulesFormFromRuleSet(undefined), EMPTY_RULES_FORM);
+  assert.deepEqual(rulesFormFromRuleSet({ broker_volume: { mode: "bogus" } }), EMPTY_RULES_FORM);
+  assert.equal(rulesFormFromRuleSet({ loss_breaker: { enabled: false } }).lossBreakerEnabled, false);
 });

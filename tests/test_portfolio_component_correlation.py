@@ -1,0 +1,71 @@
+"""Per-component correlation to the combined portfolio and the trade win rate.
+
+The frontend shows each component's correlation to the whole portfolio. The
+pairwise ``correlation_matrix`` alone cannot give it (it lacks the component
+volatilities), so the backend computes it from the same daily return streams
+the combined equity is built from.
+"""
+
+from __future__ import annotations
+
+import math
+
+import pandas as pd
+
+import viewer.routers.portfolios as portfolios
+
+
+def _series(name: str, values: list[float]) -> pd.Series:
+    index = pd.date_range("2024-01-01", periods=len(values), freq="D", tz="UTC")
+    return pd.Series(values, index=index, name=name)
+
+
+def test_component_correlation_uses_the_combined_return_stream():
+    # Different volatilities: a matrix-only formula assuming equal vols gives
+    # the same answer for both components; the real correlation does not.
+    calm = _series("calm", [0.001, -0.001, 0.002, -0.002, 0.001, 0.0])
+    wild = _series("wild", [0.05, 0.02, -0.04, 0.03, -0.06, 0.01])
+
+    result = portfolios._component_correlations_to_portfolio([calm, wild])
+
+    combined = pd.concat([calm, wild], axis=1).sum(axis=1)
+    assert math.isclose(result["calm"], calm.corr(combined), abs_tol=1e-4)
+    assert math.isclose(result["wild"], wild.corr(combined), abs_tol=1e-4)
+    assert result["wild"] > result["calm"]
+
+
+def test_single_component_correlates_perfectly_and_flat_is_unknown():
+    moving = _series("a", [0.01, -0.02, 0.03, 0.0])
+    assert math.isclose(portfolios._component_correlations_to_portfolio([moving])["a"], 1.0)
+
+    flat = _series("flat", [0.0, 0.0, 0.0, 0.0])
+    result = portfolios._component_correlations_to_portfolio([moving, flat])
+    # A flat stream has no variance: its correlation is undefined, never 0.
+    assert result["flat"] is None
+
+
+def test_no_components_gives_no_correlations():
+    assert portfolios._component_correlations_to_portfolio([]) == {}
+
+
+def test_portfolio_win_rate_comes_from_the_combined_trades():
+    trades = [{"pnl": 10.0}, {"pnl": -5.0}, {"pnl": 3.0}, {"pnl": 0.0}]
+    assert portfolios._portfolio_trade_win_rate(trades) == 0.5
+
+
+def test_portfolio_win_rate_without_trades_is_unknown():
+    assert portfolios._portfolio_trade_win_rate([]) is None
+
+
+def test_normalized_payload_keeps_the_correlation_and_leaves_old_ones_unknown():
+    import viewer.http_helpers as vh
+
+    components = vh._build_portfolio_components(
+        [
+            {"strategy_name": "a", "symbol": "EURUSD", "correlation_to_portfolio": 0.42},
+            {"strategy_name": "b", "symbol": "XAUUSD", "settings": {"correlation_to_portfolio": -0.1}},
+            {"strategy_name": "c", "symbol": "NAS100"},
+        ]
+    )
+
+    assert [c["correlation_to_portfolio"] for c in components] == [0.42, -0.1, None]

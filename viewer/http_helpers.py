@@ -3694,6 +3694,16 @@ def _build_portfolio_components(source_components: list[dict[str, Any]]) -> list
             )
         )
 
+        # Optional: computed at create time from the daily return streams
+        # (``viewer/routers/portfolios.py::_component_correlations_to_portfolio``);
+        # absent on older portfolios, where it stays unknown instead of 0.
+        raw_correlation = raw_component.get(
+            "correlation_to_portfolio", settings.get("correlation_to_portfolio")
+        )
+        correlation_to_portfolio = (
+            _safe_float(raw_correlation, math.nan) if raw_correlation is not None else math.nan
+        )
+
         component_payload = PortfolioComponentModel(
             strategy_name=strategy_name,
             symbol=symbol,
@@ -3716,6 +3726,9 @@ def _build_portfolio_components(source_components: list[dict[str, Any]]) -> list
                 "wins": wins,
                 "legacy_risk_per_trade_pct": legacy_risk_per_trade_pct,
                 "legacy_max_positions": legacy_max_positions,
+                "correlation_to_portfolio": (
+                    correlation_to_portfolio if math.isfinite(correlation_to_portfolio) else None
+                ),
             }
         )
         components.append(component_payload)

@@ -470,7 +470,6 @@ export function PortfolioDetailPage() {
           <PortfolioComponentsTab
             components={components}
             contributions={contributions}
-            combinedEquity={equity}
           />
         ) : null}
 
