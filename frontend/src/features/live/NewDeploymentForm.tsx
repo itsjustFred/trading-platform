@@ -3,8 +3,10 @@ import { useQuery, useQueryClient } from "@tanstack/react-query";
 import { useNavigate } from "react-router-dom";
 import { Loader2 } from "lucide-react";
 
+import type { LiveDeploymentCreateRequest } from "../../api/types";
 import { createLiveDeployment, getLiveAccounts, getSignalProcessors } from "../../api/client";
 import { useStrategies } from "../../api/queries";
+import { ConfirmDialog } from "../../components/ConfirmDialog";
 import { SymbolInput } from "../../components/SymbolInput";
 import { useToast } from "../../components/toastContext";
 import {
@@ -65,6 +67,7 @@ export function NewDeploymentForm({ initialAccountId = "" }: { initialAccountId?
   const [errors, setErrors] = useState<NewDeploymentErrors>({});
   const [submitError, setSubmitError] = useState<string | null>(null);
   const [submitting, setSubmitting] = useState(false);
+  const [pendingRealMoney, setPendingRealMoney] = useState<LiveDeploymentCreateRequest | null>(null);
 
   const strategies = useMemo(() => strategiesQuery.data ?? [], [strategiesQuery.data]);
   const accounts = useMemo(() => accountsQuery.data ?? [], [accountsQuery.data]);
@@ -83,13 +86,25 @@ export function NewDeploymentForm({ initialAccountId = "" }: { initialAccountId?
       return;
     }
     setErrors({});
+    // A real-money deployment starts ACTIVE and can trade on the next signal,
+    // so it needs an explicit second confirmation.
+    if (realMoney) {
+      setPendingRealMoney(built.request);
+      return;
+    }
+    await submitRequest(built.request);
+  };
+
+  const submitRequest = async (request: LiveDeploymentCreateRequest) => {
     setSubmitting(true);
     try {
-      await createLiveDeployment(built.request);
+      await createLiveDeployment(request);
       await queryClient.invalidateQueries({ queryKey: ["live-accounts"] });
-      showToast(`Created deployment for ${built.request.strategy_name}.`, "success");
+      showToast(`Created deployment for ${request.strategy_name}.`, "success");
+      setPendingRealMoney(null);
       navigate("/live");
     } catch (error: unknown) {
+      setPendingRealMoney(null);
       setSubmitError(describeDeploymentSubmitError(error, "Failed to create deployment"));
     } finally {
       setSubmitting(false);
@@ -251,6 +266,18 @@ export function NewDeploymentForm({ initialAccountId = "" }: { initialAccountId?
           </div>
         </div>
       </div>
+      <ConfirmDialog
+        open={pendingRealMoney !== null}
+        onClose={() => setPendingRealMoney(null)}
+        onConfirm={() => {
+          if (pendingRealMoney) void submitRequest(pendingRealMoney);
+        }}
+        title="Deploy on a real-money account?"
+        message={`${selectedAccount?.name ?? "This account"} trades real money. The deployment starts ACTIVE and can open positions on the next signal.`}
+        confirmLabel="Deploy with real money"
+        busy={submitting}
+        busyLabel="Deploying…"
+      />
     </form>
   );
 }

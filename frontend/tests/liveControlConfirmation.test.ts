@@ -87,3 +87,20 @@ test("deleting a live deployment asks the operator first", async () => {
     "the ConfirmDialog must run performDeleteDeployment on confirm",
   );
 });
+
+test("new deployment on a real-money account asks for confirmation before creating it", async () => {
+  const source = await read("../src/features/live/NewDeploymentForm.tsx");
+  const submitStart = source.indexOf("const handleSubmit");
+  const submitEnd = source.indexOf("const submitRequest");
+  assert.ok(submitStart >= 0 && submitEnd > submitStart, "submit handler and request helper exist");
+  const handler = source.slice(submitStart, submitEnd);
+  // The real-money branch must return before anything is sent.
+  const guard = handler.indexOf("if (realMoney)");
+  assert.ok(guard >= 0, "submit handler checks for a real-money account");
+  assert.ok(
+    handler.indexOf("setPendingRealMoney(built.request)", guard) > guard,
+    "real-money submit parks the request for confirmation",
+  );
+  assert.equal(handler.includes("createLiveDeployment("), false, "submit handler never creates directly");
+  assert.match(source, /<ConfirmDialog[\s\S]*open=\{pendingRealMoney !== null\}/);
+});
