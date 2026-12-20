@@ -168,24 +168,46 @@ export function backtestResultId(
   task: DataTaskStatusResponse,
 ): string | null {
   const record = task as unknown as Record<string, unknown>;
-  const candidates: unknown[] = [
-    record.backtest_id,
-    record.result_id,
-    record.resultBacktestId,
-    record.result,
-    record.config,
-    record.config_json,
+  const candidates: Array<[string, unknown]> = [
+    ["backtest_id", record.backtest_id],
+    ["result_id", record.result_id],
+    ["resultBacktestId", record.resultBacktestId],
+    ["result", record.result],
+    ["config", record.config],
+    ["config_json", record.config_json],
   ];
-  for (const candidate of candidates) {
-    if (typeof candidate === "string" && candidate.trim()) {
-      return candidate.trim();
+  for (const [key, candidate] of candidates) {
+    const id = readResultId(candidate, key);
+    if (id) return id;
+  }
+  return null;
+}
+
+function readResultId(value: unknown, key: string): string | null {
+  if (typeof value === "string") {
+    const trimmed = value.trim();
+    if (!trimmed) return null;
+    // Serialised configs arrive as JSON strings; parse them instead of
+    // turning the whole blob into a link target.
+    if ((key === "config" || key === "config_json") && trimmed.startsWith("{")) {
+      try {
+        return readResultId(JSON.parse(trimmed), "object");
+      } catch {
+        return null;
+      }
     }
-    if (isFiniteNumber(candidate)) return String(candidate);
-    if (candidate && typeof candidate === "object") {
-      const nested = candidate as Record<string, unknown>;
-      const nestedId = nested.backtest_id ?? nested.id ?? nested.result_id;
-      if (typeof nestedId === "string" && nestedId.trim()) return nestedId.trim();
-      if (isFiniteNumber(nestedId)) return String(nestedId);
+    return trimmed;
+  }
+  if (isFiniteNumber(value)) return String(value);
+  if (value && typeof value === "object") {
+    const nested = value as Record<string, unknown>;
+    const nestedId = nested.backtest_id ?? nested.id ?? nested.result_id;
+    const id = readResultId(nestedId, "object");
+    if (id) return id;
+    const nestedConfig = nested.config ?? nested.config_json;
+    if (nestedConfig !== undefined) {
+      const configId = readResultId(nestedConfig, key);
+      if (configId) return configId;
     }
   }
   return null;

@@ -108,6 +108,12 @@ test("backtest result links only read an id the payload actually has", () => {
     backtestResultId(task({ config: { backtest_id: "bt-789" } })),
     "bt-789",
   );
+  assert.equal(
+    backtestResultId(
+      task({ config_json: JSON.stringify({ config: { backtest_id: "bt-999" } }) }),
+    ),
+    "bt-999",
+  );
   assert.equal(backtestResultId(task({ result: null, config: null })), null);
   assert.equal(backtestResultId(task({})), null);
 });

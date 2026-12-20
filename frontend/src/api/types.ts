@@ -631,6 +631,12 @@ export interface Service {
    * "is it still trying?". Mirrors `shared.models.Service`.
    */
   last_attempt_at?: string | null;
+  /** Seconds since `last_activity`; null when unknown. */
+  last_activity_age_seconds?: number | null;
+  /** Seconds since `last_attempt_at`; null when unknown. */
+  last_attempt_age_seconds?: number | null;
+  /** True when `last_activity` is missing or older than the registry's 120s stale threshold. */
+  is_stale?: boolean;
   /** discord_bot rows are retired: Discord signal ingestion was removed. */
   retired?: boolean;
   created_at: string;
