@@ -105,6 +105,10 @@ export interface RunBacktestSignalsRequest {
   max_position_pct?: number;
   max_positions?: number;
   auto_download?: boolean;
+  /** Fraction of notional per side. One cost declaration is required (#84). */
+  fee_rate?: number;
+  fee_flat_per_trade?: number;
+  fees_zero?: boolean;
 }
 
 export interface RunBacktestFromSignalsRequest {
@@ -120,6 +124,10 @@ export interface RunBacktestFromSignalsRequest {
   max_position_pct?: number;
   max_positions?: number;
   auto_download?: boolean;
+  /** Fraction of notional per side. One cost declaration is required (#84). */
+  fee_rate?: number;
+  fee_flat_per_trade?: number;
+  fees_zero?: boolean;
 }
 
 export interface BacktestSummary {
