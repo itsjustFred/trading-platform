@@ -415,7 +415,13 @@ export interface ThreeWayTestDistribution {
   median_target_metric: number;
   target_metric: string;
   spearman_validation_to_test: number;
-  ranked_by_test: Array<Record<string, unknown>>;
+  /** One row per trial in the validation top set, ranked by test (`runner/optimizer.py`). */
+  ranked_by_test: Array<{
+    number: number;
+    validation_rank: number;
+    test_rank: number;
+    test_metric_value: number | null;
+  }>;
   note: string;
 }
 
