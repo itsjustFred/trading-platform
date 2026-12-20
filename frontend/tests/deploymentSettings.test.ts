@@ -3,6 +3,8 @@ import test from "node:test";
 
 import {
   EMPTY_DEPLOYMENT_SETTINGS_FORM,
+  DEPLOYMENT_SETTINGS_DEFAULTS,
+  advancedJsonOverlaps,
   buildDeploymentSettings,
   describeDeploymentSubmitError,
   parseSymbolList,
@@ -291,4 +293,25 @@ test("submit errors surface FastAPI string and validation-array details", () => 
     describeDeploymentSubmitError(new Error("   "), "fallback"),
     "fallback",
   );
+});
+
+test("the price-deviation placeholder states the backend default (2%), not no cap", () => {
+  // live_runner/pre_submit_caps.py::DEFAULT_PRE_SUBMIT_MAX_PRICE_DEVIATION_FRACTION
+  // is 0.02 and applies whenever the key is unset, so "No cap" would be a lie.
+  assert.equal(DEPLOYMENT_SETTINGS_DEFAULTS.preSubmitMaxPriceDeviationPct, "2");
+  assert.equal(
+    percentToFraction(Number(DEPLOYMENT_SETTINGS_DEFAULTS.preSubmitMaxPriceDeviationPct)),
+    0.02,
+  );
+});
+
+test("advanced JSON keys that the structured fields own are reported as overlaps", () => {
+  assert.deepEqual(
+    advancedJsonOverlaps(
+      JSON.stringify({ max_positions: 2, strategy_parameters: {}, max_risk_per_trade: 0.3 }),
+    ),
+    ["max_positions", "max_risk_per_trade"],
+  );
+  assert.deepEqual(advancedJsonOverlaps("{not json"), []);
+  assert.deepEqual(advancedJsonOverlaps(""), []);
 });

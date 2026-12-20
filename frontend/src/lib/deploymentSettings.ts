@@ -97,7 +97,7 @@ export const DEPLOYMENT_SETTINGS_DEFAULTS = {
   maxEntryQuoteAgeSeconds: "10",
   preSubmitMaxQty: "No cap",
   preSubmitMaxNotionalEquityPct: "Broker max leverage",
-  preSubmitMaxPriceDeviationPct: "No cap",
+  preSubmitMaxPriceDeviationPct: "2",
   preSubmitMaxRiskMultiple: "2.0",
   brokerReconciliationIntervalSeconds: "300",
   brokerReconciliationQtyTolerance: "0.000000001",
@@ -476,4 +476,18 @@ export function describeDeploymentSubmitError(
     return error.message.trim();
   }
   return fallback;
+}
+
+/**
+ * Keys of an Advanced JSON object that the structured fields also set. The
+ * structured value wins, so the form shows these instead of letting a stale
+ * JSON value look like it is in effect. Malformed JSON yields no overlaps; the
+ * builder reports that error itself.
+ */
+export function advancedJsonOverlaps(raw: string): string[] {
+  const parsed = parseAdvancedJson(raw);
+  if (parsed.error) {
+    return [];
+  }
+  return Object.keys(parsed.settings).filter((key) => STRUCTURED_SETTINGS_KEYS.has(key));
 }
