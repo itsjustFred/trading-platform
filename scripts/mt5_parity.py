@@ -75,7 +75,16 @@ MT5_PERIODS: dict[str, int] = {
 }
 
 _SYMBOL_RE = re.compile(r"^[A-Za-z0-9][A-Za-z0-9_.-]*$")
-_ALLOWED_TOP_KEYS = {"version", "ea", "setfile", "model", "runs", "reason", "warmup_days"}
+_ALLOWED_TOP_KEYS = {
+    "version",
+    "ea",
+    "setfile",
+    "model",
+    "runs",
+    "reason",
+    "warmup_days",
+    "risk_per_trade_pct",
+}
 _ALLOWED_RUN_KEYS = {"symbol", "tf", "from", "to"}
 #: MT5 model 1 = "1 minute OHLC".  Models that need real ticks are rejected
 #: until the store can supply them; model 2 (open prices) is not the same
@@ -134,6 +143,12 @@ class ParityConfig:
     # parity check (recorded in the PR comment / audit trail).
     reason: str
     warmup_days: int = WARMUP_DAYS
+    # Optional fraction-of-equity per-trade risk forwarded to the platform
+    # spec's ``risk_per_trade_pct`` job field — the only channel percent
+    # sizing has (engine risk policy never reads strategy parameters, F22).
+    # ``None`` leaves the job field unset (the fixed_risk_amount protocol
+    # or an explicit error when neither sizing rule is configured).
+    risk_per_trade_pct: float | None = None
     runs: list[ParityRun] = field(default_factory=list)
 
     @property
@@ -288,6 +303,27 @@ def load_parity(path: str | Path) -> ParityConfig:
             f"{parity_path}: warmup_days must be a non-negative integer"
         )
 
+    risk_per_trade_pct: float | None = None
+    risk_raw = raw.get("risk_per_trade_pct")
+    if risk_raw is not None:
+        if isinstance(risk_raw, bool):
+            raise ParityError(
+                f"{parity_path}: risk_per_trade_pct must be a number, "
+                f"got {risk_raw!r}"
+            )
+        try:
+            risk_per_trade_pct = float(risk_raw)
+        except (TypeError, ValueError) as exc:
+            raise ParityError(
+                f"{parity_path}: risk_per_trade_pct must be a number, "
+                f"got {risk_raw!r}"
+            ) from exc
+        if not 0.0 < risk_per_trade_pct <= 1.0:
+            raise ParityError(
+                f"{parity_path}: risk_per_trade_pct must be in (0, 1], "
+                f"got {risk_raw!r}"
+            )
+
     runs_raw = raw.get("runs")
     if not isinstance(runs_raw, list) or not runs_raw:
         raise ParityError(f"{parity_path}: runs must be a non-empty list")
@@ -305,6 +341,7 @@ def load_parity(path: str | Path) -> ParityConfig:
         model=model,
         reason=reason,
         warmup_days=warmup_days,
+        risk_per_trade_pct=risk_per_trade_pct,
         runs=runs,
     )
 
@@ -489,6 +526,14 @@ def write_platform_specs(
             "fills": "bid_ask",
             "initial_capital": TESTER_DEPOSIT,
             "max_leverage": TESTER_LEVERAGE,
+            # Percent-of-equity risk is a job-level field, not a strategy
+            # parameter (engine risk policy never reads ``params``, F22);
+            # parity.yaml declares it when the EA sizes by balance percent.
+            **(
+                {"risk_per_trade_pct": config.risk_per_trade_pct}
+                if config.risk_per_trade_pct is not None
+                else {}
+            ),
             "modeling_resolution": "1m",
             "fees": "zero",
             "slippage": "none",

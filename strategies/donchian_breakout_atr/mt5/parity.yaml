@@ -1,0 +1,23 @@
+version: 1
+ea: DonchianBreakoutATR.mq5
+model: 1
+# InpRiskPct = 1.0 sizes every trade at 1% of balance; the platform's
+# percent-risk channel is the job-level risk_per_trade_pct (a fraction).
+risk_per_trade_pct: 0.01
+reason: >-
+  DonchianBreakoutATR is direction-symmetric with ATR stops and RR targets,
+  so parity needs windows that exercise both sides, the broker minimum-stop
+  clamp, session gaps and DST shifts.  EURUSD H1 over two years covers both
+  DST switches and liquid 24h sessions; XAUUSD H1 over ~18 months adds a
+  metals CFD with wider spreads and a daily break.  warmup_days=30 gives the
+  H1 frames ~720 bars before range.from, enough for the EMA-200 filter and
+  the 20-bar channel on both sides.
+runs:
+  - symbol: EURUSD
+    tf: H1
+    from: "2024-01-01"
+    to: "2025-12-31"
+  - symbol: XAUUSD
+    tf: H1
+    from: "2025-01-01"
+    to: "2026-06-30"
