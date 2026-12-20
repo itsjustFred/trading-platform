@@ -4,7 +4,6 @@ import test from "node:test";
 import {
   backtestFilterOptions,
   buildCreatePortfolioPayload,
-  componentCorrelationToPortfolio,
   componentLabel,
   componentMaxDrawdownPoints,
   componentReturnPoints,
@@ -12,8 +11,6 @@ import {
   contributionChartData,
   correlationMatrixCell,
   correlationMatrixKeys,
-  equityCorrelation,
-  equityDailyReturns,
   filterBacktests,
   mapPortfolioTradeRows,
   portfolioSummaryMetrics,
@@ -23,7 +20,6 @@ import {
 } from "../src/lib/portfolioMath.ts";
 import type {
   BacktestMetadataItem,
-  PortfolioComponent,
   PortfolioContribution,
 } from "../src/api/types.ts";
 
@@ -68,89 +64,6 @@ const BACKTEST_C: BacktestMetadataItem = {
   symbols: ["GBPUSD"],
   timeframe: "1d",
 };
-
-test("daily returns are keyed by UTC date and collapse duplicate days", () => {
-  const returns = equityDailyReturns([
-    { time: "2026-01-01T00:00:00Z", equity: 100 },
-    { time: "2026-01-01T12:00:00Z", equity: 110 },
-    { time: "2026-01-02T00:00:00Z", equity: 121 },
-    { time: "2026-01-03T00:00:00Z", equity: 121 },
-  ]);
-  assert.equal(returns.size, 2);
-  approx(returns.get("2026-01-02") ?? null, 0.1);
-  approx(returns.get("2026-01-03") ?? null, 0);
-});
-
-test("equity correlation is 1 for identical and -1 for opposite returns", () => {
-  const up = [
-    { time: "2026-01-01", equity: 100 },
-    { time: "2026-01-02", equity: 110 },
-    { time: "2026-01-03", equity: 99 },
-    { time: "2026-01-04", equity: 108.9 },
-  ];
-  const down = [
-    { time: "2026-01-01", equity: 100 },
-    { time: "2026-01-02", equity: 90 },
-    { time: "2026-01-03", equity: 99 },
-    { time: "2026-01-04", equity: 89.1 },
-  ];
-  approx(equityCorrelation(up, up), 1);
-  approx(equityCorrelation(up, down), -1);
-});
-
-test("equity correlation is null when a series is flat or misaligned", () => {
-  const flat = [
-    { time: "2026-01-01", equity: 100 },
-    { time: "2026-01-02", equity: 100 },
-    { time: "2026-01-03", equity: 100 },
-  ];
-  const up = [
-    { time: "2026-01-01", equity: 100 },
-    { time: "2026-01-02", equity: 110 },
-    { time: "2026-01-03", equity: 121 },
-  ];
-  const shifted = [
-    { time: "2026-02-01", equity: 100 },
-    { time: "2026-02-02", equity: 110 },
-    { time: "2026-02-03", equity: 121 },
-  ];
-  assert.equal(equityCorrelation(flat, up), null);
-  assert.equal(equityCorrelation(up, shifted), null);
-  assert.equal(equityCorrelation([], up), null);
-});
-
-test("component correlation uses component equity when the payload has it", () => {
-  const equity = [
-    { time: "2026-01-01", equity: 100 },
-    { time: "2026-01-02", equity: 110 },
-    { time: "2026-01-03", equity: 99 },
-  ];
-  const component = {
-    component_id: "c1",
-    strategy_name: "Trend",
-    symbol: "EURUSD",
-    timeframe: "1h",
-    weight: 1,
-    equity,
-  } as Partial<PortfolioComponent> & { equity: typeof equity };
-  approx(
-    componentCorrelationToPortfolio({
-      componentEquity: component.equity,
-      combinedEquity: equity,
-    }),
-    1,
-  );
-});
-
-test("component correlation is unknown without both equity curves (no matrix guess)", () => {
-  const equity = [
-    { time: "2026-01-01", equity: 100 },
-    { time: "2026-01-02", equity: 110 },
-    { time: "2026-01-03", equity: 99 },
-  ];
-  assert.equal(componentCorrelationToPortfolio({ componentEquity: [], combinedEquity: equity }), null);
-  assert.equal(componentCorrelationToPortfolio({ componentEquity: equity, combinedEquity: undefined }), null);
-});
 
 test("correlation matrix helpers keep unknown cells null and order component keys first", () => {
   const matrix = {

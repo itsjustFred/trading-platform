@@ -1564,6 +1564,12 @@ export interface PortfolioComponent {
   trade_count?: number;
   win_rate?: number;
   wins?: number;
+  /**
+   * Correlation of this component's daily returns to the combined portfolio
+   * (`viewer/routers/portfolios.py::_component_correlations_to_portfolio`).
+   * null/absent = unknown (flat stream, or a portfolio created before it was stored).
+   */
+  correlation_to_portfolio?: number | null;
 }
 
 export interface PortfolioSummary {

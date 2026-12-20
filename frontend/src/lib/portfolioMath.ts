@@ -48,97 +48,6 @@ function clampCorrelation(value: number): number {
   return Math.min(1, Math.max(-1, value));
 }
 
-function dateKey(time: unknown): string | null {
-  if (typeof time === "number") {
-    if (!Number.isFinite(time)) return null;
-    const ms = Math.abs(time) < 1e12 ? time * 1000 : time;
-    const date = new Date(ms);
-    return Number.isNaN(date.getTime())
-      ? null
-      : date.toISOString().slice(0, 10);
-  }
-  if (typeof time === "string") {
-    const trimmed = time.trim();
-    if (!trimmed) return null;
-    const parsed = Date.parse(trimmed);
-    if (!Number.isFinite(parsed)) return null;
-    return new Date(parsed).toISOString().slice(0, 10);
-  }
-  return null;
-}
-
-/**
- * Daily returns keyed by UTC date from an equity series. Points that share a
- * date collapse to the last finite value (matching the daily resample the
- * backend uses). Non-finite or zero-previous points are skipped.
- */
-export function equityDailyReturns(
-  points: ReadonlyArray<Partial<EquitySeriesPoint>> | null | undefined,
-): Map<string, number> {
-  if (!Array.isArray(points)) return new Map();
-  const byDate = new Map<string, number>();
-  for (const point of points) {
-    const key = dateKey(point?.time);
-    const equity = toFiniteNumber(point?.equity);
-    if (key === null || equity === null) continue;
-    byDate.set(key, equity);
-  }
-  const dates = [...byDate.keys()].sort();
-  const returns = new Map<string, number>();
-  for (let index = 1; index < dates.length; index += 1) {
-    const previous = byDate.get(dates[index - 1]);
-    const current = byDate.get(dates[index]);
-    if (previous == null || current == null || previous === 0) continue;
-    const value = (current - previous) / previous;
-    if (Number.isFinite(value)) returns.set(dates[index], value);
-  }
-  return returns;
-}
-
-function pearson(xs: readonly number[], ys: readonly number[]): number | null {
-  const n = xs.length;
-  if (n < 2 || n !== ys.length) return null;
-  let sumX = 0;
-  let sumY = 0;
-  for (let index = 0; index < n; index += 1) {
-    sumX += xs[index];
-    sumY += ys[index];
-  }
-  const meanX = sumX / n;
-  const meanY = sumY / n;
-  let covariance = 0;
-  let varianceX = 0;
-  let varianceY = 0;
-  for (let index = 0; index < n; index += 1) {
-    const dx = xs[index] - meanX;
-    const dy = ys[index] - meanY;
-    covariance += dx * dy;
-    varianceX += dx * dx;
-    varianceY += dy * dy;
-  }
-  if (varianceX <= 0 || varianceY <= 0) return null;
-  const correlation = covariance / Math.sqrt(varianceX * varianceY);
-  return Number.isFinite(correlation) ? clampCorrelation(correlation) : null;
-}
-
-/** Pearson correlation of two equity curves' aligned daily returns. */
-export function equityCorrelation(
-  first: ReadonlyArray<Partial<EquitySeriesPoint>> | null | undefined,
-  second: ReadonlyArray<Partial<EquitySeriesPoint>> | null | undefined,
-): number | null {
-  const firstReturns = equityDailyReturns(first);
-  const secondReturns = equityDailyReturns(second);
-  const xs: number[] = [];
-  const ys: number[] = [];
-  for (const [date, value] of firstReturns) {
-    const other = secondReturns.get(date);
-    if (other === undefined) continue;
-    xs.push(value);
-    ys.push(other);
-  }
-  return pearson(xs, ys);
-}
-
 function readEquityArray(
   raw: unknown,
 ): ReadonlyArray<Record<string, unknown>> | null {
@@ -238,27 +147,6 @@ export function correlationMatrixKeys(
     keys.push(key);
   }
   return keys;
-}
-
-/**
- * Correlation of a component's daily returns to the combined portfolio's
- * daily returns, or null ("—") when either equity curve is unavailable.
- *
- * Deliberately no fallback derived from the component correlation matrix:
- * corr(i, P) needs each component's volatility as well as the pairwise
- * correlations, and the matrix carries only the latter, so any value derived
- * from it alone is wrong whenever volatilities differ.
- */
-export function componentCorrelationToPortfolio({
-  componentEquity,
-  combinedEquity,
-}: {
-  componentEquity: ReadonlyArray<Partial<EquitySeriesPoint>> | null | undefined;
-  combinedEquity: ReadonlyArray<Partial<EquitySeriesPoint>> | null | undefined;
-}): number | null {
-  if (!componentEquity || componentEquity.length < 3) return null;
-  if (!combinedEquity || combinedEquity.length < 3) return null;
-  return equityCorrelation(componentEquity, combinedEquity);
 }
 
 /** Component return contribution in percent points, or null when absent. */
