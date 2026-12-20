@@ -360,3 +360,14 @@ test("buildParameterRanges returns no errors when there are no drafts at all", (
   assert.deepEqual(result.ranges, {});
   assert.deepEqual(result.errors, { parameter_ranges: "Choose at least one parameter to optimize." });
 });
+
+test("cost parameters are not offered for sweeping", () => {
+  // Sweeping fees or slippage would just pick the cheapest cost model.
+  const drafts = buildParameterDrafts({
+    breakout: 20,
+    fees: "zero",
+    fee_rate: 0.0001,
+    slippage_bps: 1,
+  });
+  assert.deepEqual(Object.keys(drafts), ["breakout"]);
+});

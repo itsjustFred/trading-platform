@@ -13,6 +13,7 @@
  * - categorical (strings): optimised over the selected choices; none selected = not optimised.
  * - unsupported (null and other values): never optimised.
  */
+import { isCostParameterKey } from "./backtestForm.ts";
 import type {
   OptimizationParameterRange,
   OptimizationRunRequest,
@@ -88,11 +89,18 @@ export function draftForParameter(value: StrategyParameterValue): ParameterDraft
   return { kind: "unsupported", currentValue: value };
 }
 
+/**
+ * Sweepable parameters of the base run. Fee and slippage keys are left out:
+ * sweeping them would only pick the cheapest cost model. They keep the base
+ * run's value.
+ */
 export function buildParameterDrafts(
   parameters: Record<string, StrategyParameterValue>,
 ): Record<string, ParameterDraft> {
   return Object.fromEntries(
-    Object.entries(parameters).map(([name, value]) => [name, draftForParameter(value)]),
+    Object.entries(parameters)
+      .filter(([name]) => !isCostParameterKey(name))
+      .map(([name, value]) => [name, draftForParameter(value)]),
   );
 }
 
