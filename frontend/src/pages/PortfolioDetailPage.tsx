@@ -471,7 +471,6 @@ export function PortfolioDetailPage() {
             components={components}
             contributions={contributions}
             combinedEquity={equity}
-            correlationMatrix={matrix}
           />
         ) : null}
 

@@ -1,18 +1,20 @@
 import { useMemo } from "react";
+import { useQueries } from "@tanstack/react-query";
 import { Link } from "react-router-dom";
 import { ArrowUpRight } from "lucide-react";
 
+import { getBacktestEquity } from "../../api/client";
 import type { PortfolioComponent, PortfolioContribution } from "../../api/types";
 import { Card, CardBody, CardHeader, EmptyState, Table, Td, Th, THead, Tr } from "../../ui";
 import { formatFixed, formatPercent, formatSignedPercent, UNAVAILABLE_STAT_TEXT } from "../../lib/statFormat";
 import {
   componentBacktestLink,
   componentCorrelationToPortfolio,
+  componentEquitySeries,
   componentLabel,
   componentMaxDrawdownPoints,
   componentReturnPoints,
   componentSharpe,
-  type CorrelationMatrix,
   type EquitySeriesPoint,
 } from "../../lib/portfolioMath";
 
@@ -25,12 +27,10 @@ export function PortfolioComponentsTab({
   components,
   contributions,
   combinedEquity,
-  correlationMatrix,
 }: Readonly<{
   components: PortfolioComponent[];
   contributions: PortfolioContribution[];
   combinedEquity: ReadonlyArray<Partial<EquitySeriesPoint>>;
-  correlationMatrix: CorrelationMatrix | null | undefined;
 }>) {
   const contributionsByComponent = useMemo(() => {
     const map = new Map<string, PortfolioContribution>();
@@ -40,6 +40,17 @@ export function PortfolioComponentsTab({
     }
     return map;
   }, [contributions]);
+
+  // The portfolio payload carries no per-component equity, so each
+  // component's own backtest equity is loaded for the correlation column.
+  const equityQueries = useQueries({
+    queries: components.map((component) => ({
+      queryKey: ["portfolio-component-equity", component.backtest_id ?? ""],
+      queryFn: () => getBacktestEquity(String(component.backtest_id), { max_points: 5000 }),
+      enabled: Boolean(component.backtest_id),
+      staleTime: 300_000,
+    })),
+  });
 
   return (
     <Card>
@@ -89,11 +100,10 @@ export function PortfolioComponentsTab({
                   component.trade_count != null && Number.isFinite(Number(component.trade_count))
                     ? Number(component.trade_count)
                     : contribution?.trade_count ?? null;
+                const fetched = equityQueries[index]?.data as EquitySeriesPoint[] | undefined;
                 const correlation = componentCorrelationToPortfolio({
-                  component,
-                  components,
+                  componentEquity: fetched ?? componentEquitySeries(component),
                   combinedEquity,
-                  correlationMatrix,
                 });
                 const backtestLink = componentBacktestLink(component);
                 return (

@@ -12,7 +12,6 @@ import {
   contributionChartData,
   correlationMatrixCell,
   correlationMatrixKeys,
-  correlationToPortfolioFromMatrix,
   equityCorrelation,
   equityDailyReturns,
   filterBacktests,
@@ -136,64 +135,21 @@ test("component correlation uses component equity when the payload has it", () =
   } as Partial<PortfolioComponent> & { equity: typeof equity };
   approx(
     componentCorrelationToPortfolio({
-      component,
-      components: [component],
+      componentEquity: component.equity,
       combinedEquity: equity,
-      correlationMatrix: {},
     }),
     1,
   );
 });
 
-test("component correlation falls back to the correlation matrix", () => {
-  const matrix = {
-    a: { a: 1, b: 0.5 },
-    b: { a: 0.5, b: 1 },
-  };
-  const components = [
-    { component_id: "a", weight: 1 },
-    { component_id: "b", weight: 1 },
+test("component correlation is unknown without both equity curves (no matrix guess)", () => {
+  const equity = [
+    { time: "2026-01-01", equity: 100 },
+    { time: "2026-01-02", equity: 110 },
+    { time: "2026-01-03", equity: 99 },
   ];
-  approx(
-    correlationToPortfolioFromMatrix(matrix, "a", new Map([["a", 1], ["b", 1]])),
-    Math.sqrt(3) / 2,
-  );
-  approx(
-    componentCorrelationToPortfolio({
-      component: { component_id: "a" },
-      components,
-      combinedEquity: [],
-      correlationMatrix: matrix,
-    }),
-    Math.sqrt(3) / 2,
-  );
-  // A direct portfolio cell wins over the derived value.
-  approx(
-    correlationToPortfolioFromMatrix(
-      { a: { a: 1, portfolio: 0.7 } },
-      "a",
-      new Map(),
-    ),
-    0.7,
-  );
-  assert.equal(
-    componentCorrelationToPortfolio({
-      component: { component_id: "missing" },
-      components,
-      combinedEquity: [],
-      correlationMatrix: matrix,
-    }),
-    null,
-  );
-  assert.equal(
-    componentCorrelationToPortfolio({
-      component: { component_id: "a" },
-      components,
-      combinedEquity: [],
-      correlationMatrix: {},
-    }),
-    null,
-  );
+  assert.equal(componentCorrelationToPortfolio({ componentEquity: [], combinedEquity: equity }), null);
+  assert.equal(componentCorrelationToPortfolio({ componentEquity: equity, combinedEquity: undefined }), null);
 });
 
 test("correlation matrix helpers keep unknown cells null and order component keys first", () => {

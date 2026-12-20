@@ -241,93 +241,24 @@ export function correlationMatrixKeys(
 }
 
 /**
- * Correlation of one component with the equal-weighted-by-specified-weights
- * portfolio derived from the component correlation matrix. The backend matrix
- * stores component-vs-component correlations only, so this is the standard
- * equal-volatility aggregation:
- *   corr(i, P) = sum_j w_j rho_ij / sqrt(sum_k sum_l w_k w_l rho_kl)
- * A direct `portfolio`/`total`/`combined` matrix cell wins when present.
- */
-export function correlationToPortfolioFromMatrix(
-  matrix: CorrelationMatrix | null | undefined,
-  componentId: string,
-  weights: ReadonlyMap<string, number>,
-): number | null {
-  if (!matrix || !componentId || !matrix[componentId]) return null;
-  const row = matrix[componentId];
-  const direct = toFiniteNumber(
-    row.portfolio ?? row.total ?? row.combined,
-  );
-  if (direct !== null) return clampCorrelation(direct);
-
-  const keys = Object.keys(matrix);
-  if (!keys.includes(componentId)) return null;
-  const weightFor = (key: string): number => {
-    const weight = weights.get(key);
-    return weight != null && Number.isFinite(weight) && weight > 0
-      ? weight
-      : 1;
-  };
-
-  let numerator = 0;
-  for (const key of keys) {
-    const rho = matrixValue(matrix, componentId, key);
-    if (rho === null) continue;
-    numerator += weightFor(key) * rho;
-  }
-  let variance = 0;
-  for (const rowKey of keys) {
-    for (const columnKey of keys) {
-      const rho =
-        rowKey === columnKey
-          ? (matrixValue(matrix, rowKey, columnKey) ?? 1)
-          : matrixValue(matrix, rowKey, columnKey);
-      if (rho === null) continue;
-      variance += weightFor(rowKey) * weightFor(columnKey) * rho;
-    }
-  }
-  if (!(variance > 0)) return null;
-  const correlation = numerator / Math.sqrt(variance);
-  return Number.isFinite(correlation) ? clampCorrelation(correlation) : null;
-}
-
-/**
- * Correlation of a component's equity to the combined portfolio equity when
- * the payload carries component equity; otherwise derived from the component
- * correlation matrix; otherwise null ("—").
+ * Correlation of a component's daily returns to the combined portfolio's
+ * daily returns, or null ("—") when either equity curve is unavailable.
+ *
+ * Deliberately no fallback derived from the component correlation matrix:
+ * corr(i, P) needs each component's volatility as well as the pairwise
+ * correlations, and the matrix carries only the latter, so any value derived
+ * from it alone is wrong whenever volatilities differ.
  */
 export function componentCorrelationToPortfolio({
-  component,
-  components,
+  componentEquity,
   combinedEquity,
-  correlationMatrix,
 }: {
-  component: Partial<PortfolioComponent> & {
-    equity?: unknown;
-    equity_curve?: unknown;
-  };
-  components: ReadonlyArray<Partial<PortfolioComponent>>;
+  componentEquity: ReadonlyArray<Partial<EquitySeriesPoint>> | null | undefined;
   combinedEquity: ReadonlyArray<Partial<EquitySeriesPoint>> | null | undefined;
-  correlationMatrix: CorrelationMatrix | null | undefined;
 }): number | null {
-  const componentEquity = componentEquitySeries(component);
-  if (componentEquity.length > 1 && combinedEquity && combinedEquity.length > 1) {
-    const computed = equityCorrelation(componentEquity, combinedEquity);
-    if (computed !== null) return computed;
-  }
-  const componentId = String(component.component_id || "").trim();
-  if (!componentId) return null;
-  const weights = new Map<string, number>();
-  for (const item of components) {
-    const id = String(item.component_id || "").trim();
-    const weight = toFiniteNumber(item.weight);
-    if (id && weight !== null) weights.set(id, weight);
-  }
-  return correlationToPortfolioFromMatrix(
-    correlationMatrix,
-    componentId,
-    weights,
-  );
+  if (!componentEquity || componentEquity.length < 3) return null;
+  if (!combinedEquity || combinedEquity.length < 3) return null;
+  return equityCorrelation(componentEquity, combinedEquity);
 }
 
 /** Component return contribution in percent points, or null when absent. */
