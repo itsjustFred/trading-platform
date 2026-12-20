@@ -62,7 +62,7 @@ const TIMEFRAME_ORDER = [
 // The inventory renders at most this many instruments per asset-class filter
 // before the operator asks for more, so a ~20k-symbol catalogue stays
 // responsive (#514).
-const TREE_SYMBOL_PAGE_SIZE = 200;
+const TREE_SYMBOL_PAGE_SIZE = 100;
 const ALL_ASSET_CLASSES_KEY = "__all__";
 const SELECTION_SEPARATOR = "|";
 
