@@ -51,8 +51,10 @@ field the adapter happened to set.
 
 from __future__ import annotations
 
+import asyncio
+import contextlib
 import math
-from collections.abc import Callable, Iterator, Sequence
+from collections.abc import AsyncIterator, Callable, Iterator, Sequence
 from contextlib import contextmanager
 from dataclasses import dataclass
 from typing import Any
@@ -1426,3 +1428,31 @@ __all__ = [
     "FakeCTraderSymbol",
     "fake_ctrader_transport",
 ]
+
+
+@contextlib.asynccontextmanager
+async def broker_fills_in_background(
+    broker: FakeCTraderBroker, interval_seconds: float = 0.005
+) -> AsyncIterator[None]:
+    """Let the fake broker fill what it acked while the body awaits.
+
+    A ``ClosePositionReq`` is only acknowledged inside the request; the fill
+    is a later ``advance()``. A STOPPED sweep now waits for that fill before
+    it counts a close (#627), so a test that runs one must let the broker
+    advance during the sweep - exactly what a real broker does on its own.
+    The interval is real time but tiny: the sweep's confirmation poll yields
+    to the loop between reads, which is where this task runs.
+    """
+
+    async def _pump() -> None:
+        while True:
+            broker.advance(1.0)
+            await asyncio.sleep(interval_seconds)
+
+    task = asyncio.ensure_future(_pump())
+    try:
+        yield
+    finally:
+        task.cancel()
+        with contextlib.suppress(asyncio.CancelledError):
+            await task

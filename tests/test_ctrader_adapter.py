@@ -7608,10 +7608,18 @@ def _close_positions_adapter(positions):
     adapter._ProtoOAClosePositionReq = SimpleNamespace
     sent: list = []
 
+    async def _fetch_open_positions():
+        # A copy: a sweep iterates this snapshot while the broker fills closes.
+        return list(positions)
+
     async def _send(request, **kwargs):
         sent.append(request)
+        # The broker fills the close it accepted (#627: a sweep counts a close
+        # only once a fresh position read no longer lists the position).
+        positions[:] = [p for p in positions if p.positionId != request.positionId]
         return SimpleNamespace()
 
+    adapter._fetch_open_positions = _fetch_open_positions
     adapter._send_request_with_refresh_retry = _send
     return adapter, sent
 
@@ -7971,7 +7979,9 @@ def test_close_positions_clears_book_maps_when_the_post_close_refetch_fails() ->
 
     async def _fetch():
         calls["n"] += 1
-        if calls["n"] > 1:
+        # Read 1 is the sweep's pre-close snapshot, read 2 the close
+        # confirmation (#627); the post-close book rebuild is read 3.
+        if calls["n"] > 2:
             raise RuntimeError("reconnect")
         return await real_fetch()
 

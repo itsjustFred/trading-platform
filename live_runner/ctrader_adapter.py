@@ -274,6 +274,24 @@ UNRESOLVED_EXECUTION_EVENT_LIMIT = 1000
 #: above the reconciliation cadence so an ordinary in-flight submit cannot
 #: outlive it.
 _PENDING_CLOSE_POSITION_TTL_SECONDS = 3600.0
+#: How long a sweep that closed positions at market waits for the broker to
+#: confirm the closes (#627). ``ORDER_ACCEPTED`` on a ``ClosePositionReq`` is an
+#: acknowledgement, not a fill: the broker may reject the close afterwards or
+#: fill it only partly (same ``positionId``, smaller volume). A close counts as
+#: done only once a fresh position read no longer lists the position; one that
+#: is still listed - unchanged or with the volume the partial fill left - when
+#: this window ends is reported NOT closed, so the caller never stamps a
+#: deployment STOPPED over exposure the broker still holds. No existing
+#: confirmation or timeout constant in this module fits (the 15 s request
+#: timeout bounds one round trip, the 30 s budget-free reconcile cadence and
+#: the 3600 s pending-close TTL are retry cadences for the listener), so this
+#: is its own named bound. A market close fills in well under a second on a
+#: healthy broker, so 10 s is generous; the cost of too short is an extra
+#: sweep retry, the cost of too long is a slower STOPPED enforcement.
+_CLOSE_CONFIRM_SETTLE_SECONDS = 10.0
+#: Pause between the position reads that confirm a sweep's closes. Each read
+#: is a reconcile round trip; half a second keeps the window to ~20 reads.
+_CLOSE_CONFIRM_POLL_SECONDS = 0.5
 #: How often a parked budget-free fill triggers a reconciliation pass while
 #: its cause is still live. Budget-free parking would otherwise never re-arm
 #: the pass that can resolve it (recover a close's broker order id, retry an
@@ -7220,10 +7238,15 @@ class CTraderLiveAdapter(BaseLiveAdapter, CTraderBrokerCloseScan):
     async def _close_position_proto(self, position: Any) -> tuple[str, str]:
         """Close one open position proto at market.
 
-        Returns ``("closed", position_id)`` on broker acceptance, else
+        Returns ``("accepted", position_id)`` on broker acceptance, else
         ``(bucket, label)`` with bucket ``unidentified``/``failed``/``unknown``
         - the same buckets and labels :meth:`close_all_positions` reports, so
         a scoped close cannot drift from the flatten's honesty rules.
+
+        ``accepted`` is NOT ``closed`` (#627): ``ORDER_ACCEPTED`` only says the
+        broker took the closing order, which it may still reject or fill
+        partly. Sweeps never report an accepted close as done themselves;
+        they pass it through :meth:`_close_positions_confirmed`.
         """
         # `positionId` and `volume` are protobuf int64 fields: the string form cannot be
         # assigned, a float raises TypeError, and an unset volume serializes as 0, which
@@ -7231,18 +7254,9 @@ class CTraderLiveAdapter(BaseLiveAdapter, CTraderBrokerCloseScan):
         position_id = self._positive_int(getattr(position, "positionId", 0))
         if position_id is None:
             return "unidentified", f"position:{getattr(position, 'positionId', None)!r}"
-        trade_data = getattr(position, "tradeData", None)
-        try:
-            raw_volume = (
-                parse_optional(getattr(trade_data, "volume", None))
-                if trade_data is not None
-                else None
-            )
-        except ValueError:
-            # An unreadable volume is unidentified, not a zero: reporting it
-            # keeps the flatten honest instead of closing nothing silently.
-            raw_volume = None
-        volume = self._positive_int(raw_volume)
+        # An unreadable volume is unidentified, not a zero: reporting it
+        # keeps the flatten honest instead of closing nothing silently.
+        volume = self._position_volume(position)
         if volume is None:
             return "unidentified", f"position:{position_id}:volume"
         close_req = self._ProtoOAClosePositionReq()
@@ -7278,7 +7292,158 @@ class CTraderLiveAdapter(BaseLiveAdapter, CTraderBrokerCloseScan):
                 exc,
             )
             return "unknown", str(position_id)
-        return "closed", str(position_id)
+        return "accepted", str(position_id)
+
+    def _position_volume(self, position: Any) -> int | None:
+        """The position's volume as a positive int, else ``None`` (unreadable)."""
+        trade_data = getattr(position, "tradeData", None)
+        try:
+            raw_volume = (
+                parse_optional(getattr(trade_data, "volume", None))
+                if trade_data is not None
+                else None
+            )
+        except ValueError:
+            return None
+        return self._positive_int(raw_volume)
+
+    async def _close_positions_confirmed(
+        self, positions: Iterable[Any]
+    ) -> tuple[ControlOutcome, set[int]]:
+        """Close ``positions`` at market and count only the closes the broker confirms.
+
+        The one close-and-confirm step all three STOPPED sweeps share
+        (:meth:`close_all_positions`, :meth:`close_positions`,
+        :meth:`flatten_symbols`), so netted and hedged accounts cannot drift
+        apart (#627). A close the broker *accepted* (:meth:`_close_position_proto`)
+        is not yet a close: the broker may reject it afterwards or fill it
+        partly. After every close was sent, :meth:`_confirm_closes` re-reads
+        the position book for up to ``_CLOSE_CONFIRM_SETTLE_SECONDS``.
+
+        Returns ``(outcome, the position ids the broker confirmed closed)``.
+        An accepted close the book still lists when the window ends is
+        ``failed`` (``close-not-confirmed``, or ``close-partial`` naming the
+        volume still open); one whose confirmation read raised is
+        ``unknown``. Both are logged at ERROR and keep the outcome incomplete,
+        so the caller does not stamp the deployment and the existing retry /
+        reconciliation path handles the position. Uncertainty never reports
+        closed.
+        """
+        unidentified: list[str] = []
+        failed: list[str] = []
+        unknown: list[str] = []
+        awaiting: dict[int, int] = {}
+        for position in positions:
+            bucket, label = await self._close_position_proto(position)
+            if bucket == "accepted":
+                position_id = self._positive_int(getattr(position, "positionId", 0))
+                requested = self._position_volume(position)
+                if position_id is not None and requested is not None:
+                    awaiting[position_id] = requested
+                else:
+                    # ``_close_position_proto`` only accepts a position whose
+                    # id and volume it could read, so this is unreachable
+                    # today; but an accepted close that cannot be tracked
+                    # must be reported, never dropped from the outcome - a
+                    # silently untracked position reads as a complete sweep.
+                    unidentified.append(f"position:{label}:close-untracked")
+            elif bucket == "unidentified":
+                unidentified.append(label)
+            elif bucket == "failed":
+                failed.append(label)
+            else:
+                unknown.append(label)
+        confirmed, unconfirmed_failed, unconfirmed_unknown = await self._confirm_closes(
+            awaiting
+        )
+        failed.extend(unconfirmed_failed)
+        unknown.extend(unconfirmed_unknown)
+        return (
+            ControlOutcome(
+                completed=len(confirmed),
+                unidentified=tuple(unidentified),
+                failed=tuple(failed),
+                unknown=tuple(unknown),
+            ),
+            confirmed,
+        )
+
+    async def _confirm_closes(
+        self, awaiting: Mapping[int, int]
+    ) -> tuple[set[int], list[str], list[str]]:
+        """Which accepted closes the broker confirmed, by fresh position reads.
+
+        ``awaiting`` maps each accepted close's position id to the volume the
+        close asked for. Reads the open positions until every awaited id is
+        gone or ``_CLOSE_CONFIRM_SETTLE_SECONDS`` has passed (at least one
+        read always runs). Returns ``(confirmed ids, failed labels, unknown
+        labels)``; see :meth:`_close_positions_confirmed` for their meaning.
+        """
+        if not awaiting:
+            return set(), [], []
+        deadline = time.monotonic() + _CLOSE_CONFIRM_SETTLE_SECONDS
+        still_open: dict[int, Any] = {}
+        while True:
+            try:
+                open_positions = await self._fetch_open_positions()
+            except Exception as exc:  # except-kind: money-decision
+                # A book that cannot be read proves nothing about the closes.
+                unknown: list[str] = []
+                for position_id in sorted(awaiting):
+                    unknown.append(f"position:{position_id}:close-confirm-unreadable")
+                    logger.error(
+                        "cTrader accepted the close of position %s but its "
+                        "outcome could not be confirmed: the position read "
+                        "failed (%r). Reporting it NOT closed.",
+                        position_id,
+                        exc,
+                        extra={
+                            "data": {
+                                "account_id": self.account_config_id,
+                                "position_id": position_id,
+                            }
+                        },
+                    )
+                return set(), [], unknown
+            still_open = {}
+            for position in open_positions:
+                listed_id = self._positive_int(getattr(position, "positionId", 0))
+                if listed_id is not None and listed_id in awaiting:
+                    still_open[listed_id] = position
+            if not still_open or time.monotonic() >= deadline:
+                break
+            await asyncio.sleep(_CLOSE_CONFIRM_POLL_SECONDS)
+        failed: list[str] = []
+        for position_id in sorted(still_open):
+            requested = awaiting[position_id]
+            remaining = self._position_volume(still_open[position_id])
+            if remaining is not None and remaining < requested:
+                label = f"position:{position_id}:close-partial:remaining={remaining}"
+                detail = (
+                    f"only partly filled: {remaining} of {requested} still open"
+                )
+            else:
+                label = f"position:{position_id}:close-not-confirmed"
+                detail = (
+                    "no fill confirmed within "
+                    f"{_CLOSE_CONFIRM_SETTLE_SECONDS:g}s (rejected or still pending)"
+                )
+            failed.append(label)
+            logger.error(
+                "cTrader accepted the close of position %s but the broker "
+                "did not confirm it: %s. Reporting it NOT closed.",
+                position_id,
+                detail,
+                extra={
+                    "data": {
+                        "account_id": self.account_config_id,
+                        "position_id": position_id,
+                        "requested_volume": requested,
+                        "remaining_volume": remaining,
+                    }
+                },
+            )
+        return set(awaiting) - set(still_open), failed, []
 
     async def close_all_positions(self) -> ControlOutcome:
         """Flatten every open position for this cTrader account, at market.
@@ -7287,29 +7452,13 @@ class CTraderLiveAdapter(BaseLiveAdapter, CTraderBrokerCloseScan):
         skipped: it is still open, and a caller that only sees a count would read the sweep as
         successful while exposure remains. The same holds for a broker refusal or an answer
         that cannot be classified - the other positions are still attempted, and the item is
-        named in the outcome (``failed`` or ``unknown``).
+        named in the outcome (``failed`` or ``unknown``). A close counts as done only once the
+        broker confirms it (:meth:`_close_positions_confirmed`, #627): an accepted close the
+        broker rejects, fills only partly or never fills inside the settle window is ``failed``.
         """
         positions = await self._fetch_open_positions()
-        closed = 0
-        unidentified: list[str] = []
-        failed: list[str] = []
-        unknown: list[str] = []
-        for position in positions:
-            bucket, label = await self._close_position_proto(position)
-            if bucket == "closed":
-                closed += 1
-            elif bucket == "unidentified":
-                unidentified.append(label)
-            elif bucket == "failed":
-                failed.append(label)
-            else:
-                unknown.append(label)
-        return ControlOutcome(
-            completed=closed,
-            unidentified=tuple(unidentified),
-            failed=tuple(failed),
-            unknown=tuple(unknown),
-        )
+        outcome, _confirmed_ids = await self._close_positions_confirmed(positions)
+        return outcome
 
     async def close_positions(self, position_ids: Collection[int]) -> ControlOutcome:
         """Close exactly the named open positions at market (#422).
@@ -7345,10 +7494,8 @@ class CTraderLiveAdapter(BaseLiveAdapter, CTraderBrokerCloseScan):
             position_id = self._positive_int(getattr(position, "positionId", 0))
             if position_id is not None:
                 open_by_id[position_id] = position
-        closed = 0
-        closed_ids: set[int] = set()
-        failed: list[str] = []
         unknown: list[str] = []
+        to_close: list[Any] = []
         for position_id in sorted(wanted):
             position = open_by_id.get(position_id)
             if position is None:
@@ -7359,26 +7506,18 @@ class CTraderLiveAdapter(BaseLiveAdapter, CTraderBrokerCloseScan):
                 # stays unstamped one tick rather than stamp over exposure.
                 unknown.append(f"position:{position_id}:not-open")
                 continue
-            bucket, label = await self._close_position_proto(position)
-            if bucket == "closed":
-                closed += 1
-                closed_ids.add(position_id)
-            elif bucket == "unidentified":
-                unidentified.append(label)
-            elif bucket == "failed":
-                failed.append(label)
-            else:
-                unknown.append(label)
+            to_close.append(position)
+        closed_outcome, closed_ids = await self._close_positions_confirmed(to_close)
         # Rebuild the book maps from the freshest position read available: a
         # post-close fetch reflects sibling opens/closes that landed during
         # this sweep's close round-trips, which the pre-close snapshot cannot
         # see.
         await self._rebuild_position_book_maps(closed_ids)
         return ControlOutcome(
-            completed=closed,
-            unidentified=tuple(unidentified),
-            failed=tuple(failed),
-            unknown=tuple(unknown),
+            completed=closed_outcome.completed,
+            unidentified=tuple(unidentified) + closed_outcome.unidentified,
+            failed=closed_outcome.failed,
+            unknown=tuple(unknown) + closed_outcome.unknown,
         )
 
     async def _rebuild_position_book_maps(
@@ -7474,14 +7613,14 @@ class CTraderLiveAdapter(BaseLiveAdapter, CTraderBrokerCloseScan):
         the one outcome the caller stamps against: a wanted symbol still
         holding an order or a position keeps the deployment unenforced.
 
-        Both halves are re-read after they run. On cTrader a close the broker
-        accepted (``ORDER_ACCEPTED``) counts as closed: its position id is
-        skipped by the rebuild, so a close accepted and then rejected or only
-        partly filled is NOT caught here - the same as
-        :meth:`close_positions` and :meth:`close_all_positions` (confirming
-        closes by fill across all three sweeps is a separate follow-up). The
-        re-read catches a position opened during the sweep or left unclosed by
-        a refused or ``unknown`` close, and an order that appeared on a wanted
+        Both halves are re-read after they run. A close counts as closed only
+        once the broker confirms it (:meth:`_close_positions_confirmed`, #627 -
+        ``ORDER_ACCEPTED`` alone is not a fill), the same as
+        :meth:`close_positions` and :meth:`close_all_positions`: a close the
+        broker accepted and then rejected, filled only partly or never filled
+        inside the settle window is reported ``failed``. The re-read catches a
+        position opened during the sweep or left unclosed by a refused or
+        ``unknown`` close, and an order that appeared on a wanted
         symbol. A failed *pre-close* position read raises out of
         :meth:`_close_positions_on_symbols` after the cancel half already ran;
         the caller fails closed (``flatten_error``, no stamp). The positions half is
@@ -7512,11 +7651,10 @@ class CTraderLiveAdapter(BaseLiveAdapter, CTraderBrokerCloseScan):
 
         cancelled = await self._cancel_working_detached_orders(wanted)
         closed, closed_ids = await self._close_positions_on_symbols(wanted)
-        # An accepted close counts as closed (its id is skipped by the
-        # rebuild), so this re-read catches positions opened during the sweep
-        # or left open by a refused / unknown close - not an accepted close
-        # the broker later rejected (see the docstring). A wanted symbol still
-        # holding such a position keeps the deployment unenforced; an
+        # Only a close the broker confirmed is skipped by the rebuild (#627),
+        # so this re-read catches positions opened during the sweep or left
+        # open by a refused / unknown / unconfirmed close. A wanted symbol
+        # still holding such a position keeps the deployment unenforced; an
         # unreadable post-close read reports every wanted symbol rather than
         # let a failed read read as flat.
         surviving = await self._rebuild_position_book_maps(closed_ids)
@@ -7603,18 +7741,8 @@ class CTraderLiveAdapter(BaseLiveAdapter, CTraderBrokerCloseScan):
             symbol_id: name
             for name, symbol_id in self._symbol_name_to_id.items()
         }
-        closed = 0
-        closed_ids: set[int] = set()
-        unidentified: list[str] = []
-        failed: list[str] = []
         unknown: list[str] = []
-        # Every unsuccessful bucket is named in the outcome, because a caller
-        # cannot tell a complete sweep from a partial one by the count alone.
-        not_closed: dict[str, list[str]] = {
-            "unidentified": unidentified,
-            "failed": failed,
-            "unknown": unknown,
-        }
+        to_close: list[Any] = []
         for position in positions:
             position_id = self._positive_int(getattr(position, "positionId", 0))
             position_symbol = self._position_symbol_name(position, symbol_id_to_name)
@@ -7627,19 +7755,16 @@ class CTraderLiveAdapter(BaseLiveAdapter, CTraderBrokerCloseScan):
                 continue
             if crypto_pair_key(position_symbol) not in wanted:
                 continue
-            bucket, label = await self._close_position_proto(position)
-            if bucket == "closed":
-                closed += 1
-                if position_id is not None:
-                    closed_ids.add(position_id)
-                continue
-            not_closed.get(bucket, unknown).append(label)
+            to_close.append(position)
+        # Every unsuccessful bucket is named in the outcome, because a caller
+        # cannot tell a complete sweep from a partial one by the count alone.
+        closed, closed_ids = await self._close_positions_confirmed(to_close)
         return (
             ControlOutcome(
-                completed=closed,
-                unidentified=tuple(unidentified),
-                failed=tuple(failed),
-                unknown=tuple(unknown),
+                completed=closed.completed,
+                unidentified=closed.unidentified,
+                failed=closed.failed,
+                unknown=tuple(unknown) + closed.unknown,
             ),
             closed_ids,
         )
