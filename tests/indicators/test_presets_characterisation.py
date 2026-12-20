@@ -716,3 +716,28 @@ def test_superosc_vumanchu_wiring(ohlcv):
     _assert_series_equal(wt2, indicators["WaveTrend_2"], exact=True)
     atr = presets.atr_pine_ta(high, low, close, 13)
     _assert_series_equal(atr, indicators["ATR"], exact=True)
+
+
+def test_donchian_channel_matches_shifted_rolling(ohlcv):
+    """``donchian_channel`` is the verbatim ``shift(1).rolling`` channel the
+    DonchianBreakoutATR port uses: NaN warm-up, channel excludes the signal
+    bar, registered in ``PRESETS``."""
+    assert presets.PRESETS["donchian_channel"] is presets.donchian_channel
+    high, low, _ = _ohlc(ohlcv)
+    period = 20
+    upper, lower = presets.donchian_channel(high, low, period)
+    expected_upper = high.shift(1).rolling(period, min_periods=period).max()
+    expected_lower = low.shift(1).rolling(period, min_periods=period).min()
+    _assert_series_equal(upper, expected_upper, exact=True)
+    _assert_series_equal(lower, expected_lower, exact=True)
+    assert upper.iloc[:period].isna().all()
+    assert lower.iloc[:period].isna().all()
+    # The signal bar's own extremes never enter its channel.
+    spike = ohlcv.copy()
+    spike.iloc[period + 5, spike.columns.get_loc("high")] = (
+        float(spike["high"].iloc[period + 5]) + 100.0
+    )
+    up2, _ = presets.donchian_channel(
+        _series(spike, "high"), _series(spike, "low"), period
+    )
+    assert up2.iloc[period + 5] == upper.iloc[period + 5]

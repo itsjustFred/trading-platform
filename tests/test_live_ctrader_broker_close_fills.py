@@ -3932,6 +3932,109 @@ def test_a_zero_volume_close_is_refused_and_does_not_consume_the_dedupe_key(
     assert not _dedupe_key_exists(9001)
 
 
+def _unparseable_volume_deal(**fields: Any) -> Any:
+    """A close deal whose volume fields hold something that is not a number.
+
+    A real ``ProtoOADeal`` cannot carry one (the field is a uint64), so this is the replay /
+    wrapper / future-schema case the payload readers must still refuse to read as zero (#721).
+    """
+    return SimpleNamespace(
+        dealId=9001,
+        orderId=CLOSE_ORDER_ID,
+        positionId=POSITION_ID,
+        symbolId=SYMBOL_ID,
+        executionPrice=95.0,
+        executionTimestamp=T1_MS,
+        **fields,
+    )
+
+
+@pytest.mark.parametrize(
+    ("deal_fields", "order"),
+    [
+        pytest.param({"filledVolume": "junk", "volume": "junk"}, None, id="deal-filled-volume"),
+        pytest.param({"filledVolume": 0, "volume": "junk"}, None, id="deal-volume"),
+        pytest.param({}, SimpleNamespace(executedVolume="junk"), id="order-executed-volume"),
+    ],
+)
+def test_a_close_with_an_unparseable_volume_is_flagged_unusable_not_read_as_nothing(
+    database, deal_fields: dict[str, Any], order: Any
+) -> None:
+    """#721: a close volume the broker sent and we cannot parse used to read as 0.0 - the
+    same answer as "nothing filled". It is refused as ``unusable_volume`` (never raised out
+    of the scan, never booked) and leaves the dedupe key free for a readable redelivery."""
+    signal_id = _persist_entry(database, qty=10.0)
+    adapter = _adapter(database, position_orders={POSITION_ID: [_entry_order(signal_id)]})
+    deal = _unparseable_volume_deal(**deal_fields)
+
+    persisted, failure = asyncio.run(
+        adapter._persist_position_close_fill(
+            **_persist_fill_kwargs(signal_id, deal=deal, order=order)
+        )
+    )
+
+    assert persisted == 0.0
+    assert failure is not None and failure.value == "unusable_volume"
+    assert _ledger(database) == pytest.approx(10.0)
+    assert not _dedupe_key_exists(9001)
+
+
+def test_an_unparseable_cumulative_volume_does_not_lift_the_close_cap(database) -> None:
+    """#721: the closing order's cumulative caps the booking. A garbage cumulative used to
+    read as 0.0 = "no cap"; a readable deal volume must not book past an unreadable cap."""
+    signal_id = _persist_entry(database, qty=10.0)
+    adapter = _adapter(database, position_orders={POSITION_ID: [_entry_order(signal_id)]})
+
+    persisted, failure = asyncio.run(
+        adapter._persist_position_close_fill(
+            **_persist_fill_kwargs(
+                signal_id,
+                deal=_close_deal(),
+                order=SimpleNamespace(executedVolume="junk"),
+            )
+        )
+    )
+
+    assert persisted == 0.0
+    assert failure is not None and failure.value == "unusable_volume"
+    assert _ledger(database) == pytest.approx(10.0)
+    assert not _dedupe_key_exists(9001)
+
+
+def test_the_scan_flags_a_close_deal_with_an_unparseable_volume_instead_of_skipping_it(
+    database,
+) -> None:
+    """#721: ``_reconcile_position_close_deal`` skips a zero-volume deal silently (it is no
+    fill). A deal whose volume is present but unreadable is a close the broker reported:
+    it is flagged once for the operator, books nothing and does not raise out of the pass."""
+    signal_id = _persist_entry(database, qty=10.0)
+    adapter = _reconcilable_adapter(
+        database, position_orders={POSITION_ID: [_entry_order(signal_id)]}
+    )
+    deal = _unparseable_volume_deal(
+        dealStatus=int(adapter._ProtoOADealStatus.FILLED),
+        filledVolume="junk",
+        volume="junk",
+        closePositionDetail=SimpleNamespace(closedVolume=10),
+    )
+
+    booked = asyncio.run(
+        adapter._reconcile_position_close_deal(
+            deal,
+            parent_cache={},
+            order_cache={},
+            own_order_cache={},
+            flagged_deal_ids=set(),
+            deferred_close_deals=[],
+        )
+    )
+
+    assert booked == 0
+    flags = _reconciliation_flags(database)
+    assert [flag["detail"]["cause"] for flag in flags] == ["unusable_volume"]
+    assert _ledger(database) == pytest.approx(10.0)
+
+
 def test_a_close_with_an_unreadable_symbol_is_refused_not_booked_under_a_fake_symbol(
     database,
 ) -> None:
