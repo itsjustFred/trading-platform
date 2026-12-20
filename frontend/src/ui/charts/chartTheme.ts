@@ -17,8 +17,17 @@ export const CHART_COLORS = {
   palette: ["#3d7cf5", "#2fbf8f", "#e8b64c", "#ec5a52", "#a77bea", "#3cc3d9", "#f08a4b", "#9aa3b2"],
 } as const;
 
+/**
+ * Browser locale for chart labels, or "en-US" when the browser reports a tag
+ * Intl rejects (e.g. "en-US@posix" from a POSIX environment): lightweight-charts
+ * throws a RangeError on an invalid tag and the whole chart fails.
+ */
 export function chartLocale(): string {
-  return typeof navigator !== "undefined" && navigator.language && navigator.language !== "undefined"
-    ? navigator.language
-    : "en-US";
+  const candidate = typeof navigator === "undefined" ? undefined : navigator.language;
+  if (!candidate) return "en-US";
+  try {
+    return Intl.NumberFormat.supportedLocalesOf([candidate]).length > 0 ? candidate : "en-US";
+  } catch {
+    return "en-US";
+  }
 }
