@@ -170,7 +170,7 @@ test("a narrowed range never lets an unmeasured row through", async () => {
   assert.deepEqual(visible.map((row) => row.id), ["high"]);
 });
 
-test("a bound outside the data span does not count as narrowing", async () => {
+test("a typed bound outside the data span is still a filter and hides unmeasured rows", async () => {
   const { buildBacktestListBounds, filterBacktestRows, parseBacktestListQuery } =
     await import("../src/lib/backtestListQuery.ts");
   const rows = [
@@ -178,14 +178,14 @@ test("a bound outside the data span does not count as narrowing", async () => {
     item({ id: "unknown", sharpe_ratio: null }),
   ];
   const bounds = buildBacktestListBounds(rows);
-  // Below the lowest measured Sharpe: nothing is excluded, so the unknown stays.
+  // The measured row passes the explicit bound; the unknown one never does.
   const visible = filterBacktestRows(
     rows,
     parseBacktestListQuery(params("sharpe_min=-100")),
     bounds,
   );
 
-  assert.deepEqual(visible.map((row) => row.id).sort(), ["measured", "unknown"]);
+  assert.deepEqual(visible.map((row) => row.id), ["measured"]);
 });
 
 test("percent metrics are filtered in display points, like the table shows them", async () => {
@@ -310,11 +310,11 @@ test("active filter count and clear keep sort and view", async () => {
   const rows = [item({ sharpe_ratio: 0 }), item({ sharpe_ratio: 2 })];
   const bounds = buildBacktestListBounds(rows);
   const query = parseBacktestListQuery(
-    params("q=x&strategy=A&sharpe_min=1&sharpe_max=5&sort=sharpe_ratio&view=cards"),
+    params("q=x&strategy=A&sharpe_min=1&sort=sharpe_ratio&view=cards"),
   );
 
-  // Search, one facet, and one narrowed range. sharpe_max=5 is above the data
-  // bound (2), so it does not narrow and is not counted.
+  // Search, one facet, and one typed range end (sharpe_max is not set, so it
+  // stays at the data bound and is not counted).
   assert.equal(countActiveFilters(query, bounds), 3);
 
   const cleared = clearBacktestFilters(query);

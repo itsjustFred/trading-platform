@@ -251,19 +251,18 @@ export function buildBacktestListBounds(
 }
 
 /**
- * The range a filter applies. A user end that does not narrow past the data
- * bound is dropped, so typing a bound outside the data does not switch the
- * unknown-excludes rule on by itself.
+ * The range a filter applies: each end the user typed, else the data bound.
+ * A typed end always counts as narrowing, even one outside the measured span,
+ * because it is an explicit filter and it hides rows whose metric is unknown.
  */
 export function effectiveRange(
   user: UserRange | undefined,
   bounds: NumericRange,
 ): NumericRange {
-  const min =
-    user?.min !== undefined && user.min > bounds.min ? user.min : bounds.min;
-  const max =
-    user?.max !== undefined && user.max < bounds.max ? user.max : bounds.max;
-  return { min, max };
+  return {
+    min: user?.min ?? bounds.min,
+    max: user?.max ?? bounds.max,
+  };
 }
 
 /** Number of filter groups in use: text, each facet, and each narrowed range. */
