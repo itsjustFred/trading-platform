@@ -36,11 +36,14 @@ export function StrategyOverview({ strategy }: { strategy: StrategyDetail }) {
         ) : null}
 
         <section>
-          <h4 className="mb-1 text-xs font-semibold uppercase tracking-widest text-muted-foreground">
-            Documentation
-          </h4>
           {strategy.documentation_markdown?.trim() ? (
-            <StrategyMarkdown content={strategy.documentation_markdown} />
+            <details className="group">
+              <summary className="mb-1 cursor-pointer select-none text-xs font-semibold uppercase tracking-widest text-muted-foreground hover:text-foreground">
+                Documentation
+                <span className="ml-2 normal-case tracking-normal group-open:hidden">(show)</span>
+              </summary>
+              <StrategyMarkdown content={strategy.documentation_markdown} />
+            </details>
           ) : (
             <EmptyState
               title="No documentation"
