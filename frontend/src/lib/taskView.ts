@@ -108,9 +108,9 @@ export function formatDuration(seconds?: number | null): string {
   const hours = Math.floor((total % 86_400) / 3_600);
   const minutes = Math.floor((total % 3_600) / 60);
   const rest = total % 60;
-  if (days > 0) return `${days}d ${hours}h`;
-  if (hours > 0) return `${hours}h ${minutes}m`;
-  if (minutes > 0) return `${minutes}m ${rest}s`;
+  if (days > 0) return hours > 0 ? `${days}d ${hours}h` : `${days}d`;
+  if (hours > 0) return minutes > 0 ? `${hours}h ${minutes}m` : `${hours}h`;
+  if (minutes > 0) return rest > 0 ? `${minutes}m ${rest}s` : `${minutes}m`;
   return `${rest}s`;
 }
 
@@ -124,7 +124,7 @@ export function formatRelativeTime(value?: string | null): string {
   if (Number.isNaN(date.getTime())) return "—";
   const seconds = Math.floor((Date.now() - date.getTime()) / 1000);
   if (seconds < 10) return "just now";
-  if (seconds < 60) return `${seconds} seconds ago`;
+  if (seconds < 60) return `${seconds}s ago`;
   const minutes = Math.floor(seconds / 60);
   if (minutes < 60) return `${minutes} min${minutes === 1 ? "" : "s"} ago`;
   const hours = Math.floor(minutes / 60);

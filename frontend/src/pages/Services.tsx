@@ -1,4 +1,4 @@
-import { useMemo, useState, type FormEvent } from "react";
+import { useMemo, useState } from "react";
 import { useQuery } from "@tanstack/react-query";
 import { useSearchParams } from "react-router-dom";
 import {
@@ -8,15 +8,12 @@ import {
   Trash2,
 } from "lucide-react";
 
-import { createService, deleteService, getLiveDashboard } from "../api/client";
-import {
-  useServiceLogs,
-  useServices,
-  useUpdateServiceStatus,
-} from "../api/queries";
+import { deleteService, getLiveDashboard } from "../api/client";
+import { useServices, useUpdateServiceStatus } from "../api/queries";
 import type { Service, ServiceStatus } from "../api/types";
 import { ConfirmDialog } from "../components/ConfirmDialog";
-import { Modal } from "../components/Modal";
+import { ServiceCreateDialog } from "../features/services/ServiceCreateDialog";
+import { ServiceLogsDialog } from "../features/services/ServiceLogsDialog";
 import { StatCard } from "../components/StatCard";
 import { useToast } from "../components/toastContext";
 import { describeError } from "../lib/errorMessage";
@@ -31,8 +28,6 @@ import {
   EmptyState,
   ErrorState,
   Field,
-  FormSection,
-  Input,
   KeyValueList,
   Notice,
   PageBody,
@@ -48,6 +43,10 @@ const SERVICE_STATUSES: ServiceStatus[] = ["running", "paused", "failed", "stopp
 
 type ServiceTypeFilter = "all" | "scheduled_job" | "discord_bot";
 
+function parseServiceTypeFilter(value: string | null): ServiceTypeFilter {
+  return value === "scheduled_job" || value === "discord_bot" ? value : "all";
+}
+
 function serviceTypeLabel(type: Service["type"]): string {
   return type === "discord_bot" ? "Discord bot" : "Scheduled job";
 }
@@ -59,194 +58,10 @@ function ageLabel(seconds?: number | null): string {
   return formatRelativeTime(new Date(Date.now() - seconds * 1000).toISOString());
 }
 
-function ServiceLogsDialog({
-  service,
-  onClose,
-}: {
-  service: Service;
-  onClose: () => void;
-}) {
-  const logs = useServiceLogs(service.id, 300);
-
-  return (
-    <Modal
-      open
-      onClose={onClose}
-      title={`Logs: ${service.name}`}
-      description={`Registry entry ${service.id}`}
-    >
-      <div className="flex flex-col gap-3">
-        <div className="flex flex-wrap items-center justify-between gap-2">
-          <Badge tone="neutral">
-            {logs.data?.total_lines ?? logs.data?.lines.length ?? 0} log lines
-          </Badge>
-          <Button
-            variant="outline"
-            size="sm"
-            onClick={() => void logs.refetch()}
-            disabled={logs.isFetching}
-            icon={<RefreshCw className="h-3.5 w-3.5" />}
-          >
-            {logs.isFetching ? "Refreshing…" : "Refresh"}
-          </Button>
-        </div>
-
-        {logs.isLoading ? (
-          <Spinner label="Loading logs…" />
-        ) : logs.isError ? (
-          <ErrorState
-            title="Could not load service logs"
-            error={describeError(logs.error, "The service log endpoint rejected the request.")}
-            action={
-              <Button size="sm" onClick={() => void logs.refetch()}>
-                Try again
-              </Button>
-            }
-          />
-        ) : !logs.data?.lines.length ? (
-          <EmptyState
-            title="No log lines"
-            description="This service has written no log output yet, or the log is empty."
-          />
-        ) : (
-          <pre className="max-h-[60vh] overflow-auto whitespace-pre-wrap break-words rounded-md border border-border bg-muted/40 p-3 font-mono text-[11px] leading-relaxed">
-            {logs.data.lines.join("\n")}
-          </pre>
-        )}
-      </div>
-    </Modal>
-  );
-}
-
-function ServiceCreateDialog({
-  open,
-  onClose,
-  onCreated,
-}: {
-  open: boolean;
-  onClose: () => void;
-  onCreated: () => Promise<void>;
-}) {
-  const { showToast } = useToast();
-  const [name, setName] = useState("");
-  const [cron, setCron] = useState("0 0 * * 0");
-  const [jobType, setJobType] = useState("weekly_data_refresh");
-  const [submitting, setSubmitting] = useState(false);
-  const [nameError, setNameError] = useState("");
-  const [cronError, setCronError] = useState("");
-
-  const reset = () => {
-    setName("");
-    setCron("0 0 * * 0");
-    setJobType("weekly_data_refresh");
-    setNameError("");
-    setCronError("");
-  };
-
-  const handleSubmit = async (event: FormEvent<HTMLFormElement>) => {
-    event.preventDefault();
-    const trimmedName = name.trim();
-    const trimmedCron = cron.trim();
-    setNameError(trimmedName ? "" : "Name is required.");
-    setCronError(trimmedCron ? "" : "Cron expression is required.");
-    if (!trimmedName || !trimmedCron) return;
-
-    setSubmitting(true);
-    try {
-      await createService({
-        name: trimmedName,
-        type: "scheduled_job",
-        status: "stopped",
-        config: { cron: trimmedCron, job_type: jobType.trim() || "scheduled_job" },
-      });
-      reset();
-      onClose();
-      await onCreated();
-      showToast(`Scheduled job ${trimmedName} registered.`, "success");
-    } catch (error) {
-      showToast(describeError(error, "Could not create the scheduled job."), "error");
-    } finally {
-      setSubmitting(false);
-    }
-  };
-
-  return (
-    <Modal
-      open={open}
-      onClose={onClose}
-      title="Add scheduled job"
-      description="Register a recurring job in the services registry. This does not start a process."
-      footer={
-        <>
-          <Button variant="outline" onClick={onClose} disabled={submitting}>
-            Cancel
-          </Button>
-          <Button
-            type="submit"
-            form="service-create-form"
-            disabled={submitting}
-            icon={<Plus className="h-3.5 w-3.5" />}
-          >
-            {submitting ? "Creating…" : "Create job"}
-          </Button>
-        </>
-      }
-    >
-      <form id="service-create-form" onSubmit={handleSubmit} className="flex flex-col gap-4">
-        <FormSection title="Job" description="The registry stores the schedule; a supervisor is still required to run it.">
-          <Field label="Name" required help="A short, unique label for this job." error={nameError}>
-            {(id) => (
-              <Input
-                id={id}
-                value={name}
-                onChange={(event) => setName(event.target.value)}
-                placeholder="weekly_data_refresh"
-                autoComplete="off"
-              />
-            )}
-          </Field>
-          <Field
-            label="Cron expression"
-            required
-            help="Standard five-field cron, e.g. 0 0 * * 0 for Sundays at midnight."
-            error={cronError}
-          >
-            {(id) => (
-              <Input
-                id={id}
-                value={cron}
-                onChange={(event) => setCron(event.target.value)}
-                spellCheck={false}
-              />
-            )}
-          </Field>
-          <Field
-            label="Job type"
-            help="Optional label stored in the service config (default: scheduled_job)."
-          >
-            {(id) => (
-              <Input
-                id={id}
-                value={jobType}
-                onChange={(event) => setJobType(event.target.value)}
-                spellCheck={false}
-              />
-            )}
-          </Field>
-        </FormSection>
-        <Notice tone="warning">
-          Discord bots are retired and cannot be created. The API rejects
-          type discord_bot because nothing runs them.
-        </Notice>
-      </form>
-    </Modal>
-  );
-}
-
 export function ServicesPage() {
   const { showToast } = useToast();
   const [searchParams, setSearchParams] = useSearchParams();
-  const typeFilter = (searchParams.get("type") ?? "all") as ServiceTypeFilter;
+  const typeFilter = parseServiceTypeFilter(searchParams.get("type"));
   const servicesQuery = useServices();
   const statusMutation = useUpdateServiceStatus();
   const [addingOpen, setAddingOpen] = useState(false);

@@ -62,7 +62,8 @@ test("duration formats whole units and never renders unknown as zero", () => {
   assert.equal(formatDuration(-1), "—");
   assert.equal(formatDuration(0), "0s");
   assert.equal(formatDuration(90), "1m 30s");
-  assert.equal(formatDuration(3_600), "1h 0m");
+  assert.equal(formatDuration(3_600), "1h");
+  assert.equal(formatDuration(3_661), "1h 1m");
   assert.equal(formatDuration(86_400 + 3_600), "1d 1h");
 });
 
@@ -71,6 +72,7 @@ test("relative time handles missing, invalid and future values", () => {
   assert.equal(formatRelativeTime(null), "—");
   assert.equal(formatRelativeTime("not-a-date"), "—");
   assert.equal(formatRelativeTime(new Date(now + 60_000).toISOString()), "just now");
+  assert.equal(formatRelativeTime(new Date(now - 45_000).toISOString()), "45s ago");
   assert.match(formatRelativeTime(new Date(now - 90_000).toISOString()), /min(s)? ago/);
   assert.match(
     formatRelativeTime(new Date(now - 3_600_000).toISOString()),

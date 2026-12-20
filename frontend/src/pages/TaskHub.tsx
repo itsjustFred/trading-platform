@@ -54,6 +54,11 @@ import {
   Skeleton,
   Spinner,
   StatusBadge,
+  Table,
+  THead,
+  Th,
+  Tr,
+  Td,
 } from "../ui";
 import { StatCard } from "../components/StatCard";
 
@@ -341,139 +346,139 @@ export function TaskHubPage() {
               description={`${filteredTasks.length} of ${tasks.length} shown`}
             />
             <CardBody className="p-0">
-              <div className="overflow-x-auto">
-                <table className="w-full border-collapse text-xs">
-                  <thead>
-                    <tr className="border-b border-border bg-muted/40 text-left text-[10px] uppercase tracking-wider text-muted-foreground">
-                      <th className="h-9 px-3 whitespace-nowrap">Task</th>
-                      <th className="h-9 px-3 whitespace-nowrap">Type</th>
-                      <th className="h-9 px-3 whitespace-nowrap">Status</th>
-                      <th className="h-9 px-3 whitespace-nowrap">Progress</th>
-                      <th className="h-9 px-3 whitespace-nowrap">Created</th>
-                      <th className="h-9 px-3 whitespace-nowrap">Started</th>
-                      <th className="h-9 px-3 whitespace-nowrap">Finished</th>
-                      <th className="h-9 px-3 whitespace-nowrap">Duration</th>
-                      <th className="h-9 px-3 text-right whitespace-nowrap">Actions</th>
-                    </tr>
-                  </thead>
-                  <tbody>
-                    {filteredTasks.map((task) => {
-                      const taskId = task.id ?? "";
-                      const expanded = expandedId === taskId;
-                      const percent = taskProgressPercent(task);
-                      const resultId = backtestResultId(task);
-                      const key = taskId || `${task.name ?? "task"}-${task.created_at ?? "unknown"}`;
-                      return (
-                        <Fragment key={key}>
-                          <tr
-                            className="cursor-pointer border-b border-border/60 hover:bg-accent/40"
-                            onClick={() => toggleExpanded(task)}
-                          >
-                            <td className="h-12 px-3 align-top">
-                              <div className="flex min-w-[14rem] items-start gap-2">
-                                <span className="mt-0.5 flex h-6 w-6 shrink-0 items-center justify-center rounded border border-border bg-muted/40">
-                                  {categoryIcon(taskCategory(task))}
-                                </span>
-                                <div className="min-w-0">
-                                  <button
-                                    type="button"
-                                    className="max-w-full truncate text-left font-medium hover:underline"
-                                    aria-expanded={expanded}
-                                    onClick={(event) => {
-                                      event.stopPropagation();
-                                      toggleExpanded(task);
-                                    }}
-                                  >
-                                    {task.name || taskId || "Task"}
-                                  </button>
-                                  <div
-                                    className="truncate text-[11px] text-muted-foreground"
-                                    title={task.description || undefined}
-                                  >
-                                    {task.description || taskMessage(task)}
-                                  </div>
-                                  {resultId ? (
-                                    <div className="mt-1">
-                                      <ButtonLink
-                                        variant="ghost"
-                                        size="sm"
-                                        to={`/backtests/${resultId}`}
-                                        onClick={(event) => event.stopPropagation()}
-                                      >
-                                        Open result
-                                      </ButtonLink>
-                                    </div>
-                                  ) : null}
+              <Table>
+                <THead>
+                  <tr className="border-b border-border bg-muted/40 text-left text-[10px] uppercase tracking-wider text-muted-foreground">
+                    <Th>Task</Th>
+                    <Th>Type</Th>
+                    <Th>Status</Th>
+                    <Th>Progress</Th>
+                    <Th>Created</Th>
+                    <Th>Started</Th>
+                    <Th>Finished</Th>
+                    <Th>Duration</Th>
+                    <Th align="right">Actions</Th>
+                  </tr>
+                </THead>
+                <tbody>
+                  {filteredTasks.map((task) => {
+                    const taskId = task.id ?? "";
+                    const expanded = expandedId === taskId;
+                    const percent = taskProgressPercent(task);
+                    const resultId = backtestResultId(task);
+                    const key = taskId || `${task.name ?? "task"}-${task.created_at ?? "unknown"}`;
+                    return (
+                      <Fragment key={key}>
+                        <Tr
+                          className="cursor-pointer"
+                          onClick={() => toggleExpanded(task)}
+                        >
+                          <Td className="h-12 whitespace-normal align-top">
+                            <div className="flex min-w-[14rem] items-start gap-2">
+                              <span className="mt-0.5 flex h-6 w-6 shrink-0 items-center justify-center rounded border border-border bg-muted/40">
+                                {categoryIcon(taskCategory(task))}
+                              </span>
+                              <div className="min-w-0">
+                                <button
+                                  type="button"
+                                  className="max-w-full truncate text-left font-medium hover:underline"
+                                  aria-expanded={expanded}
+                                  onClick={(event) => {
+                                    event.stopPropagation();
+                                    toggleExpanded(task);
+                                  }}
+                                >
+                                  {task.name || taskId || "Task"}
+                                </button>
+                                <div
+                                  className="truncate text-[11px] text-muted-foreground"
+                                  title={task.description || undefined}
+                                >
+                                  {task.description || taskMessage(task)}
                                 </div>
+                                {resultId ? (
+                                  <div className="mt-1">
+                                    <ButtonLink
+                                      variant="ghost"
+                                      size="sm"
+                                      to={`/backtests/${resultId}`}
+                                      onClick={(event) => event.stopPropagation()}
+                                    >
+                                      Open result
+                                    </ButtonLink>
+                                  </div>
+                                ) : null}
                               </div>
-                            </td>
-                            <td className="h-12 px-3 align-top">
-                              <Badge>{taskTypeLabel(task)}</Badge>
-                            </td>
-                            <td className="h-12 px-3 align-top">
-                              <StatusBadge status={normalizeTaskStatus(task.status) || "unknown"} />
-                            </td>
-                            <td className="h-12 px-3 align-top">
-                              {percent == null ? (
-                                <span className="text-muted-foreground">—</span>
-                              ) : (
-                                <div className="flex min-w-[7rem] items-center gap-2">
-                                  <div className="h-1.5 flex-1 overflow-hidden rounded-full bg-muted">
-                                    <div
-                                      className="h-full rounded-full bg-primary"
-                                      style={{ width: `${percent}%` }}
-                                    />
-                                  </div>
-                                  <span className="w-9 text-right font-mono text-[11px] tabular-nums">
-                                    {Math.round(percent)}%
-                                  </span>
+                            </div>
+                          </Td>
+                          <Td className="h-12 align-top">
+                            <Badge>{taskTypeLabel(task)}</Badge>
+                          </Td>
+                          <Td className="h-12 align-top">
+                            <StatusBadge
+                              status={normalizeTaskStatus(task.status) || "unknown"}
+                            />
+                          </Td>
+                          <Td className="h-12 align-top">
+                            {percent == null ? (
+                              <span className="text-muted-foreground">—</span>
+                            ) : (
+                              <div className="flex min-w-[7rem] items-center gap-2">
+                                <div className="h-1.5 flex-1 overflow-hidden rounded-full bg-muted">
+                                  <div
+                                    className="h-full rounded-full bg-primary"
+                                    style={{ width: `${percent}%` }}
+                                  />
                                 </div>
-                              )}
-                            </td>
-                            <td className="h-12 px-3 align-top font-mono text-[11px] tabular-nums">
-                              {formatRelativeTime(task.created_at)}
-                              <span className="block text-[10px] text-muted-foreground">
-                                {formatTimestamp(task.created_at)}
-                              </span>
-                            </td>
-                            <td className="h-12 px-3 align-top font-mono text-[11px] tabular-nums">
-                              {formatRelativeTime(task.started_at)}
-                              <span className="block text-[10px] text-muted-foreground">
-                                {formatTimestamp(task.started_at)}
-                              </span>
-                            </td>
-                            <td className="h-12 px-3 align-top font-mono text-[11px] tabular-nums">
-                              {formatRelativeTime(task.completed_at || task.finished_at)}
-                              <span className="block text-[10px] text-muted-foreground">
-                                {formatTimestamp(task.completed_at || task.finished_at)}
-                              </span>
-                            </td>
-                            <td className="h-12 px-3 align-top font-mono text-[11px] tabular-nums">
-                              {formatDuration(task.duration_seconds ?? task.elapsed_seconds)}
-                            </td>
-                            <td className="h-12 px-3 align-top">
-                              <TaskActionButtons
-                                task={task}
-                                busy={busyTaskId === taskId}
-                                onAction={(id, action) =>
-                                  taskMutation.mutate({ taskId: id, action })
-                                }
-                              />
-                            </td>
-                          </tr>
-                          {expanded ? (
-                            <tr className="border-b border-border/60 bg-muted/20">
-                              <td colSpan={9} className="p-3">
-                                <TaskLog task={task} expanded />
-                              </td>
-                            </tr>
-                          ) : null}
-                        </Fragment>
-                      );
-                    })}
-                  </tbody>
-                </table>
-              </div>
+                                <span className="w-9 text-right font-mono text-[11px] tabular-nums">
+                                  {Math.round(percent)}%
+                                </span>
+                              </div>
+                            )}
+                          </Td>
+                          <Td className="h-12 align-top font-mono text-[11px] tabular-nums">
+                            {formatRelativeTime(task.created_at)}
+                            <span className="block text-[10px] text-muted-foreground">
+                              {formatTimestamp(task.created_at)}
+                            </span>
+                          </Td>
+                          <Td className="h-12 align-top font-mono text-[11px] tabular-nums">
+                            {formatRelativeTime(task.started_at)}
+                            <span className="block text-[10px] text-muted-foreground">
+                              {formatTimestamp(task.started_at)}
+                            </span>
+                          </Td>
+                          <Td className="h-12 align-top font-mono text-[11px] tabular-nums">
+                            {formatRelativeTime(task.completed_at || task.finished_at)}
+                            <span className="block text-[10px] text-muted-foreground">
+                              {formatTimestamp(task.completed_at || task.finished_at)}
+                            </span>
+                          </Td>
+                          <Td className="h-12 align-top font-mono text-[11px] tabular-nums">
+                            {formatDuration(task.duration_seconds ?? task.elapsed_seconds)}
+                          </Td>
+                          <Td className="h-12 align-top">
+                            <TaskActionButtons
+                              task={task}
+                              busy={busyTaskId === taskId}
+                              onAction={(id, action) =>
+                                taskMutation.mutate({ taskId: id, action })
+                              }
+                            />
+                          </Td>
+                        </Tr>
+                        {expanded ? (
+                          <Tr className="border-b border-border/60 bg-muted/20">
+                            <Td colSpan={9} className="p-3">
+                              <TaskLog task={task} expanded />
+                            </Td>
+                          </Tr>
+                        ) : null}
+                      </Fragment>
+                    );
+                  })}
+                </tbody>
+              </Table>
             </CardBody>
           </Card>
         )}
