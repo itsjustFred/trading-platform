@@ -211,11 +211,18 @@ test("config summary extracts risk, costs, parameters and resolved slippage", ()
 
   const costs = extractBacktestConfig(
     makeInfo({
-      parameters: { fee_rate: 0.0005, fee_flat_per_trade: 2, slippage: "bps", slippage_bps: 3 },
+      parameters: {
+        fee_rate: 0.0005,
+        fee_flat_per_trade: 2,
+        slippage: "bps",
+        slippage_bps: 3,
+        zeta: 1,
+      },
     }),
   );
   assert.equal(costs.fees, "0.050% of notional + $2 flat per trade");
   assert.equal(costs.slippage, "bps · 3 bps");
+  assert.deepEqual(costs.parameters, [{ key: "zeta", value: "1" }]);
 
   const resolved = extractBacktestConfig(
     makeInfo({
@@ -229,6 +236,22 @@ test("config summary extracts risk, costs, parameters and resolved slippage", ()
     }),
   );
   assert.equal(resolved.slippage, "AAPL: fixed_bps @ 2 bps · NAS100: fixed_bps @ 2 bps");
+
+  const spread = extractBacktestConfig(
+    makeInfo({
+      rules: {},
+      slippage: {
+        models: {
+          EURUSD: { model: "bar_spread", default_bps: 2, spread_source: "quote_columns" },
+          USDJPY: { model: "none", reason: "explicit_opt_out" },
+        },
+      },
+    }),
+  );
+  assert.equal(
+    spread.slippage,
+    "EURUSD: bar_spread default 2 bps (quote_columns) · USDJPY: None",
+  );
 });
 
 test("detail URL params only accept known tabs and positive page numbers", () => {

@@ -7,6 +7,7 @@
 // Explicit `.ts` so `node --test` can load this module directly.
 import { toPercentPoints } from "../api/metricScale.ts";
 import { rulesFormFromRuleSet } from "./backtestRules.ts";
+import { isCostParameterKey } from "./backtestForm.ts";
 import type { BacktestInfo, BacktestStats, Trade } from "../api/types.ts";
 import { normalizeEquitySeries, type EquityChartPoint } from "../ui/charts/equitySeries.ts";
 import { formatSignedPercent, formatSignedUsd, UNAVAILABLE_STAT_TEXT } from "./statFormat.ts";
@@ -355,9 +356,13 @@ function describeSlippageModel(model: unknown): string | null {
   const name = nonEmptyString(model.model);
   if (!name) return null;
   if (name === "none") return "None";
-  const bps = finiteNumber(model.bps);
   const parts = [name];
+  const bps = finiteNumber(model.bps);
   if (bps !== null) parts.push(`@ ${bps} bps`);
+  const defaultBps = finiteNumber(model.default_bps);
+  if (defaultBps !== null) parts.push(`default ${defaultBps} bps`);
+  const spreadSource = nonEmptyString(model.spread_source);
+  if (spreadSource) parts.push(`(${spreadSource})`);
   const reason = nonEmptyString(model.reason);
   if (reason) parts.push(`(${reason})`);
   return parts.join(" ");
@@ -416,6 +421,7 @@ export function extractBacktestConfig(
   const params = isRecord(info.parameters) ? info.parameters : {};
   const version = nonEmptyString(record.strategy_version) ?? nonEmptyString(record.version);
   const parameters = Object.entries(params)
+    .filter(([key]) => !isCostParameterKey(key))
     .sort(([left], [right]) => left.localeCompare(right))
     .map(([key, value]) => ({
       key,
