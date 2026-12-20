@@ -103,7 +103,7 @@ test("live terminal delegates to the reconnecting websocket hook", async () => {
 test("request storms are debounced", async () => {
   const loggingPage = await read("../src/pages/LoggingPage.tsx");
   const downloadModal = await read("../src/components/DownloadModal.tsx");
-  const createBacktestModal = await read("../src/components/CreateBacktestModal.tsx");
+  const createBacktestModal = await read("../src/features/backtests/useBacktestData.ts");
 
   // LoggingPage: search must be debounced before it drives the fetch effect.
   assert.match(loggingPage, /useDebouncedValue\(search/);

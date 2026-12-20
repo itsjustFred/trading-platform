@@ -52,7 +52,7 @@ export interface RunBacktestRequest {
   max_position_pct?: number;
   max_leverage?: number;
   modeling_resolution?: string;
-  parameters?: Record<string, number | string>;
+  parameters?: Record<string, number | string | boolean>;
   /** Explicit cost declarations (#635), shaped like the job spec's cost
    * fields. Omit for today's behaviour; declaring the same cost in
    * `parameters` too is refused with a 422. */
@@ -289,6 +289,17 @@ export interface BacktestInfo {
   created_at: string;
   trade_count: number;
   parameters: Record<string, StrategyParameterValue>;
+  /** Risk settings recorded by the run (used to prefill `?from=<backtest_id>`). */
+  risk_config?: {
+    risk_per_trade_pct?: number | null;
+    max_position_exposure_pct?: number | null;
+    max_leverage?: number | null;
+    modeling_resolution?: string | null;
+  };
+  /** The run's rule set as configured (`meta.data.rules_config`); `{}` = no rules. */
+  rules?: Record<string, unknown>;
+  /** Resolved slippage models per symbol (`meta.data.slippage`). */
+  slippage?: Record<string, unknown>;
   has_equity_curve: boolean;
   has_indicators: boolean;
 }
@@ -1564,6 +1575,12 @@ export interface PortfolioComponent {
   trade_count?: number;
   win_rate?: number;
   wins?: number;
+  /**
+   * Correlation of this component's daily returns to the combined portfolio
+   * (`viewer/routers/portfolios.py::_component_correlations_to_portfolio`).
+   * null/absent = unknown (flat stream, or a portfolio created before it was stored).
+   */
+  correlation_to_portfolio?: number | null;
 }
 
 export interface PortfolioSummary {
