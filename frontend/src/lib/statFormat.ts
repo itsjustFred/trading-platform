@@ -111,19 +111,29 @@ const PSR_TONES = {
   low: "#f85149",
 } as const;
 
+export type PsrLevel = "high" | "mid" | "low";
+
 /**
- * Tier color for a Probability of Sharpe Ratio value (0..1), or `undefined`
- * when it cannot be computed - same contract as `sharpeTone`.
+ * Tier of a Probability of Sharpe Ratio value (0..1), or `undefined` when it
+ * cannot be computed - same contract as `sharpeLevel`. Token-neutral: callers
+ * that need a colour map the level to their own palette.
  */
-export function psrTone(
+export function psrLevel(
   psr: number | string | null | undefined,
-): string | undefined {
+): PsrLevel | undefined {
   if (isUnavailableStatValue(psr)) return undefined;
   const value = Number(psr);
   if (!Number.isFinite(value)) return undefined;
-  if (value >= 0.95) return PSR_TONES.high;
-  if (value >= 0.5) return PSR_TONES.mid;
-  return PSR_TONES.low;
+  if (value >= 0.95) return "high";
+  if (value >= 0.5) return "mid";
+  return "low";
+}
+
+export function psrTone(
+  psr: number | string | null | undefined,
+): string | undefined {
+  const level = psrLevel(psr);
+  return level === undefined ? undefined : PSR_TONES[level];
 }
 
 const SHARPE_TONES = {
@@ -165,18 +175,31 @@ export function formatRatioStat(
  * helper, so a *negative* Sharpe showed amber on the portfolio page and red on the
  * backtest page: the same metric, two screens, two answers.
  */
-export function sharpeTone(
+export type SharpeLevel = "strong" | "weak" | "negative";
+
+/**
+ * Tier of a Sharpe ratio, or `undefined` when it cannot be computed. The
+ * thresholds live here; `sharpeTone` and token-based callers both read them.
+ */
+export function sharpeLevel(
   sharpe: number | string | null | undefined,
-): string | undefined {
+): SharpeLevel | undefined {
   if (isUnavailableStatValue(sharpe)) return undefined;
   const value = Number(sharpe);
   // A string label such as "n/a" is not empty, so the guard above lets it
   // through, and every comparison against NaN is false - which would fall
   // through to the negative tone and paint an unparseable value red.
   if (!Number.isFinite(value)) return undefined;
-  if (value > 1) return SHARPE_TONES.strong;
-  if (value > 0) return SHARPE_TONES.weak;
-  return SHARPE_TONES.negative;
+  if (value > 1) return "strong";
+  if (value > 0) return "weak";
+  return "negative";
+}
+
+export function sharpeTone(
+  sharpe: number | string | null | undefined,
+): string | undefined {
+  const level = sharpeLevel(sharpe);
+  return level === undefined ? undefined : SHARPE_TONES[level];
 }
 
 /** "+"/"-" prefix for signed USD values (no prefix at zero). */

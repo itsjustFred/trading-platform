@@ -35,8 +35,14 @@ import { RiskRulesSection } from "../features/backtests/RiskRulesSection";
 import { StrategyMarketSection } from "../features/backtests/StrategyMarketSection";
 import { StrategyParametersSection } from "../features/backtests/StrategyParametersSection";
 import { useBacktestData } from "../features/backtests/useBacktestData";
+import {
+  parseNewBacktestLink,
+  resolveStrategyKey,
+  type NewBacktestLink,
+} from "../lib/newBacktestLink";
 
 const FORM_ID = "new-backtest-form";
+const EMPTY_NEW_BACKTEST_LINK: NewBacktestLink = { strategy: "", symbols: "", timeframe: "" };
 
 function PageBreadcrumb() {
   return (
@@ -51,9 +57,38 @@ function PageBreadcrumb() {
 export function NewBacktestPage() {
   const [searchParams] = useSearchParams();
   const fromId = searchParams.get("from")?.trim() ?? "";
-  const strategyParam = searchParams.get("strategy")?.trim() ?? "";
   if (fromId) return <PrefillLoader fromId={fromId} />;
-  return <BacktestForm initialStrategy={strategyParam} />;
+  const link = parseNewBacktestLink(searchParams);
+  if (link.strategy) return <StrategyLinkLoader link={link} />;
+  return <BacktestForm initialLink={link} />;
+}
+
+/**
+ * A link names its strategy by slug; the form keys strategies by file. Wait for
+ * the list so the slug resolves before the form's state is created.
+ */
+function StrategyLinkLoader({ link }: { link: NewBacktestLink }) {
+  const strategiesQuery = useStrategies();
+  if (strategiesQuery.isPending) {
+    return <LoadingForm message="Loading strategies…" />;
+  }
+  const strategy = resolveStrategyKey(link.strategy, strategiesQuery.data ?? []);
+  return <BacktestForm initialLink={{ ...link, strategy }} />;
+}
+
+function LoadingForm({ message }: { message: string }) {
+  return (
+    <div className="flex min-h-full flex-col">
+      <PageHeader
+        title="New backtest"
+        description="Run a strategy on the pinned OHLCV store with explicit costs and optional live-parity risk rules."
+        breadcrumb={<PageBreadcrumb />}
+      />
+      <PageBody>
+        <Notice tone="info">{message}</Notice>
+      </PageBody>
+    </div>
+  );
 }
 
 function PrefillLoader({ fromId }: { fromId: string }) {
@@ -67,18 +102,7 @@ function PrefillLoader({ fromId }: { fromId: string }) {
   });
 
   if (infoQuery.isPending || strategiesQuery.isPending) {
-    return (
-      <div className="flex min-h-full flex-col">
-        <PageHeader
-          title="New backtest"
-          description="Run a strategy on the pinned OHLCV store with explicit costs and optional live-parity risk rules."
-          breadcrumb={<PageBreadcrumb />}
-        />
-        <PageBody>
-          <Notice tone="info">Loading backtest {fromId} settings…</Notice>
-        </PageBody>
-      </div>
-    );
+    return <LoadingForm message={`Loading backtest ${fromId} settings…`} />;
   }
 
   if (infoQuery.isError) {
@@ -103,23 +127,30 @@ function PrefillLoader({ fromId }: { fromId: string }) {
 }
 
 function createInitialForm(
-  initialStrategy: string,
+  link: NewBacktestLink,
   prefill?: BacktestPrefill,
 ): BacktestFormState {
-  const base = createDefaultForm();
   if (prefill) {
+    const base = createDefaultForm();
     return { ...base, ...prefill.patch, parameters: base.parameters };
   }
-  return initialStrategy ? { ...base, strategy: initialStrategy } : base;
+  // The timeframe seeds the defaults (modeling resolution follows it), so it is
+  // passed in before the rest of the form is derived from it.
+  const base = createDefaultForm(link.timeframe ? { timeframe: link.timeframe } : {});
+  return {
+    ...base,
+    strategy: link.strategy,
+    symbols: link.symbols,
+  };
 }
 
 function BacktestForm({
-  initialStrategy = "",
+  initialLink = EMPTY_NEW_BACKTEST_LINK,
   prefill,
   prefillLabel,
   prefillError,
 }: {
-  initialStrategy?: string;
+  initialLink?: NewBacktestLink;
   prefill?: BacktestPrefill;
   prefillLabel?: string;
   prefillError?: string;
@@ -130,7 +161,7 @@ function BacktestForm({
   const strategies = useMemo(() => strategiesQuery.data ?? [], [strategiesQuery.data]);
 
   const [form, setForm] = useState<BacktestFormState>(() =>
-    createInitialForm(initialStrategy, prefill),
+    createInitialForm(initialLink, prefill),
   );
   const [errors, setErrors] = useState<BacktestFormErrorMap>({});
   const [submitError, setSubmitError] = useState<string | null>(null);
