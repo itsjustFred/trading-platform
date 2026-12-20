@@ -3,6 +3,7 @@ import type {
   StrategyMeta,
   StrategyParameterValue,
 } from "../../api/types.ts";
+import { rulesFormFromRuleSet } from "../../lib/backtestRules.ts";
 import {
   isCostParameterKey,
   modelingTimeframes,
@@ -65,7 +66,7 @@ function matchStrategy(info: BacktestInfo, strategies: StrategyMeta[]): Strategy
 /**
  * Best-effort "re-run with these settings" mapping from `GET /api/backtest/{id}/info`.
  *
- * The backend payload has no stored rule set, so `rules` is left untouched.
+ * The recorded rule set (`info.rules`) is mapped back onto the rule fields.
  * Fees and slippage are recovered from the run's recorded parameters when the
  * engine cost keys are present.
  */
@@ -116,6 +117,10 @@ export function prefillFromBacktest(
       patch.modelingResolution = recordedModeling;
       modelingPrefilled = true;
     }
+  }
+
+  if (info.rules && Object.keys(info.rules).length > 0) {
+    patch.rules = rulesFormFromRuleSet(info.rules);
   }
 
   const rawParameters = info.parameters as Record<string, unknown> | null | undefined;

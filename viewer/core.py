@@ -455,6 +455,10 @@ def _backtest_info_payload(result: BacktestResult) -> dict:
         "data_files": meta.data.get("data_files", []),
         "pnl_basis": meta.data.get("pnl_basis", {}),
         "risk_config": meta.data.get("risk_config", {}),
+        # The run's rule set as configured (``runner/engines/rules.py``) and
+        # the resolved slippage models; empty when the run had none.
+        "rules": meta.data.get("rules_config") or {},
+        "slippage": meta.data.get("slippage") or {},
         "initial_capital": meta.initial_capital,
         "duration_days": meta.duration_days,
         "total_bars": meta.total_bars,

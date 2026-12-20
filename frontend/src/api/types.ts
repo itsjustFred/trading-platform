@@ -296,6 +296,10 @@ export interface BacktestInfo {
     max_leverage?: number | null;
     modeling_resolution?: string | null;
   };
+  /** The run's rule set as configured (`meta.data.rules_config`); `{}` = no rules. */
+  rules?: Record<string, unknown>;
+  /** Resolved slippage models per symbol (`meta.data.slippage`). */
+  slippage?: Record<string, unknown>;
   has_equity_curve: boolean;
   has_indicators: boolean;
 }
