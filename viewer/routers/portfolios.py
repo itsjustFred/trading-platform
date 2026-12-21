@@ -766,6 +766,7 @@ def _portfolio_payload_to_model(payload: dict[str, Any]) -> PortfolioModel:
             "trade_count": int(_vh._safe_float(component.get("trade_count"), 0)),
             "win_rate": _vh._safe_float(component.get("win_rate"), 0.0),
             "wins": int(_vh._safe_float(component.get("wins"), 0)),
+            "correlation_to_portfolio": component.get("correlation_to_portfolio"),
         }
         components.append(
             _vh.PortfolioComponentModel(

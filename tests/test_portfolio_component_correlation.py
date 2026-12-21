@@ -101,3 +101,35 @@ def test_a_non_numeric_stored_correlation_is_unknown_not_zero():
     )
 
     assert components[0]["correlation_to_portfolio"] is None
+
+
+def test_the_stored_correlation_wins_over_a_settings_copy():
+    import viewer.http_helpers as vh
+
+    components = vh._build_portfolio_components(
+        [
+            {
+                "strategy_name": "a",
+                "symbol": "EURUSD",
+                "correlation_to_portfolio": 0.42,
+                "settings": {"correlation_to_portfolio": -0.1},
+            }
+        ]
+    )
+    assert components[0]["correlation_to_portfolio"] == 0.42
+
+
+def test_re_saving_a_portfolio_record_keeps_the_correlation():
+    # Rename re-saves the DB record through this builder; a portfolio with no
+    # JSON file is read back from that record alone.
+    model = portfolios._portfolio_payload_to_model(
+        {
+            "id": "p1",
+            "name": "Basket",
+            "components": [
+                {"strategy_name": "a", "symbol": "EURUSD", "correlation_to_portfolio": 0.42}
+            ],
+        }
+    )
+
+    assert model.components[0].settings["correlation_to_portfolio"] == 0.42

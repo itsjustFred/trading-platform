@@ -7267,6 +7267,13 @@ def test_create_portfolio_win_rate_comes_from_the_combined_trades(
     detail = viewer_client.get(f"/api/portfolios/{created['id']}")
     assert detail.status_code == 200
     assert detail.json()["components"][0]["correlation_to_portfolio"] == pytest.approx(1.0)
+    # A rename re-saves the record; the computed correlation must survive it.
+    renamed = viewer_client.patch(f"/api/portfolios/{created['id']}", json={"name": "Renamed Basket"})
+    assert renamed.status_code == 200
+    after_rename = viewer_client.get(f"/api/portfolios/{created['id']}")
+    assert after_rename.status_code == 200
+    assert after_rename.json()["name"] == "Renamed Basket"
+    assert after_rename.json()["components"][0]["correlation_to_portfolio"] == pytest.approx(1.0)
 
 
 def test_portfolio_trade_pnl_survives_payload_normalization(viewer_client, monkeypatch):
