@@ -222,7 +222,7 @@ function isMissingOHLCVDetail(value: unknown): value is MissingOHLCVDetail {
 function sourceButtonLabel(source: string): string {
   if (source === "dukascopy") return "Download from Dukascopy";
   if (source === "yfinance") return "Download from Yahoo Finance";
-  if (source === "dolthub") return "Sync from Dolthub";
+  if (source === "dolthub") return "Sync from DoltHub";
   return "Download data";
 }
 

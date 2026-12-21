@@ -226,7 +226,7 @@ export function ServicesPage() {
                 <ComingSoon
                   title="Live daemon heartbeat"
                   description="The live dashboard endpoint is unavailable, so daemon health cannot be confirmed."
-                  needs="endpoint exposing daemon.heartbeat"
+                  needs="A daemon heartbeat from the live runner"
                   compact
                 />
               ) : liveDashboardData ? (
@@ -290,7 +290,7 @@ export function ServicesPage() {
               <ComingSoon
                 title="Process control (start/stop/restart), CPU/memory, uptime"
                 description="The services API is a registry of status rows; it cannot start, stop or restart a process or report resource use."
-                needs="a supervisor API in the backend (e.g. systemd/supervisord bridge) — /api/services is a registry only"
+                needs="A backend supervisor API. The services list only records status."
               />
             </CardBody>
           </Card>

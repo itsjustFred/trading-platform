@@ -814,19 +814,19 @@ export function DataManagementPage() {
             </Card>
 
             <Card>
-              <CardHeader title="Maintenance" description="Not yet wired to this UI" />
+              <CardHeader title="Maintenance" description="Coming soon" />
               <CardBody className="grid gap-3 md:grid-cols-2">
                 <ComingSoon
                   compact
                   title="Validate data"
                   description="Check stored files for gaps and bad bars."
-                  needs="UI only (POST /api/data/validate exists)"
+                  needs="Not wired into the UI yet"
                 />
                 <ComingSoon
                   compact
                   title="Calibrate Dukascopy genesis"
                   description="Re-detect where Dukascopy history starts per instrument."
-                  needs="UI only (POST /api/data/calibrate exists)"
+                  needs="Not wired into the UI yet"
                 />
               </CardBody>
             </Card>

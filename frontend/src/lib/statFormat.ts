@@ -22,6 +22,16 @@ const CURRENCY_DIGITS = {
   maximumFractionDigits: 0,
 } as const;
 
+/**
+ * `value` rounded to the displayed precision, with negative zero folded to 0.
+ * Sign decisions must use this, not the raw value: -0.4 at 0 digits is "-0"
+ * and -0.001 at 2 digits is "-0.00" if the sign is taken before rounding.
+ */
+function roundForDisplay(value: number, digits: number): number {
+  const rounded = Number(value.toFixed(digits));
+  return rounded === 0 ? 0 : rounded;
+}
+
 function toNumber(value: string | number): number {
   return typeof value === "number" ? value : Number.parseFloat(String(value));
 }
@@ -59,8 +69,9 @@ export function formatStatCardValue(
   const numVal = toNumber(value as string | number);
 
   if (format === "currency") {
-    const magnitude = Math.abs(numVal).toLocaleString("en-US", CURRENCY_DIGITS);
-    return numVal >= 0 ? `$${magnitude}` : `-$${magnitude}`;
+    const rounded = roundForDisplay(numVal, CURRENCY_DIGITS.maximumFractionDigits);
+    const magnitude = Math.abs(rounded).toLocaleString("en-US", CURRENCY_DIGITS);
+    return rounded >= 0 ? `$${magnitude}` : `-$${magnitude}`;
   }
   if (format === "percent") {
     return `${numVal.toFixed(2)}%`;
@@ -198,8 +209,9 @@ export function formatSignedUsd(
   if (!Number.isFinite(numVal)) {
     return UNAVAILABLE_STAT_TEXT;
   }
-  const sign = signedUsdPrefix(numVal);
-  return `${sign}$${Math.abs(numVal).toLocaleString("en-US", {
+  const rounded = roundForDisplay(numVal, 2);
+  const sign = signedUsdPrefix(rounded);
+  return `${sign}$${Math.abs(rounded).toLocaleString("en-US", {
     minimumFractionDigits: 2,
     maximumFractionDigits: 2,
   })}`;
@@ -220,7 +232,8 @@ export function formatUsd(
   if (!Number.isFinite(numVal)) {
     return UNAVAILABLE_STAT_TEXT;
   }
-  return `$${numVal.toLocaleString("en-US", {
+  const rounded = roundForDisplay(numVal, digits);
+  return `${rounded < 0 ? "-" : ""}$${Math.abs(rounded).toLocaleString("en-US", {
     minimumFractionDigits: digits,
     maximumFractionDigits: digits,
   })}`;
@@ -255,7 +268,7 @@ export function formatSignedPercent(
   if (isUnavailableStatValue(value)) {
     return UNAVAILABLE_STAT_TEXT;
   }
-  const numVal = Number(value);
+  const numVal = roundForDisplay(Number(value), digits);
   if (!Number.isFinite(numVal)) {
     return UNAVAILABLE_STAT_TEXT;
   }

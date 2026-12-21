@@ -173,7 +173,7 @@ import {
 
 test("formatUsd renders a fixed-decimal dollar amount and em-dash when unmeasured", () => {
   assert.equal(formatUsd(1234.5), "$1,234.50");
-  assert.equal(formatUsd(-5), "$-5.00");
+  assert.equal(formatUsd(-5), "-$5.00");
   assert.equal(formatUsd(0), "$0.00");
   assert.equal(formatUsd(7, 0), "$7");
   assert.equal(formatUsd(null), "—");
@@ -243,4 +243,18 @@ test("psrTone tiers at >=0.95 / >=0.5 and refuses unparseable input", () => {
   assert.equal(psrTone(undefined), undefined);
   assert.equal(psrTone(Number.NaN), undefined);
   assert.equal(psrTone("n/a"), undefined);
+});
+
+test("a value that rounds to zero never renders as a negative zero", () => {
+  // The defect: the live viewer showed "DAILY P&L -$0 / -0.00%" for a tiny
+  // negative P&L. The sign was taken before rounding.
+  assert.equal(formatStatCardValue(-0.4, "currency"), "$0");
+  assert.equal(formatStatCardValue(-0, "currency"), "$0");
+  assert.equal(formatStatCardValue(-12.6, "currency"), "-$13");
+  assert.equal(formatSignedUsd(-0.001), "$0.00");
+  assert.equal(formatSignedUsd(-0), "$0.00");
+  assert.equal(formatSignedPercent(-0.001), "0.00%");
+  assert.equal(formatSignedPercent(-0), "0.00%");
+  assert.equal(formatSignedPercent(-0.5), "-0.50%");
+  assert.equal(formatUsd(-0.001), "$0.00");
 });
