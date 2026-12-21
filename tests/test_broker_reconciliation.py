@@ -1085,10 +1085,9 @@ def test_order_expectations_survives_a_raising_step_lookup() -> None:
 def test_order_state_lookups_share_one_phase_deadline(tmp_path, monkeypatch) -> None:
     """Ten slow lookups must not serialize into a ten-minute stall (#303).
 
-    Lookups are released through Events so the outcome does not hinge on a
-    70 ms wall-clock window: ord-0 is released well inside the phase deadline
-    (terminal), ord-1 is released only after its per-lookup timeout fires
-    (unknown), and ord-2 is never reached because the phase deadline passed.
+    The first lookup answers at once, the second hangs until the phase deadline
+    ends it, so the third is never asked. Nothing depends on how fast the
+    machine is (#284).
     """
     import live_runner.broker_reconciliation as recon
 
@@ -1096,14 +1095,12 @@ def test_order_state_lookups_share_one_phase_deadline(tmp_path, monkeypatch) -> 
     monkeypatch.setattr(recon, "BROKER_READ_TIMEOUT_SECONDS", 5.0)
 
     calls: list[str] = []
-    events: dict[str, asyncio.Event] = {
-        order_id: asyncio.Event() for order_id in ("ord-0", "ord-1", "ord-2")
-    }
 
     class SlowLookupAdapter(FakeAdapter):
         async def get_order_state(self, order_id: str, *, client_order_id: str = ""):
             calls.append(order_id)
-            await events[order_id].wait()
+            if order_id != "ord-0":
+                await asyncio.Event().wait()
             return "terminal"
 
     findings = [
@@ -1117,26 +1114,15 @@ def test_order_state_lookups_share_one_phase_deadline(tmp_path, monkeypatch) -> 
     pending: set[asyncio.Task] = set()
     manager = BrokerReconciliationManager(report_path=tmp_path / "report.json")
 
-    async def _release() -> None:
-        await asyncio.sleep(0.01)   # ord-0 lands well inside the 0.07 s deadline
-        events["ord-0"].set()
-        await asyncio.sleep(1.0)    # ord-1's release is far past its timeout
-        events["ord-1"].set()
-
-    async def _run() -> Any:
-        releaser = asyncio.create_task(_release())
-        try:
-            return await manager._resolve_terminal_missing_orders(
-                ACCOUNT_ID,
-                SlowLookupAdapter(),
-                findings,
-                summary,
-                pending,
-            )
-        finally:
-            releaser.cancel()
-
-    kept = asyncio.run(_run())
+    kept = asyncio.run(
+        manager._resolve_terminal_missing_orders(
+            ACCOUNT_ID,
+            SlowLookupAdapter(),
+            findings,
+            summary,
+            pending,
+        )
+    )
 
     assert calls == ["ord-0", "ord-1"]
     assert len(kept) == 2
@@ -2276,7 +2262,7 @@ def test_a_timed_out_resolver_read_blocks_the_next_lots_lookup(
             self.resolve_calls.append((str(symbol), str(entry_signal_id)))
             # Outlives the read's own timeout, so the task stays tracked in the
             # pass's pending set (a shielded read cannot reclaim the thread).
-            await asyncio.sleep(0.2)
+            await asyncio.sleep(2.0)
             return None
 
     adapter = HangingResolverAdapter(
@@ -2307,7 +2293,7 @@ def test_a_timed_out_resolver_read_blocks_the_next_lots_lookup(
     )
 
     # Let the orphaned read finish so the loop closes cleanly.
-    asyncio.run(asyncio.sleep(0.3))
+    asyncio.run(asyncio.sleep(2.2))
 
 
 def test_persisted_id_from_another_symbol_is_not_trusted(
@@ -3450,7 +3436,7 @@ def test_a_hung_account_type_read_cannot_stall_the_loop(
 
     class _HangingAccountType(FakeHedgedAdapter):
         async def account_type(self) -> str | None:
-            await asyncio.sleep(0.2)
+            await asyncio.sleep(1.0)
             return "hedged"
 
     deployment = _deployment()
@@ -3484,7 +3470,7 @@ def test_a_hung_account_type_read_cannot_stall_the_loop(
     )
 
     # Let the orphaned read finish so the loop closes cleanly.
-    asyncio.run(asyncio.sleep(0.3))
+    asyncio.run(asyncio.sleep(1.1))
 
 
 def test_unchanged_position_findings_never_page(
