@@ -586,7 +586,8 @@ BROKER_VOLUME_DROPPED_KEY = "broker_volume_dropped"
 
 #: The same count for the strategy's own ``lot_step`` grid (#746): trades the
 #: shared-equity replay left with less than one step. Present only on
-#: multi-symbol runs with percent-risk trades sized on a ``lot_step``.
+#: multi-symbol runs where at least one trade carries a ``lot_step`` stamp in
+#: its meta, whichever sizing path set it.
 LOT_STEP_DROPPED_KEY = "lot_step_dropped"
 
 #: ``TradeEngine`` publishes the number of NEW breaker latches and the
