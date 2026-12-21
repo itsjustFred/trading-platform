@@ -19,6 +19,7 @@ from runner.stats import (
     _sortino_manual,
     compute_stats,
     compute_stats_for_result,
+    merge_canonical_stats,
 )
 from shared.models import BacktestMeta, BacktestResult, EquityPoint, Trade, TradeExit
 
@@ -1585,3 +1586,20 @@ def test_psr_helper_none_result_is_named_undefined(monkeypatch):
     # is what consumers key on, and .get() reads the absent key as null.
     assert stats.get("psr") is None
     assert "psr" in stats["undefined_metrics"]
+
+
+def test_merge_canonical_stats_overrides_what_the_engine_reported():
+    """A stale engine figure must never be published under a canonical name."""
+    result = BacktestResult(
+        meta=BacktestMeta(id="x", created_at="2021-02-01T00:00:00Z", engine="native"),
+        trades=[],
+        equity_curve=_equity_curve_from_returns([0.012, -0.008, 0.004, -0.011, 0.006]),
+    )
+    canonical = compute_stats_for_result(result)
+    stale = dict.fromkeys(("sharpe_ratio", "total_return", "max_drawdown_pct"), 123.45)
+    result.stats = {**stale, "engine_only": 7}
+
+    merge_canonical_stats(result)
+
+    assert {key: result.stats[key] for key in stale} == {key: canonical[key] for key in stale}
+    assert result.stats["engine_only"] == 7
