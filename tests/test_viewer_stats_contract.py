@@ -1036,6 +1036,7 @@ def test_the_backtest_info_payload_recovers_a_legacy_runs_rule_set():
     result = _result([_trade(1, 10.0)])
     payload = _backtest_info_payload(result)
     assert payload["rules_unrecoverable"] is False
+    assert payload["rules_rebuilt"] is False
 
     resolved = {"enabled": True, "daily_loss_fraction": 0.03, "flatten_on_trip": True,
                 "sources": {"daily_loss_fraction": "config"}}
@@ -1046,6 +1047,8 @@ def test_the_backtest_info_payload_recovers_a_legacy_runs_rule_set():
     assert payload["rules"] == {"loss_breaker": {"enabled": True, "daily_loss_fraction": 0.03,
                                                  "flatten_on_trip": True}}
     assert payload["rules_unrecoverable"] is False
+    # Rebuilt from resolved per-symbol values, not the configured rule: flagged.
+    assert payload["rules_rebuilt"] is True
 
     result.meta.data["rules"] = {"loss_breaker": {"EURUSD": resolved, "GBPUSD": resolved}}
 
@@ -1053,6 +1056,12 @@ def test_the_backtest_info_payload_recovers_a_legacy_runs_rule_set():
 
     assert payload["rules"] == {}
     assert payload["rules_unrecoverable"] is True
+    assert payload["rules_rebuilt"] is False
+
+    result.meta.data["rules_config"] = {"loss_breaker": {"enabled": True}}
+    payload = _backtest_info_payload(result)
+    assert payload["rules"] == {"loss_breaker": {"enabled": True}}
+    assert payload["rules_rebuilt"] is False
 
 
 def test_an_explicitly_null_rule_set_or_slippage_publishes_empty():

@@ -386,6 +386,13 @@ function BacktestForm({
           {prefillLabel ? (
             <Notice tone="info">Prefilled from backtest {prefillLabel}</Notice>
           ) : null}
+          {prefill?.rulesRebuilt ? (
+            <Notice tone="warning">
+              The old run predates per-run rule records, so its risk rules were rebuilt from the
+              values it resolved per symbol. Check the risk rules below against what you
+              originally configured.
+            </Notice>
+          ) : null}
           {prefill?.rulesUnrecoverable ? (
             <Notice tone="warning">
               The old run used risk rules, but its rules could not be rebuilt (it predates

@@ -26,6 +26,11 @@ export interface BacktestPrefill {
    * must say so rather than silently re-run rule-free.
    */
   rulesUnrecoverable: boolean;
+  /**
+   * True when the rule fields were rebuilt from a legacy run's resolved
+   * per-symbol values; they approximate the original configuration.
+   */
+  rulesRebuilt: boolean;
 }
 
 function finiteNumber(value: unknown): number | undefined {
@@ -178,6 +183,7 @@ export function prefillFromBacktest(
     leveragePrefilled,
     modelingPrefilled,
     rulesUnrecoverable: info.rules_unrecoverable === true,
+    rulesRebuilt: info.rules_rebuilt === true,
   };
 }
 

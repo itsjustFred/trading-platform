@@ -556,6 +556,14 @@ test("prefillFromBacktest flags a run whose rule set could not be rebuilt", () =
   );
   assert.equal(recorded.patch.rules?.lossBreakerEnabled, true);
   assert.equal(recorded.rulesUnrecoverable, false);
+  assert.equal(recorded.rulesRebuilt, false);
+
+  const rebuilt = prefillFromBacktest(
+    makeInfo({ rules: { loss_breaker: { enabled: true } }, rules_rebuilt: true }),
+    [makeStrategy()],
+  );
+  assert.equal(rebuilt.patch.rules?.lossBreakerEnabled, true);
+  assert.equal(rebuilt.rulesRebuilt, true);
 
   const lost = prefillFromBacktest(
     makeInfo({ rules: {}, rules_unrecoverable: true }),
@@ -569,6 +577,8 @@ test("the re-run form warns when the old run's rules could not be rebuilt", () =
   const source = readFileSync(new URL("../src/pages/NewBacktestPage.tsx", import.meta.url), "utf8");
   assert.match(source, /prefill\?\.rulesUnrecoverable \?/);
   assert.match(source, /rules could not be rebuilt/);
+  assert.match(source, /prefill\?\.rulesRebuilt \?/);
+  assert.match(source, /rebuilt from the\s+values it resolved/);
 });
 
 test("prefillFromBacktest handles zero fees, strategy fee params and missing risk config", () => {

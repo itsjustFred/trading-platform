@@ -311,6 +311,8 @@ export interface BacktestInfo {
   rules?: Record<string, unknown>;
   /** True when the run had rules that could not be rebuilt for a re-run. */
   rules_unrecoverable?: boolean;
+  /** True when `rules` was rebuilt from a legacy run's resolved values (approximate). */
+  rules_rebuilt?: boolean;
   /** Resolved slippage models per symbol (`meta.data.slippage`). */
   slippage?: Record<string, unknown>;
   has_equity_curve: boolean;
