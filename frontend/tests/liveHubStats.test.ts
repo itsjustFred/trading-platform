@@ -40,6 +40,9 @@ test("a fallback total without a pip value says why it is unknown (#784)", () =>
   assert.ok(Number.isNaN(stats.totalPnl));
   assert.match(stats.missingReasons?.total_pnl ?? "", /no stored pip value/);
   assert.equal(stats.missingReasons?.total_trades, undefined);
+  // The scale cannot flip a win into a loss, so the win rate stays measured.
+  assert.ok(Number.isFinite(stats.winRate));
+  assert.equal(stats.missingReasons?.win_rate, undefined);
 });
 
 test("a fallback total after an unpriced fill says why it is unknown", () => {
