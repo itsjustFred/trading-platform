@@ -22,7 +22,10 @@ test("live deployment controls sit above the card overlay link and offer resume"
 
   // A resume (play) control must exist for PAUSED deployments.
   assert.match(liveHub, /onPlay/);
-  assert.match(liveHub, /handleControl\("play"/);
+  // Resume confirms first (PR #750, pinned in liveControlConfirmation.test.ts):
+  // the play action is queued for the confirm dialog, then sent.
+  assert.match(liveHub, /setPendingControl\(\{ action: "play"/);
+  assert.match(liveHub, /handleControl\(action, card\)/);
   assert.match(liveHub, /Play/);
 });
 
@@ -284,4 +287,12 @@ test("an absent portfolio metric is never coerced to a numeric zero", async () =
 
   // The contribution table cell must use the same marker as its neighbours.
   assert.match(page, /row\.sharpe_ratio != null[\s\S]{0,120}UNAVAILABLE_STAT_TEXT/);
+});
+
+test("trade viewer reloads a new backtest at the trade number in its URL", async () => {
+  const page = await read("../src/pages/TradeChartPage.tsx");
+  // A ref initialised once from the first URL would reopen the next backtest
+  // at the previous backtest's trade number.
+  assert.doesNotMatch(page, /initialNrRef/);
+  assert.match(page, /urlNrRef\.current = nr;/);
 });

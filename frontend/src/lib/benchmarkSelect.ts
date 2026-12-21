@@ -39,7 +39,7 @@ export function orderBenchmarkSymbols(
   };
   traded.forEach((s) => push(s, "Traded"));
   COMMON_BENCHMARKS.forEach((s) => push(s, "Common"));
-  [...have].sort().forEach((s) => push(s, "All"));
+  [...have].sort((a, b) => a.localeCompare(b)).forEach((s) => push(s, "All"));
   return out;
 }
 

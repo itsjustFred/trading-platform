@@ -153,8 +153,20 @@ function withAlpha(hex: string, alpha: number): string {
 }
 
 /** The exits a trade carries: its partial/final exits, or the single closing fill. */
+/**
+ * True when the trade has a recorded exit. The viewer sends `exit_time: 0` and
+ * `exit_price: 0` for a trade without one (still open, or never closed), and
+ * that sentinel is no fill at 1970 / price 0.
+ */
+export function hasRecordedExit(trade: Pick<ChartTrade, "exit_time" | "exit_price">): boolean {
+  const time = finiteNumber(trade.exit_time);
+  const price = finiteNumber(trade.exit_price);
+  return time !== null && price !== null && time > 0 && price > 0;
+}
+
 export function tradeExits(trade: ChartTrade): ChartTradeExit[] {
   if (trade.exits && trade.exits.length > 0) return trade.exits;
+  if (!hasRecordedExit(trade)) return [];
   const time = finiteNumber(trade.exit_time);
   const price = finiteNumber(trade.exit_price);
   if (time === null || price === null) return [];

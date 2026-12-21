@@ -11,6 +11,7 @@ import {
   formatUtcTime,
   isLong,
   tradeLevels,
+  hasRecordedExit,
 } from "../../lib/tradeReplayChart";
 
 function SummaryTile({ label, value, tone, hint }: Readonly<{ label: string; value: ReactNode; tone: Tone; hint?: string }>) {
@@ -38,11 +39,13 @@ export function TradeSummaryCards({ trade, decimals }: Readonly<{ trade: Trade; 
       tone: isLong(trade.direction) ? "info" : "warning",
     },
     { label: "Entry", value: priceText(trade.entry_price, decimals), hint: formatUtcTime(trade.entry_time) },
-    {
-      label: "Exit",
-      value: priceText(trade.exit_price, decimals),
-      hint: `${formatUtcTime(trade.exit_time)} · ${exitReasonLabel(trade.exit_reason)}`,
-    },
+    hasRecordedExit(trade)
+      ? {
+          label: "Exit",
+          value: priceText(trade.exit_price, decimals),
+          hint: `${formatUtcTime(trade.exit_time)} · ${exitReasonLabel(trade.exit_reason)}`,
+        }
+      : { label: "Exit", value: "—", hint: "no recorded exit" },
     { label: "Stop loss", value: stop ? priceText(stop.price, decimals) : "—" },
     { label: "P&L", value: formatTradePnlSummary(trade), tone: tradeSummaryTone("P&L", trade) },
     {

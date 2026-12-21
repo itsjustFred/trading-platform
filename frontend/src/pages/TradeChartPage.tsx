@@ -69,8 +69,10 @@ export function TradeChartPage() {
 
   const currentNrRef = useRef(currentNr);
   const viewportRef = useRef<HTMLDivElement>(null);
-  // The trade number the URL asked for when the page opened; later selections never reload the replay.
-  const initialNrRef = useRef(Number.parseInt(nr || "1", 10));
+  // The trade number in the URL, read when a backtest's replay (re)loads;
+  // later selections of the same backtest never reload the replay.
+  const urlNrRef = useRef(nr);
+  urlNrRef.current = nr;
 
   const loadReplay = useCallback(
     async (requestedNr?: number) => {
@@ -115,7 +117,7 @@ export function TradeChartPage() {
   );
 
   useEffect(() => {
-    const requested = initialNrRef.current;
+    const requested = Number.parseInt(urlNrRef.current || "1", 10);
     loadReplay(Number.isNaN(requested) ? undefined : requested);
   }, [id, loadReplay]);
 

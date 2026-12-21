@@ -2,6 +2,8 @@ import assert from "node:assert/strict";
 import test from "node:test";
 
 import {
+  hasRecordedExit,
+  tradeExits,
   buildTradeMarkers,
   buildTradeSegment,
   centeredRange,
@@ -216,4 +218,13 @@ test("trade meta is flattened to dotted keys, skipping what is shown elsewhere",
     ["exit_reason", "tp"],
     ["execution_model.market_order_timing", "next_bar_open"],
   ].sort(([a], [b]) => String(a).localeCompare(String(b))));
+});
+
+test("the viewer's no-exit sentinel (time 0, price 0) is not an exit", () => {
+  const open = { nr: 1, direction: "LONG", entry_time: 100, entry_price: 1.1, exit_time: 0, exit_price: 0 };
+  assert.equal(hasRecordedExit(open), false);
+  assert.deepEqual(tradeExits(open as never), []);
+  const closed = { ...open, exit_time: 200, exit_price: 1.2 };
+  assert.equal(hasRecordedExit(closed), true);
+  assert.equal(tradeExits(closed as never).length, 1);
 });
