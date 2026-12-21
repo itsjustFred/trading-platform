@@ -1,6 +1,10 @@
 import ReactMarkdown from "react-markdown";
+import remarkGfm from "remark-gfm";
 
 import { strategyMarkdownComponents } from "./markdownComponents";
+
+// GitHub-flavoured markdown: strategy docs use pipe tables.
+const REMARK_PLUGINS = [remarkGfm];
 
 export function StrategyMarkdown({
   content,
@@ -12,7 +16,7 @@ export function StrategyMarkdown({
   if (!content?.trim()) return null;
   return (
     <div className={className}>
-      <ReactMarkdown components={strategyMarkdownComponents}>{content}</ReactMarkdown>
+      <ReactMarkdown remarkPlugins={REMARK_PLUGINS} components={strategyMarkdownComponents}>{content}</ReactMarkdown>
     </div>
   );
 }
