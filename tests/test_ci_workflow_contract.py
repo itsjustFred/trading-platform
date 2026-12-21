@@ -541,6 +541,18 @@ def test_every_action_is_sha_pinned() -> None:
     assert unpinned == [], "not pinned to a commit SHA with its tag as a comment"
 
 
+def test_parity_artifacts_keep_one_directory_each() -> None:
+    """`scripts/parity_compare.py::_artifact_roots` reads one directory per
+    artifact, but download-artifact v5+ drops the directory when a pattern
+    matches a single artifact - a failed MT5 side was reported as the native
+    one. `gh run download --pattern` always keeps it."""
+    job = _workflow("parity.yml")["jobs"]["compare"]
+    assert not [s for s in job["steps"] if "download-artifact" in s.get("uses", "")]
+    (step,) = [s for s in job["steps"] if "gh run download" in s.get("run", "")]
+    assert "--pattern 'parity-*' --dir artifacts" in step["run"]
+    assert job["permissions"]["actions"] == "read"
+
+
 def test_quota_probe_output_is_declared_and_consumed() -> None:
     """`needs.quota-probe.outputs.available` is the quota gate: the reusable
     workflow must map it out through `on.workflow_call.outputs` (a job-level
