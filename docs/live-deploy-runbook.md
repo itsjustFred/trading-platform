@@ -383,7 +383,8 @@ opt-in is refused the same way. There is no path where the mode is silently igno
   quantity held - an `oco` with the recorded stop and take-profit when a take-profit still rested,
   otherwise a plain stop. A crash after the cancel leaves a cancel the next maintenance pass reads
   as its own and heals; a failed placement - refused by the broker, answered with a terminal
-  order, or a replacement that cannot be built - puts a stop back at the recorded level. A successful
+  order, or a replacement that cannot be built - puts a stop back at the recorded level.
+  `done_for_day` on arrival counts as placed: the order resumes with the next session. A successful
   resize is logged at INFO (`Resized an oversized live protective stop to the quantity held`) and
   audited (`alpaca_expired_entry_stop_heal`, outcome `oco_resized_to_position` or
   `stop_resized_to_position`) without the `data.alert` marker, so it does not page; the pass

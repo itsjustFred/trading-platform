@@ -309,6 +309,24 @@ def test_a_replacement_rejected_on_arrival_puts_a_stop_back(monkeypatch) -> None
     assert "place_failed" in _alert_reasons(audits)
 
 
+def test_a_replacement_done_for_day_on_arrival_counts_as_placed(monkeypatch) -> None:
+    """#763: the order rests until the next session, so it is protection.
+
+    Restoring the old stop beside it would reserve the position twice.
+    """
+    client, adapter, audits, _entry_id, stop = _oversized_bracket(monkeypatch)
+    restored = _stub_restore(monkeypatch, adapter)
+
+    def _submit(order_data):
+        return _FakeOrder("resting-1", _SYMBOL, "sell", qty=_HELD, status="done_for_day")
+
+    client.submit_order = _submit
+
+    assert _resize(adapter, stop) is True
+    assert restored == []
+    assert "place_failed" not in _alert_reasons(audits)
+
+
 def test_an_unbuildable_replacement_puts_a_stop_back(monkeypatch) -> None:
     """A standalone stop-limit whose limit nobody can read cannot be rebuilt.
 
@@ -437,6 +455,37 @@ def test_the_resize_refuses_when_the_position_is_gone(monkeypatch) -> None:
     client.positions = []
 
     assert _resize(adapter, stop) is False
+    assert client.cancelled == []
+    assert client.submitted == []
+
+
+def test_the_resize_never_reaches_the_cancel_on_a_flat_position(monkeypatch) -> None:
+    """A zero quantity has no direction, so a buy stop passes the side check.
+
+    Only the flat guard keeps the stop from being cancelled then (#762).
+    """
+    client, adapter, _audits, _entry_id, stop = _oversized_bracket(monkeypatch)
+    replaced: list[object] = []
+
+    async def _flat(_symbol):
+        return 0.0
+
+    async def _replace(*args, **_kwargs):
+        replaced.append(args)
+        return True
+
+    monkeypatch.setattr(adapter, "_symbol_position_qty", _flat)
+    monkeypatch.setattr(adapter, "_replace_expiring_stop", _replace)
+    buy_stop = ProtectiveStop(
+        order_id=stop.order_id,
+        symbol=stop.symbol,
+        side="buy",
+        stop_price=stop.stop_price,
+        qty=stop.qty,
+    )
+
+    assert _resize(adapter, buy_stop) is False
+    assert replaced == []
     assert client.cancelled == []
     assert client.submitted == []
 

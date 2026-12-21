@@ -9688,8 +9688,11 @@ class AlpacaLiveAdapter(BaseLiveAdapter):
         # The broker can accept the call and still answer with a terminal
         # order (rejected/canceled on arrival): that is no protection, so it
         # is a failed placement and the caller puts a stop back.
+        # ``done_for_day`` is not in this set: the order rests and resumes
+        # with the next session (#763), so putting a second stop back would
+        # double-reserve the position.
         status = _order_status(order)
-        if status in {"rejected", "canceled", "expired", "done_for_day", "replaced"}:
+        if status in {"rejected", "canceled", "expired", "replaced"}:
             await self._expired_stop_heal_alert(
                 symbol,
                 "place_failed",

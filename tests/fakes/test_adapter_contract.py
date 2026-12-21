@@ -416,3 +416,40 @@ def test_pending_rounding_rule_flags_an_identity_hook() -> None:
     assert _declared_pending_types(_UnroundedPending) == {"stop"}
     assert _keeps_identity_rounding(_UnroundedPending)
     assert not _keeps_identity_rounding(AlpacaLiveAdapter)
+
+
+def _declares_stop_resize(adapter_cls: type[BaseLiveAdapter]) -> bool:
+    prop = inspect.getattr_static(adapter_cls, "supports_protective_stop_resize")
+    return prop.fget(object.__new__(adapter_cls)) is True
+
+
+def _implements_stop_resize(adapter_cls: type[BaseLiveAdapter]) -> bool:
+    return inspect.getattr_static(
+        adapter_cls, "resize_protective_stop"
+    ) is not inspect.getattr_static(BaseLiveAdapter, "resize_protective_stop")
+
+
+@pytest.mark.parametrize(
+    "adapter_cls", _live_runner_adapter_classes(), ids=lambda c: c.__name__
+)
+def test_the_stop_resize_flag_matches_the_implementation(
+    adapter_cls: type[BaseLiveAdapter],
+) -> None:
+    """The trailing pass reads only the flag (#762): an implementation without
+    it is silently never called, a flag without one raises on every pass."""
+    assert _declares_stop_resize(adapter_cls) == _implements_stop_resize(adapter_cls)
+
+
+def test_stop_resize_rule_flags_a_forgotten_capability_flag() -> None:
+    """The rule above has teeth: an override without the flag trips it."""
+
+    class _ForgottenFlag(FakeLiveAdapter):
+        supports_protective_stop_resize = (
+            BaseLiveAdapter.supports_protective_stop_resize
+        )
+
+        async def resize_protective_stop(self, stop: ProtectiveStop) -> bool:
+            return True
+
+    assert _implements_stop_resize(_ForgottenFlag)
+    assert not _declares_stop_resize(_ForgottenFlag)
