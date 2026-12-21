@@ -199,6 +199,7 @@ async def record_broker_close(
     cumulative_avg_price: float | None = None,
     order_type: str | None = None,
     requested_qty: float | None = None,
+    pip_value: float | None = None,
 ) -> float:
     """Book one broker-side close against the parent signal's ledger.
 
@@ -222,6 +223,7 @@ async def record_broker_close(
         cumulative_avg_price=cumulative_avg_price,
         order_type=order_type,
         requested_qty=requested_qty,
+        pip_value=pip_value,
     )
 
 

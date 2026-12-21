@@ -6,6 +6,7 @@ import {
   calculateRealizedTradeStats,
   fillPriceIsUsable,
   resolveTradePnl,
+  slippagePnl,
 } from "../src/lib/livePositionMath.ts";
 import type { PositionState } from "../src/lib/livePositionMath.ts";
 
@@ -199,4 +200,17 @@ test("a fill with an unstated size fails the walk closed, not silently", () => {
 
   assert.equal(stats.complete, false);
   assert.equal(stats.unpricedFills, 1);
+});
+
+test("slippagePnl scales the fill's slippage into account money (#784)", () => {
+  const fill = { action: "buy", slippage: 0.001, filled_qty: 2, pip_value: 1000 };
+  assert.equal(slippagePnl(fill, true), -2);
+  assert.equal(slippagePnl({ ...fill, action: "SELL" }, true), 2);
+});
+
+test("slippagePnl is unknown, not scaled by 1, without a required pip value (#784)", () => {
+  const fill = { action: "buy", slippage: 0.001, filled_qty: 2, pip_value: null };
+  assert.equal(slippagePnl(fill, true), null);
+  assert.equal(slippagePnl(fill, false), -0.002);
+  assert.equal(slippagePnl({ ...fill, slippage: null }, false), null);
 });

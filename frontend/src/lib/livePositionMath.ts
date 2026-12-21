@@ -15,6 +15,7 @@ export function applyFillToPosition(
   symbol: string,
   delta: number,
   price: number,
+  pipValue = 1,
 ): RealizedStats {
   const stats: RealizedStats = {
     totalPnl: 0,
@@ -44,7 +45,10 @@ export function applyFillToPosition(
   const closedQty = Math.min(Math.abs(currentQty), Math.abs(delta));
   if (closedQty > 0) {
     const sideSign = currentQty > 0 ? 1 : -1;
-    const realizedPnl = (price - currentAvg) * closedQty * sideSign;
+    // #784: the closing fill's pip_value carries the broker's qty units into
+    // account currency; it is always positive, so it cannot flip the sign the
+    // win/loss counts are taken from.
+    const realizedPnl = (price - currentAvg) * closedQty * sideSign * pipValue;
     stats.totalPnl += realizedPnl;
     if (realizedPnl > 0) {
       stats.winningTrades += 1;
@@ -74,7 +78,48 @@ export interface PricedFill {
   actual_price_observed?: string | null;
   /** null: the broker did not state a usable size; the fill is skipped, not zero-sized (G22). */
   filled_qty: number | null;
+  /**
+   * #784: account-currency value of one filled_qty unit per 1.0 price move.
+   * Required (non-null) on brokers whose qty unit is not account currency -
+   * cTrader - where a missing value makes money unknown, never 1.0.
+   */
+  pip_value?: number | null;
   execution_time: number;
+}
+
+/**
+ * The money scale a fill's realized PnL needs (#784): its stored pip_value
+ * when usable, else 1.0 on brokers whose qty unit already is account currency
+ * per 1.0 price move, else null - unknown, never a wrong number.
+ */
+export function pipValueScale(
+  fill: Pick<PricedFill, "pip_value">,
+  pipValueRequired: boolean,
+): number | null {
+  const raw = fill.pip_value;
+  const value = typeof raw === "number" ? raw : Number(raw);
+  if (Number.isFinite(value) && value > 0) return value;
+  return pipValueRequired ? null : 1;
+}
+
+/**
+ * A fill's slippage as money in the account currency (positive is in our
+ * favour), or null when the slippage or the money scale is unknown (#784).
+ */
+export function slippagePnl(
+  fill: {
+    action: string;
+    slippage: number | null;
+    filled_qty: number | null;
+    pip_value?: number | null;
+  },
+  pipValueRequired: boolean,
+): number | null {
+  const scale = pipValueScale(fill, pipValueRequired);
+  if (scale === null || fill.slippage === null || fill.filled_qty === null) return null;
+  const direction = String(fill.action || "").toUpperCase() === "SELL" ? -1 : 1;
+  const value = -fill.slippage * fill.filled_qty * direction * scale;
+  return Number.isFinite(value) ? value : null;
 }
 
 /** Whether a fill's price may be used as a price: a usable verdict and a finite positive number. */
@@ -121,6 +166,13 @@ export interface RealizedTradeStats extends RealizedStats {
   /** False when any buy/sell fill has real quantity at an unknown price. */
   complete: boolean;
   unpricedFills: number;
+  /**
+   * #784: false when a closing fill on a pip-value-required account has no
+   * usable stored pip_value - `totalPnl` is then unknown (NaN), while the
+   * win/loss counts still report because a positive scale cannot flip a sign.
+   */
+  pipComplete: boolean;
+  pipValueMissingFills: number;
 }
 
 /**
@@ -130,7 +182,11 @@ export interface RealizedTradeStats extends RealizedStats {
  * it is unknown: `totalPnl` is NaN and `complete` is false, rather than a smaller number that reads
  * as real (#124, review of #143).
  */
-export function calculateRealizedTradeStats(trades: readonly PricedFill[]): RealizedTradeStats {
+export function calculateRealizedTradeStats(
+  trades: readonly PricedFill[],
+  options: { pipValueRequired?: boolean } = {},
+): RealizedTradeStats {
+  const pipValueRequired = options.pipValueRequired === true;
   const positions = new Map<string, PositionState>();
   const stats: RealizedTradeStats = {
     totalPnl: 0,
@@ -138,6 +194,8 @@ export function calculateRealizedTradeStats(trades: readonly PricedFill[]): Real
     losingTrades: 0,
     complete: true,
     unpricedFills: 0,
+    pipComplete: true,
+    pipValueMissingFills: 0,
   };
 
   const orderedTrades = [...trades].sort((a, b) => a.execution_time - b.execution_time);
@@ -175,12 +233,23 @@ export function calculateRealizedTradeStats(trades: readonly PricedFill[]): Real
     }
 
     const symbol = String(trade.symbol || "UNKNOWN").toUpperCase();
+    // #784: scale the close by the CLOSING fill's stored pip value. A missing
+    // required value does not drop the fill - it still moved the position -
+    // it only makes the money it realizes unknown; the walk folds it at scale
+    // 1 so the average price stays right for whatever closes next.
+    const pipScale = pipValueScale(trade, pipValueRequired);
+    const closes = (positions.get(symbol)?.qty ?? 0) * direction < 0;
     const fillStats = applyFillToPosition(
       positions,
       symbol,
       quantity * direction,
       trade.actual_price as number,
+      pipScale ?? 1,
     );
+    if (pipScale === null && closes) {
+      stats.pipValueMissingFills += 1;
+      stats.pipComplete = false;
+    }
     stats.totalPnl += fillStats.totalPnl;
     stats.winningTrades += fillStats.winningTrades;
     stats.losingTrades += fillStats.losingTrades;
@@ -192,6 +261,9 @@ export function calculateRealizedTradeStats(trades: readonly PricedFill[]): Real
     stats.totalPnl = Number.NaN;
     stats.winningTrades = Number.NaN;
     stats.losingTrades = Number.NaN;
+  } else if (!stats.pipComplete) {
+    // #784: the money is unknown, but the counts are sign-only and stay.
+    stats.totalPnl = Number.NaN;
   }
   return stats;
 }

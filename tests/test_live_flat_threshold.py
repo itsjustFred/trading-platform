@@ -10,11 +10,27 @@ carried into the next average-price calculation.
 from __future__ import annotations
 
 import math
+from types import SimpleNamespace
+
+import pytest
 
 from viewer.live_stats import (
     LIVE_POSITION_FLAT_THRESHOLD,
     calculate_realized_live_pnl,
 )
+
+
+@pytest.fixture(autouse=True)
+def _registered_alpaca_account(monkeypatch):
+    """These payload tests are about an Alpaca account. An account the registry
+    cannot name needs stored pip values (#784), so register the broker."""
+    from live_runner import accounts_store
+
+    monkeypatch.setattr(
+        accounts_store,
+        "get_live_account",
+        lambda _account_id: SimpleNamespace(broker="alpaca"),
+    )
 
 
 def _row(symbol: str, action: str, price: float, qty: float, minute: int):

@@ -347,7 +347,12 @@ export function LiveHubPage() {
               const tradesPayload = await getLiveTrades(account.id);
               return [
                 account.id,
-                buildLiveHubFallbackStats(balanceSeries, tradesPayload.trades, openPositions),
+                buildLiveHubFallbackStats(
+                  balanceSeries,
+                  tradesPayload.trades,
+                  openPositions,
+                  tradesPayload.pip_value_required === true,
+                ),
               ] as const;
             } catch {
               return [
@@ -1380,19 +1385,21 @@ function normalizeLiveHubStats(
   balances: LiveBalanceRecord[],
   openPositions: number | null,
 ): LiveHubAccountStats {
-  const pnlIncomplete = !stats.pnl_complete || stats.total_pnl === null;
-  const tradesCount = pnlIncomplete
+  // #784: an unknown pip value nulls the money figures but NOT the win/loss
+  // counts - a positive scale cannot flip a round trip's sign, so the counts
+  // stay measured and only `pnl_complete === false` (an unpriced fill) makes
+  // them incomplete.
+  const countsIncomplete = stats.pnl_complete === false;
+  const pnlIncomplete = countsIncomplete || stats.total_pnl === null;
+  const tradesCount = countsIncomplete
     ? Number.NaN
     : asFiniteNumber(stats.total_trades, Number.NaN);
   // Win rate is as incomplete as the PnL it is counted from: NaN, shown as "incomplete".
-  const winRate = pnlIncomplete
+  const winRate = countsIncomplete
     ? Number.NaN
     : (liveWinRateToPoints(stats.win_rate) ?? Number.NaN);
   // An incomplete server result is unknown (NaN, shown as "incomplete"), never 0 (#124).
-  const totalPnl =
-    stats.pnl_complete === false || stats.total_pnl === null
-      ? Number.NaN
-      : asFiniteNumber(stats.total_pnl, Number.NaN);
+  const totalPnl = pnlIncomplete ? Number.NaN : asFiniteNumber(stats.total_pnl, Number.NaN);
   return {
     tradesCount,
     winRate,
@@ -1409,9 +1416,10 @@ function buildLiveHubFallbackStats(
   balances: LiveBalanceRecord[],
   trades: LiveTradeSlippage[],
   openPositions: number | null,
+  pipValueRequired = false,
 ): LiveHubAccountStats {
   const tradesCount = trades.length;
-  const realized = calculateRealizedTradeStats(trades);
+  const realized = calculateRealizedTradeStats(trades, { pipValueRequired });
   const winRate = tradesCount > 0 ? (realized.winningTrades / tradesCount) * 100 : 0;
   const sparklineSource = balances.map((item) =>
     asFiniteNumber(item.equity, Number.NaN),

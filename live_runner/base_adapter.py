@@ -1,6 +1,8 @@
 from __future__ import annotations
 
+import asyncio
 import math
+import time
 from abc import ABC, abstractmethod
 from collections.abc import Callable, Collection, Mapping
 from contextlib import AbstractAsyncContextManager, contextmanager
@@ -718,6 +720,134 @@ class BaseLiveAdapter(ABC):
         treats that (and any other failure) as "unknown" and refuses the entry.
         """
         raise NotImplementedError(f"{type(self).__name__} cannot provide a pip value")
+
+    # ── ledger pip value (#784) ──────────────────────────────────────────────
+    #
+    # ``live_executions.pip_value`` stores the account-currency value of one
+    # ``filled_qty`` unit per 1.0 price move - the same ``LivePipValue.value``
+    # sizing uses. The booking path must NEVER wait on the broker for it, so
+    # the value lives in a per-adapter cache that every ``get_pip_value``
+    # caller warms. A miss returns None - the row stores NULL and the viewer
+    # reports the money as unknown - and starts a background lookup.
+    #
+    # The quote->account rate moves, so an old value also starts a lookup, but
+    # the fill being booked still takes the last one: the stored value can lag
+    # by the time since this symbol's last lookup.
+
+    #: A cached value older than this is looked up again in the background.
+    _LEDGER_PIP_VALUE_REFRESH_SECONDS = 300.0
+    #: Minimum seconds between the lookups the booking path starts for one
+    #: symbol, so an unresolvable symbol cannot turn every fill into a call.
+    _LEDGER_PIP_VALUE_RETRY_SECONDS = 60.0
+
+    def _note_pip_value_for_ledger(self, symbol: str, value: float) -> None:
+        """Cache ``value`` as ``symbol``'s ledger pip value (#784).
+
+        Called by each adapter's ``get_pip_value`` on success. Non-finite or
+        non-positive values are refused: they would corrupt every PnL derived
+        from the rows.
+        """
+        normalized = str(symbol or "").strip().upper()
+        if not normalized:
+            return
+        try:
+            number = float(value)
+        except (TypeError, ValueError, OverflowError):
+            return
+        if not math.isfinite(number) or number <= 0.0:
+            return
+        cache = getattr(self, "_ledger_pip_value_cache", None)
+        if cache is None:
+            cache = {}
+            self._ledger_pip_value_cache: dict[str, tuple[float, float]] = cache
+        cache[normalized] = (number, time.monotonic())
+
+    def _ledger_pip_value_for_fill(self, symbol: str) -> float | None:
+        """The cached ledger pip value for ``symbol``, or None (#784).
+
+        Synchronous, non-blocking and never raising by contract: this runs
+        inside fill booking, where an exception would drop the fill.
+        """
+        try:
+            normalized = str(symbol or "").strip().upper()
+            if not normalized:
+                return None
+            cached = getattr(self, "_ledger_pip_value_cache", {}).get(normalized)
+            if cached is None:
+                self._schedule_ledger_pip_value_refresh(normalized)
+                return None
+            value, noted_at = cached
+            if time.monotonic() - noted_at >= self._LEDGER_PIP_VALUE_REFRESH_SECONDS:
+                self._schedule_ledger_pip_value_refresh(normalized)
+            return value
+        except Exception:  # except-kind: loop-survival
+            logger.exception(
+                "Ledger pip value read failed", extra={"data": {"symbol": symbol}}
+            )
+            return None
+
+    def _schedule_ledger_pip_value_refresh(self, symbol: str) -> None:
+        """Start at most one background ``get_pip_value`` per symbol per interval."""
+        try:
+            loop = asyncio.get_running_loop()
+        except RuntimeError:
+            # A synchronous caller: nothing to schedule on; a later fill retries.
+            return
+        tasks = getattr(self, "_ledger_pip_value_tasks", None)
+        if tasks is None:
+            tasks = {}
+            # Held here so a running lookup is not garbage-collected.
+            self._ledger_pip_value_tasks: dict[str, asyncio.Task[None]] = tasks
+        running = tasks.get(symbol)
+        if running is not None and not running.done():
+            return
+        next_attempts = getattr(self, "_ledger_pip_value_next_attempt", None)
+        if next_attempts is None:
+            next_attempts = {}
+            self._ledger_pip_value_next_attempt: dict[str, float] = next_attempts
+        now = time.monotonic()
+        if now < next_attempts.get(symbol, 0.0):
+            return
+        next_attempts[symbol] = now + self._LEDGER_PIP_VALUE_RETRY_SECONDS
+        tasks[symbol] = loop.create_task(self._refresh_ledger_pip_value(symbol))
+
+    def _cancel_ledger_pip_value_refreshes(self) -> None:
+        """Stop background lookups; every adapter's ``disconnect`` calls this."""
+        tasks = getattr(self, "_ledger_pip_value_tasks", None)
+        if not tasks:
+            return
+        for task in tasks.values():
+            if not task.done() and not task.get_loop().is_closed():
+                task.cancel()
+        tasks.clear()
+
+    async def _refresh_ledger_pip_value(self, symbol: str) -> None:
+        """Best-effort ``get_pip_value`` for the ledger cache (#784).
+
+        The task is detached, so a failure is logged once per symbol and the
+        cache keeps what it has.
+        """
+        try:
+            # A disconnected or unauthenticated adapter's get_pip_value would
+            # open a session as a side effect of bookkeeping.
+            if getattr(self, "_connected", None) is not True:
+                return
+            if getattr(self, "_authenticated", None) is False:
+                return
+            resolved = await self.get_pip_value(symbol)
+            self._note_pip_value_for_ledger(symbol, float(resolved.value))
+        except Exception as exc:  # except-kind: loop-survival
+            warned = getattr(self, "_ledger_pip_value_warned", None)
+            if warned is None:
+                warned = set()
+                self._ledger_pip_value_warned: set[str] = warned
+            if symbol not in warned:
+                warned.add(symbol)
+                logger.warning(
+                    "Ledger pip value lookup failed; fills keep the last value, "
+                    "or book pip_value NULL if there is none",
+                    extra={"data": {"symbol": symbol, "error": str(exc)}},
+                )
 
     async def resolve_exit_position_target(
         self, symbol: str, entry_signal_id: str

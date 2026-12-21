@@ -87,6 +87,7 @@ from shared.models import (
     LiveExecution,
     LiveSignal,
     execution_price_is_usable,
+    usable_pip_value,
 )
 from shared.money import known_commission
 
@@ -676,6 +677,11 @@ def save_live_execution_up_to_cumulative(
                     # record it) gains the id its amendment carries; an unchanged
                     # redelivery returns early and backfills nothing (#422).
                     existing.broker_position_id = record.broker_position_id
+                if existing.pip_value is None and record.pip_value is not None:
+                    # Same backfill contract as broker_position_id (#784): a row first
+                    # stored while the lookup was cold gains the value its amendment
+                    # carries; the value is per-symbol and does not depend on the slice.
+                    existing.pip_value = record.pip_value
                 session.add(existing)
                 session.commit()
                 logger.info(
@@ -1186,6 +1192,7 @@ def record_live_broker_side_close_fill(
     cumulative_avg_price: float | None = None,
     order_type: str | None = None,
     requested_qty: float | None = None,
+    pip_value: float | None = None,
 ) -> float:
     """Record a broker-side close against the parent signal's deployment ledger (#144).
 
@@ -1463,6 +1470,7 @@ def record_live_broker_side_close_fill(
                 dedupe_key=dedupe_key,
                 order_type=order_type,
                 requested_qty=requested_qty,
+                pip_value=pip_value,
             )
             record = LiveExecutionModel.from_live_execution(execution)
             if not record.dedupe_key:
@@ -4246,6 +4254,7 @@ def _serialize_live_signal_execution_rows(rows: Iterable[Any]) -> list[dict[str,
                     else None
                 ),
                 "order_type": execution.order_type,
+                "pip_value": usable_pip_value(execution.pip_value),
                 **_commission_fields(execution),
                 "signal_timestamp": signal.timestamp,
                 "execution_timestamp": execution.timestamp,

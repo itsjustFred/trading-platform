@@ -4405,6 +4405,9 @@ class CTraderLiveAdapter(BaseLiveAdapter, CTraderBrokerCloseScan):
             # The position this fill belongs to (#422): on a hedging book it is
             # the entry->position record the exit resolver prefers.
             broker_position_id=_deal_position_id_or_none(deal),
+            # #784: best-effort cached value; NULL when the lookup has not
+            # resolved yet - the viewer reports the money as unknown.
+            pip_value=self._ledger_pip_value_for_fill(deal_symbol),
         )
 
     async def _persist_recovered_deals(
@@ -4481,6 +4484,7 @@ class CTraderLiveAdapter(BaseLiveAdapter, CTraderBrokerCloseScan):
         return recovered
 
     async def disconnect(self) -> None:
+        self._cancel_ledger_pip_value_refreshes()
         client = self._client
         loop = self._loop
         self._client = None
@@ -5740,6 +5744,9 @@ class CTraderLiveAdapter(BaseLiveAdapter, CTraderBrokerCloseScan):
         value = units_per_qty * rate
         if not math.isfinite(value) or value <= 0:
             raise ValueError(f"cTrader pip value for {upper!r} is not positive: {value!r}")
+        # #784: every resolved value also warms the ledger cache the fill
+        # booking path reads, so entries sized here stamp their executions.
+        self._note_pip_value_for_ledger(upper, value)
         return LivePipValue(
             value=value,
             units_per_qty=units_per_qty,
@@ -8108,6 +8115,9 @@ class CTraderLiveAdapter(BaseLiveAdapter, CTraderBrokerCloseScan):
             broker_position_id=_deal_position_id_or_none(deal),
             order_type=self._order_type_name(order),
             requested_qty=self._requested_order_qty(order, fill_symbol),
+            # #784: best-effort cached value; NULL when the lookup has not
+            # resolved yet - the viewer reports the money as unknown.
+            pip_value=self._ledger_pip_value_for_fill(fill_symbol),
         )
         # P1's amendment semantics, not a second insert: the same key with a *larger*
         # quantity amends the stored row, the same quantity is a redelivery, and nothing is

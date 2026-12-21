@@ -455,6 +455,9 @@ class CTraderBrokerCloseScan:
     def _resolve_order_cumulative_volume(order: Any | None) -> float:
         raise NotImplementedError
 
+    def _ledger_pip_value_for_fill(self, symbol: str) -> float | None:
+        raise NotImplementedError
+
     # ─── broker-side position closes (#144) ────────────────────────────────────────────────
 
     @staticmethod
@@ -881,6 +884,9 @@ class CTraderBrokerCloseScan:
             broker_fill_id=_ctrader_adapter._deal_id_or_none(deal),
             close_side=self._close_side_from_payload(order, deal),
             cumulative_filled_qty=cumulative_qty,
+            # #784: best-effort cached value; NULL when the lookup has not
+            # resolved yet - the viewer reports the money as unknown.
+            pip_value=self._ledger_pip_value_for_fill(symbol),
         )
         if persisted_qty > 0.0:
             return persisted_qty, None
