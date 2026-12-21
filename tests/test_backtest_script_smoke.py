@@ -248,6 +248,9 @@ def test_run_native_window_refuses_unapproved_generated_strategy_file(
     # deliberately not approved: no ``.approved.json`` ledger exists
 
     references, ref_dir = _write_ivb_references(tmp_path)
+    # Without its feed the case cannot get past loading data, so only a gate
+    # that runs first can report the missing approval.
+    (references / "mt5-eurusd-h1" / "EURUSD_M1_2026.01.csv").unlink()
     proc = _run_script(
         [
             "scripts/intraday_volatility_breakout_audit/run_native_window.py",

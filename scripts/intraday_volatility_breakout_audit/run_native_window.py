@@ -102,7 +102,7 @@ def run_case(key: str, args) -> tuple[dict, pd.DataFrame]:
     clock = resolve_broker_clock(clock_name)
     # Gate the executed strategy before any audit data is loaded: an
     # unapproved generated ``--strategy-file`` must refuse quickly instead of
-    # after parsing the feed (mutation survivor #15).
+    # after parsing the feed.
     mod = load_strategy_module(str(args.strategy_file))
     params = mod.STRATEGY_META["parameters"].copy()
     ref_dir = args.references / folder

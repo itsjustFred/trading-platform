@@ -6,7 +6,6 @@ from pathlib import Path
 import pandas as pd
 import pytest
 
-from runner.approval_gate import approve_strategy, mark_generated_strategy
 from runner.engines.base import BacktestConfig
 from runner.engines.pynecore_adapter import PyneCoreAdapter
 from tests.builders import make_backtest_config
@@ -173,8 +172,6 @@ def test_pyne_cli_executes_the_approval_bound_bytes(tmp_path, monkeypatch):
     """
     strategy = tmp_path / "pyne_demo.py"
     strategy.write_text("STRATEGY_META = {'name': 'pyne_demo'}\n", encoding="utf-8")
-    mark_generated_strategy(strategy, strategies_root=tmp_path)
-    approve_strategy(strategy, approved_by="alice", strategies_root=tmp_path)
     file_bytes = strategy.read_bytes()
     _write_ohlcv(tmp_path, "SPY")
     monkeypatch.setattr(
