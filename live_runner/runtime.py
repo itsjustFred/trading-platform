@@ -21,7 +21,7 @@ What lives here and why:
   broker outage answering wrongly, so ``release_due_ctrader_blocks`` lets one
   connect attempt through per backoff interval.
 * ``ctrader_account_credential_signatures`` - the last seen cTrader
-  credential signature per account; a change clears the auth block above.
+  credential signature per account; a change releases the auth block above.
 * ``pending_cancel_passes`` - consecutive STOPPED-enforcement passes that
   found an order still ``pending_cancel``; drives the WARNING -> ERROR
   escalation in ``live_runner.kill_switch``.
@@ -177,9 +177,7 @@ class DaemonRuntime:
     def release_due_ctrader_blocks(self) -> list[str]:
         """Unblock accounts whose backoff has elapsed; return their ids.
 
-        The failure count stays, so another refusal waits longer. Only a
-        successful connect or changed credentials reset it. Accounts without a
-        recorded retry time stay blocked.
+        Accounts without a recorded retry time stay blocked.
         """
         now = time.monotonic()
         due = sorted(
@@ -188,10 +186,18 @@ class DaemonRuntime:
             if self.ctrader_auth_retry_at.get(account_id, float("inf")) <= now
         )
         for account_id in due:
-            self.ctrader_auth_blocked_accounts.discard(account_id)
-            self.ctrader_auth_blocked_reasons.pop(account_id, None)
-            self.ctrader_auth_retry_at.pop(account_id, None)
+            self.release_ctrader_block(account_id)
         return due
+
+    def release_ctrader_block(self, account_id: str) -> None:
+        """Allow one more connect attempt for ``account_id``.
+
+        The failure count stays, so another refusal waits longer; only a
+        successful connect resets it (:meth:`clear_ctrader_block`).
+        """
+        self.ctrader_auth_blocked_accounts.discard(account_id)
+        self.ctrader_auth_blocked_reasons.pop(account_id, None)
+        self.ctrader_auth_retry_at.pop(account_id, None)
 
     def update_credential_signature(
         self, account_id: str, signature: str
@@ -199,7 +205,7 @@ class DaemonRuntime:
         """Store the account's credential signature; return the previous one.
 
         ``None`` means first sighting. The caller compares previous and new to
-        decide whether the credentials rotated (which clears the auth block).
+        decide whether the credentials rotated (which releases the auth block).
         """
         previous = self.ctrader_account_credential_signatures.get(account_id)
         self.ctrader_account_credential_signatures[account_id] = signature

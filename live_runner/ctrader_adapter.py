@@ -1358,6 +1358,14 @@ def _is_already_logged_in_error(error_code: str, error_text: str) -> bool:
     )
 
 
+def _is_account_refusal(error_code: str, error_text: str) -> bool:
+    """Whether the broker refuses the trading account rather than the token."""
+    return _normalize_error_code(error_code) in {
+        "TRADING_ACCOUNT_IS_NOT_AUTHORIZED",
+        "ACCOUNT_NOT_AUTHORIZED",
+    } or "account is not authorized" in str(error_text or "").lower()
+
+
 def _is_terminal_auth_error(error_code: str, error_text: str) -> bool:
     code = _normalize_error_code(error_code)
     message = str(error_text or "").lower()
@@ -1630,6 +1638,11 @@ class CTraderLiveAdapter(BaseLiveAdapter, CTraderBrokerCloseScan):
         self._authenticated = False
         self._connect_lock = asyncio.Lock()
         self._refresh_lock = asyncio.Lock()
+        #: Whether "account not authorized" on connect is answered with a token
+        #: refresh. The daemon turns it off while it retries a refused account:
+        #: the pair is shared by all cTrader accounts, and a refusal of the
+        #: account (not of the token) has already survived one refresh.
+        self.refresh_on_account_refusal = True
         # The access token the CURRENT session authenticated with ("" when no
         # session is authenticated). ``ProtoOAAccountsTokenInvalidatedEvent``
         # names accounts, not tokens, so the invalidation handler compares
@@ -2894,7 +2907,10 @@ class CTraderLiveAdapter(BaseLiveAdapter, CTraderBrokerCloseScan):
             return
         if not _is_terminal_auth_error(error_code, error_text):
             raise exc
-        if not await self._rotate_token_pair_and_reauthenticate():
+        may_refresh = self.refresh_on_account_refusal or not _is_account_refusal(
+            error_code, error_text
+        )
+        if not may_refresh or not await self._rotate_token_pair_and_reauthenticate():
             reason = exc.description or error_text or _CTRADER_AUTH_FAILURE_FALLBACK
             self._mark_terminal_auth_failure(reason, error_code=error_code)
             raise CTraderAuthTerminalError(reason, error_code=error_code) from exc
@@ -3787,7 +3803,7 @@ class CTraderLiveAdapter(BaseLiveAdapter, CTraderBrokerCloseScan):
         else:
             logger.warning(
                 "cTrader auth failed for account; "
-                "skipping retries until credentials are updated",
+                "the account is blocked and retried with a backoff",
                 extra={
                     "data": {
                         "account_id": self.ctid_trader_account_id,
