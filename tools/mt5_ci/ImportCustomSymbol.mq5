@@ -194,6 +194,33 @@ void SetProperties(const string symbol, const string &keys[], const string &valu
 }
 
 //+------------------------------------------------------------------+
+//| Give the custom symbol quote and trade sessions covering a full  |
+//| day on every day of the week. A fresh custom symbol has none,    |
+//| and the Strategy Tester then treats every bar as outside session |
+//| hours — zero ticks, including the Sunday-open bars the Dukascopy |
+//| export carries (#747). Trading sessions cannot exceed quote      |
+//| sessions (MQL5 docs, CustomSymbolSetSessionTrade), so both are   |
+//| set to the same 00:00-24:00 window; days without exported bars   |
+//| simply never produce ticks.                                      |
+//+------------------------------------------------------------------+
+bool SetSessions(const string symbol, string &error)
+{
+   // Only the time-of-day part is used; 86400s is the next day's 00:00.
+   const datetime session_from = D'1970.01.01 00:00:00';
+   const datetime session_to   = D'1970.01.02 00:00:00';
+   for(int day = SUNDAY; day <= SATURDAY; day++)
+   {
+      if(!CustomSymbolSetSessionQuote(symbol, (ENUM_DAY_OF_WEEK)day, 0, session_from, session_to)
+         || !CustomSymbolSetSessionTrade(symbol, (ENUM_DAY_OF_WEEK)day, 0, session_from, session_to))
+      {
+         error = StringFormat("session setup failed on day %d (error %d)", day, GetLastError());
+         return false;
+      }
+   }
+   return true;
+}
+
+//+------------------------------------------------------------------+
 void OnStart()
 {
    string keys[];
@@ -254,6 +281,15 @@ void OnStart()
    }
 
    SetProperties(symbol, keys, values);
+
+   string session_error = "";
+   if(!SetSessions(symbol, session_error))
+   {
+      WriteStatus(InpStatusFile, "FAIL " + session_error);
+      TerminalClose(1);
+      return;
+   }
+
    SymbolSelect(symbol, true);
 
    CustomRatesDelete(symbol, 0, LONG_MAX);
