@@ -68,3 +68,32 @@ def test_fetch_differential_slice_quiet_raises_the_root_level() -> None:
     )
     assert completed.stdout.strip().splitlines()[-1] == str(logging.WARNING)
 
+
+def test_viewer_startup_shows_info_lines_of_ordinary_loggers() -> None:
+    """Modules without ``shared.logging`` (``runner.optimizer``) log through the root logger.
+
+    The backend service's stderr and the strategy-conversion task logs read it, so the
+    viewer has to configure it itself; it must not depend on what an import happens to do.
+    """
+    probe = (
+        "import asyncio, logging\n"
+        "import viewer.main as viewer\n"
+        "class Stop(Exception): pass\n"
+        "def stop(): raise Stop\n"
+        "viewer.ensure_log_dir = stop\n"
+        "async def start():\n"
+        "    async with viewer.lifespan(viewer.app): pass\n"
+        "try: asyncio.run(start())\n"
+        "except Stop: pass\n"
+        "logging.getLogger('runner.optimizer').info('visible to the operator')\n"
+    )
+    completed = subprocess.run(
+        [sys.executable, "-c", probe],
+        cwd=REPO_ROOT,
+        env=sandboxed_env(),
+        capture_output=True,
+        text=True,
+        timeout=120,
+        check=True,
+    )
+    assert "INFO  visible to the operator" in completed.stderr
