@@ -1286,6 +1286,86 @@ def test_viewer_ohlcv_loader_maps_mixed_case_columns_to_canonical_names(monkeypa
     core._OHLCV_DF_CACHE.clear()
 
 
+def test_viewer_ohlcv_loader_reads_bid_only_dukascopy_files_like_the_engines(
+    monkeypatch, tmp_path
+):
+    """#752: Dukascopy stores bid_*/ask_* only; the engines read the bid side
+    (``shared/ohlcv_store.py::normalize_ohlcv_frame``), so the viewer must too."""
+    from viewer import core
+
+    monkeypatch.setattr(core, "DATA_DIR", tmp_path)
+    monkeypatch.setattr(viewer.http_helpers, "DATA_DIR", core.DATA_DIR)
+    core._OHLCV_DF_CACHE.clear()
+    _write_store_ohlcv(
+        tmp_path,
+        "dukascopy",
+        "EURUSD",
+        asset_class="forex",
+        frame=pd.DataFrame(
+            {
+                "timestamp": pd.date_range("2024-01-01", periods=2, freq="h", tz="UTC"),
+                "bid_open": [1.0, 1.1],
+                "bid_high": [1.2, 1.3],
+                "bid_low": [0.9, 1.0],
+                "bid_close": [1.1, 1.2],
+                "bid_volume": [2.0, 3.0],
+                "ask_open": [1.01, 1.11],
+                "ask_high": [1.21, 1.31],
+                "ask_low": [0.91, 1.01],
+                "ask_close": [1.11, 1.21],
+                "ask_volume": [4.0, 5.0],
+            }
+        ),
+    )
+
+    loaded = core._load_ohlcv_df("EURUSD", "1h")
+
+    assert loaded is not None
+    assert list(loaded.columns) == core._OHLCV_COLUMNS
+    assert loaded["open"].tolist() == [1.0, 1.1]
+    assert loaded["high"].tolist() == [1.2, 1.3]
+    assert loaded["low"].tolist() == [0.9, 1.0]
+    assert loaded["close"].tolist() == [1.1, 1.2]
+    assert loaded["volume"].tolist() == [2.0, 3.0]
+    core._OHLCV_DF_CACHE.clear()
+
+
+def test_viewer_ohlcv_loader_fills_null_plain_values_from_the_bid_side(monkeypatch, tmp_path):
+    from viewer import core
+
+    monkeypatch.setattr(core, "DATA_DIR", tmp_path)
+    monkeypatch.setattr(viewer.http_helpers, "DATA_DIR", core.DATA_DIR)
+    core._OHLCV_DF_CACHE.clear()
+    _write_store_ohlcv(
+        tmp_path,
+        "dukascopy",
+        "USA500",
+        asset_class="index",
+        frame=pd.DataFrame(
+            {
+                "timestamp": pd.date_range("2024-01-01", periods=2, freq="h", tz="UTC"),
+                "open": [None, 5.0],
+                "high": [None, 6.0],
+                "low": [None, 4.0],
+                "close": [None, 5.5],
+                "volume": [None, 1.0],
+                "bid_open": [1.0, 9.0],
+                "bid_high": [2.0, 9.0],
+                "bid_low": [0.5, 9.0],
+                "bid_close": [1.5, 9.0],
+                "bid_volume": [7.0, 9.0],
+            }
+        ),
+    )
+
+    loaded = core._load_ohlcv_df("USA500", "1h")
+
+    assert loaded is not None
+    assert loaded["close"].tolist() == [1.5, 5.5]
+    assert loaded["volume"].tolist() == [7.0, 1.0]
+    core._OHLCV_DF_CACHE.clear()
+
+
 def test_viewer_ohlcv_loader_rejects_mixed_case_schema_missing_canonical_column(
     monkeypatch, tmp_path
 ):

@@ -730,10 +730,22 @@ def _read_parquet_frame_bounded(path: Path, max_rows: int) -> pd.DataFrame | Non
         canonical_names: dict[str, str] = {}
         for schema_name in schema_names:
             canonical_names.setdefault(schema_name.lower(), schema_name)
-        missing = [column for column in _OHLCV_COLUMNS if column not in canonical_names]
+        missing = [
+            column
+            for column in _OHLCV_COLUMNS
+            if column not in canonical_names and f"bid_{column}" not in canonical_names
+        ]
         if missing:
             raise ValueError(f"OHLCV parquet is missing canonical columns: {missing}")
-        columns = [canonical_names[column] for column in _OHLCV_COLUMNS]
+        # Two-sided Dukascopy files carry bid_*/ask_* instead of (or beside
+        # null) plain OHLCV; the engines read the bid side, so read it too.
+        wanted = [
+            name
+            for column in _OHLCV_COLUMNS
+            for name in (column, f"bid_{column}")
+            if name in canonical_names
+        ]
+        columns = [canonical_names[name] for name in wanted]
         batches = iter(
             parquet_file.iter_batches(
                 columns=columns,
@@ -759,11 +771,18 @@ def _read_parquet_frame_bounded(path: Path, max_rows: int) -> pd.DataFrame | Non
                 frames.append(frame)
         if not frames:
             return pd.DataFrame()
-        if len(frames) == 1:
-            return frames[0]
-        return pd.concat(frames, ignore_index=True, sort=False)
+        merged = frames[0] if len(frames) == 1 else pd.concat(frames, ignore_index=True, sort=False)
+        return _canonical_ohlcv_columns(merged)
     finally:
         parquet_file.close()
+
+
+def _canonical_ohlcv_columns(frame: pd.DataFrame) -> pd.DataFrame:
+    """Canonical OHLCV columns, filled from ``bid_*`` like the engines do."""
+    frame.columns = [str(column).lower() for column in frame.columns]
+    if not any(column.startswith("bid_") for column in frame.columns):
+        return frame
+    return ohlcv_store.normalize_ohlcv_frame(frame)[_OHLCV_COLUMNS]
 
 
 def _load_ohlcv_df(symbol: str, timeframe: str) -> pd.DataFrame | None:
