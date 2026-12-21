@@ -45,6 +45,8 @@ default precisely so it cannot be flipped silently.
 
 from __future__ import annotations
 
+import re
+
 import pytest
 
 from validation.readiness.models import ReadinessConfig
@@ -115,11 +117,10 @@ def test_the_floor_is_the_value_the_backlog_records() -> None:
 def test_the_docstring_states_the_configured_defaults() -> None:
     """The figures in the module docstring have drifted from the config before."""
     cfg = ReadinessConfig()
-    stated = (
-        f"`pct={cfg.stats_sharpe_tolerance_pct:.2f}`, "
-        f"`floor={cfg.stats_sharpe_tolerance_abs:.2f}`"
-    )
-    assert stated in str(__doc__)
+    stated = re.search(r"`pct=([\d.]+)`, `floor=([\d.]+)`", str(__doc__))
+    assert stated is not None, "the module docstring no longer states pct and floor"
+    assert float(stated[1]) == cfg.stats_sharpe_tolerance_pct
+    assert float(stated[2]) == cfg.stats_sharpe_tolerance_abs
 
 
 def test_at_zero_expectation_the_tolerance_is_a_flat_absolute_floor() -> None:
