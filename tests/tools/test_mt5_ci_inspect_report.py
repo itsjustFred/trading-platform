@@ -20,6 +20,9 @@ FIXTURES = REPO_ROOT / "tests" / "fixtures" / "validation" / "mt5_html"
 #: A real CI parity report (MT5 build 6361, UTF-16LE): IntradayVolatilityBreakout
 #: on EURUSD_CI, H1, 5 trades, 16 applied inputs.
 CI_REPORT = FIXTURES / "ci_report_build6361_utf16.htm"
+#: German-layout report: 5 entry orders (all `in`) followed by 10 deal fills
+#: (`in`/`out`) in the Trades table.
+SAMPLE_REPORT = FIXTURES / "sample_report.html"
 
 
 def _summary() -> dict:
@@ -35,6 +38,28 @@ def test_summarise_real_ci_report() -> None:
     assert summary["inputs"]["ATR_Period"] == "5"
     assert summary["inputs"]["Confirmation_Timeframe"] == "15"
     assert summary["inputs"]["Use_Candle_Close"] == "true"
+
+
+def test_sample_report_german_reads_deals_not_orders() -> None:
+    """The German-labelled Orders header (Zeit/Richtung/Preis + S / L) must
+    not be mistaken for the deals table; the Trades table carries 10
+    in/out deal fills with profits."""
+    summary = inspect_report.summarise(SAMPLE_REPORT)
+    assert summary["deal_rows"] == 10
+    assert [deal["direction"] for deal in summary["deals"]] == ["in", "out"] * 5
+    outs = [deal for deal in summary["deals"] if deal["direction"] == "out"]
+    assert all(deal["profit"] is not None for deal in outs)
+    assert summary["deals"][0] == {
+        "time": "2024.01.03 08:00:00",
+        "symbol": "EURUSD",
+        "type": "buy",
+        "direction": "in",
+        "volume": 0.1,
+        "price": 1.085,
+        "order": "1001",
+        "profit": None,
+        "comment": "Entry Long",
+    }
 
 
 def test_check_passes_for_matching_expectations() -> None:

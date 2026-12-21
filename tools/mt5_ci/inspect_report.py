@@ -53,7 +53,7 @@ LABELS: dict[str, tuple[str, ...]] = {
 
 # Column labels of the deals table, German and English.
 DEAL_COLUMNS: dict[str, tuple[str, ...]] = {
-    "time": ("Time", "Zeit"),
+    "time": ("Time", "Zeit", "Open Time"),
     "deal": ("Deal",),
     "symbol": ("Symbol",),
     "type": ("Type", "Typ"),
@@ -192,8 +192,11 @@ def _find_deals_table(tables: list[list[list[str]]]) -> tuple[list[str], list[li
 
     MT5 writes the whole report into one table, so the header is a row in the
     middle rather than the first row of a table. The header is identified by
-    its column labels (Time + Direction + Price); the Orders table above it has
-    "Open Time" and no Direction column, so it cannot match.
+    its column labels (Time + Direction + Price) plus the absence of an
+    `S / L` column: the Orders table above it carries `Auftrag`/`Order` and
+    `S / L`/`T / P`, and a German-labelled Orders header has `Zeit`/`Richtung`/
+    `Preis` too, so Time + Direction + Price alone cannot tell the two apart.
+    Rows with `S / L` are orders, not deals.
     """
     for table in tables:
         for index, row in enumerate(table):
@@ -201,7 +204,8 @@ def _find_deals_table(tables: list[list[list[str]]]) -> tuple[list[str], list[li
             has_time = any(n in _label_set(DEAL_COLUMNS["time"]) for n in normalised)
             has_direction = any(n in _label_set(DEAL_COLUMNS["direction"]) for n in normalised)
             has_price = any(n in _label_set(DEAL_COLUMNS["price"]) for n in normalised)
-            if has_time and has_direction and has_price:
+            has_sltp = any(n in {"s / l", "s/l"} for n in normalised)
+            if has_time and has_direction and has_price and not has_sltp:
                 return row, table[index + 1 :]
     return None
 
