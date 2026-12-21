@@ -11,7 +11,7 @@ import { Field, FormSection, Input, Select } from "../../ui";
 const FEE_OPTIONS: Array<{ value: FeesMode; label: string; help: string }> = [
   {
     value: "zero",
-    label: "No fees (`fees: \"zero\"`)",
+    label: "No fees",
     help: "Declares zero trading costs for gross, cost-free runs.",
   },
   {

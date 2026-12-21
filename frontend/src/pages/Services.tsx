@@ -16,6 +16,7 @@ import { ServiceCreateDialog } from "../features/services/ServiceCreateDialog";
 import { ServiceLogsDialog } from "../features/services/ServiceLogsDialog";
 import { StatCard } from "../components/StatCard";
 import { useToast } from "../components/toastContext";
+import { countNoun } from "../lib/countNoun";
 import { describeError } from "../lib/errorMessage";
 import { formatRelativeTime } from "../lib/taskView";
 import {
@@ -235,11 +236,16 @@ export function ServicesPage() {
                     <span className="text-xs text-muted-foreground">
                       Dashboard generated {formatRelativeTime(liveDashboardData.generated_at)}
                       {" · "}
-                      {liveDashboardData.capital.active_account_count} active
-                      account{liveDashboardData.capital.active_account_count === 1 ? "" : "s"}
+                      {countNoun(
+                        liveDashboardData.capital.active_account_count,
+                        "active account",
+                      )}
                       {" · "}
-                      {liveDashboardData.capital.active_strategy_count} active
-                      strategy{liveDashboardData.capital.active_strategy_count === 1 ? "" : "s"}
+                      {countNoun(
+                        liveDashboardData.capital.active_strategy_count,
+                        "active strategy",
+                        "active strategies",
+                      )}
                     </span>
                   </div>
                   <KeyValueList
