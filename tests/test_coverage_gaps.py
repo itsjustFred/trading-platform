@@ -2272,3 +2272,236 @@ def test_the_report_path_must_stay_inside_the_data_directory(tmp_path):
     for escaping in ("../outside.json", "/etc/passwd", "nested/../../outside.json"):
         with pytest.raises(ValueError, match="inside the data directory"):
             _report_path(escaping, root)
+
+
+# ── 24x5 CFD holiday closures (#751) ─────────────────────────────────────────
+#
+# The internal-gap gate used to excuse holes only on the US equity calendar,
+# so every multi-year intraday run over a 24x5 CFD venue failed on ordinary
+# market closures: EURUSD 1h over New Year 2024, NAS100 4h over Christmas
+# 2020, USTEC 15m over Good Friday 2018. A gap on those venues is now excused
+# only when the open time it spans — the FX-week grid minus the modeled
+# Christmas (Dec 24-26), New Year (Dec 31-Jan 2) and Easter (Good Friday /
+# Easter Monday) closures — leaves at most a small unexplained remainder. A
+# real hole that merely touches a holiday still fails, because it leaves a
+# trading day of unexplained open time behind.
+
+
+def _cfd_report(tmp_path, source, symbol, timeframe, stamps, asset_class):
+    root = tmp_path / "data"
+    _write_series(root, source, symbol, timeframe, stamps, asset_class=asset_class)
+    return analyze_ohlcv_coverage(
+        root,
+        DataRequirement(
+            symbol=symbol,
+            timeframe=timeframe,
+            start=str(stamps[0])[:10],
+            end=str(stamps[-1])[:10],
+        ),
+    )
+
+
+def test_fx_new_year_closure_gap_warns_rather_than_fails(tmp_path):
+    """The reported case: EURUSD 1h, 2023-12-29 21:00 -> 2024-01-01 22:00.
+
+    The hole is the weekend plus New Year's Day — about 3.04 days, just over
+    the fail threshold — and must stay a warning, not a coverage failure.
+    """
+    stamps = [
+        "2023-12-29T19:00:00Z",
+        "2023-12-29T20:00:00Z",
+        "2023-12-29T21:00:00Z",
+        "2024-01-01T22:00:00Z",
+        "2024-01-01T23:00:00Z",
+        "2024-01-02T00:00:00Z",
+    ]
+    report = _cfd_report(
+        tmp_path, "dukascopy", "EURUSD", "1h", stamps, "forex"
+    )
+
+    assert report["gaps"] and report["gaps"][0]["gap_days"] > 3.0
+    assert report["status"] != "failed", (
+        f"a New Year closure must not fail coverage: {report}"
+    )
+    assert report["failed_downloads"] == []
+
+
+def test_index_christmas_closure_gap_warns_rather_than_fails(tmp_path):
+    """The reported case: NAS100 4h, 2020-12-24 16:00 -> 2020-12-27 20:00."""
+    stamps = [
+        "2020-12-24T12:00:00Z",
+        "2020-12-24T16:00:00Z",
+        "2020-12-27T20:00:00Z",
+        "2020-12-28T00:00:00Z",
+    ]
+    report = _cfd_report(
+        tmp_path, "dukascopy", "NAS100", "4h", stamps, "indices"
+    )
+
+    assert report["gaps"] and report["gaps"][0]["gap_days"] > 3.0
+    assert report["status"] != "failed", (
+        f"a Christmas closure must not fail coverage: {report}"
+    )
+    assert report["failed_downloads"] == []
+
+
+def test_ustec_easter_closure_gap_warns_rather_than_fails(tmp_path):
+    """The reported case: USTEC 15m, 2018-03-29 19:45 -> 2018-04-02 06:00.
+
+    Good Friday 2018-03-30 plus the weekend; Easter Monday is also a modeled
+    closure for the index CFD class.
+    """
+    stamps = [
+        "2018-03-29T19:30:00Z",
+        "2018-03-29T19:45:00Z",
+        "2018-04-02T06:00:00Z",
+        "2018-04-02T06:15:00Z",
+    ]
+    report = _cfd_report(
+        tmp_path, "dukascopy", "USTEC", "15m", stamps, "indices"
+    )
+
+    assert report["gaps"] and report["gaps"][0]["gap_days"] > 3.0
+    assert report["status"] != "failed", (
+        f"a Good Friday closure must not fail coverage: {report}"
+    )
+    assert report["failed_downloads"] == []
+
+
+def test_metals_easter_closure_gap_warns_rather_than_fails(tmp_path):
+    """XAUUSD 15m over the same 2018 Easter weekend."""
+    stamps = [
+        "2018-03-29T19:30:00Z",
+        "2018-03-29T19:45:00Z",
+        "2018-04-02T06:00:00Z",
+        "2018-04-02T06:15:00Z",
+    ]
+    report = _cfd_report(
+        tmp_path, "dukascopy", "XAUUSD", "15m", stamps, "metals"
+    )
+
+    assert report["gaps"] and report["gaps"][0]["gap_days"] > 3.0
+    assert report["status"] != "failed", (
+        f"a metals Easter closure must not fail coverage: {report}"
+    )
+    assert report["failed_downloads"] == []
+
+
+def test_a_real_hole_next_to_a_holiday_still_fails(tmp_path):
+    """The hole starts on the same New Year weekend but runs through
+    2024-01-03, a full trading day the venue was open. Only the closure
+    time itself may be subtracted — the extra trading day must fail."""
+    stamps = [
+        "2023-12-29T19:00:00Z",
+        "2023-12-29T20:00:00Z",
+        "2023-12-29T21:00:00Z",
+        "2024-01-03T22:00:00Z",
+        "2024-01-03T23:00:00Z",
+        "2024-01-04T00:00:00Z",
+    ]
+    report = _cfd_report(
+        tmp_path, "dukascopy", "EURUSD", "1h", stamps, "forex"
+    )
+
+    assert report["status"] == "failed", (
+        f"a hole containing a live trading day must fail even beside a "
+        f"holiday: {report}"
+    )
+    assert report["failed_downloads"]
+
+
+def test_a_hole_wider_than_the_closure_still_fails(tmp_path):
+    """Same New Year shape, but the series stays dead through 2024-01-05 —
+    two extra trading days beyond every modeled closure."""
+    stamps = [
+        "2023-12-29T19:00:00Z",
+        "2023-12-29T20:00:00Z",
+        "2023-12-29T21:00:00Z",
+        "2024-01-05T22:00:00Z",
+        "2024-01-05T23:00:00Z",
+        "2024-01-06T00:00:00Z",
+    ]
+    report = _cfd_report(
+        tmp_path, "dukascopy", "EURUSD", "1h", stamps, "forex"
+    )
+
+    assert report["status"] == "failed", report
+    assert report["failed_downloads"]
+
+
+def test_daily_fx_new_year_gap_warns_rather_than_fails(tmp_path):
+    """Daily bars label by trading date: Fri 2023-12-29 -> Tue 2024-01-02
+    misses only the weekend and New Year's Day."""
+    stamps = [
+        "2023-12-28T00:00:00Z",
+        "2023-12-29T00:00:00Z",
+        "2024-01-02T00:00:00Z",
+        "2024-01-03T00:00:00Z",
+    ]
+    report = _cfd_report(
+        tmp_path, "dukascopy", "EURUSD", "1d", stamps, "forex"
+    )
+
+    assert report["gaps"] and report["gaps"][0]["gap_days"] > 3.0
+    assert report["status"] != "failed", (
+        f"a daily New Year closure must not fail coverage: {report}"
+    )
+    assert report["failed_downloads"] == []
+
+
+def test_daily_hole_with_a_live_trading_day_still_fails(tmp_path):
+    """The same daily series dead through 2024-01-04 misses Jan 2 and Jan 3,
+    both live trading days — the closure excuse must not reach them."""
+    stamps = [
+        "2023-12-28T00:00:00Z",
+        "2023-12-29T00:00:00Z",
+        "2024-01-04T00:00:00Z",
+        "2024-01-05T00:00:00Z",
+    ]
+    report = _cfd_report(
+        tmp_path, "dukascopy", "EURUSD", "1d", stamps, "forex"
+    )
+
+    assert report["status"] == "failed", report
+    assert report["failed_downloads"]
+
+
+def test_crypto_and_energy_get_no_holiday_excuse(tmp_path):
+    """Crypto is continuous and energy/volatility CFDs follow broker-specific
+    schedules: neither is in the 24x5 closure model, so the identical New
+    Year hole must still fail for them."""
+    stamps = [
+        "2023-12-29T19:00:00Z",
+        "2023-12-29T20:00:00Z",
+        "2023-12-29T21:00:00Z",
+        "2024-01-01T22:00:00Z",
+        "2024-01-01T23:00:00Z",
+        "2024-01-02T00:00:00Z",
+    ]
+    for symbol, asset_class in (("BTCUSD", "crypto"), ("BRENT", "energy")):
+        report = _cfd_report(
+            tmp_path, "test", symbol, "1h", stamps, asset_class
+        )
+        assert report["status"] == "failed", (
+            f"{symbol} ({asset_class}) has no modeled holiday closure; a "
+            f"3-day hole must fail: {report}"
+        )
+        assert report["failed_downloads"]
+
+
+def test_a_24x5_gap_without_exact_instants_is_never_excused(tmp_path):
+    """Fails closed like the US path: a gap report with no ``start_ts`` /
+    ``end_ts`` cannot be measured against the closure grid, so it is a data
+    hole, not market behaviour."""
+    from data_tools.auto_download import _gap_is_market_closure
+
+    empty = tmp_path / "no_dataset"
+    gap = {
+        "start": "2023-12-29",
+        "end": "2024-01-01",
+        "gap_seconds": 262_800.0,
+        "gap_days": 3.04,
+    }
+    assert not _gap_is_market_closure(
+        gap, timeframe="1h", symbol="EURUSD", data_dir=empty
+    )

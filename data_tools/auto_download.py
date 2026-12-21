@@ -55,7 +55,8 @@ _US_STOCK_SYMBOL_PATTERN = re.compile(r"^[A-Z][A-Z.\-]{0,9}$")
 #     1mo       90 days   (3 x the 30-day bar spacing)
 #
 # A separate calendar-derived allowance covers scheduled closures; see
-# `_gap_is_market_closure` for why it only speaks for US equity venues. This
+# `_gap_is_market_closure` for which venues it speaks for (US equity sessions
+# plus the modeled 24x5 CFD holiday closures). This
 # comment previously stated a flat 3 days for every timeframe, which was wrong for
 # 1w and 1mo by a factor of seven and thirty - anyone reasoning about the gate from
 # the comment rather than from `scaled_gap_threshold_days` would have modelled it
@@ -823,6 +824,48 @@ def _uses_us_equity_calendar(
     return _US_STOCK_SYMBOL_PATTERN.fullmatch(normalized) is not None
 
 
+#: Widest stretch of *unexplained* open time a 24x5 CFD closure gap may
+#: contain and still be excused, in minutes. Measured against real Dukascopy
+#: data (2016-2025, all FX/metals/index symbols and timeframes): genuine
+#: Christmas/New-Year/Easter closures leave at most ~9.5h of open time inside
+#: the hole — boundary days where the venue thinly traded before fully
+#: closing — while holes caused by unmodelled local holidays (DAX Whitsun,
+#: FTSE bank holidays, ...) leave 25h or more. 12h sits between the two
+#: populations; anything wider is a data hole, not a closure.
+_CFD_24X5_MAX_UNEXPLAINED_OPEN_MINUTES = 12.0 * 60.0
+
+#: Stateless calendar; one instance answers every gap.
+_CFD_24X5_HOLIDAY_CALENDAR = venue_calendar.FxHolidayCalendar()
+
+
+def _uses_24x5_cfd_calendar(
+    symbol: str,
+    timeframe: str = "",
+    data_dir: str | Path = "",
+) -> bool:
+    """Whether the segment's venue is a 24x5 CFD covered by the modeled
+    holiday closures (``shared.venue_calendar.fx_week_closure_dates``).
+
+    Metadata wins: every contributing dataset's ``asset_class`` must sit in
+    ``CFD_24X5_ASSET_CLASSES`` (forex/metals/index — crypto, energy,
+    volatility and futures are deliberately excluded). With no metadata the
+    Dukascopy ``SYMBOL_CONFIG`` class answers for Dukascopy-served symbols;
+    anything else fails closed.
+
+    US-equity venues are checked first by the caller: ``indices`` sits in both
+    class sets, and only the source decides which calendar speaks — a US
+    index underlying on an equity source keeps the NYSE model, a broker index
+    CFD gets the 24x5 closures.
+    """
+    asset_classes, _sources = _segment_venue_metadata(symbol, timeframe, data_dir)
+    if asset_classes:
+        return asset_classes.issubset(venue_calendar.CFD_24X5_ASSET_CLASSES)
+    return (
+        venue_calendar.dukascopy_asset_class(str(symbol or "").strip().upper())
+        in venue_calendar.CFD_24X5_ASSET_CLASSES
+    )
+
+
 def _resolve_segment_venue_calendar(
     symbol: str,
     timeframe: str,
@@ -1354,40 +1397,51 @@ def _gap_is_market_closure(
     symbol: str = "",
     data_dir: str | Path = "",
 ) -> bool:
-    """Whether the exchange calendar accounts for this hole.
+    """Whether a known market closure accounts for this hole.
 
-    Three questions, in this order. **First: is this venue one the calendar
-    models at all?** :func:`market_calendar` says so itself — "Non-US venues are
-    not modelled ... nothing here should be used to judge those" — and the shape
-    test it offers is not venue-agnostic. A Monday-holiday week in US equities
-    has no US session between Friday and Tuesday, so a Dukascopy FX series that
-    simply died for those four days matched the shape exactly and was excused,
-    while `_uses_us_equity_calendar` already knew the symbol was not a US venue.
-    A silent four-day hole in FX is worse than a spurious failure, so a venue the
-    calendar does not model gets no excuse at all.
+    Two venue models answer, in this order. US-equity venues go through
+    :func:`_gap_is_us_equity_closure` — the NYSE session shape plus the
+    calendar-derived width allowance. 24x5 CFD venues (forex/metals/index
+    asset classes, e.g. Dukascopy) go through :func:`_gap_is_24x5_closure`,
+    which subtracts the modeled Christmas/New-Year/Easter closures and
+    tolerates only a bounded stretch of still-open time (#751). ``indices``
+    sits in both class sets, so the US-equity check runs first: a US index
+    underlying on an equity source keeps the NYSE model, a broker index CFD
+    gets the 24x5 closures.
 
-    That is deliberately fail-closed, and it has a known cost: a *genuine* 24/5
-    venue closure (FX reopens Sunday ~22:00 UTC, so the resuming bar's date is a
-    Sunday and the shape test refuses it) now hard-fails rather than being
-    excused. Closing that properly needs a real per-venue calendar, and guessing
-    a width for a market we do not model is the failure this whole check exists
-    to prevent. Recorded rather than papered over.
+    A venue neither model covers gets no excuse at all — that is the whole
+    point of the first question. The alternative is certifying a data hole
+    as market behaviour: a Monday-holiday week in US equities has no US
+    session between Friday and Tuesday, so a series that simply died for
+    those four days matched the shape exactly, while
+    `_uses_us_equity_calendar` already knew the symbol was not a US venue.
+    A silent four-day hole is worse than a spurious failure.
 
-    The remaining two questions are the original ones. The shape comes from
-    :func:`market_calendar.closure_explains_hole` -- did the hole span any
-    scheduled session? Then the width is checked against
-    :func:`closure_hole_allowance_seconds`.
-
-    Fails closed on anything it cannot read: a gap whose endpoints or exact width
-    are missing or unparseable is treated as a data hole, never as market
-    behaviour. An unparseable date is a bug in the gap report, and excusing it
-    would hide it -- as would guessing a width from the rounded ``gap_days``,
-    which cannot resolve a one-minute bar.
+    Fails closed on anything it cannot read: a gap whose endpoints or exact
+    width are missing or unparseable is treated as a data hole, never as
+    market behaviour.
     """
-    if not _uses_us_equity_calendar(symbol, timeframe or "", data_dir):
-        # A venue the calendar does not model. Refusing here is the whole point:
-        # the alternative is certifying a data hole as market behaviour.
-        return False
+    if _uses_us_equity_calendar(symbol, timeframe or "", data_dir):
+        return _gap_is_us_equity_closure(gap, timeframe=timeframe)
+    if _uses_24x5_cfd_calendar(symbol, timeframe or "", data_dir):
+        return _gap_is_24x5_closure(gap, timeframe=timeframe)
+    return False
+
+
+def _gap_is_us_equity_closure(
+    gap: dict[str, object],
+    *,
+    timeframe: str | None,
+) -> bool:
+    """Whether the NYSE calendar accounts for this hole (US equity venues).
+
+    The shape comes from :func:`market_calendar.closure_explains_hole` — did
+    the hole span any scheduled session? Then the width is checked against
+    :func:`closure_hole_allowance_seconds`. Fails closed on anything it
+    cannot read: an unparseable date is a bug in the gap report, and excusing
+    it would hide it — as would guessing a width from the rounded
+    ``gap_days``, which cannot resolve a one-minute bar.
+    """
     raw_start = str(gap.get("start") or "").strip()
     raw_end = str(gap.get("end") or "").strip()
     if not raw_start or not raw_end or "gap_seconds" not in gap:
@@ -1406,6 +1460,72 @@ def _gap_is_market_closure(
     return gap_seconds <= closure_hole_allowance_seconds(
         timeframe, start=start_date, end=end_date
     )
+
+
+def _gap_is_24x5_closure(
+    gap: dict[str, object],
+    *,
+    timeframe: str | None,
+) -> bool:
+    """Whether modeled 24x5 CFD holiday closures account for this hole (#751).
+
+    The venue is a 24/5 market (FX week, Sunday 17:00 -> Friday 17:00 New
+    York) that also closes for Christmas (Dec 24-26), New Year (Dec 31-Jan 2)
+    and the Easter weekend (Good Friday/Easter Monday, computed). The
+    question asked is not "does the hole touch a holiday" but "how much
+    *open* time does it still contain": the hole is excused only when the
+    modeled calendar sees at most
+    ``_CFD_24X5_MAX_UNEXPLAINED_OPEN_MINUTES`` of trading time inside it.
+    That is what keeps a real hole that merely touches a holiday failing —
+    subtracting the closure leaves the rest of the hole standing.
+
+    Intraday series measure the open minutes directly between the two bar
+    instants. Daily and longer bars are labelled by trading date, so they
+    instead ask whether the calendar expects *any* daily bar on a date
+    strictly inside the hole: each expected-but-absent date is a real
+    missing bar, and one is enough to fail.
+    """
+    if timeframe_nominal_days(timeframe) >= 1.0:
+        return _daily_gap_is_24x5_closure(gap)
+    raw_start_ts = gap.get("start_ts")
+    raw_end_ts = gap.get("end_ts")
+    if not raw_start_ts or not raw_end_ts:
+        return False
+    try:
+        start_ts = pd.Timestamp(str(raw_start_ts))
+        end_ts = pd.Timestamp(str(raw_end_ts))
+    except (TypeError, ValueError):
+        return False
+    if start_ts.tzinfo is None or end_ts.tzinfo is None:
+        return False
+    unexplained_minutes = _CFD_24X5_HOLIDAY_CALENDAR.trading_minutes_between(
+        start_ts, end_ts
+    )
+    return unexplained_minutes <= _CFD_24X5_MAX_UNEXPLAINED_OPEN_MINUTES
+
+
+def _daily_gap_is_24x5_closure(gap: dict[str, object]) -> bool:
+    """Date-labelled counterpart of :func:`_gap_is_24x5_closure`.
+
+    Daily bars carry a trading-date label, not an instant, so open minutes
+    cannot be measured the intraday way (a midnight-UTC stamp would count
+    the previous evening's session as hole). Instead the modeled calendar's
+    own ``daily_bar_dates`` decides which interior dates should have a bar;
+    the hole is a pure closure only when that set is empty.
+    """
+    raw_start = str(gap.get("start") or "").strip()
+    raw_end = str(gap.get("end") or "").strip()
+    if not raw_start or not raw_end:
+        return False
+    try:
+        start_date = date.fromisoformat(raw_start)
+        end_date = date.fromisoformat(raw_end)
+    except ValueError:
+        return False
+    expected_dates = _CFD_24X5_HOLIDAY_CALENDAR.daily_bar_dates(
+        pd.Timestamp(start_date, tz="UTC"), pd.Timestamp(end_date, tz="UTC")
+    )
+    return not any(start_date < day < end_date for day in expected_dates)
 
 
 def _gaps_overlapping_window(
@@ -1486,14 +1606,16 @@ def analyze_ohlcv_coverage(data_root: Path, requirement: DataRequirement) -> dic
     # original 4.0-day floor.
     #
     # The calendar only speaks for venues it models, so `_gap_is_market_closure`
-    # returns False for anything else. Known cost, accepted deliberately: a
-    # genuine multi-day closure on a 24/5 venue (FX, metals, crypto) now hard-fails
-    # rather than being excused, because a 24/5 venue reopens Sunday ~22:00 UTC and
-    # the resuming bar's date is a Sunday, which the US shape test refuses. Closing
-    # that properly needs a real per-venue calendar; guessing closure dates for a
-    # market we do not model is the exact failure this check prevents. Ordinary
-    # weekends on those venues are unaffected -- they pass on the threshold above,
-    # not on the calendar.
+    # returns False for anything else: US equity sessions via the NYSE model,
+    # and 24x5 CFD venues (forex/metals/index) via the modeled Christmas /
+    # New-Year / Easter closures in `shared.venue_calendar.fx_week_closure_dates`.
+    # Crypto, energy, volatility and futures get no holiday excuse at all.
+    # Known cost, accepted deliberately: closures OUTSIDE the modeled set —
+    # local bank holidays on index CFDs, one-off venue closures — still
+    # hard-fail rather than being excused, because guessing closure dates for
+    # a market we do not model is the exact failure this check prevents.
+    # Ordinary weekends on 24x5 venues are unaffected -- they pass on the
+    # threshold above, not on the calendar.
     fail_threshold = scaled_gap_threshold_days(
         requirement.timeframe,
         INTERNAL_GAP_FAIL_DAYS,

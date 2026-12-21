@@ -26,11 +26,13 @@ import logging
 import math
 import re
 from dataclasses import dataclass
+from functools import lru_cache
 from pathlib import Path
 from typing import Any, Iterable, Mapping, Sequence
 from zoneinfo import ZoneInfo
 
 import pandas as pd
+from pandas.tseries.holiday import GoodFriday
 
 from shared import market_calendar
 
@@ -353,6 +355,127 @@ class FxWeekCalendar(VenueCalendar):
                 if ts < boundary_utc:
                     return boundary_local.date()
         return None
+
+
+@lru_cache(maxsize=8)
+def fx_week_closure_dates(first: dt.date, last: dt.date) -> frozenset[dt.date]:
+    """Holiday closure dates for 24x5 CFD venues (FX/metals/index CFDs).
+
+    The modeled set is deliberately small and uniform across the class:
+    Christmas (Dec 24-26), New Year (Dec 31-Jan 2), and the Easter weekend —
+    Good Friday and Easter Monday, computed from ``pandas``' ``GoodFriday``
+    rule (the same dependency ``shared.market_calendar`` uses) so no holiday
+    table is maintained by hand. Only weekdays are returned: a closure date
+    that lands on Saturday or Sunday is already inside the ordinary weekend
+    and needs no subtraction.
+
+    This is a *class-level* model, not a per-venue one: individual CFD feeds
+    thinly trade some of these days (Dukascopy FX prints Good Friday and
+    Easter Monday bars, for example), so callers must treat a modeled closure
+    as "plausibly closed", never as proof the venue printed nothing. The
+    coverage gate's gap excuse pairs this with an unexplained-open-time
+    budget for exactly that reason.
+    """
+    if last < first:
+        return frozenset()
+    found: set[dt.date] = set()
+    for year in range(first.year - 1, last.year + 2):
+        for month, day in (
+            (12, 24), (12, 25), (12, 26),
+            (12, 31), (1, 1), (1, 2),
+        ):
+            try:
+                candidate = dt.date(year, month, day)
+            except ValueError:  # pragma: no cover - fixed dates always valid
+                continue
+            if first <= candidate <= last and candidate.weekday() < 5:
+                found.add(candidate)
+        # Naive bounds by necessity: `Holiday.dates` is a naive-datetime API,
+        # the same constraint `shared.market_calendar.holidays` documents.
+        for moment in GoodFriday.dates(
+            dt.datetime(year, 1, 1),  # noqa: DTZ001
+            dt.datetime(year, 12, 31),  # noqa: DTZ001
+        ):
+            good_friday = moment.date()
+            for candidate in (
+                good_friday,
+                good_friday + dt.timedelta(days=3),  # Easter Monday
+            ):
+                if first <= candidate <= last and candidate.weekday() < 5:
+                    found.add(candidate)
+    return frozenset(found)
+
+
+class FxHolidayCalendar(FxWeekCalendar):
+    """``FxWeekCalendar`` minus the modeled 24x5 CFD holiday closures.
+
+    Every closure date removes the daily-bar window it labels —
+    ``[D-1 17:00, D 17:00)`` America/New_York, the same grid
+    ``FxWeekCalendar.daily_bar_dates`` uses — so a Christmas or New Year week
+    reads as a run of missing daily bars rather than a partial-day hole.
+
+    This calendar exists for the coverage gate's gap excuse
+    (``data_tools.auto_download``). ``resolve_venue_calendar`` deliberately
+    keeps returning the plain ``FxWeekCalendar``: a live FX feed thinly
+    trading a modeled closure is still trading, and session/staleness checks
+    must not call it closed.
+    """
+
+    def __init__(self) -> None:
+        super().__init__()
+        self.name = "fx-24x5-holidays"
+
+    def _closure_intervals(
+        self, start: pd.Timestamp, end: pd.Timestamp
+    ) -> list[TradingInterval]:
+        first = start.tz_convert(self.zone).date() - dt.timedelta(days=2)
+        last = end.tz_convert(self.zone).date() + dt.timedelta(days=2)
+        intervals: list[TradingInterval] = []
+        for day in sorted(fx_week_closure_dates(first, last)):
+            open_local = dt.datetime.combine(
+                day - dt.timedelta(days=1), dt.time(17, 0), tzinfo=self.zone
+            )
+            close_local = dt.datetime.combine(day, dt.time(17, 0), tzinfo=self.zone)
+            intervals.append(
+                TradingInterval(
+                    pd.Timestamp(open_local.astimezone(UTC)),
+                    pd.Timestamp(close_local.astimezone(UTC)),
+                )
+            )
+        return intervals
+
+    def trading_intervals(
+        self, start: pd.Timestamp, end: pd.Timestamp
+    ) -> list[TradingInterval]:
+        base = super().trading_intervals(start, end)
+        cuts = self._closure_intervals(start, end)
+        if not cuts:
+            return base
+        pieces: list[TradingInterval] = []
+        for iv in base:
+            spans = [(iv.open, iv.close)]
+            for cut in cuts:
+                nxt: list[tuple[pd.Timestamp, pd.Timestamp]] = []
+                for lo, hi in spans:
+                    if cut.close <= lo or cut.open >= hi:
+                        nxt.append((lo, hi))
+                        continue
+                    if lo < cut.open:
+                        nxt.append((lo, cut.open))
+                    if hi > cut.close:
+                        nxt.append((cut.close, hi))
+                spans = nxt
+            pieces.extend(
+                TradingInterval(lo, hi) for lo, hi in spans if hi > lo
+            )
+        pieces.sort(key=lambda iv: iv.open)
+        return pieces
+
+    def daily_bar_dates(self, start: pd.Timestamp, end: pd.Timestamp) -> set[dt.date]:
+        dates = super().daily_bar_dates(start, end)
+        first = _as_utc(start).date() - dt.timedelta(days=2)
+        last = _as_utc(end).date() + dt.timedelta(days=2)
+        return dates - fx_week_closure_dates(first, last)
 
 
 class NyseCalendar(VenueCalendar):
@@ -927,6 +1050,16 @@ BROKER_CFD_ASSET_CLASSES = frozenset(
     | {"energy", "volatility", "commodity", "commodities"}
 )
 
+#: Asset classes whose venues follow the 24/5 FX week AND observe the modeled
+#: holiday closures in :func:`fx_week_closure_dates` (Christmas Dec 24-26,
+#: New Year Dec 31-Jan 2, Good Friday/Easter Monday). Crypto is continuous
+#: and energy/volatility/futures follow broker-specific schedules, so none of
+#: them belong here — the coverage gate's closure excuse is scoped to exactly
+#: this set.
+CFD_24X5_ASSET_CLASSES = (
+    FOREX_ASSET_CLASSES | METALS_ASSET_CLASSES | INDEX_ASSET_CLASSES
+)
+
 #: ISO-4217-style currency codes for strict FX pair shapes.  Mirrors the
 #: cTrader fallback table in ``live_runner/ctrader_adapter.py``; a six-letter
 #: symbol is FX only when BOTH halves are currency codes, so ``NVIDIA`` or
@@ -984,6 +1117,11 @@ def _config_asset_class(symbol: str) -> str:
     if not isinstance(entry, Mapping):
         return ""
     return str(entry.get("asset_class") or "").strip().lower()
+
+
+def dukascopy_asset_class(symbol: str) -> str:
+    """Public wrapper for the Dukascopy SYMBOL_CONFIG asset class."""
+    return _config_asset_class(symbol)
 
 
 def _is_crypto_symbol(symbol: str) -> bool:

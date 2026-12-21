@@ -3,6 +3,7 @@
 from __future__ import annotations
 
 import json
+from datetime import date
 from pathlib import Path
 
 import pandas as pd
@@ -1100,3 +1101,61 @@ def test_fx_daily_dates_exclude_the_still_open_bar():
         pd.Timestamp("2024-01-08T00:00:00Z"), pd.Timestamp("2024-01-15T23:00:00Z")
     )
     assert pd.Timestamp("2024-01-15").date() in dates_closed
+
+
+# ── 24x5 CFD holiday closures (#751) ─────────────────────────────────────────
+
+
+def test_fx_week_closure_dates_cover_christmas_new_year_and_easter():
+    dates = venue_calendar.fx_week_closure_dates(
+        date(2023, 12, 1), date(2024, 1, 31)
+    )
+    # Christmas week 2023 and New Year 2024, weekdays only.
+    assert date(2023, 12, 25) in dates
+    assert date(2023, 12, 26) in dates
+    assert date(2024, 1, 1) in dates
+    # 2023-12-24 is a Sunday and 2024-01-02 a Tuesday: the Sunday needs no
+    # subtraction (already inside the weekend), Tuesday is a modeled closure.
+    assert date(2023, 12, 24) not in dates
+    assert date(2024, 1, 2) in dates
+    # Ordinary days are never closures.
+    assert date(2023, 12, 27) not in dates
+    assert date(2024, 1, 3) not in dates
+
+
+def test_fx_week_closure_dates_compute_easter_without_a_table():
+    # Good Friday 2024-03-29 and Easter Monday 2024-04-01, computed from the
+    # same rule pandas uses for the US equity calendar.
+    dates = venue_calendar.fx_week_closure_dates(date(2024, 3, 1), date(2024, 4, 30))
+    assert date(2024, 3, 29) in dates
+    assert date(2024, 4, 1) in dates
+    # A year with no overlap returns empty.
+    assert not venue_calendar.fx_week_closure_dates(date(2024, 6, 1), date(2024, 6, 30))
+
+
+def test_fx_holiday_calendar_removes_the_closure_days_open_time():
+    calendar = venue_calendar.FxHolidayCalendar()
+    plain = venue_calendar.FxWeekCalendar()
+    start = pd.Timestamp("2023-12-28T00:00:00Z")
+    end = pd.Timestamp("2024-01-05T00:00:00Z")
+    closed_minutes = calendar.trading_minutes_between(start, end)
+    open_minutes = plain.trading_minutes_between(start, end)
+    # The holiday calendar must see strictly less open time: Christmas and
+    # New Year closures are subtracted, nothing else changes.
+    assert 0 < closed_minutes < open_minutes
+    # And the difference is at least one full modeled closure day.
+    assert open_minutes - closed_minutes >= 20 * 60
+
+
+def test_fx_holiday_calendar_daily_dates_skip_closure_labels():
+    calendar = venue_calendar.FxHolidayCalendar()
+    dates = calendar.daily_bar_dates(
+        pd.Timestamp("2023-12-20T00:00:00Z"), pd.Timestamp("2024-01-10T00:00:00Z")
+    )
+    # New Year's Day and Jan 2 are modeled closures: their daily-bar labels
+    # are gone.
+    assert date(2024, 1, 1) not in dates
+    assert date(2024, 1, 2) not in dates
+    # Ordinary trading days are untouched.
+    assert date(2024, 1, 3) in dates
+    assert date(2023, 12, 27) in dates
