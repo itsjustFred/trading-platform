@@ -1050,6 +1050,14 @@ def test_the_backtest_info_payload_recovers_a_legacy_runs_rule_set():
     # Rebuilt from resolved per-symbol values, not the configured rule: flagged.
     assert payload["rules_rebuilt"] is True
 
+    # An empty ``rules_config`` carries no rule, so it is no source either.
+    result.meta.data["rules_config"] = {}
+    payload = _backtest_info_payload(result)
+    assert payload["rules"] == {"loss_breaker": {"enabled": True, "daily_loss_fraction": 0.03,
+                                                 "flatten_on_trip": True}}
+    assert payload["rules_rebuilt"] is True
+    del result.meta.data["rules_config"]
+
     result.meta.data["rules"] = {"loss_breaker": {"EURUSD": resolved, "GBPUSD": resolved}}
 
     payload = _backtest_info_payload(result)
