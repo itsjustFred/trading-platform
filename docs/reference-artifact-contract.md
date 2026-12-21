@@ -63,6 +63,11 @@ not real MT5 HTML exports; `tests/validation/test_reference_derived_reports.py`
 pins them to the XLSX-recorded facts until a maintainer replaces them with
 genuine GUI exports.
 
+Every strategy with both an `mt5/` source and a `reference/` directory records the
+sha256 of each `mt5/*.mq5` and `mt5/*.mqh` in `reference/source_hashes.json`.
+`scripts/ci/check_mt5_reference_drift.py` fails CI when a source changed without a new
+hash. Regenerate the references first, then update the hash in the same commit.
+
 ## MT5 Supplemental Execution Evidence
 
 Evidence requirements are claim-specific. Market-path, same-bar ordering, and
