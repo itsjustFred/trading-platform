@@ -2035,6 +2035,21 @@ def _migrate_live_submission_claim_uniqueness(connection: Connection) -> None:
 
 
 
+def _add_live_balances_history_index(connection: Connection) -> None:
+    """Index ``live_balances`` the way its history reads order it (#786).
+
+    Additive, so a process still running the previous code is unaffected apart
+    from its writes waiting (``busy_timeout``) while the index is first built.
+    """
+    connection.execute(
+        text(
+            "CREATE INDEX IF NOT EXISTS ix_live_balances_account_timestamp "
+            "ON live_balances (account_id, timestamp, id)"
+        )
+    )
+
+
+
 def _migrate_schema(engine: Engine | None = None) -> None:
     with _schema_migration_connection(engine) as connection:
         # The column migrations must stay ahead of the backfill: `_backfill_smoke_deployments`
@@ -2046,6 +2061,7 @@ def _migrate_schema(engine: Engine | None = None) -> None:
         _add_backtests_tags_column(connection)
         _add_backtests_stat_columns(connection)
         _add_live_account_columns(connection)
+        _add_live_balances_history_index(connection)
         _add_service_columns(connection)
         _add_background_task_columns(connection)
         _add_trade_columns(connection)
