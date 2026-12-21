@@ -1333,6 +1333,31 @@ def test_viewer_ohlcv_loader_fills_null_canonical_prices_from_the_bid_side(monke
     core._OHLCV_DF_CACHE.clear()
 
 
+def test_live_quote_fallback_skips_bars_without_a_price(monkeypatch):
+    """A gap in the stored bars must not be served as a quote of 0.0."""
+    from viewer import core
+    from viewer.routers import live
+
+    frame = pd.DataFrame(
+        {
+            "timestamp": pd.date_range("2024-01-01", periods=2, freq="h", tz="UTC"),
+            **{column: [1.1, float("nan")] for column in ("open", "high", "low", "close")},
+            "volume": [float("nan"), 3.0],
+        }
+    )
+    monkeypatch.setattr(core, "_load_ohlcv_df", lambda *_args, **_kwargs: frame)
+
+    payload = live._fallback_live_quote_payload("EURUSD")
+
+    assert payload is not None
+    assert len(payload["bars"]) == 1
+    assert payload["latest"]["close"] == 1.1
+    assert payload["latest"]["volume"] == 0.0
+
+    monkeypatch.setattr(core, "_load_ohlcv_df", lambda *_args, **_kwargs: frame.tail(1))
+    assert live._fallback_live_quote_payload("EURUSD") is None
+
+
 def test_viewer_ohlcv_loader_reads_bid_ask_only_dukascopy_schema(
     monkeypatch, tmp_path
 ):
