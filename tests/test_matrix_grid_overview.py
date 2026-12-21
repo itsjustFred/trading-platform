@@ -294,3 +294,11 @@ def test_a_psr_the_engine_declared_undefined_stays_unknown(tmp_path: Path) -> No
 
     assert module.compute_psr_from_trades(str(declared_null), 100000.0) is None
     assert module.compute_psr_from_trades(str(out_of_range), 100000.0) is None
+
+
+def test_a_malformed_artifact_has_no_psr_instead_of_breaking_the_overview(tmp_path: Path) -> None:
+    module = _load_generator()
+    artifact = tmp_path / "malformed.trades.json"
+    artifact.write_text("[]", encoding="utf-8")
+
+    assert module.compute_psr_from_trades(str(artifact), 100000.0) is None
