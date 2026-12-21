@@ -53,11 +53,12 @@ Useful options:
 
 Every grid and matrix cell reports the full canonical stats
 (`runner/stats.py::compute_stats_for_result`), whether it ran through
-`run_job`, the legacy direct path or `--subprocess`. Sharpe, Sortino and the
-p-value annualise with the asset class the OHLCV manifest declares for the
-symbol (`runner/stats.py::book_asset_class`): 365 days for `crypto`, 252
-otherwise. The symbol's name shape decides only when no manifest class
-exists.
+`run_job`, the legacy direct path or `--subprocess`. The asset class the OHLCV
+manifest declares for the symbol (`runner/stats.py::book_asset_class`) sets the
+calendar: Sharpe and Sortino annualise with 365 days for `crypto` and 252
+otherwise, and the p-value is the one-sided t-test on the daily returns of that
+calendar (not annualised). The symbol's name shape decides only when no
+manifest class exists.
 
 - `.trades.json` cells carry the stats in `stats`.
 - The single-strategy quick grids (`runner/grid_tester.py::run_strategy_grid`,
