@@ -1286,6 +1286,53 @@ def test_viewer_ohlcv_loader_maps_mixed_case_columns_to_canonical_names(monkeypa
     core._OHLCV_DF_CACHE.clear()
 
 
+def test_viewer_ohlcv_parquet_reader_rejects_a_bid_timestamp_only_schema(tmp_path):
+    """Nothing maps ``bid_timestamp`` to ``timestamp``: refuse the schema up front."""
+    from viewer import core
+
+    path = tmp_path / "bid_timestamp.parquet"
+    pd.DataFrame(
+        {
+            "bid_timestamp": pd.date_range("2024-01-01", periods=2, freq="D", tz="UTC"),
+            **{f"bid_{column}": [1.0, 1.1] for column in ("open", "high", "low", "close", "volume")},
+        }
+    ).to_parquet(path)
+
+    with pytest.raises(ValueError, match=r"missing canonical columns: \['timestamp'\]"):
+        core._read_parquet_frame_bounded(path, 10)
+
+
+def test_viewer_ohlcv_loader_fills_null_canonical_prices_from_the_bid_side(monkeypatch, tmp_path):
+    """Plain OHLC beside ``bid_*``: non-null plain values win, nulls take the bid."""
+    from viewer import core
+
+    monkeypatch.setattr(core, "DATA_DIR", tmp_path)
+    monkeypatch.setattr(viewer.http_helpers, "DATA_DIR", core.DATA_DIR)
+    core._OHLCV_DF_CACHE.clear()
+    columns = ("open", "high", "low", "close", "volume")
+    _write_store_ohlcv(
+        tmp_path,
+        "dukascopy",
+        "XAUUSD",
+        "1d",
+        asset_class="metals",
+        frame=pd.DataFrame(
+            {
+                "timestamp": pd.date_range("2024-01-01", periods=2, freq="D", tz="UTC"),
+                **{column: [5.0, float("nan")] for column in columns},
+                **{f"bid_{column}": [1.0, 1.1] for column in columns},
+            }
+        ),
+    )
+
+    loaded = core._load_ohlcv_df("XAUUSD", "1d")
+
+    assert loaded is not None
+    for column in columns:
+        assert loaded[column].tolist() == [5.0, 1.1]
+    core._OHLCV_DF_CACHE.clear()
+
+
 def test_viewer_ohlcv_loader_reads_bid_ask_only_dukascopy_schema(
     monkeypatch, tmp_path
 ):

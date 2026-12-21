@@ -705,7 +705,9 @@ def _read_parquet_frame_bounded(path: Path, max_rows: int) -> pd.DataFrame | Non
         missing: list[str] = []
         for column in _OHLCV_COLUMNS:
             canonical = canonical_names.get(column)
-            bid = canonical_names.get(f"bid_{column}")
+            # The shared normalizer fills prices and volume from the bid side,
+            # never the timestamp, so ``bid_timestamp`` is no substitute for it.
+            bid = None if column == "timestamp" else canonical_names.get(f"bid_{column}")
             if canonical is None and bid is None:
                 missing.append(column)
                 continue
