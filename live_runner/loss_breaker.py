@@ -67,7 +67,7 @@ import time
 from collections.abc import Callable, Iterable, Mapping
 from datetime import datetime, timezone
 from pathlib import Path
-from typing import Any
+from typing import Any, NamedTuple
 
 from live_runner.accounts_env import DEFAULT_ACCOUNTS_ENV as _ACCOUNTS_ENV
 from live_runner.accounts_env import load as load_accounts_env_values
@@ -697,23 +697,38 @@ def _gate_scope(
 #: when the P&L becomes measurable again - is the surface an operator needs.
 _PNL_UNMEASURABLE_ALERTED: set[tuple[str, str]] = set()
 
-#: Grace before a POLL-side ``unusable_quote`` episode pages (#663). A
-#: cTrader quote request that times out at a busy bar boundary (the US cash
-#: open) recovers on the next poll; paging each one trains operators to
-#: ignore this alert. The measurement still returns ``None`` at once; only
-#: the ERROR of the daemon's balance poll (``page_grace=True``) waits until
-#: the per-account gap has lasted this long, i.e. survived the next poll -
-#: so it must stay below ``live_runner.daemon.BALANCE_POLL_INTERVAL_SECONDS``.
-#: A measurement on the entry path refuses an entry and pages at once.
-UNUSABLE_QUOTE_PAGE_GRACE_SECONDS = 45.0
+#: Grace before a POLL-side graced ``loss_breaker_pnl_unmeasurable`` episode
+#: pages (#663, #744). A cTrader quote request that times out at a busy bar
+#: boundary (the US cash open), or a pip-value lookup that times out or finds
+#: the adapter not yet connected right after a restart, recovers on the next
+#: poll; paging each one trains operators to ignore this alert. The
+#: measurement still returns ``None`` at once; only the ERROR of the daemon's
+#: balance poll (``page_grace=True``) waits until the per-account gap has
+#: lasted this long, i.e. survived the next poll - so it must stay below
+#: ``live_runner.daemon.BALANCE_POLL_INTERVAL_SECONDS``. A measurement on the
+#: entry path refuses an entry and pages at once.
+PNL_UNMEASURABLE_PAGE_GRACE_SECONDS = 45.0
 
-#: The ``reason`` of a quote-gap episode (the only graced reason, #663).
+#: The ``reason`` of a quote-gap episode (#663).
 UNUSABLE_QUOTE_REASON = "unusable_quote"
 
-#: ``account_id`` -> (monotonic time its current ``unusable_quote`` gap
-#: began, the symbol that opened it). One entry per account with a live gap;
-#: bounded by the account count and cleared on every measured P&L.
-_UNUSABLE_QUOTE_SINCE: dict[str, tuple[float, str]] = {}
+#: The ``reason`` of a pip-value episode whose lookup never answered - a
+#: timeout or the adapter not yet connected (#744). Graced exactly like
+#: ``unusable_quote``: entries stay refused during the grace, only the
+#: poll-side page waits.
+PIP_VALUE_TRANSIENT_REASON = "pip_value_transient"
+
+#: The ``reason`` of a pip-value episode whose lookup ANSWERED but the value
+#: is unusable (non-finite, non-positive) or failed permanently (#744): it
+#: pages on the first miss, grace or not.
+MISSING_PIP_VALUE_REASON = "missing_pip_value"
+
+#: ``(account_id, reason)`` -> (monotonic time the gap began, the symbol that
+#: opened it) for each live graced episode. Keyed by reason so alternating
+#: causes each keep their own clock; one entry per ``(account, reason)`` with
+#: a live gap, bounded by the account count and cleared on every measured
+#: P&L.
+_PNL_UNMEASURABLE_PAGE_GAP: dict[tuple[str, str], tuple[float, str]] = {}
 
 #: The grace's clock. Patched in tests instead of ``time.monotonic`` itself,
 #: which the event loop also reads.
@@ -741,12 +756,19 @@ def _alert_pnl_unmeasurable(
     refuses every deployment-scoped entry on the account - a silent,
     indefinite stop without this alert. ``reason`` distinguishes the cause
     (``ledger_reconciliation``, ``unpriced_fills``, ``corrupt_commission``,
-    ``missing_pip_value``, ``unusable_quote``, ``flows_unreadable``).
+    ``missing_pip_value``, ``pip_value_transient``, ``unusable_quote``,
+    ``flows_unreadable``).
     """
-    if reason != UNUSABLE_QUOTE_REASON:
-        # Another cause took over: a later quote gap is a new gap, so its
-        # ``account_gap_seconds`` must not include this episode (#663).
-        _UNUSABLE_QUOTE_SINCE.pop(str(account_id), None)
+    account_key = str(account_id)
+    # Another cause took over: a later gap of a different reason is a new
+    # gap, so its ``account_gap_seconds`` must not include this episode
+    # (#663, #744).
+    for gap_key in [
+        key
+        for key in _PNL_UNMEASURABLE_PAGE_GAP
+        if key[0] == account_key and key[1] != reason
+    ]:
+        _PNL_UNMEASURABLE_PAGE_GAP.pop(gap_key, None)
     key = (str(account_id), reason)
     if key in _PNL_UNMEASURABLE_ALERTED:
         return
@@ -767,19 +789,27 @@ def _alert_pnl_unmeasurable(
     )
 
 
-def forget_unusable_quote_gap(account_id: str) -> None:
-    """Drop ``account_id``'s quote-gap start (its adapter was dropped).
+def forget_pnl_unmeasurable_page_gaps(account_id: str) -> None:
+    """Drop ``account_id``'s graced-gap starts (its adapter was dropped).
 
     A gap that began before a reconnect must not age through the downtime:
     the first failure after it would page at once with an inflated
-    ``account_gap_seconds`` (#663).
+    ``account_gap_seconds`` (#663, #744).
     """
-    _UNUSABLE_QUOTE_SINCE.pop(str(account_id), None)
+    account_key = str(account_id)
+    for gap_key in [
+        key for key in _PNL_UNMEASURABLE_PAGE_GAP if key[0] == account_key
+    ]:
+        _PNL_UNMEASURABLE_PAGE_GAP.pop(gap_key, None)
 
 
 def _clear_pnl_unmeasurable(account_id: str) -> None:
     """End every unmeasurable-P&L episode on ``account_id`` (P&L measured)."""
-    _UNUSABLE_QUOTE_SINCE.pop(str(account_id), None)
+    account_key = str(account_id)
+    for gap_key in [
+        key for key in _PNL_UNMEASURABLE_PAGE_GAP if key[0] == account_key
+    ]:
+        _PNL_UNMEASURABLE_PAGE_GAP.pop(gap_key, None)
     _PNL_UNMEASURABLE_ALERTED.difference_update(
         {
             key
@@ -801,14 +831,65 @@ async def _untrusted_fill_refs(account_id: str) -> list[dict[str, Any]]:
         return []
 
 
+class _PipValueLookup(NamedTuple):
+    """Outcome of one pip-value lookup for the deployment-P&L measurement.
+
+    ``value`` is set on success. On failure ``reason`` is
+    :data:`PIP_VALUE_TRANSIENT_REASON` when the lookup never answered (a
+    timeout, or the adapter not yet connected - the next poll retries) or
+    :data:`MISSING_PIP_VALUE_REASON` when it answered unusable or failed
+    permanently; ``error`` then carries ``"<ExcType>: <exc>"`` for the alert.
+    """
+
+    value: float | None
+    reason: str | None = None
+    error: str | None = None
+
+
+def _pip_value_lookup_transient(exc: BaseException, adapter: Any) -> bool:
+    """Did the pip-value lookup fail transiently, i.e. never produce an answer?
+
+    Typed, not message-matched: builtin ``OSError`` covers ``TimeoutError``
+    (``asyncio.TimeoutError`` is the same class on 3.11+) and
+    ``ConnectionError`` (incl. ``CTraderConnectionLostError``); cTrader's
+    Twisted deferred-response timeout is its own class, recognised through
+    the adapter's classifier. Failing that, an adapter that reports itself
+    not connected/authenticated could not even attempt the lookup - the next
+    poll retries. Everything else (``ValueError`` contract refusals, broker
+    API errors, auth-terminal errors, unexpected exceptions) is permanent:
+    the lookup answered or will never answer usefully, so it pages at once.
+    """
+    if isinstance(exc, OSError):
+        return True
+    return _is_ctrader_deferred_timeout(exc) or (
+        getattr(adapter, "_connected", None) is False
+        or getattr(adapter, "_authenticated", None) is False
+    )
+
+
+def _is_ctrader_deferred_timeout(exc: BaseException) -> bool:
+    """cTrader's Twisted deferred-response timeout, via the adapter's classifier.
+
+    Twisted's ``TimeoutError`` is not the builtin, so ``isinstance(exc,
+    OSError)`` cannot see it; the classifier is imported lazily because the
+    cTrader stack is optional on this path.
+    """
+    try:
+        from live_runner.ctrader_adapter import _classify_deferred_response_timeout
+    except Exception:  # except-kind: loop-survival - cTrader optional here
+        return False
+    timed_out, _ = _classify_deferred_response_timeout(exc, str(exc))
+    return timed_out
+
+
 async def _pip_value_for_symbol(
     adapter: Any, account_id: str, symbol: str, *, day_key: str
-) -> float | None:
+) -> _PipValueLookup:
     """The symbol's pip value for ``account_id``, cached per UTC day."""
     key = (str(account_id), symbol, day_key)
     cached = _PIP_VALUE_CACHE.get(key)
     if cached is not None:
-        return cached
+        return _PipValueLookup(value=cached)
     try:
         pip_value = await adapter.get_pip_value(symbol)
         value = float(pip_value.value)
@@ -819,7 +900,12 @@ async def _pip_value_for_symbol(
             exc,
             extra={"data": {"symbol": symbol}},
         )
-        return None
+        transient = _pip_value_lookup_transient(exc, adapter)
+        return _PipValueLookup(
+            value=None,
+            reason=PIP_VALUE_TRANSIENT_REASON if transient else MISSING_PIP_VALUE_REASON,
+            error=f"{type(exc).__name__}: {exc}",
+        )
     if not math.isfinite(value) or value <= 0:
         logger.warning(
             "Deployment P&L is unmeasurable: pip value for %s is %r",
@@ -827,11 +913,46 @@ async def _pip_value_for_symbol(
             value,
             extra={"data": {"symbol": symbol}},
         )
-        return None
+        return _PipValueLookup(value=None, reason=MISSING_PIP_VALUE_REASON)
     if len(_PIP_VALUE_CACHE) > 2000:
         _PIP_VALUE_CACHE.clear()
     _PIP_VALUE_CACHE[key] = value
-    return value
+    return _PipValueLookup(value=value)
+
+
+def _graced_pnl_unmeasurable_alert(
+    account_id: str,
+    reason: str,
+    symbol: str,
+    *,
+    page_grace: bool,
+    detail: Mapping[str, Any] | None = None,
+) -> None:
+    """Alert a graced ``loss_breaker_pnl_unmeasurable`` reason (#663, #744).
+
+    The measurement already failed closed, so only the ERROR waits: with
+    ``page_grace`` (the daemon's balance poll, where no entry is refused) the
+    page fires once the account's gap for ``reason`` has lasted
+    :data:`PNL_UNMEASURABLE_PAGE_GRACE_SECONDS`; every other caller - the
+    entry path, whose ``None`` refuses an entry - pages at once. The gap is
+    per ``(account, reason)``; a different unmeasurable reason restarts it
+    (see :func:`_alert_pnl_unmeasurable`).
+    """
+    now = _monotonic()
+    since, first_symbol = _PNL_UNMEASURABLE_PAGE_GAP.setdefault(
+        (str(account_id), reason), (now, symbol)
+    )
+    if not page_grace or now - since >= PNL_UNMEASURABLE_PAGE_GRACE_SECONDS:
+        _alert_pnl_unmeasurable(
+            account_id,
+            reason,
+            {
+                "symbol": symbol,
+                "first_failed_symbol": first_symbol,
+                "account_gap_seconds": round(now - since, 1),
+                **dict(detail or {}),
+            },
+        )
 
 
 async def account_deployment_trading_pnls(
@@ -862,8 +983,9 @@ async def account_deployment_trading_pnls(
     closed: an unmeasurable P&L is never "no loss". Every ``None`` also raises
     one ERROR ``loss_breaker_pnl_unmeasurable`` alert per episode. With
     ``page_grace`` (the daemon's balance poll only, where no entry is
-    refused) an ``unusable_quote`` ERROR waits until the account's gap
-    outlasts :data:`UNUSABLE_QUOTE_PAGE_GRACE_SECONDS` (#663); every other
+    refused) an ``unusable_quote`` or ``pip_value_transient`` ERROR waits
+    until the account's gap outlasts
+    :data:`PNL_UNMEASURABLE_PAGE_GRACE_SECONDS` (#663, #744); every other
     caller - the entry path, whose ``None`` refuses an entry - pages at once.
     """
     try:
@@ -904,15 +1026,27 @@ async def account_deployment_trading_pnls(
     marks: dict[str, tuple[float, float]] = {}
     day_key = datetime.now(timezone.utc).date().isoformat()
     for symbol in symbols:
-        pip = await _pip_value_for_symbol(
+        lookup = await _pip_value_for_symbol(
             adapter, account_id, symbol, day_key=day_key
         )
-        if pip is None:
-            _alert_pnl_unmeasurable(
-                account_id, "missing_pip_value", {"symbol": symbol}
-            )
+        if lookup.value is None:
+            if lookup.reason == PIP_VALUE_TRANSIENT_REASON:
+                _graced_pnl_unmeasurable_alert(
+                    account_id,
+                    PIP_VALUE_TRANSIENT_REASON,
+                    symbol,
+                    page_grace=page_grace,
+                    detail={"lookup_error": lookup.error},
+                )
+            else:
+                detail: dict[str, Any] = {"symbol": symbol}
+                if lookup.error:
+                    detail["lookup_error"] = lookup.error
+                _alert_pnl_unmeasurable(
+                    account_id, MISSING_PIP_VALUE_REASON, detail
+                )
             return None
-        pip_values[symbol] = pip
+        pip_values[symbol] = lookup.value
     open_symbols = {
         symbol
         for dep in flows.values()
@@ -934,20 +1068,12 @@ async def account_deployment_trading_pnls(
                 exc,
                 extra={"data": {"account_id": account_id, "symbol": symbol}},
             )
-            now = _monotonic()
-            since, first_symbol = _UNUSABLE_QUOTE_SINCE.setdefault(
-                str(account_id), (now, symbol)
+            _graced_pnl_unmeasurable_alert(
+                account_id,
+                UNUSABLE_QUOTE_REASON,
+                symbol,
+                page_grace=page_grace,
             )
-            if not page_grace or now - since >= UNUSABLE_QUOTE_PAGE_GRACE_SECONDS:
-                _alert_pnl_unmeasurable(
-                    account_id,
-                    UNUSABLE_QUOTE_REASON,
-                    {
-                        "symbol": symbol,
-                        "first_failed_symbol": first_symbol,
-                        "account_gap_seconds": round(now - since, 1),
-                    },
-                )
             return None
         marks[symbol] = (bid, ask)
     pnls: dict[str, float] = {}
