@@ -70,7 +70,9 @@ KNOWN_DEPLOYMENT_SETTINGS_KEYS: frozenset[str] = frozenset(
 
 def refuse_unknown_deployment_settings(settings: Mapping[str, Any] | None) -> None:
     """Raise ``ValueError`` naming every settings key no live reader knows."""
-    unknown = sorted(str(key) for key in (settings or {}) if key not in KNOWN_DEPLOYMENT_SETTINGS_KEYS)
+    unknown = sorted(
+        str(key) for key in (settings or {}) if key not in KNOWN_DEPLOYMENT_SETTINGS_KEYS
+    )
     if not unknown:
         return
     described = []
