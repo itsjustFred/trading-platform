@@ -145,10 +145,17 @@ jobs:
         env:
           GH_TOKEN: ${{ secrets.GITHUB_TOKEN }}
         run: |
+          set -euo pipefail
           mkdir -p artifacts
-          gh run download "$GITHUB_RUN_ID" --repo "$GITHUB_REPOSITORY" \
-            --pattern 'parity-*' --dir artifacts \
-            || echo "::warning::parity artifacts missing; the comment names the side"
+          # No artifact at all is for the comment to report; a failed download
+          # fails the step, or a half-loaded pair would blame the wrong side.
+          names=$(gh api --paginate \
+            "repos/$GITHUB_REPOSITORY/actions/runs/$GITHUB_RUN_ID/artifacts" \
+            --jq '.artifacts[].name')
+          if grep -q '^parity-' <<< "$names"; then
+            gh run download "$GITHUB_RUN_ID" --repo "$GITHUB_REPOSITORY" \
+              --pattern 'parity-*' --dir artifacts
+          fi
 
       - name: Build parity comment
         id: compare

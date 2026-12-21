@@ -550,6 +550,7 @@ def test_parity_artifacts_keep_one_directory_each() -> None:
     assert not [s for s in job["steps"] if "download-artifact" in s.get("uses", "")]
     (step,) = [s for s in job["steps"] if "gh run download" in s.get("run", "")]
     assert "--pattern 'parity-*' --dir artifacts" in step["run"]
+    assert "||" not in step["run"], "a failed download must fail the step"
     assert job["permissions"]["actions"] == "read"
 
 
