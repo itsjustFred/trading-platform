@@ -53,7 +53,8 @@ the strategy file with its ``STRATEGY_META`` defaults and never runs a signal
 processor (processors are a Discord-pipeline concept). Bars come from the
 adapter's ``get_market_data`` feed (Alpaca IEX for equities, the crypto feed
 for pairs). The strategy cache is keyed by deployment id and reloaded when the
-resolved file's mtime changes; helper modules the strategy imports are *not*
+resolved file's mtime changes or the process loaded other bytes of it;
+helper modules the strategy imports are *not*
 reloaded — restart the daemon to pick those up.
 
 Opt-in: an internal deployment is only evaluated when
@@ -190,7 +191,7 @@ from runner.engine_pkg.orders import OrderType
 from runner.engine_pkg.trading_engine import TRADE_ENGINE_MAX_POSITIONS, TradeEngine
 from runner.engines.base import resolve_strategy_parameters
 from runner.run_request import EngineRunRequest, build_backtest_config
-from shared import venue_calendar
+from shared import loaded_code, venue_calendar
 from shared.alpaca_symbols import crypto_pair_key
 from shared.constants import normalize_symbols, normalize_timeframe
 from shared.db.core import DATA_DIR
@@ -779,6 +780,7 @@ class _StrategyBundle:
     """Cached strategy module + the engine helpers that interpret its output."""
 
     mtime_ns: int
+    source_sha256: frozenset[str]
     path: str
     engine: TradeEngine
     generate_signals: Any
@@ -941,6 +943,9 @@ class InternalStrategyRunner:
             cached is not None
             and cached.mtime_ns == mtime_ns
             and cached.path == str(path)
+            # A sibling deployment may have loaded newer bytes of this file;
+            # the promotion gate judges by those (#736).
+            and cached.source_sha256 == loaded_code.loaded_sha256(path)
         ):
             return cached
         try:
@@ -983,6 +988,7 @@ class InternalStrategyRunner:
             )
             return None
         bundle = _StrategyBundle(
+            source_sha256=loaded_code.loaded_sha256(path),
             mtime_ns=mtime_ns,
             path=str(path),
             engine=engine,

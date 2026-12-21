@@ -38,6 +38,13 @@ What is hashed and which parameters are bound
 
 Anything that cannot be resolved on a real-money account is refused: no file,
 an unreadable ``STRATEGY_META``, an unknown processor, a malformed override.
+
+Loaded code (#736)
+------------------
+The ledger describes files on disk, while a running process executes what it
+loaded. For a caller that runs the code (``check_loaded_code``), a bound file
+this process runs as other bytes than the promoted ones is refused until the
+daemon restarts. Nothing is reloaded automatically.
 """
 
 from __future__ import annotations
@@ -50,6 +57,7 @@ from typing import Any, Mapping
 
 from runner.approval_gate import sha256_of
 from runner.promotion_gate import StrategyNotPromotedError, require_promoted
+from shared import loaded_code
 from shared.models import LiveDeploymentConfig
 from shared.strategy_registry import (
     DEFAULT_STRATEGIES_DIR,
@@ -365,17 +373,31 @@ def is_real_money(demo_flag: object) -> bool:
     return demo_flag is not True
 
 
+def _stale_loaded_files(target: PromotionTarget) -> list[str]:
+    """Bound files of ``target`` this process runs as other bytes than on disk."""
+    current = {target.path: sha256_of(target.path)}
+    for relative, digest in target.parameters.get("imported_modules_sha256", {}).items():
+        current[REPOSITORY_ROOT / relative] = digest
+    return sorted(path.name for path in loaded_code.stale_files(current))
+
+
 def enforce_promotion_gate(
     deployment: LiveDeploymentConfig,
     *,
     real_money: bool,
     strategies_dir: Path | str | None = None,
+    check_loaded_code: bool = True,
 ) -> None:
     """Raise ``StrategyNotPromotedError`` unless this deployment may trade.
 
     ``real_money`` is the caller's verdict from the same source of truth its
     existing demo-only block uses; build it with :func:`is_real_money`. Only a
     literal ``False`` (provably paper/demo) skips the gate.
+
+    ``check_loaded_code`` is True for the process that executes the code: it
+    additionally refuses when that process loaded other bytes. A caller that
+    only judges the files on disk (viewer, preflight) passes False, because
+    what it imported itself says nothing about the daemon.
     """
     if real_money is False:
         return
@@ -399,3 +421,12 @@ def enforce_promotion_gate(
             f"Promotion gate refused {label}: {exc}. Real-money accounts only "
             "accept code promoted to production."
         ) from exc
+    if not check_loaded_code:
+        return
+    stale = _stale_loaded_files(target)
+    if stale:
+        raise StrategyNotPromotedError(
+            f"Promotion gate refused {label}: this process loaded a different "
+            f"version of {', '.join(stale)} than the promoted file on disk; "
+            "restart the daemon to trade the promoted code."
+        )

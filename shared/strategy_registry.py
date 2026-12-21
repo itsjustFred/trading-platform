@@ -8,7 +8,6 @@ explicit :func:`load_strategy_module` entry point used by real backtest runs.
 from __future__ import annotations
 
 import ast
-import importlib.util
 import logging
 from collections.abc import Iterable
 from dataclasses import dataclass
@@ -16,6 +15,7 @@ from datetime import datetime, timezone
 from pathlib import Path
 from typing import Any
 
+from shared import loaded_code
 from shared.atomic_io import write_text_atomically
 from shared.models import StrategyType
 from shared.paths import PathContainmentError, safe_join
@@ -295,12 +295,8 @@ def load_strategy_module(path: Path, strategies_dir: Path = DEFAULT_STRATEGIES_D
 
     require_generated_strategy_approval(path, strategies_root=strategies_dir)
     module_name = f"strategy_{strategy_slug_for_path(path, strategies_dir).replace('-', '_')}"
-    spec = importlib.util.spec_from_file_location(module_name, str(path))
-    if spec is None or spec.loader is None:
-        raise ImportError(f"Could not load strategy module from {path}")
-    module = importlib.util.module_from_spec(spec)
-    spec.loader.exec_module(module)
-    return module
+    # Records the hash of what is executed, for the promotion gate (#736).
+    return loaded_code.load_file(module_name, path)
 
 
 def _strategy_meta_statements(tree: ast.Module) -> list[ast.stmt]:
