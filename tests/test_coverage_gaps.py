@@ -2521,3 +2521,14 @@ def test_a_24x5_gap_without_exact_instants_is_never_excused(tmp_path):
     assert not _gap_is_market_closure(
         gap, timeframe="1h", symbol="EURUSD", data_dir=empty
     )
+
+
+@pytest.mark.parametrize(
+    ("symbol", "is_24x5"),
+    [("EURUSD", True), ("XAUUSD", True), ("BTCUSD", False), ("NOTASYMBOL", False)],
+)
+def test_without_metadata_the_dukascopy_class_picks_the_closure_calendar(
+    tmp_path, symbol, is_24x5
+):
+    """A segment without a manifest falls back to Dukascopy's SYMBOL_CONFIG."""
+    assert auto_download._uses_24x5_cfd_calendar(symbol, "1h", tmp_path) is is_24x5
