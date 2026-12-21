@@ -11298,3 +11298,59 @@ class TestViewerSummaryIOPattern:
         assert summary["rows"] == 2
         assert summary["start"] is None
         assert summary["end"] is None
+
+
+def test_grid_endpoints_build_their_payload_off_the_event_loop(viewer_client, monkeypatch):
+    """The overview check reads every grid artifact (tens of seconds on a real
+    matrix); run on the event loop it froze every other API request."""
+    import asyncio
+
+    seen: list[bool] = []
+
+    def _in_loop() -> bool:
+        try:
+            asyncio.get_running_loop()
+        except RuntimeError:
+            return False
+        return True
+
+    def fake_overview() -> dict:
+        seen.append(_in_loop())
+        return {"rows": [], "strategy_summaries": [], "blocked_strategies": [], "counts": {}}
+
+    def fake_summary() -> dict:
+        seen.append(_in_loop())
+        return {"runs": []}
+
+    monkeypatch.setattr(viewer.routers.backtests, "_load_matrix_grid_overview_payload", fake_overview)
+    monkeypatch.setattr(viewer.routers.backtests, "_matrix_summary_payload", fake_summary)
+
+    assert viewer_client.get("/api/grid/all").status_code == 200
+    assert viewer_client.get("/api/backtests/matrix/summary").status_code == 200
+    assert seen == [False, False]
+
+
+def test_stale_grid_findings_reread_an_artifact_only_when_it_changes(monkeypatch, tmp_path):
+    artifact = tmp_path / "grid_example_sma_spy_1d.trades.json"
+    artifact.write_text('{"meta": {"data": {}}}', encoding="utf-8")
+    calls: list[str] = []
+    real_read_identity = viewer.routers.backtests.read_identity
+
+    def counting_read_identity(path):
+        calls.append(str(path))
+        return real_read_identity(path)
+
+    monkeypatch.setattr(viewer.routers.backtests, "read_identity", counting_read_identity)
+    rows = [{"strategy": "example_sma", "symbol": "SPY", "timeframe": "1d", "status": "ok", "output": str(artifact)}]
+
+    first = viewer.routers.backtests._stale_grid_findings(rows, source="test")
+    second = viewer.routers.backtests._stale_grid_findings(rows, source="test")
+
+    assert first == second
+    assert first[0]["reason"] == "artifact carries no grid identity"
+    assert len(calls) == 1
+
+    artifact.write_text('{"meta": {"data": {"changed": true}}}', encoding="utf-8")
+    viewer.routers.backtests._stale_grid_findings(rows, source="test")
+
+    assert len(calls) == 2

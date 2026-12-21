@@ -1063,6 +1063,34 @@ def _matrix_result_response(filename: str, *, not_found_detail: str) -> _MatrixC
         },
     )
 
+_ARTIFACT_IDENTITY_CACHE: dict[str, tuple[tuple[int, int], dict[str, Any] | None]] = {}
+_ARTIFACT_IDENTITY_CACHE_LOCK = threading.Lock()
+
+
+def _artifact_identity(artifact: Path) -> dict[str, Any] | None:
+    """``read_identity`` for a grid artifact, re-read only when the file changes.
+
+    Artifacts can hold tens of thousands of trades, so parsing all of them on
+    every overview request took most of a minute. The identity lives inside
+    the file, so (mtime, size) is a sound key; the data fingerprints it names
+    are still re-checked by ``data_staleness_reason`` on every call.
+    """
+    key = str(artifact)
+    try:
+        stat = artifact.stat()
+    except OSError:
+        return read_identity(artifact)
+    signature = (int(stat.st_mtime_ns), int(stat.st_size))
+    with _ARTIFACT_IDENTITY_CACHE_LOCK:
+        cached = _ARTIFACT_IDENTITY_CACHE.get(key)
+    if cached is not None and cached[0] == signature:
+        return cached[1]
+    identity = read_identity(artifact)
+    with _ARTIFACT_IDENTITY_CACHE_LOCK:
+        _ARTIFACT_IDENTITY_CACHE[key] = (signature, identity)
+    return identity
+
+
 def _stale_grid_findings(
     rows: list[dict[str, Any]], *, source: str
 ) -> list[dict[str, Any]]:
@@ -1099,7 +1127,7 @@ def _stale_grid_findings(
                 {"row": label or output, "output": output, "reason": "artifact is gone"}
             )
             continue
-        reason = data_staleness_reason(read_identity(output))
+        reason = data_staleness_reason(_artifact_identity(artifact))
         if reason:
             findings.append(
                 {"row": label or output, "output": output, "reason": reason}
@@ -1222,7 +1250,7 @@ def _matrix_grid_row_with_trades(row: dict[str, Any], *, trades_limit: int) -> d
 
 @router.get("/api/backtests/matrix/summary")
 async def get_backtest_matrix_summary() -> dict[str, Any]:
-    return _matrix_summary_payload()
+    return await asyncio.to_thread(_matrix_summary_payload)
 
 @router.get("/api/backtests/matrix/matrix.csv", response_class=_MatrixCsvResponse)
 async def get_backtest_matrix_csv() -> _MatrixCsvResponse:
@@ -1239,6 +1267,12 @@ async def get_grid_strategy_detail(
     strategy_id: str,
     trades_limit: int = Query(default=3, ge=0, le=20),
 ) -> dict[str, Any]:
+    # The staleness check reads every grid artifact; on the event loop it
+    # froze every other request for as long as that took.
+    return await asyncio.to_thread(_grid_strategy_payload, strategy_id, trades_limit)
+
+
+def _grid_strategy_payload(strategy_id: str, trades_limit: int) -> dict[str, Any]:
     payload = _load_matrix_grid_overview_payload()
     normalized_strategy = str(strategy_id or "").strip()
     include_all = normalized_strategy.lower() in {"", "all", "*"}
