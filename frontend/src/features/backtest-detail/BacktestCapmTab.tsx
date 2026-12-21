@@ -78,7 +78,7 @@ function CapmScatter({ data }: Readonly<{ data: BacktestCapmResponse }>) {
 
   return (
     <div className="h-[340px] w-full min-w-0">
-      <ResponsiveContainer width="100%" height="100%">
+      <ResponsiveContainer width="100%" height="100%" minWidth={0} minHeight={1} initialDimension={{ width: 320, height: 240 }}>
         <ScatterChart margin={{ top: 10, right: 20, bottom: 28, left: 4 }}>
           <CartesianGrid stroke={CHART_COLORS.grid} strokeDasharray="3 3" />
           <XAxis
@@ -160,7 +160,32 @@ export function BacktestCapmTab({
 
   return (
     <Card>
-      <CardHeader title="CAPM analysis" description={`Benchmark: ${benchmark}`} />
+      <CardHeader
+        title="CAPM analysis"
+        description={`CAPM benchmark: ${benchmark} · separate from the equity-curve benchmark`}
+        actions={
+          <label className="flex items-center gap-2 text-[11px] uppercase tracking-wider text-muted-foreground">
+            CAPM benchmark
+            <Select
+              aria-label="CAPM benchmark"
+              value={BENCHMARK_SYMBOLS.includes(benchmark) ? benchmark : ""}
+              onChange={(event) => onBenchmarkChange(event.target.value)}
+              className="h-7 w-auto text-xs normal-case tracking-normal"
+            >
+              {BENCHMARK_SYMBOLS.includes(benchmark) ? null : (
+                <option value="" disabled>
+                  {benchmark}
+                </option>
+              )}
+              {BENCHMARK_SYMBOLS.map((symbol) => (
+                <option key={symbol} value={symbol}>
+                  {symbol}
+                </option>
+              ))}
+            </Select>
+          </label>
+        }
+      />
       <CardBody className="flex flex-col gap-4">
         {loading ? (
           <Spinner label="Loading CAPM analysis…" />
@@ -171,7 +196,7 @@ export function BacktestCapmTab({
             <div className="flex flex-wrap items-center justify-between gap-3">
               <span>No benchmark data for {benchmark} — pick another benchmark.</span>
               <Select
-                aria-label="CAPM benchmark"
+                aria-label="Pick another CAPM benchmark"
                 value=""
                 onChange={(event) => onBenchmarkChange(event.target.value)}
                 className="w-auto"

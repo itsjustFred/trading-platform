@@ -16,6 +16,7 @@ import { describeError } from "../lib/errorMessage";
 import { measuredOrNull } from "../lib/backtestListMetrics";
 import {
   buildComparisonRows,
+  optimizationPeriodLabel,
   overfittingState,
   scoreScatter,
 } from "../lib/optimizationDetail";
@@ -30,7 +31,6 @@ import {
   formatSplit,
   numericStat,
 } from "../lib/optimizationList";
-import { shortPeriod } from "../lib/optimizationBaseFilter";
 import {
   ButtonLink,
   Card,
@@ -299,7 +299,7 @@ function describeHeader(
   const parts = [
     symbols?.join(", "),
     timeframe,
-    shortPeriod(optimization.train_period.start, optimization.test_period.end),
+    optimizationPeriodLabel(optimization),
     `split ${formatSplit(optimization.train_split_pct, optimization.validation_split_pct, optimization.test_split_pct)}`,
     optimization.target_metric,
     optimization.id,

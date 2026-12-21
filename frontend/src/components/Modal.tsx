@@ -1,4 +1,8 @@
 import { X } from "lucide-react";
+import { useEffect } from "react";
+
+/** Open modals, innermost last: Esc closes only the topmost one. */
+const openModalStack: symbol[] = [];
 
 interface ModalProps {
   open: boolean;
@@ -21,6 +25,24 @@ export function Modal({
   description,
   footer,
 }: Readonly<ModalProps>) {
+  useEffect(() => {
+    if (!open) return undefined;
+    const token = Symbol("modal");
+    openModalStack.push(token);
+    const onKeyDown = (event: KeyboardEvent) => {
+      if (event.key !== "Escape" || event.defaultPrevented) return;
+      if (openModalStack[openModalStack.length - 1] !== token) return;
+      event.preventDefault();
+      onClose();
+    };
+    document.addEventListener("keydown", onKeyDown);
+    return () => {
+      document.removeEventListener("keydown", onKeyDown);
+      const index = openModalStack.indexOf(token);
+      if (index >= 0) openModalStack.splice(index, 1);
+    };
+  }, [open, onClose]);
+
   if (!open) return null;
 
   return (

@@ -2,7 +2,7 @@ import assert from "node:assert/strict";
 import test from "node:test";
 
 import type { LiveAccount } from "../src/api/types.ts";
-import { liveAccountLabel, liveAccountOptionLabel } from "../src/lib/liveAccount.ts";
+import { isAccountNotFoundError, liveAccountLabel, liveAccountOptionLabel } from "../src/lib/liveAccount.ts";
 
 // The label helpers are shared by LiveHub and LiveKillSwitchPanel; the
 // kill-switch scope list and the deployment cards must never disagree about
@@ -44,4 +44,11 @@ test("a blank name falls back to broker plus environment", () => {
 test("the option label adds broker and environment for selects", () => {
   assert.equal(liveAccountOptionLabel(NAMED), "Main · alpaca · Demo");
   assert.equal(liveAccountOptionLabel(UNNAMED_LIVE), "ctrader Live · ctrader · Live");
+});
+
+test("isAccountNotFoundError is true only for a 404 status", () => {
+  assert.equal(isAccountNotFoundError(Object.assign(new Error("x"), { status: 404 })), true);
+  assert.equal(isAccountNotFoundError(Object.assign(new Error("x"), { status: 500 })), false);
+  assert.equal(isAccountNotFoundError(new Error("x")), false);
+  assert.equal(isAccountNotFoundError(null), false);
 });

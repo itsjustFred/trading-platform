@@ -17,3 +17,12 @@ export function liveAccountLabel(account: LiveAccount): string {
 export function liveAccountOptionLabel(account: LiveAccount): string {
   return `${liveAccountLabel(account)} · ${account.broker} · ${account.is_demo ? "Demo" : "Live"}`;
 }
+
+/** True when an API error is the backend's 404 for an account id it does not know. */
+export function isAccountNotFoundError(error: unknown): boolean {
+  return (
+    typeof error === "object" &&
+    error !== null &&
+    (error as { status?: unknown }).status === 404
+  );
+}

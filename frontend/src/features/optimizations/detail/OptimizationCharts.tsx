@@ -10,7 +10,7 @@ import {
   YAxis,
 } from "recharts";
 
-import type { ScatterPoint } from "../../../lib/optimizationDetail";
+import { singleDistinctX, type ScatterPoint } from "../../../lib/optimizationDetail";
 import { CHART_COLORS } from "../../../ui";
 
 const AXIS_TICK = { fill: CHART_COLORS.text, fontSize: 11 };
@@ -49,7 +49,7 @@ export function ComparisonScatter({
   const line = diagonal([validation, test]);
   return (
     <div className="h-72 w-full">
-      <ResponsiveContainer width="100%" height="100%" minWidth={0} minHeight={1}>
+      <ResponsiveContainer width="100%" height="100%" minWidth={0} minHeight={1} initialDimension={{ width: 320, height: 240 }}>
         <ScatterChart margin={MARGIN}>
           <CartesianGrid strokeDasharray="3 3" stroke={CHART_COLORS.grid} />
           <XAxis type="number" dataKey="x" name="In-sample" stroke={CHART_COLORS.text} tick={AXIS_TICK} tickFormatter={formatTick} />
@@ -75,9 +75,18 @@ export function ParameterScatter({
 }: Readonly<{ points: ScatterPoint[]; parameter: string; yLabel: string }>) {
   const others = points.filter((point) => !point.isWinner);
   const winners = points.filter((point) => point.isWinner);
+  const only = singleDistinctX(points);
+  if (only !== null) {
+    return (
+      <div className="flex h-24 w-full items-center justify-center rounded-md border border-dashed border-border px-4 text-center text-xs text-muted-foreground">
+        All {points.length} trial{points.length === 1 ? "" : "s"} use {parameter} = {only}, so there is no
+        spread to plot. Widen this parameter's range to see its effect on the score.
+      </div>
+    );
+  }
   return (
     <div className="h-72 w-full">
-      <ResponsiveContainer width="100%" height="100%" minWidth={0} minHeight={1}>
+      <ResponsiveContainer width="100%" height="100%" minWidth={0} minHeight={1} initialDimension={{ width: 320, height: 240 }}>
         <ScatterChart margin={MARGIN}>
           <CartesianGrid strokeDasharray="3 3" stroke={CHART_COLORS.grid} />
           <XAxis type="number" dataKey="x" name={parameter} stroke={CHART_COLORS.text} tick={AXIS_TICK} tickFormatter={formatTick} />

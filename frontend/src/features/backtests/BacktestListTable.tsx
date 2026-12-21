@@ -55,7 +55,7 @@ export function BacktestListTable({
   const sortRight = { activeKey: sort, dir: order, onSort, align: "right" as const };
 
   return (
-    <Table>
+    <Table className="[&_td]:px-2 [&_th]:px-2">
       <THead>
         <tr>
           <Th className="w-8">
@@ -121,7 +121,7 @@ export function BacktestListTable({
                   preview={previews[item.id]}
                   startDate={item.start_date}
                   endDate={item.end_date}
-                  width={120}
+                  width={96}
                   height={32}
                 />
               </Td>

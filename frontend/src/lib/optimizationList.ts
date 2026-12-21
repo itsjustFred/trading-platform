@@ -10,6 +10,7 @@ import { toPercentPointsForKey } from "../api/metricScale.ts";
 import type { OptimizationSummary } from "../api/types.ts";
 import { compareMeasuredLast } from "./backtestListMetrics.ts";
 import type { OptimizationOosEvidence } from "./optimizationEvidence.ts";
+import { formatUsd } from "./statFormat.ts";
 
 export type OptimizationSortKey =
   | "created"
@@ -137,7 +138,7 @@ export function formatOptimizationScore(metricKey: string, value: number | null)
     return points == null ? null : `${points.toFixed(2)}%`;
   }
   if (metricKey === "total_pnl") {
-    return `$${value.toLocaleString("en-US", { maximumFractionDigits: 2 })}`;
+    return formatUsd(value, 2);
   }
   return value.toFixed(3);
 }

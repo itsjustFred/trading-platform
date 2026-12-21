@@ -62,8 +62,8 @@ test("percent metrics follow their declared payload scale", () => {
 });
 
 test("a delta is signed and a currency delta keeps its sign", () => {
-  assert.equal(formatCompareDelta(-250, metric("net_profit")), "-$250");
-  assert.equal(formatCompareDelta(12.5, metric("net_profit")), "+$12.5");
+  assert.equal(formatCompareDelta(-250, metric("net_profit")), "-$250.00");
+  assert.equal(formatCompareDelta(12.5, metric("net_profit")), "+$12.50");
   assert.equal(formatCompareDelta(3, metric("trade_count")), "+3");
 });
 

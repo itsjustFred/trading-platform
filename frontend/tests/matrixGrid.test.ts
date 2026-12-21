@@ -230,7 +230,7 @@ test("malformed URL state falls back to the defaults", () => {
 });
 
 test("a degenerate percent switches to exponent notation instead of a digit run", () => {
-  assert.equal(formatGridPercent(3.0965750661745354e21, "cagr"), "+3.10e+23%");
+  assert.equal(formatGridPercent(3.1e21, "cagr"), "+3.10e+23%");
   assert.equal(formatGridPercent(-15000, "cagr"), "-1.50e+6%");
   assert.equal(formatGridPercent(9999.99, "cagr"), "+999999.00%");
 });

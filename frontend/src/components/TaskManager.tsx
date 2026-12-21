@@ -7,7 +7,7 @@ import type { DataTaskStatusResponse } from "../api/types";
 import { isActiveTaskStatus } from "../lib/taskStatus";
 
 export function TaskManager({ collapsed = false }: { collapsed?: boolean } = {}) {
-  const [tasks, setTasks] = useState<DataTaskStatusResponse[]>([]);
+  const [tasks, setTasks] = useState<DataTaskStatusResponse[] | null>(null);
 
   useEffect(() => {
     let active = true;
@@ -39,7 +39,7 @@ export function TaskManager({ collapsed = false }: { collapsed?: boolean } = {})
   }, []);
 
   const activeTasks = useMemo(
-    () => tasks.filter((task) => isActiveTaskStatus(task.status)),
+    () => (tasks ?? []).filter((task) => isActiveTaskStatus(task.status)),
     [tasks],
   );
   const runningCount = useMemo(
@@ -51,7 +51,7 @@ export function TaskManager({ collapsed = false }: { collapsed?: boolean } = {})
       ).length,
     [activeTasks],
   );
-  const summaryLabel = `${runningCount} running · ${tasks.length} total`;
+  const summaryLabel = tasks === null ? "—" : `${runningCount} running · ${tasks.length} total`;
 
   return (
     <Link

@@ -346,7 +346,7 @@ export function TaskHubPage() {
               description={`${filteredTasks.length} of ${tasks.length} shown`}
             />
             <CardBody className="p-0">
-              <Table>
+              <Table className="[&_td]:px-2 [&_th]:px-2">
                 <THead>
                   <tr className="border-b border-border bg-muted/40 text-left text-[10px] uppercase tracking-wider text-muted-foreground">
                     <Th>Task</Th>
@@ -374,7 +374,7 @@ export function TaskHubPage() {
                           onClick={() => toggleExpanded(task)}
                         >
                           <Td className="h-12 whitespace-normal align-top">
-                            <div className="flex min-w-[14rem] items-start gap-2">
+                            <div className="flex min-w-[14rem] max-w-[26rem] items-start gap-2">
                               <span className="mt-0.5 flex h-6 w-6 shrink-0 items-center justify-center rounded border border-border bg-muted/40">
                                 {categoryIcon(taskCategory(task))}
                               </span>

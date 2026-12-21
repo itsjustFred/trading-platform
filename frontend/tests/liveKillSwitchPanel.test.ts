@@ -355,22 +355,41 @@ test("a halt on a scope missing from the account list still renders", async () =
 
 // ── interactions with the (mocked) API ───────────────────────────────────────
 
-test("entries is still the one-click halt: no dialog, no confirmed scope", async () => {
+test("every halt mode opens a confirm dialog and sends nothing until confirmed", async () => {
+  const expected: Array<[string, RegExp]> = [
+    ["Halt entries", /Halt new entries\?/],
+    ["Halt + orders", /Halt entries and cancel orders\?/],
+    ["Halt + flatten", /Flatten and halt\?/],
+  ];
+  for (const [label, title] of expected) {
+    await renderPanel({ accounts: [ACCOUNT] });
+    await click(findButton("acc-1", label));
+    assert.match(container.textContent ?? "", title, `${label} must open its dialog`);
+    assert.equal(globalThis.__ksApiCalls.length, 0, `${label} must not write before confirming`);
+    await click(dialogButton("Cancel"));
+    assert.equal(globalThis.__ksApiCalls.length, 0, `cancelling ${label} must not write`);
+    await cleanup();
+  }
+});
+
+test("flatten's dialog says it closes every open position", async () => {
+  await renderPanel({ accounts: [ACCOUNT] });
+  await click(findButton("acc-1", "Halt + flatten"));
+  assert.match(container.textContent ?? "", /closes every open position/);
+});
+
+test("confirming an entries halt echoes the scope", async () => {
   await renderPanel({ accounts: [ACCOUNT] });
 
   await click(findButton("acc-1", "Halt entries"));
+  await click(dialogButton("Confirm halt"));
 
   assert.equal(globalThis.__ksApiCalls.length, 1);
   const call = globalThis.__ksApiCalls[0];
   assert.equal(call.fn, "halt");
   assert.equal(call.scope, "acc-1");
   assert.equal(call.mode, "entries");
-  assert.equal(
-    (call.options as Record<string, unknown>).confirmedScope,
-    undefined,
-    "entries must not echo a confirmed scope",
-  );
-  assert.doesNotMatch(container.textContent ?? "", /Flatten and halt\?/);
+  assert.equal((call.options as Record<string, unknown>).confirmedScope, "acc-1");
 });
 
 test("flatten goes through the dialog and echoes the scope", async () => {
@@ -396,28 +415,7 @@ test("flatten goes through the dialog and echoes the scope", async () => {
   );
 });
 
-test("the one-click entries halt never carries a dialog reason", async () => {
-  // `reason` state is only non-empty while a halt dialog is open, and every
-  // close path resets it - so the entries path must not read it at all. The
-  // click below lands while the orders dialog is still open (jsdom does not
-  // hit-test the modal overlay): if requestHalt ever forwards `reason`
-  // instead of "", this pins it.
-  await renderPanel({ accounts: [ACCOUNT] });
-
-  await click(findButton("acc-1", "Halt + orders"));
-  await typeReason("typed for orders, not entries");
-  await click(findButton("acc-1", "Halt entries"));
-
-  const entriesCall = globalThis.__ksApiCalls.find((call) => call.mode === "entries");
-  assert.ok(entriesCall, "expected an entries halt call");
-  assert.equal(
-    ((entriesCall.options as Record<string, unknown>).reason as string).trim(),
-    "",
-    "the one-click entries halt must send an empty reason",
-  );
-});
-
-test("a cancelled dialog does not leak its reason into a later one-click halt", async () => {
+test("a cancelled dialog does not leak its reason into a later halt", async () => {
   await renderPanel({ accounts: [ACCOUNT] });
 
   await click(findButton("acc-1", "Halt + orders"));
@@ -425,14 +423,26 @@ test("a cancelled dialog does not leak its reason into a later one-click halt", 
   await click(dialogButton("Cancel"));
 
   await click(findButton("acc-1", "Halt entries"));
+  await click(dialogButton("Confirm halt"));
 
   const call = globalThis.__ksApiCalls[0];
   assert.equal(call.mode, "entries");
   assert.equal(
     ((call.options as Record<string, unknown>).reason as string).trim(),
     "",
-    "a stale reason must not ride along on the one-click halt",
+    "a stale reason must not ride along on the next halt",
   );
+});
+
+test("the reason typed in an entries dialog is sent with the halt", async () => {
+  await renderPanel({ accounts: [ACCOUNT] });
+
+  await click(findButton("acc-1", "Halt entries"));
+  await typeReason("incident 42");
+  await click(dialogButton("Confirm halt"));
+
+  const call = globalThis.__ksApiCalls[0];
+  assert.equal((call.options as Record<string, unknown>).reason, "incident 42");
 });
 
 test("escalating an entries halt confirms orders with the scope echoed", async () => {
@@ -477,6 +487,7 @@ test("a failed halt surfaces the server's error message", async () => {
   };
 
   await click(findButton("acc-1", "Halt entries"));
+  await click(dialogButton("Confirm halt"));
 
   const errorToast = (globalThis.__ksToasts ?? []).find(
     (toast) => toast.tone === "error",
@@ -494,6 +505,7 @@ test("a failed halt with an empty Error still shows the fallback", async () => {
   };
 
   await click(findButton("acc-1", "Halt entries"));
+  await click(dialogButton("Confirm halt"));
 
   const errorToast = (globalThis.__ksToasts ?? []).find(
     (toast) => toast.tone === "error",

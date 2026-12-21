@@ -231,6 +231,8 @@ export type StrategyBacktestSortKey =
 /** The backtest rows the detail page renders, with metrics joined by id. */
 export interface StrategyBacktestRow {
   id: string;
+  /** Canonical id of the matched `/api/backtests/all` item, when it differs from `id`. */
+  metadataId?: string | null;
   title: string;
   notes: string;
   strategySlug: string;
@@ -343,6 +345,7 @@ export function buildStrategyBacktestRows(
         : null;
     return {
       id: backtest.id,
+      metadataId: item?.id ?? null,
       title: backtest.title || backtest.id,
       notes: backtest.notes ?? "",
       strategySlug: backtest.strategy_slug || detail.slug,
@@ -487,4 +490,14 @@ export function filterOptimizationsForStrategy(
 ): OptimizationSummary[] {
   const ids = new Set(backtestIds);
   return optimizations.filter((optimization) => ids.has(optimization.base_backtest_id));
+}
+
+/**
+ * Every id a strategy's backtest answers to: the embedded (legacy) id and the
+ * canonical metadata id. Optimizations reference the canonical `native-...` id.
+ */
+export function strategyBacktestIds(
+  rows: readonly Pick<StrategyBacktestRow, "id" | "metadataId">[],
+): string[] {
+  return rows.flatMap((row) => (row.metadataId ? [row.id, row.metadataId] : [row.id]));
 }

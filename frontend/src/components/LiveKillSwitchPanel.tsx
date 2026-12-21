@@ -35,7 +35,7 @@ const HALT_MODES: ReadonlyArray<{
   {
     mode: "entries",
     label: "Halt entries",
-    title: "Refuse new entries only. Working orders and open positions are left alone - one click, no confirmation.",
+    title: "Refuse new entries only. Working orders and open positions are left alone Requires confirmation.",
   },
   {
     mode: "orders",
@@ -182,15 +182,10 @@ export function LiveKillSwitchPanel({
   const haltModeFor = (scope: string): string | null =>
     state?.halts.find((halt) => halt.scope === scope)?.mode ?? null;
 
-  // `entries` is the deliberate one-click stop: it refuses new entries and can
-  // cost nothing, so an incident must not route it through a dialog. Every
-  // other action moves money or re-enables trading and is confirmed first -
-  // the dialog is the UI's half of the server's confirmed_scope requirement.
+  // Every action is confirmed first: an accidental click on an unconfirmed
+  // "Halt entries" was observed to halt a whole backend. The dialog is also the
+  // UI's half of the server's confirmed_scope requirement.
   const requestHalt = (scope: string, mode: LiveKillSwitchMode) => {
-    if (mode === "entries") {
-      void runHalt(scope, mode, undefined, "");
-      return;
-    }
     setReason("");
     setPending({ kind: "halt", scope, mode });
   };
@@ -442,7 +437,8 @@ function pendingTitle(pending: PendingKillSwitchAction | null): string {
   if (pending.kind === "resume") {
     return "Resume trading?";
   }
-  return pending.mode === "flatten" ? "Flatten and halt?" : "Confirm kill switch halt";
+  if (pending.mode === "entries") return "Halt new entries?";
+  return pending.mode === "flatten" ? "Flatten and halt?" : "Halt entries and cancel orders?";
 }
 
 function pendingDescription(
@@ -460,10 +456,14 @@ function pendingDescription(
     pending.mode === "flatten"
       ? " It also cancels every working order, closes every open position and sweeps the protections the flatten orphaned - this moves money at the broker."
       : pending.mode === "orders"
-        ? " It also cancels every working order on this scope."
-        : "";
+        ? " It also cancels every working order on this scope; open positions are left alone."
+        : " Working orders and open positions are left alone.";
+  // The global row's label already names its scope ("All accounts (global)").
+  const target = scopeLabel.includes(`(${pending.scope})`)
+    ? scopeLabel
+    : `${scopeLabel} (${pending.scope})`;
   return (
-    `Halt ${scopeLabel} (${pending.scope}) in '${pending.mode}' mode.${consequence} The halt is ` +
+    `Halt ${target} in '${pending.mode}' mode.${consequence} The halt is ` +
     `persisted and the daemon enforces it on every tick, across restarts.`
   );
 }

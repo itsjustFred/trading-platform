@@ -14,7 +14,7 @@ import type {
   EquityPoint,
 } from "../api/types.ts";
 import { compareRow, type CompareDirection } from "./compareStats.ts";
-import { UNAVAILABLE_STAT_TEXT } from "./statFormat.ts";
+import { formatUsd, UNAVAILABLE_STAT_TEXT } from "./statFormat.ts";
 import type { Tone } from "../ui/tone.ts";
 
 export type CompareStatKey = keyof BacktestsCompareResponse["backtest1"]["stats"];
@@ -92,7 +92,7 @@ export function formatCompareValue(value: number | null, metric: CompareMetric):
   if (finite === null) return UNAVAILABLE_STAT_TEXT;
   switch (metric.format) {
     case "currency":
-      return `$${finite.toLocaleString("en-US", { maximumFractionDigits: 2 })}`;
+      return formatUsd(finite, 2);
     case "percent": {
       const points = percentPointsOf(finite, metric);
       return points === null ? UNAVAILABLE_STAT_TEXT : `${points.toFixed(2)}%`;
@@ -110,7 +110,7 @@ export function formatCompareDelta(delta: number | null, metric: CompareMetric):
   if (finite === null) return UNAVAILABLE_STAT_TEXT;
   switch (metric.format) {
     case "currency":
-      return `${finite >= 0 ? "+" : "-"}$${Math.abs(finite).toLocaleString("en-US", { maximumFractionDigits: 2 })}`;
+      return `${finite >= 0 ? "+" : "-"}${formatUsd(Math.abs(finite), 2)}`;
     case "percent": {
       const points = percentPointsOf(finite, metric);
       if (points === null) return UNAVAILABLE_STAT_TEXT;

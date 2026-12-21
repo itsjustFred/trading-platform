@@ -14,7 +14,7 @@ import {
   useLiveDetailData,
 } from "../features/live-detail/useLiveDetailData";
 import { describeError } from "../lib/errorMessage";
-import { liveAccountLabel } from "../lib/liveAccount";
+import { isAccountNotFoundError, liveAccountLabel } from "../lib/liveAccount";
 import { liveEquityCurves } from "../lib/liveDetailEquity";
 import { parseLiveDetailTab, type LiveDetailTab } from "../lib/liveDetailTab";
 import { toDetailTradeRows } from "../lib/liveTradeRows";
@@ -119,6 +119,24 @@ export function LiveDetailPage() {
         <PageHeader title="Live account" actions={<ButtonLink to="/live" variant="outline">Back</ButtonLink>} />
         <PageBody>
           <ErrorState title="Missing account id" error="Open a live account from the Live hub." />
+        </PageBody>
+      </div>
+    );
+  }
+
+  if (isAccountNotFoundError(positionsQuery.error)) {
+    return (
+      <div className="flex min-h-full flex-col">
+        <PageHeader
+          title="Account not found"
+          description={accountId}
+          actions={<ButtonLink to="/live" variant="outline" icon={<ArrowLeft className="h-3.5 w-3.5" />}>Back</ButtonLink>}
+        />
+        <PageBody>
+          <EmptyState
+            title="Account not found"
+            description={`The backend does not know a live account with id "${accountId}". Pick an account from the Live hub.`}
+          />
         </PageBody>
       </div>
     );

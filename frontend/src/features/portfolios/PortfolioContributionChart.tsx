@@ -51,7 +51,7 @@ export function PortfolioContributionChart({
   const data = contributionChartData(rows);
   return (
     <div className="h-72 w-full">
-      <ResponsiveContainer width="100%" height="100%" minWidth={0} minHeight={1}>
+      <ResponsiveContainer width="100%" height="100%" minWidth={0} minHeight={1} initialDimension={{ width: 320, height: 240 }}>
         <BarChart data={data} margin={{ top: 8, right: 12, bottom: 4, left: 0 }}>
           <CartesianGrid strokeDasharray="3 3" stroke={CHART_COLORS.grid} />
           <XAxis dataKey="name" stroke={CHART_COLORS.text} tick={{ fill: CHART_COLORS.text, fontSize: 11 }} />

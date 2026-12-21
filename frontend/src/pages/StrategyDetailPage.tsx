@@ -12,6 +12,7 @@ import { describeError } from "../lib/errorMessage";
 import {
   buildStrategyBacktestRows,
   filterOptimizationsForStrategy,
+  strategyBacktestIds,
   isMeasured,
 } from "../lib/strategyList";
 import { StrategyLabels } from "../features/strategies/StrategyLabels";
@@ -65,7 +66,7 @@ export function StrategyDetailPage() {
       detail
         ? filterOptimizationsForStrategy(
             optimizationsQuery.data ?? [],
-            rows.map((row) => row.id),
+            strategyBacktestIds(rows),
           )
         : [],
     [detail, optimizationsQuery.data, rows],

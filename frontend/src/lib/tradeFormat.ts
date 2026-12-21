@@ -38,3 +38,16 @@ export function formatTradeQuantity(value: number | null | undefined): string {
     maximumFractionDigits: 4,
   });
 }
+
+/**
+ * Position size for a table cell: whole units from 1,000 up (`107,708`), two
+ * decimals from 10 (`28.75`), four below that (`0.1234`). An unknown size is
+ * the em dash.
+ */
+export function formatTradeSize(value: number | null | undefined): string {
+  const numeric = finiteOrNull(value);
+  if (numeric === null) return UNAVAILABLE_STAT_TEXT;
+  const magnitude = Math.abs(numeric);
+  const maximumFractionDigits = magnitude >= 1000 ? 0 : magnitude >= 10 ? 2 : 4;
+  return numeric.toLocaleString("en-US", { minimumFractionDigits: 0, maximumFractionDigits });
+}

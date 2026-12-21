@@ -5,6 +5,8 @@ import type { OptimizationTrial, ThreeWayPayload } from "../src/api/types.ts";
 import {
   buildComparisonRows,
   formatStatCell,
+  optimizationPeriodLabel,
+  singleDistinctX,
   numericParameterNames,
   overfittingState,
   parameterScatter,
@@ -158,10 +160,33 @@ test("overfitting state is passed, flagged, or not computed without a three-way 
 });
 
 test("stat cells format each stat family and show unknowns as null", () => {
-  assert.equal(formatStatCell("total_pnl", 1234.5), "$1,234.5");
+  assert.equal(formatStatCell("total_pnl", 1234.5), "$1,234.50");
   assert.equal(formatStatCell("total_trades", 41.7), "42");
   assert.equal(formatStatCell("sharpe_ratio", 1.23456), "1.235");
   assert.equal(formatStatCell("sharpe_ratio", null), null);
   assert.equal(formatStatCell("sharpe_ratio", "1.2"), null);
   assert.equal(formatStatCell("sharpe_ratio", Number.NaN), null);
+});
+
+test("negative total_pnl puts the sign before the dollar sign", () => {
+  assert.equal(formatStatCell("total_pnl", -3664.52), "-$3,664.52");
+  assert.equal(formatStatCell("total_pnl", 5857.3), "$5,857.30");
+});
+
+test("optimizationPeriodLabel spans the holdout and names the splits", () => {
+  const base = {
+    train_period: { start: "2018-01-01T00:00:00+00:00", end: "2022-10-18" },
+    test_period: { start: "2022-10-19", end: "2024-05-25T14:24:00+00:00" },
+  };
+  assert.equal(
+    optimizationPeriodLabel({ ...base, three_way: { segments: { test: { end: "2025-12-31T23:59:59+00:00" } } } }),
+    "2018-01-01 → 2025-12-31 (train / validation / test)",
+  );
+  assert.equal(optimizationPeriodLabel(base), "2018-01-01 → 2024-05-25 (train / test)");
+});
+
+test("singleDistinctX finds an unvaried parameter", () => {
+  assert.equal(singleDistinctX([{ x: 20 }, { x: 20 }, { x: 20 }]), 20);
+  assert.equal(singleDistinctX([{ x: 20 }, { x: 25 }]), null);
+  assert.equal(singleDistinctX([]), null);
 });

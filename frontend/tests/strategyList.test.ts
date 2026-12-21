@@ -14,6 +14,7 @@ import {
   filterStrategies,
   sortStrategyBacktests,
   sortStrategies,
+  strategyBacktestIds,
   strategyBestSharpe,
   strategyLabels,
 } from "../src/lib/strategyList.ts";
@@ -343,6 +344,39 @@ test("filterOptimizationsForStrategy keeps only optimizations on the strategy's 
   ];
   assert.deepEqual(
     filterOptimizationsForStrategy(optimizations, ["bt-1"]).map((optimization) => optimization.id),
+    ["opt-1"],
+  );
+});
+test("optimizations on the canonical metadata id are found from the legacy strategy-detail id", () => {
+  const detail = {
+    slug: "donchian",
+    name: "Donchian",
+    backtests: [
+      {
+        id: "donchian_20261220_221211",
+        title: "Donchian",
+        strategy_slug: "donchian",
+        engine: "native",
+        symbols: ["EURUSD"],
+        timeframes: ["1d"],
+        backtest_start: "2020-01-01",
+        backtest_end: "2024-01-01",
+        trade_count: 46,
+        created_at: "2026-12-20T22:12:11Z",
+      },
+    ],
+  } as unknown as Parameters<typeof buildStrategyBacktestRows>[0];
+  const metadata = [
+    { id: "native-donchian-20261220-221210", strategy_slug: "donchian", strategy_name: "Donchian", symbols: ["EURUSD"], timeframe: "1d", start_date: "2020-01-01", end_date: "2024-01-01", trade_count: 46 },
+  ] as unknown as Parameters<typeof buildStrategyBacktestRows>[1];
+  const rows = buildStrategyBacktestRows(detail, metadata);
+  assert.equal(rows[0]?.metadataId, "native-donchian-20261220-221210");
+  const optimizations = [
+    { id: "opt-1", base_backtest_id: "native-donchian-20261220-221210" },
+    { id: "opt-2", base_backtest_id: "other" },
+  ] as unknown as OptimizationSummary[];
+  assert.deepEqual(
+    filterOptimizationsForStrategy(optimizations, strategyBacktestIds(rows)).map((o) => o.id),
     ["opt-1"],
   );
 });

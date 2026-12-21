@@ -69,6 +69,7 @@ type PortfolioStatsView = {
   win_rate?: number | null;
   psr?: number | null;
   p_value?: number | null;
+  profit_factor?: number | null;
   correlation_matrix?: CorrelationMatrix;
 };
 
@@ -82,6 +83,7 @@ const EMPTY_STATS: PortfolioStatsView = {
   win_rate: null,
   psr: null,
   p_value: null,
+  profit_factor: null,
   correlation_matrix: {},
 };
 
@@ -400,7 +402,13 @@ export function PortfolioDetailPage() {
             format="percent"
             percentScale={requireMetricScale("portfolio_combined_stats", "total_return")}
           />
-          <StatCard label="Net Profit" value={stats.net_profit} format="currency" />
+          <StatCard
+            label="Net Profit"
+            value={stats.net_profit}
+            format="currency"
+            subtitle="from the combined equity curve"
+            title="Combined equity end minus start. It can differ from the sum of the trade P&L shown in the Trades tab (open or unrealised P&L and rounding are in the equity curve)."
+          />
           <StatCard
             label="Sharpe (higher = better)"
             value={formatRatioStat(stats.sharpe)}
@@ -447,6 +455,11 @@ export function PortfolioDetailPage() {
                   ? "var(--color-success)"
                   : "var(--color-destructive)"
             }
+          />
+          <StatCard
+            label="Profit Factor (higher = better)"
+            value={formatRatioStat(stats.profit_factor, 2)}
+            title="Gross profit divided by gross loss over the combined trades."
           />
         </div>
 

@@ -491,6 +491,10 @@ export interface PortfolioTradeTableRow {
   id: string;
   date: string;
   time: string;
+  /** ISO entry timestamp (UTC), "" when the trade carries none. */
+  entryTime: string;
+  /** ISO exit timestamp (UTC), "" when the trade carries none. */
+  exitTime: string;
   strategy: string;
   symbol: string;
   side: string;
@@ -535,6 +539,8 @@ export function mapPortfolioTradeRows(
       ),
       date,
       time,
+      entryTime: String(trade.entry_time_iso || ""),
+      exitTime: String(trade.exit_time_iso || trade.time || ""),
       strategy: strategyLabel,
       symbol,
       side: String(trade.direction || "LONG"),

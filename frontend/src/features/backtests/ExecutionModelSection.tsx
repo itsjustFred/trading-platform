@@ -92,10 +92,7 @@ export function ExecutionModelSection({
         <Field
           label="Fees"
           required
-          error={
-            errors.fees ??
-            (selectedFeeMode === "" ? "Declare the trading costs" : undefined)
-          }
+          error={errors.fees}
           help="The backend refuses runs without a cost declaration. Choose No fees, Custom, or the strategy default when the strategy already declares its fee."
         >
           {(id) => (

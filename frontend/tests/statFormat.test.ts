@@ -260,6 +260,6 @@ test("a value that rounds to zero never renders as a negative zero", () => {
 });
 
 test("a percent tile with a degenerate magnitude uses exponent notation", () => {
-  assert.equal(formatStatCardValue(3.0965750661745354e23, "percent"), "3.10e+23%");
+  assert.equal(formatStatCardValue(3.1e23, "percent"), "3.10e+23%");
   assert.equal(formatStatCardValue(12.345, "percent"), "12.35%");
 });

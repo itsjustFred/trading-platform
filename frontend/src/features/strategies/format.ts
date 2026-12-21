@@ -8,16 +8,11 @@ export function formatCount(value: number): string {
   return Number.isFinite(value) ? value.toLocaleString("en-US") : "—";
 }
 
+/** ISO calendar date (UTC), `2026-12-21`, matching the other list pages. */
 export function formatDate(value: string | null | undefined): string {
   if (!value) return "—";
   const date = new Date(value);
-  return Number.isNaN(date.getTime())
-    ? "—"
-    : date.toLocaleDateString("en-US", {
-        year: "2-digit",
-        month: "short",
-        day: "2-digit",
-      });
+  return Number.isNaN(date.getTime()) ? "—" : date.toISOString().slice(0, 10);
 }
 
 function isUnavailable(value: number | null | undefined): value is null | undefined {

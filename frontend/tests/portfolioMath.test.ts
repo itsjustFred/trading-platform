@@ -317,6 +317,8 @@ test("portfolio trades map to table rows and trade chart links", () => {
   assert.equal(rows[0].side, "long");
   assert.equal(rows[0].pnl, 12.5);
   assert.equal(rows[0].exitPrice, 1.2);
+  assert.equal(rows[0].entryTime, "");
+  assert.equal(rows[0].exitTime, "2026-01-02T03:04:05Z");
   assert.equal(
     tradeChartLink({ backtest_id: "bt-a", nr: 3 }),
     "/backtests/bt-a/trade/3",
@@ -356,4 +358,25 @@ test("a missing or non-finite component count is unknown, not zero", () => {
   assert.equal(summaryComponentCount({ strategy_count: Number.NaN }), null);
   assert.equal(summaryComponentCount({ strategy_count: Number.POSITIVE_INFINITY }), null);
   assert.equal(summaryComponentCount({ strategy_count: -1 }), null);
+});
+
+test("portfolio trade rows carry entry and exit timestamps separately", () => {
+  const [row] = mapPortfolioTradeRows([
+    {
+      id: "c1-1",
+      time: "2018-05-01T00:00:00+00:00",
+      entry_time_iso: "2018-03-25T00:00:00+00:00",
+      exit_time_iso: "2018-05-01T00:00:00+00:00",
+      symbol: "XAUUSD",
+      direction: "LONG",
+      pnl: -850.09,
+      pnl_pct: -2.43,
+      exit_reason: "signal",
+      strategy: "s",
+    },
+  ]);
+  assert.equal(row.entryTime, "2018-03-25T00:00:00+00:00");
+  assert.equal(row.exitTime, "2018-05-01T00:00:00+00:00");
+  assert.equal(row.pnlPct, -2.43);
+  assert.equal(row.exitReason, "signal");
 });

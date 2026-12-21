@@ -6,6 +6,7 @@ import {
   LineSeries,
   createChart,
   type Time,
+  type TickMarkType,
 } from "lightweight-charts";
 
 import {
@@ -15,6 +16,7 @@ import {
   parseDrawdownUnit,
   type DrawdownUnit,
 } from "../../lib/drawdown.ts";
+import { formatTimeTick } from "../../lib/chartTicks.ts";
 import { cn } from "../cn";
 import { CHART_COLORS, chartLocale } from "./chartTheme";
 import { normalizeEquitySeries, type EquityChartPoint } from "./equitySeries";
@@ -114,6 +116,8 @@ export function EquityChart({
       timeScale: {
         borderColor: CHART_COLORS.border,
         timeVisible,
+        tickMarkFormatter: (time: Time, tickType: TickMarkType) =>
+          formatTimeTick(time as number | string | { year: number; month: number; day: number }, tickType),
         minBarSpacing: 0.05,
         fixLeftEdge: true,
         fixRightEdge: true,

@@ -149,7 +149,7 @@ test("formatOptimizationScore shows null for unknown values and keeps the scales
   assert.equal(formatOptimizationScore("sharpe_ratio", null), null);
   assert.equal(formatOptimizationScore("sharpe_ratio", Number.NaN), null);
   assert.equal(formatOptimizationScore("sharpe_ratio", 1.23456), "1.235");
-  assert.equal(formatOptimizationScore("total_pnl", 1234.5), "$1,234.5");
+  assert.equal(formatOptimizationScore("total_pnl", 1234.5), "$1,234.50");
   assert.equal(formatOptimizationScore("p_value", 0.0123), "0.012");
 });
 

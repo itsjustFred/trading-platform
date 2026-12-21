@@ -19,6 +19,7 @@ import type {
   ThreeWayPayload,
 } from "../api/types.ts";
 import { measuredOrNull } from "./backtestListMetrics.ts";
+import { formatUsd } from "./statFormat.ts";
 
 export interface ComparisonRow {
   trial: number;
@@ -162,7 +163,7 @@ export function formatStatCell(key: string, value: OptimizationStatValue): strin
     return null;
   }
   if (key === "total_pnl") {
-    return `$${value.toLocaleString("en-US", { maximumFractionDigits: 2 })}`;
+    return formatUsd(value, 2);
   }
   if (key === "cagr" || key === "win_rate" || key === "max_drawdown_pct") {
     const points = toPercentPointsForKey("optimization_panel_stats", key, value);
@@ -172,4 +173,28 @@ export function formatStatCell(key: string, value: OptimizationStatValue): strin
     return value.toFixed(0);
   }
   return value.toFixed(3);
+}
+
+/**
+ * The full period an optimization covers, with its splits named. A three-way
+ * run's legacy `test_period` is the validation segment, so the holdout end comes
+ * from `three_way.segments.test`; a two-way run is train + test.
+ */
+export function optimizationPeriodLabel(optimization: {
+  train_period: { start: string; end: string };
+  test_period: { start: string; end: string };
+  three_way?: { segments: { test: { end: string } } } | null;
+}): string {
+  const start = optimization.train_period.start.slice(0, 10);
+  const holdoutEnd = optimization.three_way?.segments.test.end ?? optimization.test_period.end;
+  const end = holdoutEnd.slice(0, 10);
+  const splits = optimization.three_way ? "train / validation / test" : "train / test";
+  return `${start || "?"} → ${end || "?"} (${splits})`;
+}
+
+/** The single x value when every point shares it (a parameter the run did not vary), else `null`. */
+export function singleDistinctX(points: readonly { x: number }[]): number | null {
+  if (points.length === 0) return null;
+  const first = points[0].x;
+  return points.every((point) => point.x === first) ? first : null;
 }

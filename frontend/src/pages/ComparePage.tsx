@@ -16,6 +16,7 @@ import {
 
 import { compareBacktests } from "../api/client";
 import type { BacktestCompareSide, BacktestsCompareResponse } from "../api/types";
+import { formatUsd } from "../lib/statFormat";
 import { describeError } from "../lib/errorMessage";
 import {
   COMPARE_METRICS,
@@ -128,13 +129,13 @@ function ComparisonCharts({ data }: Readonly<{ data: BacktestsCompareResponse }>
         <CardHeader title="Equity overlay" />
         <CardBody>
           <div className="h-[340px] w-full">
-            <ResponsiveContainer width="100%" height="100%">
+            <ResponsiveContainer width="100%" height="100%" minWidth={0} minHeight={1} initialDimension={{ width: 320, height: 240 }}>
               <LineChart data={equityRows}>
                 <CartesianGrid strokeDasharray="3 3" stroke={GRID_STROKE} />
                 <XAxis dataKey="label" minTickGap={30} {...AXIS} />
-                <YAxis {...AXIS} />
+                <YAxis {...AXIS} domain={["auto", "auto"]} tickFormatter={(value: number) => formatUsd(value, 0)} width={80} />
                 <Tooltip />
-                <Legend />
+                <Legend itemSorter={null} />
                 <Line type="monotone" dataKey="first" stroke={SIDES[0].color} dot={false} strokeWidth={2} name={names[0]} />
                 <Line type="monotone" dataKey="second" stroke={SIDES[1].color} dot={false} strokeWidth={2} name={names[1]} />
               </LineChart>
@@ -146,13 +147,13 @@ function ComparisonCharts({ data }: Readonly<{ data: BacktestsCompareResponse }>
         <CardHeader title="Trade distribution" />
         <CardBody>
           <div className="h-[280px] w-full">
-            <ResponsiveContainer width="100%" height="100%">
+            <ResponsiveContainer width="100%" height="100%" minWidth={0} minHeight={1} initialDimension={{ width: 320, height: 240 }}>
               <BarChart data={distributionRows}>
                 <CartesianGrid strokeDasharray="3 3" stroke={GRID_STROKE} />
                 <XAxis dataKey="name" {...AXIS} />
                 <YAxis {...AXIS} />
                 <Tooltip />
-                <Legend />
+                <Legend itemSorter={null} />
                 <Bar dataKey="first" fill={SIDES[0].color} name={names[0]} radius={[4, 4, 0, 0]} />
                 <Bar dataKey="second" fill={SIDES[1].color} name={names[1]} radius={[4, 4, 0, 0]} />
               </BarChart>
