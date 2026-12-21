@@ -2224,3 +2224,42 @@ def test_replay_drops_a_trade_rescaled_below_one_lot_step(first_pnl):
 def test_replay_refuses_a_malformed_lot_step_stamp(stamp):
     with pytest.raises(ValueError, match="lot_step"):
         _replay_lot_step_pair(0.0, stamp=stamp)
+
+
+@pytest.mark.parametrize("symbols", [("AAA",), ("AAA", "BBB")])
+def test_a_stopless_market_order_is_floored_and_the_drop_count_published(
+    tmp_path, symbols
+):
+    # No stop at all: the fill re-sizes from the 2% fallback stop
+    # (1000 / 2 = 500 units), so the 300 step binds there too.
+    from runner.engines.contract import LOT_STEP_DROPPED_KEY
+    from runner.engines.native_adapter import NativeAdapter
+    from shared import ohlcv_store
+    from tests.builders import make_backtest_config
+
+    for symbol in symbols:
+        ohlcv_store.write_frame(
+            tmp_path, "test_source", symbol, "1h",
+            _ohlcv_frame(_flat_bars(40)), asset_class="forex",
+        )
+    strategy_path = tmp_path / "two_symbol_entry.py"
+    strategy_path.write_text(_TWO_SYMBOL_STRATEGY)
+    config = make_backtest_config(
+        strategy_name="two_symbol_entry",
+        symbols=list(symbols),
+        timeframe="1h",
+        start_date="2024-01-01",
+        end_date="2024-01-10",
+        initial_capital=100_000.0,
+        risk_per_trade_pct=0.01,
+        parameters={"fees": "zero", "slippage": "none", "lot_step": 300.0},
+        data_dir=str(tmp_path),
+    )
+
+    result = NativeAdapter().run(config, str(strategy_path))
+
+    assert [t.quantity for t in result.trades] == [300.0] * len(symbols)
+    if len(symbols) > 1:
+        assert result.stats[LOT_STEP_DROPPED_KEY] == 0
+    else:
+        assert LOT_STEP_DROPPED_KEY not in result.stats
