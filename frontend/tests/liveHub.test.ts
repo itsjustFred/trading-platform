@@ -10,7 +10,7 @@ import {
   parseDeploymentFilters,
   serializeDeploymentFilters,
 } from "../src/lib/liveHub.ts";
-import { buildLiveHubFallbackStats } from "../src/lib/liveHubStats.ts";
+import { buildLiveHubFallbackStats, withoutUnpricedPnl } from "../src/lib/liveHubStats.ts";
 
 const ACCOUNTS: LiveAccount[] = [
   { id: "acc-1", name: "Main", broker: "alpaca", balance: 1000, is_demo: true },
@@ -124,4 +124,14 @@ test("fallback stats with no trades report an unknown win rate, not 0%", () => {
   const stats = buildLiveHubFallbackStats([], [], null);
   assert.equal(stats.tradesCount, 0);
   assert.ok(Number.isNaN(stats.winRate));
+});
+
+test("an unpriced P&L is unknown with its reason, the other figures stay", () => {
+  const stats = { ...buildLiveHubFallbackStats([], [], null), tradesCount: 3, totalPnl: -170_303 };
+
+  const gated = withoutUnpricedPnl(stats, "no contract size");
+  assert.ok(Number.isNaN(gated.totalPnl));
+  assert.equal(gated.missingReasons?.total_pnl, "no contract size");
+  assert.equal(gated.tradesCount, 3);
+  assert.equal(withoutUnpricedPnl(stats, null).totalPnl, -170_303);
 });

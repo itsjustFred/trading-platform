@@ -14,10 +14,11 @@ import {
   useLiveDetailData,
 } from "../features/live-detail/useLiveDetailData";
 import { describeError } from "../lib/errorMessage";
-import { isAccountNotFoundError, liveAccountLabel } from "../lib/liveAccount";
+import { isAccountNotFoundError, liveAccountLabel, unpricedPnlReason } from "../lib/liveAccount";
+import { withoutUnpricedPnl } from "../lib/liveDetailStats";
 import { liveEquityCurves } from "../lib/liveDetailEquity";
 import { parseLiveDetailTab, type LiveDetailTab } from "../lib/liveDetailTab";
-import { toDetailTradeRows } from "../lib/liveTradeRows";
+import { toLiveFillRows } from "../lib/liveTradeRows";
 import {
   Button,
   ButtonLink,
@@ -59,7 +60,7 @@ export function LiveDetailPage() {
     () => [{ label: "Balance", data: curves.balance, color: CHART_COLORS.primary }],
     [curves.balance],
   );
-  const tradeRows = useMemo(() => toDetailTradeRows(data?.trades ?? []), [data?.trades]);
+  const fillRows = useMemo(() => toLiveFillRows(data?.trades ?? []), [data?.trades]);
 
   const updateTab = (value: LiveDetailTab) => {
     setSearchParams(
@@ -169,8 +170,9 @@ export function LiveDetailPage() {
     );
   }
 
+  const stats = withoutUnpricedPnl(data.stats, unpricedPnlReason(account));
   const tabItems: TabItem<LiveDetailTab>[] = [
-    { value: "trades", label: "Trades", count: data.trades.length },
+    { value: "trades", label: "Fills", count: data.trades.length },
     { value: "stats", label: "Stats" },
     { value: "deployments", label: "Deployments", count: accountDeployments.length },
   ];
@@ -182,7 +184,7 @@ export function LiveDetailPage() {
 
       <PageBody>
         <LiveDetailKpis
-          stats={data.stats}
+          stats={stats}
           openPositions={positionsQuery.data ? positionsQuery.data.positions.length : null}
         />
 
@@ -203,18 +205,18 @@ export function LiveDetailPage() {
 
         {tab === "trades" ? (
           <Card>
-            <CardHeader title="Trades & slippage" description={`${data.trades.length} fills`} />
-            {tradeRows.length === 0 ? (
+            <CardHeader title="Fills & slippage" description={`${data.trades.length} fills`} />
+            {fillRows.length === 0 ? (
               <EmptyState title="No fills captured yet" />
             ) : (
               <div className="overflow-hidden">
-                <LiveTradesTable trades={tradeRows} showCommission />
+                <LiveTradesTable fills={fillRows} />
               </div>
             )}
           </Card>
         ) : null}
 
-        {tab === "stats" ? <LiveDetailStatsTab stats={data.stats} /> : null}
+        {tab === "stats" ? <LiveDetailStatsTab stats={stats} /> : null}
 
         {tab === "deployments" ? (
           <LiveDetailDeploymentsTab

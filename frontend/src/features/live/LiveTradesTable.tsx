@@ -1,18 +1,10 @@
 import { Badge, Table, Td, Th, THead, Tr } from "../../ui";
-import type { LiveTradeRow } from "../../lib/liveTradeRows";
-import {
-  formatSignedPercent,
-  formatSignedUsd,
-  formatUsd,
-  UNAVAILABLE_STAT_TEXT,
-} from "../../lib/statFormat";
+import type { LiveFillRow } from "../../lib/liveTradeRows";
+import { formatUsd, UNAVAILABLE_STAT_TEXT } from "../../lib/statFormat";
 import { formatLivePrice, formatLiveQty, formatLiveTime, signedTextClass } from "./liveFormat";
 
-/** Closed trades of a live account. Unknown P&L and fees show as the em dash. */
-export function LiveTradesTable({
-  trades,
-  showCommission = false,
-}: Readonly<{ trades: readonly LiveTradeRow[]; showCommission?: boolean }>) {
+/** Fills of a live account: signal price against fill price. Unknown values show as the em dash. */
+export function LiveTradesTable({ fills }: Readonly<{ fills: readonly LiveFillRow[] }>) {
   return (
     <Table>
       <THead>
@@ -21,39 +13,34 @@ export function LiveTradesTable({
           <Th>Symbol</Th>
           <Th>Side</Th>
           <Th align="right">Size</Th>
-          <Th align="right">Entry</Th>
-          <Th align="right">Exit</Th>
-          <Th align="right">PnL</Th>
-          <Th align="right">PnL %</Th>
-          {showCommission ? <Th align="right">Commission</Th> : null}
-          <Th>Exit reason</Th>
-          <Th>Duration</Th>
+          <Th align="right">Signal price</Th>
+          <Th align="right">Fill price</Th>
+          <Th align="right">Slippage (bps, + = worse)</Th>
+          <Th align="right">Commission</Th>
+          <Th>Reason</Th>
         </tr>
       </THead>
       <tbody>
-        {trades.map((trade) => (
-          <Tr key={trade.id}>
-            <Td className="font-mono tabular-nums text-muted-foreground">{formatLiveTime(trade.time)}</Td>
-            <Td className="font-medium">{trade.symbol}</Td>
+        {fills.map((fill) => (
+          <Tr key={fill.id}>
+            <Td className="font-mono tabular-nums text-muted-foreground">{formatLiveTime(fill.time)}</Td>
+            <Td className="font-medium">{fill.symbol}</Td>
             <Td>
-              <Badge tone={trade.side === "SELL" ? "danger" : "success"}>{trade.side}</Badge>
+              <Badge tone={fill.side === "SELL" ? "danger" : "success"}>{fill.side}</Badge>
             </Td>
-            <Td align="right" mono>{formatLiveQty(trade.size)}</Td>
-            <Td align="right" mono>{formatLivePrice(trade.entryPrice)}</Td>
-            <Td align="right" mono>{formatLivePrice(trade.exitPrice)}</Td>
-            <Td align="right" mono className={signedTextClass(trade.pnl)} title={trade.pnl === null ? "unknown: the fill's price or size is not measured" : undefined}>
-              {formatSignedUsd(trade.pnl)}
+            <Td align="right" mono>{formatLiveQty(fill.size)}</Td>
+            <Td align="right" mono>{formatLivePrice(fill.signalPrice)}</Td>
+            <Td align="right" mono>{formatLivePrice(fill.fillPrice)}</Td>
+            <Td
+              align="right"
+              mono
+              className={signedTextClass(fill.slippageBps === null ? null : -fill.slippageBps)}
+              title={fill.slippageBps === null ? "unknown: the signal or fill price is not usable" : undefined}
+            >
+              {fill.slippageBps === null ? UNAVAILABLE_STAT_TEXT : fill.slippageBps.toFixed(2)}
             </Td>
-            <Td align="right" mono className={signedTextClass(trade.pnlPct)}>
-              {formatSignedPercent(trade.pnlPct)}
-            </Td>
-            {showCommission ? (
-              <Td align="right" mono>
-                {formatUsd(trade.commission)}
-              </Td>
-            ) : null}
-            <Td className="text-muted-foreground">{trade.exitReason ?? UNAVAILABLE_STAT_TEXT}</Td>
-            <Td className="text-muted-foreground">{trade.duration ?? UNAVAILABLE_STAT_TEXT}</Td>
+            <Td align="right" mono>{formatUsd(fill.commission)}</Td>
+            <Td className="text-muted-foreground">{fill.reason ?? UNAVAILABLE_STAT_TEXT}</Td>
           </Tr>
         ))}
       </tbody>

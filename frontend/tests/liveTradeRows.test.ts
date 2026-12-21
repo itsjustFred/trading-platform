@@ -2,25 +2,24 @@ import assert from "node:assert/strict";
 import test from "node:test";
 
 import type { LiveTradeSlippage } from "../src/api/types.ts";
-import { toDetailTradeRows } from "../src/lib/liveTradeRows.ts";
+import { toLiveFillRows } from "../src/lib/liveTradeRows.ts";
 
-function fill(overrides: Partial<LiveTradeSlippage>): LiveTradeSlippage {
+function fill(overrides: Partial<LiveTradeSlippage> = {}): LiveTradeSlippage {
   return {
     signal_id: "sig-1",
     execution_id: "exec-1",
     deployment_id: "dep-1",
     account_id: "acct",
     symbol: "EURUSD",
-    action: "BUY",
-    theoretical_price: 1.1,
-    actual_price: 1.1005,
+    action: "buy",
+    theoretical_price: 1.07023,
+    actual_price: 1.07025,
     actual_price_observed: "observed",
-    slippage: 0.0005,
-    slippage_bps: 4.5,
-    filled_qty: 1,
-    commission: 0.5,
-    position_size: null,
-    exit_reason: "tp",
+    slippage: 0.00002,
+    slippage_bps: 0.187,
+    filled_qty: 93,
+    commission: 4.48,
+    exit_reason: null,
     signal_timestamp: "2026-01-01 00:00:00",
     signal_time: 1_767_225_600,
     execution_timestamp: "2026-01-01 00:00:01",
@@ -31,51 +30,65 @@ function fill(overrides: Partial<LiveTradeSlippage>): LiveTradeSlippage {
   } as LiveTradeSlippage;
 }
 
-test("toDetailTradeRows keeps a stated size and reports the fee", () => {
-  const [row] = toDetailTradeRows([fill({ position_size: 2, filled_qty: 1 })]);
-  assert.equal(row.size, 2);
-  assert.equal(row.commission, 0.5);
-  assert.equal(row.side, "BUY");
-  assert.equal(row.exitReason, "tp");
+test("an entry fill is a signal price and a fill price, not an entry, an exit and a P&L", () => {
+  // A live EURUSD entry showed "exit 1.07025, PnL $0.00" while the position was open.
+  const [row] = toLiveFillRows([fill()]);
+
+  assert.equal(row.signalPrice, 1.07023);
+  assert.equal(row.fillPrice, 1.07025);
+  assert.equal(row.size, 93);
+  assert.equal(row.commission, 4.48);
   assert.equal(row.time, "2026-01-01 00:00:01");
+  assert.equal("pnl" in row, false);
+  assert.equal("exitPrice" in row, false);
 });
 
-test("toDetailTradeRows gives an unknown fee null, not 0", () => {
-  const [row] = toDetailTradeRows([fill({ commission: null })]);
+test("slippage is a cost for either side: positive is worse", () => {
+  const [buy] = toLiveFillRows([fill({ theoretical_price: 100, actual_price: 100.1 })]);
+  const [sell] = toLiveFillRows([
+    fill({ action: "sell", theoretical_price: 100, actual_price: 99.9 }),
+  ]);
+  const [better] = toLiveFillRows([
+    fill({ action: "SELL", theoretical_price: 100, actual_price: 100.1 }),
+  ]);
+
+  assert.ok(Math.abs((buy.slippageBps ?? 0) - 10) < 1e-6);
+  assert.ok(Math.abs((sell.slippageBps ?? 0) - 10) < 1e-6);
+  assert.ok(Math.abs((better.slippageBps ?? 0) + 10) < 1e-6);
+});
+
+test("an unusable fill price is unknown and has no slippage", () => {
+  for (const overrides of [
+    { actual_price: 0, actual_price_observed: "sent_bad" },
+    { actual_price: -1.1 },
+    { actual_price: 1.1005, actual_price_observed: "derived_unavailable" },
+    { actual_price: null, actual_price_observed: "absent" },
+  ]) {
+    const [row] = toLiveFillRows([fill(overrides)]);
+    assert.equal(row.fillPrice, null, JSON.stringify(overrides));
+    assert.equal(row.slippageBps, null, JSON.stringify(overrides));
+  }
+});
+
+test("a stored 0.0 signal price is unknown, not a price", () => {
+  const [row] = toLiveFillRows([fill({ theoretical_price: 0 })]);
+
+  assert.equal(row.signalPrice, null);
+  assert.equal(row.slippageBps, null);
+});
+
+test("an unstated size or fee stays unknown", () => {
+  const [row] = toLiveFillRows([fill({ filled_qty: null, commission: null })]);
+
+  assert.equal(row.size, null);
   assert.equal(row.commission, null);
 });
 
-test("toDetailTradeRows leaves pnl unknown when the fill price is unusable", () => {
-  const [row] = toDetailTradeRows([
-    fill({ actual_price: null, actual_price_observed: "absent", signal_metadata: { pnl: 42 } }),
-  ]);
-  assert.equal(row.pnl, null);
-  assert.equal(row.pnlPct, null);
-});
-
-test("toDetailTradeRows leaves pnl unknown when the entry price is not a price", () => {
-  const [row] = toDetailTradeRows([
-    fill({ theoretical_price: 0, signal_metadata: { pnl: 42, pnl_pct: 1.5 } }),
-  ]);
-  assert.equal(row.pnl, null);
-  assert.equal(row.pnlPct, null);
-});
-
-test("toDetailTradeRows leaves pnl unknown when the fill size is unstated", () => {
-  const [row] = toDetailTradeRows([fill({ filled_qty: null, signal_metadata: { pnl: 42 } })]);
-  assert.equal(row.pnl, null);
-});
-
-test("toDetailTradeRows uses the metadata pnl for a usable priced fill", () => {
-  const [row] = toDetailTradeRows([
-    fill({ signal_metadata: { pnl: 12.5, pnl_pct: 1.2, duration: "3 bars" } }),
-  ]);
-  assert.equal(row.pnl, 12.5);
-  assert.equal(row.pnlPct, 1.2);
-  assert.equal(row.duration, "3 bars");
-});
-
-test("toDetailTradeRows maps an empty exit reason to null", () => {
-  const [row] = toDetailTradeRows([fill({ exit_reason: "", signal_metadata: {} })]);
-  assert.equal(row.exitReason, null);
+test("the reason comes from the row, then the signal, and an empty one is null", () => {
+  assert.equal(toLiveFillRows([fill({ exit_reason: "tp" })])[0].reason, "tp");
+  assert.equal(
+    toLiveFillRows([fill({ exit_reason: "", signal_metadata: { exit_reason: "sl" } })])[0].reason,
+    "sl",
+  );
+  assert.equal(toLiveFillRows([fill({ exit_reason: "" })])[0].reason, null);
 });

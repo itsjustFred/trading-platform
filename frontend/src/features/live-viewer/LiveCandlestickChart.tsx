@@ -17,7 +17,9 @@ import type {
   UTCTimestamp,
 } from "lightweight-charts";
 
+import { signalsWithOpenLevels } from "../../lib/liveChart";
 import { toChartTime } from "../../lib/liveChartTime";
+import { inferPriceDecimals } from "../../lib/tradeReplayChart";
 import type { LiveQuoteBar, LiveSignalLog } from "../../api/types";
 import { CHART_COLORS, chartLocale } from "../../ui";
 
@@ -160,6 +162,10 @@ export function LiveCandlestickChart({
     const chart = chartRef.current;
     if (!candle || !volume || !chart) return;
 
+    const decimals = inferPriceDecimals(normalizedBars.slice(-50).map((bar) => bar.close));
+    candle.applyOptions({
+      priceFormat: { type: "price", precision: decimals, minMove: 10 ** -decimals },
+    });
     candle.setData(
       normalizedBars.map((bar) => ({
         time: bar.time,
@@ -202,7 +208,7 @@ export function LiveCandlestickChart({
     }
     priceLinesRef.current = [];
 
-    const latestSignals = signals
+    const latestSignals = signalsWithOpenLevels(signals)
       .filter((entry) => entry.symbol.toUpperCase() === symbol.toUpperCase())
       .slice(0, PRICE_LINE_SIGNALS);
     for (const signal of latestSignals) {

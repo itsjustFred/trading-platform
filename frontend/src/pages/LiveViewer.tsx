@@ -1,23 +1,28 @@
 import { useEffect, useMemo, useState } from "react";
-import { useQueryClient } from "@tanstack/react-query";
+import { useQuery, useQueryClient } from "@tanstack/react-query";
 import { useParams } from "react-router-dom";
 import { ArrowLeft, Radio } from "lucide-react";
 import type { Time } from "lightweight-charts";
 
-import { getLiveAccounts, getLiveDeployments, getLiveTrades } from "../api/client";
+import { getLiveAccounts, getLiveDeployments, getLiveStats, getLiveTrades } from "../api/client";
 import { useLivePositions, useLiveQuotes, useLiveSignalLog } from "../api/queries";
 import { StatCard } from "../components/StatCard";
-import { liveAccountLabel } from "../lib/liveAccount";
-import { toChartTime as toChartTimeUnix } from "../lib/liveChartTime";
+import { liveAccountLabel, unpricedPnlReason } from "../lib/liveAccount";
 import { describeError } from "../lib/errorMessage";
-import { formatSignedPercent } from "../lib/statFormat";
-import { metricValue, metricValueTooltip, type MetricValue } from "../lib/metricValue";
+import { countNoun } from "../lib/countNoun";
 import {
-  closedTradePnlSummary,
-  toTradeHistoryRows,
-  unknownLegLabel,
-  type ViewerTrade,
-} from "../lib/liveViewerTrades";
+  metricValue,
+  metricValueTooltip,
+  missingMetric,
+  missingReasonFor,
+  type MetricValue,
+} from "../lib/metricValue";
+import {
+  liveBarsWindow,
+  liveChartMarkers,
+  markersInWindow,
+  type LiveChartMarker,
+} from "../lib/liveChart";
 import {
   useLiveExecutionsStream,
   useLivePositionsStream,
@@ -25,18 +30,19 @@ import {
 } from "../hooks/liveStreams";
 import type {
   LiveAccount,
+  LiveAccountStats,
   LiveDeploymentConfig,
   LivePosition,
   LiveSignalLog,
   LiveTradeSlippage,
 } from "../api/types";
-import type { LiveTradeRow } from "../lib/liveTradeRows";
+import { toLiveFillRows } from "../lib/liveTradeRows";
 import { LiveCandlestickChart, type TradeMarker } from "../features/live-viewer/LiveCandlestickChart";
 import { openPositionsSummary } from "../lib/openPositions";
 import { LivePositionsList } from "../features/live-viewer/LivePositionsList";
 import { LiveSignalLogTable } from "../features/live-viewer/LiveSignalLogTable";
 import { LiveTradesTable } from "../features/live/LiveTradesTable";
-import { formatLivePrice } from "../features/live/liveFormat";
+import { formatLivePrice, formatLiveTime } from "../features/live/liveFormat";
 import {
   Badge,
   ButtonLink,
@@ -53,77 +59,26 @@ import {
   Spinner,
 } from "../ui";
 
-type AccountHeaderStats = {
-  balance: number | null;
-  equity: number | null;
-  totalPnl: MetricValue;
-  dailyPnl: MetricValue;
-  dailyPnlPct: number | null;
-};
-
 const LIVE_VIEWER_FALLBACK_POLL_MS = 30_000;
+/** The stats endpoint can take half a minute on a long history. */
+const LIVE_VIEWER_STATS_POLL_MS = 60_000;
+const DAY_SECONDS = 24 * 60 * 60;
 /** Explicit neutral for balance and equity tiles, which StatCard would otherwise colour by sign. */
 const NEUTRAL_TEXT = "var(--color-foreground)";
 
-/** Chart marker for one live signal arrow. */
-function signalMarker(signal: LiveSignalLog): TradeMarker | null {
-  const t = toChartTime(signal.signal_time);
-  if (t === null) return null;
-  const side =
-    String(signal.action || "").toLowerCase() === "sell" ? "SELL" : "BUY";
-  // An unstated size is unknown, not 0 (G22): no qty text rather than "0.00".
-  const rawQty = signal.signal_metadata?.qty ?? signal.filled_qty;
-  const qty = rawQty === null || rawQty === undefined ? Number.NaN : Number(rawQty);
-  // A broker-side close (#144) has no theoretical price of ours (0.0); its
-  // marker shows the fill's actual price instead.
-  const price =
-    signal.source === "broker_close"
-      ? (signal.actual_price ?? signal.theoretical_price)
-      : signal.theoretical_price;
+/** Chart arrow for one signal: the fill when there is one, else the unfilled signal. */
+function toTradeMarker(marker: LiveChartMarker): TradeMarker {
+  const buy = marker.side === "BUY";
+  const sideColor = buy ? CHART_COLORS.success : CHART_COLORS.danger;
+  const qty = marker.qty === null ? "—" : marker.qty.toFixed(2);
   return {
-    id: `signal-${signal.signal_id}`,
-    time: t,
-    position: side === "BUY" ? "belowBar" : "aboveBar",
-    color: side === "BUY" ? CHART_COLORS.success : CHART_COLORS.danger,
-    shape: side === "BUY" ? "arrowUp" : "arrowDown",
-    text: `${side} ${Number.isFinite(qty) ? qty.toFixed(2) : "—"} @ ${formatLivePrice(price)}`,
+    id: marker.id,
+    time: marker.time as Time,
+    position: buy ? "belowBar" : "aboveBar",
+    color: marker.filled ? sideColor : CHART_COLORS.warning,
+    shape: buy ? "arrowUp" : "arrowDown",
+    text: `${marker.side} ${qty} @ ${formatLivePrice(marker.price)}${marker.filled ? "" : " (not filled)"}`,
   };
-}
-
-/** Chart marker for one closed-trade exit. */
-function exitMarker(trade: ViewerTrade): TradeMarker | null {
-  if (trade.exit === null) return null;
-  const t = toChartTime(trade.exitTimeUnix);
-  if (t === null) return null;
-  return {
-    id: `exit-${trade.id}`,
-    time: t,
-    position: trade.side === "BUY" ? "aboveBar" : "belowBar",
-    color: CHART_COLORS.warning,
-    shape: trade.side === "BUY" ? "arrowDown" : "arrowUp",
-    text: `EXIT ${trade.size === null ? "—" : trade.size.toFixed(2)} @ ${formatLivePrice(trade.exit)} · ${trade.exitReason}`,
-  };
-}
-
-/** Sorted chart markers for signals and closed trades. */
-function buildTradeMarkers(
-  signals: LiveSignalLog[],
-  trades: ViewerTrade[],
-): TradeMarker[] {
-  const out: TradeMarker[] = [];
-  for (const signal of signals) {
-    const marker = signalMarker(signal);
-    if (marker) out.push(marker);
-  }
-  for (const trade of trades) {
-    const marker = exitMarker(trade);
-    if (marker) out.push(marker);
-  }
-  return out.sort((left, right) => Number(left.time) - Number(right.time));
-}
-
-function toChartTime(value: number): Time | null {
-  return toChartTimeUnix(value) as Time | null;
 }
 
 export function LiveViewerPage() {
@@ -281,7 +236,7 @@ export function LiveViewerPage() {
   const signalsPayloadSignals = signalsPayload?.signals;
   const positions = useMemo(() => positionsPayloadPositions ?? [], [positionsPayloadPositions]);
   const signals = useMemo(() => signalsPayloadSignals ?? [], [signalsPayloadSignals]);
-  const trades = useMemo(() => toTradeHistoryRows(fills), [fills]);
+  const fillRows = useMemo(() => toLiveFillRows(fills), [fills]);
   const symbols = useMemo(
     () => uniqueSymbols(deployments, fills, positions, signals),
     [deployments, fills, positions, signals],
@@ -311,99 +266,34 @@ export function LiveViewerPage() {
         .slice(0, 60),
     [signals, effectiveSymbol],
   );
-  const selectedTrades = useMemo(
-    () => trades.filter((trade) => trade.symbol.toUpperCase() === effectiveSymbol.toUpperCase()),
-    [trades, effectiveSymbol],
-  );
-  const selectedTradeRows = useMemo<LiveTradeRow[]>(
-    () =>
-      selectedTrades.map((trade) => ({
-        id: trade.id,
-        time: trade.time,
-        symbol: trade.symbol,
-        side: trade.side,
-        size: trade.size,
-        entryPrice: trade.entry,
-        exitPrice: trade.exit,
-        pnl: trade.pnl,
-        pnlPct: null,
-        exitReason: trade.exitReason,
-        duration: null,
-      })),
-    [selectedTrades],
+  const selectedFills = useMemo(
+    () => fillRows.filter((fill) => fill.symbol.toUpperCase() === effectiveSymbol.toUpperCase()),
+    [fillRows, effectiveSymbol],
   );
 
   const openPositions = useMemo(
     () => openPositionsSummary(positionsPayloadPositions),
     [positionsPayloadPositions],
   );
-  const headerStats = useMemo<AccountHeaderStats>(() => {
-    // The account may not be loaded (or the fetch failed): an unknown
-    // balance is null, never a measured $0.00 — and it must not become the
-    // base of the daily percent either (G22).
-    const currentBalance = account?.balance ?? null;
-    // Unknown unrealized P&L, or positions the backend never returned, make
-    // equity and the P&L totals unknown too (G22).
-    const { unrealizedPnl } = openPositions;
-    const currentEquity = headerEquity(
-      currentBalance,
-      unrealizedPnl,
-      openPositions.count,
-    );
-    // A trade whose exit price was unknown maps to pnl: null; summing it as
-    // zero would report a smaller, wrong-looking total as if it were real
-    // (#124). One unknown PnL makes the whole reduction unknown (G22).
-    const closedSummary = closedTradePnlSummary(trades);
-    const unknownPnlCount = closedSummary.unknownCount;
-    const missingReasons: string[] = [];
-    if (unknownPnlCount > 0) {
-      const legs = closedSummary.unknownLegs;
-      missingReasons.push(
-        `${unknownPnlCount} closed trade(s) have an unknown ${unknownLegLabel(legs)}`,
-      );
-    }
-    if (openPositions.missingReason) missingReasons.push(openPositions.missingReason);
-    const pnlMissingReason = missingReasons.length > 0 ? missingReasons.join("; ") : null;
-    const realizedPnl = closedSummary.total;
-    const totalPnl =
-      realizedPnl === null || unrealizedPnl === null ? null : realizedPnl + unrealizedPnl;
+  const statsQuery = useQuery({
+    queryKey: ["live-stats", accountId],
+    queryFn: () => getLiveStats(accountId),
+    enabled: Boolean(accountId),
+    retry: false,
+    refetchInterval: LIVE_VIEWER_STATS_POLL_MS,
+  });
+  const balance = account?.balance ?? null;
+  const equity = headerEquity(balance, openPositions.unrealizedPnl, openPositions.count);
+  const realizedPnl = realizedPnlMetric(statsQuery.data, statsQuery.isError, account);
 
-    const now = Date.now();
-    const oneDayAgo = now - 24 * 60 * 60 * 1000;
-    const dailyTrades = trades.filter((trade) => {
-      const ts = Date.parse(trade.time);
-      return Number.isFinite(ts) && ts >= oneDayAgo;
-    });
-    const dailySummary = closedTradePnlSummary(dailyTrades);
-    const dailyPnl = dailySummary.total;
-    const dailyPnlPct =
-      dailyPnl === null || currentBalance === null
-        ? null
-        : (dailyPnl / Math.max(1, currentBalance - dailyPnl)) * 100;
-    // The daily card's reason counts only the trades inside its own window;
-    // reusing the all-time count would name trades the figure does not cover.
-    const dailyLegs = dailySummary.unknownLegs;
-    const dailyPnlReason =
-      dailySummary.unknownCount > 0
-        ? `${dailySummary.unknownCount} closed trade(s) in the last 24h have an unknown ${unknownLegLabel(dailyLegs)}`
-        : pnlMissingReason;
-
-    return {
-      balance: currentBalance,
-      equity: currentEquity,
-      totalPnl: metricValue(totalPnl, pnlMissingReason),
-      dailyPnl: metricValue(dailyPnl, dailyPnlReason),
-      dailyPnlPct,
-    };
-  }, [account, openPositions, trades]);
-
-
-  // Markers are derived from the same filtered rows the chart and the trade
-  // history show. Declared before the early returns: hooks must not be conditional.
+  const barsWindow = useMemo(() => liveBarsWindow(chartBars, Date.now() / 1000), [chartBars]);
+  const allMarkers = useMemo(() => liveChartMarkers(selectedSignals), [selectedSignals]);
+  // Declared before the early returns: hooks must not be conditional.
   const markers = useMemo(
-    () => buildTradeMarkers(selectedSignals, selectedTrades),
-    [selectedSignals, selectedTrades],
+    () => markersInWindow(allMarkers, barsWindow).map(toTradeMarker),
+    [allMarkers, barsWindow],
   );
+  const hiddenMarkers = allMarkers.length - markers.length;
 
   const detailHref = "/live/" + encodeURIComponent(accountId);
   const backButton = (
@@ -461,34 +351,33 @@ export function LiveViewerPage() {
         <div className="grid grid-cols-2 gap-3 md:grid-cols-3 xl:grid-cols-5">
           <StatCard
             label="Balance"
-            value={headerStats.balance}
+            value={balance}
             format="currency"
             color={NEUTRAL_TEXT}
-            title={headerStats.balance === null ? "account balance not loaded" : undefined}
+            title={balance === null ? "account balance not loaded" : undefined}
           />
           <StatCard
             label="Equity"
-            value={headerStats.equity}
+            value={equity}
             format="currency"
             color={NEUTRAL_TEXT}
             title={
-              headerStats.equity === null
+              equity === null
                 ? (openPositions.missingReason ?? "account balance not loaded")
                 : undefined
             }
           />
           <StatCard
-            label="Daily P&L"
-            value={headerStats.dailyPnl.value}
+            label="Realized P&L (gross)"
+            value={realizedPnl.value}
             format="currency"
-            subtitle={formatSignedPercent(headerStats.dailyPnlPct)}
-            title={metricValueTooltip(headerStats.dailyPnl)}
+            title={metricValueTooltip(realizedPnl)}
           />
           <StatCard
-            label="Total P&L"
-            value={headerStats.totalPnl.value}
-            format="currency"
-            title={metricValueTooltip(headerStats.totalPnl)}
+            label="Fills (24h)"
+            value={fillsSince(fills, Date.now() / 1000 - DAY_SECONDS)}
+            format="number"
+            title="our orders; closes made by the broker are in the signal log"
           />
           <StatCard
             label="Open positions"
@@ -531,6 +420,15 @@ export function LiveViewerPage() {
                 signals={selectedSignals}
                 markers={markers}
               />
+              {barsWindow ? (
+                <p className={`pt-2 text-xs ${barsWindow.stale ? "text-warning" : "text-muted-foreground"}`}>
+                  Last bar {formatLiveTime(new Date(barsWindow.lastTime * 1000).toISOString())} UTC
+                  {barsWindow.stale ? " · stored bars, not live prices" : ""}
+                  {hiddenMarkers > 0
+                    ? ` · ${countNoun(hiddenMarkers, "signal")} outside these bars, see the signal log`
+                    : ""}
+                </p>
+              ) : null}
               {quoteError ? (
                 <p className="pt-2 text-xs text-destructive">
                   {describeError(quoteError, "No live quote bars available")}
@@ -578,19 +476,19 @@ export function LiveViewerPage() {
 
         <Card>
           <CardHeader
-            title="Trade history"
-            description={effectiveSymbol ? `${selectedTrades.length} for ${effectiveSymbol}` : "no symbol"}
+            title="Fills"
+            description={effectiveSymbol ? `${selectedFills.length} for ${effectiveSymbol}` : "no symbol"}
           />
           <CardBody>
             {fillsError ? (
               <div role="alert" className="pb-3">
-                <Notice tone="danger">Trade history refresh failed: {fillsError}</Notice>
+                <Notice tone="danger">Fills refresh failed: {fillsError}</Notice>
               </div>
             ) : null}
-            {selectedTrades.length === 0 ? (
-              <EmptyState title="No completed trades" />
+            {selectedFills.length === 0 ? (
+              <EmptyState title="No fills captured yet" />
             ) : (
-              <LiveTradesTable trades={selectedTradeRows} />
+              <LiveTradesTable fills={selectedFills} />
             )}
           </CardBody>
         </Card>
@@ -625,6 +523,23 @@ function uniqueSymbols(
     if (signal.symbol.trim()) values.add(signal.symbol.trim().toUpperCase());
   }
   return [...values].sort((a, b) => a.localeCompare(b));
+}
+
+/** Realized P&L from the backend's fill walk; unknown with a reason when it cannot be shown. */
+function realizedPnlMetric(
+  stats: LiveAccountStats | undefined,
+  failed: boolean,
+  account: LiveAccount | null,
+): MetricValue {
+  const unpriced = unpricedPnlReason(account);
+  if (unpriced !== null) return missingMetric(unpriced);
+  if (stats === undefined) return missingMetric(failed ? "account stats unavailable" : "loading");
+  const reason = missingReasonFor(stats.missing_reasons, "total_pnl");
+  return stats.pnl_complete ? metricValue(stats.total_pnl, reason) : missingMetric(reason);
+}
+
+function fillsSince(fills: readonly LiveTradeSlippage[], sinceUnix: number): number {
+  return fills.filter((fill) => fill.execution_time >= sinceUnix).length;
 }
 
 function openPositionsSubtitle(fetching: boolean, count: number | null): string {

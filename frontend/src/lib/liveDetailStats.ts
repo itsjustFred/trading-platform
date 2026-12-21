@@ -129,6 +129,12 @@ export function buildFallbackLiveDetailStats(
   };
 }
 
+/** The stats without gross and net P&L when the backend cannot price them for this broker. */
+export function withoutUnpricedPnl(stats: LiveDetailStats, reason: string | null): LiveDetailStats {
+  if (reason === null) return stats;
+  return { ...stats, totalPnl: missingMetric(reason), netPnl: missingMetric(reason) };
+}
+
 /**
  * Server value wins; the client-side fallback only fills in when the server
  * could not state the number. A null balance stays null — never a 0.

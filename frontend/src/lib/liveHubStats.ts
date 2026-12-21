@@ -92,3 +92,16 @@ export function asFiniteNumber(value: unknown, fallback: number): number {
   }
   return fallback;
 }
+
+/** The card without its P&L when the backend cannot price it for this broker. */
+export function withoutUnpricedPnl(
+  stats: LiveHubAccountStats,
+  reason: string | null,
+): LiveHubAccountStats {
+  if (reason === null) return stats;
+  return {
+    ...stats,
+    totalPnl: Number.NaN,
+    missingReasons: { ...stats.missingReasons, total_pnl: reason },
+  };
+}

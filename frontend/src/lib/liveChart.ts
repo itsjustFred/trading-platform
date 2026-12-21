@@ -1,0 +1,101 @@
+/**
+ * What the live viewer's chart may draw: fill markers at the time and price the
+ * broker filled, stop and target lines only while the entry is not closed, and
+ * how old the loaded bars are. Kept free of the chart library so it is testable.
+ */
+import type { LiveQuoteBar, LiveSignalLog } from "../api/types.ts";
+import { resolveExitChartTime } from "./liveChartTime.ts";
+import { fillPriceIsUsable, signalPriceIsUsable } from "./livePositionMath.ts";
+
+const BROKER_CLOSE_SOURCE = "broker_close";
+/** Bars older than this many intervals are not a live chart. */
+const STALE_AFTER_INTERVALS = 3;
+const MIN_STALE_SECONDS = 15 * 60;
+
+export interface LiveChartMarker {
+  id: string;
+  /** Unix seconds: the fill time, or the signal time while nothing is filled. */
+  time: number;
+  side: "BUY" | "SELL";
+  /** false: a signal without a priced fill. */
+  filled: boolean;
+  qty: number | null;
+  price: number | null;
+}
+
+export function liveChartMarkers(signals: readonly LiveSignalLog[]): LiveChartMarker[] {
+  const markers: LiveChartMarker[] = [];
+  for (const signal of signals) {
+    const filled = fillPriceIsUsable(signal);
+    const time = resolveExitChartTime(filled ? signal.execution_time : 0, signal.signal_time);
+    if (time === null) continue;
+    const signalPrice = signalPriceIsUsable(signal.theoretical_price)
+      ? signal.theoretical_price
+      : null;
+    const rawQty = signal.filled_qty ?? signal.signal_metadata?.qty;
+    markers.push({
+      id: signal.signal_id,
+      time,
+      side: String(signal.action || "").toLowerCase() === "sell" ? "SELL" : "BUY",
+      filled,
+      qty: typeof rawQty === "number" && Number.isFinite(rawQty) ? rawQty : null,
+      price: filled ? signal.actual_price : signalPrice,
+    });
+  }
+  return markers.sort((left, right) => left.time - right.time);
+}
+
+/** Signals whose stop and target may still apply: not a broker close, and not closed by one. */
+export function signalsWithOpenLevels(signals: readonly LiveSignalLog[]): LiveSignalLog[] {
+  const closed = new Set(
+    signals
+      .filter((signal) => signal.source === BROKER_CLOSE_SOURCE)
+      .map((signal) => String(signal.signal_metadata?.parent_signal_id ?? "")),
+  );
+  return signals.filter(
+    (signal) => signal.source !== BROKER_CLOSE_SOURCE && !closed.has(signal.signal_id),
+  );
+}
+
+export interface LiveBarsWindow {
+  firstTime: number;
+  /** Open time of the newest bar, Unix seconds. */
+  lastTime: number;
+  /** End of the newest bar: a marker after it has no candle to sit on. */
+  endTime: number;
+  stale: boolean;
+}
+
+/** The time range the loaded bars cover, or null without bars. */
+export function liveBarsWindow(
+  bars: readonly Pick<LiveQuoteBar, "time">[],
+  nowSeconds: number,
+): LiveBarsWindow | null {
+  const times = bars.map((bar) => bar.time).filter((time) => Number.isFinite(time) && time > 0);
+  const firstTime = times.at(0);
+  const lastTime = times.at(-1);
+  if (firstTime === undefined || lastTime === undefined) return null;
+  // The smallest step is the bar interval; weekends and gaps only make steps larger.
+  let interval = Number.POSITIVE_INFINITY;
+  for (let index = 1; index < times.length; index += 1) {
+    const step = times[index] - times[index - 1];
+    if (step > 0) interval = Math.min(interval, step);
+  }
+  if (!Number.isFinite(interval)) interval = 60;
+  const endTime = lastTime + interval;
+  return {
+    firstTime,
+    lastTime,
+    endTime,
+    stale: nowSeconds - endTime > Math.max(MIN_STALE_SECONDS, STALE_AFTER_INTERVALS * interval),
+  };
+}
+
+/** Markers the loaded bars can carry; the chart would pin any other one to the first or last bar. */
+export function markersInWindow(
+  markers: readonly LiveChartMarker[],
+  window: LiveBarsWindow | null,
+): LiveChartMarker[] {
+  if (window === null) return [];
+  return markers.filter(({ time }) => time >= window.firstTime && time < window.endTime);
+}

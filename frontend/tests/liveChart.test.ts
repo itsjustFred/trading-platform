@@ -1,0 +1,101 @@
+import assert from "node:assert/strict";
+import test from "node:test";
+
+import type { LiveSignalLog } from "../src/api/types.ts";
+import {
+  liveBarsWindow,
+  liveChartMarkers,
+  markersInWindow,
+  signalsWithOpenLevels,
+} from "../src/lib/liveChart.ts";
+
+function signal(overrides: Partial<LiveSignalLog> = {}): LiveSignalLog {
+  return {
+    signal_id: "entry",
+    deployment_id: "dep",
+    symbol: "EURUSD",
+    action: "buy",
+    status: "filled",
+    source: "internal",
+    signal_timestamp: "",
+    signal_time: 1_000,
+    execution_timestamp: "",
+    execution_time: 1_010,
+    theoretical_price: 1.07023,
+    actual_price: 1.07025,
+    filled_qty: 93,
+    commission: 4.48,
+    broker_order_id: "1",
+    signal_metadata: {},
+    raw_message: null,
+    waiting_for_candle_close: false,
+    waiting_countdown_seconds: null,
+    ...overrides,
+  } as LiveSignalLog;
+}
+
+const brokerClose = signal({
+  signal_id: "close",
+  action: "sell",
+  source: "broker_close",
+  signal_time: 1_200,
+  execution_time: 1_200,
+  theoretical_price: 0,
+  actual_price: 1.07034,
+  signal_metadata: { parent_signal_id: "entry" },
+});
+
+test("an entry gets one marker, at its fill time and fill price", () => {
+  // The viewer drew "EXIT" on top of the BUY of a position that was still open.
+  assert.deepEqual(liveChartMarkers([signal()]), [
+    { id: "entry", time: 1_010, side: "BUY", filled: true, qty: 93, price: 1.07025 },
+  ]);
+});
+
+test("a broker close is its own SELL marker at the price it filled", () => {
+  const markers = liveChartMarkers([brokerClose, signal()]);
+
+  assert.deepEqual(markers.map(({ id, side, price }) => [id, side, price]), [
+    ["entry", "BUY", 1.07025],
+    ["close", "SELL", 1.07034],
+  ]);
+});
+
+test("a signal without a priced fill stays at its signal time and price", () => {
+  const [marker] = liveChartMarkers([
+    signal({ actual_price: null, filled_qty: null, execution_time: 0 }),
+  ]);
+
+  assert.equal(marker.filled, false);
+  assert.equal(marker.time, 1_000);
+  assert.equal(marker.price, 1.07023);
+  assert.equal(marker.qty, null);
+});
+
+test("stop and target lines end with the broker close", () => {
+  const other = signal({ signal_id: "other" });
+
+  assert.deepEqual(
+    signalsWithOpenLevels([brokerClose, signal(), other]).map((entry) => entry.signal_id),
+    ["other"],
+  );
+});
+
+test("bars from Friday are stale on Monday, a bar that just closed is not", () => {
+  const bars = [0, 300, 600].map((offset) => ({ time: 1_000_000 + offset }));
+
+  const live = liveBarsWindow(bars, 1_000_000 + 960);
+  assert.equal(live?.stale, false);
+  assert.equal(live?.endTime, 1_000_900);
+  assert.equal(liveBarsWindow(bars, 1_000_000 + 3 * 86_400)?.stale, true);
+  assert.equal(liveBarsWindow([], 1), null);
+});
+
+test("a fill outside the loaded bars is not pinned to the last candle", () => {
+  const window = liveBarsWindow([{ time: 900 }, { time: 960 }], 2_000);
+
+  assert.deepEqual(markersInWindow(liveChartMarkers([signal(), brokerClose]), window).map((m) => m.id), [
+    "entry",
+  ]);
+  assert.deepEqual(markersInWindow(liveChartMarkers([signal()]), null), []);
+});

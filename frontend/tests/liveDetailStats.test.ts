@@ -9,6 +9,7 @@ import type {
 import {
   buildFallbackLiveDetailStats,
   normalizeLiveDetailStats,
+  withoutUnpricedPnl,
 } from "../src/lib/liveDetailStats.ts";
 
 function statsPayload(
@@ -118,4 +119,16 @@ test("buildFallbackLiveDetailStats marks net pnl unknown without commissions", (
 
   assert.equal(stats.netPnl.value, null);
   assert.match(stats.netPnl.missingReason ?? "", /commission/);
+});
+
+test("an unpriced account loses gross and net P&L but keeps its counts", () => {
+  const stats = buildFallbackLiveDetailStats([], closedRoundTrip());
+  assert.notEqual(stats.totalPnl.value, null);
+
+  const gated = withoutUnpricedPnl(stats, "no contract size");
+  assert.equal(gated.totalPnl.value, null);
+  assert.equal(gated.totalPnl.missingReason, "no contract size");
+  assert.equal(gated.netPnl.missingReason, "no contract size");
+  assert.deepEqual(gated.totalTrades, stats.totalTrades);
+  assert.equal(withoutUnpricedPnl(stats, null), stats);
 });

@@ -4,6 +4,7 @@ import test from "node:test";
 import type { LiveAccount } from "../src/api/types.ts";
 import {
   accountReportsOpenPositions,
+  unpricedPnlReason,
   isAccountNotFoundError,
   liveAccountLabel,
   liveAccountOptionLabel,
@@ -68,4 +69,14 @@ test("only Alpaca accounts report open positions to the Live Hub", () => {
   assert.equal(accountReportsOpenPositions(account("ALPACA")), true);
   assert.equal(accountReportsOpenPositions(account("ctrader")), false);
   assert.equal(accountReportsOpenPositions(account("")), false);
+});
+
+test("a realized P&L is shown only where the backend prices the fill quantity", () => {
+  // A cTrader account read -170,303 while its balance had fallen by 1,774 (#784).
+  const account = (broker: string) =>
+    ({ id: "a", name: "", broker, is_demo: true }) as unknown as LiveAccount;
+
+  assert.equal(unpricedPnlReason(account("Alpaca")), null);
+  assert.match(unpricedPnlReason(account("ctrader")) ?? "", /contract size/);
+  assert.match(unpricedPnlReason(null) ?? "", /not known/);
 });
