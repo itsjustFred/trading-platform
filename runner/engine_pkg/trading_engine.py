@@ -1772,6 +1772,14 @@ class TradeEngine:
             lot_step = 0.0
         else:
             lot_step = _sizing_value("lot_step", self.config.parameters.get("lot_step"), 0.0)
+            # #746: MT5 floors percent-risk lots to ``SYMBOL_VOLUME_STEP``
+            # (``MathFloor(lot/step)*step``) — a broker would reject an
+            # off-grid size, so the pct path floors to the strategy's
+            # declared grid exactly like the fixed-risk branch above. With
+            # no ``lot_step`` (``0.0``) there is no grid and the size is
+            # untouched.
+            if lot_step > 0:
+                shares = _floor_to_lot_grid(shares, lot_step)
         capped = self._apply_notional_caps(
             shares,
             entry_price=float(entry_price),

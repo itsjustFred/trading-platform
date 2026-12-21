@@ -938,11 +938,14 @@ class TestFreeMarginLeverageCap:
         )
         assert qty == pytest.approx(900.0)
 
-    def test_lot_step_floor_does_not_shrink_a_size_leverage_allows(
+    def test_lot_step_floors_the_percent_risk_size_itself(
         self, tmp_path: Path
     ):
-        """The floor applies only when leverage is the binding cap: a risk
-        size between the floored and raw cap keeps its exact value."""
+        """#746: ``lot_step`` is the broker volume grid, so it floors the
+        percent-risk size itself — not only a leverage-clamped cap. A risk
+        size between the floored and raw leverage cap (920 on a 100-share
+        grid, raw cap 950) is floored to 900 before the caps run; leverage
+        still does not bind."""
         engine = self._engine(
             tmp_path,
             risk_per_trade_pct=0.0092,
@@ -950,15 +953,55 @@ class TestFreeMarginLeverageCap:
             parameters={"lot_step": 100.0},
         )
         self._open_position(engine, entry_price=100.0, qty=1050.0)
-        # Risk target = 0.92% * 100k / |100 - 99| = 920 shares; the raw
-        # leverage cap is 950 (floored 900) — leverage does not bind, so the
-        # size stays 920, not the floored 900.
+        # Risk target = 0.92% * 100k / |100 - 99| = 920 shares → floored to
+        # the 100-share grid → 900; the raw leverage cap is 950 (floored
+        # 900) and does not bind below the floored size.
         qty = engine._calculate_position_size(
             entry_price=100.0,
             stop_loss_price=99.0,
             direction="LONG",
         )
-        assert qty == pytest.approx(920.0)
+        assert qty == pytest.approx(900.0)
+
+    def test_percent_risk_size_floors_to_lot_step(self, tmp_path: Path):
+        """#746: MT5 floors percent-risk lots to ``SYMBOL_VOLUME_STEP``
+        (``MathFloor(lot/step)*step``); the native pct path must floor the
+        sized quantity to ``lot_step`` the same way the fixed-risk branch
+        already does. Without the floor a broker would reject the size.
+
+        The numbers are the #746 parity example: balance 100k, risk 1% =
+        1000 over slD 0.002866 → 348,953.14 units; the parity bridge's
+        ``lot_step`` (``volume_step`` 0.01 × ``contract_size`` 100k = 1000
+        units) floors it to 348,000, matching MT5's 348,000."""
+        engine = self._engine(
+            tmp_path,
+            risk_per_trade_pct=0.01,
+            max_leverage=100.0,
+            parameters={"lot_step": 1000.0},
+        )
+        qty = engine._calculate_position_size(
+            entry_price=1.10,
+            stop_loss_price=1.10 - 0.002866,
+            direction="LONG",
+        )
+        assert qty == pytest.approx(348_000.0)
+
+    def test_percent_risk_size_without_lot_step_is_untouched(
+        self, tmp_path: Path
+    ):
+        """#746: with no declared ``lot_step`` there is no broker grid —
+        the percent-risk size must stay the exact risk-engine quantity."""
+        engine = self._engine(
+            tmp_path,
+            risk_per_trade_pct=0.01,
+            max_leverage=100.0,
+        )
+        qty = engine._calculate_position_size(
+            entry_price=1.10,
+            stop_loss_price=1.10 - 0.002866,
+            direction="LONG",
+        )
+        assert qty == pytest.approx(1000.0 / 0.002866)
 
     def test_leverage_clamp_floors_with_the_shared_lot_grid(
         self, tmp_path: Path
