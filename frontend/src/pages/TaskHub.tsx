@@ -436,23 +436,14 @@ export function TaskHubPage() {
                               </div>
                             )}
                           </Td>
-                          <Td className="h-12 align-top font-mono text-[11px] tabular-nums">
+                          <Td className="h-12 align-top whitespace-nowrap font-mono text-[11px] tabular-nums" title={formatTimestamp(task.created_at)}>
                             {formatRelativeTime(task.created_at)}
-                            <span className="block text-[10px] text-muted-foreground">
-                              {formatTimestamp(task.created_at)}
-                            </span>
                           </Td>
-                          <Td className="h-12 align-top font-mono text-[11px] tabular-nums">
+                          <Td className="h-12 align-top whitespace-nowrap font-mono text-[11px] tabular-nums" title={formatTimestamp(task.started_at)}>
                             {formatRelativeTime(task.started_at)}
-                            <span className="block text-[10px] text-muted-foreground">
-                              {formatTimestamp(task.started_at)}
-                            </span>
                           </Td>
-                          <Td className="h-12 align-top font-mono text-[11px] tabular-nums">
+                          <Td className="h-12 align-top whitespace-nowrap font-mono text-[11px] tabular-nums" title={formatTimestamp(task.completed_at || task.finished_at)}>
                             {formatRelativeTime(task.completed_at || task.finished_at)}
-                            <span className="block text-[10px] text-muted-foreground">
-                              {formatTimestamp(task.completed_at || task.finished_at)}
-                            </span>
                           </Td>
                           <Td className="h-12 align-top font-mono text-[11px] tabular-nums">
                             {formatDuration(task.duration_seconds ?? task.elapsed_seconds)}

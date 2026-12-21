@@ -154,7 +154,7 @@ export function BacktestListTable({
               <Td align="right" mono title={trades === null ? "Not measured" : undefined}>
                 {trades ?? "—"}
               </Td>
-              <Td align="right" mono className="text-muted-foreground">
+              <Td align="right" mono className="whitespace-nowrap text-muted-foreground">
                 {formatCompactDate(item.created_at)}
               </Td>
             </Tr>
