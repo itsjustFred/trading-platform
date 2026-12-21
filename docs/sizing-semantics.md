@@ -78,6 +78,12 @@ documented here.
   An explicit value always wins. The aggregate `RiskConfig.max_total_exposure`
   remains the risk engine default (`0.05`). `max_leverage` is an independent
   ceiling.
+  Both sizing branches floor the sized quantity onto the declared
+  `lot_step` grid (`_floor_to_lot_grid`, the same shared floor the
+  leverage clamp uses): the fixed-risk branch always did, and #746
+  extended it to the percent-risk path so MT5-parity percent sizing
+  produces broker-grid sizes like `MathFloor(lot/step)*step`. With no
+  `lot_step` configured the size is untouched.
   Since #347 the leverage check is MT5-style: the order's margin
   (notional / `max_leverage`) must fit **free margin** — mark-to-market
   equity minus the margin already used by open positions — and an order that
