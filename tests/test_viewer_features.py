@@ -7250,7 +7250,13 @@ def test_create_portfolio_win_rate_comes_from_the_combined_trades(viewer_client,
     )
 
     assert response.status_code == 201
-    assert response.json()["combined_stats"]["win_rate"] == pytest.approx(0.5)
+    created = response.json()
+    assert created["combined_stats"]["win_rate"] == pytest.approx(0.5)
+    # A lone component is the whole portfolio: correlation 1, stored and re-read.
+    assert created["components"][0]["correlation_to_portfolio"] == pytest.approx(1.0)
+    detail = viewer_client.get(f"/api/portfolios/{created['id']}")
+    assert detail.status_code == 200
+    assert detail.json()["components"][0]["correlation_to_portfolio"] == pytest.approx(1.0)
 
 
 def test_portfolio_trade_pnl_survives_payload_normalization(viewer_client, monkeypatch):
