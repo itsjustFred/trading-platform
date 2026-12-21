@@ -10500,6 +10500,26 @@ class AlpacaLiveAdapter(BaseLiveAdapter):
                 prices.add(price)
         return sorted(prices)
 
+    async def _oco_leg_rests(
+        self, client: Any, symbol: str, parent: Any, order_id: str
+    ) -> bool:
+        """Whether ``order_id`` still rests as a leg of a working ``oco``.
+
+        The stop leg of a working OCO is ``held`` under its take-profit parent.
+        ``_working_book_on_symbol`` cannot show it: the flat open listing
+        carries no legs, and the leg lookup covers filled parents only. The
+        nested open listing is where the callers found the leg, so it is read
+        again there.
+        """
+        if parent is None or _order_class_text(parent) != "oco":
+            return False
+        orders = await self._list_open_orders(client, nested=True)
+        return any(
+            item is not order
+            and _control_order_id(_order_attr(item, "id")) == order_id
+            for order, item in self._iter_working_items(orders, symbol)
+        )
+
     async def _replace_expiring_stop(
         self,
         client: Any,
@@ -10575,7 +10595,23 @@ class AlpacaLiveAdapter(BaseLiveAdapter):
             for book_order in ctx["working"]
             for candidate in (book_order, *_order_legs(book_order))
         )
-        if not still_working:
+        if not still_working and not await self._oco_leg_rests(
+            client, symbol, parent, order_id
+        ):
+            logger.info(
+                "Alpaca protective stop %s on %s left the working book before "
+                "its %s replacement; nothing was cancelled",
+                order_id,
+                symbol,
+                purpose,
+                extra={
+                    "data": {
+                        "account_id": self.account_id,
+                        "symbol": symbol,
+                        "order_id": order_id,
+                    }
+                },
+            )
             return False
         # B1: the stop may be one leg of a bracket/OCO protection group.
         # Canceling it cancels EVERY remaining order in the group at the
@@ -10751,6 +10787,9 @@ class AlpacaLiveAdapter(BaseLiveAdapter):
         for _attempt in range(3):
             try:
                 remaining = await self._working_book_on_symbol(client, symbol)
+                leg_rests = await self._oco_leg_rests(
+                    client, symbol, parent, order_id
+                )
             except Exception as exc:  # except-kind: money-decision
                 await self._expired_stop_heal_alert(
                     symbol,
@@ -10769,7 +10808,7 @@ class AlpacaLiveAdapter(BaseLiveAdapter):
                 )
                 is not None
             } & group_ids
-            if not still_grouped:
+            if not still_grouped and not leg_rests:
                 break
             await asyncio.sleep(0.5)
         else:

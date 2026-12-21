@@ -362,10 +362,10 @@ opt-in is refused the same way. There is no path where the mode is silently igno
   take profit hit, exit signal, manual close) or its deployment is no longer ACTIVE. A partial
   exit keeps the trail on the remaining quantity — see the stop-quantity rule below for the one
   case where the stop is resized first (and the trail pauses until it is). A partially filled
-  bracket parent is the same shape if its stop leg keeps the *order* quantity: the leg is resized
-  to the filled quantity, and until that goes through the trail is paused for the whole trade, not
-  just for the filled part. Whether Alpaca sizes a partially filled bracket's stop leg to the
-  filled quantity or to the order quantity is unverified (#258).
+  bracket *parent* is not covered: `live_runner/alpaca_adapter.py::_stop_candidates` offers a leg
+  only once its parent is `filled`, so neither the resize nor the trail touches that leg while the
+  entry is still working. Whether Alpaca sizes that leg to the filled or to the ordered quantity is
+  unverified (#258).
 - Stop quantity: an amendment moves a stop's price, never its quantity, and Alpaca refuses a
   quantity change on a bracket or OCO leg outright (paper probe 2026-12-14, #258:
   `42210000 qty cannot be changed for advanced orders`). A stop whose quantity the broker reports
@@ -375,6 +375,8 @@ opt-in is refused the same way. There is no path where the mode is silently igno
   calls `live_runner/alpaca_adapter.py::AlpacaLiveAdapter.resize_protective_stop` under the
   shutdown drain guard, which runs the protective-stop maintenance's aged-stop replacement
   (`live_runner/alpaca_adapter.py::AlpacaLiveAdapter._replace_expiring_stop`) on that one stop.
+  The `held` stop leg of a working `oco` is missing from Alpaca's flat open-order listing, so it is
+  looked up under its parent (`live_runner/alpaca_adapter.py::AlpacaLiveAdapter._oco_leg_rests`).
   Every safety check of the heal applies (no other stop working, no exit in flight, no pending
   exit re-protection marker, the ledger proves the position is one deployment's open lot, a usable
   quote, an open session, the stop not through the market); then a durable cancel intent is
@@ -613,9 +615,11 @@ clean-up.
   repeatedly and the replacement stays `held` and linked to its parent (`replaces`). This is why
   the stop-quantity rule above resizes by cancel and re-place.
 - Still **not** covered (#258): how a *partially filled* bracket parent sizes its stop leg - to the
-  quantity that filled or to the quantity that was ordered. The first is the oversized shape the
-  resize above handles; the second leaves the leg matching the position and the trail continues.
-  The resize itself (cancel and re-place of an oversized leg) has not been run on paper either.
+  quantity that filled or to the quantity that was ordered. The second leaves the leg larger than
+  the position, but nothing resizes or trails it until the parent is `filled`.
+  The resize itself (cancel and re-place of an oversized leg) has not been run on paper either,
+  including a second partial take-profit fill, which leaves the stop leg of the replacement `oco`
+  oversized in turn.
 
 ## Internal strategy live runner (#348)
 

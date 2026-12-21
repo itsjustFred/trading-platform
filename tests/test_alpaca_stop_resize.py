@@ -592,3 +592,115 @@ def test_the_resize_refuses_when_the_stop_left_the_book_after_the_context_check(
     assert _resize(adapter, stop) is False
     assert client.cancelled == []
     assert client.submitted == []
+
+
+def _oversized_oco(monkeypatch, *, cancel_settles: bool = True):
+    """A working OCO whose take-profit (the parent itself) filled 40 of 100.
+
+    The broker lists its ``held`` stop leg only nested under the parent, so the
+    double must not hand the leg out in a flat listing.
+    """
+    entry_id = str(uuid4())
+    stop_leg = _FakeOrder(
+        "oco-stop-1",
+        _SYMBOL,
+        "sell",
+        order_type="stop",
+        order_class="oco",
+        qty=100.0,
+        stop_price=141.0,
+        status="held",
+    )
+    parent = _FakeOrder(
+        "oco-tp-1",
+        _SYMBOL,
+        "sell",
+        order_type="limit",
+        order_class="oco",
+        qty=100.0,
+        limit_price=160.0,
+        status="partially_filled",
+        legs=[stop_leg],
+        client_order_id=f"{entry_id}-reprotect-bracket-stop-1",
+    )
+    parent.filled_qty = 40.0
+    client = _FakeTradingClient(
+        positions=[_FakePosition(_SYMBOL, 60.0)],
+        orders=[parent],
+        cancel_settles=cancel_settles,
+        faithful_leg_nesting=True,
+    )
+    audits, adapter = _patch_heal_ledger(
+        monkeypatch, ledger_qty=60.0, entry_signal_id=entry_id, market_state="open"
+    )
+    adapter._trading_client = client
+    stop = ProtectiveStop(
+        order_id="oco-stop-1",
+        symbol=_SYMBOL,
+        side="sell",
+        stop_price=141.0,
+        qty=100.0,
+    )
+    return client, adapter, audits, stop, parent, stop_leg
+
+
+def test_an_oversized_oco_stop_is_resized_as_one_oco(monkeypatch) -> None:
+    """The resize itself places an OCO, so the next partial take-profit fill
+    leaves exactly this shape."""
+    client, adapter, audits, stop, _parent, _leg = _oversized_oco(monkeypatch)
+
+    assert _resize(adapter, stop) is True
+
+    assert client.cancelled == ["oco-stop-1"]
+    assert len(client.submitted) == 1
+    request = client.submitted[0]
+    assert _class_text(request) == "oco"
+    assert float(request.qty) == pytest.approx(60.0)
+    assert float(request.stop_loss.stop_price) == pytest.approx(141.0)
+    assert float(request.take_profit.limit_price) == pytest.approx(160.0)
+    assert audits[-1]["detail"]["outcome"] == "oco_resized_to_position"
+    assert _alert_reasons(audits) == [""]
+
+
+def test_an_oco_stop_that_left_the_book_is_not_touched(monkeypatch, caplog) -> None:
+    """The leg is gone by the time the book is read again: nothing is cancelled."""
+    client, adapter, _audits, stop, _parent, stop_leg = _oversized_oco(monkeypatch)
+    real_context = adapter._verify_heal_context
+
+    async def _context_then_gone(*args, **kwargs):
+        result = await real_context(*args, **kwargs)
+        stop_leg.status = "canceled"
+        return result
+
+    monkeypatch.setattr(adapter, "_verify_heal_context", _context_then_gone)
+
+    with caplog.at_level(logging.INFO):
+        assert _resize(adapter, stop) is False
+    assert client.cancelled == []
+    assert client.submitted == []
+    assert "left the working book" in caplog.text
+
+
+def test_an_oco_replacement_waits_for_the_hidden_stop_leg(monkeypatch) -> None:
+    """The parent has left the flat listing, its leg has not settled yet: a
+    replacement now would cover the position twice."""
+    client, adapter, audits, stop, _parent, stop_leg = _oversized_oco(monkeypatch)
+
+    async def _no_sleep(_seconds):
+        return None
+
+    monkeypatch.setattr(alpaca_module.asyncio, "sleep", _no_sleep)
+    real_book = adapter._working_book_on_symbol
+
+    async def _book_without_the_parent(client_arg, symbol):
+        book = await real_book(client_arg, symbol)
+        return [] if client.cancelled else book
+
+    monkeypatch.setattr(adapter, "_working_book_on_symbol", _book_without_the_parent)
+    client.cancel_settles = False
+
+    assert _resize(adapter, stop) is False
+    assert client.cancelled == ["oco-stop-1"]
+    assert stop_leg.status == "pending_cancel"
+    assert client.submitted == []
+    assert "replace_cancel_pending" in _alert_reasons(audits)
