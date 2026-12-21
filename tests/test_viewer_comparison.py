@@ -139,3 +139,49 @@ def test_an_undefined_combined_ratio_is_null_not_zero():
 
     assert stats["sharpe"] is None
     assert stats["net_return_pct"] == pytest.approx(1.0)
+
+
+def test_the_compare_endpoint_annualises_for_the_compared_symbols(monkeypatch):
+    """The endpoint drops a backtest it cannot read, so pin the whole payload."""
+    import viewer.http_helpers as helpers
+    from runner.stats import compute_stats
+    from shared.models import BacktestMeta, BacktestResult, EquityPoint
+    from viewer.routers.backtests import _compare_backtests_payload
+
+    def _result(backtest_id: str, step: float) -> BacktestResult:
+        return BacktestResult(
+            meta=BacktestMeta(
+                id=backtest_id,
+                created_at="2024-02-01T00:00:00+00:00",
+                engine="native",
+                strategies=[backtest_id],
+                data={"symbols": ["BTCUSD"], "timeframes": ["1h"], "source": "alpaca"},
+            ),
+            trades=[],
+            equity_curve=[
+                EquityPoint(
+                    time=datetime.fromtimestamp(time, tz=timezone.utc).isoformat(), equity=equity
+                )
+                for time, equity in _hourly_curve(step)
+            ],
+        )
+
+    results = {"a": _result("a", 0.002), "b": _result("b", 0.001)}
+    monkeypatch.setattr(helpers, "_load_result", results.get)
+
+    payload = _compare_backtests_payload("a,b")
+
+    assert [s["name"] for s in payload["strategies"]] == ["a (native)", "b (native)"]
+    view = payload["combined_view"]
+    assert view["errors"] == []
+    expected = compute_stats(
+        [],
+        equity_curve=[
+            EquityPoint(
+                time=datetime.fromtimestamp(time, tz=timezone.utc).isoformat(), equity=equity
+            )
+            for time, equity in view["combined_equity_curve"]
+        ],
+        symbols=["BTCUSD"],
+    )
+    assert view["combined_stats"]["sharpe"] == pytest.approx(expected["sharpe_ratio"], abs=1e-3)
