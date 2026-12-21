@@ -2062,6 +2062,17 @@ def _compute_indicators(
                     results.append(_indicator_payload(label, pane, data, color, line_style))
         except (ValueError, KeyError) as e:
             logger.warning("Indicator %s computation failed: %s", kind, e)
+        except Exception:
+            # An auto-detected series is optional chart context read from the
+            # strategy source; a shared preset whose signature or result shape
+            # changed must drop that one line, not fail the whole trade view.
+            if kind != strategy_indicators.STRATEGY_KIND:
+                raise
+            logger.warning(
+                "Auto-detected indicator %s could not be computed",
+                strategy_indicators.spec_label(ind),
+                exc_info=True,
+            )
 
     return results
 

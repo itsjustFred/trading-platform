@@ -198,3 +198,42 @@ def test_ewm_and_rolling_idioms_are_drawn_with_the_shared_indicators():
         ewm_rows[0][1], shared_core.ema(close, 9, seed="first", min_periods=1), check_names=False
     )
     pd.testing.assert_series_equal(sma_rows[0][1], shared_core.sma(close, 5), check_names=False)
+
+
+@pytest.mark.parametrize("preset_name", sorted(strategy_indicators._PRESET_BUILDERS))
+def test_every_mapped_preset_computes_a_series_on_sample_ohlcv(preset_name):
+    builder, arg_positions = strategy_indicators._PRESET_BUILDERS[preset_name]
+    args = {"period": 5}
+    if "multiplier" in arg_positions:
+        args["multiplier"] = 3.0
+    spec = {
+        "kind": strategy_indicators.STRATEGY_KIND,
+        "preset": preset_name,
+        "builder": builder,
+        "args": args,
+    }
+
+    rows = strategy_indicators.compute_strategy_indicator(_ohlcv(), spec)
+
+    assert rows, preset_name
+    for _label, series, _pane, _color, _style in rows:
+        assert series.notna().any(), preset_name
+
+
+def test_an_auto_detected_indicator_that_breaks_is_skipped_not_a_500(monkeypatch):
+    df = _ohlcv()
+    times = [ts.timestamp() for ts in df["timestamp"]]
+    params = {"breakout": 10, "ema_period": 5, "atr_period": 4}
+    specs = strategy_indicators.detect_strategy_indicators(DONCHIAN_LIKE, params)
+    real = strategy_indicators.compute_strategy_indicator
+
+    def breaks_on_ema(frame, spec):
+        if spec["builder"] == "ema":
+            raise TypeError("preset signature changed")
+        return real(frame, spec)
+
+    monkeypatch.setattr(strategy_indicators, "compute_strategy_indicator", breaks_on_ema)
+
+    names = {payload["name"] for payload in core._compute_indicators(df, specs, times)}
+
+    assert names == {"ATR(4)", "Donchian Upper (10)", "Donchian Lower (10)"}
