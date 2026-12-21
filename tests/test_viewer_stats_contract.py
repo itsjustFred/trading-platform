@@ -1053,3 +1053,16 @@ def test_the_backtest_info_payload_recovers_a_legacy_runs_rule_set():
 
     assert payload["rules"] == {}
     assert payload["rules_unrecoverable"] is True
+
+
+def test_an_explicitly_null_rule_set_or_slippage_publishes_empty():
+    """A stored ``null`` means "none", the same as an absent key — never ``null``."""
+    from viewer.core import _backtest_info_payload
+
+    result = _result([_trade(1, 10.0)])
+    result.meta.data.update({"rules_config": None, "slippage": None})
+
+    payload = _backtest_info_payload(result)
+
+    assert payload["rules"] == {}
+    assert payload["slippage"] == {}
