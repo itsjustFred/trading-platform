@@ -129,7 +129,7 @@ def test_a_missing_configured_source_is_refused_before_any_write(
     assert not (importer / "store").exists()
 
 
-@pytest.mark.parametrize("flag", ["--lean-data", "--lean-universe"])
+@pytest.mark.parametrize("flag", ["--lean-data", "--stockkit-data", "--lean-universe"])
 def test_a_source_of_the_wrong_kind_is_refused(
     importer: Path, capsys: pytest.CaptureFixture[str], flag: str
 ) -> None:
@@ -139,7 +139,7 @@ def test_a_source_of_the_wrong_kind_is_refused(
     folder.mkdir()
 
     with pytest.raises(SystemExit) as refused:
-        migrate_csv.main([flag, str(file if flag == "--lean-data" else folder)])
+        migrate_csv.main([flag, str(folder if flag == "--lean-universe" else file)])
 
     assert refused.value.code == 2
     assert flag in capsys.readouterr().err
