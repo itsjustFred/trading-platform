@@ -87,7 +87,7 @@ export function MatrixGridMatrix({
         <Table>
           <THead>
             <Tr>
-              <Th>Strategy · asset</Th>
+              <Th className="sticky left-0 z-[2] bg-card">Strategy · asset</Th>
               {model.timeframes.map((timeframe) => (
                 <Th key={timeframe} align="center">
                   {timeframe}
@@ -98,7 +98,7 @@ export function MatrixGridMatrix({
           <tbody>
             {model.lines.map((line) => (
               <Tr key={line.key}>
-                <Td className="align-top">
+                <Td className="sticky left-0 z-[1] bg-card align-top">
                   <div className="font-medium">{line.strategy}</div>
                   <div className="font-mono text-[11px] text-muted-foreground">{line.symbol}</div>
                 </Td>

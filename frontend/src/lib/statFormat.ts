@@ -32,6 +32,18 @@ function roundForDisplay(value: number, digits: number): number {
   return rounded === 0 ? 0 : rounded;
 }
 
+/** Above this magnitude a fixed-point percent becomes an unreadable digit run. */
+const EXPONENT_THRESHOLD = 1e6;
+
+/**
+ * `value` with `digits` decimals, or in exponent notation (`3.10e+23`) once
+ * its magnitude reaches a million, so a degenerate result (CAGR of a one-trade
+ * run) stays readable instead of printing two dozen digits.
+ */
+export function fixedOrExponential(value: number, digits: number): string {
+  return Math.abs(value) >= EXPONENT_THRESHOLD ? value.toExponential(2) : value.toFixed(digits);
+}
+
 function toNumber(value: string | number): number {
   return typeof value === "number" ? value : Number.parseFloat(String(value));
 }
@@ -74,7 +86,7 @@ export function formatStatCardValue(
     return rounded >= 0 ? `$${magnitude}` : `-$${magnitude}`;
   }
   if (format === "percent") {
-    return `${numVal.toFixed(2)}%`;
+    return `${fixedOrExponential(numVal, 2)}%`;
   }
   if (format === "number") {
     return numVal.toLocaleString("en-US", { maximumFractionDigits: 2 });

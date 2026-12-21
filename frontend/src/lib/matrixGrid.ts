@@ -14,6 +14,7 @@ import type { MatrixGridOverview, MatrixGridRow } from "../api/types.ts";
 import { TIMEFRAME_ORDER } from "./backtestForm.ts";
 import { compareMeasuredLast } from "./backtestListMetrics.ts";
 import {
+  fixedOrExponential,
   psrLevel,
   sharpeLevel,
   UNAVAILABLE_STAT_TEXT,
@@ -63,7 +64,7 @@ export function formatGridPercent(
   const points = scale == null ? null : toPercentPoints(finiteOrNull(value), scale);
   if (points == null) return UNAVAILABLE_STAT_TEXT;
   const sign = points >= 0 ? "+" : "";
-  return `${sign}${points.toFixed(digits)}%`;
+  return `${sign}${fixedOrExponential(points, digits)}%`;
 }
 
 /** A plain ratio or count, "—" when unmeasured. */
