@@ -47,11 +47,8 @@ import { BacktestMaintenanceMenu } from "../features/backtests/BacktestMaintenan
 import { BacktestPager } from "../features/backtests/BacktestPager";
 import { BacktestRangeFilters } from "../features/backtests/BacktestRangeFilters";
 import { BacktestViewControls } from "../features/backtests/BacktestViewControls";
-import {
-  BACKTESTS_ALL_QUERY_KEY,
-  useBacktestPreviews,
-  useBacktestsList,
-} from "../features/backtests/useBacktestListData";
+import { useBacktestPreviews, useBacktestsList } from "../features/backtests/useBacktestListData";
+import { BACKTESTS_ALL_QUERY_KEY } from "../api/queryKeys";
 import { Button, ButtonLink, PageBody, PageHeader } from "../ui";
 
 export function BacktestsPage() {

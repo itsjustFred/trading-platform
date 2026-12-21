@@ -5,10 +5,8 @@ import {
   getBacktestMatrix,
   getBacktestsAll,
 } from "../../api/client";
+import { BACKTEST_LIST_QUERY_KEY } from "../../api/queryKeys";
 import type { BacktestMetadataItem } from "../../api/types";
-
-/** Shared key so every mutation on this page refreshes the one list. */
-export const BACKTESTS_ALL_QUERY_KEY = ["backtests-all"] as const;
 
 function normalizeRow(row: BacktestMetadataItem): BacktestMetadataItem {
   return { ...row, symbols: Array.isArray(row.symbols) ? row.symbols : [] };
@@ -17,7 +15,7 @@ function normalizeRow(row: BacktestMetadataItem): BacktestMetadataItem {
 /** The full, unpaged metadata list. Filtering and paging happen in the page. */
 export function useBacktestsList() {
   return useQuery({
-    queryKey: BACKTESTS_ALL_QUERY_KEY,
+    queryKey: BACKTEST_LIST_QUERY_KEY,
     queryFn: async () => {
       const rows = await getBacktestsAll();
       return (rows ?? []).map(normalizeRow);

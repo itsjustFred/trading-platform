@@ -18,6 +18,7 @@ import {
   getSymbols,
   updateServiceStatus,
 } from "./client";
+import { BACKTEST_METADATA_QUERY_KEY } from "./queryKeys";
 import type {
   BacktestMetadataItem,
   LivePositionsResponse,
@@ -158,9 +159,8 @@ export function useBacktestsAll(
   options?: Omit<UseQueryOptions<BacktestMetadataItem[], Error>, "queryKey" | "queryFn">,
 ) {
   return useQuery({
-    queryKey: ["backtests", "all"],
+    queryKey: BACKTEST_METADATA_QUERY_KEY,
     queryFn: () => getBacktestsAll(),
-    staleTime: 300_000,
     ...options,
   });
 }
