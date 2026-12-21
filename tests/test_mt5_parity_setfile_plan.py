@@ -2,13 +2,12 @@
 
 The parity workflow never exercised ``setfile`` -> native-param translation
 because no ``strategies/*/mt5/parity.yaml`` declares one.  This test runs the
-real plan generation on the committed fixture
-``strategies/intraday_volatility_breakout/mt5/parity_setfile.yaml`` through the
+real plan generation on the fixture in ``tests/fixtures/mt5_parity`` through the
 same ``python -m scripts.mt5_parity`` subcommands the workflows call
 (``plan``, ``write-platform-specs``, ``write-mt5-plan``) and pins the native
 params emitted into the runner.job spec.
 
-The fixture .set is a real MT5 Strategy Tester export shape: UTF-16LE with a
+The fixture .set has the shape MT5 saves: UTF-16LE with a
 BOM, ``[Tester]`` + ``[TesterInputs]`` sections and ``name=value||start||step
 ||stop||flag`` optimisation ranges on every line.  Its inputs are the real
 ``IntradayVolatilityBreakout.mq5`` EA inputs, so the enum names line up with
@@ -32,8 +31,9 @@ REPO_ROOT = Path(__file__).resolve().parents[1]
 MT5_DIR = (
     REPO_ROOT / "strategies" / "intraday_volatility_breakout" / "mt5"
 )
-FIXTURE = MT5_DIR / "parity_setfile.yaml"
-FIXTURE_SETFILE = MT5_DIR / "parity_setfile.set"
+FIXTURES = REPO_ROOT / "tests" / "fixtures" / "mt5_parity"
+FIXTURE = FIXTURES / "parity_setfile.yaml"
+FIXTURE_SETFILE = FIXTURES / "parity_setfile.set"
 EA = MT5_DIR / "IntradayVolatilityBreakout.mq5"
 
 
@@ -42,17 +42,32 @@ def _run_cli(*argv: str) -> int:
     return mt5_parity.main(list(argv))
 
 
+def _strategy_tree(tmp_path: Path, *, old: str = "", new: str = "") -> Path:
+    """The fixture next to the real EA, with one .set value replaced if asked."""
+    mt5_dir = tmp_path / "strategies" / "intraday_volatility_breakout" / "mt5"
+    mt5_dir.mkdir(parents=True)
+    shutil.copy2(EA, mt5_dir / EA.name)
+    shutil.copy2(FIXTURE, mt5_dir / FIXTURE.name)
+    text = convert_setfile.decode_setfile(FIXTURE_SETFILE.read_bytes())
+    assert old in text
+    (mt5_dir / FIXTURE_SETFILE.name).write_bytes(
+        b"\xff\xfe" + text.replace(old, new, 1).encode("utf-16-le")
+    )
+    return mt5_dir / FIXTURE.name
+
+
 def test_setfile_fixture_plan_generates_native_params(tmp_path: Path) -> None:
+    parity = _strategy_tree(tmp_path)
     out_dir = tmp_path / "specs"
     plan_out = tmp_path / "mt5_plan.json"
 
     # Same order as the parity workflow: plan, then both writers.
-    assert _run_cli("plan", "--parity", str(FIXTURE)) == 0
+    assert _run_cli("plan", "--parity", str(parity)) == 0
     assert (
         _run_cli(
             "write-platform-specs",
             "--parity",
-            str(FIXTURE),
+            str(parity),
             "--manifest-sha",
             "testsha",
             "--source",
@@ -64,7 +79,7 @@ def test_setfile_fixture_plan_generates_native_params(tmp_path: Path) -> None:
     )
     assert (
         _run_cli(
-            "write-mt5-plan", "--parity", str(FIXTURE), "--out", str(plan_out)
+            "write-mt5-plan", "--parity", str(parity), "--out", str(plan_out)
         )
         == 0
     )
@@ -120,26 +135,11 @@ def test_setfile_fixture_plan_generates_native_params(tmp_path: Path) -> None:
     assert mt5_plan["setfile_inputs"]["Use_Candle_Close"] == "true"
 
 
-def _write_mutated_fixture(tmp_path: Path, *, old: str, new: str) -> Path:
-    """Copy the real strategy's mt5 dir fixture with one .set value replaced."""
-    mt5_dir = tmp_path / "strategies" / "intraday_volatility_breakout" / "mt5"
-    mt5_dir.mkdir(parents=True)
-    shutil.copy2(EA, mt5_dir / EA.name)
-    shutil.copy2(FIXTURE, mt5_dir / FIXTURE.name)
-    text = convert_setfile.decode_setfile(FIXTURE_SETFILE.read_bytes())
-    assert old in text
-    mutated = text.replace(old, new, 1)
-    (mt5_dir / FIXTURE_SETFILE.name).write_bytes(
-        b"\xff\xfe" + mutated.encode("utf-16-le")
-    )
-    return mt5_dir / FIXTURE.name
-
-
 def test_unknown_enum_value_fails_plan_generation(tmp_path: Path) -> None:
     """An enum name outside _SETFILE_ENUM_VALUES must not reach the native
     side: ``_normalize_trade_direction`` would return it verbatim and the
     strategy would silently trade BOTH directions."""
-    parity = _write_mutated_fixture(
+    parity = _strategy_tree(
         tmp_path, old="TRADE_LONG_ONLY", new="TRADE_DIAGONAL"
     )
     rc = _run_cli(
@@ -160,7 +160,7 @@ def test_out_of_range_enum_code_fails_plan_generation(tmp_path: Path) -> None:
     """Numeric enum codes outside the EA's enum range fail loudly too:
     ``Trade_Direction`` only defines 0..2, and '7' would normalise to a
     value that silently trades both directions."""
-    parity = _write_mutated_fixture(
+    parity = _strategy_tree(
         tmp_path, old="Trade_Direction=TRADE_LONG_ONLY", new="Trade_Direction=7"
     )
     rc = _run_cli(
