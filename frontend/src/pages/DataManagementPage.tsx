@@ -38,6 +38,7 @@ import {
   summarizeProviders,
   type DataSourceRow,
 } from "../lib/dataInventory.ts";
+import { startPolling } from "../lib/poll";
 import { describeError } from "../lib/errorMessage";
 import { isTerminalTaskStatus } from "../lib/taskStatus";
 import { ComingSoon, ErrorState, PageBody, PageHeader, Spinner, Button, Card, CardBody, CardHeader } from "../ui";
@@ -419,7 +420,6 @@ export function DataManagementPage() {
     }
 
     let active = true;
-    let intervalId = 0;
     const trackedTaskId = backgroundTaskId;
 
     const poll = async () => {
@@ -430,7 +430,7 @@ export function DataManagementPage() {
         }
         const nextStatus = payload.status || "unknown";
         if (isTerminalTaskStatus(nextStatus)) {
-          window.clearInterval(intervalId);
+          stopPolling();
           setBackgroundTaskId((current) =>
             current === trackedTaskId ? null : current,
           );
@@ -452,14 +452,11 @@ export function DataManagementPage() {
       }
     };
 
-    void poll();
-    intervalId = window.setInterval(() => {
-      void poll();
-    }, 3000);
+    const stopPolling = startPolling(poll, 3000);
 
     return () => {
       active = false;
-      window.clearInterval(intervalId);
+      stopPolling();
     };
   }, [backgroundTaskId, refreshCatalog]);
 

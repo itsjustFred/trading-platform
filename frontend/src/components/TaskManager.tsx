@@ -4,6 +4,7 @@ import { Activity } from "lucide-react";
 
 import { listDataTasks } from "../api/client";
 import type { DataTaskStatusResponse } from "../api/types";
+import { startPolling } from "../lib/poll";
 import { isActiveTaskStatus } from "../lib/taskStatus";
 
 export function TaskManager({ collapsed = false }: { collapsed?: boolean } = {}) {
@@ -11,7 +12,6 @@ export function TaskManager({ collapsed = false }: { collapsed?: boolean } = {})
 
   useEffect(() => {
     let active = true;
-    let intervalId = 0;
 
     const poll = async () => {
       try {
@@ -27,14 +27,11 @@ export function TaskManager({ collapsed = false }: { collapsed?: boolean } = {})
       }
     };
 
-    void poll();
-    intervalId = window.setInterval(() => {
-      void poll();
-    }, 3000);
+    const stopPolling = startPolling(poll, 3000);
 
     return () => {
       active = false;
-      window.clearInterval(intervalId);
+      stopPolling();
     };
   }, []);
 
