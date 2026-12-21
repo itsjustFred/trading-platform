@@ -7267,9 +7267,14 @@ def test_create_portfolio_win_rate_comes_from_the_combined_trades(
     detail = viewer_client.get(f"/api/portfolios/{created['id']}")
     assert detail.status_code == 200
     assert detail.json()["components"][0]["correlation_to_portfolio"] == pytest.approx(1.0)
-    # A rename re-saves the record; the computed correlation must survive it.
+    # A rename re-saves the DB record from the JSON file; the computed
+    # correlation must survive into the record, which is read back alone once
+    # the JSON file is gone.
     renamed = viewer_client.patch(f"/api/portfolios/{created['id']}", json={"name": "Renamed Basket"})
     assert renamed.status_code == 200
+    json_path = tmp_path / "portfolios" / f"{created['id']}.json"
+    assert json_path.exists()
+    json_path.unlink()
     after_rename = viewer_client.get(f"/api/portfolios/{created['id']}")
     assert after_rename.status_code == 200
     assert after_rename.json()["name"] == "Renamed Basket"
