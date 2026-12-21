@@ -1196,6 +1196,21 @@ def _portfolio_trade_win_rate(trades: list[dict[str, Any]]) -> float | None:
     return round(wins / len(trades), 4)
 
 
+def _portfolio_trade_profit_factor(trades: list[dict[str, Any]]) -> float | None:
+    """Gross profit over gross loss of the combined (weighted) trades.
+
+    Like the win rate, the equity-only ``compute_stats`` reports ``0.0`` for
+    every portfolio. ``None`` when there are no trades or no losing trade (the
+    ratio is undefined, not zero).
+    """
+    pnls = [_vh._safe_float(trade.get("pnl"), 0.0) for trade in trades]
+    gross_loss = -sum(pnl for pnl in pnls if pnl < 0)
+    if not pnls or gross_loss <= 0:
+        return None
+    gross_profit = sum(pnl for pnl in pnls if pnl > 0)
+    return round(gross_profit / gross_loss, 4)
+
+
 def _portfolio_combined_metrics(
     component_returns: list[pd.Series],
     *,
@@ -1322,7 +1337,7 @@ async def create_portfolio(payload: CreatePortfolioRequest) -> dict[str, Any]:
             win_rate=(
                 trade_win_rate if trade_win_rate is not None else stats_result.get("win_rate", 0)
             ),
-            profit_factor=stats_result.get("profit_factor", 0),
+            profit_factor=_portfolio_trade_profit_factor(all_trades_timed),
             calmar=_vh.resolve_defined_stat(stats_result, "calmar_ratio", 0),
             total_return=stats_result.get("total_return", 0),
             max_drawdown_duration=stats_result.get("max_drawdown_duration", 0),

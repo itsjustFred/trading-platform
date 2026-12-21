@@ -7192,15 +7192,17 @@ def test_create_portfolio_applies_component_weight_to_trade_fields(viewer_client
 
 
 @pytest.mark.parametrize(
-    ("trade_pnls", "expected_win_rate"),
+    ("trade_pnls", "expected_win_rate", "expected_profit_factor"),
     [
-        pytest.param((50.0, -20.0), 0.5, id="one-win-one-loss"),
+        pytest.param((50.0, -20.0), 0.5, 2.5, id="one-win-one-loss"),
         # All-losing trades report a measured 0.0, not the persisted 0.9.
-        pytest.param((-50.0, -20.0), 0.0, id="all-losing"),
+        pytest.param((-50.0, -20.0), 0.0, 0.0, id="all-losing"),
+        # No losing trade: the ratio is undefined, never a made-up number.
+        pytest.param((50.0, 20.0), 1.0, None, id="all-winning"),
     ],
 )
 def test_create_portfolio_win_rate_comes_from_the_combined_trades(
-    viewer_client, tmp_path, trade_pnls, expected_win_rate
+    viewer_client, tmp_path, trade_pnls, expected_win_rate, expected_profit_factor
 ):
     backtests_dir = tmp_path / "backtests"
     backtests_dir.mkdir(parents=True, exist_ok=True)
@@ -7262,6 +7264,12 @@ def test_create_portfolio_win_rate_comes_from_the_combined_trades(
     assert response.status_code == 201
     created = response.json()
     assert created["combined_stats"]["win_rate"] == pytest.approx(expected_win_rate)
+    # Profit factor comes from the same combined trades (the equity-only stats
+    # reported 0.0 for every portfolio).
+    if expected_profit_factor is None:
+        assert created["combined_stats"]["profit_factor"] is None
+    else:
+        assert created["combined_stats"]["profit_factor"] == pytest.approx(expected_profit_factor)
     # A lone component is the whole portfolio: correlation 1, stored and re-read.
     assert created["components"][0]["correlation_to_portfolio"] == pytest.approx(1.0)
     detail = viewer_client.get(f"/api/portfolios/{created['id']}")
