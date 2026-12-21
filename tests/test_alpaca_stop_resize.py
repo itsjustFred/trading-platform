@@ -20,7 +20,11 @@ from uuid import uuid4
 import pytest
 
 import live_runner.alpaca_adapter as alpaca_module
-from live_runner.base_adapter import ProtectiveStop
+from live_runner.base_adapter import (
+    PROTECTIVE_STOP_QTY_TOLERANCE,
+    ProtectiveStop,
+    protective_stop_is_oversized,
+)
 from tests.test_alpaca_adapter import (
     _alert_reasons,
     _class_text,
@@ -720,3 +724,23 @@ def test_an_unreadable_oco_lookup_alerts_and_cancels_nothing(monkeypatch) -> Non
     assert client.cancelled == []
     assert client.submitted == []
     assert _alert_reasons(audits) == ["working_book_unreadable"]
+
+
+@pytest.mark.parametrize(
+    ("stop_qty", "held", "oversized"),
+    [
+        (None, 0.0, False),
+        (PROTECTIVE_STOP_QTY_TOLERANCE, 0.0, False),
+        (2 * PROTECTIVE_STOP_QTY_TOLERANCE, 0.0, True),
+        (100.0, -100.0, False),
+        (135.0, -100.0, True),
+    ],
+)
+def test_a_stop_is_oversized_only_beyond_the_float_tolerance(stop_qty, held, oversized):
+    assert protective_stop_is_oversized(stop_qty, held) is oversized
+
+
+def test_alpaca_declares_the_resize_the_trailing_loop_asks_for():
+    """Without the claim the loop only reports an oversized stop."""
+    adapter = object.__new__(alpaca_module.AlpacaLiveAdapter)
+    assert adapter.supports_protective_stop_resize is True
