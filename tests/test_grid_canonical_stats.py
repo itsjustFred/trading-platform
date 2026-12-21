@@ -228,3 +228,20 @@ def test_best_row_is_the_row_behind_best_sharpe():
     (overview,) = backtest_matrix.build_strategy_overview(rows)
     assert overview["best_sharpe"] == 0.0
     assert overview["best_symbol"] == "FLAT"
+
+
+def test_no_best_cell_without_a_measured_sharpe():
+    rows = [{"strategy": "s", "status": "ok", "symbol": "A", "sharpe_ratio": None}]
+    (overview,) = backtest_matrix.build_strategy_overview(rows)
+    assert overview["best_sharpe"] is None
+    assert overview["best_symbol"] is None
+    assert overview["best_run_id"] is None
+
+
+def test_overview_sorts_a_flat_strategy_above_a_losing_and_an_unmeasured_one():
+    rows = [
+        {"strategy": name, "status": "ok", "symbol": "A", "sharpe_ratio": sharpe}
+        for name, sharpe in (("none", None), ("loss", -1.0), ("flat", 0.0))
+    ]
+    overview = backtest_matrix.build_strategy_overview(rows)
+    assert [row["strategy"] for row in overview] == ["flat", "loss", "none"]

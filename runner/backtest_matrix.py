@@ -548,10 +548,9 @@ def build_strategy_overview(rows: list[dict[str, Any]]) -> list[dict[str, Any]]:
         ranked_rows = [
             row for row in ok_rows if _safe_float(row.get("sharpe_ratio")) is not None
         ]
+        # Without a measured Sharpe no cell is the best one.
         best_row = max(
-            ranked_rows or ok_rows,
-            key=lambda row: _safe_float(row.get("sharpe_ratio")) or 0.0,
-            default=None,
+            ranked_rows, key=lambda row: float(row["sharpe_ratio"]), default=None
         )
         # C3: no cross-capital aggregation — total_pnl summed across
         # different capitals and arithmetic avg_sharpe over incomparable
@@ -577,7 +576,12 @@ def build_strategy_overview(rows: list[dict[str, Any]]) -> list[dict[str, Any]]:
                 "best_run_id": best_row.get("run_id") if best_row else None,
             }
         )
-    overview.sort(key=lambda row: row.get("best_sharpe") or float("-inf"), reverse=True)
+    overview.sort(
+        key=lambda row: (
+            float("-inf") if row["best_sharpe"] is None else row["best_sharpe"]
+        ),
+        reverse=True,
+    )
     return overview
 
 
