@@ -35,7 +35,7 @@ from the first bar (``ema_first_seed``).
 from __future__ import annotations
 
 import math
-from typing import NamedTuple
+from dataclasses import dataclass
 
 import numpy as np
 import pandas as pd
@@ -230,14 +230,12 @@ def _hit_stop_take(position: dict, i: int, ask_high, ask_low, high, low) -> bool
     return bool(sl_hit or tp_hit)
 
 
-class _SignalContext(NamedTuple):
+@dataclass(frozen=True)
+class _SignalContext:
     """Resolved params and per-bar series for one ``generate_signals`` run.
 
     Bundled so ``_evaluate_entry`` and the position-state helpers stay under
     the parameter-count/complexity limits without threading a dozen locals.
-    NamedTuple, not dataclass: strategy modules are loaded via
-    ``spec_from_file_location`` without a ``sys.modules`` entry, which
-    breaks ``dataclass`` field resolution.
     """
 
     n: int
