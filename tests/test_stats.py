@@ -1618,3 +1618,30 @@ def test_psr_needs_ten_returns(count, defined):
     returns = pd.Series([0.01, -0.004, 0.006, -0.002, 0.003] * 2)[:count]
 
     assert (_probabilistic_sharpe(returns) is not None) is defined
+
+
+@pytest.mark.parametrize("daily_return", [0.001, -0.001, 0.1])
+def test_psr_of_a_constant_return_series_is_undefined(daily_return):
+    """Rounding leaves a constant series a standard deviation around 1e-17, not 0.
+
+    Divided by that, the Sharpe ratio is astronomic and the PSR reads as a
+    measured certainty (or impossibility) for a series without any dispersion.
+    """
+    import pandas as pd
+
+    from runner.stats import _probabilistic_sharpe
+
+    returns = pd.Series([daily_return] * 12)
+    assert 0.0 < float(returns.std()) < 1e-15  # the case an exact zero check misses
+    assert _probabilistic_sharpe(returns) is None
+
+
+def test_moments_of_a_constant_growth_curve_are_undefined():
+    """The deflated Sharpe reads these moments and must agree with the PSR."""
+    from runner.stats import daily_returns_moments
+
+    curve = [
+        EquityPoint(time=f"2024-01-{day:02d}T00:00:00+00:00", equity=10_000 * 1.001**day)
+        for day in range(1, 25)
+    ]
+    assert daily_returns_moments(curve) is None

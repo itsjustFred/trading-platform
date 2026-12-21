@@ -1389,6 +1389,12 @@ def _sortino_manual(
     return (mean_excess / downside_std) * math.sqrt(periods_per_year)
 
 
+#: Standard deviation of daily returns at or below which the series counts as constant.
+#: Float rounding leaves a constant series around 1e-16 instead of exactly 0; a series with
+#: real dispersion is many orders of magnitude above this.
+_CONSTANT_RETURNS_STD = 1e-12
+
+
 def _probabilistic_sharpe(
     returns_series: pd.Series, sr_benchmark: float = 0.0
 ) -> float | None:
@@ -1402,7 +1408,7 @@ def _probabilistic_sharpe(
             return None
         mean_r = float(returns_series.mean())
         std_r = float(returns_series.std())
-        if std_r == 0:
+        if std_r <= _CONSTANT_RETURNS_STD:
             return None
         sr_obs = mean_r / std_r  # per-observation Sharpe (NOT annualized)
         skew = float(returns_series.skew())
@@ -1444,8 +1450,8 @@ def daily_returns_moments(
     DSR moments on the identical observation set.
 
     Returns ``None`` when the moments are undefined: fewer than four daily
-    returns (sample kurtosis needs four), or a standard deviation that is zero
-    or undefined. Keys:
+    returns (sample kurtosis needs four), or a standard deviation that is
+    undefined or zero up to float rounding. Keys:
 
     - ``count``: number of daily return observations
     - ``sharpe_per_obs``: per-observation Sharpe, NOT annualised
@@ -1458,8 +1464,7 @@ def daily_returns_moments(
     if returns is None or len(returns) < 2:
         return None
     std_r = float(returns.std())
-    # A standard deviation is never negative, so "<= 0" is exactly "is zero".
-    if not math.isfinite(std_r) or std_r <= 0.0:
+    if not math.isfinite(std_r) or std_r <= _CONSTANT_RETURNS_STD:
         return None
     skew = float(returns.skew())
     kurtosis = float(returns.kurtosis()) + 3.0
