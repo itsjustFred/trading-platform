@@ -1095,6 +1095,31 @@ class TestWithoutQuantStats:
         )
         assert "sharpe_ratio" not in stats["undefined_metrics"]
 
+    def test_fallback_publishes_the_same_risk_metrics_as_quantstats(self, monkeypatch):
+        """One definition per metric (#282), also for the skew-sensitive PSR."""
+        pytest.importorskip("quantstats.stats")
+        returns = [0.012, -0.008, 0.004, -0.031, 0.006, 0.002, -0.003, 0.009, 0.001, -0.002, 0.005]
+        kwargs = {
+            "trades": [],
+            "equity_curve": _equity_curve_from_returns(returns),
+            "risk_free_rate": 0.04,
+            "symbols": ["BTCUSD"],
+        }
+
+        with_quantstats = compute_stats(**kwargs)
+        fallback = self._compute_without_quantstats(monkeypatch, **kwargs)
+
+        assert fallback["psr"] is not None
+        for metric in (
+            "sharpe_ratio",
+            "sortino_ratio",
+            "calmar_ratio",
+            "max_drawdown_pct",
+            "psr",
+            "p_value",
+        ):
+            assert fallback[metric] == with_quantstats[metric], metric
+
     def test_fallback_declares_the_ratios_undefined_when_the_clock_is_unparseable(
         self, monkeypatch
     ):
@@ -1574,9 +1599,6 @@ def test_psr_helper_none_result_is_named_undefined(monkeypatch):
     import runner.stats as stats_module
 
     monkeypatch.setattr(stats_module, "_probabilistic_sharpe", lambda *a, **k: None)
-    monkeypatch.setattr(
-        stats_module, "_probabilistic_sharpe_manual", lambda *a, **k: None
-    )
     curve = _equity_curve_from_returns([0.01, -0.02, 0.03, -0.01, 0.02])
 
     stats = compute_stats([], equity_curve=curve)

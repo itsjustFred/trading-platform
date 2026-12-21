@@ -7,6 +7,8 @@ length/finiteness guard.
 
 from __future__ import annotations
 
+from datetime import datetime, timezone
+
 import pytest
 
 
@@ -85,3 +87,55 @@ class TestCompareBacktestsArity:
         )
         assert len(result["combined_view"]["combined_equity_curve"]) == 2
         assert result["combined_view"]["errors"] == []
+
+
+def _hourly_curve(symbol_step: float) -> list[list]:
+    """20 days of hourly points in Unix seconds, as `_equity_to_viewer` builds them."""
+    start = 1_704_067_200  # 2024-01-01T00:00:00Z, a Monday
+    equity = 100_000.0
+    curve = []
+    for hour in range(20 * 24):
+        equity *= 1 + symbol_step * (1 if hour % 7 < 4 else -1)
+        curve.append([start + hour * 3600, equity])
+    return curve
+
+
+@pytest.mark.parametrize("symbol", ["BTCUSD", "EURUSD"])
+def test_combined_ratios_use_the_canonical_daily_definition(symbol):
+    """#282: an hourly curve was annualised as if every bar were one day."""
+    from runner.stats import compute_stats
+    from shared.models import EquityPoint
+    from viewer.comparison import compare_backtests
+
+    a = {**_strategy("a", _hourly_curve(0.002)), "symbols": [symbol]}
+    b = {**_strategy("b", _hourly_curve(0.001)), "symbols": [symbol]}
+    view = compare_backtests([a, b])["combined_view"]
+
+    expected = compute_stats(
+        [],
+        equity_curve=[
+            EquityPoint(
+                time=datetime.fromtimestamp(time, tz=timezone.utc).isoformat(), equity=equity
+            )
+            for time, equity in view["combined_equity_curve"]
+        ],
+        symbols=[symbol],
+    )
+    stats = view["combined_stats"]
+    assert stats["sharpe"] == pytest.approx(expected["sharpe_ratio"], abs=1e-3)
+    assert stats["sortino"] == pytest.approx(expected["sortino_ratio"], abs=1e-3)
+    assert stats["max_drawdown"] == pytest.approx(expected["max_drawdown_pct"], abs=1e-4)
+    assert stats["max_drawdown"] < 0
+    assert stats["sharpe"] > 0
+
+
+def test_an_undefined_combined_ratio_is_null_not_zero():
+    from viewer.comparison import compare_backtests
+
+    curve = [["2024-01-01", 100000.0], ["2024-01-02", 101000.0]]
+    stats = compare_backtests([_strategy("a", curve), _strategy("b", curve)])[
+        "combined_view"
+    ]["combined_stats"]
+
+    assert stats["sharpe"] is None
+    assert stats["net_return_pct"] == pytest.approx(1.0)

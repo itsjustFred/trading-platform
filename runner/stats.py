@@ -279,7 +279,7 @@ def compute_stats(
                 sortino_ratio = _sortino_manual(
                     daily_returns, risk_free_rate, periods_per_year=annualization_periods
                 )
-                psr = _probabilistic_sharpe_manual(daily_returns)
+                psr = _probabilistic_sharpe(pd.Series(daily_returns, dtype=float))
                 if psr is None:
                     undefined_metrics.add("psr")
             elif return_frequency == UNKNOWN_RETURN_FREQUENCY:
@@ -1392,7 +1392,7 @@ def _sortino_manual(
 def _probabilistic_sharpe(
     returns_series: pd.Series, sr_benchmark: float = 0.0
 ) -> float | None:
-    """Probabilistic Sharpe Ratio using returns series (QuantStats path).
+    """Probabilistic Sharpe Ratio of a returns series, with or without quantstats.
     PSR = Φ((SR - SR*) × √(n-1) / √(1 - skew×SR + ((kurt-1)/4)×SR²))
     Uses per-observation (non-annualized) SR for correct PSR calculation.
     """
@@ -1411,26 +1411,6 @@ def _probabilistic_sharpe(
     except Exception:  # except-kind: best-effort - PSR failure degrades to undefined (None)
         logger.debug("Probabilistic Sharpe computation failed", exc_info=True)
         return None
-
-
-def _probabilistic_sharpe_manual(
-    returns: list[float], sr_benchmark: float = 0.0
-) -> float | None:
-    """PSR from raw returns list (manual fallback). Uses per-observation SR."""
-    n = len(returns)
-    if n < 10:
-        return None
-    mean = sum(returns) / n
-    m2 = sum((r - mean) ** 2 for r in returns) / n
-    std = math.sqrt(m2) if m2 > 0 else 0
-    if std == 0:
-        return None
-    sr_obs = mean / std
-    m3 = sum((r - mean) ** 3 for r in returns) / n
-    m4 = sum((r - mean) ** 4 for r in returns) / n
-    skew = m3 / (std**3)
-    kurt = m4 / (std**4)  # raw kurtosis
-    return _psr_formula(sr_obs, sr_benchmark, n, skew, kurt)
 
 
 def _psr_formula(sr: float, sr_bench: float, n: int, skew: float, kurt: float) -> float | None:

@@ -2447,6 +2447,7 @@ def _compare_backtests_payload(ids: str) -> dict[str, Any]:
                     ),
                     "equity_curve": eq_pairs,
                     "drawdown_curve": dd_pairs,
+                    "symbols": list(result.meta.symbols or []),
                     "stats": stats,
                     "trades": {
                         "total_trades": len(result.trades),
