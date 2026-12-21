@@ -133,3 +133,29 @@ def test_re_saving_a_portfolio_record_keeps_the_correlation():
     )
 
     assert model.components[0].settings["correlation_to_portfolio"] == 0.42
+
+
+def test_a_stored_portfolio_reads_win_rate_and_profit_factor_from_its_trades():
+    """Portfolios created before the trade-based combined stats stored a measured
+    0.0 for both; reading one back must not show those as real values."""
+    from viewer import http_helpers
+
+    payload = {
+        "id": "old-portfolio",
+        "name": "Old",
+        "account_capital": 100000.0,
+        "components": [
+            {"component_id": "component-001", "strategy_name": "s", "symbol": "EURUSD", "timeframe": "1d", "weight": 1.0}
+        ],
+        "combined_stats": {"sharpe": 0.4, "win_rate": 0.0, "profit_factor": 0.0, "net_profit": 30.0},
+        "trades": [
+            {"component_id": "component-001", "symbol": "EURUSD", "pnl": 50.0, "entry_time_iso": "2024-01-02T00:00:00+00:00", "exit_time_iso": "2024-01-03T00:00:00+00:00"},
+            {"component_id": "component-001", "symbol": "EURUSD", "pnl": -20.0, "entry_time_iso": "2024-01-04T00:00:00+00:00", "exit_time_iso": "2024-01-05T00:00:00+00:00"},
+        ],
+    }
+
+    stats = http_helpers._normalize_portfolio_payload(payload)["combined_stats"]
+
+    assert stats["win_rate"] == 0.5
+    assert stats["profit_factor"] == 2.5
+    assert stats["sharpe"] == 0.4

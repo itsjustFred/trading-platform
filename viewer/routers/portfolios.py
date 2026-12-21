@@ -1182,33 +1182,10 @@ def _component_correlations_to_portfolio(
     return correlations
 
 
-def _portfolio_trade_win_rate(trades: list[dict[str, Any]]) -> float | None:
-    """Share of the combined trades with a positive (weighted) P&L, as a fraction.
-
-    The combined stats are computed from the equity curve alone
-    (``compute_stats(trades=[])``), which reports a measured ``0.0`` win rate
-    for every portfolio; the trades are what the win rate is about. ``None``
-    when there are no trades.
-    """
-    if not trades:
-        return None
-    wins = sum(1 for trade in trades if _vh._safe_float(trade.get("pnl"), 0.0) > 0)
-    return round(wins / len(trades), 4)
-
-
-def _portfolio_trade_profit_factor(trades: list[dict[str, Any]]) -> float | None:
-    """Gross profit over gross loss of the combined (weighted) trades.
-
-    Like the win rate, the equity-only ``compute_stats`` reports ``0.0`` for
-    every portfolio. ``None`` when there are no trades or no losing trade (the
-    ratio is undefined, not zero).
-    """
-    pnls = [_vh._safe_float(trade.get("pnl"), 0.0) for trade in trades]
-    gross_loss = -sum(pnl for pnl in pnls if pnl < 0)
-    if not pnls or gross_loss <= 0:
-        return None
-    gross_profit = sum(pnl for pnl in pnls if pnl > 0)
-    return round(gross_profit / gross_loss, 4)
+# Shared with the read path (``_normalize_portfolio_payload``), which applies
+# them to portfolios stored before the combined stats came from the trades.
+_portfolio_trade_win_rate = _vh._portfolio_trade_win_rate
+_portfolio_trade_profit_factor = _vh._portfolio_trade_profit_factor
 
 
 def _portfolio_combined_metrics(
