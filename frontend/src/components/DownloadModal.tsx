@@ -230,7 +230,7 @@ function DownloadSourceFields({
             <option value="yfinance">Yahoo Finance</option>
             <option value="huggingface">HuggingFace (OHLCV-1m)</option>
             <option value="alpaca">Alpaca</option>
-            <option value="dolthub">Dolthub (Update All)</option>
+            <option value="dolthub">DoltHub (Update All)</option>
           </Select>
         )}
       </Field>

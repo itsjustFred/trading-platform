@@ -38,7 +38,7 @@ export function PortfolioEquityCard({
             />
           ) : (
             <span className="text-[11px] text-muted-foreground">
-              Component equity not included in payload
+              Per-component equity curves are not available for this portfolio
             </span>
           )
         }

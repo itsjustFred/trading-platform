@@ -41,6 +41,11 @@ export function logAreaOf(fileName: string): LogArea {
   return rule ? rule.area : "Other";
 }
 
+/** Number of real log files in a list. The aggregate stream is not a file. */
+export function countLogFiles(fileNames: readonly string[], aggregateName: string): number {
+  return fileNames.filter((name) => name !== aggregateName).length;
+}
+
 /**
  * Keeps the files that belong to `area`. `aggregateName` (the backend's
  * `ALL_LOGS` pseudo-file) is not a real file, so it is only kept when no area

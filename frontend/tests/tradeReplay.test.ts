@@ -35,7 +35,7 @@ test("a MISSING_OHLCV detail is recognised only when it names a symbol and timef
 test("the download offer names the source the backend suggests", () => {
   assert.equal(sourceButtonLabel("dukascopy"), "Download from Dukascopy");
   assert.equal(sourceButtonLabel("yfinance"), "Download from Yahoo Finance");
-  assert.equal(sourceButtonLabel("dolthub"), "Sync from Dolthub");
+  assert.equal(sourceButtonLabel("dolthub"), "Sync from DoltHub");
   assert.equal(sourceButtonLabel("unknown"), "Download data");
 });
 

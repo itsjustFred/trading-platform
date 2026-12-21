@@ -20,10 +20,27 @@ test("formatSizeMB shows zero for unknown sizes and switches to GB at 1024 MB", 
 });
 
 test("humanizeSource uses known labels and title-cases unknown names", () => {
-  assert.equal(humanizeSource("yfinance"), "YFinance");
+  assert.equal(humanizeSource("yfinance"), "Yahoo Finance");
   assert.equal(humanizeSource("HuggingFace"), "HuggingFace");
   assert.equal(humanizeSource("my_feed"), "My Feed");
   assert.equal(humanizeSource("  "), "Unknown Source");
+});
+
+test("every provider id has one display name, including the MT5 audit variants", () => {
+  // The defect: "mt5audit_full" fell through to title-casing ("Mt5audit Full").
+  const expected: Array<[string, string]> = [
+    ["dukascopy", "Dukascopy"],
+    ["yfinance", "Yahoo Finance"],
+    ["dolthub", "DoltHub"],
+    ["huggingface", "HuggingFace"],
+    ["alpaca", "Alpaca"],
+    ["mt5audit", "MT5 audit"],
+    ["mt5audit_full", "MT5 audit (full)"],
+  ];
+  for (const [id, label] of expected) {
+    assert.equal(humanizeSource(id), label);
+    assert.equal(humanizeSource(id.toUpperCase()), label);
+  }
 });
 
 test("category defaults pick the provider and asset class for a category", () => {

@@ -3,6 +3,7 @@ import test from "node:test";
 
 import {
   ALL_AREAS,
+  countLogFiles,
   filterLogFilesByArea,
   logAreaOf,
   logStem,
@@ -66,4 +67,12 @@ test("filterLogFilesByArea narrows to one area and drops the aggregate", () => {
     "live-account-discovery.log",
   ]);
   assert.deepEqual(filterLogFilesByArea(files, "Scheduler", AGGREGATE), []);
+});
+
+test("the files count leaves out the aggregate stream", () => {
+  // The defect: the Files panel counted "All logs" too, so it read 4 while the
+  // page header said 3 files.
+  assert.equal(countLogFiles(["ALL_LOGS", "a.log", "b.log", "c.log"], AGGREGATE), 3);
+  assert.equal(countLogFiles([AGGREGATE], AGGREGATE), 0);
+  assert.equal(countLogFiles([], AGGREGATE), 0);
 });

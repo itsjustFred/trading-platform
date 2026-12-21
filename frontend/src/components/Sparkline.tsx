@@ -109,9 +109,11 @@ export const Sparkline = memo(function Sparkline({
     hoverDate = new Date(
       parsedStart +
         ((parsedEnd - parsedStart) * hoverIdx) / (normalized.length - 1),
-    ).toLocaleDateString("de-DE");
+    )
+      .toISOString()
+      .slice(0, 10);
   }
-  const hoverPointLabel = hoverIdx == null ? "" : `Punkt ${hoverIdx + 1}`;
+  const hoverPointLabel = hoverIdx == null ? "" : `Point ${hoverIdx + 1}`;
 
   return (
     <div style={{ position: "relative", width, height, overflow: "visible" }}>

@@ -10,7 +10,7 @@ import {
   getBenchmark,
 } from "../../api/client";
 import type { BacktestStats } from "../../api/types";
-import { toEquityPoints } from "../../lib/backtestDetail";
+import { capmBenchmarkFor, toEquityPoints } from "../../lib/backtestDetail";
 
 export const TRADE_PAGE_SIZE = 100;
 
@@ -61,9 +61,12 @@ export function useBacktestDetailData(
     enabled: Boolean(benchmarkSymbol && info),
     retry: false,
   });
+  // CAPM has its own benchmark (never the traded instrument by default), so it
+  // is resolved here rather than taken from the equity overlay choice.
+  const capmBenchmark = capmBenchmarkFor(benchmarkSymbol, info?.symbols ?? []);
   const capmQuery = useQuery({
-    queryKey: ["backtest-capm", id, benchmarkSymbol],
-    queryFn: () => getBacktestCapm(id as string, benchmarkSymbol || undefined),
+    queryKey: ["backtest-capm", id, capmBenchmark],
+    queryFn: () => getBacktestCapm(id as string, capmBenchmark),
     enabled: Boolean(id && info),
     retry: false,
   });
@@ -85,6 +88,7 @@ export function useBacktestDetailData(
     tradesQuery,
     benchmarkQuery,
     capmQuery,
+    capmBenchmark,
     info,
     stats,
     trades,

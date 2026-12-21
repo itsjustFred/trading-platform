@@ -77,8 +77,22 @@ export function EquityChart({
       },
       grid: { vertLines: { color: CHART_COLORS.grid }, horzLines: { color: CHART_COLORS.grid } },
       crosshair: { mode: CrosshairMode.Normal },
-      timeScale: { borderColor: CHART_COLORS.border, timeVisible, minBarSpacing: 0.05 },
-      rightPriceScale: { borderColor: CHART_COLORS.border },
+      // Fixed edges keep the first and last time labels inside the plot instead
+      // of half-clipped at the frame; price margins keep the current-value tag
+      // off the top and bottom tick labels.
+      timeScale: {
+        borderColor: CHART_COLORS.border,
+        timeVisible,
+        minBarSpacing: 0.05,
+        fixLeftEdge: true,
+        fixRightEdge: true,
+      },
+      rightPriceScale: {
+        borderColor: CHART_COLORS.border,
+        scaleMargins: { top: 0.1, bottom: 0.1 },
+        // Drop the top/bottom labels that would be cut in half at the frame.
+        entireTextOnly: true,
+      },
     });
 
     const first = series[0].equity;

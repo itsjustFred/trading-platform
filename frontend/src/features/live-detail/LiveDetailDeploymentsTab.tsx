@@ -50,7 +50,7 @@ export function LiveDetailDeploymentsTab({
               {deployments.map((deployment) => (
                 <Tr key={deployment.id}>
                   <Td className="font-mono text-muted-foreground">{deployment.id}</Td>
-                  <Td className="font-medium">{deployment.strategy_name}</Td>
+                  <Td className="font-medium">{deployment.strategy_name || "—"}</Td>
                   <Td className="font-mono">{deployment.symbols.join(", ") || "—"}</Td>
                   <Td className="font-mono">{deployment.timeframe || "—"}</Td>
                   <Td>

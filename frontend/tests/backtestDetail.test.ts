@@ -4,9 +4,11 @@ import test from "node:test";
 import type { BacktestInfo, Trade } from "../src/api/types.ts";
 import {
   breakerCountersFromStats,
+  capmBenchmarkFor,
   exitReasonView,
   extractBacktestConfig,
   extractRuleSummary,
+  isNoBenchmarkDataError,
   parseBacktestDetailTab,
   parseTradePage,
   toEquityPoints,
@@ -264,4 +266,24 @@ test("detail URL params only accept known tabs and positive page numbers", () =>
   assert.equal(parseTradePage("0"), 1);
   assert.equal(parseTradePage("-4"), 1);
   assert.equal(parseTradePage("abc"), 1);
+});
+
+test("CAPM regresses against SPY by default, never against the traded instrument", () => {
+  // The defect: with no pick the backend defaulted to the traded symbol, so
+  // CAPM ran against itself ("No data for XAUUSD").
+  assert.equal(capmBenchmarkFor("", ["XAUUSD"]), "SPY");
+  assert.equal(capmBenchmarkFor("", []), "SPY");
+  assert.equal(capmBenchmarkFor("", ["spy"]), "QQQ");
+});
+
+test("an explicit benchmark pick wins over the default", () => {
+  assert.equal(capmBenchmarkFor("GLD", ["XAUUSD"]), "GLD");
+  assert.equal(capmBenchmarkFor("  TLT ", ["SPY"]), "TLT");
+});
+
+test("a 404 from the CAPM endpoint means no benchmark data, not a failure", () => {
+  assert.equal(isNoBenchmarkDataError({ status: 404, message: "No data for SPY" }), true);
+  assert.equal(isNoBenchmarkDataError({ status: 500 }), false);
+  assert.equal(isNoBenchmarkDataError(new Error("boom")), false);
+  assert.equal(isNoBenchmarkDataError(null), false);
 });

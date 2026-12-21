@@ -1,5 +1,5 @@
 import { Card, CardBody, CardHeader, Badge, cn } from "../../ui";
-import { logAreaOf } from "../../lib/logAreas.ts";
+import { countLogFiles, logAreaOf } from "../../lib/logAreas.ts";
 import { formatLogModified, formatLogSize } from "../../lib/logLines.ts";
 
 export interface LogFileRow {
@@ -22,7 +22,10 @@ export function LogFileList({
 }>) {
   return (
     <Card className="flex min-h-0 flex-col overflow-hidden">
-      <CardHeader title="Files" description={`${files.length}`} />
+      <CardHeader
+        title="Files"
+        description={`${countLogFiles(files.map((file) => file.name), aggregateName)}`}
+      />
       <CardBody className="min-h-0 flex-1 overflow-y-auto p-1">
         {files.length === 0 ? (
           <p className="p-3 text-xs text-muted-foreground">No log files in this area.</p>

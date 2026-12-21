@@ -435,19 +435,19 @@ export function PortfolioCreateModal({
             compact
             title="Portfolio period (start/end)"
             description="The portfolio covers the full overlap of the selected backtests."
-            needs="viewer/routers/portfolios.py::CreatePortfolioRequest (period fields)"
+            needs="A backend extension for portfolio period settings"
           />
           <ComingSoon
             compact
             title="Portfolio-level max daily / max overall drawdown"
             description="Drawdown limits currently apply per component only."
-            needs="viewer/routers/portfolios.py::CreatePortfolioRequest (drawdown limits)"
+            needs="A backend extension for portfolio-level drawdown limits"
           />
           <ComingSoon
             compact
             title="Run new backtests directly from this form"
             description="Only existing backtests can be combined for now."
-            needs="viewer/routers/portfolios.py::CreatePortfolioRequest (backtest run fields)"
+            needs="A backend extension to run backtests from this form"
           />
         </div>
       </div>

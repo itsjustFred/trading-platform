@@ -17,13 +17,16 @@ export function formatSizeMB(sizeMb: number): string {
   return `${sizeMb.toFixed(2)} MB`;
 }
 
+/** The one display name per provider id, used on cards, headers and filters. */
 const SOURCE_LABELS: Record<string, string> = {
-  yfinance: "YFinance",
-  dolthub: "Dolthub",
   dukascopy: "Dukascopy",
-  jforex: "JForex",
+  yfinance: "Yahoo Finance",
+  dolthub: "DoltHub",
   huggingface: "HuggingFace",
   alpaca: "Alpaca",
+  jforex: "JForex",
+  mt5audit: "MT5 audit",
+  mt5audit_full: "MT5 audit (full)",
 };
 
 export function humanizeSource(source: string | undefined): string {

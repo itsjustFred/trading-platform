@@ -229,7 +229,7 @@ export function OptimizationResultsPage() {
                   <ComingSoon
                     compact
                     title="Open trial as backtest"
-                    needs="runner/optimizer.py to persist each trial's backtest id"
+                    needs="A backend change so each trial records its backtest"
                   />
                 }
               />

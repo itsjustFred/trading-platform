@@ -15,6 +15,7 @@ import {
   mapPortfolioTradeRows,
   portfolioSummaryMetrics,
   summaryChips,
+  summaryComponentCount,
   toChartPoints,
   tradeChartLink,
 } from "../src/lib/portfolioMath.ts";
@@ -341,4 +342,18 @@ test("chart points convert ISO times to unix seconds and drop invalid rows", () 
     ]),
     [{ time: Date.parse("2026-01-01T00:00:00Z") / 1000, equity: 100 }],
   );
+});
+
+test("the list reads the component count from strategy_count, the only field the list payload carries", () => {
+  // The defect: the list payload sends `strategy_count` and no `strategies` or
+  // `symbols`, so the column always showed "—" for every row.
+  assert.equal(summaryComponentCount({ strategy_count: 3 }), 3);
+  assert.equal(summaryComponentCount({ strategy_count: 0 }), 0);
+});
+
+test("a missing or non-finite component count is unknown, not zero", () => {
+  assert.equal(summaryComponentCount({}), null);
+  assert.equal(summaryComponentCount({ strategy_count: Number.NaN }), null);
+  assert.equal(summaryComponentCount({ strategy_count: Number.POSITIVE_INFINITY }), null);
+  assert.equal(summaryComponentCount({ strategy_count: -1 }), null);
 });

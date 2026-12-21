@@ -4,6 +4,7 @@ import { OctagonX } from "lucide-react";
 import { haltLiveKillSwitch, resumeLiveKillSwitch } from "../api/client";
 import { describeError } from "../lib/errorMessage";
 import { liveAccountOptionLabel } from "../lib/liveAccount";
+import { formatUtcMinute } from "../lib/utcTime";
 import type {
   LiveAccount,
   LiveKillSwitchHaltDetail,
@@ -66,7 +67,7 @@ function describeHalt(detail: LiveKillSwitchHaltDetail | undefined, mode: string
     parts.push(`by ${detail.halted_by}`);
   }
   if (detail?.halted_at) {
-    parts.push(`at ${detail.halted_at}`);
+    parts.push(`at ${formatUtcMinute(detail.halted_at)}`);
   }
   if (detail?.reason) {
     parts.push(`— ${detail.reason}`);

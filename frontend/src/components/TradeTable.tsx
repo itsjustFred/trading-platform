@@ -5,6 +5,7 @@ import { AgGridReact } from "ag-grid-react";
 import "ag-grid-community/styles/ag-grid.css";
 import "ag-grid-community/styles/ag-theme-alpine.css";
 
+import { formatTradePrice, formatTradeQuantity } from "../lib/tradeFormat";
 import { formatSignedPercent, formatSignedUsd } from "../lib/statFormat";
 
 export interface TradeTableRow {
@@ -63,24 +64,6 @@ function formatDate(value: string): string {
     return value;
   }
   return new Date(parsed).toISOString().slice(0, 10);
-}
-
-function formatNumber(value: unknown, digits = 2): string {
-  const numeric = toFiniteNumber(value);
-  if (numeric == null) return "—";
-  return numeric.toLocaleString("en-US", {
-    minimumFractionDigits: digits,
-    maximumFractionDigits: digits,
-  });
-}
-
-function formatPrice(value: unknown): string {
-  const numeric = toFiniteNumber(value);
-  if (numeric == null) return "—";
-  return `$${numeric.toLocaleString("en-US", {
-    minimumFractionDigits: 2,
-    maximumFractionDigits: 5,
-  })}`;
 }
 
 function formatLag(value: unknown): string {
@@ -193,7 +176,7 @@ export function TradeTable({
           flex: 0.9,
           type: "numericColumn",
           valueFormatter: (params: ValueFormatterParams<TradeTableRow>) =>
-            formatNumber(params.value, 4),
+            formatTradeQuantity(params.value),
         },
         {
           field: "entryPrice",
@@ -202,7 +185,7 @@ export function TradeTable({
           flex: 0.95,
           type: "numericColumn",
           valueFormatter: (params: ValueFormatterParams<TradeTableRow>) =>
-            formatPrice(params.value),
+            formatTradePrice(params.value),
         },
         {
           field: "exitPrice",
@@ -211,7 +194,7 @@ export function TradeTable({
           flex: 0.95,
           type: "numericColumn",
           valueFormatter: (params: ValueFormatterParams<TradeTableRow>) =>
-            formatPrice(params.value),
+            formatTradePrice(params.value),
         },
         {
           field: "processorStopLoss",
@@ -220,7 +203,7 @@ export function TradeTable({
           flex: 0.9,
           type: "numericColumn",
           valueFormatter: (params: ValueFormatterParams<TradeTableRow>) =>
-            formatPrice(params.value),
+            formatTradePrice(params.value),
         },
         {
           field: "processorTakeProfit",
@@ -229,7 +212,7 @@ export function TradeTable({
           flex: 0.9,
           type: "numericColumn",
           valueFormatter: (params: ValueFormatterParams<TradeTableRow>) =>
-            formatPrice(params.value),
+            formatTradePrice(params.value),
         },
         {
           field: "exitReason",

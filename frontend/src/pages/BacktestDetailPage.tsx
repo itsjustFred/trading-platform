@@ -32,6 +32,7 @@ import {
   breakerCountersFromStats,
   extractBacktestConfig,
   finiteNumber,
+  isNoBenchmarkDataError,
   parseBacktestDetailTab,
   parseTradePage,
   type BacktestDetailTab,
@@ -91,6 +92,7 @@ export function BacktestDetailPage() {
     tradesQuery,
     benchmarkQuery,
     capmQuery,
+    capmBenchmark,
     info,
     stats,
     trades,
@@ -466,12 +468,14 @@ export function BacktestDetailPage() {
           <BacktestCapmTab
             loading={capmQuery.isFetching}
             error={
-              capmQuery.isError
+              capmQuery.isError && !isNoBenchmarkDataError(capmQuery.error)
                 ? describeError(capmQuery.error, "Could not load CAPM data")
                 : ""
             }
+            noBenchmarkData={capmQuery.isError && isNoBenchmarkDataError(capmQuery.error)}
             data={capmQuery.data ?? null}
-            fallbackBenchmark={benchmarkSymbol || info.symbols?.[0] || ""}
+            fallbackBenchmark={capmBenchmark}
+            onBenchmarkChange={setBenchmarkSymbol}
           />
         ) : null}
 
