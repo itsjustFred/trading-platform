@@ -10595,9 +10595,19 @@ class AlpacaLiveAdapter(BaseLiveAdapter):
             for book_order in ctx["working"]
             for candidate in (book_order, *_order_legs(book_order))
         )
-        if not still_working and not await self._oco_leg_rests(
-            client, symbol, parent, order_id
-        ):
+        if not still_working:
+            try:
+                still_working = await self._oco_leg_rests(
+                    client, symbol, parent, order_id
+                )
+            except Exception as exc:  # except-kind: money-decision
+                await self._expired_stop_heal_alert(
+                    symbol,
+                    "working_book_unreadable",
+                    {"leg_order_ids": leg_ids, "error": repr(exc)},
+                )
+                return False
+        if not still_working:
             logger.info(
                 "Alpaca protective stop %s on %s left the working book before "
                 "its %s replacement; nothing was cancelled",

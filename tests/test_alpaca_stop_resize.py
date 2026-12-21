@@ -704,3 +704,19 @@ def test_an_oco_replacement_waits_for_the_hidden_stop_leg(monkeypatch) -> None:
     assert stop_leg.status == "pending_cancel"
     assert client.submitted == []
     assert "replace_cancel_pending" in _alert_reasons(audits)
+
+
+def test_an_unreadable_oco_lookup_alerts_and_cancels_nothing(monkeypatch) -> None:
+    """The lookup is a second broker read; its failure must not escape the
+    maintenance pass, which still has other symbols to protect."""
+    client, adapter, audits, stop, _parent, _leg = _oversized_oco(monkeypatch)
+
+    async def _fail(*_args, **_kwargs):
+        raise ConnectionError("broker read failed")
+
+    monkeypatch.setattr(adapter, "_oco_leg_rests", _fail)
+
+    assert _resize(adapter, stop) is False
+    assert client.cancelled == []
+    assert client.submitted == []
+    assert _alert_reasons(audits) == ["working_book_unreadable"]
