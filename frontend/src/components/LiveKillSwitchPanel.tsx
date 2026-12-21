@@ -35,7 +35,7 @@ const HALT_MODES: ReadonlyArray<{
   {
     mode: "entries",
     label: "Halt entries",
-    title: "Refuse new entries only. Working orders and open positions are left alone Requires confirmation.",
+    title: "Refuse new entries only. Working orders and open positions are left alone. Requires confirmation.",
   },
   {
     mode: "orders",

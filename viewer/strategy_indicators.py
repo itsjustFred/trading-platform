@@ -23,6 +23,7 @@ the strategy is never imported or executed.
 from __future__ import annotations
 
 import ast
+import inspect
 import math
 from collections.abc import Callable
 from typing import Any
@@ -129,7 +130,9 @@ class _Resolver:
             inner = self.resolve(node.args[0], depth + 1)
             if inner is None:
                 return None
-            return float(int(inner)) if name == "int" else abs(inner)
+            if name == "int":
+                return float(int(inner))
+            return abs(inner) if name == "abs" else inner
         # params.get("k", default) / _param_int(p, "k", default): the first string
         # argument is the parameter key and the argument after it the default.
         for index, arg in enumerate(node.args):
@@ -172,9 +175,18 @@ def _preset_spec(node: ast.Call, resolver: _Resolver) -> dict[str, Any] | None:
     builder, positions = entry
     if builder in _CLOSE_SERIES_BUILDERS and not (node.args and _mentions_close(node.args[0])):
         return None
+    keywords = {keyword.arg: keyword.value for keyword in node.keywords if keyword.arg}
+    preset_fn = getattr(indicator_presets, name, None)
+    preset_params = list(inspect.signature(preset_fn).parameters) if callable(preset_fn) else []
     args: dict[str, float] = {}
     for arg_name, position in positions.items():
-        value = resolver.resolve(node.args[position] if position < len(node.args) else None)
+        if position < len(node.args):
+            arg_node: ast.expr | None = node.args[position]
+        elif position < len(preset_params):
+            arg_node = keywords.get(preset_params[position])
+        else:
+            arg_node = None
+        value = resolver.resolve(arg_node)
         if value is None:
             return None
         args[arg_name] = value
@@ -291,10 +303,12 @@ def compute_strategy_indicator(df: pd.DataFrame, spec: dict[str, Any]) -> list[S
         pane = "panel" if builder == "rsi" else "overlay"
         return [(label, preset(close, period), pane, color, 0)]
     if builder == "ewm":
-        adjust = bool(spec.get("adjust", True))
-        return [(label, close.ewm(span=period, adjust=adjust).mean(), "overlay", color, 0)]
+        # shared.indicators only has the recursive (adjust=False) EMA. A source
+        # written with pandas' default adjust=True differs from it only over the
+        # first bars, which is fine for an auto-detected chart line.
+        return [(label, indicators.ema(close, period, seed="first", min_periods=1), "overlay", color, 0)]
     if builder == "sma":
-        return [(label, close.rolling(period).mean(), "overlay", color, 0)]
+        return [(label, indicators.sma(close, period), "overlay", color, 0)]
     if builder == "atr_tr":
         true_range = indicators.true_range(high, low, close, first_bar="hl")
         return [(label, preset(true_range, period), "panel", color, 0)]

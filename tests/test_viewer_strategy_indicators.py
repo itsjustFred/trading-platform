@@ -162,3 +162,39 @@ def test_real_supertrend_dema_strategy_file_shows_dema_not_ema():
     assert "DEMA(9)" in labels
     assert "SuperTrend(10, 3)" in labels
     assert not any(label.startswith("EMA") for label in labels)
+
+
+def test_preset_periods_passed_as_keywords_are_resolved():
+    source = '''
+from shared.indicators import presets
+
+def generate_signals(df, params):
+    hi, lo = presets.donchian_channel(df["high"], df["low"], period=params.get("breakout", 20))
+'''
+    assert _labels(source, {"breakout": 55}) == ["Donchian(55)"]
+
+
+def test_float_of_a_negative_parameter_keeps_its_sign():
+    tree = strategy_indicators.ast.parse('x = float(params.get("offset", 2))')
+    call = tree.body[0].value
+    resolver = strategy_indicators._Resolver(tree, {"offset": -3})
+    assert resolver.resolve(call) == -3.0
+    abs_call = strategy_indicators.ast.parse('abs(params.get("offset", 2))').body[0].value
+    assert resolver.resolve(abs_call) == 3.0
+
+
+def test_ewm_and_rolling_idioms_are_drawn_with_the_shared_indicators():
+    close = pd.Series(np.linspace(1.0, 2.0, 30), name="close")
+    df = pd.DataFrame({"open": close, "high": close, "low": close, "close": close})
+    ewm_rows = strategy_indicators.compute_strategy_indicator(
+        df, {"kind": strategy_indicators.STRATEGY_KIND, "builder": "ewm", "preset": "ewm", "args": {"period": 9}}
+    )
+    sma_rows = strategy_indicators.compute_strategy_indicator(
+        df, {"kind": strategy_indicators.STRATEGY_KIND, "builder": "sma", "preset": "rolling_mean", "args": {"period": 5}}
+    )
+    from shared.indicators import core as shared_core
+
+    pd.testing.assert_series_equal(
+        ewm_rows[0][1], shared_core.ema(close, 9, seed="first", min_periods=1), check_names=False
+    )
+    pd.testing.assert_series_equal(sma_rows[0][1], shared_core.sma(close, 5), check_names=False)
