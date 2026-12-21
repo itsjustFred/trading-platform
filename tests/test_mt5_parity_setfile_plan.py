@@ -170,16 +170,20 @@ def test_unknown_enum_value_fails_plan_generation(
     assert f"{key}='{value}' is not a known MT5 enum value" in capsys.readouterr().err
 
 
-def test_zero_padded_enum_code_reaches_the_native_side_canonically(
-    tmp_path: Path,
+@pytest.mark.parametrize(
+    ("value", "native"),
+    [("0", "0"), ("2", "2"), ("01", "1"), ("trade_short_only", "short_only")],
+)
+def test_valid_enum_value_reaches_the_native_side_canonically(
+    tmp_path: Path, value: str, native: str
 ) -> None:
-    """MT5 reads ``01`` as code 1; the native normaliser only knows ``1``."""
+    """Every code of the enum passes, ``01`` as MT5 reads it, names in any case."""
     parity = _strategy_tree(
-        tmp_path, old="Trade_Direction=TRADE_LONG_ONLY", new="Trade_Direction=01"
+        tmp_path, old="Trade_Direction=TRADE_LONG_ONLY", new=f"Trade_Direction={value}"
     )
 
     assert _write_specs(tmp_path, parity) == 0
     spec = yaml.safe_load(
         (tmp_path / "specs" / "run_000.yaml").read_text(encoding="utf-8")
     )
-    assert spec["params"]["Trade_Direction"] == "1"
+    assert spec["params"]["Trade_Direction"] == native
