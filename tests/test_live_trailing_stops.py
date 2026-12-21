@@ -2448,6 +2448,8 @@ def test_a_resize_is_refused_once_shutdown_was_requested(
 
     assert resized == []
     assert live.client.stop_prices() == [98.0]
+    # Not a stop left untrailed for an operator to fix: the next daemon resizes it.
+    assert surfaced == []
 
 
 def test_an_adapter_without_the_resize_capability_is_never_asked_to_resize(
