@@ -410,9 +410,12 @@ def fetch_plan(config: ParityConfig, *, source: str = "dukascopy") -> dict[str, 
 
 #: MT5 enum spellings a .set file may carry, mapped to the values the native
 #: strategy normalisers accept. Numeric enum values (``0``/``1``/``2``)
-#: already work on the native side and pass through untouched. Any NEW
-#: enum-typed EA input must be registered here — an unmapped name reaches
-#: the native side verbatim and fails its own validation.
+#: already work on the native side and pass through untouched — but only the
+#: codes the EA's enum actually defines (``_SETFILE_ENUM_CODES``); anything
+#: else is rejected loudly because the native normalisers return unknown
+#: values verbatim and the strategy would silently trade both directions.
+#: Any NEW enum-typed EA input must be registered here — an unmapped name
+#: fails plan generation instead of reaching the native side verbatim.
 _SETFILE_ENUM_VALUES: dict[str, dict[str, str]] = {
     "Regime_Filter_Mode": {
         "REGIME_LOW_VOLATILITY": "low",
@@ -423,6 +426,13 @@ _SETFILE_ENUM_VALUES: dict[str, dict[str, str]] = {
         "TRADE_LONG_ONLY": "long_only",
         "TRADE_SHORT_ONLY": "short_only",
     },
+}
+
+#: Valid numeric codes for each ``_SETFILE_ENUM_VALUES`` key, mirroring the
+#: enum ranges declared in the strategy's .mq5 source.
+_SETFILE_ENUM_CODES: dict[str, frozenset[int]] = {
+    "Regime_Filter_Mode": frozenset({0, 1}),
+    "Trade_Direction": frozenset({0, 1, 2}),
 }
 
 _MT5_PERIOD_CODES = {code: tf for tf, code in MT5_PERIODS.items()}
@@ -468,7 +478,16 @@ def _setfile_native_value(key: str, value: str) -> Any:
         return _setfile_timeframe(text)
     enum_map = _SETFILE_ENUM_VALUES.get(key)
     if enum_map is not None:
-        return enum_map.get(text.upper(), text)
+        mapped = enum_map.get(text.upper())
+        if mapped is not None:
+            return mapped
+        if text.isdigit() and int(text) in _SETFILE_ENUM_CODES[key]:
+            return text
+        raise ParityError(
+            f"setfile {key}={text!r} is not a known MT5 enum value "
+            f"(expected one of {sorted(enum_map)} or a code in "
+            f"{sorted(_SETFILE_ENUM_CODES[key])})"
+        )
     return text
 
 
