@@ -79,11 +79,12 @@ documented here.
   remains the risk engine default (`0.05`). `max_leverage` is an independent
   ceiling.
   Both sizing branches floor the sized quantity onto the declared
-  `lot_step` grid (`_floor_to_lot_grid`, the same shared floor the
-  leverage clamp uses): the fixed-risk branch always did, and #746
+  `lot_step` grid (`runner/engine_pkg/trading_engine.py::_floor_to_lot_grid`,
+  the same shared floor the leverage clamp uses): the fixed-risk branch always did, and #746
   extended it to the percent-risk path so MT5-parity percent sizing
-  produces broker-grid sizes like `MathFloor(lot/step)*step`. With no
-  `lot_step` configured the size is untouched.
+  produces broker-grid sizes like `MathFloor(lot/step)*step`. With
+  neither a `lot_step` nor a `rules.broker_volume` rule configured the size
+  is untouched; the rule brings its own grid and replaces `lot_step`.
   Since #347 the leverage check is MT5-style: the order's margin
   (notional / `max_leverage`) must fit **free margin** — mark-to-market
   equity minus the margin already used by open positions — and an order that

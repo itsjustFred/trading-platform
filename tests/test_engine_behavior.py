@@ -970,7 +970,7 @@ class TestFreeMarginLeverageCap:
         already does. Without the floor a broker would reject the size.
 
         The numbers are the #746 parity example: balance 100k, risk 1% =
-        1000 over slD 0.002866 → 348,953.14 units; the parity bridge's
+        1000 over slD 0.002866 → 348,918.35 units; the parity bridge's
         ``lot_step`` (``volume_step`` 0.01 × ``contract_size`` 100k = 1000
         units) floors it to 348,000, matching MT5's 348,000."""
         engine = self._engine(
