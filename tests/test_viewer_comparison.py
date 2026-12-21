@@ -122,20 +122,35 @@ def test_combined_ratios_use_the_canonical_daily_definition(symbol):
         symbols=[symbol],
     )
     stats = view["combined_stats"]
-    assert stats["sharpe"] == pytest.approx(expected["sharpe_ratio"], abs=1e-3)
-    assert stats["sortino"] == pytest.approx(expected["sortino_ratio"], abs=1e-3)
-    assert stats["max_drawdown"] == pytest.approx(expected["max_drawdown_pct"], abs=1e-4)
+    assert stats["sharpe"] == round(expected["sharpe_ratio"], 3)
+    sortino = expected["sortino_ratio"]
+    assert stats["sortino"] == (None if sortino is None else round(sortino, 3))
+    assert stats["max_drawdown"] == round(expected["max_drawdown_pct"], 4)
     assert stats["max_drawdown"] < 0
     assert stats["sharpe"] > 0
+
+
+@pytest.mark.parametrize("known", [[], ["BTCUSD"]])
+def test_ratios_are_null_when_a_compared_backtest_names_no_symbols(known):
+    """The asset class sets the annualisation, so it is not guessed."""
+    from viewer.comparison import compare_backtests
+
+    a = {**_strategy("a", _hourly_curve(0.002)), "symbols": known}
+    stats = compare_backtests([a, _strategy("b", _hourly_curve(0.001))])["combined_view"][
+        "combined_stats"
+    ]
+
+    assert stats["sharpe"] is None
+    assert stats["sortino"] is None
+    assert stats["max_drawdown"] < 0
 
 
 def test_an_undefined_combined_ratio_is_null_not_zero():
     from viewer.comparison import compare_backtests
 
     curve = [["2024-01-01", 100000.0], ["2024-01-02", 101000.0]]
-    stats = compare_backtests([_strategy("a", curve), _strategy("b", curve)])[
-        "combined_view"
-    ]["combined_stats"]
+    a, b = ({**_strategy(name, curve), "symbols": ["EURUSD"]} for name in ("a", "b"))
+    stats = compare_backtests([a, b])["combined_view"]["combined_stats"]
 
     assert stats["sharpe"] is None
     assert stats["net_return_pct"] == pytest.approx(1.0)

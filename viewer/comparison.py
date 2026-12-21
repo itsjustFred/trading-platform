@@ -121,15 +121,16 @@ def compute_combined_stats(
     Sharpe, Sortino and drawdown come from ``runner/stats.py::compute_stats``,
     the same definition the single backtests report: daily returns, whatever
     the bar size of the curves, annualised for the asset class of ``symbols``.
-    A ratio that is not defined for the curve is ``None``.
+    A ratio that is not defined for the curve is ``None``, and so are Sharpe
+    and Sortino without ``symbols``: the annualisation would be a guess.
     """
     combined_vals = [v for _, v in combined_equity]
     if not combined_vals:
         return {"errors": ["No overlapping dates"]}
 
     canonical = compute_stats([], equity_curve=_equity_points(combined_equity), symbols=symbols)
-    sharpe = resolve_defined_stat(canonical, "sharpe_ratio")
-    sortino = resolve_defined_stat(canonical, "sortino_ratio")
+    sharpe = resolve_defined_stat(canonical, "sharpe_ratio") if symbols else None
+    sortino = resolve_defined_stat(canonical, "sortino_ratio") if symbols else None
     max_dd = resolve_defined_stat(canonical, "max_drawdown_pct")
 
     # Correlations
@@ -181,9 +182,11 @@ def _fill_combined_view(
         return
 
     combined_eq = compute_combined_equity(dates, vals_a, vals_b)
-    symbols = [symbol for s in strategies for symbol in s.get("symbols") or []]
+    # One backtest without symbols leaves the asset class of the pair unknown.
+    known = all(s.get("symbols") for s in strategies)
+    symbols = [symbol for s in strategies for symbol in s["symbols"]] if known else None
     combined_stats = compute_combined_stats(
-        dates, vals_a, vals_b, combined_eq, symbols=symbols or None
+        dates, vals_a, vals_b, combined_eq, symbols=symbols
     )
     combined_view["combined_equity_curve"] = combined_eq
     combined_view["combined_stats"] = combined_stats

@@ -1607,3 +1607,14 @@ def test_psr_helper_none_result_is_named_undefined(monkeypatch):
     # is what consumers key on, and .get() reads the absent key as null.
     assert stats.get("psr") is None
     assert "psr" in stats["undefined_metrics"]
+
+
+@pytest.mark.parametrize(("count", "defined"), [(9, False), (10, True)])
+def test_psr_needs_ten_returns(count, defined):
+    import pandas as pd
+
+    from runner.stats import _probabilistic_sharpe
+
+    returns = pd.Series([0.01, -0.004, 0.006, -0.002, 0.003] * 2)[:count]
+
+    assert (_probabilistic_sharpe(returns) is not None) is defined
