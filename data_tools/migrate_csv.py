@@ -13,8 +13,9 @@ Usage:
 
 The sources default to ~/Desktop/<project> as listed above; --lean-data,
 --stockkit-data and --lean-universe point the importer elsewhere. A source
-given on the command line must exist. A missing default is skipped with a
-warning, and a run without any source is refused.
+given on the command line must exist and hold files the importer recognises. A
+default that does not is skipped with a warning, and a run without any source
+is refused.
 """
 
 from __future__ import annotations
@@ -23,6 +24,7 @@ import argparse
 import json
 import logging
 import re
+from collections.abc import Callable
 from datetime import datetime, timezone
 from pathlib import Path
 
@@ -40,15 +42,29 @@ LEAN_DATA = Path.home() / "Desktop" / "custom_lean_integration" / "data"
 STOCKKIT_DATA = Path.home() / "Desktop" / "stockkit_ai_bot" / "data"
 LEAN_UNIVERSE = Path.home() / "Desktop" / "custom_lean_integration" / "universe_sp500.txt"
 
+#: File names the importer recognises below the LEAN data directory.
+XAUUSD_PATTERNS = {"XAUUSD_H1_*.csv": "1h", "XAUUSD_M15_*.csv": "15m"}
+EQUITY_H1_PATTERN = "*_H1_730d.csv"
+EQUITY_M15_PATTERN = "*_M15_*.csv"
+EQUITY_DAILY_PATTERN = "equity/*_daily.csv"
+
+
+def _has_lean_csv(lean_data: Path) -> bool:
+    patterns = (*XAUUSD_PATTERNS, EQUITY_H1_PATTERN, EQUITY_M15_PATTERN, EQUITY_DAILY_PATTERN)
+    return any(any(lean_data.glob(pattern)) for pattern in patterns)
+
+
+def _stockkit_csvs(stockkit_data: Path) -> list[Path]:
+    """Files named after a ticker; anything else there (bot_state...) is not OHLCV."""
+    return [
+        path for path in stockkit_data.glob("*.csv") if re.match(r"^[A-Z]{1,5}$", path.stem)
+    ]
+
 
 def migrate_dukascopy_xauusd(lean_data: Path, dry_run: bool, force: bool = False) -> int:
     """Migrate XAUUSD H1 and M15 CSVs from lean integration."""
     count = 0
-    patterns = {
-        "XAUUSD_H1_*.csv": "1h",
-        "XAUUSD_M15_*.csv": "15m",
-    }
-    for pattern, tf in patterns.items():
+    for pattern, tf in XAUUSD_PATTERNS.items():
         for csv_path in lean_data.glob(pattern):
             dest = ohlcv_store.data_path(DATA_DIR, "dukascopy", "XAUUSD", tf)
             count += _convert_ohlcv(
@@ -62,7 +78,7 @@ def migrate_dukascopy_xauusd(lean_data: Path, dry_run: bool, force: bool = False
 def migrate_lean_equities_h1(lean_data: Path, dry_run: bool, force: bool = False) -> int:
     """Migrate US equity H1 CSVs (730d files)."""
     count = 0
-    for csv_path in lean_data.glob("*_H1_730d.csv"):
+    for csv_path in lean_data.glob(EQUITY_H1_PATTERN):
         symbol = csv_path.name.split("_")[0]
         dest = ohlcv_store.data_path(DATA_DIR, "yfinance", symbol, "1h")
         count += _convert_ohlcv(
@@ -76,7 +92,7 @@ def migrate_lean_equities_h1(lean_data: Path, dry_run: bool, force: bool = False
 def migrate_lean_equities_m15(lean_data: Path, dry_run: bool, force: bool = False) -> int:
     """Migrate US equity M15 CSVs."""
     count = 0
-    for csv_path in lean_data.glob("*_M15_*.csv"):
+    for csv_path in lean_data.glob(EQUITY_M15_PATTERN):
         name = csv_path.name
         if name.startswith("XAUUSD"):
             continue  # handled by dukascopy migration
@@ -93,10 +109,7 @@ def migrate_lean_equities_m15(lean_data: Path, dry_run: bool, force: bool = Fals
 def migrate_lean_equities_daily(lean_data: Path, dry_run: bool, force: bool = False) -> int:
     """Migrate daily equity CSVs from lean integration/data/equity/."""
     count = 0
-    equity_dir = lean_data / "equity"
-    if not equity_dir.exists():
-        return 0
-    for csv_path in equity_dir.glob("*_daily.csv"):
+    for csv_path in lean_data.glob(EQUITY_DAILY_PATTERN):
         symbol = csv_path.name.replace("_daily.csv", "")
         dest = ohlcv_store.data_path(DATA_DIR, "yfinance", symbol, "1d")
         count += _convert_ohlcv(
@@ -110,13 +123,8 @@ def migrate_lean_equities_daily(lean_data: Path, dry_run: bool, force: bool = Fa
 def migrate_stockkit_5m(stockkit_data: Path, dry_run: bool, force: bool = False) -> int:
     """Migrate stockkit 5-min equity CSVs."""
     count = 0
-    for csv_path in stockkit_data.glob("*.csv"):
-        # Skip non-OHLCV files
-        if csv_path.name.startswith("bot_state"):
-            continue
+    for csv_path in _stockkit_csvs(stockkit_data):
         symbol = csv_path.stem
-        if not re.match(r"^[A-Z]{1,5}$", symbol):
-            continue
         dest = ohlcv_store.data_path(DATA_DIR, "yfinance", symbol, "5m")
         count += _convert_ohlcv(
             csv_path, dest, dry_run, force=force, datetime_col="Datetime",
@@ -347,20 +355,26 @@ def _resolve_source(
     configured: Path | None,
     default: Path,
     *,
-    directory: bool,
+    has_files: Callable[[Path], object] | None = None,
 ) -> Path | None:
-    """The source to read, or ``None`` when only the machine default is absent.
+    """The source to read, or ``None`` when only the machine default is unusable.
 
-    A path given on the command line must exist: skipping it would report a
-    migration that never read what the operator asked for.
+    ``has_files`` marks a source directory and tells whether it holds anything
+    to import; without it the source is a single file. A path given on the
+    command line must be usable: skipping it would report a migration that
+    never read what the operator asked for.
     """
     path = default if configured is None else configured
-    if path.is_dir() if directory else path.is_file():
+    kind = "file" if has_files is None else "directory"
+    if not (path.is_file() if has_files is None else path.is_dir()):
+        problem = f"no such {kind}: {path}"
+    elif has_files is not None and not has_files(path):
+        problem = f"no importable CSV in {path}"
+    else:
         return path
-    kind = "directory" if directory else "file"
     if configured is not None:
-        parser.error(f"{flag}: no such {kind}: {path}")
-    logger.warning("[SKIP] default source %s %s does not exist; set it with %s", kind, path, flag)
+        parser.error(f"{flag}: {problem}")
+    logger.warning("[SKIP] default source: %s; set it with %s", problem, flag)
     return None
 
 
@@ -389,13 +403,13 @@ def main(argv: list[str] | None = None) -> None:
 
     # Every source is resolved before the first write, so a wrong path never
     # leaves half a migration behind.
-    lean_data = _resolve_source(parser, "--lean-data", args.lean_data, LEAN_DATA, directory=True)
+    lean_data = _resolve_source(
+        parser, "--lean-data", args.lean_data, LEAN_DATA, has_files=_has_lean_csv
+    )
     stockkit_data = _resolve_source(
-        parser, "--stockkit-data", args.stockkit_data, STOCKKIT_DATA, directory=True
+        parser, "--stockkit-data", args.stockkit_data, STOCKKIT_DATA, has_files=_stockkit_csvs
     )
-    universe = _resolve_source(
-        parser, "--lean-universe", args.lean_universe, LEAN_UNIVERSE, directory=False
-    )
+    universe = _resolve_source(parser, "--lean-universe", args.lean_universe, LEAN_UNIVERSE)
     if lean_data is None and stockkit_data is None and universe is None:
         parser.error(
             "no source found; set at least one of --lean-data, --stockkit-data, --lean-universe"

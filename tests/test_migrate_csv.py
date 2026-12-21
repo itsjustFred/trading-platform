@@ -174,3 +174,43 @@ def test_an_absent_default_root_is_skipped_with_a_warning(
     assert "--lean-data" in warned
     assert "--lean-universe" in warned
     assert "--stockkit-data" not in warned
+
+
+@pytest.mark.parametrize("flag", ["--lean-data", "--stockkit-data"])
+def test_a_source_without_any_importable_csv_is_refused(
+    importer: Path, capsys: pytest.CaptureFixture[str], flag: str
+) -> None:
+    """The wrong folder must not end as a green run of 0 files."""
+    folder = importer / "wrong"
+    _bars(folder / "bot_state_AAPL.csv", "timestamp")
+
+    with pytest.raises(SystemExit) as refused:
+        migrate_csv.main(["--execute", flag, str(folder)])
+
+    assert refused.value.code == 2
+    error = capsys.readouterr().err
+    assert flag in error
+    assert str(folder) in error
+    assert not (importer / "store").exists()
+
+
+def test_an_empty_default_root_does_not_count_as_a_source(
+    importer: Path, capsys: pytest.CaptureFixture[str]
+) -> None:
+    migrate_csv.LEAN_DATA.mkdir(parents=True)
+
+    with pytest.raises(SystemExit) as refused:
+        migrate_csv.main(["--execute"])
+
+    assert refused.value.code == 2
+    assert "no source found" in capsys.readouterr().err
+
+
+def test_a_repeated_run_over_migrated_files_is_not_an_error(importer: Path) -> None:
+    """Nothing left to do is fine, as long as the source holds importable files."""
+    lean = importer / "lean"
+    _bars(lean / "equity" / "SPY_daily.csv", "timestamp")
+    args = ["--execute", "--lean-data", str(lean)]
+
+    migrate_csv.main(args)
+    migrate_csv.main(args)
