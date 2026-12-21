@@ -7191,6 +7191,68 @@ def test_create_portfolio_applies_component_weight_to_trade_fields(viewer_client
     assert trade["fees"] == pytest.approx(2.5, abs=1e-6)
 
 
+def test_create_portfolio_win_rate_comes_from_the_combined_trades(viewer_client, tmp_path):
+    backtests_dir = tmp_path / "backtests"
+    backtests_dir.mkdir(parents=True, exist_ok=True)
+
+    def _trade(trade_id: int, entry: str, exit_time: str, pnl: float) -> Trade:
+        exit_price = 100.0 + pnl / 10.0
+        return Trade(
+            id=trade_id,
+            symbol="AAPL",
+            direction="LONG",
+            entry_time=entry,
+            entry_price=100.0,
+            quantity=10.0,
+            exits=[TradeExit(time=exit_time, price=exit_price, quantity=10.0, pnl=pnl)],
+            pnl=pnl,
+            fees=0.0,
+        )
+
+    result = BacktestResult(
+        meta=BacktestMeta(
+            id="portfolio-win-rate-source",
+            created_at="2026-03-10T12:00:00Z",
+            engine="vectorbt",
+            strategies=["Win Rate Strategy"],
+            backtest_start="2024-01-01",
+            backtest_end="2024-01-31",
+            initial_capital=100000.0,
+            data={"symbols": ["AAPL"], "timeframes": ["1d"], "source": "test_source"},
+        ),
+        trades=[
+            _trade(1, "2024-01-02T00:00:00+00:00", "2024-01-03T00:00:00+00:00", 50.0),
+            _trade(2, "2024-01-04T00:00:00+00:00", "2024-01-05T00:00:00+00:00", -20.0),
+        ],
+        # Persisted stats disagree on purpose: the portfolio must not copy them.
+        stats={"win_rate": 0.9},
+        equity_curve=_equity_curve_from_returns([0.010, -0.004, 0.009, 0.014]),
+    )
+    result.save(backtests_dir / "portfolio-win-rate-source.trades.json")
+
+    response = viewer_client.post(
+        "/api/portfolios",
+        json={
+            "name": "Win Rate Basket",
+            "account_capital": 100000,
+            "components": [
+                {
+                    "strategy_name": "Win Rate Strategy",
+                    "symbol": "AAPL",
+                    "timeframe": "1d",
+                    "weight": 1.0,
+                    "risk_config": {},
+                    "settings": {},
+                    "backtest_id": "portfolio-win-rate-source",
+                }
+            ],
+        },
+    )
+
+    assert response.status_code == 201
+    assert response.json()["combined_stats"]["win_rate"] == pytest.approx(0.5)
+
+
 def test_portfolio_trade_pnl_survives_payload_normalization(viewer_client, monkeypatch):
 
     backtest_trade = {

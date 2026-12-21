@@ -69,3 +69,13 @@ def test_normalized_payload_keeps_the_correlation_and_leaves_old_ones_unknown():
     )
 
     assert [c["correlation_to_portfolio"] for c in components] == [0.42, -0.1, None]
+
+
+def test_a_non_numeric_stored_correlation_is_unknown_not_zero():
+    import viewer.http_helpers as vh
+
+    components = vh._build_portfolio_components(
+        [{"strategy_name": "a", "symbol": "EURUSD", "correlation_to_portfolio": "stale"}]
+    )
+
+    assert components[0]["correlation_to_portfolio"] is None
