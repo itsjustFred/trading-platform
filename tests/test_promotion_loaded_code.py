@@ -17,6 +17,10 @@ import pytest
 
 import live_runner.daemon as daemon
 from live_runner.internal_strategy_runner import InternalStrategyRunner
+from live_runner.preflight import (
+    LivePreflightAccountResult,
+    _promotion_gate_errors,
+)
 from live_runner.promotion import (
     enforce_promotion_gate,
     strategy_target,
@@ -133,6 +137,21 @@ def test_a_caller_that_does_not_run_the_code_is_not_refused(strategies_dir: Path
     _change_and_repromote(strategies_dir)
 
     _gate(check_loaded_code=False)
+
+
+def test_preflight_judges_the_files_and_not_its_own_imports(strategies_dir: Path) -> None:
+    promote_strategy_file(strategies_dir)
+    load_strategy_module(_strategy_path(strategies_dir), strategies_dir)
+    _change_and_repromote(strategies_dir)
+    deployment = strategy_deployment()
+    account = LivePreflightAccountResult(
+        account_id=deployment.account_id, broker="alpaca", ok=True, paper=False
+    )
+
+    assert _promotion_gate_errors([deployment], [account]) == []
+
+    _strategy_path(strategies_dir).write_text("CHANGED = 2\n", encoding="utf-8")
+    assert len(_promotion_gate_errors([deployment], [account])) == 1
 
 
 def test_paper_accounts_skip_the_check(strategies_dir: Path) -> None:
