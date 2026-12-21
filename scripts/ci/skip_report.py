@@ -224,6 +224,9 @@ MUST_NOT_SKIP_PATTERNS: tuple[re.Pattern[str], ...] = tuple(
         # silent skip would let --resume serve a result computed under other
         # rules.
         r"^tests\.test_grid_identity",
+        # test_grid_canonical_stats pins the one stats convention every
+        # grid/matrix cell publishes (#596).
+        r"^tests\.test_grid_canonical_stats",
         r"^tests\.test_backtest",
         r"^tests\.test_walkforward",
         r"^tests\.test_portfolio",
