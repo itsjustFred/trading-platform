@@ -13,7 +13,7 @@ import {
 import { StatCard } from "../components/StatCard";
 import { TradeTable, type TradeTableRow } from "../components/TradeTable";
 import { describeError } from "../lib/errorMessage";
-import { psrTone, sharpeTone } from "../lib/statFormat";
+import { psrTone, sharpeTone, UNAVAILABLE_STAT_TEXT } from "../lib/statFormat";
 import { ConfirmDialog } from "../components/ConfirmDialog";
 import { RenameModal } from "../components/RenameModal";
 import { OptimizeModal } from "../components/OptimizeModal";
@@ -97,10 +97,8 @@ interface CapmSectionProps {
   data: BacktestCapmResponse | null;
 }
 
-const CAPM_UNAVAILABLE_TEXT = "—";
-
 function formatCapmNumber(value: number | null, digits: number): string {
-  return value == null ? CAPM_UNAVAILABLE_TEXT : value.toFixed(digits);
+  return value == null ? UNAVAILABLE_STAT_TEXT : value.toFixed(digits);
 }
 
 export function CapmSection({ loading, error, data }: Readonly<CapmSectionProps>) {
@@ -1484,7 +1482,7 @@ function CapmScatterPlot({
       >
         Beta = {formatCapmNumber(capmData.beta, 2)} | Alpha ={" "}
         {capmData.alpha == null
-          ? CAPM_UNAVAILABLE_TEXT
+          ? UNAVAILABLE_STAT_TEXT
           : `${(capmData.alpha * 100).toFixed(2)}%`}{" "}
         (ann.) | R² = {formatCapmNumber(capmData.r_squared, 2)}
       </div>
