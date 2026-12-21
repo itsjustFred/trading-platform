@@ -90,7 +90,7 @@ export function LiveDetailPage() {
         );
         setBalances(balancesPayload.series);
         setTrades(sortedTrades);
-        setPipValueRequired(tradesPayload.pip_value_required === true);
+        setPipValueRequired(tradesPayload.pip_value_required !== false);
         setDeploymentIds(tradesPayload.deployment_ids);
 
         try {
@@ -103,7 +103,7 @@ export function LiveDetailPage() {
             buildFallbackLiveDetailStats(
               balancesPayload.series,
               sortedTrades,
-              tradesPayload.pip_value_required === true,
+              tradesPayload.pip_value_required !== false,
             ),
           );
         }

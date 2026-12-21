@@ -939,7 +939,8 @@ export interface LiveTradesResponse {
   trades: LiveTradeSlippage[];
   /**
    * #784: true when the account's broker qty unit is not account currency per
-   * 1.0 price move (cTrader), so a fill without `pip_value` has unknown money.
+   * 1.0 price move (cTrader) or the broker is unknown, so a fill without
+   * `pip_value` has unknown money. Only an explicit false skips it.
    */
   pip_value_required?: boolean;
 }

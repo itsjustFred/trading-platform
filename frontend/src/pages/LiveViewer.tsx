@@ -183,7 +183,7 @@ export function LiveViewerPage() {
         setAccount(foundAccount);
         setDeployments(accountDeployments);
         setFills(sortedFills);
-        setPipValueRequired(tradesPayload.pip_value_required === true);
+        setPipValueRequired(tradesPayload.pip_value_required !== false);
         setFillsError("");
         setSelectedSymbol((current) => {
           if (current && symbols.includes(current)) return current;
@@ -227,7 +227,7 @@ export function LiveViewerPage() {
       return;
     }
     setFills(sortLiveTrades(executionsStream.data.trades));
-    setPipValueRequired(executionsStream.data.pip_value_required === true);
+    setPipValueRequired(executionsStream.data.pip_value_required !== false);
     setFillsError("");
   }, [executionsStream.data]);
 
@@ -243,7 +243,7 @@ export function LiveViewerPage() {
           return;
         }
         setFills(sortLiveTrades(payload.trades));
-        setPipValueRequired(payload.pip_value_required === true);
+        setPipValueRequired(payload.pip_value_required !== false);
         setFillsError("");
       } catch (error: unknown) {
         if (cancelled) {

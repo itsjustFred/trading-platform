@@ -823,6 +823,8 @@ class BaseLiveAdapter(ABC):
             if not task.done() and not task.get_loop().is_closed():
                 task.cancel()
         tasks.clear()
+        # A cancelled lookup never answered: a reconnect may ask again at once.
+        getattr(self, "_ledger_pip_value_next_attempt", {}).clear()
 
     async def _refresh_ledger_pip_value(self, symbol: str) -> None:
         """Best-effort ``get_pip_value`` for the ledger cache (#784).

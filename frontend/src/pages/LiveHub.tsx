@@ -351,7 +351,7 @@ export function LiveHubPage() {
                   balanceSeries,
                   tradesPayload.trades,
                   openPositions,
-                  tradesPayload.pip_value_required === true,
+                  tradesPayload.pip_value_required !== false,
                 ),
               ] as const;
             } catch {

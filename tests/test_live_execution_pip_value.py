@@ -479,3 +479,53 @@ def test_corrupt_stored_pip_value_rehydrates_as_unknown(stored) -> None:
     record.pip_value = stored
 
     assert record.to_live_execution().pip_value is None
+
+
+def test_ctrader_get_pip_value_warms_the_ledger_cache() -> None:
+    """The real lookup, as entry sizing calls it, feeds the booking path."""
+    from live_runner import ctrader_adapter as ctrader
+
+    adapter = _connected_adapter()
+    scale = ctrader._symbol_scale_from_broker_props(
+        digits=5, lot_size=10_000_000, min_volume=100_000, fallback=None
+    )
+    assert scale is not None
+    adapter._symbol_props["EURUSD"] = scale
+    adapter._symbol_assets["EURUSD"] = (1, 2)
+    adapter._deposit_asset_id = 2
+    adapter._asset_names = {1: "EUR", 2: "USD"}
+
+    async def _run() -> None:
+        resolved = await adapter.get_pip_value("EURUSD")
+        assert adapter._ledger_pip_value_for_fill("EURUSD") == resolved.value
+
+    asyncio.run(_run())
+
+
+def test_a_lookup_cancelled_by_disconnect_is_retried_at_once() -> None:
+    async def _run() -> None:
+        adapter = _connected_adapter()
+        calls = 0
+
+        async def _hang(symbol: str):
+            nonlocal calls
+            calls += 1
+            await asyncio.Event().wait()
+
+        adapter.get_pip_value = _hang  # type: ignore[method-assign]
+        adapter._ledger_pip_value_for_fill("EURUSD")
+        await _drain()
+        await adapter.disconnect()
+        adapter._connected = True
+        adapter._authenticated = True
+        adapter._ledger_pip_value_for_fill("EURUSD")
+        await _drain()
+        assert calls == 2
+        await adapter.disconnect()
+
+    asyncio.run(_run())
+
+
+def test_an_oversized_int_pip_value_is_refused_not_crashed() -> None:
+    with pytest.raises(ValidationError):
+        _execution("11111111-1111-4111-8111-111111111111", pip_value=10**400)
