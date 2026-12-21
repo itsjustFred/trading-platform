@@ -2393,6 +2393,15 @@ def _configured_rules_from_base_result(
     return _configured_rules_from_legacy_meta(data.get("rules"))
 
 
+def configured_rules_from_base_result(result: BacktestResult) -> dict[str, Any] | None:
+    """Public entry for :func:`_configured_rules_from_base_result`.
+
+    The viewer's "Re-run" prefill rebuilds a run's rule set the same way the
+    optimizer does for its base run, so both read rules identically.
+    """
+    return _configured_rules_from_base_result(result)
+
+
 def _configured_rules_from_legacy_meta(published: object) -> dict[str, Any] | None:
     """Re-read a pre-``rules_config`` artifact's resolved ``meta.data["rules"]``.
 

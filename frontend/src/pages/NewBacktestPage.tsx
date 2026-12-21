@@ -386,6 +386,13 @@ function BacktestForm({
           {prefillLabel ? (
             <Notice tone="info">Prefilled from backtest {prefillLabel}</Notice>
           ) : null}
+          {prefill?.rulesUnrecoverable ? (
+            <Notice tone="warning">
+              The old run used risk rules, but its rules could not be rebuilt (it predates
+              per-run rule records and covered several symbols). Set the risk rules below
+              before running.
+            </Notice>
+          ) : null}
           {strategiesQuery.isError ? (
             <ErrorState
               title="Could not load strategies"

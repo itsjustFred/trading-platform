@@ -1,4 +1,5 @@
 import assert from "node:assert/strict";
+import { readFileSync } from "node:fs";
 import test from "node:test";
 
 import {
@@ -546,6 +547,28 @@ test("prefillFromBacktest maps an old run's settings and costs", () => {
     period: 30,
     use_filter: false,
   });
+});
+
+test("prefillFromBacktest flags a run whose rule set could not be rebuilt", () => {
+  const recorded = prefillFromBacktest(
+    makeInfo({ rules: { loss_breaker: { enabled: true, daily_loss_fraction: 0.03 } } }),
+    [makeStrategy()],
+  );
+  assert.equal(recorded.patch.rules?.lossBreakerEnabled, true);
+  assert.equal(recorded.rulesUnrecoverable, false);
+
+  const lost = prefillFromBacktest(
+    makeInfo({ rules: {}, rules_unrecoverable: true }),
+    [makeStrategy()],
+  );
+  assert.equal(lost.patch.rules, undefined);
+  assert.equal(lost.rulesUnrecoverable, true);
+});
+
+test("the re-run form warns when the old run's rules could not be rebuilt", () => {
+  const source = readFileSync(new URL("../src/pages/NewBacktestPage.tsx", import.meta.url), "utf8");
+  assert.match(source, /prefill\?\.rulesUnrecoverable \?/);
+  assert.match(source, /rules could not be rebuilt/);
 });
 
 test("prefillFromBacktest handles zero fees, strategy fee params and missing risk config", () => {

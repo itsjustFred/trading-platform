@@ -1162,6 +1162,11 @@ def _component_correlations_to_portfolio(
     so it reflects each component's volatility (the pairwise
     ``correlation_matrix`` alone cannot). A stream without variance has an
     undefined correlation and maps to ``None``, never to ``0``.
+
+    Streams are aligned the way the combined equity is (``fillna(0.0)``): a
+    component without a bar on a day contributes a 0 return to the portfolio
+    that day, so its correlation is taken against that same stream rather
+    than over the overlap only.
     """
     if not component_returns:
         return {}

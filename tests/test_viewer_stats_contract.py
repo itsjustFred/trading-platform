@@ -1021,3 +1021,35 @@ def test_empty_portfolio_does_not_invent_a_worst_case_psr_or_p_value():
 
     assert stats["psr"] is None
     assert stats["p_value"] is None
+
+
+def test_the_backtest_info_payload_recovers_a_legacy_runs_rule_set():
+    """A run from before ``rules_config`` keeps its rules under ``meta.data["rules"]``.
+
+    "Re-run" prefills from ``info.rules``; reading only ``rules_config`` re-ran
+    such a run without its loss breaker and said nothing. The same recovery
+    the optimizer uses (``runner/optimizer.py::_configured_rules_from_base_result``)
+    applies, and a legacy block it refuses is flagged rather than dropped.
+    """
+    from viewer.core import _backtest_info_payload
+
+    result = _result([_trade(1, 10.0)])
+    payload = _backtest_info_payload(result)
+    assert payload["rules_unrecoverable"] is False
+
+    resolved = {"enabled": True, "daily_loss_fraction": 0.03, "flatten_on_trip": True,
+                "sources": {"daily_loss_fraction": "config"}}
+    result.meta.data["rules"] = {"loss_breaker": {"EURUSD": resolved}}
+
+    payload = _backtest_info_payload(result)
+
+    assert payload["rules"] == {"loss_breaker": {"enabled": True, "daily_loss_fraction": 0.03,
+                                                 "flatten_on_trip": True}}
+    assert payload["rules_unrecoverable"] is False
+
+    result.meta.data["rules"] = {"loss_breaker": {"EURUSD": resolved, "GBPUSD": resolved}}
+
+    payload = _backtest_info_payload(result)
+
+    assert payload["rules"] == {}
+    assert payload["rules_unrecoverable"] is True

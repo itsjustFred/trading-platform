@@ -304,8 +304,13 @@ export interface BacktestInfo {
     max_leverage?: number | null;
     modeling_resolution?: string | null;
   };
-  /** The run's rule set as configured (`meta.data.rules_config`); `{}` = no rules. */
+  /**
+   * The run's rule set as configured (`meta.data.rules_config`, or rebuilt from a
+   * legacy run's resolved `meta.data.rules`); `{}` = no rules.
+   */
   rules?: Record<string, unknown>;
+  /** True when the run had rules that could not be rebuilt for a re-run. */
+  rules_unrecoverable?: boolean;
   /** Resolved slippage models per symbol (`meta.data.slippage`). */
   slippage?: Record<string, unknown>;
   has_equity_curve: boolean;

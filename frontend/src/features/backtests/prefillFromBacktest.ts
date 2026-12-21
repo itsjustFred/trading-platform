@@ -20,6 +20,12 @@ export interface BacktestPrefill {
   leveragePrefilled: boolean;
   /** True when `patch.modelingResolution` came from the run. */
   modelingPrefilled: boolean;
+  /**
+   * True when the old run had rules the backend could not rebuild (a legacy
+   * multi-symbol rule block); the rule fields are left empty and the form
+   * must say so rather than silently re-run rule-free.
+   */
+  rulesUnrecoverable: boolean;
 }
 
 function finiteNumber(value: unknown): number | undefined {
@@ -166,7 +172,13 @@ export function prefillFromBacktest(
     }
   }
 
-  return { patch, parameterOverrides, leveragePrefilled, modelingPrefilled };
+  return {
+    patch,
+    parameterOverrides,
+    leveragePrefilled,
+    modelingPrefilled,
+    rulesUnrecoverable: info.rules_unrecoverable === true,
+  };
 }
 
 /**

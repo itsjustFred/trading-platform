@@ -34,6 +34,23 @@ def test_component_correlation_uses_the_combined_return_stream():
     assert result["wild"] > result["calm"]
 
 
+def test_a_component_without_a_bar_contributes_a_zero_return_that_day():
+    # The combined equity counts a component without a bar as 0 that day, so
+    # the correlation is against that same stream, not an overlap-only one.
+    early = _series("early", [0.02, -0.01, 0.03, -0.02])
+    late_index = pd.date_range("2024-01-03", periods=4, freq="D", tz="UTC")
+    late = pd.Series([0.01, 0.04, -0.03, 0.02], index=late_index, name="late")
+
+    result = portfolios._component_correlations_to_portfolio([early, late])
+
+    aligned = pd.concat([early, late], axis=1).fillna(0.0)
+    portfolio = aligned.sum(axis=1)
+    assert math.isclose(result["early"], aligned["early"].corr(portfolio), abs_tol=1e-4)
+    assert math.isclose(result["late"], aligned["late"].corr(portfolio), abs_tol=1e-4)
+    overlap_only = early.corr(portfolio.loc[early.index])
+    assert not math.isclose(result["early"], overlap_only, abs_tol=1e-3)
+
+
 def test_single_component_correlates_perfectly_and_flat_is_unknown():
     moving = _series("a", [0.01, -0.02, 0.03, 0.0])
     assert math.isclose(portfolios._component_correlations_to_portfolio([moving])["a"], 1.0)

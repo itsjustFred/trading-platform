@@ -41,6 +41,7 @@ from runner.llm_providers import (  # noqa: F401 - re-exported for viewer/main.p
 )
 from runner.optimizer import (
     OptimizationConfig,  # noqa: F401 - re-exported for viewer/main.py and the API surface
+    configured_rules_from_base_result,
 )
 from runner.optimizer import (
     run_optimization as execute_optimization,  # noqa: F401 - re-exported for viewer/main.py and the API surface
@@ -429,8 +430,23 @@ def _strategy_labels(identifier: str) -> tuple[str, str, str]:
     return slug, display_name, relative_file
 
 
+def _rules_for_rerun(result: BacktestResult) -> tuple[dict[str, Any], bool]:
+    """The run's configured rule set and whether it could not be rebuilt.
+
+    Same recovery the optimizer applies to a base run: ``rules_config`` when
+    present, else the legacy resolved ``meta.data["rules"]``. A legacy block
+    covering several symbols cannot be rebuilt; that is reported as
+    ``unrecoverable`` so "Re-run" can say so instead of running rule-free.
+    """
+    try:
+        return configured_rules_from_base_result(result) or {}, False
+    except ValueError:
+        return {}, True
+
+
 def _backtest_info_payload(result: BacktestResult) -> dict:
     meta = result.meta
+    rules, rules_unrecoverable = _rules_for_rerun(result)
     raw_strategy = meta.strategies[0] if meta.strategies else "unknown"
     strategy_slug, strategy_display_name, strategy_file = _strategy_labels(raw_strategy)
     notes = (meta.notes or "").strip()
@@ -457,7 +473,8 @@ def _backtest_info_payload(result: BacktestResult) -> dict:
         "risk_config": meta.data.get("risk_config", {}),
         # The run's rule set as configured (``runner/engines/rules.py``) and
         # the resolved slippage models; empty when the run had none.
-        "rules": meta.data.get("rules_config") or {},
+        "rules": rules,
+        "rules_unrecoverable": rules_unrecoverable,
         "slippage": meta.data.get("slippage") or {},
         "initial_capital": meta.initial_capital,
         "duration_days": meta.duration_days,
