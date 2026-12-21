@@ -40,6 +40,26 @@ def test_approval_is_bound_to_file_hash(tmp_path):
     assert not is_strategy_approved(strategy, strategies_root=tmp_path)
 
 
+def test_loader_executes_approved_bytes_even_if_path_changes_after_check(tmp_path, monkeypatch):
+    from shared.strategy_registry import load_strategy_module
+    import runner.approval_gate as gate
+
+    strategy = tmp_path / "demo.py"
+    strategy.write_text("VALUE = 'approved'\n", encoding="utf-8")
+    mark_generated_strategy(strategy, strategies_root=tmp_path)
+    approve_strategy(strategy, approved_by="alice", strategies_root=tmp_path)
+    original = gate.require_generated_strategy_approval
+
+    def replace_after_check(path, **kwargs):
+        result = original(path, **kwargs)
+        strategy.write_text("VALUE = 'replacement'\n", encoding="utf-8")
+        return result
+
+    monkeypatch.setattr(gate, "require_generated_strategy_approval", replace_after_check)
+    loaded = load_strategy_module(strategy, tmp_path)
+    assert loaded.VALUE == "approved"
+
+
 def test_generated_source_remains_generated_after_marker_deletion(tmp_path):
     strategy = tmp_path / "generated.py"
     strategy.write_text(

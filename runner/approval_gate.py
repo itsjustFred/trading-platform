@@ -18,6 +18,7 @@ import ast
 import hashlib
 import json
 import os
+import sys
 import tempfile
 from datetime import datetime, timezone
 from pathlib import Path
@@ -139,6 +140,7 @@ def require_generated_strategy_approval(
     *,
     strategies_root: Path | str | None = None,
     force: bool = False,
+    source_bytes: bytes | None = None,
 ) -> dict[str, Any] | None:
     path = Path(strategy_path)
     marker_path = generated_marker_path_for(path)
@@ -168,7 +170,11 @@ def require_generated_strategy_approval(
     marker = _valid_generated_marker(path, strategies_root)
     if path.suffix.casefold() == ".py":
         try:
-            source = path.read_text(encoding="utf-8")
+            source = (
+                source_bytes.decode("utf-8")
+                if source_bytes is not None
+                else path.read_text(encoding="utf-8")
+            )
         except OSError as exc:
             raise StrategyNotApprovedError(
                 f"Could not read generated strategy for approval screening: {path}"
@@ -183,7 +189,48 @@ def require_generated_strategy_approval(
     effective_root = strategies_root
     if effective_root is None:
         effective_root = _marker_strategies_root(path, marker)
-    return require_approval(path, strategies_root=effective_root)
+    return _require_approval_bytes(
+        path, strategies_root=effective_root, source_bytes=source_bytes
+    )
+
+
+def _require_approval_bytes(
+    path: Path, *, strategies_root: Path | str | None, source_bytes: bytes | None
+) -> dict[str, Any]:
+    """Check the approval against the exact source buffer a loader will execute."""
+    record = _matching_record(path, strategies_root, source_bytes=source_bytes)
+    if record is None:
+        raise StrategyNotApprovedError(
+            "Strategy file is not covered by a human review approval "
+            f"(approval is bound to the file's SHA256 hash): {path}"
+        )
+    return record
+
+
+def execute_strategy_module(path: Path | str, module_name: str, *, strategies_root=None):
+    """Compile and execute one source snapshot after checking its approval."""
+    source_path = Path(path).resolve()
+    try:
+        source_bytes = source_path.read_bytes()
+    except OSError as exc:
+        raise StrategyNotApprovedError(f"Could not read strategy source: {source_path}") from exc
+    require_generated_strategy_approval(
+        source_path, strategies_root=strategies_root, source_bytes=source_bytes
+    )
+    import importlib.util
+
+    spec = importlib.util.spec_from_file_location(module_name, source_path)
+    if spec is None:
+        raise ImportError(f"Could not load strategy module from {source_path}")
+    module = importlib.util.module_from_spec(spec)
+    code = compile(source_bytes, str(source_path), "exec")
+    sys.modules[module_name] = module
+    try:
+        exec(code, module.__dict__)
+    except BaseException:
+        sys.modules.pop(module_name, None)
+        raise
+    return module
 
 
 def _source_declares_generated(path: Path) -> bool:
@@ -292,6 +339,8 @@ def _valid_generated_marker(
 def _matching_record(
     strategy_path: Path | str,
     strategies_root: Path | str | None,
+    *,
+    source_bytes: bytes | None = None,
 ) -> dict[str, Any] | None:
     path = Path(strategy_path)
     if not path.exists():
@@ -318,7 +367,8 @@ def _matching_record(
     if str(record.get("file") or "") != relative_name(path, strategies_root):
         return None
 
-    if str(record.get("sha256") or "") != sha256_of(path):
+    digest = hashlib.sha256(source_bytes).hexdigest() if source_bytes is not None else sha256_of(path)
+    if str(record.get("sha256") or "") != digest:
         return None
     return record
 

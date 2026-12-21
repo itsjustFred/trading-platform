@@ -9,7 +9,7 @@ from typing import Any
 
 import pandas as pd
 
-from runner.approval_gate import require_generated_strategy_approval
+from runner.approval_gate import execute_strategy_module, require_generated_strategy_approval
 from runner.engine import TradeEngine
 from runner.engines import contract
 from runner.engines._drawings import _normalize_drawings
@@ -82,13 +82,8 @@ def native_unsupported_signal_key_errors(path: str) -> list[str]:
 
 
 def load_strategy_module(path: str):
-    require_generated_strategy_approval(path)
     resolved = Path(path).resolve()
-    spec = importlib.util.spec_from_file_location("strategy", str(resolved))
-    module = importlib.util.module_from_spec(spec)
-    assert spec.loader is not None
-    spec.loader.exec_module(module)
-    return module
+    return execute_strategy_module(resolved, "strategy")
 
 
 def _signature_parameter_default(func: Any, name: str) -> Any:
