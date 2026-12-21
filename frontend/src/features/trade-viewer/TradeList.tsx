@@ -9,6 +9,7 @@ import {
   formatSignedMoney,
   formatUtcTime,
   isLong,
+  hasRecordedExit,
 } from "../../lib/tradeReplayChart";
 
 interface TradeListProps {
@@ -69,10 +70,11 @@ export function TradeList({ trades, activeNr, decimals, onSelect, maxHeight }: R
                   </span>
                   <span className="flex items-baseline justify-between gap-2 font-mono tabular-nums text-muted-foreground">
                     <span className="whitespace-nowrap">
-                      {formatChartPrice(trade.entry_price, decimals)} → {formatChartPrice(trade.exit_price, decimals)}
+                      {formatChartPrice(trade.entry_price, decimals)} →{" "}
+                      {hasRecordedExit(trade) ? formatChartPrice(trade.exit_price, decimals) : "—"}
                     </span>
                     <span title={held != null ? `${held} bars held` : undefined}>
-                      {exitReasonLabel(trade.exit_reason)} · {formatR(trade.r_multiple)}
+                      {hasRecordedExit(trade) ? exitReasonLabel(trade.exit_reason) : "no exit"} · {formatR(trade.r_multiple)}
                     </span>
                   </span>
                 </button>

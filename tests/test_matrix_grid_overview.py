@@ -279,3 +279,18 @@ def test_psr_falls_back_to_the_trade_estimate_for_artifacts_without_one(tmp_path
 
     assert estimate is not None
     assert 0.0 <= estimate <= 1.0
+
+
+def test_a_psr_the_engine_declared_undefined_stays_unknown(tmp_path: Path) -> None:
+    module = _load_generator()
+    trades = [{"pnl": p} for p in (500.0, -200.0, 800.0, -100.0)]
+    declared_null = tmp_path / "null.trades.json"
+    declared_null.write_text(
+        json.dumps({"meta": {}, "trades": trades, "stats": {"psr": None, "undefined_metrics": ["psr"]}}),
+        encoding="utf-8",
+    )
+    out_of_range = tmp_path / "corrupt.trades.json"
+    out_of_range.write_text(json.dumps({"meta": {}, "trades": trades, "stats": {"psr": 42}}), encoding="utf-8")
+
+    assert module.compute_psr_from_trades(str(declared_null), 100000.0) is None
+    assert module.compute_psr_from_trades(str(out_of_range), 100000.0) is None

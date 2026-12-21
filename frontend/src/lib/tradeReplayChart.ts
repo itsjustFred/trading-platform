@@ -152,7 +152,6 @@ function withAlpha(hex: string, alpha: number): string {
   return `rgba(${(n >> 16) & 255},${(n >> 8) & 255},${n & 255},${alpha})`;
 }
 
-/** The exits a trade carries: its partial/final exits, or the single closing fill. */
 /**
  * True when the trade has a recorded exit. The viewer sends `exit_time: 0` and
  * `exit_price: 0` for a trade without one (still open, or never closed), and
@@ -164,6 +163,7 @@ export function hasRecordedExit(trade: Pick<ChartTrade, "exit_time" | "exit_pric
   return time !== null && price !== null && time > 0 && price > 0;
 }
 
+/** The exits a trade carries: its partial/final exits, or the single closing fill. */
 export function tradeExits(trade: ChartTrade): ChartTradeExit[] {
   if (trade.exits && trade.exits.length > 0) return trade.exits;
   if (!hasRecordedExit(trade)) return [];

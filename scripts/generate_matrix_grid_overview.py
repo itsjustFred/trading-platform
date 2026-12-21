@@ -60,9 +60,12 @@ def compute_psr_from_trades(output_path: str, capital: float | None) -> float | 
     # so it is only a fallback for artifacts written without a PSR.
     stats = payload.get('stats')
     if isinstance(stats, dict):
-        own_psr = as_float(stats.get('psr'), None)
-        if own_psr is not None:
-            return own_psr
+        undefined = stats.get('undefined_metrics')
+        if 'psr' in stats or (isinstance(undefined, list) and 'psr' in undefined):
+            # The engine either measured PSR or declared it undefined; an
+            # estimate must not replace a declared "unknown".
+            own_psr = as_float(stats.get('psr'), None)
+            return own_psr if own_psr is not None and 0.0 <= own_psr <= 1.0 else None
     trades = payload.get('trades')
     if not isinstance(trades, list):
         return None
