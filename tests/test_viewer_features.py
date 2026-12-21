@@ -7191,7 +7191,17 @@ def test_create_portfolio_applies_component_weight_to_trade_fields(viewer_client
     assert trade["fees"] == pytest.approx(2.5, abs=1e-6)
 
 
-def test_create_portfolio_win_rate_comes_from_the_combined_trades(viewer_client, tmp_path):
+@pytest.mark.parametrize(
+    ("trade_pnls", "expected_win_rate"),
+    [
+        pytest.param((50.0, -20.0), 0.5, id="one-win-one-loss"),
+        # All-losing trades report a measured 0.0, not the persisted 0.9.
+        pytest.param((-50.0, -20.0), 0.0, id="all-losing"),
+    ],
+)
+def test_create_portfolio_win_rate_comes_from_the_combined_trades(
+    viewer_client, tmp_path, trade_pnls, expected_win_rate
+):
     backtests_dir = tmp_path / "backtests"
     backtests_dir.mkdir(parents=True, exist_ok=True)
 
@@ -7221,8 +7231,8 @@ def test_create_portfolio_win_rate_comes_from_the_combined_trades(viewer_client,
             data={"symbols": ["AAPL"], "timeframes": ["1d"], "source": "test_source"},
         ),
         trades=[
-            _trade(1, "2024-01-02T00:00:00+00:00", "2024-01-03T00:00:00+00:00", 50.0),
-            _trade(2, "2024-01-04T00:00:00+00:00", "2024-01-05T00:00:00+00:00", -20.0),
+            _trade(1, "2024-01-02T00:00:00+00:00", "2024-01-03T00:00:00+00:00", trade_pnls[0]),
+            _trade(2, "2024-01-04T00:00:00+00:00", "2024-01-05T00:00:00+00:00", trade_pnls[1]),
         ],
         # Persisted stats disagree on purpose: the portfolio must not copy them.
         stats={"win_rate": 0.9},
@@ -7251,7 +7261,7 @@ def test_create_portfolio_win_rate_comes_from_the_combined_trades(viewer_client,
 
     assert response.status_code == 201
     created = response.json()
-    assert created["combined_stats"]["win_rate"] == pytest.approx(0.5)
+    assert created["combined_stats"]["win_rate"] == pytest.approx(expected_win_rate)
     # A lone component is the whole portfolio: correlation 1, stored and re-read.
     assert created["components"][0]["correlation_to_portfolio"] == pytest.approx(1.0)
     detail = viewer_client.get(f"/api/portfolios/{created['id']}")

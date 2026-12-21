@@ -53,6 +53,11 @@ def test_portfolio_win_rate_comes_from_the_combined_trades():
     assert portfolios._portfolio_trade_win_rate(trades) == 0.5
 
 
+def test_portfolio_win_rate_keeps_four_decimals():
+    trades = [{"pnl": 10.0}, {"pnl": -5.0}, {"pnl": -3.0}]
+    assert portfolios._portfolio_trade_win_rate(trades) == 0.3333
+
+
 def test_portfolio_win_rate_without_trades_is_unknown():
     assert portfolios._portfolio_trade_win_rate([]) is None
 
