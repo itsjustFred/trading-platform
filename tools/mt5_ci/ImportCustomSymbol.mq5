@@ -149,7 +149,27 @@ bool ReadRates(const string file_name, MqlRates &rates[], string &error)
 }
 
 //+------------------------------------------------------------------+
-void SetProperties(const string symbol, const string &keys[], const string &values[])
+//| Resolve the calc_mode param to an ENUM_SYMBOL_CALC_MODE.         |
+//| There is no safe default: an unknown or missing name must fail  |
+//| the import, not silently become forex margin/profit maths (#758).|
+//+------------------------------------------------------------------+
+bool CalcMode(const string calc_mode_name, long &mode)
+{
+   if(calc_mode_name == "forex")
+      mode = SYMBOL_CALC_MODE_FOREX;
+   else if(calc_mode_name == "cfd")
+      mode = SYMBOL_CALC_MODE_CFD;
+   else if(calc_mode_name == "cfdindex")
+      mode = SYMBOL_CALC_MODE_CFDINDEX;
+   else if(calc_mode_name == "cfdleverage")
+      mode = SYMBOL_CALC_MODE_CFDLEVERAGE;
+   else
+      return false;
+   return true;
+}
+
+//+------------------------------------------------------------------+
+void SetProperties(const string symbol, const string &keys[], const string &values[], const long calc_mode)
 {
    int digits        = (int)StringToInteger(Param(keys, values, "digits", "5"));
    double point      = StringToDouble(Param(keys, values, "point", "0.00001"));
@@ -161,15 +181,6 @@ void SetProperties(const string symbol, const string &keys[], const string &valu
    string currency_base   = Param(keys, values, "currency_base", "USD");
    string currency_profit = Param(keys, values, "currency_profit", "USD");
    string currency_margin = Param(keys, values, "currency_margin", "USD");
-   string calc_mode_name  = Param(keys, values, "calc_mode", "forex");
-
-   long calc_mode = SYMBOL_CALC_MODE_FOREX;
-   if(calc_mode_name == "cfd")
-      calc_mode = SYMBOL_CALC_MODE_CFD;
-   else if(calc_mode_name == "cfdindex")
-      calc_mode = SYMBOL_CALC_MODE_CFDINDEX;
-   else if(calc_mode_name == "cfdleverage")
-      calc_mode = SYMBOL_CALC_MODE_CFDLEVERAGE;
 
    CustomSymbolSetInteger(symbol, SYMBOL_DIGITS, digits);
    CustomSymbolSetDouble(symbol, SYMBOL_POINT, point);
@@ -249,6 +260,15 @@ void OnStart()
       TerminalClose(1);
       return;
    }
+   // calc_mode has no safe default: an unrecognised name must fail the
+   // import rather than silently become forex margin/profit maths (#758).
+   long calc_mode = 0;
+   if(!CalcMode(Param(keys, values, "calc_mode", ""), calc_mode))
+   {
+      WriteStatus(InpStatusFile, "FAIL params must define calc_mode (forex|cfd|cfdindex|cfdleverage)");
+      TerminalClose(1);
+      return;
+   }
 
    MqlRates rates[];
    string error = "";
@@ -280,7 +300,7 @@ void OnStart()
       }
    }
 
-   SetProperties(symbol, keys, values);
+   SetProperties(symbol, keys, values, calc_mode);
 
    string session_error = "";
    if(!SetSessions(symbol, session_error))
