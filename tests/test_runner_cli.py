@@ -266,6 +266,8 @@ def test_cmd_run_forwards_slippage_flags_into_params(monkeypatch, tmp_path: Path
     assert params["slippage"] == "bps"
     assert params["slippage_bps"] == 7.5
     assert params["slippage_default_bps"] == 2.5
+    payload = json.loads((tmp_path / "out.json").read_text(encoding="utf-8"))
+    assert payload["meta"]["data"]["pnl_basis"]["slippage_embedded"] is True
 
 
 @pytest.mark.parametrize("slippage", ["none", "zero", "auto"])
