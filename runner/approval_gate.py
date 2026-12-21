@@ -201,7 +201,7 @@ def require_generated_strategy_approval(
 def read_strategy_bytes(path: Path | str) -> bytes:
     """The one snapshot of a strategy file that is checked and then executed."""
     try:
-        return Path(path).read_bytes()
+        return Path(path).read_bytes()  # NOSONAR - operator-named strategy file
     except OSError as exc:
         raise StrategyNotApprovedError(f"Could not read strategy source: {path}") from exc
 
@@ -280,9 +280,9 @@ def _source_declares_generated(path: Path, source_bytes: bytes | None = None) ->
         return False
     try:
         if source_bytes is None:
-            source_bytes = path.read_bytes()
+            source_bytes = path.read_bytes()  # NOSONAR - operator-named strategy file
         tree = ast.parse(importlib.util.decode_source(source_bytes))
-    except (OSError, SyntaxError, UnicodeError, LookupError, ValueError):
+    except (OSError, SyntaxError, LookupError, ValueError):
         return False
     for node in tree.body:
         targets: list[ast.expr] = []
@@ -422,7 +422,7 @@ def _matching_record(
 
 
 def sha256_of(path: Path) -> str:
-    return hashlib.sha256(path.read_bytes()).hexdigest()
+    return hashlib.sha256(path.read_bytes()).hexdigest()  # NOSONAR - operator-named strategy file
 
 
 def relative_name(path: Path, strategies_root: Path | str | None) -> str:

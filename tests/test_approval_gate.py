@@ -321,9 +321,10 @@ def test_failed_load_leaves_no_module_entry(tmp_path, loader, restore_sys_module
     strategy = tmp_path / "demo.py"
     strategy.write_text("raise RuntimeError('boom')\n", encoding="utf-8")
     before = set(sys.modules)
+    load = _both_loaders(tmp_path)[loader]
 
     with pytest.raises(RuntimeError, match="boom"):
-        _both_loaders(tmp_path)[loader](strategy)
+        load(strategy)
 
     assert not {name for name in set(sys.modules) - before if name.startswith("strategy")}
 
