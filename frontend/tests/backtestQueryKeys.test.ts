@@ -31,3 +31,10 @@ test("both backtest list hooks use the shared keys and neither caches for minute
   const hook = queries.slice(queries.indexOf("export function useBacktestsAll"));
   assert.doesNotMatch(hook.slice(0, hook.indexOf("\n}\n")), /staleTime/);
 });
+
+test("renaming or deleting on the detail page refreshes the backtest list", () => {
+  const detail = source("../src/pages/BacktestDetailPage.tsx");
+  const afterCall = (call: string) => detail.slice(detail.indexOf(call), detail.indexOf(call) + 400);
+  assert.match(afterCall("await renameBacktest("), /invalidateQueries\(\{ queryKey: BACKTESTS_ALL_QUERY_KEY \}\)/);
+  assert.match(afterCall("await deleteBacktest("), /invalidateQueries\(\{ queryKey: BACKTESTS_ALL_QUERY_KEY \}\)/);
+});

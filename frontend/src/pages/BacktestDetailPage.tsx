@@ -1,7 +1,9 @@
 import { useCallback, useMemo, useState } from "react";
+import { useQueryClient } from "@tanstack/react-query";
 import { useNavigate, useParams, useSearchParams } from "react-router-dom";
 
 import { deleteBacktest, renameBacktest } from "../api/client";
+import { BACKTESTS_ALL_QUERY_KEY } from "../api/queryKeys";
 import { requireMetricScale } from "../api/metricScale";
 import { ConfirmDialog } from "../components/ConfirmDialog";
 import { RenameModal } from "../components/RenameModal";
@@ -57,6 +59,7 @@ import { BacktestTradesTab } from "../features/backtest-detail/BacktestTradesTab
 export function BacktestDetailPage() {
   const { id } = useParams<{ id: string }>();
   const navigate = useNavigate();
+  const queryClient = useQueryClient();
   const { showToast } = useToast();
   const [searchParams, setSearchParams] = useSearchParams();
 
@@ -190,6 +193,7 @@ export function BacktestDetailPage() {
     setRenameError("");
     try {
       await renameBacktest(id, nextTitle);
+      void queryClient.invalidateQueries({ queryKey: BACKTESTS_ALL_QUERY_KEY });
       await infoQuery.refetch();
       setShowRenameModal(false);
     } catch (renameIssue: unknown) {
@@ -204,6 +208,7 @@ export function BacktestDetailPage() {
     setDeleting(true);
     try {
       await deleteBacktest(id);
+      void queryClient.invalidateQueries({ queryKey: BACKTESTS_ALL_QUERY_KEY });
       showToast("Backtest deleted.", "success");
       navigate("/backtests", { replace: true });
     } catch (error_: unknown) {
