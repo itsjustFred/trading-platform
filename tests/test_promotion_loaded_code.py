@@ -110,6 +110,23 @@ def test_a_failed_reload_keeps_refusing(strategies_dir: Path) -> None:
         _gate()
 
 
+def test_a_strategy_parameter_is_not_read_as_the_import_map(
+    strategies_dir: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    """Only a signal bot's target carries ``imported_modules_sha256``."""
+    parameters = {"imported_modules_sha256": "off"}
+    monkeypatch.setattr("tests.test_promotion_gate.DEFAULTS", parameters)
+    _strategy_path(strategies_dir).write_text(
+        STRATEGY_SOURCE.replace(
+            "{'fast': 10, 'slow': 30, 'mode': 'trend'}", repr(parameters)
+        ),
+        encoding="utf-8",
+    )
+    promote_strategy_file(strategies_dir)
+
+    _gate()
+
+
 def test_a_caller_that_does_not_run_the_code_is_not_refused(strategies_dir: Path) -> None:
     promote_strategy_file(strategies_dir)
     load_strategy_module(_strategy_path(strategies_dir), strategies_dir)

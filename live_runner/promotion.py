@@ -376,8 +376,10 @@ def is_real_money(demo_flag: object) -> bool:
 def _stale_loaded_files(target: PromotionTarget) -> list[str]:
     """Bound files of ``target`` this process runs as other bytes than on disk."""
     current = {target.path: sha256_of(target.path)}
-    for relative, digest in target.parameters.get("imported_modules_sha256", {}).items():
-        current[REPOSITORY_ROOT / relative] = digest
+    if target.kind == "signal_bot":
+        # A strategy's parameters are its own tuning keys, whatever their names.
+        for relative, digest in target.parameters["imported_modules_sha256"].items():
+            current[REPOSITORY_ROOT / relative] = digest
     return sorted(path.name for path in loaded_code.stale_files(current))
 
 

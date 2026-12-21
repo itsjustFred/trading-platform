@@ -1360,16 +1360,19 @@ processor.py than the promoted file on disk; restart the daemon to trade the
 promoted code.
 ```
 
-- Restart the daemon (`sudo systemctl restart trading-daemon.service`). Nothing
-  is reloaded for you.
+- Restart the daemon (`sudo systemctl restart trading-daemon.service`). The
+  daemon never re-imports a repository module by itself; only strategy files are
+  re-read, see below.
 - Exits are never refused.
 - A module the daemon has not imported yet is no conflict: it is read from disk
   when first needed.
 - A strategy file is different: the internal runner re-reads it when its mtime
   changes, so a changed and re-promoted strategy is traded without a restart
-  once the reload succeeded. A reload that fails, or a change that keeps the
-  mtime, refuses until a restart. Modules a strategy imports are not part of its
-  promotion and are not checked; restart after changing them.
+  once the reload succeeded. A failed reload refuses entries until one succeeds.
+  A change that keeps the mtime refuses until the file is loaded again, by a
+  restart or for another deployment of the same strategy. Modules a strategy
+  imports are not part of its promotion and are not checked; restart after
+  changing them.
 - The viewer and preflight judge the files on disk only. A passing viewer
   check does not say the running daemon has loaded that code.
 
