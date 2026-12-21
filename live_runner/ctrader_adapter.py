@@ -1162,6 +1162,7 @@ def _deal_commission(
 
 
 _NOT_AUTHORIZED_MARKER = "not authorized"
+_ACCOUNT_REFUSAL_TEXT = re.compile(r"account (?:is )?not authorized", re.IGNORECASE)
 
 #: `str()` of the exception cTrader's client raises on a response timeout:
 #: ``(15, 'Deferred')`` - see `_classify_deferred_response_timeout`.
@@ -1363,7 +1364,7 @@ def _is_account_refusal(error_code: str, error_text: str) -> bool:
     return _normalize_error_code(error_code) in {
         "TRADING_ACCOUNT_IS_NOT_AUTHORIZED",
         "ACCOUNT_NOT_AUTHORIZED",
-    } or "account is not authorized" in str(error_text or "").lower()
+    } or _ACCOUNT_REFUSAL_TEXT.search(str(error_text or "")) is not None
 
 
 def _is_terminal_auth_error(error_code: str, error_text: str) -> bool:
@@ -2907,9 +2908,12 @@ class CTraderLiveAdapter(BaseLiveAdapter, CTraderBrokerCloseScan):
             return
         if not _is_terminal_auth_error(error_code, error_text):
             raise exc
-        may_refresh = self.refresh_on_account_refusal or not _is_account_refusal(
-            error_code, error_text
-        )
+        may_refresh = True
+        if _is_account_refusal(error_code, error_text):
+            # One refresh answers the refusal. If the re-auth is refused as well,
+            # ``connect`` retries, and must not rotate the shared pair again.
+            may_refresh = self.refresh_on_account_refusal
+            self.refresh_on_account_refusal = False
         if not may_refresh or not await self._rotate_token_pair_and_reauthenticate():
             reason = exc.description or error_text or _CTRADER_AUTH_FAILURE_FALLBACK
             self._mark_terminal_auth_failure(reason, error_code=error_code)
@@ -3789,7 +3793,8 @@ class CTraderLiveAdapter(BaseLiveAdapter, CTraderBrokerCloseScan):
     ) -> None:
         if _NOT_AUTHORIZED_MARKER in reason.lower():
             logger.warning(
-                "Account %s not authorized for token, skipping",
+                "Account %s not authorized for token; "
+                "the account is blocked and retried with a backoff",
                 self.ctid_trader_account_id,
                 extra={
                     "data": {

@@ -300,7 +300,9 @@ from shared.trailing import (
 # neither Sentry nor the filesystem.
 logger = get_logger("live-runner")
 
-_ACCOUNT_NOT_AUTHORIZED_LOG = "Account %s not authorized for token, skipping"
+_ACCOUNT_NOT_AUTHORIZED_LOG = (
+    "Account %s not authorized for token; blocked and retried with a backoff"
+)
 
 BALANCE_POLL_INTERVAL_SECONDS = 60
 DEPLOYMENT_POLL_INTERVAL_SECONDS = 10
@@ -596,11 +598,16 @@ async def _release_due_ctrader_blocks(
 async def _cancel_listener_tasks(
     account_ids: Iterable[str], active_tasks: dict[str, asyncio.Task[None]]
 ) -> None:
-    """Cancel the accounts' execution listeners and wait until they ended."""
+    """Cancel the accounts' execution listeners and wait until they ended.
+
+    A listener that already ended stays in the map: its exception is logged by
+    ``_cleanup_finished_listener_tasks``.
+    """
     cancelled_tasks: list[asyncio.Task[None]] = []
     for account_id in sorted(account_ids):
-        task = active_tasks.pop(account_id, None)
+        task = active_tasks.get(account_id)
         if task is not None and not task.done():
+            del active_tasks[account_id]
             task.cancel()
             cancelled_tasks.append(task)
     if cancelled_tasks:

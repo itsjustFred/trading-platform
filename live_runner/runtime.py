@@ -192,8 +192,9 @@ class DaemonRuntime:
     def release_ctrader_block(self, account_id: str) -> None:
         """Allow one more connect attempt for ``account_id``.
 
-        The failure count stays, so another refusal waits longer; only a
-        successful connect resets it (:meth:`clear_ctrader_block`).
+        The failure count stays, so another refusal waits longer.
+        :meth:`clear_ctrader_block` resets it: after a successful connect, or
+        when the account has no active deployment any more.
         """
         self.ctrader_auth_blocked_accounts.discard(account_id)
         self.ctrader_auth_blocked_reasons.pop(account_id, None)

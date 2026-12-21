@@ -9,6 +9,7 @@ attempt.
 from __future__ import annotations
 
 import asyncio
+import os
 import types
 from pathlib import Path
 
@@ -271,8 +272,11 @@ def shared_token(tmp_path, clock, monkeypatch):
         "CTRADER_ACCESS_TOKEN=access-0\nCTRADER_REFRESH_TOKEN=refresh-0\nCTRADER_DEMO=true\n",
         encoding="utf-8",
     )
+    # Older than any refresh, whatever the file system's timestamp granularity.
+    os.utime(env_path, (1_000_000_000, 1_000_000_000))
     state = types.SimpleNamespace(
         env_path=env_path,
+        create=None,
         attempts=[],
         refreshes=0,
         refusal=("INVALID_REQUEST", "Trading account is not authorized"),
@@ -319,6 +323,7 @@ def shared_token(tmp_path, clock, monkeypatch):
         return adapter
 
     monkeypatch.setattr(daemon, "_create_adapter_for_account", _create)
+    state.create = _create
     return state
 
 
@@ -419,3 +424,67 @@ def test_a_released_account_listens_on_its_new_adapter(
     assert len(created) == 2
     assert not created[0].listening, "the discarded adapter must not keep a listener"
     assert listening == {ACCOUNT: True}
+
+
+@pytest.mark.parametrize(
+    "text", ["Trading account is not authorized", "Account not authorized"]
+)
+def test_one_connect_refreshes_the_shared_token_once(
+    isolated_db_sandbox, shared_token, text
+):
+    """``connect`` retries a refused re-auth; the retry must not rotate again."""
+    shared_token.refusal = ("INVALID_REQUEST", text)
+    adapter = shared_token.create(
+        LiveAccountConfig(id=ACCOUNT, broker="ctrader", name=ACCOUNT),
+        accounts_env_values={
+            "CTRADER_ACCESS_TOKEN": "access-0",
+            "CTRADER_REFRESH_TOKEN": "refresh-0",
+        },
+    )
+
+    async def _attempts():
+        with pytest.raises(CTraderApiError):
+            await adapter._send_account_auth_with_recovery()
+        with pytest.raises(CTraderAuthTerminalError):
+            await adapter._send_account_auth_with_recovery()
+
+    asyncio.run(_attempts())
+
+    assert shared_token.refreshes == 1
+
+
+@pytest.mark.parametrize(
+    "text", ["Trading account is not authorized", "Account not authorized"]
+)
+def test_a_retried_account_never_refreshes_on_an_account_refusal(
+    isolated_db_sandbox, clock, shared_token, monkeypatch, text
+):
+    current_runtime().block_ctrader_account(ACCOUNT, text)
+    shared_token.refusal = ("INVALID_REQUEST", text)
+
+    _run_loop(
+        monkeypatch,
+        clock,
+        shared_token.env_path,
+        account_ids=[ACCOUNT],
+        ticks=8,
+        tick_seconds=10,
+    )
+
+    assert len(shared_token.attempts) == 1
+    assert shared_token.refreshes == 0
+
+
+def test_a_listener_that_already_failed_is_left_for_the_cleanup_to_log():
+    async def _main():
+        async def _fail():
+            raise RuntimeError("listener died")
+
+        task = asyncio.create_task(_fail())
+        await asyncio.wait([task])
+        tasks = {ACCOUNT: task}
+        await daemon._cancel_listener_tasks([ACCOUNT], tasks)
+        assert tasks == {ACCOUNT: task}
+        task.exception()
+
+    asyncio.run(_main())
