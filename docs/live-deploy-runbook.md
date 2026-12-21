@@ -1322,6 +1322,11 @@ change to another bot's processor or to a shared model. Imports that are not
 static (`importlib`, `__import__`) are not visible to the gate and are a
 reviewer responsibility.
 
+`POST /api/live/deployments` refuses a `settings` key that no live reader knows
+(`live_runner/deployment_settings.py::KNOWN_DEPLOYMENT_SETTINGS_KEYS`) and names
+the closest known one, so a mistyped risk limit cannot be stored as if it applied
+(#755). Rows already stored are not re-checked.
+
 No live code path applies per-deployment strategy parameters, so a strategy is
 promoted with its `STRATEGY_META` defaults: write optimised parameters into the
 file, then promote. A deployment that carries `settings.strategy_parameters` is
