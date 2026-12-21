@@ -9,6 +9,7 @@ never the committed strategies.
 from __future__ import annotations
 
 import json
+import shutil
 import subprocess
 import sys
 from pathlib import Path
@@ -120,6 +121,7 @@ def test_unreferenced_mq5_fails(tmp_path: Path) -> None:
     result = _run(tmp_path)
     assert result.returncode == 1, result.stderr
     text = result.stdout + result.stderr
+    assert "- strategies/alpha/mt5/alpha.mq5 is not referenced by" in text
     assert "no entry for mt5/alpha.mq5" in text
 
 
@@ -129,3 +131,29 @@ def test_strategy_without_reference_is_skipped(tmp_path: Path) -> None:
     result = _run(tmp_path)
     assert result.returncode == 0, result.stderr
     assert "no drift" in result.stdout
+
+
+def test_root_without_strategies_fails(tmp_path: Path) -> None:
+    result = _run(tmp_path)
+    assert result.returncode == 1
+    assert "nothing was checked" in result.stderr
+
+
+def test_default_root_is_the_repository_of_the_script(tmp_path: Path) -> None:
+    """CI calls the script without ``--root``."""
+    script = tmp_path / "scripts" / "ci" / SCRIPT.name
+    script.parent.mkdir(parents=True)
+    shutil.copy(SCRIPT, script)
+    _make_strategy(tmp_path, "alpha", b"// probe EA\n")
+    _write_manifest(
+        tmp_path / "strategies" / "alpha" / "reference",
+        {"mt5/alpha.mq5": {"sha256": "0" * 64}},
+    )
+    result = subprocess.run(
+        [sys.executable, str(script)],
+        env=sandboxed_env(),
+        capture_output=True,
+        text=True,
+    )
+    assert result.returncode == 1, result.stdout
+    assert "mt5/alpha.mq5 changed" in result.stderr

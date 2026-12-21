@@ -114,9 +114,10 @@ def check_strategy(strategy_dir: Path) -> list[str]:
 def check_root(root: Path) -> list[str]:
     """Walk every ``strategies/*/`` that has both ``mt5/`` and ``reference/``."""
     strategies = root / "strategies"
-    failures: list[str] = []
     if not strategies.is_dir():
-        return failures
+        # A wrong root would otherwise check nothing and report "no drift".
+        return [f"{strategies} is not a directory: nothing was checked"]
+    failures: list[str] = []
     for strategy_dir in sorted(p for p in strategies.iterdir() if p.is_dir()):
         if not (strategy_dir / "mt5").is_dir():
             continue
