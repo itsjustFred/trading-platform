@@ -4941,7 +4941,7 @@
     "operationId": "list_data_tasks_api_data_tasks_get",
     "parameters": [
      {
-      "description": "Return every unfinished task but only this many finished ones, newest first by creation time. Omit for every task.",
+      "description": "Keep only this many finished tasks, the most recently created ones. Unfinished, interrupted and manual_required tasks are always returned. Omit for every task.",
       "in": "query",
       "name": "finished_limit",
       "required": false,
@@ -4955,7 +4955,7 @@
          "type": "null"
         }
        ],
-       "description": "Return every unfinished task but only this many finished ones, newest first by creation time. Omit for every task.",
+       "description": "Keep only this many finished tasks, the most recently created ones. Unfinished, interrupted and manual_required tasks are always returned. Omit for every task.",
        "title": "Finished Limit"
       }
      }

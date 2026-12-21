@@ -114,15 +114,23 @@ def _restart_interrupted_task(task_id: str) -> dict[str, Any]:
 
     raise HTTPException(status_code=409, detail=f"Task type '{task_type}' does not support restart")
 
+#: Final states that still wait for the operator, so no list limit may hide them.
+_NEEDS_OPERATOR_STATUSES = frozenset({"interrupted", "manual_required"})
+
+
 def _within_finished_limit(
     snapshots: list[tuple[str, dict[str, Any]]], finished_limit: int
 ) -> list[tuple[str, dict[str, Any]]]:
-    """Every unfinished task plus the ``finished_limit`` newest finished ones."""
+    """Every open task plus the ``finished_limit`` newest finished ones.
+
+    Open are unfinished tasks and those that wait for the operator.
+    """
+    settled = _vh.FINAL_TASK_STATUSES - _NEEDS_OPERATOR_STATUSES
     finished = sorted(
         (
             (str(task.get("created_at") or ""), task_id)
             for task_id, task in snapshots
-            if _vh._task_status_or_manual(task.get("status")) in _vh.FINAL_TASK_STATUSES
+            if _vh._task_status_or_manual(task.get("status")) in settled
         ),
         reverse=True,
     )
@@ -137,8 +145,9 @@ async def list_data_tasks(
         Query(
             ge=0,
             description=(
-                "Return every unfinished task but only this many finished ones, "
-                "newest first by creation time. Omit for every task."
+                "Keep only this many finished tasks, the most recently created ones. "
+                "Unfinished, interrupted and manual_required tasks are always returned. "
+                "Omit for every task."
             ),
         ),
     ] = None,

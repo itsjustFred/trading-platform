@@ -47,5 +47,13 @@ def test_the_limit_keeps_active_tasks_and_the_newest_finished_ones(client):
     assert len(_ids(client, "/api/data/tasks?finished_limit=99")) == 7
 
 
+@pytest.mark.parametrize("status", ["interrupted", "manual_required"])
+def test_the_limit_keeps_tasks_that_wait_for_the_operator(client, status):
+    """They are final, but only the operator can restart or settle them."""
+    helpers.DATA_TASKS["task-0"]["status"] = status
+
+    assert _ids(client, "/api/data/tasks?finished_limit=0") == ["task-0", "task-1", "task-3"]
+
+
 def test_a_negative_limit_is_refused(client):
     assert client.get("/api/data/tasks?finished_limit=-1").status_code == 422
