@@ -3,12 +3,19 @@ import {
   AreaSeries,
   ColorType,
   CrosshairMode,
-  HistogramSeries,
   LineSeries,
   createChart,
   type Time,
 } from "lightweight-charts";
 
+import {
+  DRAWDOWN_UNIT_STORAGE_KEY,
+  drawdownSeries,
+  formatDrawdown,
+  parseDrawdownUnit,
+  type DrawdownUnit,
+} from "../../lib/drawdown.ts";
+import { cn } from "../cn";
 import { CHART_COLORS, chartLocale } from "./chartTheme";
 import { normalizeEquitySeries, type EquityChartPoint } from "./equitySeries";
 
@@ -29,12 +36,35 @@ interface Tooltip {
   dd: string;
 }
 
+function readStoredUnit(): DrawdownUnit {
+  try {
+    return parseDrawdownUnit(window.localStorage.getItem(DRAWDOWN_UNIT_STORAGE_KEY));
+  } catch {
+    return "percent";
+  }
+}
+
+/** Drawdown unit shared by every chart, persisted in localStorage (default %). */
+function useDrawdownUnit(): [DrawdownUnit, (unit: DrawdownUnit) => void] {
+  const [unit, setUnit] = useState<DrawdownUnit>(readStoredUnit);
+  const update = (next: DrawdownUnit) => {
+    setUnit(next);
+    try {
+      window.localStorage.setItem(DRAWDOWN_UNIT_STORAGE_KEY, next);
+    } catch {
+      /* storage unavailable (private mode): the choice just is not persisted */
+    }
+  };
+  return [unit, update];
+}
+
 const usd = (value: number) => `$${value.toLocaleString("en-US", { maximumFractionDigits: 0 })}`;
 const NO_OVERLAYS: EquityChartOverlay[] = [];
 
 /**
- * Interactive equity curve: area series, optional drawdown histogram in the
- * bottom band, optional overlays (benchmark, components), hover tooltip with
+ * Interactive equity curve: area series, optional drawdown in its own pane
+ * below (shared time axis and crosshair, switchable between % and $), optional
+ * overlays (benchmark, components) with a legend, hover tooltip with
  * date / equity / return / drawdown.
  *
  * Pass `overlays` and `formatValue` as stable references (useMemo / module
@@ -59,6 +89,7 @@ export function EquityChart({
   const [tooltip, setTooltip] = useState<Tooltip | null>(null);
   const [width, setWidth] = useState(0);
   const hasData = normalizeEquitySeries(data).length > 0;
+  const [unit, setUnit] = useDrawdownUnit();
 
   useEffect(() => {
     const container = containerRef.current;
@@ -114,38 +145,35 @@ export function EquityChart({
         color: overlay.color ?? CHART_COLORS.palette[(index + 1) % CHART_COLORS.palette.length],
         lineWidth: 1,
         lineStyle: 2,
-        title: overlay.label,
         priceFormat: { type: "custom", formatter: formatValue },
       });
       line.setData(points.map((p) => ({ time: p.time as Time, value: p.equity * scale })));
     });
 
-    // Running peak and drawdown per point, shared by histogram and tooltip.
-    const drawdownByTime = new Map<number, number>();
-    let peak = first;
-    for (const point of series) {
-      if (point.equity > peak) peak = point.equity;
-      drawdownByTime.set(point.time, peak > 0 ? (point.equity - peak) / peak : 0);
-    }
-
+    // Drawdown lives in its own pane (index 1) with a shared time axis.
+    const ddPoints = drawdownSeries(series, unit);
+    const drawdownByTime = new Map(ddPoints.map((p) => [p.time, p.value]));
+    const ddFormat = (value: number) => formatDrawdown(value, unit, formatValue);
     if (showDrawdown) {
-      const dd = chart.addSeries(HistogramSeries, {
-        priceScaleId: "dd",
-        priceFormat: { type: "custom", formatter: (v: number) => `${(v * 100).toFixed(1)}%` },
-        lastValueVisible: false,
-        priceLineVisible: false,
-      });
-      dd.setData(
-        series.map((p) => {
-          const value = drawdownByTime.get(p.time) ?? 0;
-          return {
-            time: p.time as Time,
-            value,
-            color: value < -0.1 ? "rgba(236,90,82,0.55)" : "rgba(236,90,82,0.28)",
-          };
-        }),
+      const dd = chart.addSeries(
+        AreaSeries,
+        {
+          lineColor: CHART_COLORS.danger,
+          topColor: CHART_COLORS.dangerFill,
+          bottomColor: CHART_COLORS.dangerFill,
+          invertFilledArea: true,
+          lineWidth: 1,
+          priceFormat: { type: "custom", formatter: ddFormat },
+          lastValueVisible: false,
+          priceLineVisible: false,
+        },
+        1,
       );
-      chart.priceScale("dd").applyOptions({ scaleMargins: { top: 0.85, bottom: 0 } });
+      dd.setData(ddPoints.map((p) => ({ time: p.time as Time, value: p.value })));
+      dd.priceScale().applyOptions({ scaleMargins: { top: 0.08, bottom: 0.05 }, entireTextOnly: true });
+      const panes = chart.panes();
+      panes[0]?.setStretchFactor(0.7);
+      panes[1]?.setStretchFactor(0.3);
     }
 
     chart.subscribeCrosshairMove((param) => {
@@ -165,7 +193,7 @@ export function EquityChart({
         date: new Date(time * 1000).toISOString().slice(0, timeVisible ? 16 : 10).replace("T", " "),
         equity: formatValue(hit.value),
         ret: first === 0 ? "—" : `${(((hit.value - first) / first) * 100).toFixed(2)}%`,
-        dd: `${((drawdownByTime.get(time) ?? 0) * 100).toFixed(2)}%`,
+        dd: ddFormat(drawdownByTime.get(time) ?? 0),
       });
     });
 
@@ -182,7 +210,7 @@ export function EquityChart({
       observer.disconnect();
       chart.remove();
     };
-  }, [data, overlays, height, showDrawdown, formatValue, timeVisible]);
+  }, [data, overlays, height, showDrawdown, formatValue, timeVisible, unit]);
 
   if (!hasData) {
     return (
@@ -192,18 +220,62 @@ export function EquityChart({
     );
   }
 
+  const series = normalizeEquitySeries(data);
+  const profitable = (series.at(-1)?.equity ?? 0) >= (series[0]?.equity ?? 0);
+  const legend = [
+    { label: "Equity", color: profitable ? CHART_COLORS.success : CHART_COLORS.danger },
+    ...overlays
+      .map((overlay, index) => ({
+        label: overlay.label,
+        color: overlay.color ?? CHART_COLORS.palette[(index + 1) % CHART_COLORS.palette.length],
+        drawn: normalizeEquitySeries(overlay.data).length >= 2,
+      }))
+      .filter((item) => item.drawn),
+  ];
+
   return (
     <div className="relative">
+      <div className="mb-1 flex flex-wrap items-center justify-between gap-2 text-[11px] text-muted-foreground">
+        <ul className="flex flex-wrap items-center gap-x-3 gap-y-0.5" aria-label="Chart legend">
+          {legend.map((item) => (
+            <li key={item.label} className="flex items-center gap-1.5">
+              <span className="inline-block h-0.5 w-3 rounded" style={{ background: item.color }} />
+              {item.label}
+            </li>
+          ))}
+        </ul>
+        {showDrawdown ? (
+          <div className="flex items-center gap-1" role="group" aria-label="Drawdown unit">
+            <span className="uppercase tracking-wider">DD</span>
+            {(["percent", "dollar"] as const).map((option) => (
+              <button
+                key={option}
+                type="button"
+                aria-pressed={unit === option}
+                onClick={() => setUnit(option)}
+                className={cn(
+                  "h-5 min-w-6 rounded border px-1.5 font-mono text-[11px] transition-colors",
+                  unit === option
+                    ? "border-primary bg-primary/15 text-foreground"
+                    : "border-border hover:text-foreground",
+                )}
+              >
+                {option === "percent" ? "%" : "$"}
+              </button>
+            ))}
+          </div>
+        ) : null}
+      </div>
       <div ref={containerRef} style={{ width: "100%", height }} />
       {tooltip ? (
         <div
           className="pointer-events-none absolute z-10 rounded-md border border-border bg-popover/95 px-2.5 py-1.5 font-mono text-[11px] shadow-lg"
-          style={{ left: Math.min(tooltip.x + 14, (width || 800) - 170), top: Math.max(4, tooltip.y - 70) }}
+          style={{ left: Math.min(tooltip.x + 14, (width || 800) - 170), top: Math.max(30, tooltip.y) }}
         >
           <div className="text-muted-foreground">{tooltip.date}</div>
           <div>Equity {tooltip.equity}</div>
           <div>Return {tooltip.ret}</div>
-          <div className="text-destructive">DD {tooltip.dd}</div>
+          {showDrawdown ? <div className="text-destructive">DD {tooltip.dd}</div> : null}
         </div>
       ) : null}
     </div>

@@ -456,6 +456,7 @@ export function PortfolioDetailPage() {
           showOverlays={showOverlays}
           onToggleOverlays={(checked) => updateParam("overlays", checked ? "1" : "")}
           componentCount={components.length}
+          tradedSymbols={tradeOptions.symbols}
         />
 
         <div>

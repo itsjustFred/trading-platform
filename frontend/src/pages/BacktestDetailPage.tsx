@@ -93,14 +93,12 @@ export function BacktestDetailPage() {
     statsQuery,
     equityQuery,
     tradesQuery,
-    benchmarkQuery,
     capmQuery,
     capmBenchmark,
     info,
     stats,
     trades,
     equityPoints,
-    benchmarkPoints,
     hasMoreTrades,
   } = useBacktestDetailData(id, tradePage, benchmarkSymbol);
 
@@ -402,17 +400,8 @@ export function BacktestDetailPage() {
               ? describeError(equityQuery.error, "Could not load equity curve")
               : ""
           }
-          benchmarkPoints={benchmarkPoints}
+          tradedSymbols={info?.symbols ?? []}
           benchmarkSymbol={benchmarkSymbol}
-          benchmarkLoading={Boolean(benchmarkSymbol) && benchmarkQuery.isFetching}
-          benchmarkError={
-            benchmarkQuery.isError
-              ? describeError(
-                  benchmarkQuery.error,
-                  `Could not load ${benchmarkSymbol} benchmark`,
-                )
-              : ""
-          }
           onBenchmarkChange={setBenchmarkSymbol}
         />
 
