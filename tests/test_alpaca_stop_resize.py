@@ -542,6 +542,27 @@ def test_the_resize_replaces_over_the_position_reread_after_the_cancel(
     assert float(client.submitted[0].qty) == pytest.approx(new_held)
 
 
+def test_a_position_that_flipped_during_the_cancel_gets_no_stop_at_the_old_level(
+    monkeypatch,
+) -> None:
+    """The long's stop level is through the market for a short: it would fill at once."""
+    client, adapter, audits, _entry_id, stop = _oversized_bracket(monkeypatch)
+    restored = _stub_restore(monkeypatch, adapter)
+    real_get_all_positions = client.get_all_positions
+
+    def _positions():
+        if client.cancelled:
+            return [_FakePosition(_SYMBOL, -50.0)]
+        return real_get_all_positions()
+
+    client.get_all_positions = _positions  # type: ignore[method-assign]
+
+    assert _resize(adapter, stop) is False
+    assert client.submitted == []
+    assert restored == []
+    assert "replace_position_flipped" in _alert_reasons(audits)
+
+
 def test_the_resize_refuses_when_the_stop_left_the_book_after_the_context_check(
     monkeypatch,
 ) -> None:

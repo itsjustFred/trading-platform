@@ -453,3 +453,12 @@ def test_stop_resize_rule_flags_a_forgotten_capability_flag() -> None:
 
     assert _implements_stop_resize(_ForgottenFlag)
     assert not _declares_stop_resize(_ForgottenFlag)
+
+
+def test_the_base_adapter_refuses_a_resize_it_does_not_implement() -> None:
+    """A flag without an implementation must fail loudly, not report False."""
+    stop = ProtectiveStop(
+        order_id="s-1", symbol="NVDA", side="sell", stop_price=1.0, qty=1.0
+    )
+    with pytest.raises(NotImplementedError):
+        asyncio.run(BaseLiveAdapter.resize_protective_stop(FakeLiveAdapter(), stop))

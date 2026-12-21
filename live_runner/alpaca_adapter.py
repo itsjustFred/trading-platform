@@ -10793,6 +10793,16 @@ class AlpacaLiveAdapter(BaseLiveAdapter):
             return False
         if qty is None or _is_flat(qty):
             return False
+        if ("sell" if qty > 0 else "buy") != position[1]:
+            # The position flipped while the cancel settled. The recorded level
+            # was checked against the other side: placed here it would sit
+            # through the market and fill at once.
+            await self._expired_stop_heal_alert(
+                symbol,
+                "replace_position_flipped",
+                {"leg_order_ids": leg_ids, "stop_price": stop_price},
+            )
+            return False
         position = (qty, "sell" if qty > 0 else "buy")
         nested_lookup = False
         if take_profit_price is not None:
