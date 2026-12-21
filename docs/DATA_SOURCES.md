@@ -335,8 +335,15 @@ backwards compatibility but are ignored when building the pipeline command.
 ### Example
 
 ```bash
-python -m data_tools.migrate_csv --execute
+python -m data_tools.migrate_csv --execute \
+  --lean-data /path/to/custom_lean_integration/data \
+  --stockkit-data /path/to/stockkit_ai_bot/data \
+  --lean-universe /path/to/universe_sp500.txt
 ```
+
+Without a flag the importer looks under `~/Desktop/`, warns when that source is
+missing and skips it. A path given on the command line must exist, and a run
+without any source is refused.
 
 ## Dukascopy dataset pipeline (R2 mirror)
 

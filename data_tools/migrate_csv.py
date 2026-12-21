@@ -10,6 +10,11 @@ Sources:
 Usage:
     python -m data_tools.migrate_csv              # dry-run (default)
     python -m data_tools.migrate_csv --execute    # actually migrate
+
+The sources default to ~/Desktop/<project> as listed above; --lean-data,
+--stockkit-data and --lean-universe point the importer elsewhere. A source
+given on the command line must exist. A missing default is skipped with a
+warning, and a run without any source is refused.
 """
 
 from __future__ import annotations
@@ -36,7 +41,7 @@ STOCKKIT_DATA = Path.home() / "Desktop" / "stockkit_ai_bot" / "data"
 LEAN_UNIVERSE = Path.home() / "Desktop" / "custom_lean_integration" / "universe_sp500.txt"
 
 
-def migrate_dukascopy_xauusd(dry_run: bool, force: bool = False) -> int:
+def migrate_dukascopy_xauusd(lean_data: Path, dry_run: bool, force: bool = False) -> int:
     """Migrate XAUUSD H1 and M15 CSVs from lean integration."""
     count = 0
     patterns = {
@@ -44,7 +49,7 @@ def migrate_dukascopy_xauusd(dry_run: bool, force: bool = False) -> int:
         "XAUUSD_M15_*.csv": "15m",
     }
     for pattern, tf in patterns.items():
-        for csv_path in LEAN_DATA.glob(pattern):
+        for csv_path in lean_data.glob(pattern):
             dest = ohlcv_store.data_path(DATA_DIR, "dukascopy", "XAUUSD", tf)
             count += _convert_ohlcv(
                 csv_path, dest, dry_run, force=force, timestamp_col="timestamp",
@@ -54,10 +59,10 @@ def migrate_dukascopy_xauusd(dry_run: bool, force: bool = False) -> int:
     return count
 
 
-def migrate_lean_equities_h1(dry_run: bool, force: bool = False) -> int:
+def migrate_lean_equities_h1(lean_data: Path, dry_run: bool, force: bool = False) -> int:
     """Migrate US equity H1 CSVs (730d files)."""
     count = 0
-    for csv_path in LEAN_DATA.glob("*_H1_730d.csv"):
+    for csv_path in lean_data.glob("*_H1_730d.csv"):
         symbol = csv_path.name.split("_")[0]
         dest = ohlcv_store.data_path(DATA_DIR, "yfinance", symbol, "1h")
         count += _convert_ohlcv(
@@ -68,10 +73,10 @@ def migrate_lean_equities_h1(dry_run: bool, force: bool = False) -> int:
     return count
 
 
-def migrate_lean_equities_m15(dry_run: bool, force: bool = False) -> int:
+def migrate_lean_equities_m15(lean_data: Path, dry_run: bool, force: bool = False) -> int:
     """Migrate US equity M15 CSVs."""
     count = 0
-    for csv_path in LEAN_DATA.glob("*_M15_*.csv"):
+    for csv_path in lean_data.glob("*_M15_*.csv"):
         name = csv_path.name
         if name.startswith("XAUUSD"):
             continue  # handled by dukascopy migration
@@ -85,10 +90,10 @@ def migrate_lean_equities_m15(dry_run: bool, force: bool = False) -> int:
     return count
 
 
-def migrate_lean_equities_daily(dry_run: bool, force: bool = False) -> int:
+def migrate_lean_equities_daily(lean_data: Path, dry_run: bool, force: bool = False) -> int:
     """Migrate daily equity CSVs from lean integration/data/equity/."""
     count = 0
-    equity_dir = LEAN_DATA / "equity"
+    equity_dir = lean_data / "equity"
     if not equity_dir.exists():
         return 0
     for csv_path in equity_dir.glob("*_daily.csv"):
@@ -102,12 +107,12 @@ def migrate_lean_equities_daily(dry_run: bool, force: bool = False) -> int:
     return count
 
 
-def migrate_stockkit_5m(dry_run: bool, force: bool = False) -> int:
+def migrate_stockkit_5m(stockkit_data: Path, dry_run: bool, force: bool = False) -> int:
     """Migrate stockkit 5-min equity CSVs."""
     count = 0
-    for csv_path in STOCKKIT_DATA.glob("*.csv"):
+    for csv_path in stockkit_data.glob("*.csv"):
         # Skip non-OHLCV files
-        if csv_path.name.startswith("bot_state") or csv_path.parent.name != "data":
+        if csv_path.name.startswith("bot_state"):
             continue
         symbol = csv_path.stem
         if not re.match(r"^[A-Z]{1,5}$", symbol):
@@ -121,16 +126,14 @@ def migrate_stockkit_5m(dry_run: bool, force: bool = False) -> int:
     return count
 
 
-def migrate_universe(dry_run: bool, force: bool = False) -> int:
+def migrate_universe(universe: Path, dry_run: bool, force: bool = False) -> int:
     """Copy SP500 universe file."""
-    if not LEAN_UNIVERSE.exists():
-        return 0
     dest = build_dataset_path(DATA_DIR, "universes", "sp500_changes.txt")
     if dest.exists() and not force:
         logger.info("[SKIP] %s (already exists)", dest)
         return 0
     if dry_run:
-        logger.info("[DRY] %s → %s", LEAN_UNIVERSE, dest)
+        logger.info("[DRY] %s → %s", universe, dest)
         return 1
     dest.parent.mkdir(parents=True, exist_ok=True)
     import shutil
@@ -141,8 +144,8 @@ def migrate_universe(dry_run: bool, force: bool = False) -> int:
         )
         shutil.copy2(dest, backup)
         logger.info("Backed up %s → %s", dest, backup)
-    shutil.copy2(LEAN_UNIVERSE, dest)
-    logger.info("Copied %s → %s", LEAN_UNIVERSE, dest)
+    shutil.copy2(universe, dest)
+    logger.info("Copied %s → %s", universe, dest)
     return 1
 
 
@@ -338,7 +341,30 @@ def _convert_ohlcv(
         return 0
 
 
-def main():
+def _resolve_source(
+    parser: argparse.ArgumentParser,
+    flag: str,
+    configured: Path | None,
+    default: Path,
+    *,
+    directory: bool,
+) -> Path | None:
+    """The source to read, or ``None`` when only the machine default is absent.
+
+    A path given on the command line must exist: skipping it would report a
+    migration that never read what the operator asked for.
+    """
+    path = default if configured is None else configured
+    if path.is_dir() if directory else path.is_file():
+        return path
+    kind = "directory" if directory else "file"
+    if configured is not None:
+        parser.error(f"{flag}: no such {kind}: {path}")
+    logger.warning("[SKIP] default source %s %s does not exist; set it with %s", kind, path, flag)
+    return None
+
+
+def main(argv: list[str] | None = None) -> None:
     parser = argparse.ArgumentParser(
         description="Migrate CSV data into the configured DATA_DIR as Parquet"
     )
@@ -350,19 +376,45 @@ def main():
         action="store_true",
         help="Re-migrate existing destinations (backs the previous artifact up as *.bak.<ts>)",
     )
-    args = parser.parse_args()
+    parser.add_argument(
+        "--lean-data", type=Path, help=f"LEAN integration data directory (default: {LEAN_DATA})"
+    )
+    parser.add_argument(
+        "--stockkit-data", type=Path, help=f"Stockkit CSV directory (default: {STOCKKIT_DATA})"
+    )
+    parser.add_argument(
+        "--lean-universe", type=Path, help=f"SP500 universe file (default: {LEAN_UNIVERSE})"
+    )
+    args = parser.parse_args(argv)
+
+    # Every source is resolved before the first write, so a wrong path never
+    # leaves half a migration behind.
+    lean_data = _resolve_source(parser, "--lean-data", args.lean_data, LEAN_DATA, directory=True)
+    stockkit_data = _resolve_source(
+        parser, "--stockkit-data", args.stockkit_data, STOCKKIT_DATA, directory=True
+    )
+    universe = _resolve_source(
+        parser, "--lean-universe", args.lean_universe, LEAN_UNIVERSE, directory=False
+    )
+    if lean_data is None and stockkit_data is None and universe is None:
+        parser.error(
+            "no source found; set at least one of --lean-data, --stockkit-data, --lean-universe"
+        )
 
     dry_run = not args.execute
     if dry_run:
         logger.info("=== DRY RUN (use --execute to actually migrate) ===\n")
 
     total = 0
-    total += migrate_dukascopy_xauusd(dry_run, force=args.force)
-    total += migrate_lean_equities_h1(dry_run, force=args.force)
-    total += migrate_lean_equities_m15(dry_run, force=args.force)
-    total += migrate_lean_equities_daily(dry_run, force=args.force)
-    total += migrate_stockkit_5m(dry_run, force=args.force)
-    total += migrate_universe(dry_run, force=args.force)
+    if lean_data is not None:
+        total += migrate_dukascopy_xauusd(lean_data, dry_run, force=args.force)
+        total += migrate_lean_equities_h1(lean_data, dry_run, force=args.force)
+        total += migrate_lean_equities_m15(lean_data, dry_run, force=args.force)
+        total += migrate_lean_equities_daily(lean_data, dry_run, force=args.force)
+    if stockkit_data is not None:
+        total += migrate_stockkit_5m(stockkit_data, dry_run, force=args.force)
+    if universe is not None:
+        total += migrate_universe(universe, dry_run, force=args.force)
 
     action = "Would migrate" if dry_run else "Migrated"
     logger.info("\n%s %d files total.", action, total)
