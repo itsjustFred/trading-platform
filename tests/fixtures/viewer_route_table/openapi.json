@@ -4939,6 +4939,27 @@
   "/api/data/tasks": {
    "get": {
     "operationId": "list_data_tasks_api_data_tasks_get",
+    "parameters": [
+     {
+      "description": "Return every unfinished task but only this many finished ones, newest first by creation time. Omit for every task.",
+      "in": "query",
+      "name": "finished_limit",
+      "required": false,
+      "schema": {
+       "anyOf": [
+        {
+         "minimum": 0,
+         "type": "integer"
+        },
+        {
+         "type": "null"
+        }
+       ],
+       "description": "Return every unfinished task but only this many finished ones, newest first by creation time. Omit for every task.",
+       "title": "Finished Limit"
+      }
+     }
+    ],
     "responses": {
      "200": {
       "content": {
@@ -4951,6 +4972,16 @@
        }
       },
       "description": "Successful Response"
+     },
+     "422": {
+      "content": {
+       "application/json": {
+        "schema": {
+         "$ref": "#/components/schemas/HTTPValidationError"
+        }
+       }
+      },
+      "description": "Validation Error"
      }
     },
     "summary": "List Data Tasks"

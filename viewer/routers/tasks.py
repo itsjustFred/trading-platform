@@ -4,9 +4,9 @@ from __future__ import annotations
 
 import asyncio
 import signal
-from typing import Any
+from typing import Annotated, Any
 
-from fastapi import APIRouter, HTTPException
+from fastapi import APIRouter, HTTPException, Query
 
 from viewer import http_helpers as _vh
 
@@ -114,12 +114,41 @@ def _restart_interrupted_task(task_id: str) -> dict[str, Any]:
 
     raise HTTPException(status_code=409, detail=f"Task type '{task_type}' does not support restart")
 
+def _within_finished_limit(
+    snapshots: list[tuple[str, dict[str, Any]]], finished_limit: int
+) -> list[tuple[str, dict[str, Any]]]:
+    """Every unfinished task plus the ``finished_limit`` newest finished ones."""
+    finished = sorted(
+        (
+            (str(task.get("created_at") or ""), task_id)
+            for task_id, task in snapshots
+            if _vh._task_status_or_manual(task.get("status")) in _vh.FINAL_TASK_STATUSES
+        ),
+        reverse=True,
+    )
+    dropped = {task_id for _created_at, task_id in finished[finished_limit:]}
+    return [(task_id, task) for task_id, task in snapshots if task_id not in dropped]
+
+
 @router.get("/api/data/tasks")
-async def list_data_tasks() -> dict[str, Any]:
+async def list_data_tasks(
+    finished_limit: Annotated[
+        int | None,
+        Query(
+            ge=0,
+            description=(
+                "Return every unfinished task but only this many finished ones, "
+                "newest first by creation time. Omit for every task."
+            ),
+        ),
+    ] = None,
+) -> dict[str, Any]:
     await asyncio.to_thread(_vh._hydrate_task_cache_once)
 
     with _vh.DATA_TASKS_LOCK:
         snapshots = [(task_id, dict(task)) for task_id, task in _vh.DATA_TASKS.items()]
+    if finished_limit is not None:
+        snapshots = _within_finished_limit(snapshots, finished_limit)
     payload: list[dict[str, Any]] = []
     for task_id, task in snapshots:
         status = _vh._task_status_or_manual(task.get("status"))
