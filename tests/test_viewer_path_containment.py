@@ -1333,7 +1333,12 @@ def test_viewer_ohlcv_loader_fills_null_canonical_prices_from_the_bid_side(monke
     core._OHLCV_DF_CACHE.clear()
 
 
-def test_live_quote_fallback_skips_bars_without_a_price(monkeypatch):
+@pytest.mark.parametrize(
+    "gap",
+    [("open", "high", "low", "close"), ("open",), ("high",), ("low",), ("close",)],
+    ids=["all", "open", "high", "low", "close"],
+)
+def test_live_quote_fallback_skips_bars_without_a_price(monkeypatch, gap):
     """A gap in the stored bars must not be served as a quote of 0.0."""
     from viewer import core
     from viewer.routers import live
@@ -1341,7 +1346,10 @@ def test_live_quote_fallback_skips_bars_without_a_price(monkeypatch):
     frame = pd.DataFrame(
         {
             "timestamp": pd.date_range("2024-01-01", periods=2, freq="h", tz="UTC"),
-            **{column: [1.1, float("nan")] for column in ("open", "high", "low", "close")},
+            **{
+                column: [1.1, float("nan") if column in gap else 1.2]
+                for column in ("open", "high", "low", "close")
+            },
             "volume": [float("nan"), 3.0],
         }
     )
