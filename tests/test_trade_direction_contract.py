@@ -10,7 +10,7 @@ from __future__ import annotations
 
 import pytest
 
-from shared.models import Trade, TradeExit
+from shared.models import VALID_DIRECTIONS, Trade, TradeExit
 
 
 def _trade(direction: str, *, exits: list[TradeExit] | None = None) -> Trade:
@@ -41,6 +41,10 @@ def _trade_dict(direction: object) -> dict:
         "exits": [{"time": "2024-01-02T15:30:00Z", "price": 101.0, "quantity": 10.0}],
         "pnl": 10.0,
     }
+
+
+def test_valid_directions_constant_is_long_and_short() -> None:
+    assert VALID_DIRECTIONS == ("LONG", "SHORT")
 
 
 @pytest.mark.parametrize(("direction", "sign"), [("LONG", 1), ("SHORT", -1)])
