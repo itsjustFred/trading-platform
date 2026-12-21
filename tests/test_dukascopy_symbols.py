@@ -12,4 +12,5 @@ def test_every_entry_names_its_instrument_and_asset_class() -> None:
     for symbol, entry in SYMBOL_CONFIG.items():
         for field in ("instrument", "asset_class"):
             value = entry.get(field)
-            assert isinstance(value, str) and value == value.strip().lower() and value, (symbol, field)
+            assert isinstance(value, str) and value, (symbol, field)
+            assert value == value.strip().lower(), (symbol, field)

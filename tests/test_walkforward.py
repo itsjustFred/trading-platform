@@ -777,14 +777,29 @@ def test_walkforward_marks_short_oos_window_insufficient(tmp_path: Path) -> None
     assert result["summary"]["n_profitable_folds"] == 0
 
 
-class _SparseOosEngineWithPsr(_SparseOosEngine):
-    """Sparse OOS engine whose stats also carry the probabilistic Sharpe ratios."""
+#: Spelled out rather than imported, so dropping a key from the production set fails here.
+_WITHHELD_OOS_KEYS = {
+    "sharpe_ratio",
+    "sharpe",
+    "sortino_ratio",
+    "sortino",
+    "calmar_ratio",
+    "calmar",
+    "max_drawdown_pct",
+    "max_drawdown",
+    "psr",
+    "deflated_sharpe_ratio",
+}
+
+
+class _SparseOosEngineWithRiskMetrics(_SparseOosEngine):
+    """Sparse OOS engine whose stats carry every risk metric that must be withheld."""
 
     def run(
         self, config: BacktestConfig, strategy_path: str, progress_callback=None
     ) -> BacktestResult:
         result = super().run(config, strategy_path, progress_callback)
-        result.stats = {**result.stats, "psr": 0.97, "deflated_sharpe_ratio": 0.91}
+        result.stats = {**result.stats, **dict.fromkeys(_WITHHELD_OOS_KEYS, 0.9)}
         return result
 
 
@@ -799,7 +814,7 @@ def test_walkforward_withholds_every_risk_metric_the_optimizer_withholds(
     """
     result = wf_module.run_walkforward(
         strategy="strategies/example.py",
-        engine=_SparseOosEngineWithPsr(),
+        engine=_SparseOosEngineWithRiskMetrics(),
         symbols=["SPY"],
         timeframe="1d",
         start="2020-01-01",
@@ -812,8 +827,7 @@ def test_walkforward_withholds_every_risk_metric_the_optimizer_withholds(
 
     for fold in result["folds"]:
         assert fold["oos_status"] == "insufficient_oos_bars"
-        assert "psr" not in fold["oos_stats"]
-        assert "deflated_sharpe_ratio" not in fold["oos_stats"]
+        assert not _WITHHELD_OOS_KEYS & fold["oos_stats"].keys()
         assert "total_trades" in fold["oos_stats"]
 
 

@@ -9,7 +9,9 @@ Mathematical conventions (kept explicit so results are reproducible):
 * **Sharpe:** ``mean(returns) / population_std(returns) * sqrt(252)`` where
   "returns" is the daily-resampled net PnL series over the trades' calendar
   span (#84), or the per-trade realized PnL sequence when fewer than two
-  dated days exist — ``runner/stats.py`` uses a different convention (daily
+  dated days exist. With ``initial_capital`` both are returns instead of PnL:
+  each day's PnL divided by the balance at the start of that day, and each
+  trade's PnL divided by ``initial_capital`` — ``runner/stats.py`` uses a different convention (daily
   equity returns, calendar-filled non-trading rows dropped, annualized at 252
   equities/FX/CFDs or 365 crypto — #229).
 * **Sortino:** ``mean(returns) / downside_deviation * sqrt(252)`` where the
