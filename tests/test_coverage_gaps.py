@@ -2532,3 +2532,12 @@ def test_without_metadata_the_dukascopy_class_picks_the_closure_calendar(
 ):
     """A segment without a manifest falls back to Dukascopy's SYMBOL_CONFIG."""
     assert auto_download._uses_24x5_cfd_calendar(symbol, "1h", tmp_path) is is_24x5
+
+
+def test_one_dataset_outside_the_24x5_classes_gets_no_holiday_excuse(tmp_path):
+    """Every contributing dataset must follow the modeled closures."""
+    for source, asset_class in (("dukascopy", "forex"), ("test", "energy")):
+        stamps = pd.date_range("2024-01-03", periods=3, freq="h", tz="UTC")
+        _write_series(tmp_path, source, "EURUSD", "1h", stamps, asset_class=asset_class)
+        expected = source == "dukascopy"
+        assert auto_download._uses_24x5_cfd_calendar("EURUSD", "1h", tmp_path) is expected
