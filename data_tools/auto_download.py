@@ -1011,6 +1011,30 @@ def has_sufficient_segment_coverage(
 
     if explicit_session is not None and step_minutes < 1440.0:
         session_window = explicit_session
+        session_minutes = session_window[1] - session_window[0]
+        if session_minutes < 2.0 * step_minutes:
+            # #679 option 1: a configured session narrower than two bars of
+            # the data's step cannot prove coverage — expected_trading_bars
+            # counts ~one bar a day, so density passes while real holes
+            # inside the window measure zero trading minutes. Refuse the
+            # configuration, fail closed, with a clear reason.
+            logger.warning(
+                "Session window %02d:%02d-%02d:%02d (%d minutes) is narrower "
+                "than two %s bars (%d minutes); refusing coverage for %s %s "
+                "%s -> %s",
+                session_window[0] // 60,
+                session_window[0] % 60,
+                session_window[1] // 60,
+                session_window[1] % 60,
+                session_minutes,
+                normalized_timeframe,
+                int(2.0 * step_minutes),
+                symbol,
+                normalized_timeframe,
+                start,
+                end,
+            )
+            return False
         holidays = _expected_us_equity_holidays(
             symbol, normalized_timeframe, data_dir, start_ts, end_ts
         )
