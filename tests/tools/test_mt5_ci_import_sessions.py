@@ -28,30 +28,28 @@ def _code() -> str:
     return _LINE_COMMENT_RE.sub("", text)
 
 
-def test_import_script_sets_quote_and_trade_sessions() -> None:
-    """Every custom symbol needs quote AND trade sessions covering the
-    exported bars, or the tester skips them all (MQL5 docs:
-    CustomSymbolSetSessionQuote/Trade; trading sessions cannot exceed
-    quote sessions)."""
-    code = _code()
-    assert "CustomSymbolSetSessionQuote(" in code
-    assert "CustomSymbolSetSessionTrade(" in code
-    # The sessions must cover every day of the week — a Sunday-open bar is
-    # exactly what a Mon-Fri-only schedule would still drop.
-    assert re.search(r"SUNDAY.*SATURDAY|for\s*\(.*day.*SUNDAY", code, re.DOTALL), (
-        "session setup must iterate ENUM_DAY_OF_WEEK from SUNDAY to "
-        "SATURDAY so Sunday-open bars are covered"
+def _squeezed(pattern: str) -> str:
+    match = re.search(pattern, _code(), re.DOTALL)
+    assert match, f"ImportCustomSymbol.mq5 has no match for {pattern!r}"
+    return re.sub(r"\s+", "", match.group(0))
+
+
+def test_sessions_are_set_for_every_day_and_a_rejection_is_an_error() -> None:
+    """Quote AND trade sessions, Sunday through Saturday (a Sunday-open bar is
+    what a Mon-Fri schedule would still drop), and either setter's refusal
+    makes ``SetSessions`` return false."""
+    body = _squeezed(r"bool SetSessions\(.*?\n\}")
+    call = "(symbol,(ENUM_DAY_OF_WEEK)day,0,session_from,session_to)"
+    assert "for(intday=SUNDAY;day<=SATURDAY;day++)" in body
+    assert (
+        f"if(!CustomSymbolSetSessionQuote{call}||!CustomSymbolSetSessionTrade{call})" in body
     )
+    refusal = body.split(f"CustomSymbolSetSessionTrade{call})", 1)[1]
+    assert re.match(r"\{error=.*?;returnfalse;\}", refusal)
 
 
-def test_import_script_fails_when_session_setup_fails() -> None:
-    """A rejected CustomSymbolSetSession* call must surface as a FAIL
-    status the workflow asserts on, not a silent 'OK'."""
-    code = _code()
-    session_fn = re.search(r"bool\s+SetSessions.*?\n\}", code, re.DOTALL)
-    assert session_fn, "ImportCustomSymbol.mq5 must have a SetSessions helper"
-    body = session_fn.group(0)
-    assert "return false" in body or re.search(
-        r"if\s*\(\s*!\s*CustomSymbolSetSession", body
-    ), "SetSessions must check the CustomSymbolSetSession* return values"
-    assert "FAIL" in code and "session" in code.lower()
+def test_a_rejected_session_fails_the_import() -> None:
+    """The caller writes the FAIL status the workflow asserts on and stops."""
+    caller = _squeezed(r"if\(!SetSessions\(symbol, session_error\)\).*?\n   \}")
+    assert 'WriteStatus(InpStatusFile,"FAIL"+session_error);' in caller
+    assert caller.endswith("TerminalClose(1);return;}")

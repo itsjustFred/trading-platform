@@ -53,8 +53,12 @@ def test_ea_accepted_calc_modes_match_contract_specs() -> None:
     """The names the EA branches on must equal contract_specs.CALC_MODES:
     a spec using a mode the EA does not know is exactly the silent-forex
     bug #758 describes."""
-    code = _code()
-    accepted = set(re.findall(r'calc_mode_name\s*==\s*"(\w+)"', code))
+    mapped = dict(
+        re.findall(r'calc_mode_name\s*==\s*"(\w+)"\)\s*mode\s*=\s*(\w+);', _code())
+    )
+    # Each name selects its own mode, not just any mode.
+    assert mapped == {name: f"SYMBOL_CALC_MODE_{name.upper()}" for name in mapped}
+    accepted = set(mapped)
     assert accepted == set(contract_specs.CALC_MODES), (
         f"EA accepts {sorted(accepted)} but contract_specs.CALC_MODES is "
         f"{sorted(contract_specs.CALC_MODES)} — update ImportCustomSymbol.mq5 "
