@@ -206,11 +206,16 @@ def test_an_empty_default_root_does_not_count_as_a_source(
     assert "no source found" in capsys.readouterr().err
 
 
-def test_a_repeated_run_over_migrated_files_is_not_an_error(importer: Path) -> None:
+def test_a_repeated_run_over_migrated_files_is_not_an_error(
+    importer: Path, caplog: pytest.LogCaptureFixture
+) -> None:
     """Nothing left to do is fine, as long as the source holds importable files."""
     lean = importer / "lean"
     _bars(lean / "equity" / "SPY_daily.csv", "timestamp")
     args = ["--execute", "--lean-data", str(lean)]
 
     migrate_csv.main(args)
-    migrate_csv.main(args)
+    with caplog.at_level("INFO", logger=migrate_csv.logger.name):
+        migrate_csv.main(args)
+
+    assert "Migrated 0 files total." in caplog.text
