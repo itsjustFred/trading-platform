@@ -32,6 +32,7 @@ import type {
 } from "../api/types";
 import type { LiveTradeRow } from "../lib/liveTradeRows";
 import { LiveCandlestickChart, type TradeMarker } from "../features/live-viewer/LiveCandlestickChart";
+import { openPositionsSummary } from "../lib/openPositions";
 import { LivePositionsList } from "../features/live-viewer/LivePositionsList";
 import { LiveSignalLogTable } from "../features/live-viewer/LiveSignalLogTable";
 import { LiveTradesTable } from "../features/live/LiveTradesTable";
@@ -332,29 +333,22 @@ export function LiveViewerPage() {
     [selectedTrades],
   );
 
+  const openPositions = useMemo(
+    () => openPositionsSummary(positionsPayloadPositions),
+    [positionsPayloadPositions],
+  );
   const headerStats = useMemo<AccountHeaderStats>(() => {
     // The account may not be loaded (or the fetch failed): an unknown
     // balance is null, never a measured $0.00 — and it must not become the
     // base of the daily percent either (G22).
     const currentBalance = account?.balance ?? null;
-    // An open position whose unrealized P&L the broker did not state is
-    // unknown, not zero: it makes equity and the P&L totals unknown too
-    // (G22), the same rule the closed-trade leg already follows.
-    const unknownUnrealizedCount = positions.filter((position) =>
-      unrealizedPnlIsUnknown(position.unrealized_pnl),
-    ).length;
-    const unrealizedPnl =
-      unknownUnrealizedCount > 0
-        ? null
-        : positions.reduce((sum, row) => sum + asFinite(row.unrealized_pnl, 0), 0);
-    // Positions not yet loaded (or the fetch failed) are unknown, not an
-    // empty book: equity cannot be claimed measured from the balance alone.
-    const positionsKnown = positionsPayload !== undefined;
+    // Unknown unrealized P&L, or positions the backend never returned, make
+    // equity and the P&L totals unknown too (G22).
+    const { unrealizedPnl } = openPositions;
     const currentEquity = headerEquity(
       currentBalance,
       unrealizedPnl,
-      positions.length,
-      positionsKnown,
+      openPositions.count,
     );
     // A trade whose exit price was unknown maps to pnl: null; summing it as
     // zero would report a smaller, wrong-looking total as if it were real
@@ -368,11 +362,7 @@ export function LiveViewerPage() {
         `${unknownPnlCount} closed trade(s) have an unknown ${unknownLegLabel(legs)}`,
       );
     }
-    if (unknownUnrealizedCount > 0) {
-      missingReasons.push(
-        `${unknownUnrealizedCount} open position(s) have an unknown unrealized P&L`,
-      );
-    }
+    if (openPositions.missingReason) missingReasons.push(openPositions.missingReason);
     const pnlMissingReason = missingReasons.length > 0 ? missingReasons.join("; ") : null;
     const realizedPnl = closedSummary.total;
     const totalPnl =
@@ -405,7 +395,7 @@ export function LiveViewerPage() {
       dailyPnl: metricValue(dailyPnl, dailyPnlReason),
       dailyPnlPct,
     };
-  }, [account, positions, positionsPayload, trades]);
+  }, [account, openPositions, trades]);
 
 
   // Markers are derived from the same filtered rows the chart and the trade
@@ -481,7 +471,11 @@ export function LiveViewerPage() {
             value={headerStats.equity}
             format="currency"
             color={NEUTRAL_TEXT}
-            title={headerStats.equity === null ? "an open position has an unknown unrealized P&L" : undefined}
+            title={
+              headerStats.equity === null
+                ? (openPositions.missingReason ?? "account balance not loaded")
+                : undefined
+            }
           />
           <StatCard
             label="Daily P&L"
@@ -498,9 +492,10 @@ export function LiveViewerPage() {
           />
           <StatCard
             label="Open positions"
-            value={positions.length}
+            value={openPositions.count}
             format="number"
-            subtitle={positionsFetching ? "Refreshing…" : "Live"}
+            subtitle={openPositionsSubtitle(positionsFetching, openPositions.count)}
+            title={openPositions.count === null ? (openPositions.missingReason ?? undefined) : undefined}
           />
         </div>
 
@@ -548,10 +543,17 @@ export function LiveViewerPage() {
           </Card>
 
           <Card>
-            <CardHeader title="Open positions" description={String(positions.length)} />
+            <CardHeader title="Open positions" description={openPositions.count === null ? "—" : String(openPositions.count)} />
             <CardBody>
               {positions.length === 0 ? (
-                <EmptyState title="No open positions" />
+                <EmptyState
+                  title={openPositions.count === null ? "Open positions unknown" : "No open positions"}
+                  description={
+                    openPositions.count === null
+                      ? "The backend has not returned positions for this account."
+                      : undefined
+                  }
+                />
               ) : (
                 <LivePositionsList
                   positions={positions}
@@ -625,29 +627,19 @@ function uniqueSymbols(
   return [...values].sort((a, b) => a.localeCompare(b));
 }
 
+function openPositionsSubtitle(fetching: boolean, count: number | null): string {
+  if (fetching) return "Refreshing…";
+  return count === null ? "unknown" : "Live";
+}
+
 /** Equity is balance + unrealized P&L; unknown stays unknown (G22). */
 function headerEquity(
   balance: number | null,
   unrealizedPnl: number | null,
-  positionCount: number,
-  positionsKnown: boolean,
+  positionCount: number | null,
 ): number | null {
-  if (balance === null || !positionsKnown) return null;
+  if (balance === null || positionCount === null) return null;
   if (positionCount === 0) return balance;
   if (unrealizedPnl === null) return null;
   return balance + unrealizedPnl;
-}
-
-/** Anything that is not a finite number is an unstated unrealized P&L (G22). */
-function unrealizedPnlIsUnknown(value: unknown): boolean {
-  return typeof value !== "number" || !Number.isFinite(value);
-}
-
-function asFinite(value: unknown, fallback: number): number {
-  if (typeof value === "number" && Number.isFinite(value)) return value;
-  if (typeof value === "string") {
-    const numeric = Number(value);
-    if (Number.isFinite(numeric)) return numeric;
-  }
-  return fallback;
 }
