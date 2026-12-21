@@ -43,7 +43,7 @@ import time
 from collections.abc import Callable, Mapping
 from datetime import datetime, timezone
 from typing import TYPE_CHECKING, Any
-from uuid import UUID
+from uuid import UUID, uuid4
 
 from live_runner.ledger import writer as ledger_writer
 from live_runner.ledger.store import (
@@ -458,6 +458,9 @@ class CTraderBrokerCloseScan:
     def _ledger_pip_value_for_fill(self, symbol: str) -> float | None:
         raise NotImplementedError
 
+    def _remember_unvalued_ledger_row(self, symbol: str, execution_id: UUID) -> None:
+        raise NotImplementedError
+
     # ─── broker-side position closes (#144) ────────────────────────────────────────────────
 
     @staticmethod
@@ -870,6 +873,8 @@ class CTraderBrokerCloseScan:
             if cumulative_volume > 0
             else None
         )
+        pip_value = self._ledger_pip_value_for_fill(symbol)
+        execution_id = uuid4()
         persisted_qty = await ledger_writer.record_broker_close(
             record_live_broker_side_close_fill=record_live_broker_side_close_fill,
             parent_signal_id=parent_signal_id,
@@ -886,9 +891,12 @@ class CTraderBrokerCloseScan:
             cumulative_filled_qty=cumulative_qty,
             # #784: best-effort cached value; NULL when the lookup has not
             # resolved yet - the viewer reports the money as unknown.
-            pip_value=self._ledger_pip_value_for_fill(symbol),
+            pip_value=pip_value,
+            execution_id=execution_id,
         )
         if persisted_qty > 0.0:
+            if pip_value is None:
+                self._remember_unvalued_ledger_row(symbol, execution_id)
             return persisted_qty, None
         if await asyncio.to_thread(live_execution_dedupe_key_exists, dedupe_key):
             # A redelivery, or a slice the reconcile pass already booked: the

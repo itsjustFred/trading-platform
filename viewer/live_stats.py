@@ -88,7 +88,7 @@ def _iter_live_position_fills(
 def calculate_realized_live_pnl(
     rows: list[dict[str, Any]],
     *,
-    pip_value_required: bool = False,
+    pip_value_required: bool,
 ) -> RealizedLivePnl:
     """Realized PnL in account currency, plus closed-round-trip win/loss counts.
 
@@ -338,25 +338,10 @@ def _live_missing_reasons(
         reasons.update(
             _live_price_incomplete_reasons(price_unknown_count)
         )
-    pip_reason = (
-        f"{pip_value_missing_count} closing fill(s) have no stored pip "
-        "value, so the account-currency P&L they realize is unknown"
-        if not pip_value_complete
-        else None
-    )
-    if pip_reason is not None:
-        # The money figures are unknown; the win/loss counts are not, so only
-        # the currency fields get the pip-value reason (#784). net_pnl also
-        # inherits the price cause and the commission cause when they apply.
-        price_reason = reasons.get("total_pnl")
-        for key in ("total_pnl", "net_pnl"):
-            existing = reasons.get(key) or (
-                price_reason if key == "net_pnl" else None
-            )
-            text = f"{existing}; {pip_reason}" if existing else pip_reason
-            if key == "net_pnl" and not closed_commission_known:
-                text += "; the commission of a closed round trip is unknown"
-            reasons[key] = text
+    if not pip_value_complete:
+        _add_pip_value_reasons(
+            reasons, pip_value_missing_count, closed_commission_known
+        )
     if net_pnl is None and "net_pnl" not in reasons:
         price_reason = reasons.get("total_pnl")
         if price_reason and not closed_commission_known:
@@ -389,6 +374,27 @@ def _live_missing_reasons(
         ):
             reasons[key] = "no balance snapshots recorded yet"
     return reasons
+
+
+def _add_pip_value_reasons(
+    reasons: dict[str, str], missing_count: int, closed_commission_known: bool
+) -> None:
+    """Explain the money figures a missing pip value nulls (#784).
+
+    The win/loss counts stay measured, so only the currency fields get it; a
+    price cause already in ``reasons`` is kept, and net PnL names it too.
+    """
+    pip_reason = (
+        f"{missing_count} closing fill(s) have no stored pip "
+        "value, so the account-currency P&L they realize is unknown"
+    )
+    price_reason = reasons.get("total_pnl")
+    for key in ("total_pnl", "net_pnl"):
+        cause = price_reason
+        text = f"{cause}; {pip_reason}" if cause else pip_reason
+        if key == "net_pnl" and not closed_commission_known:
+            text += "; the commission of a closed round trip is unknown"
+        reasons[key] = text
 
 
 def _live_price_incomplete_reasons(price_unknown_count: int) -> dict[str, str]:
@@ -439,7 +445,7 @@ def _live_account_stats_payload_from_inputs(
     balances: list[Any],
     execution_rows: list[dict[str, Any]],
     *,
-    pip_value_required: bool = False,
+    pip_value_required: bool,
 ) -> dict[str, Any]:
     realized = calculate_realized_live_pnl(
         execution_rows, pip_value_required=pip_value_required
@@ -453,10 +459,9 @@ def _live_account_stats_payload_from_inputs(
     # unknown: never a 0.0 price.
     price_unknown_count = _live_unpriced_fill_count(execution_rows)
     pnl_complete = price_unknown_count == 0
-    # Money is complete only when BOTH the price walk and the pip-value scale
-    # are complete (#784): a cTrader close without a stored pip_value leaves
-    # the account-currency figures unknown even though the counts still report.
-    money_complete = pnl_complete and pip_value_complete
+    # Also None when a close lacks a required pip value (#784): the money is
+    # then unknown even though the counts still report.
+    gross_pnl = total_pnl_realized if pnl_complete else None
     # `total_pnl` is gross (price PnL of closed round trips). Net PnL (#149)
     # subtracts only the commissions attributable to those SAME closed
     # round trips — entry fees released at the open position's average fee
@@ -476,10 +481,8 @@ def _live_account_stats_payload_from_inputs(
         commission_corrupt_count,
     ) = _live_commission_totals(execution_rows)
     net_pnl = (
-        round(total_pnl_realized - closed_commission, 2)
-        if closed_commission is not None
-        and money_complete
-        and total_pnl_realized is not None
+        round(gross_pnl - closed_commission, 2)
+        if closed_commission is not None and gross_pnl is not None
         else None
     )
     # Win rate denominators are closed round trips (a win or a loss), never raw
@@ -543,11 +546,7 @@ def _live_account_stats_payload_from_inputs(
         "account_id": account_id,
         **win_loss_fields,
         "missing_reasons": missing_reasons,
-        "total_pnl": (
-            round(total_pnl_realized, 2)
-            if money_complete and total_pnl_realized is not None
-            else None
-        ),
+        "total_pnl": round(gross_pnl, 2) if gross_pnl is not None else None,
         "pnl_complete": pnl_complete,
         "price_unknown_count": price_unknown_count,
         # #784: whether every closing fill carried the pip value its money

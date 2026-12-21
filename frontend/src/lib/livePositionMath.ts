@@ -175,6 +175,13 @@ export interface RealizedTradeStats extends RealizedStats {
   pipValueMissingFills: number;
 }
 
+/** +1 for a buy, -1 for a sell, 0 for anything that moves no position. */
+function fillDirection(action: unknown): 1 | -1 | 0 {
+  const normalized = String(action || "").toLowerCase();
+  if (normalized === "buy") return 1;
+  return normalized === "sell" ? -1 : 0;
+}
+
 /**
  * Realized PnL over fills in execution order.
  *
@@ -184,9 +191,10 @@ export interface RealizedTradeStats extends RealizedStats {
  */
 export function calculateRealizedTradeStats(
   trades: readonly PricedFill[],
-  options: { pipValueRequired?: boolean } = {},
+  options: { pipValueRequired: boolean },
 ): RealizedTradeStats {
-  const pipValueRequired = options.pipValueRequired === true;
+  // Only an explicit false skips the stored value: unstated is unknown (#784).
+  const pipValueRequired = options?.pipValueRequired !== false;
   const positions = new Map<string, PositionState>();
   const stats: RealizedTradeStats = {
     totalPnl: 0,
@@ -200,13 +208,7 @@ export function calculateRealizedTradeStats(
 
   const orderedTrades = [...trades].sort((a, b) => a.execution_time - b.execution_time);
   for (const trade of orderedTrades) {
-    const action = String(trade.action || "").toLowerCase();
-    let direction = 0;
-    if (action === "buy") {
-      direction = 1;
-    } else if (action === "sell") {
-      direction = -1;
-    }
+    const direction = fillDirection(trade.action);
     if (direction === 0) {
       continue;
     }
@@ -217,16 +219,11 @@ export function calculateRealizedTradeStats(
     // (`Number(null)` is 0, so the null case must be checked explicitly.)
     const rawQuantity =
       trade.filled_qty === null ? Number.NaN : Number(trade.filled_qty);
-    if (!Number.isFinite(rawQuantity)) {
-      stats.unpricedFills += 1;
-      stats.complete = false;
-      continue;
-    }
     const quantity = Math.abs(rawQuantity);
-    if (quantity <= 0) {
+    if (quantity === 0) {
       continue;
     }
-    if (!fillPriceIsUsable(trade)) {
+    if (!Number.isFinite(quantity) || !fillPriceIsUsable(trade)) {
       stats.unpricedFills += 1;
       stats.complete = false;
       continue;

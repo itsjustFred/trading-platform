@@ -35,7 +35,7 @@ function asFinite(value: unknown, fallback: number): number {
 
 export function toTradeHistoryRows(
   rows: LiveTradeSlippage[],
-  pipValueRequired = false,
+  pipValueRequired: boolean,
 ): ViewerTrade[] {
   return rows.map((row) => {
     const entry = asFinite(row.theoretical_price, 0);
@@ -47,7 +47,7 @@ export function toTradeHistoryRows(
     // #784: filled_qty is in the broker's own units; the stored pip_value
     // carries contract size and quote->account conversion into account
     // currency. Missing on a pip-value-required account means unknown, not 1.0.
-    const pipScale = pipValueScale(row, pipValueRequired);
+    const pipScale = pipValueScale(row, pipValueRequired !== false);
     const computedPnl =
       exit == null
         ? null

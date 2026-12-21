@@ -15,7 +15,7 @@ import logging
 from datetime import datetime, timezone
 from types import SimpleNamespace
 from typing import Any
-from uuid import UUID
+from uuid import UUID, uuid4
 
 import pytest
 from pydantic import ValidationError
@@ -171,25 +171,18 @@ def test_serialized_row_carries_pip_value(database) -> None:
     assert by_order["order-2"]["pip_value"] is None
 
 
-def test_cumulative_amendment_backfills_missing_pip_value(database) -> None:
-    """A fill first stored without a value gains the one its growing amendment
-    carries - same contract as ``broker_position_id`` (#422)."""
+def test_cumulative_amendment_never_values_an_older_null_row(database) -> None:
+    """A growing amendment of a row stored without a value leaves it NULL: the
+    rate of the part booked earlier is unknown. Rows this process booked cold
+    are filled by the adapter's backfill instead."""
     signal_id = _seed_signal(database)
     database.save_live_execution_up_to_cumulative(
-        _execution(signal_id, filled_qty=5.0, dedupe_key="deal-1"),
-        5.0,
+        _execution(signal_id, filled_qty=5.0, dedupe_key="deal-1"), 5.0
+    )
+    database.save_live_execution_up_to_cumulative(
+        _execution(signal_id, filled_qty=9.0, dedupe_key="deal-1", pip_value=88.0), 9.0
     )
     assert _stored_pip_values() == [None]
-    database.save_live_execution_up_to_cumulative(
-        _execution(
-            signal_id,
-            filled_qty=9.0,
-            dedupe_key="deal-1",
-            pip_value=88.0,
-        ),
-        9.0,
-    )
-    assert _stored_pip_values() == [88.0]
 
 
 # ── adapter helper: cached, best-effort, never blocking ───────────────────────
@@ -463,10 +456,8 @@ def test_ctrader_adapter_uses_the_real_method_not_the_mixin_stub() -> None:
     from live_runner.base_adapter import BaseLiveAdapter
     from live_runner.ctrader_adapter import CTraderLiveAdapter
 
-    assert (
-        CTraderLiveAdapter._ledger_pip_value_for_fill
-        is BaseLiveAdapter._ledger_pip_value_for_fill
-    )
+    for name in ("_ledger_pip_value_for_fill", "_remember_unvalued_ledger_row"):
+        assert getattr(CTraderLiveAdapter, name) is getattr(BaseLiveAdapter, name)
 
 
 @pytest.mark.parametrize("stored", [0.0, -5.0, float("inf")])
@@ -529,3 +520,253 @@ def test_a_lookup_cancelled_by_disconnect_is_retried_at_once() -> None:
 def test_an_oversized_int_pip_value_is_refused_not_crashed() -> None:
     with pytest.raises(ValidationError):
         _execution("11111111-1111-4111-8111-111111111111", pip_value=10**400)
+
+
+# ── rows booked on a cold cache are filled once the lookup succeeds ──────────
+
+
+async def _settle() -> None:
+    """Wait for the adapter's lookup and backfill tasks (they use threads)."""
+    for _ in range(200):
+        await asyncio.sleep(0.01)
+        others = asyncio.all_tasks() - {asyncio.current_task()}
+        if not others:
+            return
+    raise AssertionError("adapter tasks did not finish")
+
+
+def _cold_fill_adapter(*answers: Any):
+    """A connected adapter whose lookups answer ``answers`` in turn."""
+    adapter = _connected_adapter()
+    remaining = list(answers)
+
+    async def _lookup(symbol: str):
+        answer = remaining.pop(0) if len(remaining) > 1 else remaining[0]
+        if isinstance(answer, Exception):
+            raise answer
+        adapter._note_pip_value_for_ledger(symbol, answer)
+        return _resolved(answer)
+
+    adapter.get_pip_value = _lookup  # type: ignore[method-assign]
+    return adapter
+
+
+def test_cold_stream_fill_is_valued_once_the_lookup_succeeds(database) -> None:
+    signal_id = _seed_signal(database, broker_order_id=str(ENTRY_ORDER))
+    adapter = _cold_fill_adapter(900.0)
+
+    async def _run() -> None:
+        await adapter._persist_execution_event(_stream_event(signal_id=signal_id))
+        await _settle()
+
+    asyncio.run(_run())
+    assert _stored_pip_values() == [900.0]
+
+
+def test_cold_recovered_deal_is_valued_and_the_total_becomes_known(database) -> None:
+    from viewer import live_stats
+
+    signal_id = _seed_signal(database, broker_order_id=str(ENTRY_ORDER))
+    exit_id, created = database.save_live_signal(
+        make_live_signal(
+            deployment_id=DEP_1,
+            symbol="EURUSD",
+            action="sell",
+            theoretical_price=1.2355,
+            timestamp=T0.replace(hour=11),
+            metadata={},
+        )
+    )
+    assert created
+    adapter = _cold_fill_adapter(900.0)
+
+    def _deal(deal_id: int, price: float, hour: int) -> SimpleNamespace:
+        return SimpleNamespace(
+            dealId=deal_id,
+            dealStatus=2,
+            orderId=ENTRY_ORDER,
+            symbolId=1,
+            filledVolume=200_000,
+            executionPrice=price,
+            executionTimestamp=int(T0.replace(hour=hour).timestamp() * 1000),
+            commission=0,
+        )
+
+    async def _run() -> None:
+        for sid, deal in ((signal_id, _deal(1, 1.2345, 10)), (exit_id, _deal(2, 1.2355, 11))):
+            await adapter._persist_recovered_deals(
+                signal_id=sid,
+                signal_uuid=UUID(sid),
+                broker_order_id=str(ENTRY_ORDER),
+                details_res=SimpleNamespace(order=[], deal=[deal]),
+            )
+        await _settle()
+
+    asyncio.run(_run())
+    _balances, rows = ledger_store.load_live_account_stats_inputs("acc-1")
+    realized = live_stats.calculate_realized_live_pnl(rows, pip_value_required=True)
+    assert realized.total_pnl == pytest.approx(0.001 * 200.0 * 900.0)
+
+
+def test_failed_lookup_keeps_the_rows_until_a_later_one_succeeds(database) -> None:
+    signal_id = _seed_signal(database, broker_order_id=str(ENTRY_ORDER))
+    adapter = _cold_fill_adapter(RuntimeError("no quote"), 900.0)
+
+    async def _run() -> None:
+        await adapter._persist_execution_event(_stream_event(signal_id=signal_id))
+        await _settle()
+        assert _stored_pip_values() == [None]
+        # Any later successful lookup, here entry sizing, values the row.
+        await adapter.get_pip_value("EURUSD")
+        await _settle()
+
+    asyncio.run(_run())
+    assert _stored_pip_values() == [900.0]
+
+
+def test_failed_backfill_write_keeps_the_rows(database, monkeypatch) -> None:
+    signal_id = _seed_signal(database, broker_order_id=str(ENTRY_ORDER))
+    adapter = _cold_fill_adapter(900.0)
+    real = ledger_store.fill_missing_live_execution_pip_values
+    attempts = []
+
+    def _flaky(execution_ids, pip_value):
+        attempts.append(1)
+        if len(attempts) == 1:
+            raise RuntimeError("database is locked")
+        return real(execution_ids, pip_value)
+
+    monkeypatch.setattr(ledger_store, "fill_missing_live_execution_pip_values", _flaky)
+
+    async def _run() -> None:
+        await adapter._persist_execution_event(_stream_event(signal_id=signal_id))
+        await _settle()
+        assert _stored_pip_values() == [None]
+        await adapter.get_pip_value("EURUSD")
+        await _settle()
+
+    asyncio.run(_run())
+    assert _stored_pip_values() == [900.0]
+
+
+def test_backfill_leaves_older_null_rows_and_stored_values_alone(database) -> None:
+    signal_id = _seed_signal(database, broker_order_id=str(ENTRY_ORDER))
+    database.save_live_execution(
+        _execution(signal_id, filled_qty=1.0, dedupe_key="older", broker_order_id="old")
+    )
+    database.save_live_execution(
+        _execution(
+            signal_id,
+            filled_qty=1.0,
+            dedupe_key="valued",
+            broker_order_id="old-2",
+            pip_value=5.0,
+        )
+    )
+    adapter = _cold_fill_adapter(900.0)
+
+    async def _run() -> None:
+        await adapter._persist_execution_event(_stream_event(signal_id=signal_id))
+        await _settle()
+
+    asyncio.run(_run())
+    assert _stored_pip_values() == [None, 5.0, 900.0]
+
+
+def test_store_backfill_only_fills_null(database) -> None:
+    signal_id = _seed_signal(database)
+    valued = _execution(signal_id, pip_value=5.0, dedupe_key="a")
+    empty = _execution(signal_id, dedupe_key="b", broker_order_id="order-2")
+    database.save_live_execution(valued)
+    database.save_live_execution(empty)
+
+    filled = ledger_store.fill_missing_live_execution_pip_values(
+        [str(valued.id), str(empty.id)], 900.0
+    )
+
+    assert filled == 1
+    assert _stored_pip_values() == [5.0, 900.0]
+
+
+def test_remembered_rows_are_bounded() -> None:
+    adapter = _ctrader_adapter()
+    for _ in range(adapter._LEDGER_PIP_VALUE_MAX_PENDING + 5):
+        adapter._remember_unvalued_ledger_row("EURUSD", uuid4())
+    assert (
+        len(adapter._ledger_pip_value_pending_rows["EURUSD"])
+        == adapter._LEDGER_PIP_VALUE_MAX_PENDING
+    )
+
+
+# ── the scale, against the figures reported in #784 ──────────────────────────
+
+
+@pytest.mark.parametrize(
+    ("symbol", "assets", "lot_size", "ledger_figure", "low", "high"),
+    [
+        # US500: one lot is one index unit (lotSize 100, in cents). Five closes
+        # were booked at 1/100 of the ledger figure, e.g. -15,574.56 -> -155.75.
+        ("US500", (3, 2), 100, -15574.56, -155.76, -155.74),
+        # EURUSD: one lot is 100,000 EUR. The ledger showed -0.02 (rounded to
+        # two decimals) against -17.98 booked.
+        ("EURUSD", (1, 2), 10_000_000, -0.01798, -17.99, -17.97),
+    ],
+)
+def test_pip_value_reproduces_the_booked_magnitude(
+    symbol, assets, lot_size, ledger_figure, low, high
+) -> None:
+    from live_runner import ctrader_adapter as ctrader
+
+    adapter = _connected_adapter()
+    scale = ctrader._symbol_scale_from_broker_props(
+        digits=5, lot_size=lot_size, min_volume=1, fallback=None
+    )
+    assert scale is not None
+    adapter._symbol_props[symbol] = scale
+    adapter._symbol_assets[symbol] = assets
+    adapter._deposit_asset_id = 2  # a USD account
+    adapter._asset_names = {1: "EUR", 2: "USD", 3: "US500"}
+
+    pip_value = asyncio.run(adapter.get_pip_value(symbol)).value
+
+    assert low <= ledger_figure * pip_value <= high
+
+
+# ── gaps the mutation run found ──────────────────────────────────────────────
+
+
+@pytest.mark.parametrize(("broker", "required"), [("ctrader", True), ("alpaca", False)])
+def test_trades_payload_states_whether_the_account_needs_pip_values(
+    isolated_db, broker, required
+) -> None:
+    from live_runner.accounts_store import ensure_live_account
+    from viewer import http_helpers
+
+    ensure_live_account("acc-payload", broker, is_demo=True)
+
+    payload = asyncio.run(http_helpers._live_trades_payload("acc-payload"))
+
+    assert payload["pip_value_required"] is required
+
+
+@pytest.mark.parametrize("bad", [float("nan"), float("inf"), 0.0, -1.0])
+def test_a_bad_pip_value_is_never_cached(bad) -> None:
+    adapter = _ctrader_adapter()
+
+    adapter._note_pip_value_for_ledger("EURUSD", bad)
+
+    assert adapter._ledger_pip_value_for_fill("EURUSD") is None
+
+
+@pytest.mark.parametrize("stored", [-5.0, 0.0, float("inf")])
+def test_corrupt_stored_pip_value_is_none_in_the_serialized_row(database, stored) -> None:
+    import sqlite3
+
+    signal_id = _seed_signal(database)
+    database.save_live_execution(_execution(signal_id, pip_value=5.0))
+    with sqlite3.connect(_db_core.DB_PATH) as conn:
+        conn.execute("UPDATE live_executions SET pip_value = ?", (stored,))
+
+    _balances, rows = ledger_store.load_live_account_stats_inputs("acc-1")
+
+    assert [row["pip_value"] for row in rows] == [None]

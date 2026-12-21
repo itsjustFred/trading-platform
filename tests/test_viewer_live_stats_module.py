@@ -58,7 +58,7 @@ def test_partial_fills_realize_weighted_average_pnl_as_one_trade(monkeypatch):
         live_stats, "load_live_account_stats_inputs", lambda _account_id: ([], rows)
     )
 
-    total_pnl, wins, losses = live_stats.calculate_realized_live_pnl(rows)
+    total_pnl, wins, losses = live_stats.calculate_realized_live_pnl(rows, pip_value_required=False)
     payload = live_stats.live_account_stats_payload("acc-partial")
 
     assert total_pnl == pytest.approx(12.5)
@@ -145,7 +145,7 @@ def test_position_at_flat_threshold_still_realizes_pnl():
         _row("AAPL", "sell", 200.0, qty, 5),
     ]
 
-    total_pnl, wins, losses = live_stats.calculate_realized_live_pnl(rows)
+    total_pnl, wins, losses = live_stats.calculate_realized_live_pnl(rows, pip_value_required=False)
 
     assert total_pnl == pytest.approx((200.0 - 100.0) * qty)
     assert (wins, losses) == (1, 0)
@@ -160,7 +160,7 @@ def test_pnl_and_commission_walks_agree_on_shared_fixture():
         _row("AAPL", "buy", 500.0, 2.0, 15, commission=2.0),
     ]
 
-    total_pnl, wins, losses = live_stats.calculate_realized_live_pnl(rows)
+    total_pnl, wins, losses = live_stats.calculate_realized_live_pnl(rows, pip_value_required=False)
     closed_commission = live_stats.closed_round_trip_commission(rows)
 
     assert total_pnl == pytest.approx(700.0)
@@ -176,7 +176,7 @@ def test_dust_close_resets_both_walks_consistently():
         _row("AAPL", "sell", 300.0, 1.0, 15, commission=3.0),
     ]
 
-    total_pnl, wins, losses = live_stats.calculate_realized_live_pnl(rows)
+    total_pnl, wins, losses = live_stats.calculate_realized_live_pnl(rows, pip_value_required=False)
     closed_commission = live_stats.closed_round_trip_commission(rows)
 
     assert total_pnl == pytest.approx(150.0)
@@ -191,7 +191,7 @@ def test_equal_timestamps_order_fills_by_execution_id():
         {**_row("AAPL", "sell", 200.0, 1.0, 0), "execution_id": "a"},
     ]
 
-    total_pnl, wins, losses = live_stats.calculate_realized_live_pnl(rows)
+    total_pnl, wins, losses = live_stats.calculate_realized_live_pnl(rows, pip_value_required=False)
 
     # execution_id order (a, y, z) opens a short at 200, closes it at 300 for
     # a 100 loss, then opens a long at 100 — input order would net 0 instead.
@@ -219,7 +219,7 @@ def test_position_fills_with_zero_qty_or_price_are_skipped():
         _row("AAPL", "sell", 200.0, 1.0, 5),
     ]
 
-    total_pnl, wins, losses = live_stats.calculate_realized_live_pnl(rows)
+    total_pnl, wins, losses = live_stats.calculate_realized_live_pnl(rows, pip_value_required=False)
     closed_commission = live_stats.closed_round_trip_commission(rows)
 
     assert total_pnl == pytest.approx(100.0)

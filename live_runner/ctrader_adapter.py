@@ -4468,6 +4468,11 @@ class CTraderLiveAdapter(BaseLiveAdapter, CTraderBrokerCloseScan):
                     account_id=self.account_config_id,
                 )
             ).stored
+            if persisted and execution.pip_value is None:
+                symbol = self._reconciled_deal_symbol(
+                    deal, broker_order_id=broker_order_id, order=details_order
+                )
+                self._remember_unvalued_ledger_row(symbol or "", execution.id)
             if persisted:
                 recovered += 1
                 logger.info(
@@ -4484,7 +4489,7 @@ class CTraderLiveAdapter(BaseLiveAdapter, CTraderBrokerCloseScan):
         return recovered
 
     async def disconnect(self) -> None:
-        self._cancel_ledger_pip_value_refreshes()
+        self._cancel_ledger_pip_value_tasks()
         client = self._client
         loop = self._loop
         self._client = None
@@ -8135,6 +8140,8 @@ class CTraderLiveAdapter(BaseLiveAdapter, CTraderBrokerCloseScan):
                 account_id=self.account_config_id,
             )
         ).stored
+        if persisted and execution.pip_value is None:
+            self._remember_unvalued_ledger_row(fill_symbol, execution.id)
         if not persisted:
             # Either a redelivery of a fill already stored, or - when deals arrive out of order -
             # a fill the broker's cumulative cap has no room for yet (a later deal with a larger

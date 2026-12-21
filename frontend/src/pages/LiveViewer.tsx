@@ -150,7 +150,7 @@ export function LiveViewerPage() {
   const [fills, setFills] = useState<LiveTradeSlippage[]>([]);
   // #784: whether this account's broker needs a stored pip_value per fill
   // (cTrader); set with every trades payload the fills came from.
-  const [pipValueRequired, setPipValueRequired] = useState(false);
+  const [pipValueRequired, setPipValueRequired] = useState(true);
   const [selectedSymbol, setSelectedSymbol] = useState("");
   const [loadingHeader, setLoadingHeader] = useState(true);
   const [headerError, setHeaderError] = useState("");

@@ -50,7 +50,7 @@ export function LiveDetailPage() {
 
   const [balances, setBalances] = useState<LiveBalanceRecord[]>([]);
   const [trades, setTrades] = useState<LiveTradeSlippage[]>([]);
-  const [pipValueRequired, setPipValueRequired] = useState(false);
+  const [pipValueRequired, setPipValueRequired] = useState(true);
   const [deploymentIds, setDeploymentIds] = useState<string[]>([]);
   const [stats, setStats] = useState<LiveDetailStats>({
     // Unknown until the payload lands: never a measured-looking 0 (G22).
@@ -96,7 +96,14 @@ export function LiveDetailPage() {
         try {
           const statsPayload = await getLiveStats(accountId);
           if (ignore) return;
-          setStats(normalizeLiveDetailStats(statsPayload, balancesPayload.series, sortedTrades));
+          setStats(
+            normalizeLiveDetailStats(
+              statsPayload,
+              balancesPayload.series,
+              sortedTrades,
+              tradesPayload.pip_value_required !== false,
+            ),
+          );
         } catch {
           if (ignore) return;
           setStats(

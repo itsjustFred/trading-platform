@@ -10,11 +10,12 @@ from dataclasses import dataclass, field, fields
 from datetime import datetime
 from operator import attrgetter
 from typing import TYPE_CHECKING, Any, Iterator, Literal
+from uuid import UUID
 
 from live_runner.account_order_lock import account_order_placement
 from shared.broker_facts import find_broker_facts
 from shared.logging import get_logger
-from shared.models import LiveSignal
+from shared.models import LiveSignal, usable_pip_value
 
 if TYPE_CHECKING:
     import pandas as pd
@@ -734,6 +735,11 @@ class BaseLiveAdapter(ABC):
     # the fill being booked still takes the last one: the stored value can lag
     # by the time since this symbol's last lookup.
     #
+    # A row booked on a cold cache is remembered and filled once a lookup for
+    # its symbol succeeds. Only rows this process inserted: an older NULL row's
+    # rate is unknown. The rate written can therefore be younger than the fill -
+    # hours for a deal recovered after downtime - which is accepted.
+    #
     # Only cTrader stamps its fills: it is the broker that declares
     # ``fills_need_pip_value`` (``shared/broker_facts.py``).
 
@@ -742,6 +748,8 @@ class BaseLiveAdapter(ABC):
     #: Minimum seconds between the lookups the booking path starts for one
     #: symbol, so an unresolvable symbol cannot turn every fill into a call.
     _LEDGER_PIP_VALUE_RETRY_SECONDS = 60.0
+    #: Remembered unvalued rows per symbol; the oldest are dropped beyond it.
+    _LEDGER_PIP_VALUE_MAX_PENDING = 1000
 
     def _note_pip_value_for_ledger(self, symbol: str, value: float) -> None:
         """Cache ``value`` as ``symbol``'s ledger pip value (#784).
@@ -757,13 +765,80 @@ class BaseLiveAdapter(ABC):
             number = float(value)
         except (TypeError, ValueError, OverflowError):
             return
-        if not math.isfinite(number) or number <= 0.0:
+        if usable_pip_value(number) is None:
             return
         cache = getattr(self, "_ledger_pip_value_cache", None)
         if cache is None:
             cache = {}
             self._ledger_pip_value_cache: dict[str, tuple[float, float]] = cache
         cache[normalized] = (number, time.monotonic())
+        self._schedule_ledger_pip_value_backfill(normalized)
+
+    def _remember_unvalued_ledger_row(self, symbol: str, execution_id: UUID) -> None:
+        """Note an execution this process just booked with ``pip_value`` NULL.
+
+        Never raises: this runs inside fill booking. An id that was not inserted
+        (a redelivery or an amendment) matches no row and changes nothing.
+        """
+        try:
+            normalized = str(symbol or "").strip().upper()
+            pending = getattr(self, "_ledger_pip_value_pending_rows", None)
+            if pending is None:
+                pending = {}
+                self._ledger_pip_value_pending_rows: dict[str, dict[str, None]] = pending
+            rows = pending.setdefault(normalized, {})
+            rows[str(execution_id)] = None
+            while len(rows) > self._LEDGER_PIP_VALUE_MAX_PENDING:
+                dropped = next(iter(rows))
+                del rows[dropped]
+                logger.warning(
+                    "Too many unvalued fills; this one keeps pip_value NULL",
+                    extra={"data": {"symbol": normalized, "execution_id": dropped}},
+                )
+            # The lookup may have finished while the row was being written.
+            if normalized in getattr(self, "_ledger_pip_value_cache", {}):
+                self._schedule_ledger_pip_value_backfill(normalized)
+        except Exception:  # except-kind: loop-survival
+            logger.exception(
+                "Could not remember an unvalued fill", extra={"data": {"symbol": symbol}}
+            )
+
+    def _schedule_ledger_pip_value_backfill(self, symbol: str) -> None:
+        """Start at most one background write of ``symbol``'s remembered rows."""
+        if not getattr(self, "_ledger_pip_value_pending_rows", {}).get(symbol):
+            return
+        try:
+            loop = asyncio.get_running_loop()
+        except RuntimeError:
+            return
+        tasks = getattr(self, "_ledger_pip_value_backfills", None)
+        if tasks is None:
+            tasks = {}
+            self._ledger_pip_value_backfills: dict[str, asyncio.Task[None]] = tasks
+        running = tasks.get(symbol)
+        if running is None or running.done():
+            tasks[symbol] = loop.create_task(self._backfill_ledger_pip_value(symbol))
+
+    async def _backfill_ledger_pip_value(self, symbol: str) -> None:
+        """Write the cached value into the remembered rows; keep them on failure."""
+        from live_runner.ledger import store as ledger_store
+
+        rows = self._ledger_pip_value_pending_rows[symbol]
+        try:
+            while rows:
+                batch = list(rows)
+                value, _noted_at = self._ledger_pip_value_cache[symbol]
+                await asyncio.to_thread(
+                    ledger_store.fill_missing_live_execution_pip_values, batch, value
+                )
+                for execution_id in batch:
+                    rows.pop(execution_id, None)
+        except Exception as exc:  # except-kind: loop-survival
+            # The next successful lookup of this symbol tries again.
+            logger.warning(
+                "Could not write pip values into unvalued fills",
+                extra={"data": {"symbol": symbol, "error": str(exc)}},
+            )
 
     def _ledger_pip_value_for_fill(self, symbol: str) -> float | None:
         """The cached ledger pip value for ``symbol``, or None (#784).
@@ -814,15 +889,18 @@ class BaseLiveAdapter(ABC):
         next_attempts[symbol] = now + self._LEDGER_PIP_VALUE_RETRY_SECONDS
         tasks[symbol] = loop.create_task(self._refresh_ledger_pip_value(symbol))
 
-    def _cancel_ledger_pip_value_refreshes(self) -> None:
-        """Stop background lookups; a stamping adapter's ``disconnect`` calls this."""
-        tasks = getattr(self, "_ledger_pip_value_tasks", None)
-        if not tasks:
-            return
-        for task in tasks.values():
-            if not task.done() and not task.get_loop().is_closed():
-                task.cancel()
-        tasks.clear()
+    def _cancel_ledger_pip_value_tasks(self) -> None:
+        """Stop background work; a stamping adapter's ``disconnect`` calls this.
+
+        A write already on its thread completes, as other ledger writes do.
+        Remembered rows stay for a later lookup on this adapter.
+        """
+        for name in ("_ledger_pip_value_tasks", "_ledger_pip_value_backfills"):
+            tasks = getattr(self, name, {})
+            for task in tasks.values():
+                if not task.done() and not task.get_loop().is_closed():
+                    task.cancel()
+            tasks.clear()
         # A cancelled lookup never answered: a reconnect may ask again at once.
         getattr(self, "_ledger_pip_value_next_attempt", {}).clear()
 

@@ -15,7 +15,10 @@ import type {
   LiveBalanceRecord,
   LiveTradeSlippage,
 } from "../api/types.ts";
-import { calculateRealizedTradeStats } from "./livePositionMath.ts";
+import {
+  calculateRealizedTradeStats,
+  type RealizedTradeStats,
+} from "./livePositionMath.ts";
 import {
   metricValue,
   missingMetric,
@@ -43,8 +46,9 @@ export function normalizeLiveDetailStats(
   stats: LiveAccountStats,
   balances: LiveBalanceRecord[],
   trades: LiveTradeSlippage[],
+  pipValueRequired: boolean,
 ): LiveDetailStats {
-  const fallback = buildFallbackLiveDetailStats(balances, trades);
+  const fallback = buildFallbackLiveDetailStats(balances, trades, pipValueRequired);
   // #784: an unknown pip value nulls the money figures but not the win/loss
   // counts - only `pnl_complete === false` (an unpriced fill) makes them
   // incomplete, because a positive pip scale cannot flip a round trip's sign.
@@ -101,10 +105,16 @@ export function normalizeLiveDetailStats(
   };
 }
 
+function incompleteReasonFor(realized: RealizedTradeStats): string | null {
+  if (!realized.complete) return `${realized.unpricedFills} fill(s) have an unknown price`;
+  if (realized.pipComplete) return null;
+  return `${realized.pipValueMissingFills} closing fill(s) have no stored pip value`;
+}
+
 export function buildFallbackLiveDetailStats(
   balances: LiveBalanceRecord[],
   trades: LiveTradeSlippage[],
-  pipValueRequired = false,
+  pipValueRequired: boolean,
 ): LiveDetailStats {
   const realized = calculateRealizedTradeStats(trades, { pipValueRequired });
   const totalTrades = trades.length;
@@ -116,11 +126,7 @@ export function buildFallbackLiveDetailStats(
   const latest = balances.at(-1);
   const currentBalance = latest ? finiteOrNull(latest.balance) : null;
   const currentEquity = latest ? finiteOrNull(latest.equity) : null;
-  const incompleteReason = !realized.complete
-    ? `${realized.unpricedFills} fill(s) have an unknown price`
-    : !realized.pipComplete
-      ? `${realized.pipValueMissingFills} closing fill(s) have no stored pip value`
-      : null;
+  const incompleteReason = incompleteReasonFor(realized);
   const realizedMetric = (value: number): MetricValue =>
     realized.complete && realized.pipComplete
       ? metricValue(value)

@@ -332,7 +332,7 @@ class LiveExecutionModel(SQLModel, table=True):
                 if execution.requested_qty is not None
                 else None
             ),
-            pip_value=execution.pip_value,
+            pip_value=usable_pip_value(execution.pip_value),
         )
 
     def to_live_execution(self) -> LiveExecution:

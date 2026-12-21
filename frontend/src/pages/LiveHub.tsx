@@ -357,7 +357,7 @@ export function LiveHubPage() {
             } catch {
               return [
                 account.id,
-                buildLiveHubFallbackStats(balanceSeries, [], openPositions),
+                buildLiveHubFallbackStats(balanceSeries, [], openPositions, true),
               ] as const;
             }
           }),
@@ -1416,7 +1416,7 @@ function buildLiveHubFallbackStats(
   balances: LiveBalanceRecord[],
   trades: LiveTradeSlippage[],
   openPositions: number | null,
-  pipValueRequired = false,
+  pipValueRequired: boolean,
 ): LiveHubAccountStats {
   const tradesCount = trades.length;
   const realized = calculateRealizedTradeStats(trades, { pipValueRequired });
