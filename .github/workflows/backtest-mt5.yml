@@ -303,14 +303,17 @@ jobs:
             $expert = "$env:STRATEGY\$env:EA_NAME.ex5"
             # The tester refuses a bare [Tester] ini: "tester not started
             # because the account is not specified". It only checks that an
-            # account is *configured* — authorization fails (Invalid account)
-            # yet the test runs on the emulated Deposit/Currency/Leverage
-            # account and local symbol history. Placeholders, no real account.
+            # account is *configured* — a Login with no Server/Password is
+            # enough, and the test then runs on the emulated
+            # Deposit/Currency/Leverage account and local symbol history.
+            # Naming a server (e.g. MetaQuotes-Demo) would make the
+            # terminal attempt a real sign-in on every run: the placeholder
+            # credentials can never authorise, so the journal only gains an
+            # "Invalid account" line and a network call the job does not
+            # need (#760).
             $iniLines = @(
               '[Common]',
               "Login=$env:TESTER_LOGIN",
-              'Password=placeholder',
-              'Server=MetaQuotes-Demo',
               '[Tester]',
               "Expert=$expert",
               "Symbol=$custom",
