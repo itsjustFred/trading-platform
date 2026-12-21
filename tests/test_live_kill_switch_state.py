@@ -239,7 +239,6 @@ def test_two_racing_halt_writes_cannot_downgrade_each_other(
     """
     import sqlite3
     import threading
-    import time
 
     _database, _engine, _data_dir = isolated_db_sandbox
 
@@ -247,11 +246,13 @@ def test_two_racing_halt_writes_cannot_downgrade_each_other(
 
     blocker = sqlite3.connect(str(_db_core.DB_PATH), timeout=30)
     outcomes: dict[str, object] = {}
+    write_at_lock = threading.Event()
     try:
         blocker.execute("BEGIN IMMEDIATE")
 
         def _write() -> None:
             try:
+                write_at_lock.set()  # rendezvous: the write is about to take the lock
                 outcomes["orders"] = set_live_kill_switch(
                     account, "orders", actor="operator-orders"
                 )
@@ -260,9 +261,8 @@ def test_two_racing_halt_writes_cannot_downgrade_each_other(
 
         orders_thread = threading.Thread(target=_write, name="orders-writer")
         orders_thread.start()
-        # Long enough for an unserialized write to read the row and queue on
-        # the commit; the locked write is still waiting to begin.
-        time.sleep(1.0)
+        write_at_lock.wait(timeout=30)
+        assert write_at_lock.is_set(), "orders write never reached the write lock"
 
         # Escalate the standing halt to flatten and release: what the orders
         # write observes next is this committed mode.
@@ -375,7 +375,6 @@ def test_a_resume_waits_for_the_write_lock_before_it_reads_the_row(
     """
     import sqlite3
     import threading
-    import time
 
     _database, _engine, _data_dir = isolated_db_sandbox
 
@@ -383,11 +382,13 @@ def test_a_resume_waits_for_the_write_lock_before_it_reads_the_row(
 
     blocker = sqlite3.connect(str(_db_core.DB_PATH), timeout=30)
     outcomes: dict[str, object] = {}
+    clear_at_lock = threading.Event()
     try:
         blocker.execute("BEGIN IMMEDIATE")
 
         def _clear() -> None:
             try:
+                clear_at_lock.set()  # rendezvous: the clear is about to take the lock
                 outcomes["clear"] = clear_live_kill_switch(
                     account, actor="operator-resume"
                 )
@@ -396,9 +397,8 @@ def test_a_resume_waits_for_the_write_lock_before_it_reads_the_row(
 
         clear_thread = threading.Thread(target=_clear, name="clear-writer")
         clear_thread.start()
-        # Long enough for an unserialized clear to finish its row read and
-        # queue on the commit; the locked clear is still waiting to begin.
-        time.sleep(1.0)
+        clear_at_lock.wait(timeout=30)
+        assert clear_at_lock.is_set(), "clear never reached the write lock"
 
         # Commit a clear of our own while the lock is held, then release:
         # what the resume observes next is this committed state.
