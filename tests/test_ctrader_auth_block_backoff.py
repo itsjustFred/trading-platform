@@ -488,3 +488,39 @@ def test_a_listener_that_already_failed_is_left_for_the_cleanup_to_log():
         task.exception()
 
     asyncio.run(_main())
+
+
+def test_a_reconnected_account_may_refresh_on_its_next_refusal(
+    isolated_db_sandbox, clock, shared_token
+):
+    """The successful connect ends the episode that withheld the refresh."""
+    current_runtime().block_ctrader_account(ACCOUNT, "Trading account is not authorized")
+    clock.value += runtime_module.CTRADER_AUTH_RETRY_BASE_SECONDS
+    # The fake broker accepts every token but the first under this refusal.
+    shared_token.refusal = ("CH_ACCESS_TOKEN_INVALID", "Invalid access token")
+    env_text = shared_token.env_path.read_text(encoding="utf-8")
+    shared_token.env_path.write_text(
+        env_text.replace("access-0", "access-9").replace("refresh-0", "refresh-9"),
+        encoding="utf-8",
+    )
+    adapters: dict = {}
+
+    async def _connect_then_refuse():
+        await daemon._release_due_ctrader_blocks({})
+        await daemon._ensure_adapter_for_active_account(
+            ACCOUNT,
+            {ACCOUNT: LiveAccountConfig(id=ACCOUNT, broker="ctrader", name=ACCOUNT)},
+            adapters,
+            accounts_env_values={
+                "CTRADER_ACCESS_TOKEN": "access-9",
+                "CTRADER_REFRESH_TOKEN": "refresh-9",
+            },
+        )
+        assert shared_token.refreshes == 0
+        shared_token.refusal = ("INVALID_REQUEST", "Trading account is not authorized")
+        with pytest.raises(CTraderApiError):
+            await adapters[ACCOUNT]._send_account_auth_with_recovery()
+
+    asyncio.run(_connect_then_refuse())
+
+    assert shared_token.refreshes == 1
