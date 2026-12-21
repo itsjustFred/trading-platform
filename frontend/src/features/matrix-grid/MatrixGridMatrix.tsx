@@ -14,7 +14,7 @@ import {
   type MatrixGridModel,
 } from "../../lib/matrixGrid";
 import type { MatrixGridRow } from "../../api/types";
-import { TONE_TEXT } from "./matrixTone";
+import { TONE_TEXT } from "../../ui/tone";
 
 function FilledCell({ row, metric }: Readonly<{ row: MatrixGridRow; metric: GridMetric }>) {
   const value = gridMetricValue(row, metric);

@@ -5,7 +5,7 @@ import {
   gridCellTone,
 } from "../../lib/matrixGrid";
 import type { MatrixGridStrategySummary } from "../../api/types";
-import { TONE_TEXT } from "./matrixTone";
+import { TONE_TEXT } from "../../ui/tone";
 
 /** Per-strategy roll-up from the overview: averages and best/worst combinations. */
 export function MatrixStrategySummary({ summaries }: Readonly<{ summaries: MatrixGridStrategySummary[] }>) {

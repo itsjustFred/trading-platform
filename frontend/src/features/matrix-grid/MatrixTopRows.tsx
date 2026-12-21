@@ -8,7 +8,7 @@ import {
   type RankingMetric,
 } from "../../lib/matrixGrid";
 import type { MatrixGridRow } from "../../api/types";
-import { TONE_TEXT } from "./matrixTone";
+import { TONE_TEXT } from "../../ui/tone";
 
 const TITLES: Record<RankingMetric, string> = {
   sharpe: "Top Sharpe",
