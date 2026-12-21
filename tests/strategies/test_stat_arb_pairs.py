@@ -139,6 +139,26 @@ class TestSourceFidelity:
         assert entries.equals(explicit_entries)
         assert exits.equals(explicit_exits)
 
+    def test_atr_stop_defaults_match_source(self):
+        """Empty params with use_atr_stop trade exactly like the spelled-out
+        ATR defaults (atr_period=14, atr_stop_mult=2.0), on a frame where the
+        ATR stop really fires - so an unpinned ATR default changes behaviour
+        instead of silently passing."""
+        mod = _load_strategy()
+        df = _random_walk_frame()
+        defaults = {"use_atr_stop": True, "atr_period": 14, "atr_stop_mult": 2.0}
+        entries, exits, ind, _ = mod.generate_signals(df, {"use_atr_stop": True})
+        assert entries.any() and exits.any(), "the frame must enter and exit"
+        assert (
+            ind["exit_reason"].dropna() == "stop_loss"
+        ).any(), "the frame must trigger the ATR stop, or this pin vacuously passes"
+        explicit_entries, explicit_exits, explicit_ind, _ = mod.generate_signals(
+            df, defaults
+        )
+        assert entries.equals(explicit_entries)
+        assert exits.equals(explicit_exits)
+        assert ind["sl_price"].equals(explicit_ind["sl_price"])
+
     def test_default_zscore_stop_fires_at_minus_four(self):
         """A long entered near z = -2.5 is stopped out on the first bar at or below -4.0.
 

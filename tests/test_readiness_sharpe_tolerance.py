@@ -112,6 +112,23 @@ def test_the_floor_is_the_value_the_backlog_records() -> None:
     )
 
 
+def test_readiness_config_sharpe_defaults_match_docstring() -> None:
+    """Pin the Sharpe tolerance defaults the module docstring states.
+
+    The docstring quotes `pct=0.10` / `floor=0.05`. If a future config change
+    retunes one without touching the other, the prose drifts silently from the
+    code - exactly what the pruned `test_the_docstring_states_the_configured_defaults...`
+    used to guard. Restored here as a config-vs-docstring pin.
+    """
+    cfg = ReadinessConfig()
+    assert cfg.stats_sharpe_tolerance_pct == 0.10, (
+        "the relative Sharpe tolerance drifted from the docstring's pct=0.10"
+    )
+    assert cfg.stats_sharpe_tolerance_abs == 0.05, (
+        "the absolute Sharpe floor drifted from the docstring's floor=0.05"
+    )
+
+
 def test_at_zero_expectation_the_tolerance_is_a_flat_absolute_floor() -> None:
     """The specific surprise, isolated so it cannot be lost in the table above.
 
