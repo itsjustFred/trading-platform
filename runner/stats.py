@@ -40,6 +40,15 @@ DAILY_RETURN_PERIODS_PER_YEAR = 252.0
 CRYPTO_RETURN_PERIODS_PER_YEAR = 365.0
 DEFAULT_RISK_FREE_RATE = 0.0
 
+#: Version of the stats convention behind published grid/matrix numbers: which
+#: function computes them and which asset class it annualises with. It is part
+#: of the grid identity (``runner.grid_identity``), so an artifact computed
+#: under another convention is never reused or ranked against a current one.
+#:
+#: 1 (implicit): in-process grid cells annualised by symbol shape.
+#: 2: every cell uses the canonical stats with the manifest asset class (#596).
+STATS_CONVENTION_VERSION = 2
+
 #: Reported in ``extras.equity_return_frequency`` when the equity curve's
 #: timestamps cannot be resolved, i.e. when the return series has no known
 #: period length. The reason is appended (see ``_describe_return_frequency``)
@@ -501,25 +510,6 @@ def _ohlcv_asset_class_for(
     if entry is None:
         return None
     return entry.asset_class
-
-
-#: ``execution_context`` keys that feed venue/asset-class resolution in
-#: ``_result_venue_context``/``book_asset_class``. This is the READ-side
-#: contract: guard tests pin that stats.py reads no key outside this set
-#: plus ``symbols``. The WRITE-side strip is the separate allowlist
-#: ``EXECUTION_CONTEXT_CELL_KEPT_KEYS`` — a new venue input added below
-#: must land in neither kept set nor survive the cell strip.
-VENUE_CONTEXT_KEYS = frozenset({"asset_class", "data_dir", "data_source"})
-
-#: ``execution_context`` keys a routed grid cell may keep after the
-#: venue-context strip. The strip is an ALLOWLIST: any key not listed
-#: here is dropped, so a future venue input that ``_result_venue_context``
-#: starts reading cannot leak into cell stats by evading the
-#: ``VENUE_CONTEXT_KEYS`` read-guard (which only sees the literal
-#: ``execution_context.get("…")`` spellings it scans for).
-EXECUTION_CONTEXT_CELL_KEPT_KEYS = frozenset(
-    {"engine", "symbols", "timeframe", "initial_capital", "risk_config"}
-)
 
 
 def _result_venue_context(result: BacktestResult) -> dict[str, Any]:

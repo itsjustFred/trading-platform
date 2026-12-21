@@ -49,6 +49,26 @@ Useful options:
 
 `scripts/matrix_queue_runner.py` works through the same strategy × symbol × timeframe grid one cell at a time and writes resumable state to `data/backtests/matrix_runner_v2/` (status JSON for a status page). Its engine comes from `MATRIX_ENGINE` (default `native`). No shipped strategy is currently excluded: `entry_stop` stop-entry fills are honoured by the native engine since #525, so the dead-key set is empty; the exclusion machinery stays for future engine-unsupported signal keys. `atr*` sizing keys are not excluded: the native engine sizes risk from them exactly like the removed vectorbt adapter did.
 
+## Grid stats convention
+
+Every grid and matrix cell reports the full canonical stats
+(`runner/stats.py::compute_stats_for_result`), whether it ran through
+`run_job`, the legacy direct path or `--subprocess`. Sharpe, Sortino and the
+p-value annualise with the asset class the OHLCV manifest declares for the
+symbol (`runner/stats.py::book_asset_class`): 365 days for `crypto`, 252
+otherwise. The symbol's name shape decides only when no manifest class
+exists.
+
+- `.trades.json` cells carry the stats in `stats`.
+- The single-strategy quick grids (`runner/grid_tester.py::run_strategy_grid`,
+  `runner/backtest_matrix.py::run_strategy_grid`) carry them in each cell's
+  `stats` key, next to the flat headline keys.
+
+The convention is versioned (`runner/stats.py::STATS_CONVENTION_VERSION`) and
+part of the grid identity below. Version 2 changed published Sharpe/Sortino/
+p-value for symbols whose manifest class disagrees with their name shape;
+grid results SQLite rows written before it keep their old numbers.
+
 ## Grid identity: when a cached cell may be reused
 
 Every finished cell stamps its `.trades.json` with
@@ -78,7 +98,10 @@ of the request as it stands now. It refuses — and recomputes — when:
   the same request, strategy and data can publish different PnL, equity and
   ratios after an accounting change. Cells written before the field existed
   carry no version and are therefore recomputed once on the next `--resume`.
-  Bump the constant in any change that moves published numbers.
+  Bump the constant in any change that moves published numbers;
+- the cell was computed under another **stats convention**
+  (`STATS_CONVENTION_VERSION`, see above). The viewer refuses such artifacts
+  too.
 
 A cell whose identity could not be stamped is reported as **failed**, not
 `ok`: an unstamped artifact is one the next `--resume` is obliged to throw away.

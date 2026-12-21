@@ -49,14 +49,19 @@ from runner.grid_identity import (
     identity_matches,
 )
 from runner.job import ManifestMismatchError, run_job
-from runner.job_grid import ROUTING_MARKERS, log_pin_fallback, probe_cell_job_spec
+from runner.job_grid import (
+    ROUTING_MARKERS,
+    log_pin_fallback,
+    probe_cell_job_spec,
+    stamp_venue_context,
+)
 from runner.run_request import (
     EngineRunRequest,
     build_backtest_config,
     check_engine_applies_rules,
 )
 from runner.slippage import SLIPPAGE_CAPABLE_ENGINES, assert_slippage_supported
-from runner.stats import EXECUTION_CONTEXT_CELL_KEPT_KEYS, merge_canonical_stats
+from runner.stats import merge_canonical_stats
 from shared import backtest_store, ohlcv_store
 from shared.constants import DATA_DIR, GRID_TIMEFRAME_ALIASES, normalize_timeframe
 from shared.logging import ensure_log_dir, get_logger
@@ -364,6 +369,9 @@ def _stamp_cell_identity(
     path: Path,
     identity: Mapping[str, Any],
     extra_meta: Mapping[str, Any] | None = None,
+    *,
+    data_root: str = "",
+    save_sqlite: bool = False,
 ) -> bool:
     """Write a cell's identity into its persisted artifact.
 
@@ -391,8 +399,23 @@ def _stamp_cell_identity(
             GRID_IDENTITY_KEY: dict(identity),
             **dict(extra_meta or {}),
         }
-        backtest_result.save(path)
-    except (ValidationError, OSError, ValueError) as exc:
+        # ``runner.cli`` records no data source, which the venue calendar
+        # reads; recompute so a subprocess cell matches an in-process one.
+        config = identity["config"]
+        stamp_venue_context(
+            backtest_result,
+            data_root=data_root,
+            symbol=config["symbol"],
+            timeframe=config["timeframe"],
+        )
+        merge_canonical_stats(backtest_result)
+        backtest_store.save(backtest_result, path=path, sqlite=save_sqlite)
+    except (
+        ValidationError,
+        OSError,
+        ValueError,
+        backtest_store.BacktestSqlitePersistError,
+    ) as exc:
         logger.warning("Could not stamp the grid identity on %s: %s", path, exc)
         return False
     return True
@@ -684,32 +707,6 @@ def _run_routed_cell_spec(
             routing["pin_fallback"] = True
         else:
             backtest_result = BacktestResult.load(job_result.result_path)
-    if backtest_result is not None:
-        # The job path records ``execution_context.data_dir``/``data_source``
-        # for stats venue-calendar resolution; the legacy cell path never
-        # wrote them, so ``merge_canonical_stats`` below would annualise
-        # Sharpe/Sortino/p_value under the manifest's asset class (and
-        # broker-calendar caches) where the legacy artifact used the
-        # symbol-shape heuristics. Invariant this buys: a routed cell
-        # artifact must not carry the venue inputs the legacy artifact
-        # never wrote — #596 revisits this deliberately. The
-        # ``execution_context`` dict itself stays, but only the
-        # allowlisted non-venue keys survive
-        # (``EXECUTION_CONTEXT_CELL_KEPT_KEYS``) — a future venue
-        # input is dropped by construction rather than relying on
-        # ``VENUE_CONTEXT_KEYS`` staying complete.
-        meta_data = (
-            backtest_result.meta.data
-            if isinstance(backtest_result.meta.data, dict)
-            else {}
-        )
-        execution_context = meta_data.get("execution_context")
-        if isinstance(execution_context, dict):
-            meta_data["execution_context"] = {
-                key: value
-                for key, value in execution_context.items()
-                if key in EXECUTION_CONTEXT_CELL_KEPT_KEYS
-            }
     return backtest_result
 
 
@@ -847,9 +844,8 @@ def _finalize_cell_artifact(
     # so deriving the skip from the artifact — not a routing flag — stays
     # correct even if ``run_job``'s post-processing order ever changes.
     # ``merge_canonical_stats`` IS idempotent (canonical keys always win
-    # over a fresh recompute) and must run on both paths: for a routed
-    # cell it recomputes stats after the ``execution_context`` strip
-    # above removed the venue inputs the legacy artifact never carried.
+    # over a fresh recompute). Both paths carry the venue inputs in
+    # ``execution_context``, so both annualise under the manifest class.
     cell_meta = (
         backtest_result.meta.data
         if isinstance(backtest_result.meta.data, dict)
@@ -967,6 +963,12 @@ def _run_backtest_in_process_body(
             normalized_timeframe=normalized_timeframe,
             start_date=start_date,
             end_date=end_date,
+        )
+        stamp_venue_context(
+            backtest_result,
+            data_root=data_dir,
+            symbol=symbol,
+            timeframe=normalized_timeframe,
         )
     identity, sqlite_persisted = _finalize_cell_artifact(
         backtest_result,
@@ -1142,7 +1144,11 @@ def run_one_backtest(
             # and a later --resume rebuilds the marker from the artifact.
             identity = _cell_identity(request, resolved_start, resolved_end)
             if not _stamp_cell_identity(
-                path, identity, extra_meta={"subprocess_unpinned": True}
+                path,
+                identity,
+                extra_meta={"subprocess_unpinned": True},
+                data_root=data_dir,
+                save_sqlite=save_sqlite,
             ):
                 result["status"] = "failed"
                 result["error"] = (
