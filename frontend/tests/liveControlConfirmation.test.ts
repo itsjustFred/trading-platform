@@ -104,3 +104,25 @@ test("new deployment on a real-money account asks for confirmation before creati
   assert.equal(handler.includes("createLiveDeployment("), false, "submit handler never creates directly");
   assert.match(source, /<ConfirmDialog[\s\S]*open=\{pendingRealMoney !== null\}/);
 });
+
+test("stopping (cancel + flatten) and resuming a deployment ask the operator first; pausing does not", async () => {
+  const source = await read("../src/pages/LiveHub.tsx");
+  // The handler body runs from its declaration up to the next `}, [` deps list.
+  const handler = (name: string) => {
+    const start = source.indexOf(`const ${name} = useCallback(`);
+    assert.notEqual(start, -1, `${name} is missing`);
+    return source.slice(start, source.indexOf("}, [", start));
+  };
+  const stop = handler("handleStopControl");
+  const play = handler("handlePlayControl");
+  const pause = handler("handlePauseControl");
+  // Stop flattens every open position of the deployment and Resume re-arms
+  // entries: both go through a dialog instead of acting on the click.
+  assert.match(stop, /setPendingControl\(\{\s*action: "stop"/);
+  assert.equal(stop.includes("handleControl("), false, "stop must not act directly");
+  assert.match(play, /setPendingControl\(\{\s*action: "play"/);
+  assert.equal(play.includes("handleControl("), false, "resume must not act directly");
+  // Pause only blocks new entries, so it stays one click.
+  assert.match(pause, /handleControl\("pause"/);
+  assert.match(source, /<ConfirmDialog[\s\S]*open=\{pendingControl !== null\}/);
+});

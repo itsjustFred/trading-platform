@@ -169,7 +169,7 @@ export function DeploymentsTable({
                 .join(" · ");
               return (
                 <Tr key={deployment.id}>
-                  <Td className="font-medium">{deployment.strategy_name}</Td>
+                  <Td className="font-medium">{deployment.strategy_name?.trim() || "—"}</Td>
                   <Td className="max-w-[220px] truncate text-muted-foreground" title={deployment.symbols.join(", ")}>
                     {deployment.symbols.join(", ")}
                   </Td>

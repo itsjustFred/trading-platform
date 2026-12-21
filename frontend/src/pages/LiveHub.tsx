@@ -79,6 +79,10 @@ export function LiveHubPage() {
   const [searchParams, setSearchParams] = useSearchParams();
   const [accounts, setAccounts] = useState<LiveAccount[]>([]);
   const [cards, setCards] = useState<LiveDeploymentConfig[]>([]);
+  // Stop (cancel + flatten) and Resume (re-arms entries) wait for a dialog.
+  const [pendingControl, setPendingControl] = useState<
+    { action: "play" | "stop"; card: LiveDeploymentConfig } | null
+  >(null);
   const [statsByAccount, setStatsByAccount] = useState<Record<string, LiveHubAccountStats>>({});
   const [dashboard, setDashboard] = useState<LiveDashboardResponse | null>(null);
   const [dashboardFailed, setDashboardFailed] = useState(false);
@@ -242,9 +246,9 @@ export function LiveHubPage() {
   const handleControl = useCallback(async (
     action: "play" | "pause" | "stop",
     card: LiveDeploymentConfig,
-    event: React.MouseEvent<HTMLButtonElement>,
+    event?: React.MouseEvent<HTMLButtonElement>,
   ) => {
-    event.stopPropagation();
+    event?.stopPropagation();
     const statusByAction: Record<typeof action, LiveDeploymentStatus> = {
       play: "ACTIVE",
       pause: "PAUSED",
@@ -312,16 +316,18 @@ export function LiveHubPage() {
   }, [refreshDeployments, showToast]);
 
   const handlePlayControl = useCallback((card: LiveDeploymentConfig, event: MouseEvent<HTMLButtonElement>) => {
-    void handleControl("play", card, event);
-  }, [handleControl]);
+    event.stopPropagation();
+    setPendingControl({ action: "play", card });
+  }, []);
 
   const handlePauseControl = useCallback((card: LiveDeploymentConfig, event: MouseEvent<HTMLButtonElement>) => {
     void handleControl("pause", card, event);
   }, [handleControl]);
 
   const handleStopControl = useCallback((card: LiveDeploymentConfig, event: MouseEvent<HTMLButtonElement>) => {
-    void handleControl("stop", card, event);
-  }, [handleControl]);
+    event.stopPropagation();
+    setPendingControl({ action: "stop", card });
+  }, []);
 
   const handleDelete = useCallback((card: LiveDeploymentConfig, event: MouseEvent<HTMLButtonElement>) => {
     event.stopPropagation();
@@ -466,6 +472,28 @@ export function LiveHubPage() {
         defaultAccountId={replayOpenAccountId}
         timeframes={LIVE_TIMEFRAMES}
         onStarted={() => navigate("/backtests")}
+      />
+
+      <ConfirmDialog
+        open={pendingControl !== null}
+        onClose={() => setPendingControl(null)}
+        onConfirm={() => {
+          if (!pendingControl) return;
+          const { action, card } = pendingControl;
+          setPendingControl(null);
+          void handleControl(action, card);
+        }}
+        title={
+          pendingControl
+            ? `${pendingControl.action === "stop" ? "Stop" : "Resume"} ${pendingControl.card.strategy_name || "this deployment"}?`
+            : ""
+        }
+        message={
+          pendingControl?.action === "stop"
+            ? "Stopping cancels every open order of this deployment and closes its open positions at market. Use Pause to only block new entries."
+            : "Resuming lets this deployment open new positions again on the next signal."
+        }
+        confirmLabel={pendingControl?.action === "stop" ? "Stop and flatten" : "Resume"}
       />
 
       <ConfirmDialog
