@@ -79,6 +79,7 @@ from shared.strategy_registry import (
     strategy_slug_for_path,
     update_strategy_display_name,  # noqa: F401 - re-exported for viewer/main.py and the API surface
 )
+from viewer import strategy_indicators
 from viewer.comparison import (  # noqa: F401 - re-exported for viewer/main.py and the API surface
     compare_backtests,
     compute_drawdown_pct,
@@ -1922,8 +1923,14 @@ def _closed_trade_missing_reason(
     return "not measured"
 
 
-def _detect_indicators(strategy_file: str) -> list[dict]:
-    """Detect indicators used by a strategy from source code with basic parameter extraction."""
+def _detect_indicators(strategy_file: str, params: dict[str, Any] | None = None) -> list[dict]:
+    """Detect indicators used by a strategy from its source.
+
+    Calls to the shared indicator presets are read with ``ast`` and resolved
+    against ``params`` (the run's own parameters), so the chart shows the
+    strategy's real periods. Only when none are found does it fall back to the
+    name-based guesses below, which use fixed default periods.
+    """
     path = _strategy_path(strategy_file)
     if path is None or not path.exists():
         return []
@@ -1931,6 +1938,10 @@ def _detect_indicators(strategy_file: str) -> list[dict]:
         source = path.read_text(encoding="utf-8")
     except OSError:
         return []
+
+    resolved = strategy_indicators.detect_strategy_indicators(source, params)
+    if resolved:
+        return resolved
 
     import re
 
@@ -2011,6 +2022,8 @@ def _indicator_payload(
         "color": color,
         "lineStyle": line_style,
         "style": {"color": color, "lineStyle": line_style},
+        # Computed by the viewer from the strategy source, not recorded by the run.
+        "auto_detected": True,
     }
 
 
@@ -2032,9 +2045,17 @@ def _compute_indicators(
         kind = (ind.get("kind") or ind.get("name") or "").upper()
         period = int(ind.get("period")) if ind.get("period") else None
         try:
-            series_payloads = _compute_indicator_series(
-                df, kind, period, time_set
-            )
+            if kind == strategy_indicators.STRATEGY_KIND:
+                series_payloads = [
+                    (label, _indicator_to_points(df, series, time_set), pane, color, line_style)
+                    for label, series, pane, color, line_style in strategy_indicators.compute_strategy_indicator(
+                        df, ind
+                    )
+                ]
+            else:
+                series_payloads = _compute_indicator_series(
+                    df, kind, period, time_set
+                )
             for label, data, pane, color, line_style in series_payloads:
                 if data and label not in seen_names:
                     seen_names.add(label)

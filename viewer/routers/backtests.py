@@ -2185,10 +2185,11 @@ def _load_symbol_ohlcv_with_details(
         )
     return df, None
 
-def _detect_indicators_for_result(result: _vh.BacktestResult) -> dict[str, Any]:
-    """Indicator specs detected from the result's first strategy, if any."""
+def _detect_indicators_for_result(result: _vh.BacktestResult) -> list[dict[str, Any]]:
+    """Indicator specs detected from the result's first strategy, resolved with the run's parameters."""
     strategy_identifier = result.meta.strategies[0] if result.meta.strategies else ""
-    return _vh.legacy_viewer._detect_indicators(strategy_identifier)
+    params = result.meta.parameters if isinstance(result.meta.parameters, dict) else {}
+    return _vh.legacy_viewer._detect_indicators(strategy_identifier, params)
 
 def _slice_replay_ohlcv(df: pd.DataFrame, trade_payloads: list[dict[str, Any]]) -> pd.DataFrame:
     if df is None or len(df) == 0:

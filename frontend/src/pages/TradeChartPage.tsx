@@ -12,14 +12,14 @@ import {
 import type {
   BacktestInfo,
   BacktestReplayResponse,
-  IndicatorPoint,
   MissingOHLCVDetail,
   Trade,
 } from "../api/types";
-import { TradingViewChart } from "../components/TradingViewChart";
+import { TradingViewChart, type TradingViewChartIndicator } from "../components/TradingViewChart";
 import { describeError } from "../lib/errorMessage";
 import {
   buildRiskMathNarrative,
+  flattenTradeMeta,
   indicatorIsPanel,
   isMissingOHLCVDetail,
   isTradeRiskMath,
@@ -27,21 +27,23 @@ import {
   sanitizeIndicatorPoints,
   sanitizeOHLCVBars,
 } from "../lib/tradeReplay";
+import { inferPriceDecimals, panelGroupKey, unanchoredFills, type ChartTrade } from "../lib/tradeReplayChart";
 import { isTerminalTaskStatus } from "../lib/taskStatus";
 import {
   Button,
   ButtonLink,
   Card,
   CardBody,
-  CardHeader,
   EmptyState,
   ErrorState,
   PageBody,
   PageHeader,
+  Notice,
   Spinner,
 } from "../ui";
 import { MissingOhlcvPanel } from "../features/trade-viewer/MissingOhlcvPanel";
 import { TradeContextPanel } from "../features/trade-viewer/TradeContextPanel";
+import { TradeList } from "../features/trade-viewer/TradeList";
 import { TradeReplayControls } from "../features/trade-viewer/TradeReplayControls";
 import { TradeSummaryCards } from "../features/trade-viewer/TradeSummaryCards";
 
@@ -67,7 +69,8 @@ export function TradeChartPage() {
 
   const currentNrRef = useRef(currentNr);
   const viewportRef = useRef<HTMLDivElement>(null);
-  const shouldAutoFocusTradeRef = useRef(true);
+  // The trade number the URL asked for when the page opened; later selections never reload the replay.
+  const initialNrRef = useRef(Number.parseInt(nr || "1", 10));
 
   const loadReplay = useCallback(
     async (requestedNr?: number) => {
@@ -112,17 +115,14 @@ export function TradeChartPage() {
   );
 
   useEffect(() => {
-    const parsed = Number.parseInt(nr || "1", 10);
-    shouldAutoFocusTradeRef.current = true;
-    loadReplay(Number.isNaN(parsed) ? undefined : parsed);
-  }, [id, nr, loadReplay]);
+    const requested = initialNrRef.current;
+    loadReplay(Number.isNaN(requested) ? undefined : requested);
+  }, [id, loadReplay]);
 
+  // An in-app link to another trade of the same backtest only moves the selection.
   useEffect(() => {
     const parsed = Number.parseInt(nr || "1", 10);
     if (!Number.isNaN(parsed)) {
-      if (parsed !== currentNrRef.current) {
-        shouldAutoFocusTradeRef.current = true;
-      }
       setCurrentNr(parsed);
     }
   }, [nr]);
@@ -178,96 +178,69 @@ export function TradeChartPage() {
     [replay, currentSymbol, loadMissing],
   );
 
-  const sanitizedIndicators = useMemo(() => {
-    return (replay?.indicators || [])
-      .filter((indicator) => Array.isArray(indicator.data))
-      .map((indicator) => ({
-        ...indicator,
-        data: sanitizeIndicatorPoints(indicator.data, symbolTimeSet),
-      }))
-      .filter((indicator) => indicator.data.length > 0);
-  }, [replay, symbolTimeSet]);
-
-  const chartIndicators = useMemo(
+  const chartIndicators = useMemo<TradingViewChartIndicator[]>(
     () =>
-      sanitizedIndicators.map((indicator) => ({
-        name: indicator.name,
-        data: indicator.data.map((point: IndicatorPoint) => ({
-          time: point.time,
-          value: point.value,
-        })),
-        color: indicator.style?.color || indicator.color,
-        panel: indicatorIsPanel(indicator) ? "separate" : "main",
-      })),
-    [sanitizedIndicators],
+      (replay?.indicators || [])
+        .filter((indicator) => Array.isArray(indicator.data))
+        .map((indicator) => ({
+          name: indicator.name,
+          color: indicator.style?.color || indicator.color || "#79c0ff",
+          pane: indicatorIsPanel(indicator) ? ("panel" as const) : ("overlay" as const),
+          autoDetected: indicator.auto_detected === true,
+          lineStyle: indicator.style?.lineStyle ?? indicator.lineStyle,
+          data: sanitizeIndicatorPoints(indicator.data, symbolTimeSet),
+        }))
+        .filter((indicator) => indicator.data.length > 0),
+    [replay, symbolTimeSet],
   );
 
-  const hasSeparateIndicators = useMemo(
-    () => chartIndicators.some((indicator) => indicator.panel === "separate"),
+  const panelCount = useMemo(
+    () => new Set(chartIndicators.filter((indicator) => indicator.pane === "panel").map((i) => panelGroupKey(i.name))).size,
     [chartIndicators],
   );
 
-  const chartVolumeData = useMemo(
-    () =>
-      symbolOHLCV.map((bar) => ({
-        time: bar.time,
-        value: bar.volume || 0,
-        color:
-          bar.close >= bar.open
-            ? "rgba(63,185,80,0.22)"
-            : "rgba(248,81,73,0.22)",
-      })),
-    [symbolOHLCV],
-  );
-
-  const chartTrades = useMemo(
+  const chartTrades = useMemo<ChartTrade[]>(
     () =>
       symbolTrades.map((trade) => ({
-        id: trade.nr,
         nr: trade.nr,
         symbol: trade.symbol,
         direction: trade.direction,
         entry_time: trade.entry_time,
         entry_price: trade.entry_price,
-        quantity: trade.quantity,
-        position_size: trade.position_size,
-        exit_reason: trade.exit_reason,
         exit_time: trade.exit_time,
         exit_price: trade.exit_price,
+        exit_reason: trade.exit_reason,
+        pnl: trade.pnl,
+        r_multiple: trade.r_multiple,
         exits: (trade.exits || []).map((exit) => ({
           time: exit.time,
           price: exit.price,
           pnl: exit.pnl,
           reason: exit.reason,
         })),
-        pnl: trade.pnl,
+        meta: trade.meta ?? null,
       })),
     [symbolTrades],
   );
 
-  const chartFocusTime = useMemo(() => {
-    if (!currentTrade || !shouldAutoFocusTradeRef.current) {
-      return null;
-    }
-    return currentTrade.entry_time;
-  }, [currentTrade]);
+  // Prices are quoted with the decimals the run's entry fills actually use (5 for EURUSD, 3 for gold).
+  const priceDecimals = useMemo(() => {
+    // Entries carry the quoted precision; exits add slippage digits that are not instrument ticks.
+    const entries = symbolTrades.map((trade) => trade.entry_price);
+    return inferPriceDecimals(entries.length > 0 ? entries : symbolOHLCV.slice(0, 400).map((bar) => bar.close));
+  }, [symbolOHLCV, symbolTrades]);
 
-  useEffect(() => {
-    if (!currentTrade || !shouldAutoFocusTradeRef.current) {
-      return;
-    }
-    const frame = window.requestAnimationFrame(() => {
-      shouldAutoFocusTradeRef.current = false;
-    });
-    return () => window.cancelAnimationFrame(frame);
-  }, [currentTrade]);
+  const detachedFills = useMemo(
+    () => unanchoredFills(chartTrades, symbolOHLCV.map((bar) => bar.time)),
+    [chartTrades, symbolOHLCV],
+  );
 
   const chartHeight = useMemo(() => {
     if (isFullscreen) {
       return Math.max(560, Math.floor(window.innerHeight * 0.74));
     }
-    return hasSeparateIndicators ? 640 : 540;
-  }, [isFullscreen, hasSeparateIndicators]);
+    return 520 + panelCount * 130;
+  }, [isFullscreen, panelCount]);
 
   const riskMath = useMemo(() => {
     const candidate = currentTrade?.meta?.risk_math;
@@ -295,16 +268,12 @@ export function TradeChartPage() {
     if (!meta || typeof meta !== "object") {
       return [];
     }
-    return Object.entries(meta as Record<string, unknown>)
-      .filter(([key]) => key !== "risk_math")
-      .filter(([, value]) => value !== undefined && value !== null)
-      .sort(([left], [right]) => left.localeCompare(right));
+    return flattenTradeMeta(meta as Record<string, unknown>, ["risk_math"]);
   }, [currentTrade]);
 
   const goToTradeNumber = useCallback(
     (tradeNr: number) => {
       if (!id) return;
-      shouldAutoFocusTradeRef.current = true;
       setCurrentNr(tradeNr);
       window.history.replaceState(
         window.history.state,
@@ -468,17 +437,18 @@ export function TradeChartPage() {
   if (symbolOHLCV.length > 0) {
     chartBody = (
       <TradingViewChart
-        ohlcData={symbolOHLCV}
-        volumeData={chartVolumeData}
+        candles={symbolOHLCV}
         trades={chartTrades}
         indicators={chartIndicators}
+        activeNr={currentTrade?.nr ?? null}
+        symbol={displaySymbol}
+        timeframe={displayTimeframe}
+        priceDecimals={priceDecimals}
         height={chartHeight}
         dataTestId="trade-chart-canvas"
-        activeTradeId={currentTrade?.nr ?? null}
-        focusTradeTime={chartFocusTime}
-        showToolbar
         isFullscreen={isFullscreen}
         onToggleFullscreen={toggleFullscreen}
+        onSelectTrade={goToTradeNumber}
       />
     );
   } else if (missingData) {
@@ -557,37 +527,53 @@ export function TradeChartPage() {
       {header}
       <PageBody>
         {currentTrade ? (
-          <div className={hasContext ? "grid grid-cols-1 gap-3 xl:grid-cols-3" : "grid grid-cols-1 gap-3"}>
-            <Card className={hasContext ? "xl:col-span-2" : undefined}>
-              <CardHeader title="Trade" />
-              <CardBody>
-                <TradeSummaryCards trade={currentTrade} />
-              </CardBody>
-            </Card>
-            {hasContext ? (
-              <TradeContextPanel
-                riskMath={riskMath}
-                riskMathNarrative={riskMathNarrative}
-                riskMathEntries={riskMathEntries}
-                contextEntries={tradeContextEntries}
-              />
-            ) : null}
-          </div>
+          <Card>
+            <CardBody>
+              <TradeSummaryCards trade={currentTrade} decimals={priceDecimals} />
+            </CardBody>
+          </Card>
         ) : null}
-
-        <Card>
-          <CardBody className="p-2">{chartBody}</CardBody>
-        </Card>
 
         {tradeNumbers.length ? (
           <TradeReplayControls
-            position={`${tradePosition + 1} / ${tradeNumbers.length}`}
+            position={`Trade ${tradePosition + 1} / ${tradeNumbers.length}`}
             canPrevious={tradePosition > 0}
             canNext={tradePosition >= 0 && tradePosition < tradeNumbers.length - 1}
             isPlaying={isPlaying}
             onPrevious={() => goToPreviousTrade()}
             onNext={() => goToNextTrade()}
             onTogglePlay={() => setIsPlaying((value) => !value)}
+          />
+        ) : null}
+
+        {detachedFills > 0 ? (
+          <Notice tone="warning">
+            {detachedFills} fill{detachedFills === 1 ? "" : "s"} of this symbol fall between candles of the loaded
+            series (a data gap); they are drawn on the nearest earlier candle.
+          </Notice>
+        ) : null}
+
+        <div className="grid grid-cols-1 gap-3 xl:grid-cols-[minmax(0,1fr)_21rem]">
+          <Card>
+            <CardBody className="p-2">{chartBody}</CardBody>
+          </Card>
+          {symbolTrades.length > 0 ? (
+            <TradeList
+              trades={symbolTrades}
+              activeNr={currentNr}
+              decimals={priceDecimals}
+              onSelect={goToTradeNumber}
+              maxHeight={chartHeight + 44}
+            />
+          ) : null}
+        </div>
+
+        {currentTrade && hasContext ? (
+          <TradeContextPanel
+            riskMath={riskMath}
+            riskMathNarrative={riskMathNarrative}
+            riskMathEntries={riskMathEntries}
+            contextEntries={tradeContextEntries}
           />
         ) : null}
       </PageBody>

@@ -241,3 +241,30 @@ export function resolveRequestedTradeNr(
     : (tradeNumbers[0] ?? 1);
   return { nr: resolvedNr, changed: resolvedNr !== requested };
 }
+
+/**
+ * Trade metadata as flat `parent.child` rows, sorted by key. Nested objects are
+ * expanded so the context list shows readable values instead of JSON blobs;
+ * `skipKeys` drops top-level keys shown elsewhere.
+ */
+export function flattenTradeMeta(
+  meta: Record<string, unknown>,
+  skipKeys: readonly string[] = [],
+): Array<[string, unknown]> {
+  const rows: Array<[string, unknown]> = [];
+  const walk = (value: unknown, path: string) => {
+    if (value === undefined || value === null) return;
+    if (typeof value === "object" && !Array.isArray(value)) {
+      for (const [key, inner] of Object.entries(value as Record<string, unknown>)) {
+        walk(inner, `${path}.${key}`);
+      }
+      return;
+    }
+    rows.push([path, value]);
+  };
+  for (const [key, value] of Object.entries(meta)) {
+    if (skipKeys.includes(key)) continue;
+    walk(value, key);
+  }
+  return rows.sort(([left], [right]) => left.localeCompare(right));
+}

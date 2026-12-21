@@ -23,7 +23,7 @@ export function TradeReplayControls({
   onTogglePlay,
 }: Readonly<TradeReplayControlsProps>) {
   return (
-    <div className="flex flex-wrap items-center justify-center gap-2 rounded-md border border-border bg-card px-3 py-2">
+    <div className="flex flex-wrap items-center justify-center gap-2 rounded-md border border-border bg-card px-3 py-1.5">
       <Button variant="outline" onClick={onPrevious} disabled={!canPrevious} icon={<SkipBack className="h-3.5 w-3.5" />}>
         Previous
       </Button>

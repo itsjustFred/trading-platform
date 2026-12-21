@@ -193,6 +193,7 @@ export interface Trade {
   duration: string;
   bars_held?: number;
   holding_bars?: number;
+  r_multiple?: number | null;
   exits?: TradeExitView[];
   meta?: TradeMeta;
 }
@@ -275,6 +276,8 @@ export interface IndicatorSeriesView {
   color?: string;
   lineStyle?: number;
   pane?: string;
+  /** True when the viewer derived the series from the strategy source, not recorded by the run. */
+  auto_detected?: boolean;
 }
 
 export interface BacktestInfo {
