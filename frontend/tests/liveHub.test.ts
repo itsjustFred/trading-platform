@@ -10,6 +10,7 @@ import {
   parseDeploymentFilters,
   serializeDeploymentFilters,
 } from "../src/lib/liveHub.ts";
+import { formatLivePrice } from "../src/features/live/liveFormat.ts";
 import { buildLiveHubFallbackStats, withoutUnpricedPnl } from "../src/lib/liveHubStats.ts";
 
 const ACCOUNTS: LiveAccount[] = [
@@ -134,4 +135,11 @@ test("an unpriced P&L is unknown with its reason, the other figures stay", () =>
   assert.equal(gated.missingReasons?.total_pnl, "no contract size");
   assert.equal(gated.tradesCount, 3);
   assert.equal(withoutUnpricedPnl(stats, null).totalPnl, -170_303);
+});
+
+test("a forex fill price keeps its pips", () => {
+  // Recent fills printed 1.07025 as "1.07".
+  assert.equal(formatLivePrice(1.07025), "1.07025");
+  assert.equal(formatLivePrice(140.7), "140.70");
+  assert.equal(formatLivePrice(null), "—");
 });

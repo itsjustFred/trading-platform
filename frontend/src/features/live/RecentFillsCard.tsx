@@ -1,5 +1,6 @@
 import type { LiveTradeSlippage } from "../../api/types";
 import { Card, CardHeader, EmptyState, Spinner, Table, Td, Th, THead, Tr } from "../../ui";
+import { formatLivePrice } from "./liveFormat";
 
 const MAX_ROWS = 10;
 
@@ -38,7 +39,7 @@ export function RecentFillsCard({
                 <Td className="font-medium">{fill.symbol}</Td>
                 <Td className="uppercase text-muted-foreground">{fill.action}</Td>
                 <Td align="right" mono>
-                  {fill.actual_price == null ? "—" : fill.actual_price.toLocaleString("en-US")}
+                  {formatLivePrice(fill.actual_price)}
                 </Td>
                 <Td align="right" mono>
                   {fill.slippage_bps == null ? "—" : `${fill.slippage_bps.toFixed(1)} bps`}

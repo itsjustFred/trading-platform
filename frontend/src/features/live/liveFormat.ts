@@ -3,7 +3,7 @@
  * shared em dash, never as 0, so a missing price or size is not mistaken for a
  * measured zero.
  */
-import { UNAVAILABLE_STAT_TEXT } from "../../lib/statFormat";
+import { UNAVAILABLE_STAT_TEXT } from "../../lib/statFormat.ts";
 
 export function formatLivePrice(value: number | null | undefined): string {
   if (value == null || !Number.isFinite(value)) return UNAVAILABLE_STAT_TEXT;
