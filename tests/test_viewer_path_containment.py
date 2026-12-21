@@ -1286,6 +1286,52 @@ def test_viewer_ohlcv_loader_maps_mixed_case_columns_to_canonical_names(monkeypa
     core._OHLCV_DF_CACHE.clear()
 
 
+def test_viewer_ohlcv_loader_reads_bid_ask_only_dukascopy_schema(
+    monkeypatch, tmp_path
+):
+    """Dukascopy parquets store bid_/ask_ columns only; the viewer must map
+    them with the same shared bid-side convention the backtest engine uses
+    (``shared.ohlcv_store.normalize_ohlcv_frame``), not reject the file."""
+    from viewer import core
+
+    monkeypatch.setattr(core, "DATA_DIR", tmp_path)
+    monkeypatch.setattr(viewer.http_helpers, "DATA_DIR", core.DATA_DIR)
+    core._OHLCV_DF_CACHE.clear()
+    _write_store_ohlcv(
+        tmp_path,
+        "dukascopy",
+        "XAUUSD",
+        "1d",
+        asset_class="metals",
+        frame=pd.DataFrame(
+            {
+                "timestamp": pd.date_range("2024-01-01", periods=2, freq="D", tz="UTC"),
+                "bid_open": [1.0, 1.1],
+                "bid_high": [1.2, 1.3],
+                "bid_low": [0.9, 1.0],
+                "bid_close": [1.1, 1.2],
+                "bid_volume": [2.0, 3.0],
+                "ask_open": [2.0, 2.1],
+                "ask_high": [2.2, 2.3],
+                "ask_low": [1.9, 2.0],
+                "ask_close": [2.1, 2.2],
+                "ask_volume": [20.0, 30.0],
+            }
+        ),
+    )
+
+    loaded = core._load_ohlcv_df("XAUUSD", "1d")
+
+    assert loaded is not None
+    assert list(loaded.columns) == core._OHLCV_COLUMNS
+    assert loaded["open"].tolist() == [1.0, 1.1]
+    assert loaded["high"].tolist() == [1.2, 1.3]
+    assert loaded["low"].tolist() == [0.9, 1.0]
+    assert loaded["close"].tolist() == [1.1, 1.2]
+    assert loaded["volume"].tolist() == [2.0, 3.0]
+    core._OHLCV_DF_CACHE.clear()
+
+
 def test_viewer_ohlcv_loader_rejects_mixed_case_schema_missing_canonical_column(
     monkeypatch, tmp_path
 ):

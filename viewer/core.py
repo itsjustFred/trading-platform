@@ -701,10 +701,21 @@ def _read_parquet_frame_bounded(path: Path, max_rows: int) -> pd.DataFrame | Non
         canonical_names: dict[str, str] = {}
         for schema_name in schema_names:
             canonical_names.setdefault(schema_name.lower(), schema_name)
-        missing = [column for column in _OHLCV_COLUMNS if column not in canonical_names]
+        read_columns: list[str] = []
+        missing: list[str] = []
+        for column in _OHLCV_COLUMNS:
+            canonical = canonical_names.get(column)
+            bid = canonical_names.get(f"bid_{column}")
+            if canonical is None and bid is None:
+                missing.append(column)
+                continue
+            if canonical is not None:
+                read_columns.append(canonical)
+            if bid is not None:
+                read_columns.append(bid)
         if missing:
             raise ValueError(f"OHLCV parquet is missing canonical columns: {missing}")
-        columns = [canonical_names[column] for column in _OHLCV_COLUMNS]
+        columns = read_columns
         batches = iter(
             parquet_file.iter_batches(
                 columns=columns,
@@ -827,7 +838,12 @@ def _load_ohlcv_df(symbol: str, timeframe: str) -> pd.DataFrame | None:
             return None
         materialized_rows += len(frame)
         frame.columns = [str(column).lower() for column in frame.columns]
-        if "timestamp" in frame.columns:
+        if not frame.empty:
+            # Dukascopy parquets store bid_/ask_ columns only; map them to
+            # canonical OHLCV with the same shared bid-side convention the
+            # backtest engine uses (``ohlcv_store.normalize_ohlcv_frame``).
+            frame = ohlcv_store.normalize_ohlcv_frame(frame)
+            frame = frame.loc[:, list(_OHLCV_COLUMNS)]
             frame["timestamp"] = pd.to_datetime(frame["timestamp"], utc=True, errors="coerce")
             frame = frame.dropna(subset=["timestamp"])
         if not frame.empty:
