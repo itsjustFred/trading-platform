@@ -986,6 +986,25 @@ class TestFreeMarginLeverageCap:
         )
         assert qty == pytest.approx(348_000.0)
 
+    def test_percent_risk_size_stays_on_the_grid_when_the_exposure_cap_binds(
+        self, tmp_path: Path
+    ):
+        """#746: the exposure cap is a raw equity/price ratio (100k * 0.5 /
+        33 = 1515.15 units); the capped order must still be a grid size."""
+        engine = self._engine(
+            tmp_path,
+            risk_per_trade_pct=0.01,
+            max_leverage=100.0,
+            max_position_exposure_pct=0.5,
+            parameters={"lot_step": 100.0},
+        )
+        qty = engine._calculate_position_size(
+            entry_price=33.0,
+            stop_loss_price=32.9,
+            direction="LONG",
+        )
+        assert qty == pytest.approx(1500.0)
+
     def test_percent_risk_size_without_lot_step_is_untouched(
         self, tmp_path: Path
     ):
