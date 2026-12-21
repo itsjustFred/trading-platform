@@ -12,6 +12,7 @@ import { useToast } from "../../components/toastContext";
 import {
   EMPTY_DEPLOYMENT_SETTINGS_FORM,
   describeDeploymentSubmitError,
+  willTradeAutomatically,
 } from "../../lib/deploymentSettings";
 import { liveAccountOptionLabel } from "../../lib/liveAccount";
 import {
@@ -74,6 +75,8 @@ export function NewDeploymentForm({ initialAccountId = "" }: { initialAccountId?
   const processors = processorsQuery.data ?? [];
   const selectedAccount = accounts.find((account) => account.id === form.accountId);
   const realMoney = selectedAccount ? !selectedAccount.is_demo : false;
+
+  const autoTrading = willTradeAutomatically(form.risk);
 
   const update = (patch: Partial<NewDeploymentForm>) => setForm((current) => ({ ...current, ...patch }));
 
@@ -253,7 +256,9 @@ export function NewDeploymentForm({ initialAccountId = "" }: { initialAccountId?
         )}
         <div className="flex flex-wrap items-center justify-between gap-3">
           <p className="text-xs text-muted-foreground">
-            The deployment is created ACTIVE and can trade on the next signal. The backend checks the account and settings first.
+            {autoTrading
+              ? "The deployment is created ACTIVE and can trade on the next signal. The backend checks the account and settings first."
+              : "Automatic trading is off: the deployment is created ACTIVE but will not trade until it is enabled."}
           </p>
           <div className="flex items-center gap-2">
             <ButtonLink to="/live" variant="ghost">
@@ -273,7 +278,7 @@ export function NewDeploymentForm({ initialAccountId = "" }: { initialAccountId?
           if (pendingRealMoney) void submitRequest(pendingRealMoney);
         }}
         title="Deploy on a real-money account?"
-        message={`${selectedAccount?.name ?? "This account"} trades real money. The deployment starts ACTIVE and can open positions on the next signal.`}
+        message={`${selectedAccount?.name ?? "This account"} trades real money. ${autoTrading ? "The deployment starts ACTIVE and can open positions on the next signal." : "The deployment starts ACTIVE, but automatic trading is off."}`}
         confirmLabel="Deploy with real money"
         busy={submitting}
         busyLabel="Deploying…"

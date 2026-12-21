@@ -29,6 +29,29 @@ export function RiskSettingsSection({
   return (
     <div className="grid gap-3">
       <FormSection
+        title="Automatic trading"
+        description="Lets the backend run the strategy and send its orders. Without it the deployment is stored as ACTIVE but never trades."
+      >
+        <div className="grid gap-3 sm:grid-cols-2">
+          <BoolField
+            label="Automatic trading"
+            help="Default: disabled. Enable it to let this deployment trade."
+            value={form.autoTradingEnabled}
+            error={errors?.autoTradingEnabled}
+            onChange={set("autoTradingEnabled")}
+          />
+          <NumberField
+            label="Max open entries per symbol"
+            help="Entries this deployment may hold at once on one symbol (1 to 5)."
+            placeholder={DEPLOYMENT_SETTINGS_DEFAULTS.maxOpenPerSymbol}
+            value={form.maxOpenPerSymbol}
+            error={errors?.maxOpenPerSymbol}
+            onChange={set("maxOpenPerSymbol")}
+          />
+        </div>
+      </FormSection>
+
+      <FormSection
         title="Position sizing"
         description="Per-trade risk and exposure. Leave a field empty to use the backend default."
       >
@@ -256,7 +279,7 @@ export function RiskSettingsSection({
         <div className="mt-3 grid gap-2">
           <Field
             label="Other settings keys"
-            help="Any settings key without a field above, e.g. pre_submit_symbol_caps, strategy_parameters or internal_runner_enabled. A key that also has a field above is ignored here: the field wins."
+            help="Any settings key without a field above, e.g. pre_submit_symbol_caps. A key that also has a field above is ignored here: the field wins."
             error={errors?.advancedJson}
           >
             {(id) => (
@@ -264,7 +287,7 @@ export function RiskSettingsSection({
                 id={id}
                 rows={6}
                 spellCheck={false}
-                placeholder='{"strategy_parameters": {}}'
+                placeholder='{"pre_submit_symbol_caps": {"EURUSD": {"pre_submit_max_qty": 1000}}}'
                 value={form.advancedJson}
                 onChange={(event) => set("advancedJson")(event.target.value)}
               />

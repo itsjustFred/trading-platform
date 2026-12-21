@@ -17,6 +17,8 @@
  */
 
 export type DeploymentSettingsForm = {
+  autoTradingEnabled: string;
+  maxOpenPerSymbol: string;
   maxRiskPerTradePct: string;
   maxTotalExposurePct: string;
   maxPositions: string;
@@ -52,6 +54,8 @@ export type DeploymentSettingsBuildResult =
   | { ok: false; errors: DeploymentSettingsErrors };
 
 export const EMPTY_DEPLOYMENT_SETTINGS_FORM: DeploymentSettingsForm = {
+  autoTradingEnabled: "",
+  maxOpenPerSymbol: "",
   maxRiskPerTradePct: "",
   maxTotalExposurePct: "",
   maxPositions: "",
@@ -84,6 +88,7 @@ export const EMPTY_DEPLOYMENT_SETTINGS_FORM: DeploymentSettingsForm = {
  * placeholder and the bound can never drift apart silently.
  */
 export const DEPLOYMENT_SETTINGS_DEFAULTS = {
+  maxOpenPerSymbol: "1",
   maxRiskPerTradePct: "1",
   maxTotalExposurePct: "5",
   maxPositions: "5",
@@ -118,6 +123,13 @@ type NumericFieldSpec = {
 };
 
 const NUMERIC_FIELDS: readonly NumericFieldSpec[] = [
+  {
+    formKey: "maxOpenPerSymbol",
+    settingKey: "internal_max_open_per_symbol",
+    min: 1,
+    max: 5,
+    integer: true,
+  },
   {
     formKey: "maxRiskPerTradePct",
     settingKey: "max_risk_per_trade",
@@ -248,6 +260,7 @@ const BOOLEAN_FIELDS: ReadonlyArray<{
   formKey: keyof DeploymentSettingsForm;
   settingKey: string;
 }> = [
+  { formKey: "autoTradingEnabled", settingKey: "internal_runner_enabled" },
   { formKey: "allowFallbackStop", settingKey: "allow_fallback_stop" },
   { formKey: "rejectMissingStop", settingKey: "reject_missing_stop" },
   { formKey: "allowShort", settingKey: "allow_short" },
@@ -400,6 +413,24 @@ export function buildDeploymentSettings(
     return { ok: false, errors };
   }
   return { ok: true, settings };
+}
+
+const TRUTHY_SETTINGS = new Set(["1", "true", "yes", "on"]);
+
+/**
+ * Whether the backend's strategy runner will trade this deployment. Without
+ * the explicit opt-in an ACTIVE deployment stays inert; the accepted spellings
+ * follow `live_runner/internal_strategy_runner.py::_internal_runner_opted_in`.
+ */
+export function willTradeAutomatically(form: DeploymentSettingsForm): boolean {
+  if (form.autoTradingEnabled.trim()) {
+    return form.autoTradingEnabled.trim() === "true";
+  }
+  const value = parseAdvancedJson(form.advancedJson).settings.internal_runner_enabled;
+  if (typeof value !== "string" && typeof value !== "boolean" && typeof value !== "number") {
+    return false;
+  }
+  return TRUTHY_SETTINGS.has(String(value).trim().toLowerCase());
 }
 
 /** Comma-separated symbol input -> deduplicated uppercase symbol list. */

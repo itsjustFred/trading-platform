@@ -23,12 +23,16 @@ const CATEGORY_LABELS: Record<string, string> = {
   other: "📁 Other",
 };
 
+const SYMBOL_INPUT_CLASS =
+  "h-8 w-full rounded-md border border-border bg-input/60 px-2.5 text-sm text-foreground " +
+  "placeholder:text-muted-foreground/70 focus:border-primary focus:outline-none";
+
 export function SymbolInput({
   value,
   onChange,
   placeholder,
   style,
-  className,
+  className = SYMBOL_INPUT_CLASS,
   id,
 }: Readonly<SymbolInputProps>) {
   const [query, setQuery] = useState("");

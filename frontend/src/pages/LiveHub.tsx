@@ -1,4 +1,4 @@
-import { useCallback, useEffect, useMemo, useState, type MouseEvent } from "react";
+import { useCallback, useEffect, useMemo, useRef, useState, type MouseEvent } from "react";
 import { useQueryClient } from "@tanstack/react-query";
 import { Link, useNavigate, useSearchParams } from "react-router-dom";
 import { Plus } from "lucide-react";
@@ -30,6 +30,7 @@ import type {
 } from "../api/types";
 import { useToast } from "../components/toastContext";
 import { describeError } from "../lib/errorMessage";
+import { createLiveHubRefresher } from "../lib/liveHubRefresh";
 import { accountReportsOpenPositions, liveAccountLabel } from "../lib/liveAccount";
 import {
   capitalAllocationLabel,
@@ -115,16 +116,34 @@ export function LiveHubPage() {
     [setSearchParams],
   );
 
+  const [refreshHub] = useState(() =>
+    createLiveHubRefresher<LiveAccount, LiveDeploymentConfig, LiveHubAccountStats>({
+      loadHub: async () => {
+        const [accountPayload, deploymentsPayload] = await Promise.all([
+          getLiveAccounts(),
+          getLiveDeployments(),
+        ]);
+        return { accounts: accountPayload, deployments: deploymentsPayload };
+      },
+      loadStats: loadAccountStats,
+      onHub: (hub) => {
+        setAccounts(hub.accounts);
+        setCards(hub.deployments);
+        setError("");
+      },
+      onStats: (accountId, stats) =>
+        setStatsByAccount((current) => ({ ...current, [accountId]: stats })),
+    }),
+  );
+  const dashboardReadRef = useRef(false);
+
   const refreshDeployments = useCallback(
     async (silent = true) => {
       if (!silent) {
         setLoading(true);
       }
-      try {
-        const [accountPayload, deploymentsPayload] = await Promise.all([
-          getLiveAccounts(),
-          getLiveDeployments(),
-        ]);
+      if (!dashboardReadRef.current) {
+        dashboardReadRef.current = true;
         void getLiveDashboard()
           .then((payload) => {
             setDashboard(payload);
@@ -133,65 +152,22 @@ export function LiveHubPage() {
           .catch(() => {
             setDashboard(null);
             setDashboardFailed(true);
+          })
+          .finally(() => {
+            dashboardReadRef.current = false;
           });
-        const statsEntries = await Promise.all(
-          accountPayload.map(async (account) => {
-            const [statsResult, balancesResult, positionsResult] = await Promise.allSettled([
-              getLiveStats(account.id),
-              // The card draws a 300 px sparkline; the full history can be
-              // 100k+ rows per account.
-              getLiveBalances(account.id, { maxPoints: LIVE_HUB_SPARKLINE_POINTS }),
-              accountReportsOpenPositions(account)
-                ? getLivePositions(account.id)
-                : Promise.reject(new Error("positions are read from Alpaca only")),
-            ]);
-            const balanceSeries =
-              balancesResult.status === "fulfilled" ? balancesResult.value.series : [];
-            const openPositions =
-              positionsResult.status === "fulfilled"
-                ? positionsResult.value.positions.length
-                : null;
-
-            if (statsResult.status === "fulfilled") {
-              return [
-                account.id,
-                normalizeLiveHubStats(statsResult.value, balanceSeries, openPositions),
-              ] as const;
-            }
-
-            try {
-              const tradesPayload = await getLiveTrades(account.id);
-              return [
-                account.id,
-                buildLiveHubFallbackStats(balanceSeries, tradesPayload.trades, openPositions),
-              ] as const;
-            } catch {
-              return [
-                account.id,
-                buildLiveHubFallbackStats(balanceSeries, [], openPositions),
-              ] as const;
-            }
-          }),
-        );
-        const nextStatsByAccount: Record<string, LiveHubAccountStats> = {};
-        for (const [accountId, stats] of statsEntries) {
-          nextStatsByAccount[accountId] = stats;
-        }
-        setAccounts(accountPayload);
-        setCards(deploymentsPayload);
-        setStatsByAccount(nextStatsByAccount);
-        setError("");
+      }
+      try {
+        await refreshHub();
       } catch (error_: unknown) {
-        const message =
-          describeError(error_, "Failed to load live deployments");
-        setError(message);
+        setError(describeError(error_, "Failed to load live deployments"));
       } finally {
         if (!silent) {
           setLoading(false);
         }
       }
     },
-    [],
+    [refreshHub],
   );
 
   useEffect(() => {
@@ -422,7 +398,7 @@ export function LiveHubPage() {
                 label="Total equity"
                 value={dashboard?.capital.total_equity}
                 format="currency"
-                subtitle={dashboard ? undefined : "dashboard unavailable"}
+                subtitle={dashboardSubtitle(dashboard, dashboardFailed)}
               />
               <StatCard
                 label="Active strategies"
@@ -524,6 +500,34 @@ export function LiveHubPage() {
   );
 }
 
+function dashboardSubtitle(
+  dashboard: LiveDashboardResponse | null,
+  failed: boolean,
+): string | undefined {
+  if (dashboard) return undefined;
+  return failed ? "dashboard unavailable" : "loading…";
+}
+
+/** One account card's figures; falls back to the trade list without a stats answer. */
+async function loadAccountStats(account: LiveAccount): Promise<LiveHubAccountStats> {
+  const [statsResult, balancesResult, positionsResult] = await Promise.allSettled([
+    getLiveStats(account.id),
+    // The card draws a 300 px sparkline; the full history can be 100k+ rows.
+    getLiveBalances(account.id, { maxPoints: LIVE_HUB_SPARKLINE_POINTS }),
+    accountReportsOpenPositions(account) ? getLivePositions(account.id) : Promise.resolve(null),
+  ]);
+  const balanceSeries = balancesResult.status === "fulfilled" ? balancesResult.value.series : [];
+  const openPositions =
+    positionsResult.status === "fulfilled" ? (positionsResult.value?.positions.length ?? null) : null;
+  if (statsResult.status === "fulfilled") {
+    return normalizeLiveHubStats(statsResult.value, balanceSeries, openPositions);
+  }
+  const trades = await getLiveTrades(account.id)
+    .then((payload) => payload.trades)
+    .catch(() => []);
+  return buildLiveHubFallbackStats(balanceSeries, trades, openPositions);
+}
+
 function AccountCard({
   account,
   stats,
@@ -545,6 +549,8 @@ function AccountCard({
   const sparklinePoints = stats?.sparkline ?? [];
   const openPositions = stats?.openPositions ?? null;
   const hasNoTradeData = tradesCount === 0 && sparklinePoints.length === 0;
+  // Not read yet is a different fact from read and incomplete.
+  const unknownLabel = stats ? "incomplete" : "—";
   const loginId = account.broker_login || account.login || null;
   const ctidId = account.ctid || null;
   const name = account.broker === "ctrader"
@@ -601,7 +607,7 @@ function AccountCard({
         )}
       </div>
 
-      <div className="grid grid-cols-4 gap-2">
+      <div className="grid grid-cols-3 gap-2">
         <MiniStat
           label="Equity"
           value={stats && Number.isFinite(stats.currentEquity) ? formatUsd(stats.currentEquity) : "—"}
@@ -612,12 +618,12 @@ function AccountCard({
         />
         <MiniStat
           label="Trades"
-          value={Number.isFinite(tradesCount) ? String(tradesCount) : "incomplete"}
+          value={Number.isFinite(tradesCount) ? String(tradesCount) : unknownLabel}
           title={missingReasonFor(stats?.missingReasons, "total_trades") ?? undefined}
         />
         <MiniStat
           label="Win rate"
-          value={Number.isFinite(winRate) ? formatPercent(winRate) : "incomplete"}
+          value={Number.isFinite(winRate) ? formatPercent(winRate) : unknownLabel}
           title={missingReasonFor(stats?.missingReasons, "win_rate") ?? undefined}
         />
         <MiniStat
@@ -629,7 +635,7 @@ function AccountCard({
                 : "text-destructive"
               : undefined
           }
-          value={Number.isFinite(totalPnl) ? formatSignedUsd(totalPnl) : "incomplete"}
+          value={Number.isFinite(totalPnl) ? formatSignedUsd(totalPnl) : unknownLabel}
           title={missingReasonFor(stats?.missingReasons, "total_pnl") ?? undefined}
         />
       </div>

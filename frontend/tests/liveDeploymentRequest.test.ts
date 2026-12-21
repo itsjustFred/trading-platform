@@ -3,12 +3,13 @@ import test from "node:test";
 
 import {
   buildCreateDeploymentRequest,
+  liveStrategyName,
   type NewDeploymentForm,
 } from "../src/lib/liveDeploymentRequest.ts";
 import { EMPTY_DEPLOYMENT_SETTINGS_FORM } from "../src/lib/deploymentSettings.ts";
 
 const FILLED: NewDeploymentForm = {
-  strategyFile: "donchian.py",
+  strategyFile: "donchian/donchian.py",
   accountId: "acc-1",
   symbols: " eurusd, GBPUSD ,eurusd",
   timeframe: "1h",
@@ -21,7 +22,7 @@ test("a filled form becomes the create body with normalised symbols", () => {
   assert.equal(result.ok, true);
   if (!result.ok) return;
   assert.deepEqual(result.request, {
-    strategy_name: "donchian.py",
+    strategy_name: "donchian",
     account_id: "acc-1",
     symbols: ["EURUSD", "GBPUSD"],
     timeframe: "1h",
@@ -76,4 +77,22 @@ test("an invalid risk value blocks the request and is keyed by the risk field", 
   if (result.ok) return;
   assert.ok(result.errors.risk?.maxPositions);
   assert.equal(result.errors.strategy, undefined);
+});
+
+test("the deployment names the strategy the way the daemon resolves it", () => {
+  // live_runner/promotion.py::strategy_target refuses a path: a deployment
+  // stored as "ref_bracket_long/ref_bracket_long.py" is ACTIVE but never trades.
+  assert.equal(liveStrategyName("ref_bracket_long/ref_bracket_long.py"), "ref_bracket_long");
+  assert.equal(liveStrategyName(" donchian/donchian.py "), "donchian");
+  assert.equal(liveStrategyName("donchian.py"), null);
+  assert.equal(liveStrategyName("donchian/other.py"), null);
+  assert.equal(liveStrategyName("a/b/b.py"), null);
+  assert.equal(liveStrategyName(""), null);
+});
+
+test("a strategy the daemon cannot resolve is refused before it is sent", () => {
+  const result = buildCreateDeploymentRequest({ ...FILLED, strategyFile: "donchian/other.py" });
+
+  assert.equal(result.ok, false);
+  if (!result.ok) assert.match(result.errors.strategy ?? "", /cannot run live/);
 });

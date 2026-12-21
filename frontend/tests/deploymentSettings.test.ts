@@ -9,6 +9,7 @@ import {
   describeDeploymentSubmitError,
   parseSymbolList,
   percentToFraction,
+  willTradeAutomatically,
 } from "../src/lib/deploymentSettings.ts";
 
 test("empty form builds an empty settings object", () => {
@@ -314,4 +315,44 @@ test("advanced JSON keys that the structured fields own are reported as overlaps
   );
   assert.deepEqual(advancedJsonOverlaps("{not json"), []);
   assert.deepEqual(advancedJsonOverlaps(""), []);
+});
+
+test("automatic trading and the per-symbol cap are sent under the internal runner's keys", () => {
+  const result = buildDeploymentSettings({
+    ...EMPTY_DEPLOYMENT_SETTINGS_FORM,
+    autoTradingEnabled: "true",
+    maxOpenPerSymbol: "2",
+  });
+
+  assert.deepEqual(result, {
+    ok: true,
+    settings: { internal_runner_enabled: true, internal_max_open_per_symbol: 2 },
+  });
+});
+
+test("the per-symbol cap follows the engine's 1 to 5 range", () => {
+  for (const maxOpenPerSymbol of ["0", "6", "1.5"]) {
+    const result = buildDeploymentSettings({ ...EMPTY_DEPLOYMENT_SETTINGS_FORM, maxOpenPerSymbol });
+    assert.equal(result.ok, false, maxOpenPerSymbol);
+  }
+});
+
+test("a deployment trades on its own only after an explicit opt-in", () => {
+  // The backend leaves an ACTIVE internal deployment inert without the opt-in,
+  // so the form must not promise a trade on the next signal.
+  const form = EMPTY_DEPLOYMENT_SETTINGS_FORM;
+
+  assert.equal(willTradeAutomatically(form), false);
+  assert.equal(willTradeAutomatically({ ...form, autoTradingEnabled: "true" }), true);
+  assert.equal(willTradeAutomatically({ ...form, advancedJson: '{"internal_runner_enabled": true}' }), true);
+  assert.equal(willTradeAutomatically({ ...form, advancedJson: '{"internal_runner_enabled": "maybe"}' }), false);
+  assert.equal(willTradeAutomatically({ ...form, advancedJson: "{" }), false);
+  assert.equal(
+    willTradeAutomatically({
+      ...form,
+      autoTradingEnabled: "false",
+      advancedJson: '{"internal_runner_enabled": true}',
+    }),
+    false,
+  );
 });

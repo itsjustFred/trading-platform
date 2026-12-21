@@ -30,7 +30,7 @@ export const LIVE_TIMEFRAMES = [
 export const DEFAULT_LIVE_TIMEFRAME = "1h";
 
 export type NewDeploymentForm = {
-  /** The strategy's file name, which is what the backend stores as `strategy_name`. */
+  /** The strategy's file, `<name>/<name>.py`; the request sends only `<name>`. */
   strategyFile: string;
   accountId: string;
   /** Comma-separated symbols, as typed. */
@@ -53,15 +53,29 @@ export type BuildNewDeploymentResult =
   | { ok: true; request: LiveDeploymentCreateRequest; symbols: string[] }
   | { ok: false; errors: NewDeploymentErrors };
 
+/**
+ * The name the live daemon resolves a strategy by, or null when it cannot.
+ * `live_runner/promotion.py::strategy_target` accepts only the bare name of
+ * `strategies/<name>/<name>.py`; a deployment stored under a path stays ACTIVE
+ * and never places an order.
+ */
+export function liveStrategyName(strategyFile: string): string | null {
+  const [directory, file, ...rest] = strategyFile.trim().split("/");
+  return directory && rest.length === 0 && file === `${directory}.py` ? directory : null;
+}
+
 export function buildCreateDeploymentRequest(form: NewDeploymentForm): BuildNewDeploymentResult {
   const errors: NewDeploymentErrors = {};
-  const strategy = form.strategyFile.trim();
+  const strategyFile = form.strategyFile.trim();
+  const strategy = liveStrategyName(strategyFile);
   const accountId = form.accountId.trim();
   const timeframe = form.timeframe.trim();
   const symbols = parseSymbolList(form.symbols);
 
-  if (!strategy) {
+  if (!strategyFile) {
     errors.strategy = "Choose a strategy.";
+  } else if (!strategy) {
+    errors.strategy = "This strategy cannot run live: its file must be <name>/<name>.py.";
   }
   if (!accountId) {
     errors.account = "Choose an account.";
@@ -77,7 +91,7 @@ export function buildCreateDeploymentRequest(form: NewDeploymentForm): BuildNewD
   if (!risk.ok) {
     errors.risk = risk.errors;
   }
-  if (!risk.ok || Object.keys(errors).length > 0) {
+  if (!risk.ok || !strategy || Object.keys(errors).length > 0) {
     return { ok: false, errors };
   }
 

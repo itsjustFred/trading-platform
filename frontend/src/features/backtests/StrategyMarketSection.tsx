@@ -15,10 +15,6 @@ import { Field, FormSection, Input, Notice, Select } from "../../ui";
 import type { BacktestDataStatus } from "./useBacktestData";
 import { StrategySelect } from "./StrategySelect";
 
-const SYMBOL_INPUT_CLASS =
-  "h-8 w-full rounded-md border border-border bg-input/60 px-2.5 text-sm text-foreground " +
-  "placeholder:text-muted-foreground/70 focus:border-primary focus:outline-none";
-
 export function StrategyMarketSection({
   form,
   errors,
@@ -76,7 +72,6 @@ export function StrategyMarketSection({
             value={form.symbols}
             onChange={(value) => onChange({ symbols: value })}
             placeholder="NAS100, AAPL"
-            className={SYMBOL_INPUT_CLASS}
           />
         )}
       </Field>
