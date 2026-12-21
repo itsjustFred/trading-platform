@@ -30,10 +30,14 @@ export const CrosshairMode = {};
 `;
 
 const RECHARTS_SHIM = `
+import { createElement } from "react";
 export const CartesianGrid = () => null;
-export const ReferenceLine = () => null;
-export const Scatter = () => null;
-export const ScatterChart = () => null;
+export const ReferenceLine = () =>
+  createElement("div", { "data-reference-line": "present" });
+export const Scatter = () =>
+  createElement("div", { "data-recharts-scatter": "present" });
+export const ScatterChart = ({ children }) =>
+  createElement("div", { "data-testid": "capm-scatter-chart" }, children);
 export const Tooltip = () => null;
 export const XAxis = () => null;
 export const YAxis = () => null;
@@ -91,6 +95,12 @@ const { CapmSection } = (await bundleComponent(
 };
 
 installJsdom();
+// Give chart containers a non-zero width so the scatter chart actually mounts
+// in jsdom (its real ResizeObserver reports 0 width there).
+Object.defineProperty(globalThis.HTMLElement.prototype, "clientWidth", {
+  configurable: true,
+  get: () => 800,
+});
 class ResizeObserverStub {
   observe() {}
   unobserve() {}
@@ -132,6 +142,10 @@ test("CapmSection renders — for unmeasured CAPM metrics and a null regression 
     // Four stat tiles plus the three caption figures.
     assert.equal((text.match(/—/g) ?? []).length, 7);
     assert.doesNotMatch(text, /0\.00%|NaN|undefined/);
+    const chart = container.querySelector('[data-testid="capm-scatter-chart"]');
+    assert.ok(chart, "scatter chart must mount in jsdom");
+    assert.ok(chart.querySelector('[data-recharts-scatter="present"]'));
+    assert.equal(chart.querySelector('[data-reference-line="present"]'), null);
   } finally {
     await act(async () => {
       root.unmount();
@@ -162,6 +176,10 @@ test("CapmSection still formats measured CAPM metrics", async () => {
     assert.match(text, /0\.02%/);
     assert.match(text, /0\.000/);
     assert.doesNotMatch(text, /—/);
+    const chart = container.querySelector('[data-testid="capm-scatter-chart"]');
+    assert.ok(chart, "scatter chart must mount in jsdom");
+    assert.ok(chart.querySelector('[data-recharts-scatter="present"]'));
+    assert.ok(chart.querySelector('[data-reference-line="present"]'));
   } finally {
     await act(async () => {
       root.unmount();
