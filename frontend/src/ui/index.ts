@@ -3,7 +3,7 @@ export { Button, ButtonLink } from "./Button";
 export { buttonClass, type ButtonVariant, type ButtonSize } from "./buttonClass";
 export { Card, CardHeader, CardBody } from "./Card";
 export { Badge, StatusBadge } from "./Badge";
-export { statusTone, type Tone } from "./tone";
+export { statusTone, TONE_TEXT, type Tone } from "./tone";
 export { PageHeader, PageBody } from "./PageHeader";
 export { Tabs, type TabItem } from "./Tabs";
 export { Input, Select, Textarea, Field, Checkbox, FormSection } from "./Field";

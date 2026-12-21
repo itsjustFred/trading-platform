@@ -1,5 +1,5 @@
 import { useEffect, useMemo, useState } from "react";
-import { useNavigate, useSearchParams } from "react-router-dom";
+import { Link, useNavigate, useSearchParams } from "react-router-dom";
 import { ArrowLeft } from "lucide-react";
 import {
   Bar,
@@ -15,130 +15,153 @@ import {
 } from "recharts";
 
 import { compareBacktests } from "../api/client";
-import {
-  requireMetricScale,
-  toPercentPoints,
-  type PercentScale,
-} from "../api/metricScale";
-import type { BacktestsCompareResponse } from "../api/types";
-import { compareRow } from "../lib/compareStats";
+import type { BacktestCompareSide, BacktestsCompareResponse } from "../api/types";
 import { describeError } from "../lib/errorMessage";
+import {
+  COMPARE_METRICS,
+  COMPARE_SELECTION_ERROR,
+  compareMetricRow,
+  equityOverlayRows,
+  formatCompareDelta,
+  formatCompareValue,
+  parseCompareIds,
+  tradeDistributionRows,
+} from "../lib/compareView";
+import {
+  Button,
+  Card,
+  CardBody,
+  CardHeader,
+  CHART_COLORS,
+  ErrorState,
+  Notice,
+  PageBody,
+  PageHeader,
+  Spinner,
+  Table,
+  Td,
+  Th,
+  THead,
+  Tr,
+  TONE_TEXT,
+} from "../ui";
 
-const COLORS = ["#58a6ff", "#3fb950"];
+/** Series colour and matching token classes, by side: first = primary, second = success. */
+const SIDES = [
+  { color: CHART_COLORS.primary, text: "text-primary", border: "border-primary" },
+  { color: CHART_COLORS.success, text: "text-success", border: "border-success" },
+] as const;
 
-type MetricConfig = {
-  key: keyof BacktestsCompareResponse["backtest1"]["stats"];
-  label: string;
-  better: "higher" | "lower";
-} & (
-  | { format: "percent"; scale: PercentScale }
-  | { format: "number" | "currency" | "integer" }
-);
+const GRID_STROKE = CHART_COLORS.grid;
+const AXIS = { stroke: CHART_COLORS.text, tick: { fontSize: 11, fill: CHART_COLORS.text } };
 
-// /api/backtests/compare is NOT unit-homogeneous: total_return stays in the
-// engine's fraction, the rest are normalized to percent points (see
-// _backtest_compare_payload in viewer/main.py). Every percent row therefore
-// states its own scale, resolved from the per-payload contract table so the
-// page cannot drift from the payload it reads.
-const METRICS: MetricConfig[] = [
-  {
-    key: "total_return",
-    label: "Total Return",
-    better: "higher",
-    format: "percent",
-    scale: requireMetricScale("backtest_compare", "total_return"),
-  },
-  { key: "net_profit", label: "Net Profit", better: "higher", format: "currency" },
-  { key: "sharpe_ratio", label: "Sharpe (higher = better)", better: "higher", format: "number" },
-  {
-    key: "psr",
-    label: "PSR (higher = better)",
-    better: "higher",
-    format: "percent",
-    // This payload rescales psr by 100; the other payloads serve the fraction.
-    scale: requireMetricScale("backtest_compare", "psr"),
-  },
-  { key: "p_value", label: "p-Value (lower = better)", better: "lower", format: "number" },
-  {
-    key: "cagr",
-    label: "CAGR (higher = better)",
-    better: "higher",
-    format: "percent",
-    scale: requireMetricScale("backtest_compare", "cagr"),
-  },
-  {
-    key: "max_drawdown",
-    label: "Max DD (lower = better)",
-    better: "lower",
-    format: "percent",
-    scale: requireMetricScale("backtest_compare", "max_drawdown"),
-  },
-  {
-    key: "win_rate",
-    label: "Win Rate (higher = better)",
-    better: "higher",
-    format: "percent",
-    scale: requireMetricScale("backtest_compare", "win_rate"),
-  },
-  { key: "trade_count", label: "Trade Count", better: "higher", format: "integer" },
-];
-
-function formatMetric(value: number | null, metric: MetricConfig): string {
-  if (value === null || !Number.isFinite(value)) return "—";
-  if (metric.format === "currency") {
-    return `${value >= 0 ? "+" : "-"}$${Math.abs(value).toLocaleString(
-      "en-US",
-      {
-        maximumFractionDigits: 2,
-      },
-    )}`;
-  }
-  if (metric.format === "percent") {
-    const points = toPercentPoints(value, metric.scale);
-    if (points == null) return "—";
-    return `${value >= 0 ? "+" : ""}${points.toFixed(2)}%`;
-  }
-  if (metric.format === "integer") {
-    return `${value >= 0 ? "+" : ""}${Math.trunc(value)}`;
-  }
-  return value.toFixed(3);
+function SideIdentity({ side, index }: Readonly<{ side: BacktestCompareSide; index: 0 | 1 }>) {
+  const style = SIDES[index];
+  return (
+    <div className={`rounded-md border border-border border-l-2 bg-card p-3.5 ${style.border}`}>
+      <div className={`text-sm font-semibold ${style.text}`}>{side.name || side.id}</div>
+      <div className="mt-1 text-xs text-muted-foreground">
+        {side.symbols.join(", ") || "No symbol"} · {side.timeframe || "—"} · {side.engine}
+      </div>
+    </div>
+  );
 }
 
-/** Neutral for a flat delta, otherwise green/red by which side is better. */
-function deltaColorFor(delta: number | null, betterSecond: boolean): string {
-  if (delta === null || delta === 0) {
-    return "#c9d1d9";
-  }
-  return betterSecond ? "#3fb950" : "#f85149";
+function ComparisonTable({ data }: Readonly<{ data: BacktestsCompareResponse }>) {
+  return (
+    <Card>
+      <CardHeader title="Side-by-side statistics" description="Delta = second − first" />
+      <CardBody className="p-0">
+        <Table>
+          <THead>
+            <Tr>
+              <Th>Metric</Th>
+              <Th align="right">{data.backtest1.name || data.backtest1.id}</Th>
+              <Th align="right">{data.backtest2.name || data.backtest2.id}</Th>
+              <Th align="right">Delta</Th>
+            </Tr>
+          </THead>
+          <tbody>
+            {COMPARE_METRICS.map((metric) => {
+              const row = compareMetricRow(data.backtest1, data.backtest2, metric);
+              return (
+                <Tr key={metric.key}>
+                  <Td>
+                    {metric.label}
+                    <span className="ml-2 text-[10px] uppercase tracking-wider text-muted-foreground">
+                      {metric.better === "higher" ? "higher wins" : "lower wins"}
+                    </span>
+                  </Td>
+                  <Td align="right" mono>
+                    {formatCompareValue(row.left, metric)}
+                  </Td>
+                  <Td align="right" mono>
+                    {formatCompareValue(row.right, metric)}
+                  </Td>
+                  <Td align="right" mono className={TONE_TEXT[row.tone]}>
+                    {formatCompareDelta(row.delta, metric)}
+                  </Td>
+                </Tr>
+              );
+            })}
+          </tbody>
+        </Table>
+      </CardBody>
+    </Card>
+  );
 }
 
-function formatMetricRaw(value: number | null, metric: MetricConfig): string {
-  if (value === null || !Number.isFinite(value)) return "—";
-  if (metric.format === "currency") {
-    return `$${value.toLocaleString("en-US", { maximumFractionDigits: 2 })}`;
-  }
-  if (metric.format === "percent") {
-    const points = toPercentPoints(value, metric.scale);
-    if (points == null) return "—";
-    return `${points.toFixed(2)}%`;
-  }
-  if (metric.format === "integer") {
-    return Math.trunc(value).toLocaleString("en-US");
-  }
-  return value.toFixed(3);
-}
+function ComparisonCharts({ data }: Readonly<{ data: BacktestsCompareResponse }>) {
+  const equityRows = useMemo(
+    () => equityOverlayRows(data.backtest1.equity_curve || [], data.backtest2.equity_curve || []),
+    [data],
+  );
+  const distributionRows = useMemo(
+    () => tradeDistributionRows(data.backtest1.trade_distribution, data.backtest2.trade_distribution),
+    [data],
+  );
+  const names = [data.backtest1.name || data.backtest1.id, data.backtest2.name || data.backtest2.id] as const;
 
-/** Ids come from the query string; the key is what the effect and state key on. */
-function parseCompareIds(raw: string): string[] {
-  return raw
-    .split(",")
-    .map((entry) => entry.trim())
-    .filter(Boolean);
-}
-
-function formatChartTime(unixSeconds: number): string {
-  if (!Number.isFinite(unixSeconds)) return "";
-  return new Date(unixSeconds * 1000).toISOString().slice(0, 10);
+  return (
+    <div className="grid grid-cols-1 gap-3 xl:grid-cols-2">
+      <Card className="xl:col-span-2">
+        <CardHeader title="Equity overlay" />
+        <CardBody>
+          <div className="h-[340px] w-full">
+            <ResponsiveContainer width="100%" height="100%">
+              <LineChart data={equityRows}>
+                <CartesianGrid strokeDasharray="3 3" stroke={GRID_STROKE} />
+                <XAxis dataKey="label" minTickGap={30} {...AXIS} />
+                <YAxis {...AXIS} />
+                <Tooltip />
+                <Legend />
+                <Line type="monotone" dataKey="first" stroke={SIDES[0].color} dot={false} strokeWidth={2} name={names[0]} />
+                <Line type="monotone" dataKey="second" stroke={SIDES[1].color} dot={false} strokeWidth={2} name={names[1]} />
+              </LineChart>
+            </ResponsiveContainer>
+          </div>
+        </CardBody>
+      </Card>
+      <Card className="xl:col-span-2">
+        <CardHeader title="Trade distribution" />
+        <CardBody>
+          <div className="h-[280px] w-full">
+            <ResponsiveContainer width="100%" height="100%">
+              <BarChart data={distributionRows}>
+                <CartesianGrid strokeDasharray="3 3" stroke={GRID_STROKE} />
+                <XAxis dataKey="name" {...AXIS} />
+                <YAxis {...AXIS} />
+                <Tooltip />
+                <Legend />
+                <Bar dataKey="first" fill={SIDES[0].color} name={names[0]} radius={[4, 4, 0, 0]} />
+                <Bar dataKey="second" fill={SIDES[1].color} name={names[1]} radius={[4, 4, 0, 0]} />
+              </BarChart>
+            </ResponsiveContainer>
+          </div>
+        </CardBody>
+      </Card>
+    </div>
+  );
 }
 
 export function ComparePage() {
@@ -147,23 +170,14 @@ export function ComparePage() {
   // Results and failures are stored with the ids they belong to, so the
   // loading/error/data shown for the current selection is derived rather than
   // mirrored into state by the fetch effect.
-  const [result, setResult] = useState<{
-    key: string;
-    data: BacktestsCompareResponse;
-  } | null>(null);
-  const [failure, setFailure] = useState<{ key: string; message: string } | null>(
-    null,
-  );
+  const [result, setResult] = useState<{ key: string; data: BacktestsCompareResponse } | null>(null);
+  const [failure, setFailure] = useState<{ key: string; message: string } | null>(null);
 
   const idsKey = params.get("ids") || "";
   const ids = useMemo(() => parseCompareIds(idsKey), [idsKey]);
   const selectionValid = ids.length === 2;
-  const selectionError = selectionValid
-    ? ""
-    : "Select exactly 2 backtests to compare.";
   const data = result?.key === idsKey ? result.data : null;
   const fetchError = failure?.key === idsKey ? failure.message : "";
-  const error = selectionError || fetchError;
   const loading = selectionValid && data === null && fetchError === "";
 
   useEffect(() => {
@@ -181,8 +195,7 @@ export function ComparePage() {
         if (cancelled) return;
         setFailure({
           key: idsKey,
-          message:
-            describeError(error_, "Could not load comparison data"),
+          message: describeError(error_, "Could not load comparison data"),
         });
       });
     return () => {
@@ -190,283 +203,37 @@ export function ComparePage() {
     };
   }, [ids, idsKey, selectionValid]);
 
-  const equityOverlayData = useMemo(() => {
-    if (!data) return [];
-    const byTime = new Map<
-      number,
-      { time: number; backtest1?: number; backtest2?: number }
-    >();
-    for (const point of data.backtest1.equity_curve || []) {
-      const existing = byTime.get(point.time) || { time: point.time };
-      existing.backtest1 = point.equity;
-      byTime.set(point.time, existing);
-    }
-    for (const point of data.backtest2.equity_curve || []) {
-      const existing = byTime.get(point.time) || { time: point.time };
-      existing.backtest2 = point.equity;
-      byTime.set(point.time, existing);
-    }
-    return [...byTime.values()]
-      .sort((left, right) => left.time - right.time)
-      .map((entry) => ({
-        ...entry,
-        label: formatChartTime(entry.time),
-      }));
-  }, [data]);
-
-  const distributionData = useMemo(() => {
-    if (!data) return [];
-    return [
-      {
-        name: "Winning Trades",
-        backtest1: data.backtest1.trade_distribution.winning_trades,
-        backtest2: data.backtest2.trade_distribution.winning_trades,
-      },
-      {
-        name: "Losing Trades",
-        backtest1: data.backtest1.trade_distribution.losing_trades,
-        backtest2: data.backtest2.trade_distribution.losing_trades,
-      },
-      {
-        name: "Total Trades",
-        backtest1: data.backtest1.trade_distribution.total_trades,
-        backtest2: data.backtest2.trade_distribution.total_trades,
-      },
-    ];
-  }, [data]);
-
-  if (loading) {
-    return (
-      <div style={{ padding: "20px", color: "var(--color-text-muted)" }}>
-        Loading comparison...
-      </div>
-    );
-  }
-  if (error) {
-    return (
-      <div style={{ padding: "20px", color: "var(--color-red)" }}>{error}</div>
-    );
-  }
-  if (!data) {
-    return (
-      <div style={{ padding: "20px", color: "var(--color-red)" }}>
-        Could not load comparison data.
-      </div>
-    );
-  }
+  const backButton = (
+    <Button variant="ghost" size="sm" icon={<ArrowLeft className="h-3.5 w-3.5" />} onClick={() => navigate(-1)}>
+      Back
+    </Button>
+  );
 
   return (
-    <div style={{ padding: "24px", display: "grid", gap: "18px" }}>
-      <div style={{ display: "flex", alignItems: "center", gap: "12px" }}>
-        <button
-          type="button"
-          onClick={() => navigate(-1)}
-          style={{
-            background: "none",
-            border: "none",
-            color: "var(--color-text-muted)",
-            cursor: "pointer",
-          }}
-          aria-label="Go back"
-        >
-          <ArrowLeft size={20} />
-        </button>
-        <h1 style={{ fontSize: "1.5rem", fontWeight: 600, margin: 0 }}>
-          Backtest Comparison
-        </h1>
-      </div>
-
-      <div
-        style={{
-          display: "grid",
-          gap: "12px",
-          gridTemplateColumns: "repeat(auto-fit, minmax(320px, 1fr))",
-        }}
-      >
-        {[data.backtest1, data.backtest2].map((entry, index) => (
-          <div
-            key={entry.id}
-            style={{
-              background: "var(--color-surface)",
-              border: `1px solid ${COLORS[index]}`,
-              borderRadius: "8px",
-              padding: "14px",
-            }}
-          >
-            <div
-              style={{
-                fontWeight: 700,
-                marginBottom: "4px",
-                color: COLORS[index],
-              }}
-            >
-              {entry.name || entry.id}
+    <div className="flex min-h-full flex-col">
+      <PageHeader
+        title="Backtest comparison"
+        description={ids.length > 0 ? ids.join(" vs ") : "Pick two backtests from the list to compare them."}
+        breadcrumb={<Link to="/backtests" className="hover:text-foreground">Backtests</Link>}
+        actions={backButton}
+      />
+      <PageBody>
+        {!selectionValid ? <Notice tone="warning">{COMPARE_SELECTION_ERROR}</Notice> : null}
+        {selectionValid && loading ? <Spinner label="Loading comparison…" /> : null}
+        {selectionValid && fetchError ? (
+          <ErrorState title="Could not load the comparison" error={fetchError} />
+        ) : null}
+        {data ? (
+          <>
+            <div className="grid grid-cols-1 gap-3 md:grid-cols-2">
+              <SideIdentity side={data.backtest1} index={0} />
+              <SideIdentity side={data.backtest2} index={1} />
             </div>
-            <div
-              style={{ fontSize: "0.78rem", color: "var(--color-text-muted)" }}
-            >
-              {entry.symbols.join(", ") || "N/A"} · {entry.timeframe || "N/A"} ·{" "}
-              {entry.engine}
-            </div>
-          </div>
-        ))}
-      </div>
-
-      <div
-        style={{
-          background: "var(--color-surface)",
-          border: "1px solid var(--color-border)",
-          borderRadius: "8px",
-          padding: "16px",
-        }}
-      >
-        <h2 style={{ fontSize: "1rem", fontWeight: 600, marginBottom: "12px" }}>
-          Side-by-Side Statistics
-        </h2>
-        <div style={{ overflowX: "auto" }}>
-          <table
-            style={{
-              width: "100%",
-              borderCollapse: "collapse",
-              fontSize: "0.8rem",
-            }}
-          >
-            <thead>
-              <tr>
-                <th style={thStyle}>Metric</th>
-                <th style={thStyle}>{data.backtest1.name}</th>
-                <th style={thStyle}>{data.backtest2.name}</th>
-                <th style={thStyle}>Delta (2 - 1)</th>
-              </tr>
-            </thead>
-            <tbody>
-              {METRICS.map((metric) => {
-                const row = compareRow(
-                  data.backtest1.stats[metric.key],
-                  data.backtest2.stats[metric.key],
-                  metric.better,
-                );
-                const deltaColor = deltaColorFor(row.delta, row.betterSecond);
-                return (
-                  <tr key={metric.key}>
-                    <td style={tdStyle}>{metric.label}</td>
-                    <td style={tdStyle}>
-                      {formatMetricRaw(row.left, metric)}
-                    </td>
-                    <td style={tdStyle}>
-                      {formatMetricRaw(row.right, metric)}
-                    </td>
-                    <td style={{ ...tdStyle, color: deltaColor }}>
-                      {formatMetric(row.delta, metric)}
-                    </td>
-                  </tr>
-                );
-              })}
-            </tbody>
-          </table>
-        </div>
-      </div>
-
-      <div
-        style={{
-          background: "var(--color-surface)",
-          border: "1px solid var(--color-border)",
-          borderRadius: "8px",
-          padding: "16px",
-        }}
-      >
-        <h2 style={{ fontSize: "1rem", fontWeight: 600, marginBottom: "12px" }}>
-          Equity Overlay
-        </h2>
-        <div style={{ width: "100%", height: "340px" }}>
-          <ResponsiveContainer width="100%" height="100%">
-            <LineChart data={equityOverlayData}>
-              <CartesianGrid
-                strokeDasharray="3 3"
-                stroke="rgba(255,255,255,0.06)"
-              />
-              <XAxis
-                dataKey="label"
-                minTickGap={30}
-                stroke="#8b949e"
-                tick={{ fontSize: 12 }}
-              />
-              <YAxis stroke="#8b949e" tick={{ fontSize: 12 }} />
-              <Tooltip />
-              <Legend />
-              <Line
-                type="monotone"
-                dataKey="backtest1"
-                stroke={COLORS[0]}
-                dot={false}
-                strokeWidth={2}
-                name={data.backtest1.name}
-              />
-              <Line
-                type="monotone"
-                dataKey="backtest2"
-                stroke={COLORS[1]}
-                dot={false}
-                strokeWidth={2}
-                name={data.backtest2.name}
-              />
-            </LineChart>
-          </ResponsiveContainer>
-        </div>
-      </div>
-
-      <div
-        style={{
-          background: "var(--color-surface)",
-          border: "1px solid var(--color-border)",
-          borderRadius: "8px",
-          padding: "16px",
-        }}
-      >
-        <h2 style={{ fontSize: "1rem", fontWeight: 600, marginBottom: "12px" }}>
-          Trade Distribution
-        </h2>
-        <div style={{ width: "100%", height: "280px" }}>
-          <ResponsiveContainer width="100%" height="100%">
-            <BarChart data={distributionData}>
-              <CartesianGrid
-                strokeDasharray="3 3"
-                stroke="rgba(255,255,255,0.06)"
-              />
-              <XAxis dataKey="name" stroke="#8b949e" tick={{ fontSize: 12 }} />
-              <YAxis stroke="#8b949e" tick={{ fontSize: 12 }} />
-              <Tooltip />
-              <Legend />
-              <Bar
-                dataKey="backtest1"
-                fill={COLORS[0]}
-                name={data.backtest1.name}
-                radius={[4, 4, 0, 0]}
-              />
-              <Bar
-                dataKey="backtest2"
-                fill={COLORS[1]}
-                name={data.backtest2.name}
-                radius={[4, 4, 0, 0]}
-              />
-            </BarChart>
-          </ResponsiveContainer>
-        </div>
-      </div>
+            <ComparisonTable data={data} />
+            <ComparisonCharts data={data} />
+          </>
+        ) : null}
+      </PageBody>
     </div>
   );
 }
-
-const thStyle: React.CSSProperties = {
-  padding: "8px",
-  textAlign: "left",
-  borderBottom: "1px solid var(--color-border)",
-  color: "var(--color-text-muted)",
-  whiteSpace: "nowrap",
-};
-
-const tdStyle: React.CSSProperties = {
-  padding: "8px",
-  borderBottom: "1px solid rgba(255,255,255,0.06)",
-  whiteSpace: "nowrap",
-};
