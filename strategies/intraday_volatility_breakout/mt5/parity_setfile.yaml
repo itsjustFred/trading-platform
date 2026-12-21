@@ -1,0 +1,20 @@
+version: 1
+ea: IntradayVolatilityBreakout.mq5
+# CI fixture for the setfile -> native plan path (#759).  Unlike parity.yaml
+# this file is never discovered by the parity workflow (discover only reads
+# parity.yaml); tests/test_mt5_parity_setfile_plan.py runs plan generation on
+# it through the same `python -m scripts.mt5_parity` entry point the workflow
+# calls.  parity_setfile.set is a real MT5 Strategy Tester export: UTF-16LE
+# with BOM, [Tester] + [TesterInputs], optimisation ranges on every line.
+setfile: parity_setfile.set
+model: 1
+reason: >-
+  Fixture only: exercises bool spellings, an ENUM_TIMEFRAMES period code, an
+  enum name from _SETFILE_ENUM_VALUES, quoted strings and the .set
+  optimisation suffix through write-platform-specs/write-mt5-plan.  It is
+  not a parity run target.
+runs:
+  - symbol: EURUSD
+    tf: H1
+    from: "2024-01-02"
+    to: "2024-01-31"
