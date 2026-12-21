@@ -3,7 +3,7 @@
  * formatting and risk-math narration. No React; the viewer composes these.
  */
 import type { IndicatorPoint, IndicatorSeriesView, MissingOHLCVDetail, OHLCVBar, Trade, TradeRiskMath } from "../api/types.ts";
-import { formatUsd } from "./statFormat.ts";
+import { formatSignedPercent, formatSignedUsd, formatUsd } from "./statFormat.ts";
 import type { Tone } from "../ui/tone.ts";
 
 /** Tone for a summary row: long/short direction and sign of P&L; anything else is neutral. */
@@ -39,10 +39,7 @@ export function formatTradeMetaValue(value: unknown): string {
 
 /** Renders "P&L $x (y%)" for the summary tile. */
 export function formatTradePnlSummary(trade: Trade): string {
-  const amount =
-    trade.pnl?.toLocaleString("en-US", { maximumFractionDigits: 2 }) ?? "—";
-  const percent = trade.pnl_pct != null ? `${trade.pnl_pct.toFixed(2)}%` : "—";
-  return `$${amount} (${percent})`;
+  return `${formatSignedUsd(trade.pnl)} (${formatSignedPercent(trade.pnl_pct)})`;
 }
 
 export function toFiniteNumber(value: unknown): number | null {

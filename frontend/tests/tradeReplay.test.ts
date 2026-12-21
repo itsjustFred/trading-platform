@@ -3,6 +3,7 @@ import test from "node:test";
 
 import type { OHLCVBar, Trade } from "../src/api/types.ts";
 import {
+  formatTradePnlSummary,
   buildRiskMathNarrative,
   formatTradeMetaValue,
   indicatorIsPanel,
@@ -98,4 +99,10 @@ test("panel placement recognises oscillators by name and keeps overlays on the p
   assert.equal(indicatorIsPanel({ name: "RSI", type: "line" } as never), true);
   assert.equal(indicatorIsPanel({ name: "+DI", type: "line" } as never), true);
   assert.equal(indicatorIsPanel({ name: "EMA 20", type: "line", pane: "main" } as never), false);
+});
+
+test("trade P&L summary puts the sign before the dollar and keeps unknowns as dashes", () => {
+  assert.equal(formatTradePnlSummary({ pnl: -1030.5, pnl_pct: -1.0305 } as Trade), "-$1,030.50 (-1.03%)");
+  assert.equal(formatTradePnlSummary({ pnl: 3000, pnl_pct: 3.9 } as Trade), "+$3,000.00 (+3.90%)");
+  assert.equal(formatTradePnlSummary({ pnl: null, pnl_pct: null } as unknown as Trade), "— (—)");
 });
