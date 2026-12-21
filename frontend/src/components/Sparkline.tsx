@@ -1,5 +1,6 @@
 import { memo, useMemo, useState } from "react";
 
+import { sparklineSeries } from "../lib/sparkline";
 import { formatSignedPercent } from "../lib/statFormat";
 
 /**
@@ -23,13 +24,13 @@ export const Sparkline = memo(function Sparkline({
   startDate?: string;
   endDate?: string;
 }>): React.ReactElement | null {
-  const normalized = useMemo(
-    () =>
-      Array.isArray(data)
-        ? data.filter((value) => Number.isFinite(value)).map(Number)
-        : [],
-    [data],
+  // Reduced to what the width can show; min/max come from a loop, never a
+  // spread, so a six-figure balance history cannot overflow the call stack.
+  const series = useMemo(
+    () => sparklineSeries(Array.isArray(data) ? data : [], width),
+    [data, width],
   );
+  const normalized = series.values;
   const [hoverIndex, setHoverIndex] = useState<number | null>(null);
 
   // Drawdown of each point against the running peak up to that point.
@@ -55,8 +56,7 @@ export const Sparkline = memo(function Sparkline({
 
   if (normalized.length < 2) return null;
 
-  const min = Math.min(...normalized);
-  const max = Math.max(...normalized);
+  const { min, max } = series;
   const range = max - min || 1;
   const lastValue = normalized.at(-1) ?? normalized[0];
   const profitable =

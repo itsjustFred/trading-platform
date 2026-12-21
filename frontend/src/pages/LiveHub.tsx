@@ -30,7 +30,7 @@ import type {
 } from "../api/types";
 import { useToast } from "../components/toastContext";
 import { describeError } from "../lib/errorMessage";
-import { liveAccountLabel } from "../lib/liveAccount";
+import { accountReportsOpenPositions, liveAccountLabel } from "../lib/liveAccount";
 import {
   capitalAllocationLabel,
   countDeployments,
@@ -64,6 +64,8 @@ import { RecentFillsCard } from "../features/live/RecentFillsCard";
 const LIVE_FALLBACK_POLL_MS = 30_000;
 const LIVE_REFRESH_DEBOUNCE_MS = 500;
 const LIVE_REFRESH_MAX_WAIT_MS = 2_000;
+/** Balance rows requested per account card; its sparkline is 300 px wide. */
+const LIVE_HUB_SPARKLINE_POINTS = 600;
 
 /**
  * Live Hub overview (`/live`): kill switch, one card per broker account, the
@@ -136,8 +138,12 @@ export function LiveHubPage() {
           accountPayload.map(async (account) => {
             const [statsResult, balancesResult, positionsResult] = await Promise.allSettled([
               getLiveStats(account.id),
-              getLiveBalances(account.id),
-              getLivePositions(account.id),
+              // The card draws a 300 px sparkline; the full history can be
+              // 100k+ rows per account.
+              getLiveBalances(account.id, { maxPoints: LIVE_HUB_SPARKLINE_POINTS }),
+              accountReportsOpenPositions(account)
+                ? getLivePositions(account.id)
+                : Promise.reject(new Error("positions are read from Alpaca only")),
             ]);
             const balanceSeries =
               balancesResult.status === "fulfilled" ? balancesResult.value.series : [];

@@ -26,3 +26,12 @@ export function isAccountNotFoundError(error: unknown): boolean {
     (error as { status?: unknown }).status === 404
   );
 }
+
+/**
+ * Whether `GET /api/live/positions/{id}` can answer for this account. The
+ * backend reads positions from Alpaca only and refuses every other broker with
+ * a 400, so the Live Hub shows "—" for those instead of asking.
+ */
+export function accountReportsOpenPositions(account: LiveAccount): boolean {
+  return account.broker.trim().toLowerCase() === "alpaca";
+}

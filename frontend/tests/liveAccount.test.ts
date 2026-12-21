@@ -2,7 +2,12 @@ import assert from "node:assert/strict";
 import test from "node:test";
 
 import type { LiveAccount } from "../src/api/types.ts";
-import { isAccountNotFoundError, liveAccountLabel, liveAccountOptionLabel } from "../src/lib/liveAccount.ts";
+import {
+  accountReportsOpenPositions,
+  isAccountNotFoundError,
+  liveAccountLabel,
+  liveAccountOptionLabel,
+} from "../src/lib/liveAccount.ts";
 
 // The label helpers are shared by LiveHub and LiveKillSwitchPanel; the
 // kill-switch scope list and the deployment cards must never disagree about
@@ -51,4 +56,16 @@ test("isAccountNotFoundError is true only for a 404 status", () => {
   assert.equal(isAccountNotFoundError(Object.assign(new Error("x"), { status: 500 })), false);
   assert.equal(isAccountNotFoundError(new Error("x")), false);
   assert.equal(isAccountNotFoundError(null), false);
+});
+
+test("only Alpaca accounts report open positions to the Live Hub", () => {
+  // GET /api/live/positions answers 400 for every other broker; asking for a
+  // cTrader account's positions only filled the console with failed requests.
+  const account = (broker: string) =>
+    ({ id: "a", name: "", broker, is_demo: true }) as unknown as LiveAccount;
+
+  assert.equal(accountReportsOpenPositions(account("alpaca")), true);
+  assert.equal(accountReportsOpenPositions(account("ALPACA")), true);
+  assert.equal(accountReportsOpenPositions(account("ctrader")), false);
+  assert.equal(accountReportsOpenPositions(account("")), false);
 });
