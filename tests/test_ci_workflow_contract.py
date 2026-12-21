@@ -514,20 +514,31 @@ def test_agent_workflow_status_context_is_stable() -> None:
     )
 
 
-def test_agent_workflow_actions_are_sha_pinned() -> None:
+def test_every_action_is_sha_pinned() -> None:
     """Sonar S7637 and the drift the consolidation removed both say the same
     thing: a `uses:` that names a tag can be re-pointed upstream without a
-    diff here. Every third-party action in the agent workflows - including
-    the shared quota probe - must be a full commit SHA with the tag kept as
-    a comment; local `./` reusable calls are exempt."""
-    for name in (*AGENT_WORKFLOWS, "agent-quota-probe.yml"):
-        for used in _uses_steps(_workflow(name)):
+    diff here. Every third-party action in every workflow and composite action
+    must be a full commit SHA with the tag kept as a comment (dependabot reads
+    it); local `./` calls are exempt (#725)."""
+    github = ROOT / ".github"
+    files = [
+        path
+        for folder in ("workflows", "actions")
+        for path in sorted((github / folder).rglob("*.y*ml"))
+    ]
+    assert {path.name for path in files} >= {"ci.yml", "agent-quota-probe.yml", "action.yml"}
+    unpinned: list[str] = []
+    for path in files:
+        for number, line in enumerate(path.read_text(encoding="utf-8").splitlines(), 1):
+            entry = line.strip().removeprefix("- ").strip()
+            if not entry.startswith("uses:"):
+                continue
+            used = entry.removeprefix("uses:").strip()
             if used.startswith("./"):
                 continue
-            ref = used.split("@", 1)[1]
-            assert re.fullmatch(r"[0-9a-f]{40}", ref), (
-                f"{name}: {used} is not pinned to a full commit SHA"
-            )
+            if not re.fullmatch(r"[^@\s]+@[0-9a-f]{40} # v[0-9.]+", used):
+                unpinned.append(f"{path.relative_to(ROOT)}:{number}: {used}")
+    assert unpinned == [], "not pinned to a commit SHA with its tag as a comment"
 
 
 def test_quota_probe_output_is_declared_and_consumed() -> None:
