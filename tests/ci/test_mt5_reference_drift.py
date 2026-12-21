@@ -79,6 +79,24 @@ def test_mismatching_hash_fails_names_both_hashes(tmp_path: Path) -> None:
     assert _hash(mq5) in text  # current
 
 
+def test_changed_include_file_fails(tmp_path: Path) -> None:
+    """An EA's own ``.mqh`` changes its behaviour like the ``.mq5`` does."""
+    mq5 = b"// probe EA\n"
+    mt5_dir = _make_strategy(tmp_path, "alpha", mq5)
+    (mt5_dir / "common.mqh").write_bytes(b"// changed\n")
+    _write_manifest(
+        tmp_path / "strategies" / "alpha" / "reference",
+        {
+            "mt5/alpha.mq5": {"sha256": _hash(mq5)},
+            "mt5/common.mqh": {"sha256": _hash(b"// original\n")},
+        },
+    )
+    result = _run(tmp_path)
+    assert result.returncode == 1, result.stderr
+    assert "mt5/common.mqh changed since its references were generated" in result.stderr
+    assert "mt5/alpha.mq5 changed" not in result.stderr
+
+
 def test_missing_manifest_fails(tmp_path: Path) -> None:
     mq5 = b"// probe EA\n"
     _make_strategy(tmp_path, "alpha", mq5)
