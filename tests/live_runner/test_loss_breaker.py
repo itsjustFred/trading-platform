@@ -58,7 +58,7 @@ from shared.db.live_models import (
     LiveDeploymentModel,
     LiveExecutionModel,
 )
-from shared.models import LiveBalanceRecord, LiveDeploymentConfig, LiveSignal
+from shared.models import LiveAccountConfig, LiveBalanceRecord, LiveDeploymentConfig, LiveSignal
 from tests.helpers.adapter import FakeLiveAdapter
 
 NO_ENV = {}
@@ -3698,12 +3698,17 @@ def test_dropping_an_adapter_forgets_its_quote_gap(monkeypatch):
 
 
 def _pip_timeout_adapter() -> _PnlAdapter:
-    """A ``_PnlAdapter`` whose pip-value lookup never answers (cTrader's
-    ``TimeoutError(10, 'Deferred')`` shape is a builtin ``TimeoutError``)."""
+    """A ``_PnlAdapter`` whose pip-value lookup never answers.
+
+    It raises what cTrader raises: Twisted's own ``TimeoutError``, which is not
+    the builtin."""
+    from twisted.internet import defer
+
+    assert not issubclass(defer.TimeoutError, OSError)
 
     class _TimeoutPip(_PnlAdapter):
         async def get_pip_value(self, symbol):
-            raise TimeoutError(10, "Deferred")
+            raise defer.TimeoutError(10, "Deferred")
 
     return _TimeoutPip()
 
@@ -3766,6 +3771,45 @@ def test_persistent_transient_pip_value_miss_pages_after_grace(caplog, monkeypat
     assert alerts[0].data["symbol"] == "AAPL"
     assert alerts[0].data["account_gap_seconds"] == PNL_UNMEASURABLE_PAGE_GRACE_SECONDS
     assert alerts[0].data["first_failed_symbol"] == "AAPL"
+
+
+@pytest.mark.parametrize("reason", ["pip_value_transient", "unusable_quote"])
+def test_a_gap_that_outlives_reconnects_still_pages(caplog, monkeypatch, reason):
+    """A session that drops and comes back between polls does not end the gap:
+    the P&L was not measurable in between either."""
+    clock = [1000.0]
+    monkeypatch.setattr(loss_breaker, "_monotonic", lambda: clock[0])
+    account_id = f"acc-reconnect-{reason}"
+    _persist_fill(account_id, str(uuid4()), "AAPL", "buy", 10.0, 100.0)
+    adapter = (
+        _pip_timeout_adapter()
+        if reason == "pip_value_transient"
+        else _PnlAdapter(quote_fails=True)
+    )
+
+    connects = []
+
+    async def _connect():
+        connects.append(clock[0])
+        adapter._connected = True
+
+    adapter.connect = _connect
+    adapter.is_demo = True
+    account = LiveAccountConfig(id=account_id, broker="ctrader", name="Demo")
+
+    async def _reconnect_and_poll():
+        adapter._connected = False
+        await daemon._ensure_adapter_for_active_account(
+            account_id, {account_id: account}, {account_id: adapter}, accounts_env_values={}
+        )
+        return await account_deployment_trading_pnls(adapter, account_id, page_grace=True)
+
+    with caplog.at_level(logging.ERROR, logger=loss_breaker.logger.name):
+        for _ in range(4):
+            assert asyncio.run(_reconnect_and_poll()) is None
+            clock[0] += daemon.BALANCE_POLL_INTERVAL_SECONDS
+    assert len(connects) == 4
+    assert [alert.data["reason"] for alert in _unmeasurable_alerts(caplog)] == [reason]
 
 
 def test_unusable_pip_value_pages_on_first_miss(caplog, monkeypatch):

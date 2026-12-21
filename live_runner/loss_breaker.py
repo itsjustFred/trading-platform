@@ -790,11 +790,12 @@ def _alert_pnl_unmeasurable(
 
 
 def forget_pnl_unmeasurable_page_gaps(account_id: str) -> None:
-    """Drop ``account_id``'s graced-gap starts (its adapter was dropped).
+    """Drop ``account_id``'s graced-gap starts (its credentials were refused).
 
-    A gap that began before a reconnect must not age through the downtime:
-    the first failure after it would page at once with an inflated
-    ``account_gap_seconds`` (#663, #744).
+    A gap must not age through an auth block, which raises its own alert: the
+    first failure after it would page at once with an inflated
+    ``account_gap_seconds`` (#663, #744). An ordinary reconnect keeps the gap,
+    or a session that drops between polls would never page.
     """
     account_key = str(account_id)
     for gap_key in [

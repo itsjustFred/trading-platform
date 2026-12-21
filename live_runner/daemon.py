@@ -7208,9 +7208,6 @@ async def _ensure_adapter_for_active_account(
         )
         return
 
-    # Whatever dropped the previous adapter: a gap from before the downtime must
-    # not age through it and page on the first failure of the new session.
-    forget_pnl_unmeasurable_page_gaps(account_id)
     logger.info(
         "Adapter started for active deployment account",
         extra={"data": {"account_id": account_id, "adapter": type(adapter).__name__}},
