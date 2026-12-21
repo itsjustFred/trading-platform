@@ -266,7 +266,7 @@ def execute_strategy_module(
         sys.modules[module_name] = module
         try:
             exec(code, module.__dict__)  # noqa: S102 - the approved snapshot
-        except BaseException:
+        except BaseException:  # except-kind: propagate - restore sys.modules, re-raise
             if previous is None:
                 sys.modules.pop(module_name, None)
             else:
