@@ -6,7 +6,8 @@ import type { PortfolioSummary, PortfoliosSortField } from "../../api/types";
 import { Badge, SortTh, Table, Td, Th, THead, Tr } from "../../ui";
 import { formatFixed, formatPercent, formatSignedPercent } from "../../lib/statFormat";
 import { formatPValue } from "../../utils/stats";
-import { portfolioSummaryMetrics, summaryChips } from "../../lib/portfolioMath";
+import { countNoun } from "../../lib/countNoun";
+import { portfolioSummaryMetrics, summaryChips, summaryComponentCount } from "../../lib/portfolioMath";
 import { Sparkline } from "../../components/Sparkline";
 
 function createdDate(value: string): string {
@@ -28,7 +29,12 @@ function Chips({ portfolio }: Readonly<{ portfolio: PortfolioSummary }>) {
     ...chips.symbols.map((label) => ({ label, kind: "symbol" })),
   ];
   if (entries.length === 0) {
-    return <span className="text-muted-foreground">—</span>;
+    const count = summaryComponentCount(portfolio);
+    return count == null ? (
+      <span className="text-muted-foreground">—</span>
+    ) : (
+      <span className="text-muted-foreground">{countNoun(count, "strategy")}</span>
+    );
   }
   const visible = entries.slice(0, 4);
   const hidden = entries.length - visible.length;

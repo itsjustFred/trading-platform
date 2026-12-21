@@ -278,6 +278,17 @@ export function summaryChips(summary: Partial<PortfolioSummary>): {
   };
 }
 
+/**
+ * Number of components in the portfolio, or null when unknown. The list
+ * payload carries `strategy_count` only (no names or symbols), so this is
+ * the one component fact the list can state.
+ */
+export function summaryComponentCount(summary: Partial<PortfolioSummary>): number | null {
+  const count = summary.strategy_count;
+  if (typeof count !== "number" || !Number.isFinite(count) || count < 0) return null;
+  return count;
+}
+
 export interface BacktestFilters {
   search?: string;
   strategy?: string;
