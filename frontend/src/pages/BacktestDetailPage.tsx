@@ -97,7 +97,13 @@ interface CapmSectionProps {
   data: BacktestCapmResponse | null;
 }
 
-function CapmSection({ loading, error, data }: Readonly<CapmSectionProps>) {
+const CAPM_UNAVAILABLE_TEXT = "—";
+
+function formatCapmNumber(value: number | null, digits: number): string {
+  return value == null ? CAPM_UNAVAILABLE_TEXT : value.toFixed(digits);
+}
+
+export function CapmSection({ loading, error, data }: Readonly<CapmSectionProps>) {
   if (loading) {
     return (
       <div style={{ color: "var(--color-text-muted)", padding: "14px 0" }}>
@@ -131,20 +137,36 @@ function CapmSection({ loading, error, data }: Readonly<CapmSectionProps>) {
       >
         <StatCard
           label="Alpha (ann.)"
-          value={data.alpha * 100}
+          value={data.alpha == null ? null : data.alpha * 100}
           format="percent"
-          color={data.alpha >= 0 ? "#3fb950" : "#f85149"}
+          color={
+            data.alpha == null
+              ? undefined
+              : data.alpha >= 0
+                ? "#3fb950"
+                : "#f85149"
+          }
         />
-        <StatCard label="Beta" value={data.beta.toFixed(2)} color="#58a6ff" />
+        <StatCard
+          label="Beta"
+          value={data.beta == null ? null : data.beta.toFixed(2)}
+          color={data.beta == null ? undefined : "#58a6ff"}
+        />
         <StatCard
           label="R²"
-          value={data.r_squared.toFixed(2)}
+          value={data.r_squared == null ? null : data.r_squared.toFixed(2)}
           color="#c9d1d9"
         />
         <StatCard
           label="P-Value"
-          value={data.p_value.toFixed(3)}
-          color={data.p_value < 0.05 ? "#3fb950" : "#f85149"}
+          value={data.p_value == null ? null : data.p_value.toFixed(3)}
+          color={
+            data.p_value == null
+              ? undefined
+              : data.p_value < 0.05
+                ? "#3fb950"
+                : "#f85149"
+          }
         />
       </div>
       <CapmScatterPlot capmData={data} />
@@ -1428,20 +1450,20 @@ function CapmScatterPlot({
   const xValues = points.map((point) => point.x);
   const minX = Math.min(...xValues);
   const maxX = Math.max(...xValues);
-  const lineSegment: [{ x: number; y: number }, { x: number; y: number }] = [
-    {
-      x: minX,
-      y:
-        capmData.regression_line.slope * minX +
-        capmData.regression_line.intercept,
-    },
-    {
-      x: maxX,
-      y:
-        capmData.regression_line.slope * maxX +
-        capmData.regression_line.intercept,
-    },
-  ];
+  const regressionLine = capmData.regression_line;
+  const lineSegment: [{ x: number; y: number }, { x: number; y: number }] | null =
+    regressionLine
+      ? [
+          {
+            x: minX,
+            y: regressionLine.slope * minX + regressionLine.intercept,
+          },
+          {
+            x: maxX,
+            y: regressionLine.slope * maxX + regressionLine.intercept,
+          },
+        ]
+      : null;
 
   const formatReturn = (value: number | string) => {
     const numeric = Number(value);
@@ -1460,9 +1482,11 @@ function CapmScatterPlot({
           marginBottom: "10px",
         }}
       >
-        Beta = {capmData.beta.toFixed(2)} | Alpha ={" "}
-        {(capmData.alpha * 100).toFixed(2)}% (ann.) | R² ={" "}
-        {capmData.r_squared.toFixed(2)}
+        Beta = {formatCapmNumber(capmData.beta, 2)} | Alpha ={" "}
+        {capmData.alpha == null
+          ? CAPM_UNAVAILABLE_TEXT
+          : `${(capmData.alpha * 100).toFixed(2)}%`}{" "}
+        (ann.) | R² = {formatCapmNumber(capmData.r_squared, 2)}
       </div>
       <div
         ref={containerRef}
@@ -1513,11 +1537,13 @@ function CapmScatterPlot({
               }}
             />
             <Scatter name="Daily Returns" data={points} fill="#58a6ff" />
-            <ReferenceLine
-              segment={lineSegment}
-              stroke="#f85149"
-              strokeWidth={2}
-            />
+            {lineSegment ? (
+              <ReferenceLine
+                segment={lineSegment}
+                stroke="#f85149"
+                strokeWidth={2}
+              />
+            ) : null}
           </ScatterChart>
         ) : null}
       </div>
