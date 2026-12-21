@@ -63,7 +63,8 @@ export function formatGridPercent(
   const scale = metricScale("matrix_grid", key);
   const points = scale == null ? null : toPercentPoints(finiteOrNull(value), scale);
   if (points == null) return UNAVAILABLE_STAT_TEXT;
-  const sign = points >= 0 ? "+" : "";
+  // A win rate is a share, never a gain or loss: no sign.
+  const sign = points >= 0 && key !== "win_rate" ? "+" : "";
   return `${sign}${fixedOrExponential(points, digits)}%`;
 }
 

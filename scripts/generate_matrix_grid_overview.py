@@ -52,7 +52,18 @@ def compute_psr_from_trades(output_path: str, capital: float | None) -> float | 
             payload = json.load(fh)
     except Exception:
         return None
-    trades = payload.get('trades') if isinstance(payload, dict) else None
+    if not isinstance(payload, dict):
+        return None
+    # The run's own PSR (computed by the engine stats from the equity curve)
+    # is the number the backtest page shows; the per-trade estimate below
+    # annualises trade returns with a daily sqrt(252) and saturates near 1.0,
+    # so it is only a fallback for artifacts written without a PSR.
+    stats = payload.get('stats')
+    if isinstance(stats, dict):
+        own_psr = as_float(stats.get('psr'), None)
+        if own_psr is not None:
+            return own_psr
+    trades = payload.get('trades')
     if not isinstance(trades, list):
         return None
     meta_value = payload.get('meta')

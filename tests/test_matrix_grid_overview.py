@@ -244,3 +244,38 @@ def test_as_float_rejects_bool() -> None:
 
     assert module.as_float(True) is None
     assert module.as_float(False) is None
+
+
+def test_psr_is_the_runs_own_psr_when_the_artifact_has_one(tmp_path: Path) -> None:
+    """The overview used to estimate PSR from per-trade returns annualised with
+    sqrt(252) (a daily factor), which put PSR at 1.000 for most cells while the
+    backtest itself reported e.g. 0.9185. The run's own stat wins."""
+    module = _load_generator()
+    artifact = tmp_path / "cell.trades.json"
+    pnls = [500.0, -200.0, 800.0, -100.0, 300.0, 400.0]
+    artifact.write_text(
+        json.dumps(
+            {
+                "meta": {"initial_capital": 100000.0},
+                "trades": [{"pnl": pnl} for pnl in pnls],
+                "stats": {"psr": 0.9185},
+            }
+        ),
+        encoding="utf-8",
+    )
+
+    assert module.compute_psr_from_trades(str(artifact), 100000.0) == 0.9185
+
+
+def test_psr_falls_back_to_the_trade_estimate_for_artifacts_without_one(tmp_path: Path) -> None:
+    module = _load_generator()
+    artifact = tmp_path / "legacy.trades.json"
+    artifact.write_text(
+        json.dumps({"meta": {}, "trades": [{"pnl": p} for p in (500.0, -200.0, 800.0, -100.0)]}),
+        encoding="utf-8",
+    )
+
+    estimate = module.compute_psr_from_trades(str(artifact), 100000.0)
+
+    assert estimate is not None
+    assert 0.0 <= estimate <= 1.0

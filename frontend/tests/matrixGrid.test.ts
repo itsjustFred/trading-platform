@@ -115,7 +115,8 @@ test("drawdown is read on its declared fraction scale", () => {
 test("percent formatting follows the matrix_grid scale for each key", () => {
   // cagr and win_rate are fractions in the matrix_grid payload; net_profit_pct is points.
   assert.equal(formatGridPercent(0.08, "cagr"), "+8.00%");
-  assert.equal(formatGridPercent(0.55, "win_rate", 1), "+55.0%");
+  // A win rate is a share, not a signed change.
+  assert.equal(formatGridPercent(0.55, "win_rate", 1), "55.0%");
   assert.equal(formatGridPercent(12.5, "net_profit_pct"), "+12.50%");
   assert.equal(formatGridPercent(null, "cagr"), "—");
   assert.equal(formatGridPercent(Number.NaN, "net_profit_pct"), "—");
