@@ -355,9 +355,10 @@ curve) requires the structural replay rework deferred to 16-D2.
 > frozen engines keep realized-only curves). See
 > `docs/cross-engine-backtest-contract.md` §4b.
 
-**Pinned by:** `tests/test_engine_contract.py::TestSizingContract` (native
-sizing contract; the signal-replay sizing test was removed with the engine in
-#318).
+**Pinned by:** none — D9 governed the signal-replay engine, removed in #318
+(its sizing test went with it). The surviving native sizing basis is the
+realized-cash rule of D2, pinned by
+`tests/test_engine_behavior.py::TestSizingEquityExcludesUnrealizedPnl`.
 
 ## D10 — vectorbt: max_leverage is an independent cap; sizing semantics (F35, F7)
 

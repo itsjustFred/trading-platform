@@ -35,10 +35,13 @@ ALLOWED_FRAMEWORKS = frozenset(
         # the engines/importers that produced them). ``unknown`` is not an
         # alias — scripts still emit it as the catch-all framework.
         "stockkit",
-        "lean",
         "vectorbt",
         "pynecore",
         "unknown",
+        # ``lean`` is not deserialization-only: the QuantConnect result
+        # importer (validation/importers/quantconnect_result.py) still emits
+        # it for imported QC backtests, alongside stored pre-#318 artifacts.
+        "lean",
     }
 )
 
