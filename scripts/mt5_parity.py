@@ -409,13 +409,12 @@ def fetch_plan(config: ParityConfig, *, source: str = "dukascopy") -> dict[str, 
 
 
 #: MT5 enum spellings a .set file may carry, mapped to the values the native
-#: strategy normalisers accept. Numeric enum values (``0``/``1``/``2``)
-#: already work on the native side and pass through untouched — but only the
-#: codes the EA's enum actually defines (``_SETFILE_ENUM_CODES``); anything
-#: else is rejected loudly because the native normalisers return unknown
-#: values verbatim and the strategy would silently trade both directions.
-#: Any NEW enum-typed EA input must be registered here — an unmapped name
-#: fails plan generation instead of reaching the native side verbatim.
+#: strategy normalisers accept. A numeric value is accepted if the EA's enum
+#: defines the code (``_SETFILE_ENUM_CODES``). Any other value of a listed key
+#: fails ``write-platform-specs``: the native normalisers return unknown values
+#: verbatim, and the strategy would silently trade both directions. An enum
+#: input that is not listed here still reaches the native side verbatim, so
+#: every new enum-typed EA input must be registered.
 _SETFILE_ENUM_VALUES: dict[str, dict[str, str]] = {
     "Regime_Filter_Mode": {
         "REGIME_LOW_VOLATILITY": "low",
@@ -481,8 +480,9 @@ def _setfile_native_value(key: str, value: str) -> Any:
         mapped = enum_map.get(text.upper())
         if mapped is not None:
             return mapped
-        if text.isdigit() and int(text) in _SETFILE_ENUM_CODES[key]:
-            return text
+        if text.isdecimal() and int(text) in _SETFILE_ENUM_CODES[key]:
+            # Canonical spelling: MT5 reads ``01`` as 1, the native side does not.
+            return str(int(text))
         raise ParityError(
             f"setfile {key}={text!r} is not a known MT5 enum value "
             f"(expected one of {sorted(enum_map)} or a code in "

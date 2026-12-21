@@ -135,43 +135,51 @@ def test_setfile_fixture_plan_generates_native_params(tmp_path: Path) -> None:
     assert mt5_plan["setfile_inputs"]["Use_Candle_Close"] == "true"
 
 
-def test_unknown_enum_value_fails_plan_generation(tmp_path: Path) -> None:
-    """An enum name outside _SETFILE_ENUM_VALUES must not reach the native
+def _write_specs(tmp_path: Path, parity: Path) -> int:
+    return _run_cli(
+        "write-platform-specs",
+        "--parity",
+        str(parity),
+        "--manifest-sha",
+        "x",
+        "--source",
+        "dukascopy",
+        "--out-dir",
+        str(tmp_path / "specs"),
+    )
+
+
+@pytest.mark.parametrize(
+    ("key", "old", "value"),
+    [
+        ("Trade_Direction", "TRADE_LONG_ONLY", "TRADE_DIAGONAL"),
+        ("Trade_Direction", "TRADE_LONG_ONLY", "7"),
+        ("Regime_Filter_Mode", "1", "REGIME_SIDEWAYS"),
+        ("Regime_Filter_Mode", "1", "2"),
+    ],
+)
+def test_unknown_enum_value_fails_plan_generation(
+    tmp_path: Path, capsys: pytest.CaptureFixture[str], key: str, old: str, value: str
+) -> None:
+    """A name or code the EA's enum does not define must not reach the native
     side: ``_normalize_trade_direction`` would return it verbatim and the
     strategy would silently trade BOTH directions."""
-    parity = _strategy_tree(
-        tmp_path, old="TRADE_LONG_ONLY", new="TRADE_DIAGONAL"
-    )
-    rc = _run_cli(
-        "write-platform-specs",
-        "--parity",
-        str(parity),
-        "--manifest-sha",
-        "x",
-        "--source",
-        "dukascopy",
-        "--out-dir",
-        str(tmp_path / "specs"),
-    )
-    assert rc == 2
+    parity = _strategy_tree(tmp_path, old=f"{key}={old}", new=f"{key}={value}")
+
+    assert _write_specs(tmp_path, parity) == 2
+    assert f"{key}='{value}' is not a known MT5 enum value" in capsys.readouterr().err
 
 
-def test_out_of_range_enum_code_fails_plan_generation(tmp_path: Path) -> None:
-    """Numeric enum codes outside the EA's enum range fail loudly too:
-    ``Trade_Direction`` only defines 0..2, and '7' would normalise to a
-    value that silently trades both directions."""
+def test_zero_padded_enum_code_reaches_the_native_side_canonically(
+    tmp_path: Path,
+) -> None:
+    """MT5 reads ``01`` as code 1; the native normaliser only knows ``1``."""
     parity = _strategy_tree(
-        tmp_path, old="Trade_Direction=TRADE_LONG_ONLY", new="Trade_Direction=7"
+        tmp_path, old="Trade_Direction=TRADE_LONG_ONLY", new="Trade_Direction=01"
     )
-    rc = _run_cli(
-        "write-platform-specs",
-        "--parity",
-        str(parity),
-        "--manifest-sha",
-        "x",
-        "--source",
-        "dukascopy",
-        "--out-dir",
-        str(tmp_path / "specs"),
+
+    assert _write_specs(tmp_path, parity) == 0
+    spec = yaml.safe_load(
+        (tmp_path / "specs" / "run_000.yaml").read_text(encoding="utf-8")
     )
-    assert rc == 2
+    assert spec["params"]["Trade_Direction"] == "1"
