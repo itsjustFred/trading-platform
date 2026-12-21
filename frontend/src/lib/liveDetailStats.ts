@@ -105,7 +105,7 @@ export function normalizeLiveDetailStats(
   };
 }
 
-function incompleteReasonFor(realized: RealizedTradeStats): string | null {
+export function incompleteReasonFor(realized: RealizedTradeStats): string | null {
   if (!realized.complete) return `${realized.unpricedFills} fill(s) have an unknown price`;
   if (realized.pipComplete) return null;
   return `${realized.pipValueMissingFills} closing fill(s) have no stored pip value`;

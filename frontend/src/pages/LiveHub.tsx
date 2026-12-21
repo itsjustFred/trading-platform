@@ -33,13 +33,15 @@ import type {
   LiveDashboardResponse,
   LiveDeploymentConfig,
   LiveDeploymentStatus,
-  LiveTradeSlippage,
   StrategyMeta,
 } from "../api/types";
 import { useToast } from "../components/toastContext";
 import { describeError } from "../lib/errorMessage";
 import { liveAccountLabel, liveAccountOptionLabel } from "../lib/liveAccount";
-import { calculateRealizedTradeStats } from "../lib/livePositionMath";
+import {
+  buildLiveHubFallbackStats,
+  type LiveHubAccountStats,
+} from "../lib/liveHubStats";
 import { missingReasonFor } from "../lib/metricValue";
 import { stringifyUnknownValue } from "../lib/unknownValue";
 import { formatPercent, formatSignedUsd } from "../lib/statFormat";
@@ -76,17 +78,6 @@ type CreateDeploymentForm = {
   signal_processor: string;
   settings_json: string;
 };
-
-type LiveHubAccountStats = {
-  tradesCount: number;
-  winRate: number;
-  totalPnl: number;
-  sparkline: number[];
-  openPositions: number | null;
-  /** Why each NaN stat is missing, keyed by payload field name (G22). */
-  missingReasons?: Record<string, string>;
-};
-
 
 /** Symbol list for a new deployment: the explicit symbol filter, if any. */
 function resolveCreateSymbols(
@@ -357,7 +348,7 @@ export function LiveHubPage() {
             } catch {
               return [
                 account.id,
-                buildLiveHubFallbackStats(balanceSeries, [], openPositions, true),
+                buildLiveHubFallbackStats(balanceSeries, null, openPositions, true),
               ] as const;
             }
           }),
@@ -1409,28 +1400,6 @@ function normalizeLiveHubStats(
     sparkline: balances
       .map((item) => asFiniteNumber(item.equity, Number.NaN))
       .filter((value) => Number.isFinite(value)),
-  };
-}
-
-function buildLiveHubFallbackStats(
-  balances: LiveBalanceRecord[],
-  trades: LiveTradeSlippage[],
-  openPositions: number | null,
-  pipValueRequired: boolean,
-): LiveHubAccountStats {
-  const tradesCount = trades.length;
-  const realized = calculateRealizedTradeStats(trades, { pipValueRequired });
-  const winRate = tradesCount > 0 ? (realized.winningTrades / tradesCount) * 100 : 0;
-  const sparklineSource = balances.map((item) =>
-    asFiniteNumber(item.equity, Number.NaN),
-  );
-
-  return {
-    tradesCount,
-    winRate,
-    totalPnl: realized.totalPnl,
-    openPositions,
-    sparkline: sparklineSource.filter((value) => Number.isFinite(value)),
   };
 }
 

@@ -4410,6 +4410,15 @@ class CTraderLiveAdapter(BaseLiveAdapter, CTraderBrokerCloseScan):
             pip_value=self._ledger_pip_value_for_fill(deal_symbol),
         )
 
+    def _remember_if_unvalued(
+        self, execution: LiveExecution, deal: Any, *, broker_order_id: str, order: Any | None
+    ) -> None:
+        """Queue a recovered deal booked without a pip value for the backfill (#784)."""
+        if execution.pip_value is not None:
+            return
+        symbol = self._reconciled_deal_symbol(deal, broker_order_id=broker_order_id, order=order)
+        self._remember_unvalued_ledger_row(symbol or "", execution.id)
+
     async def _persist_recovered_deals(
         self,
         *,
@@ -4468,11 +4477,10 @@ class CTraderLiveAdapter(BaseLiveAdapter, CTraderBrokerCloseScan):
                     account_id=self.account_config_id,
                 )
             ).stored
-            if persisted and execution.pip_value is None:
-                symbol = self._reconciled_deal_symbol(
-                    deal, broker_order_id=broker_order_id, order=details_order
+            if persisted:
+                self._remember_if_unvalued(
+                    execution, deal, broker_order_id=broker_order_id, order=details_order
                 )
-                self._remember_unvalued_ledger_row(symbol or "", execution.id)
             if persisted:
                 recovered += 1
                 logger.info(

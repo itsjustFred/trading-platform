@@ -176,8 +176,8 @@ export interface RealizedTradeStats extends RealizedStats {
 }
 
 /** +1 for a buy, -1 for a sell, 0 for anything that moves no position. */
-function fillDirection(action: unknown): 1 | -1 | 0 {
-  const normalized = String(action || "").toLowerCase();
+function fillDirection(action: string | null | undefined): 1 | -1 | 0 {
+  const normalized = (action ?? "").toLowerCase();
   if (normalized === "buy") return 1;
   return normalized === "sell" ? -1 : 0;
 }

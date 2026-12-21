@@ -355,13 +355,8 @@ def _live_missing_reasons(
                 "the commission of a closed round trip is unknown"
             )
     if total_commission is None:
-        reasons["total_commission"] = (
-            f"commission is unknown for {commission_unknown_count} execution(s)"
-            + (
-                f" ({commission_corrupt_count} stored value(s) rejected as unreadable)"
-                if commission_corrupt_count
-                else ""
-            )
+        reasons["total_commission"] = _unknown_commission_reason(
+            commission_unknown_count, commission_corrupt_count
         )
     if total_trades == 0 and "win_rate" not in reasons:
         reasons["win_rate"] = "no closed round trips to measure"
@@ -374,6 +369,13 @@ def _live_missing_reasons(
         ):
             reasons[key] = "no balance snapshots recorded yet"
     return reasons
+
+
+def _unknown_commission_reason(unknown_count: int, corrupt_count: int) -> str:
+    reason = f"commission is unknown for {unknown_count} execution(s)"
+    if corrupt_count:
+        reason += f" ({corrupt_count} stored value(s) rejected as unreadable)"
+    return reason
 
 
 def _add_pip_value_reasons(
