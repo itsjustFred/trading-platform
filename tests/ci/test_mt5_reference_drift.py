@@ -1,0 +1,113 @@
+"""Regression tests for scripts/ci/check_mt5_reference_drift.py (#730).
+
+The check walks every ``strategies/*/mt5/`` that has a sibling ``reference/``
+dir and fails when a tracked source's sha256 is not in
+``reference/source_hashes.json``. All cases run against a scratch directory,
+never the committed strategies.
+"""
+
+from __future__ import annotations
+
+import json
+import subprocess
+import sys
+from pathlib import Path
+
+from tests.conftest import sandboxed_env
+
+SCRIPT = Path(__file__).resolve().parents[2] / "scripts" / "ci" / "check_mt5_reference_drift.py"
+
+
+def _make_strategy(root: Path, slug: str, mq5_bytes: bytes) -> Path:
+    """Create ``strategies/<slug>/mt5/<slug>.mq5`` and return the mt5 dir."""
+    mt5_dir = root / "strategies" / slug / "mt5"
+    mt5_dir.mkdir(parents=True)
+    (mt5_dir / f"{slug}.mq5").write_bytes(mq5_bytes)
+    return mt5_dir
+
+
+def _write_manifest(reference_dir: Path, sources: dict) -> None:
+    reference_dir.mkdir(parents=True)
+    manifest = {"strategy": reference_dir.parent.name, "sources": sources}
+    (reference_dir / "source_hashes.json").write_text(
+        json.dumps(manifest, indent=2), encoding="utf-8"
+    )
+
+
+def _run(root: Path) -> subprocess.CompletedProcess:
+    return subprocess.run(
+        [sys.executable, str(SCRIPT), "--root", str(root)],
+        env=sandboxed_env(),
+        capture_output=True,
+        text=True,
+    )
+
+
+def _hash(data: bytes) -> str:
+    import hashlib
+
+    return hashlib.sha256(data).hexdigest()
+
+
+def test_matching_hash_passes(tmp_path: Path) -> None:
+    mq5 = b"// probe EA\ninput int Period = 14;\n"
+    _make_strategy(tmp_path, "alpha", mq5)
+    reference_dir = tmp_path / "strategies" / "alpha" / "reference"
+    _write_manifest(
+        reference_dir,
+        {"mt5/alpha.mq5": {"sha256": _hash(mq5), "note": "probe"}},
+    )
+    result = _run(tmp_path)
+    assert result.returncode == 0, result.stderr
+    assert "no drift" in result.stdout
+
+
+def test_mismatching_hash_fails_names_both_hashes(tmp_path: Path) -> None:
+    mq5 = b"// probe EA\ninput int Period = 14;\n"
+    _make_strategy(tmp_path, "alpha", mq5)
+    reference_dir = tmp_path / "strategies" / "alpha" / "reference"
+    _write_manifest(
+        reference_dir,
+        {"mt5/alpha.mq5": {"sha256": "0000" * 16, "note": "stale"}},
+    )
+    result = _run(tmp_path)
+    assert result.returncode == 1, result.stderr
+    text = result.stdout + result.stderr
+    assert "strategies/alpha" in text
+    assert "mt5/alpha.mq5 changed since its references were generated" in text
+    assert "0000" * 16 in text  # recorded
+    assert _hash(mq5) in text  # current
+
+
+def test_missing_manifest_fails(tmp_path: Path) -> None:
+    mq5 = b"// probe EA\n"
+    _make_strategy(tmp_path, "alpha", mq5)
+    # reference/ dir exists but no source_hashes.json
+    (tmp_path / "strategies" / "alpha" / "reference").mkdir(parents=True)
+    result = _run(tmp_path)
+    assert result.returncode == 1, result.stderr
+    text = result.stdout + result.stderr
+    assert "source_hashes.json is missing" in text
+
+
+def test_unreferenced_mq5_fails(tmp_path: Path) -> None:
+    mq5 = b"// probe EA\n"
+    _make_strategy(tmp_path, "alpha", mq5)
+    reference_dir = tmp_path / "strategies" / "alpha" / "reference"
+    # manifest tracks a different source that does not exist
+    _write_manifest(
+        reference_dir,
+        {"mt5/other.mq5": {"sha256": _hash(b"// other\n"), "note": "stale"}},
+    )
+    result = _run(tmp_path)
+    assert result.returncode == 1, result.stderr
+    text = result.stdout + result.stderr
+    assert "no entry for mt5/alpha.mq5" in text
+
+
+def test_strategy_without_reference_is_skipped(tmp_path: Path) -> None:
+    """strategies/<slug>/mt5/ with no sibling reference/ is not checked."""
+    _make_strategy(tmp_path, "alpha", b"// probe EA\n")
+    result = _run(tmp_path)
+    assert result.returncode == 0, result.stderr
+    assert "no drift" in result.stdout

@@ -54,6 +54,10 @@ jobs:
         # Docs cite `path.py::symbol`, never `file.py:line` — the check fails
         # on line-number citations and on symbol refs that no longer resolve.
         run: uv run --no-sync --no-build python scripts/ci/check_doc_refs.py
+      - name: MT5 reference source hash drift
+        # Fails when an MT5 reference is older than the .mq5 it was produced
+        # from (see scripts/ci/check_mt5_reference_drift.py).
+        run: uv run --no-sync --no-build python scripts/ci/check_mt5_reference_drift.py
       - name: Lint packaging and import seams
         # The seam list lives in ruff-seams.toml, which extends pyproject's
         # lint config so this blocking run cannot drift from the advisory
