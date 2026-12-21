@@ -34,7 +34,7 @@ from runner.engines.rules import RULES_ARG_HELP, parse_rules_arg
 from runner.job import emit_progress_stdout
 from runner.promotion_cli import add_promote_parser
 from runner.run_request import EngineRunRequest, build_backtest_config
-from runner.slippage import SLIPPAGE_CAPABLE_ENGINES, assert_slippage_supported
+from runner.slippage import assert_slippage_supported, engine_supports_slippage
 from runner.stats import merge_canonical_stats
 from runner.universe_provenance import (
     DEFAULT_UNIVERSE_PROVIDER,
@@ -332,7 +332,7 @@ def cmd_run(args):
         # #130: on slippage-capable engines the fill-price model is
         # embedded in entry/exit prices, so `pnl` is gross of fees but
         # NET of slippage; out-of-scope engines stay fully gross.
-        "slippage_embedded": engine.name in SLIPPAGE_CAPABLE_ENGINES,
+        "slippage_embedded": engine_supports_slippage(engine.name),
     }
     # #130: every run records the slippage model used. The native adapter
     # records its per-symbol models itself; engines outside the #130 scope

@@ -1015,3 +1015,14 @@ class TestAssertSlippageSupported:
 
         assert_slippage_supported("unknown_engine", {"slippage": "none"})
         assert_slippage_supported("other_engine", None)
+
+    def test_engine_name_spelling_is_normalized(self):
+        """#318: ``get_engine`` resolves case/whitespace itself, so the
+        slippage gate must see the same engine — ``--engine NATIVE`` with a
+        declared model is native, not an unsupported engine."""
+        from runner.slippage import assert_slippage_supported
+
+        assert_slippage_supported("NATIVE", {"slippage_bps": 5.0})
+        assert_slippage_supported("  Native  ", {"slippage": "bps"})
+        with pytest.raises(ValueError, match="does not model slippage"):
+            assert_slippage_supported("LEAN", {"slippage_bps": 5.0})

@@ -79,8 +79,8 @@ from runner.fees import (
 )
 from runner.run_request import EngineRunRequest, build_engine_run
 from runner.slippage import (
-    SLIPPAGE_CAPABLE_ENGINES,
     assert_slippage_supported,
+    engine_supports_slippage,
     resolve_slippage_model,
 )
 from runner.stats import merge_canonical_stats
@@ -1282,7 +1282,7 @@ def _annotate_result(
     result.meta.data["pnl_basis"] = {
         "pnl": "gross",
         "net_pnl": "net_after_fees",
-        "slippage_embedded": engine_name in SLIPPAGE_CAPABLE_ENGINES,
+        "slippage_embedded": engine_supports_slippage(engine_name),
     }
     result.meta.data.setdefault(
         "slippage",

@@ -55,7 +55,7 @@ from runner.run_request import (
     build_backtest_config,
     check_engine_applies_rules,
 )
-from runner.slippage import SLIPPAGE_CAPABLE_ENGINES, assert_slippage_supported
+from runner.slippage import assert_slippage_supported, engine_supports_slippage
 from runner.stats import EXECUTION_CONTEXT_CELL_KEPT_KEYS, merge_canonical_stats
 from shared import backtest_store, ohlcv_store
 from shared.constants import DATA_DIR, GRID_TIMEFRAME_ALIASES, normalize_timeframe
@@ -790,7 +790,7 @@ def _stamp_cell_provenance(
     # modeled" note on every cell artifact — the same record `runner.cli
     # run` writes — never silence. Slippage-capable engines (native)
     # already recorded their per-symbol models and setdefault keeps them.
-    if engine not in SLIPPAGE_CAPABLE_ENGINES:
+    if not engine_supports_slippage(engine):
         backtest_result.meta.data.setdefault(
             "slippage",
             {

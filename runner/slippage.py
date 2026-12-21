@@ -50,6 +50,7 @@ __all__ = [
     "SlippageModel",
     "ZeroSlippage",
     "assert_slippage_supported",
+    "engine_supports_slippage",
     "resolve_slippage_model",
     "slippage_declared",
     "DEFAULT_SLIPPAGE_BPS",
@@ -184,6 +185,15 @@ SLIPPAGE_COST_PARAM_KEYS = (
 #: engine). Every other engine must reject an explicit slippage declaration
 #: instead of running gross while the user believes slippage was applied.
 SLIPPAGE_CAPABLE_ENGINES = frozenset({"native"})
+
+
+def engine_supports_slippage(engine_name: Any) -> bool:
+    """Whether ``engine_name`` resolves to a slippage-capable engine.
+
+    Normalizes case/whitespace the same way ``get_engine`` does, so a
+    mixed-case ``--engine NATIVE`` is the native engine here too (#318).
+    """
+    return str(engine_name or "").strip().lower() in SLIPPAGE_CAPABLE_ENGINES
 
 
 def _normalize_asset_class(asset_class: Any) -> str:
@@ -673,7 +683,7 @@ def assert_slippage_supported(engine_name: str, params: dict[str, Any] | None) -
     declarations are allowed everywhere: they assert the gross behaviour
     the engine already has.
     """
-    if str(engine_name) in SLIPPAGE_CAPABLE_ENGINES:
+    if engine_supports_slippage(engine_name):
         return
     if slippage_declared(params):
         raise ValueError(
