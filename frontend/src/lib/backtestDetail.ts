@@ -97,14 +97,8 @@ export function formatTradeTimestamp(iso: unknown, unixSeconds: unknown): string
   return date.toISOString().slice(0, 16).replace("T", " ");
 }
 
-export function formatTradePrice(value: number | null | undefined): string {
-  const numeric = finiteNumber(value);
-  if (numeric === null) return UNAVAILABLE_STAT_TEXT;
-  return `$${numeric.toLocaleString("en-US", {
-    minimumFractionDigits: 2,
-    maximumFractionDigits: 5,
-  })}`;
-}
+// The price rule lives in tradeFormat.ts; re-exported for existing callers.
+export { formatTradePrice } from "./tradeFormat.ts";
 
 export interface TradeRowView {
   nr: number;
@@ -459,6 +453,34 @@ export function extractBacktestConfig(
 
 /** Buy-and-hold benchmark choices offered as equity overlays. */
 export const BENCHMARK_SYMBOLS = ["SPY", "QQQ", "IWM", "DIA", "GLD", "TLT", "XAUUSD"];
+
+/** Default CAPM benchmarks, in preference order. */
+const CAPM_DEFAULT_BENCHMARKS = ["SPY", "QQQ", "IWM"];
+
+/**
+ * Benchmark the CAPM tab regresses against. A user pick wins. Otherwise use
+ * the first default the backtest does not trade: CAPM against the traded
+ * instrument is meaningless, so it is never the default.
+ */
+export function capmBenchmarkFor(chosen: string, tradedSymbols: readonly string[]): string {
+  const pick = chosen.trim();
+  if (pick !== "") return pick;
+  const traded = new Set(tradedSymbols.map((symbol) => symbol.trim().toUpperCase()));
+  return (
+    CAPM_DEFAULT_BENCHMARKS.find((symbol) => !traded.has(symbol)) ??
+    CAPM_DEFAULT_BENCHMARKS[0]
+  );
+}
+
+/** True for the CAPM endpoint's 404 "No data for <benchmark>" (an `ApiError` with status 404). */
+export function isNoBenchmarkDataError(error: unknown): boolean {
+  return (
+    typeof error === "object" &&
+    error !== null &&
+    "status" in error &&
+    error.status === 404
+  );
+}
 
 /* ── URL param parsing ─────────────────────────────────────────────────── */
 

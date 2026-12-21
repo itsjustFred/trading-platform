@@ -11,6 +11,7 @@ import {
 
 import type { BacktestCapmResponse, CapmScatterPoint } from "../../api/types";
 import { StatCard } from "../../components/StatCard";
+import { BENCHMARK_SYMBOLS } from "../../lib/backtestDetail";
 import {
   Card,
   CardBody,
@@ -18,6 +19,8 @@ import {
   CHART_COLORS,
   EmptyState,
   ErrorState,
+  Notice,
+  Select,
   Spinner,
 } from "../../ui";
 import { formatPValue, pValueColor } from "../../utils/stats";
@@ -140,13 +143,18 @@ function CapmScatter({ data }: Readonly<{ data: BacktestCapmResponse }>) {
 export function BacktestCapmTab({
   loading,
   error,
+  noBenchmarkData,
   data,
   fallbackBenchmark,
+  onBenchmarkChange,
 }: Readonly<{
   loading: boolean;
   error: string;
+  /** The backend has no price data for the benchmark (HTTP 404). Not a failure. */
+  noBenchmarkData: boolean;
   data: BacktestCapmResponse | null;
   fallbackBenchmark: string;
+  onBenchmarkChange: (symbol: string) => void;
 }>) {
   const benchmark = data?.benchmark_symbol || fallbackBenchmark || "N/A";
 
@@ -158,6 +166,27 @@ export function BacktestCapmTab({
           <Spinner label="Loading CAPM analysis…" />
         ) : error ? (
           <ErrorState title="Could not load CAPM analysis" error={error} />
+        ) : noBenchmarkData ? (
+          <Notice tone="warning">
+            <div className="flex flex-wrap items-center justify-between gap-3">
+              <span>No benchmark data for {benchmark} — pick another benchmark.</span>
+              <Select
+                aria-label="CAPM benchmark"
+                value=""
+                onChange={(event) => onBenchmarkChange(event.target.value)}
+                className="w-auto"
+              >
+                <option value="" disabled>
+                  Pick a benchmark
+                </option>
+                {BENCHMARK_SYMBOLS.filter((symbol) => symbol !== benchmark).map((symbol) => (
+                  <option key={symbol} value={symbol}>
+                    {symbol}
+                  </option>
+                ))}
+              </Select>
+            </div>
+          </Notice>
         ) : !data ? (
           <EmptyState
             title="No CAPM data"
