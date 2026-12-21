@@ -11,7 +11,9 @@ from __future__ import annotations
 import math
 
 import pandas as pd
+import pytest
 
+import viewer.http_helpers as http_helpers
 import viewer.routers.portfolios as portfolios
 
 
@@ -159,3 +161,33 @@ def test_a_stored_portfolio_reads_win_rate_and_profit_factor_from_its_trades():
     assert stats["win_rate"] == 0.5
     assert stats["profit_factor"] == 2.5
     assert stats["sharpe"] == 0.4
+
+
+@pytest.mark.parametrize("unknown", [{}, {"pnl": None}, {"pnl": "n/a"}, {"pnl": float("nan")}])
+def test_a_trade_without_a_pnl_makes_the_trade_rates_unknown_not_zero(unknown):
+    """A legacy row without a P&L is not a losing or flat trade: counting it as
+    0.0 lowered the win rate and could turn it into a measured 0."""
+    trades = [{"pnl": 10.0}, {"pnl": -5.0}, unknown]
+
+    assert portfolios._portfolio_trade_win_rate(trades) is None
+    assert http_helpers._portfolio_trade_profit_factor(trades) is None
+
+
+def test_a_stored_portfolio_with_a_pnl_less_trade_reads_unknown_rates():
+    payload = {
+        "id": "legacy",
+        "name": "Legacy",
+        "account_capital": 100000.0,
+        "components": [
+            {"component_id": "c1", "strategy_name": "s", "symbol": "EURUSD", "timeframe": "1d", "weight": 1.0}
+        ],
+        "combined_stats": {"sharpe": 0.4, "win_rate": 0.0, "profit_factor": 0.0, "net_profit": 30.0},
+        "trades": [
+            {"component_id": "c1", "symbol": "EURUSD", "entry_time_iso": "2024-01-02T00:00:00+00:00"},
+        ],
+    }
+
+    stats = http_helpers._normalize_portfolio_payload(payload)["combined_stats"]
+
+    assert stats["win_rate"] is None
+    assert stats["profit_factor"] is None

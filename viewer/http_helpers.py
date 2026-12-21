@@ -3854,30 +3854,47 @@ def _compute_strategy_contributions(
         )
     return strategy_contributions
 
+def _known_trade_pnls(trades: list[dict[str, Any]]) -> list[float] | None:
+    """Every trade's P&L, or ``None`` when one is missing or not a finite number.
+
+    A row without a P&L is not a flat trade; a rate over the rest would look
+    measured while it leaves trades out.
+    """
+    pnls: list[float] = []
+    for trade in trades:
+        pnl = _optional_float(trade.get("pnl"))
+        if pnl is None:
+            return None
+        pnls.append(pnl)
+    return pnls
+
+
 def _portfolio_trade_win_rate(trades: list[dict[str, Any]]) -> float | None:
     """Share of the combined trades with a positive (weighted) P&L, as a fraction.
 
     The combined stats are computed from the equity curve alone
     (``compute_stats(trades=[])``), which reports a measured ``0.0`` win rate
     for every portfolio; the trades are what the win rate is about. ``None``
-    when there are no trades.
+    when there are no trades or one of them has no known P&L.
     """
-    if not trades:
+    pnls = _known_trade_pnls(trades)
+    if not pnls:
         return None
-    wins = sum(1 for trade in trades if _safe_float(trade.get("pnl"), 0.0) > 0)
-    return round(wins / len(trades), 4)
+    return round(sum(1 for pnl in pnls if pnl > 0) / len(pnls), 4)
 
 
 def _portfolio_trade_profit_factor(trades: list[dict[str, Any]]) -> float | None:
     """Gross profit over gross loss of the combined (weighted) trades.
 
     Like the win rate, the equity-only ``compute_stats`` reports ``0.0`` for
-    every portfolio. ``None`` when there are no trades or no losing trade (the
-    ratio is undefined, not zero).
+    every portfolio. ``None`` when there are no trades, no losing trade (the
+    ratio is undefined, not zero) or a trade without a known P&L.
     """
-    pnls = [_safe_float(trade.get("pnl"), 0.0) for trade in trades]
+    pnls = _known_trade_pnls(trades)
+    if not pnls:
+        return None
     gross_loss = -sum(pnl for pnl in pnls if pnl < 0)
-    if not pnls or gross_loss <= 0:
+    if gross_loss <= 0:
         return None
     gross_profit = sum(pnl for pnl in pnls if pnl > 0)
     return round(gross_profit / gross_loss, 4)
