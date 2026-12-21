@@ -428,8 +428,8 @@ class FxHolidayCalendar(FxWeekCalendar):
     def _closure_intervals(
         self, start: pd.Timestamp, end: pd.Timestamp
     ) -> list[TradingInterval]:
-        first = start.tz_convert(self.zone).date() - dt.timedelta(days=2)
-        last = end.tz_convert(self.zone).date() + dt.timedelta(days=2)
+        first = _as_utc(start).tz_convert(self.zone).date() - dt.timedelta(days=2)
+        last = _as_utc(end).tz_convert(self.zone).date() + dt.timedelta(days=2)
         intervals: list[TradingInterval] = []
         for day in sorted(fx_week_closure_dates(first, last)):
             open_local = dt.datetime.combine(

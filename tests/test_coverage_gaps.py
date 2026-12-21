@@ -2320,7 +2320,7 @@ def test_fx_new_year_closure_gap_warns_rather_than_fails(tmp_path):
     )
 
     assert report["gaps"] and report["gaps"][0]["gap_days"] > 3.0
-    assert report["status"] != "failed", (
+    assert report["status"] == "warning", (
         f"a New Year closure must not fail coverage: {report}"
     )
     assert report["failed_downloads"] == []
@@ -2339,7 +2339,7 @@ def test_index_christmas_closure_gap_warns_rather_than_fails(tmp_path):
     )
 
     assert report["gaps"] and report["gaps"][0]["gap_days"] > 3.0
-    assert report["status"] != "failed", (
+    assert report["status"] == "warning", (
         f"a Christmas closure must not fail coverage: {report}"
     )
     assert report["failed_downloads"] == []
@@ -2362,7 +2362,7 @@ def test_ustec_easter_closure_gap_warns_rather_than_fails(tmp_path):
     )
 
     assert report["gaps"] and report["gaps"][0]["gap_days"] > 3.0
-    assert report["status"] != "failed", (
+    assert report["status"] == "warning", (
         f"a Good Friday closure must not fail coverage: {report}"
     )
     assert report["failed_downloads"] == []
@@ -2381,7 +2381,7 @@ def test_metals_easter_closure_gap_warns_rather_than_fails(tmp_path):
     )
 
     assert report["gaps"] and report["gaps"][0]["gap_days"] > 3.0
-    assert report["status"] != "failed", (
+    assert report["status"] == "warning", (
         f"a metals Easter closure must not fail coverage: {report}"
     )
     assert report["failed_downloads"] == []
@@ -2443,7 +2443,7 @@ def test_daily_fx_new_year_gap_warns_rather_than_fails(tmp_path):
     )
 
     assert report["gaps"] and report["gaps"][0]["gap_days"] > 3.0
-    assert report["status"] != "failed", (
+    assert report["status"] == "warning", (
         f"a daily New Year closure must not fail coverage: {report}"
     )
     assert report["failed_downloads"] == []

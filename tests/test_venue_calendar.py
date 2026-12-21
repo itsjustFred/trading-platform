@@ -1136,15 +1136,22 @@ def test_fx_week_closure_dates_compute_easter_without_a_table():
 def test_fx_holiday_calendar_removes_the_closure_days_open_time():
     calendar = venue_calendar.FxHolidayCalendar()
     plain = venue_calendar.FxWeekCalendar()
-    start = pd.Timestamp("2023-12-28T00:00:00Z")
-    end = pd.Timestamp("2024-01-05T00:00:00Z")
-    closed_minutes = calendar.trading_minutes_between(start, end)
-    open_minutes = plain.trading_minutes_between(start, end)
-    # The holiday calendar must see strictly less open time: Christmas and
-    # New Year closures are subtracted, nothing else changes.
-    assert 0 < closed_minutes < open_minutes
-    # And the difference is at least one full modeled closure day.
-    assert open_minutes - closed_minutes >= 20 * 60
+    # Mon 25 and Tue 26 December, then Mon 1 and Tue 2 January: two whole
+    # sessions each, and nothing else.
+    for first, last in (("2023-12-20", "2023-12-29"), ("2023-12-28", "2024-01-05")):
+        start, end = pd.Timestamp(first, tz="UTC"), pd.Timestamp(last, tz="UTC")
+        removed = plain.trading_minutes_between(
+            start, end
+        ) - calendar.trading_minutes_between(start, end)
+        assert removed == 2 * 24 * 60
+
+
+def test_fx_holiday_calendar_reads_naive_bounds_as_utc():
+    """Like every other venue calendar."""
+    calendar = venue_calendar.FxHolidayCalendar()
+    naive = pd.Timestamp("2023-12-20"), pd.Timestamp("2024-01-05")
+    aware = tuple(moment.tz_localize("UTC") for moment in naive)
+    assert calendar.trading_intervals(*naive) == calendar.trading_intervals(*aware)
 
 
 def test_fx_holiday_calendar_daily_dates_skip_closure_labels():
@@ -1152,8 +1159,10 @@ def test_fx_holiday_calendar_daily_dates_skip_closure_labels():
     dates = calendar.daily_bar_dates(
         pd.Timestamp("2023-12-20T00:00:00Z"), pd.Timestamp("2024-01-10T00:00:00Z")
     )
-    # New Year's Day and Jan 2 are modeled closures: their daily-bar labels
-    # are gone.
+    # Christmas, New Year's Day and Jan 2 are modeled closures: their
+    # daily-bar labels are gone.
+    assert date(2023, 12, 25) not in dates
+    assert date(2023, 12, 26) not in dates
     assert date(2024, 1, 1) not in dates
     assert date(2024, 1, 2) not in dates
     # Ordinary trading days are untouched.
