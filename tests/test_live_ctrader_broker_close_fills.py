@@ -3881,3 +3881,658 @@ def test_teardown_during_inflight_close_stream_fill_first(database) -> None:
 def test_teardown_during_inflight_close_fill_after_teardown(database) -> None:
     """Stream fill arrives only after the teardown errbacked the submit."""
     _run_teardown_during_inflight_close(database, stream_first=False)
+
+
+# ─── scan mutation-survivor pins (#544) ───────────────────────────────────────────────────────
+#
+# Each test below pins one behaviour of ``live_runner/reconciliation/ctrader_scan.py``
+# that mutation testing on PR #537 showed nothing asserted. The PR body of
+# #544's fix records which mutation each one kills.
+
+
+def _persist_fill_kwargs(signal_id: str, *, deal: Any, order: Any | None = None) -> dict[str, Any]:
+    from live_runner.ledger import writer as ledger_writer
+
+    deal_id = int(deal.dealId)
+    return {
+        "parent_signal_id": signal_id,
+        "order": order,
+        "deal": deal,
+        "order_id": CLOSE_ORDER_ID,
+        "dedupe_key": ledger_writer.ctrader_deal_dedupe_key(deal_id),
+    }
+
+
+def _dedupe_key_exists(deal_id: int) -> bool:
+    from live_runner.ledger import writer as ledger_writer
+    from live_runner.ledger.store import live_execution_dedupe_key_exists
+
+    key = ledger_writer.ctrader_deal_dedupe_key(deal_id)
+    assert key is not None
+    return live_execution_dedupe_key_exists(key)
+
+
+def test_a_zero_volume_close_is_refused_and_does_not_consume_the_dedupe_key(
+    database,
+) -> None:
+    """#544: a close deal that reads zero volume books nothing, is reported as
+    ``unusable_volume`` and leaves its dedupe key free - so a later corrected
+    redelivery of the same deal can still book."""
+    signal_id = _persist_entry(database, qty=10.0)
+    adapter = _adapter(database, position_orders={POSITION_ID: [_entry_order(signal_id)]})
+    deal = _close_deal(volume=0.0)
+
+    persisted, failure = asyncio.run(
+        adapter._persist_position_close_fill(**_persist_fill_kwargs(signal_id, deal=deal))
+    )
+
+    assert persisted == 0.0
+    assert failure is not None and failure.value == "unusable_volume"
+    assert _ledger(database) == pytest.approx(10.0)
+    assert not _dedupe_key_exists(9001)
+
+
+def _unparseable_volume_deal(**fields: Any) -> Any:
+    """A close deal whose volume fields hold something that is not a number.
+
+    A real ``ProtoOADeal`` cannot carry one (the field is a uint64), so this is the replay /
+    wrapper / future-schema case the payload readers must still refuse to read as zero (#721).
+    """
+    return SimpleNamespace(
+        dealId=9001,
+        orderId=CLOSE_ORDER_ID,
+        positionId=POSITION_ID,
+        symbolId=SYMBOL_ID,
+        executionPrice=95.0,
+        executionTimestamp=T1_MS,
+        **fields,
+    )
+
+
+@pytest.mark.parametrize(
+    ("deal_fields", "order"),
+    [
+        pytest.param({"filledVolume": "junk", "volume": "junk"}, None, id="deal-filled-volume"),
+        pytest.param({"filledVolume": 0, "volume": "junk"}, None, id="deal-volume"),
+        pytest.param({}, SimpleNamespace(executedVolume="junk"), id="order-executed-volume"),
+    ],
+)
+def test_a_close_with_an_unparseable_volume_is_flagged_unusable_not_read_as_nothing(
+    database, deal_fields: dict[str, Any], order: Any
+) -> None:
+    """#721: a close volume the broker sent and we cannot parse used to read as 0.0 - the
+    same answer as "nothing filled". It is refused as ``unusable_volume`` (never raised out
+    of the scan, never booked) and leaves the dedupe key free for a readable redelivery."""
+    signal_id = _persist_entry(database, qty=10.0)
+    adapter = _adapter(database, position_orders={POSITION_ID: [_entry_order(signal_id)]})
+    deal = _unparseable_volume_deal(**deal_fields)
+
+    persisted, failure = asyncio.run(
+        adapter._persist_position_close_fill(
+            **_persist_fill_kwargs(signal_id, deal=deal, order=order)
+        )
+    )
+
+    assert persisted == 0.0
+    assert failure is not None and failure.value == "unusable_volume"
+    assert _ledger(database) == pytest.approx(10.0)
+    assert not _dedupe_key_exists(9001)
+
+
+def test_an_unparseable_cumulative_volume_does_not_lift_the_close_cap(database) -> None:
+    """#721: the closing order's cumulative caps the booking. A garbage cumulative used to
+    read as 0.0 = "no cap"; a readable deal volume must not book past an unreadable cap."""
+    signal_id = _persist_entry(database, qty=10.0)
+    adapter = _adapter(database, position_orders={POSITION_ID: [_entry_order(signal_id)]})
+
+    persisted, failure = asyncio.run(
+        adapter._persist_position_close_fill(
+            **_persist_fill_kwargs(
+                signal_id,
+                deal=_close_deal(),
+                order=SimpleNamespace(executedVolume="junk"),
+            )
+        )
+    )
+
+    assert persisted == 0.0
+    assert failure is not None and failure.value == "unusable_volume"
+    assert _ledger(database) == pytest.approx(10.0)
+    assert not _dedupe_key_exists(9001)
+
+
+def test_the_scan_flags_a_close_deal_with_an_unparseable_volume_instead_of_skipping_it(
+    database,
+) -> None:
+    """#721: ``_reconcile_position_close_deal`` skips a zero-volume deal silently (it is no
+    fill). A deal whose volume is present but unreadable is a close the broker reported:
+    it is flagged once for the operator, books nothing and does not raise out of the pass."""
+    signal_id = _persist_entry(database, qty=10.0)
+    adapter = _reconcilable_adapter(
+        database, position_orders={POSITION_ID: [_entry_order(signal_id)]}
+    )
+    deal = _unparseable_volume_deal(
+        dealStatus=int(adapter._ProtoOADealStatus.FILLED),
+        filledVolume="junk",
+        volume="junk",
+        closePositionDetail=SimpleNamespace(closedVolume=10),
+    )
+
+    booked = asyncio.run(
+        adapter._reconcile_position_close_deal(
+            deal,
+            parent_cache={},
+            order_cache={},
+            own_order_cache={},
+            flagged_deal_ids=set(),
+            deferred_close_deals=[],
+        )
+    )
+
+    assert booked == 0
+    flags = _reconciliation_flags(database)
+    assert [flag["detail"]["cause"] for flag in flags] == ["unusable_volume"]
+    assert _ledger(database) == pytest.approx(10.0)
+
+
+def test_a_close_with_an_unreadable_symbol_is_refused_not_booked_under_a_fake_symbol(
+    database,
+) -> None:
+    """#544: a close deal that names no symbol (and no order or submit-time map
+    entry can name it) is reported as ``unusable_symbol`` rather than booked
+    against a guessed symbol; its dedupe key stays free."""
+    signal_id = _persist_entry(database, qty=10.0)
+    adapter = _adapter(database, position_orders={POSITION_ID: [_entry_order(signal_id)]})
+    deal = _close_deal()
+    deal.symbolId = 0
+    kwargs = _persist_fill_kwargs(signal_id, deal=deal)
+    kwargs["order_id"] = None
+
+    persisted, failure = asyncio.run(adapter._persist_position_close_fill(**kwargs))
+
+    assert persisted == 0.0
+    assert failure is not None and failure.value == "unusable_symbol"
+    assert _ledger(database) == pytest.approx(10.0)
+    assert not _dedupe_key_exists(9001)
+
+
+def test_a_close_with_an_epoch_zero_timestamp_is_refused_not_booked_at_1970(
+    database,
+) -> None:
+    """#544: a close deal whose execution time reads 0 is reported as
+    ``unusable_timestamp`` - the ledger is ordered by fill time, so an invented
+    epoch stamp would be uncorrectable - and its dedupe key stays free."""
+    signal_id = _persist_entry(database, qty=10.0)
+    adapter = _adapter(database, position_orders={POSITION_ID: [_entry_order(signal_id)]})
+    deal = _close_deal(timestamp_ms=0)
+    deal.utcLastUpdateTimestamp = 0
+
+    persisted, failure = asyncio.run(
+        adapter._persist_position_close_fill(**_persist_fill_kwargs(signal_id, deal=deal))
+    )
+
+    assert persisted == 0.0
+    assert failure is not None and failure.value == "unusable_timestamp"
+    assert _ledger(database) == pytest.approx(10.0)
+    assert not _dedupe_key_exists(9001)
+    assert _execution_rows_for_close(signal_id) == []
+
+
+def _execution_rows_for_close(signal_id: str) -> list[Any]:
+    with _db_core.get_session() as session:
+        return list(
+            session.exec(
+                select(LiveExecutionModel).where(
+                    LiveExecutionModel.signal_id == broker_close_signal_id(signal_id)
+                )
+            ).all()
+        )
+
+
+@pytest.mark.parametrize(
+    ("what", "expected_cause"),
+    [
+        ("volume", "unusable_volume"),
+        ("timestamp", "unusable_timestamp"),
+    ],
+)
+def test_a_stream_close_with_an_unusable_volume_or_timestamp_is_flagged_with_its_cause(
+    database, what: str, expected_cause: str
+) -> None:
+    """#544: through the stream path an unusable close is retained for
+    reconciliation (``ValueError``) and the durable flag names the exact cause
+    instead of a generic refusal."""
+    signal_id = _persist_entry(database, qty=10.0)
+    adapter = _adapter(database, position_orders={POSITION_ID: [_entry_order(signal_id)]})
+    if what == "volume":
+        order = _closing_order(volume=0.0)
+        deal = _close_deal(volume=0.0)
+    else:
+        order = _closing_order()
+        order.utcLastUpdateTimestamp = 0
+        deal = _close_deal(timestamp_ms=0)
+        deal.utcLastUpdateTimestamp = 0
+
+    with pytest.raises(ValueError, match="could not be mapped"):
+        asyncio.run(adapter._persist_execution_event(_event(order, deal)))
+
+    assert _ledger(database) == pytest.approx(10.0)
+    assert [f["detail"]["cause"] for f in _reconciliation_flags(database)] == [expected_cause]
+    assert not _dedupe_key_exists(9001)
+
+
+def _scaled_adapter(database, signal_id: str, *, volume_per_qty: float) -> CTraderLiveAdapter:
+    adapter = _adapter(database, position_orders={POSITION_ID: [_entry_order(signal_id)]})
+    adapter._symbol_props["AAPL"] = SymbolScale(
+        volume_per_qty=volume_per_qty,
+        price_digits=2,
+        min_volume=1,
+        lot_size=100.0,
+        source="test",
+    )
+    return adapter
+
+
+def test_a_close_volume_is_converted_to_qty_with_the_symbols_volume_per_qty(
+    database,
+) -> None:
+    """#544: the fixtures elsewhere use ``volume_per_qty=1.0``, where a missing
+    conversion is invisible. At 100 broker units per qty a 400-unit close is 4
+    qty and leaves 6 in the ledger (the parent-remaining cap cannot mask a
+    partial close)."""
+    signal_id = _persist_entry(database, qty=10.0)
+    adapter = _scaled_adapter(database, signal_id, volume_per_qty=100.0)
+    deal = _close_deal(volume=400.0)
+
+    persisted, failure = asyncio.run(
+        adapter._persist_position_close_fill(**_persist_fill_kwargs(signal_id, deal=deal))
+    )
+
+    assert failure is None
+    assert persisted == pytest.approx(4.0)
+    assert _ledger(database) == pytest.approx(6.0)
+
+
+def test_the_closing_orders_cumulative_cap_is_converted_with_the_same_scale(
+    database,
+) -> None:
+    """#544: the per-order cumulative cap is a quantity too. A deal slice of
+    600 units (6 qty) on an order that has executed only 400 units (4 qty) at
+    100 units per qty books 4; an unconverted cap (400 qty) would book all 6."""
+    signal_id = _persist_entry(database, qty=10.0)
+    adapter = _scaled_adapter(database, signal_id, volume_per_qty=100.0)
+    deal = _close_deal(volume=600.0)
+    order = _closing_order(volume=400.0)
+
+    persisted, failure = asyncio.run(
+        adapter._persist_position_close_fill(
+            **_persist_fill_kwargs(signal_id, deal=deal, order=order)
+        )
+    )
+
+    assert failure is None
+    assert persisted == pytest.approx(4.0)
+    assert _ledger(database) == pytest.approx(6.0)
+
+
+# ─── flag deduplication ───────────────────────────────────────────────────────
+
+
+def _count_flagged_deal_id_lookups(monkeypatch: pytest.MonkeyPatch, known: set[int]) -> list[int]:
+    from live_runner.reconciliation import ctrader_scan as scan_module
+
+    calls: list[int] = []
+
+    def lookup(_account_id: str) -> set[int]:
+        calls.append(1)
+        return set(known)
+
+    monkeypatch.setattr(scan_module, "list_live_ledger_reconciliation_deal_ids", lookup)
+    return calls
+
+
+def test_a_deal_flagged_before_this_process_is_remembered_not_requeried(
+    database, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    """#544: once the durable flag set says a deal is already flagged, the
+    in-memory set remembers it - the next flag attempt for the same deal costs
+    no database lookup and writes no second audit row."""
+    adapter = _adapter(database)
+    lookups = _count_flagged_deal_id_lookups(monkeypatch, {7001})
+
+    for _ in range(3):
+        adapter._flag_ledger_reconciliation(
+            "AAPL", "no_opening_order", {"deal_id": 7001, "position_id": POSITION_ID}
+        )
+
+    assert len(lookups) == 1
+    assert 7001 in adapter._flagged_broker_close_deals
+    assert _reconciliation_flags(database) == []
+
+
+def test_a_deal_flagged_by_this_process_is_not_flagged_again_even_if_the_durable_lookup_fails(
+    database, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    """#544: when the durable flagged-deal lookup fails, the pass runs with an
+    empty set ("flags are not deduplicated this pass"). The in-memory set is
+    then the only guard against re-flagging the same transient deal on every
+    pass - one audit row, however many passes."""
+    from live_runner.reconciliation import ctrader_scan as scan_module
+
+    _persist_entry(database, qty=10.0)
+    adapter = _reconcilable_adapter(
+        database, position_orders={POSITION_ID: []}, deal_list=[_close_deal(deal_id=9201)]
+    )
+
+    def failing_lookup(_account_id: str) -> set[int]:
+        raise RuntimeError("flag lookup down")
+
+    monkeypatch.setattr(scan_module, "list_live_ledger_reconciliation_deal_ids", failing_lookup)
+
+    for _ in range(3):
+        asyncio.run(adapter.reconcile_executions())
+
+    assert [f["detail"]["deal_id"] for f in _reconciliation_flags(database)] == [9201]
+    assert 9201 in adapter._flagged_broker_close_deals
+
+
+def test_a_close_with_no_deal_id_is_flagged_every_time_it_is_seen(database) -> None:
+    """#544: a deal with no id cannot be deduplicated, so every sighting is
+    flagged (the in-memory set must not swallow id ``0``)."""
+    adapter = _adapter(database)
+
+    for _ in range(2):
+        adapter._flag_ledger_reconciliation(
+            "AAPL", "no_position_id", {"deal_id": 0, "position_id": 0}
+        )
+        adapter._flag_ledger_reconciliation(
+            "AAPL", "no_position_id", {"deal_id": None, "position_id": 0}
+        )
+
+    assert len(_reconciliation_flags(database)) == 4
+    assert adapter._flagged_broker_close_deals == set()
+
+
+def test_a_booked_deal_does_not_resolve_a_flag_that_names_no_deal_id(database) -> None:
+    """#544: ``_resolve_booked_ledger_flag`` resolves the account:symbol target
+    only when EVERY outstanding flag names a booked deal. A sibling flag with
+    no deal id proves nothing, so the target stays unresolved."""
+    signal_id = _persist_entry(database, qty=10.0)
+    adapter = _adapter(database, position_orders={POSITION_ID: [_entry_order(signal_id)]})
+    asyncio.run(
+        adapter._persist_position_close_fill(
+            **_persist_fill_kwargs(signal_id, deal=_close_deal(deal_id=9401))
+        )
+    )
+    adapter._flag_ledger_reconciliation(
+        "AAPL", "record_refused", {"deal_id": 9401, "position_id": POSITION_ID}
+    )
+    adapter._flag_ledger_reconciliation(
+        "AAPL", "record_refused", {"position_id": POSITION_ID}  # no deal id at all
+    )
+
+    asyncio.run(
+        adapter._resolve_booked_ledger_flag(
+            "AAPL", 9401, parent_signal_id=signal_id, persisted_qty=10.0
+        )
+    )
+
+    assert _resolved_flag_rows(database) == []
+    assert list_unresolved_ledger_reconciliation_flags(ACCOUNT) == [f"{ACCOUNT}:AAPL"]
+
+
+# ─── the already-booked skip ──────────────────────────────────────────────────
+
+
+def _reconcile_one_deal(adapter: CTraderLiveAdapter, deal: Any, *, flagged: set[int]) -> int:
+    return asyncio.run(
+        adapter._reconcile_position_close_deal(
+            deal,
+            parent_cache={},
+            order_cache={},
+            own_order_cache={},
+            flagged_deal_ids=flagged,
+            deferred_close_deals=[],
+        )
+    )
+
+
+def test_an_already_booked_deal_is_skipped_before_attribution_and_broker_reads(
+    database,
+) -> None:
+    """#544: the dedupe check in the reconcile pass runs BEFORE parent
+    attribution. A deal the ledger already holds must not be re-flagged as an
+    unattributable close because its opener can no longer be read, and must
+    not cost an order-list read."""
+    signal_id = _persist_entry(database, qty=10.0)
+    adapter = _reconcilable_adapter(
+        database, position_orders={POSITION_ID: [_entry_order(signal_id)]}
+    )
+    asyncio.run(
+        adapter._persist_position_close_fill(
+            **_persist_fill_kwargs(signal_id, deal=_close_deal(deal_id=9501))
+        )
+    )
+    assert _dedupe_key_exists(9501)
+
+    second = _reconcilable_adapter(database, position_orders={POSITION_ID: []})
+    recovered = _reconcile_one_deal(second, _close_deal(deal_id=9501), flagged=set())
+
+    assert recovered == 0
+    assert _order_list_requests(second) == []
+    assert _reconciliation_flags(database) == []
+
+
+def test_an_already_booked_deal_still_flagged_resolves_its_stale_flag(database) -> None:
+    """#544: the early already-booked skip is also where a stale flag on that
+    deal is superseded as resolved-by-booking (the flag set the pass loaded
+    names the deal, and the ledger now holds it)."""
+    signal_id = _persist_entry(database, qty=10.0)
+    adapter = _reconcilable_adapter(
+        database, position_orders={POSITION_ID: [_entry_order(signal_id)]}
+    )
+    adapter._flag_ledger_reconciliation(
+        "AAPL", "record_refused", {"deal_id": 9502, "position_id": POSITION_ID}
+    )
+    asyncio.run(
+        adapter._persist_position_close_fill(
+            **_persist_fill_kwargs(signal_id, deal=_close_deal(deal_id=9502))
+        )
+    )
+
+    recovered = _reconcile_one_deal(adapter, _close_deal(deal_id=9502), flagged={9502})
+
+    assert recovered == 0
+    assert len(_resolved_flag_rows(database)) == 1
+    assert list_unresolved_ledger_reconciliation_flags(ACCOUNT) == []
+
+
+# ─── scan ranges and cursor ───────────────────────────────────────────────────
+
+HOUR_MS = 60 * 60 * 1000
+
+
+def test_scan_ranges_that_share_an_edge_merge_but_a_one_ms_gap_does_not(database) -> None:
+    """#544: ``[from, to)`` ranges abutting at a boundary merge into one scan
+    request; a 1 ms gap keeps them apart (a deal stamped inside the gap must
+    still be covered by exactly one of the two)."""
+    adapter = _adapter(database)
+
+    assert adapter._merge_scan_ranges([[0, 10], [10, 20]]) == [[0, 20]]
+    assert adapter._merge_scan_ranges([[10, 20], [0, 10]]) == [[0, 20]]
+    assert adapter._merge_scan_ranges([[0, 10], [11, 20]]) == [[0, 10], [11, 20]]
+
+
+def test_abutting_pending_ranges_from_the_cursor_are_scanned_as_one_range(database) -> None:
+    """#544: the persisted cursor's pending ranges are merged with the same
+    shared-edge rule before scanning, so two abutting leftovers cost one
+    deal-list window, not two."""
+    adapter = _adapter(database)
+    now_ms = int(time.time() * 1000)
+    floor_ms = now_ms - 7 * 24 * HOUR_MS
+    start = now_ms - 3 * 24 * HOUR_MS
+    state = {
+        "top_ms": now_ms + 10_000,  # no fresh gap above the cursor
+        "floor_ms": 1,  # no reopened band below it
+        "pending": [[start, start + 2 * HOUR_MS], [start + 2 * HOUR_MS, start + 5 * HOUR_MS]],
+    }
+    from live_runner.accounts_store import set_live_adapter_state
+    from live_runner.reconciliation.ctrader_scan import BROKER_CLOSE_SCAN_STATE_KEY
+
+    set_live_adapter_state(ACCOUNT, BROKER_CLOSE_SCAN_STATE_KEY, state)
+
+    pending = asyncio.run(
+        adapter._broker_close_scan_pending_ranges(floor_ms=floor_ms, now_ms=now_ms)
+    )
+
+    assert pending == [[start, start + 5 * HOUR_MS]]
+
+
+def test_a_flagged_window_with_no_deal_id_is_never_dropped_as_booked() -> None:
+    """#544: ``broker_close_scan_pending_ranges`` drops a flagged retry window
+    only for a positive deal id the ledger holds; a window whose flag names no
+    deal (id 0) is retried even if ``0`` somehow sits in the booked set."""
+    from live_runner.reconciliation.ctrader_scan import broker_close_scan_pending_ranges
+
+    state = {"top_ms": 1_000_000, "floor_ms": 1}
+    flagged = [(0, [100, 200]), (5, [300, 400])]
+
+    pending = broker_close_scan_pending_ranges(
+        state, flagged, {0, 5}, floor_ms=1, now_ms=1_000_000
+    )
+
+    assert [100, 200] in pending
+    assert [300, 400] not in pending
+
+
+def test_deal_retry_ranges_use_the_scan_window_for_an_undated_deal_and_the_band_for_an_unknown_one(
+    database,
+) -> None:
+    """#544: a failed deal re-queues the narrow window around its own
+    timestamp; one without a readable timestamp falls back to the (copied)
+    scan window that returned it, and with no window on record to the whole
+    scanned band rather than being lost."""
+    adapter = _adapter(database)
+    dated = _close_deal(deal_id=1, timestamp_ms=T1_MS)
+    undated = _close_deal(deal_id=2, timestamp_ms=0)
+    undated.utcLastUpdateTimestamp = 0
+    unknown = _close_deal(deal_id=3, timestamp_ms=0)
+    unknown.utcLastUpdateTimestamp = 0
+    scanned = [T0_MS, T0_MS + 7 * 24 * HOUR_MS]
+    margin = 5 * 60 * 1000
+
+    ranges = adapter._broker_close_deal_retry_ranges(
+        [dated, undated, unknown],
+        {id(dated): [1, 2], id(undated): scanned},
+        floor_ms=T0_MS - 1000,
+        now_ms=T1_MS + 1000,
+    )
+
+    assert ranges[0] == [T1_MS - margin, T1_MS + margin]
+    assert ranges[1] == scanned
+    assert ranges[1] is not scanned
+    assert ranges[2] == [T0_MS - 1000, T1_MS + 1000]
+
+
+def test_a_late_deal_below_the_previous_covered_top_is_caught_by_the_cursor_overlap(
+    database,
+) -> None:
+    """#544: broker-side visibility lag - a deal stamped 30 minutes BEFORE the
+    previous pass's covered top, but only shown by the deal list afterwards -
+    is still read on the next pass (overlap is one hour) and booked."""
+    signal_id = _persist_entry(database, qty=10.0)
+    first = _reconcilable_adapter(
+        database, position_orders={POSITION_ID: [_entry_order(signal_id)]}, deal_list=[]
+    )
+    asyncio.run(first.reconcile_executions())
+    covered_top_ms = max(to_ms for _, to_ms in _deal_windows(first))
+    assert _ledger(database) == pytest.approx(10.0)
+
+    late = _close_deal(deal_id=9601, timestamp_ms=covered_top_ms - HOUR_MS // 2)
+    second = _reconcilable_adapter(
+        database,
+        position_orders={POSITION_ID: [_entry_order(signal_id)]},
+        deal_list=[late],
+        order_details={CLOSE_ORDER_ID: _closing_order()},
+    )
+    asyncio.run(second.reconcile_executions())
+
+    assert _ledger(database) == pytest.approx(0.0)
+    assert min(from_ms for from_ms, _ in _deal_windows(second)) == covered_top_ms - HOUR_MS
+
+
+def test_the_reconcile_floor_and_order_window_reach_one_day_before_the_oldest_open_lot(
+    database,
+) -> None:
+    """#544: an open lot's opener can predate the lot's own timestamp, so both
+    the deal-list floor and the opening-order window start exactly 24 hours
+    before the oldest open lot (asserted with literals, so editing the margin
+    constant cannot move the expectation with it)."""
+    lot_at = datetime.now(timezone.utc) - timedelta(days=10)
+    lot_ms = int(lot_at.timestamp() * 1000)
+    signal_id = _persist_entry(database, qty=10.0, at=lot_at)
+    adapter = _reconcilable_adapter(
+        database, position_orders={POSITION_ID: [_entry_order(signal_id)]}, deal_list=[]
+    )
+
+    asyncio.run(adapter.reconcile_executions())
+    order_from_ms, _order_to_ms = asyncio.run(adapter._broker_close_order_window())
+
+    assert min(from_ms for from_ms, _ in _deal_windows(adapter)) == lot_ms - 24 * HOUR_MS
+    assert order_from_ms == lot_ms - 24 * HOUR_MS
+
+
+def _pending_cursor(ranges: list[list[int]]) -> dict[str, Any]:
+    return {"top_ms": int(time.time() * 1000) + 3_600_000, "floor_ms": 1, "pending": ranges}
+
+
+def _scan_with_cursor(
+    database, ranges: list[list[int]], *, fail: Any
+) -> tuple[CTraderLiveAdapter, list[list[int]]]:
+    """Run one reconcile pass over ``ranges`` pending on the cursor; return the
+    adapter and the pending ranges persisted afterwards."""
+    from live_runner.accounts_store import get_live_adapter_state, set_live_adapter_state
+    from live_runner.reconciliation.ctrader_scan import BROKER_CLOSE_SCAN_STATE_KEY
+
+    _persist_entry(database, qty=10.0)
+    set_live_adapter_state(ACCOUNT, BROKER_CLOSE_SCAN_STATE_KEY, _pending_cursor(ranges))
+    adapter = _reconcilable_adapter(database, deal_list=[], deal_list_fail_predicate=fail)
+    asyncio.run(adapter.reconcile_executions())
+    state = get_live_adapter_state(ACCOUNT, BROKER_CLOSE_SCAN_STATE_KEY) or {}
+    return adapter, state["pending"]
+
+
+def _five_disjoint_ranges() -> list[list[int]]:
+    now_ms = int(time.time() * 1000)
+    base = now_ms - 5 * 24 * HOUR_MS
+    return [[base + i * 12 * HOUR_MS, base + i * 12 * HOUR_MS + HOUR_MS] for i in range(5)]
+
+
+def test_the_scan_stops_after_three_consecutive_failed_ranges(database) -> None:
+    """#544: a flapping broker ends the pass at the third consecutive failed
+    deal-list range - exactly three requests - and every range stays pending
+    for the next pass."""
+    ranges = _five_disjoint_ranges()
+
+    adapter, pending = _scan_with_cursor(database, ranges, fail=lambda _f, _t: True)
+
+    assert len(_deal_windows(adapter)) == 3
+    assert sorted(pending) == sorted(ranges)
+
+
+def test_a_success_between_failures_resets_the_consecutive_failure_count(database) -> None:
+    """#544: failures only stop the scan when CONSECUTIVE. With the third range
+    succeeding, two failures + success + two failures never reaches three in a
+    row, so all five ranges are requested (newest range first)."""
+    ranges = _five_disjoint_ranges()
+    newest_first = sorted(ranges, key=lambda pair: pair[1], reverse=True)
+    succeeding = newest_first[2]
+
+    adapter, pending = _scan_with_cursor(
+        database,
+        ranges,
+        fail=lambda from_ms, _to_ms: not (succeeding[0] <= from_ms < succeeding[1]),
+    )
+
+    assert len(_deal_windows(adapter)) == 5
+    assert sorted(pending) == sorted(r for r in ranges if r != succeeding)

@@ -53,8 +53,8 @@ def mk_ohlcv(symbol: str, base: float, source: str, asset_class: str, timeframe:
         o = base + i * 0.2
         c = o + (0.4 if i % 2 == 0 else -0.3)
         h = max(o, c) + 0.3
-        l = min(o, c) - 0.3
-        rows.append({"timestamp": t, "open": o, "high": h, "low": l, "close": c, "volume": 1000 + i})
+        low = min(o, c) - 0.3
+        rows.append({"timestamp": t, "open": o, "high": h, "low": low, "close": c, "volume": 1000 + i})
     df = pd.DataFrame(rows)
     ohlcv_store.write_frame(
         DATA_DIR, source, symbol, timeframe, df, asset_class=asset_class

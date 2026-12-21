@@ -30,6 +30,7 @@ import pandas as pd
 import pytest
 
 from runner.engine import TradeEngine
+from runner.engine_pkg.orders import Order, OrderType
 from runner.engines import contract
 from runner.engines.base import BacktestConfig
 from tests.helpers import with_zero_fees
@@ -1565,3 +1566,426 @@ def test_pending_entry_stats_keys_match_contract() -> None:
     assert set(result.stats["pending_entry_orders"]) == set(
         contract.PENDING_ENTRY_STAT_KEYS
     )
+
+
+# ─── entry_fill.price_side names the price a pending fill was formed from (#533)
+
+
+def test_market_entry_labels_the_open() -> None:
+    result = _run(_frame(_flat_bars(6)), {0: {"sl_price": 95.0}})
+
+    assert result.trades[0].meta["entry_fill"]["price_side"] == "open"
+
+
+def test_buy_stop_intrabar_level_fill_is_labelled_stop() -> None:
+    bars = [*_flat_bars(3), (100.0, 106.0, 99.8, 100.5), *_flat_bars(3)]
+    result = _run(_frame(bars), {0: _entry_stop_fields(105.0)})
+
+    trade = result.trades[0]
+    assert trade.entry_price == pytest.approx(105.0)
+    assert trade.meta["entry_fill"]["price_side"] == "stop"
+
+
+def test_sell_stop_intrabar_level_fill_is_labelled_stop() -> None:
+    bid = [*_flat_bars(3), (100.0, 100.2, 99.4, 100.0), *_flat_bars(2)]
+    result = _run(
+        _frame(bid, two_sided=True),
+        {0: {"entry_order_type": "stop", "entry_price": 99.6, "sl_price": 104.0}},
+        direction="SHORT",
+    )
+
+    trade = result.trades[0]
+    assert trade.entry_price == pytest.approx(99.6)
+    assert trade.meta["entry_fill"]["price_side"] == "stop"
+
+
+def test_stop_gap_through_open_fill_is_labelled_open() -> None:
+    bars = [*_flat_bars(2), (106.0, 107.0, 105.5, 106.5), *_flat_bars(2)]
+    result = _run(_frame(bars), {0: _entry_stop_fields(105.0)})
+
+    trade = result.trades[0]
+    assert trade.entry_price == pytest.approx(106.0)
+    assert trade.meta["entry_fill"]["price_side"] == "open"
+
+
+def test_stop_open_exactly_on_the_level_is_labelled_open() -> None:
+    """Open == level is a gap-through open fill by the engine's own
+    ``>=`` rule: the label follows the rule, never the price equality."""
+    bars = [*_flat_bars(2), (105.0, 106.0, 104.8, 105.5), *_flat_bars(2)]
+    result = _run(_frame(bars), {0: _entry_stop_fields(105.0)})
+
+    trade = result.trades[0]
+    assert trade.entry_price == pytest.approx(105.0)
+    assert trade.meta["entry_fill"]["price_side"] == "open"
+
+
+def test_buy_limit_level_fill_is_labelled_limit() -> None:
+    bars = [*_flat_bars(2), (100.0, 100.3, 94.0, 99.0), *_flat_bars(3)]
+    result = _run(
+        _frame(bars),
+        {0: {"entry_order_type": "limit", "entry_price": 95.0, "sl_price": 90.0}},
+    )
+
+    trade = result.trades[0]
+    assert trade.entry_price == pytest.approx(95.0)
+    assert trade.meta["entry_fill"]["price_side"] == "limit"
+
+
+def test_sell_limit_level_fill_is_labelled_limit() -> None:
+    bars = [*_flat_bars(2), (100.0, 100.7, 99.8, 100.2), *_flat_bars(2)]
+    result = _run(
+        _frame(bars),
+        {0: {"entry_order_type": "limit", "entry_price": 100.5, "sl_price": 105.0}},
+        direction="SHORT",
+    )
+
+    trade = result.trades[0]
+    assert trade.entry_price == pytest.approx(100.5)
+    assert trade.meta["entry_fill"]["price_side"] == "limit"
+
+
+def test_limit_open_better_than_level_fill_is_labelled_open() -> None:
+    bars = [*_flat_bars(2), (94.0, 96.0, 93.0, 95.5), *_flat_bars(2)]
+    result = _run(
+        _frame(bars),
+        {0: {"entry_order_type": "limit", "entry_price": 95.0, "sl_price": 90.0}},
+    )
+
+    trade = result.trades[0]
+    assert trade.entry_price == pytest.approx(94.0)
+    assert trade.meta["entry_fill"]["price_side"] == "open"
+
+
+@pytest.mark.parametrize(
+    ("sub_bars", "expected_price", "expected_side"),
+    [
+        # The pre-expiry sub-bar opens through the stop: open fill.
+        ([(106.0, 107.0, 105.5, 106.5), (106.5, 107.0, 106.0, 106.8)], 106.0, "open"),
+        # The pre-expiry sub-bar touches the stop intrabar: level fill.
+        ([(100.0, 106.0, 99.5, 105.5), (105.5, 106.0, 105.0, 105.8)], 105.0, "stop"),
+    ],
+)
+def test_expiry_clipped_stop_fill_is_labelled_by_its_sub_bar(
+    sub_bars: list[tuple[float, float, float, float]],
+    expected_price: float,
+    expected_side: str,
+) -> None:
+    """The expiry-clipped fill path forms its price on the triggering
+    sub-bar, so the label follows that sub-bar's open/level rule."""
+    bars = [(100.0, 100.2, 99.8, 100.0), (100.0, 107.0, 99.5, 105.5), *_flat_bars(2)]
+    intrabar = _m1_subbars(
+        "2024-01-01 01:00",
+        [*sub_bars, (105.8, 106.0, 105.2, 105.6), (105.6, 106.0, 105.2, 105.6)],
+    )
+    result = _run(
+        _frame(bars),
+        {
+            0: _entry_stop_fields(
+                105.0, entry_expiry_time="2024-01-01T01:45:00+00:00"
+            )
+        },
+        modeling_resolution="15m",
+        intrabar=intrabar,
+    )
+
+    trade = result.trades[0]
+    assert trade.entry_price == pytest.approx(expected_price)
+    assert trade.meta["entry_fill"]["price_side"] == expected_side
+
+
+@pytest.mark.parametrize(
+    ("order_type", "direction", "trigger_open", "expected"),
+    [
+        ("stop", "LONG", 105.0, "open"),
+        ("stop", "LONG", 104.9, "stop"),
+        ("stop", "SHORT", 95.0, "open"),
+        ("stop", "SHORT", 95.1, "stop"),
+        ("limit", "LONG", 95.0, "open"),
+        ("limit", "LONG", 95.1, "limit"),
+        ("limit", "SHORT", 95.0, "open"),
+        ("limit", "SHORT", 94.9, "limit"),
+        # Stop-limit: the open fills only when it gapped through the stop AND
+        # the limit is marketable there; otherwise the order rests at its limit.
+        ("stop_limit", "LONG", 105.0, "open"),
+        ("stop_limit", "LONG", 104.0, "limit"),
+        ("stop_limit", "LONG", 106.5, "limit"),
+        ("stop_limit", "SHORT", 95.0, "open"),
+        ("stop_limit", "SHORT", 96.0, "limit"),
+        ("stop_limit", "SHORT", 93.5, "limit"),
+    ],
+)
+def test_pending_entry_price_side_follows_the_fill_price_rules(
+    order_type: str, direction: str, trigger_open: float, expected: str
+) -> None:
+    """The label mirrors the open-vs-level decision of the fill price rules
+    (``_pending_stop_fill_price`` / ``_pending_stop_limit_fill_price``)."""
+    long_ = direction == "LONG"
+    if order_type == "stop_limit":
+        stop, limit = (105.0, 106.0) if long_ else (95.0, 94.0)
+    elif order_type == "stop":
+        stop, limit = 105.0 if long_ else 95.0, None
+    else:
+        stop, limit = None, 95.0
+    order = Order(
+        symbol="TEST",
+        direction=direction,
+        order_type=OrderType(order_type),
+        created_index=0,
+        created_time="2024-01-01T00:00:00+00:00",
+        quantity=1.0,
+        stop_price=stop,
+        limit_price=limit,
+    )
+
+    fills_at_open = TradeEngine._pending_entry_fills_at_open(order, trigger_open)
+    label = (
+        "open" if fills_at_open else TradeEngine._pending_entry_level_side(order)
+    )
+    assert label == expected
+
+
+# ─── MAE/MFE of a mid-bar pending fill start at the trigger (#533) ───────────
+#
+# Reporting only: every price/quantity/pnl below is asserted next to the
+# excursion and equals what the engine booked before #533 (P&L unchanged).
+
+
+def test_stop_fill_bar_mae_ignores_the_pre_trigger_sub_bars() -> None:
+    """The first sub-bar trades down to 94 BEFORE the 105 stop triggers. With
+    M1 data MAE counts only the trigger sub-bar onward (low 99.5), not 94."""
+    bars = [
+        (100.0, 100.2, 99.8, 100.0),
+        (100.0, 106.0, 94.0, 105.5),
+        (105.5, 105.7, 105.3, 105.5),
+        (105.5, 105.7, 105.3, 105.5),
+    ]
+    intrabar = _m1_subbars(
+        "2024-01-01 01:00",
+        [
+            (100.0, 104.0, 94.0, 100.0),
+            (100.0, 106.0, 99.5, 105.5),
+            (105.5, 106.0, 105.0, 105.8),
+            (105.8, 106.0, 105.2, 105.6),
+        ],
+    )
+    result = _run(
+        _frame(bars),
+        {0: _entry_stop_fields(105.0, sl_price=95.0)},
+        modeling_resolution="15m",
+        intrabar=intrabar,
+    )
+
+    trade = result.trades[0]
+    # P&L side: identical to the pre-fix run.
+    assert trade.entry_price == pytest.approx(105.0)
+    assert trade.quantity == pytest.approx(100.0)
+    assert trade.pnl == pytest.approx(50.0)
+    assert trade.meta["exit_reason"] == "end_of_data"
+    # Reporting side: (99.5 - 105) * 100, not (94 - 105) * 100.
+    assert trade.mae == pytest.approx(-550.0)
+    assert trade.mfe == pytest.approx(100.0)
+
+
+def test_first_sub_bar_level_fill_scopes_excursion_to_the_sub_bars() -> None:
+    """A stop that triggers on the bar's FIRST sub-bar is a level fill stamped
+    at the bar time. Its SL/TP re-check runs on the sub-bar extremes, so its
+    MAE/MFE must use the same basis rather than the parent bar's cells. Here
+    the parent bar's low cell (90) is below every sub-bar low (99)."""
+    bars = [
+        (100.0, 100.2, 99.8, 100.0),
+        (104.0, 106.0, 90.0, 105.5),
+        (105.5, 105.7, 105.3, 105.5),
+        (105.5, 105.7, 105.3, 105.5),
+    ]
+    intrabar = _m1_subbars(
+        "2024-01-01 01:00",
+        [
+            (104.0, 106.0, 99.0, 105.5),
+            (105.5, 106.0, 105.0, 105.8),
+            (105.8, 106.0, 105.2, 105.6),
+            (105.6, 105.9, 105.3, 105.5),
+        ],
+    )
+    result = _run(
+        _frame(bars),
+        {0: _entry_stop_fields(105.0, sl_price=95.0)},
+        modeling_resolution="15m",
+        intrabar=intrabar,
+    )
+
+    trade = result.trades[0]
+    assert trade.meta["entry_fill"]["price_side"] == "stop"
+    assert trade.entry_price == pytest.approx(105.0)
+    assert trade.meta["exit_reason"] == "end_of_data"
+    # (99 - 105) * 100 from the sub-bars, not (90 - 105) * 100 from the cell.
+    assert trade.mae == pytest.approx(-600.0)
+
+
+def test_limit_fill_bar_mfe_ignores_the_pre_trigger_sub_bars() -> None:
+    """The first sub-bar spikes to 108 BEFORE the 100 buy-limit fills."""
+    bars = [
+        (100.0, 100.2, 99.8, 100.0),
+        (103.0, 108.0, 99.5, 102.0),
+        (102.0, 102.5, 101.5, 102.0),
+        (102.0, 102.5, 101.5, 102.0),
+    ]
+    intrabar = _m1_subbars(
+        "2024-01-01 01:00",
+        [
+            (103.0, 108.0, 101.0, 102.0),
+            (102.0, 102.5, 99.5, 101.0),
+            (101.0, 103.0, 100.5, 102.0),
+            (102.0, 104.0, 101.0, 103.0),
+        ],
+    )
+    fields = {"entry_order_type": "limit", "entry_price": 100.0, "sl_price": 95.0}
+    result = _run(
+        _frame(bars), {0: fields}, modeling_resolution="15m", intrabar=intrabar
+    )
+
+    trade = result.trades[0]
+    assert trade.entry_price == pytest.approx(100.0)
+    assert trade.quantity == pytest.approx(200.0)
+    assert trade.pnl == pytest.approx(400.0)
+    assert trade.meta["entry_fill"]["price_side"] == "limit"
+    # (104 - 100) * 200 after the trigger, not (108 - 100) * 200.
+    assert trade.mfe == pytest.approx(800.0)
+    assert trade.mae == pytest.approx(-100.0)
+
+    # Without intrabar data nothing can place the trigger: the documented
+    # whole-bar behaviour stays (and so does every price/pnl figure).
+    whole_bar = _run(_frame(bars), {0: fields})
+    whole = whole_bar.trades[0]
+    assert whole.mfe == pytest.approx(1600.0)
+    assert whole.mae == pytest.approx(-100.0)
+    assert (whole.entry_price, whole.quantity, whole.pnl) == (
+        trade.entry_price,
+        trade.quantity,
+        trade.pnl,
+    )
+
+
+def test_short_stop_fill_bar_mae_ignores_the_pre_trigger_sub_bars() -> None:
+    """SHORT sell-stop at 95: the first sub-bar spikes to 99 (adverse for a
+    short) before the stop triggers, so that high is not the trade's MAE."""
+    bars = [
+        (100.0, 100.2, 99.8, 100.0),
+        (100.0, 100.0, 93.0, 94.0),
+        (94.0, 94.2, 93.8, 94.0),
+        (94.0, 94.2, 93.8, 94.0),
+    ]
+    intrabar = _m1_subbars(
+        "2024-01-01 01:00",
+        [
+            (100.0, 100.0, 96.0, 97.0),
+            (97.0, 97.5, 94.5, 95.0),
+            (95.0, 95.5, 93.0, 94.0),
+            (94.0, 94.5, 93.5, 94.0),
+        ],
+    )
+    result = _run(
+        _frame(bars),
+        {0: {"entry_order_type": "stop", "entry_price": 95.0, "sl_price": 105.0}},
+        direction="SHORT",
+        modeling_resolution="15m",
+        intrabar=intrabar,
+    )
+
+    trade = result.trades[0]
+    assert trade.entry_price == pytest.approx(95.0)
+    assert trade.quantity == pytest.approx(100.0)
+    # Trigger sub-bar onward: highest 97.5 -> (95 - 97.5) * 100.
+    assert trade.mae == pytest.approx(-250.0)
+    assert trade.mfe == pytest.approx(200.0)
+
+
+def test_fill_bar_stop_out_mfe_ignores_the_pre_trigger_sub_bars() -> None:
+    """A fill-bar stop-out takes the scoped path too: MFE after the 100 limit
+    fill is the 101 high, not the 108 the bar printed before the fill."""
+    bars = [
+        (100.0, 100.2, 99.8, 100.0),
+        (103.0, 108.0, 94.0, 95.0),
+        (95.0, 95.2, 94.8, 95.0),
+        (95.0, 95.2, 94.8, 95.0),
+    ]
+    intrabar = _m1_subbars(
+        "2024-01-01 01:00",
+        [
+            (103.0, 108.0, 101.0, 102.0),
+            (101.0, 101.0, 99.5, 100.5),
+            (100.5, 101.0, 94.0, 95.0),
+            (95.0, 95.5, 94.5, 95.0),
+        ],
+    )
+    result = _run(
+        _frame(bars),
+        {0: {"entry_order_type": "limit", "entry_price": 100.0, "sl_price": 95.0}},
+        modeling_resolution="15m",
+        intrabar=intrabar,
+    )
+
+    trade = result.trades[0]
+    assert trade.meta["exit_reason"] == "stop_loss"
+    assert trade.entry_price == pytest.approx(100.0)
+    assert trade.exits[-1].price == pytest.approx(95.0)
+    assert trade.quantity == pytest.approx(200.0)
+    assert trade.pnl == pytest.approx(-1000.0)
+    # Stop-capped adverse side; favourable side starts at the trigger sub-bar
+    # (high 101), not the 108 the bar printed before the fill.
+    assert trade.mae == pytest.approx(-1000.0)
+    assert trade.mfe == pytest.approx(200.0)
+
+
+def test_gap_fill_bar_keeps_the_whole_bar_excursion_with_intrabar() -> None:
+    """A gap-through fill exists from the bar's open, so the whole bar is
+    post-entry: the excursion is unchanged by intrabar data."""
+    bars = [
+        (100.0, 100.2, 99.8, 100.0),
+        (106.0, 109.0, 104.0, 107.0),
+        (107.0, 107.2, 106.8, 107.0),
+        (107.0, 107.2, 106.8, 107.0),
+    ]
+    intrabar = _m1_subbars(
+        "2024-01-01 01:00",
+        [
+            (106.0, 109.0, 105.5, 108.0),
+            (108.0, 108.5, 104.0, 105.0),
+            (105.0, 107.0, 104.5, 106.0),
+            (106.0, 107.5, 105.5, 107.0),
+        ],
+    )
+    fields = _entry_stop_fields(105.0, sl_price=100.0)
+    scoped = _run(_frame(bars), {0: fields}, modeling_resolution="15m", intrabar=intrabar)
+    whole = _run(_frame(bars), {0: fields})
+
+    for result in (scoped, whole):
+        trade = result.trades[0]
+        assert trade.entry_price == pytest.approx(106.0)
+        assert trade.meta["entry_fill"]["price_side"] == "open"
+        assert trade.mfe == pytest.approx((109.0 - 106.0) * trade.quantity)
+        assert trade.mae == pytest.approx((104.0 - 106.0) * trade.quantity)
+
+
+def test_market_fill_bar_excursion_is_unchanged_by_intrabar_data() -> None:
+    bars = [
+        (100.0, 100.2, 99.8, 100.0),
+        (100.0, 103.0, 98.0, 101.0),
+        *_flat_bars(2, 101.0),
+    ]
+    intrabar = _m1_subbars(
+        "2024-01-01 01:00",
+        [
+            (100.0, 100.5, 98.0, 99.0),
+            (99.0, 103.0, 98.5, 102.0),
+            (102.0, 102.5, 101.0, 101.5),
+            (101.5, 102.0, 100.5, 101.0),
+        ],
+    )
+    fields = {"sl_price": 90.0}
+    scoped = _run(_frame(bars), {0: fields}, modeling_resolution="15m", intrabar=intrabar)
+    whole = _run(_frame(bars), {0: fields})
+
+    assert scoped.trades[0].mae == whole.trades[0].mae
+    assert scoped.trades[0].mfe == whole.trades[0].mfe
+    assert scoped.trades[0].mae == pytest.approx(-2.0 * scoped.trades[0].quantity)
+    assert scoped.trades[0].mfe == pytest.approx(3.0 * scoped.trades[0].quantity)

@@ -2,6 +2,7 @@ from __future__ import annotations
 
 import asyncio
 import inspect
+import logging
 import math
 import os
 import re
@@ -32,6 +33,7 @@ from live_runner.accounts_env import resolve_env_value
 from live_runner.accounts_store import (
     get_live_adapter_state,
     set_live_adapter_state,
+    update_live_adapter_state,
 )
 from live_runner.alpaca_fees import (
     ACTIVITY_WINDOW_OVERLAP,
@@ -165,9 +167,18 @@ _ALPACA_ORDER_LOOKUP_MAX_PAGES = 25
 _ORDER_SCAN_AFTER_MARGIN = timedelta(minutes=5)
 #: ``live_adapter_state`` key holding the re-protect reconcile ``after`` bound.
 _REPROTECT_RECONCILE_STATE_KEY = "alpaca_reprotect_reconcile_after"
+#: ``live_adapter_state`` key holding the stop restores a flatten could not
+#: complete yet (#686), so a daemon restart does not forget a naked position.
+_PENDING_STOP_RESTORE_STATE_KEY = "alpaca_pending_stop_restores"
 #: Bound on remembered ``close_position`` order ids used to classify flatten
 #: fills (#350 review); flattens are rare events, so this only guards leaks.
 _FLATTEN_ORDER_ID_LIMIT = 500
+#: Bound on remembered unsettled entry-parent cancels (#649). A stuck cancel
+#: is rare, so this only guards leaks.
+_UNSETTLED_ENTRY_CANCEL_LIMIT = 500
+#: Tries the #649 follow-up gives a re-protection that placed nothing before
+#: it gives up with a CRITICAL (#699 re-check).
+_REPROTECT_FOLLOW_UP_ATTEMPTS = 3
 #: How long a ``close_position`` submit counts as "in flight" for fill
 #: attribution: the stream can deliver the fill before the HTTP response
 #: hands back the broker order id to remember (#350 review).
@@ -456,6 +467,12 @@ def _order_symbol(order: Any) -> str:
 def _order_side(order: Any) -> str:
     """The order's side as ``buy``/``sell``, whether it arrives as an enum or a string."""
     return _enum_text(_order_attr(order, "side", ""))
+
+
+def _stop_side_text(order: Any) -> str | None:
+    """``"buy"``/``"sell"`` from an order's side, or ``None`` when unreadable."""
+    side = _order_side(order).strip().lower()
+    return side if side in ("buy", "sell") else None
 
 
 def _order_lookup_symbols(symbol: str) -> set[str]:
@@ -1324,17 +1341,6 @@ def _optional_display_money(value: Any, entry: dict[str, Any], field: str) -> fl
         return None
 
 
-def _to_float(value: Any, *, default: float = 0.0) -> float:
-    if value is None:
-        return default
-    if isinstance(value, Decimal):
-        return float(value)
-    try:
-        return float(value)
-    except (TypeError, ValueError):
-        return default
-
-
 def _positive_finite(value: Any) -> float | None:
     """``value`` as a finite, positive float, or ``None`` when it is missing or unusable."""
     if value is None or isinstance(value, bool):
@@ -1484,6 +1490,22 @@ class _RestingLeg(NamedTuple):
     parent: Any
 
 
+class _UnsettledEntryCancel(NamedTuple):
+    """An accepted entry-parent cancel that did not settle inside the bound (#649).
+
+    ``order`` is the pre-cancel listing (it carries the bracket legs the
+    re-protection reads its levels from), ``refs`` the cancel refs that named
+    it - so the follow-up can report them ``executed`` instead of letting a
+    retried sweep read the vanished order as "already gone".
+    """
+
+    symbol: str
+    order: Any
+    refs: frozenset[str]
+    #: Re-protections of its fill already tried and failed (#699 re-check).
+    reprotect_attempts: int = 0
+
+
 class _LivePosition(NamedTuple):
     """The broker's current position on a symbol.
 
@@ -1498,6 +1520,87 @@ class _LivePosition(NamedTuple):
     flat: bool
     stop_qty: float | None = None
     stop_side: str | None = None
+
+
+class _PendingStopRestore(NamedTuple):
+    """A stop a flatten cancelled and could not put back yet (#621, #686).
+
+    ``stop_side`` is the reducing side of the position the stop was cut from
+    (``"sell"`` for a long), or ``None`` when that position could not be read.
+    A carried level is only valid for a position on the same side: the symbol
+    can have been closed and reopened the other way in between.
+    """
+
+    stop_price: float | None
+    settling: frozenset[str]
+    stop_side: str | None = None
+
+
+def _merge_carried_restore(
+    symbol: str,
+    carried: _PendingStopRestore | None,
+    stop_price: float | None,
+    cancelled: frozenset[str],
+) -> tuple[float | None, frozenset[str], float | None]:
+    """Fold a carried restore into this flatten's: ``(stop_price, settling, unsided_level)``.
+
+    The carried ids stay settling. A carried level fills in only when this
+    flatten read none. A level carried without a side came from a position
+    nobody could read, so nothing can tell whether it belongs to the position
+    now open - a long's level on a short is a buy stop below the market. It is
+    returned as ``unsided_level`` (kept, never placed) instead.
+    """
+    if carried is None:
+        return stop_price, cancelled, None
+    settling = cancelled | carried.settling
+    if carried.stop_side is not None or carried.stop_price is None:
+        return (
+            stop_price if stop_price is not None else carried.stop_price,
+            settling,
+            None,
+        )
+    if stop_price is None:
+        logger.critical(
+            "Not placing a carried stop level: the side is unknown, so it may belong "
+            "to a position on the other side; the position is unprotected until a "
+            "stop is placed",
+            extra={"data": {"symbol": symbol, "carried_stop_price": carried.stop_price}},
+        )
+    return stop_price, settling, carried.stop_price
+
+
+def _pending_stop_restore_row(restore: _PendingStopRestore) -> dict[str, Any]:
+    """The stored JSON shape of one pending restore."""
+    return {
+        "stop_price": restore.stop_price,
+        "settling": sorted(restore.settling),
+        "stop_side": restore.stop_side,
+    }
+
+
+def _parse_pending_stop_restore(raw: Any) -> _PendingStopRestore | None:
+    """A stored pending restore, or ``None`` when the row is not one."""
+    if not isinstance(raw, dict):
+        return None
+    price = raw.get("stop_price")
+    settling = raw.get("settling")
+    side = raw.get("stop_side")
+    if price is not None:
+        if isinstance(price, bool) or not isinstance(price, (int, float)):
+            return None
+        try:
+            # A JSON integer can be larger than any float: float() raises then,
+            # and so would math.isfinite on the int itself.
+            price = float(price)
+        except OverflowError:
+            return None
+        if not math.isfinite(price) or price <= 0:
+            return None
+    if not isinstance(settling, list) or not all(isinstance(i, str) for i in settling):
+        return None
+    if side not in (None, "buy", "sell"):
+        return None
+    return _PendingStopRestore(price, frozenset(settling), side)
 
 
 def _is_flat(qty: float) -> bool:
@@ -1842,14 +1945,15 @@ class AlpacaLiveAdapter(BaseLiveAdapter):
         # threads; dict ops are atomic under the GIL.
         self._flatten_in_flight: dict[str, tuple[float, str | None]] = {}
         # Stops a flatten cancelled and could not put back yet (#621):
-        # flatten-marker key -> (stop price, ids of the cancelled orders). The
-        # next flatten's book no longer lists the cancelled stop once its
-        # cancel has settled, so without this the retry would neither know a
-        # protection was removed nor at which level to restore it, and the
-        # naked position would go unreported. Kept until a restore succeeds or
-        # the position is closed or flat. In memory only: a daemon restart
-        # loses it.
-        self._pending_stop_restores: dict[str, tuple[float | None, frozenset[str]]] = {}
+        # flatten-marker key -> _PendingStopRestore. The next flatten's book no
+        # longer lists the cancelled stop once its cancel has settled, so
+        # without this the retry would neither know a protection was removed
+        # nor at which level to restore it, and the naked position would go
+        # unreported. Kept until a restore succeeds or the position is closed,
+        # flat or on the other side. Written through to ``live_adapter_state``
+        # and read back on first use, so a daemon restart keeps it (#686).
+        self._pending_stop_restores: dict[str, _PendingStopRestore] = {}
+        self._pending_stop_restores_loaded = False
         # The earliest crypto fill is fixed history once found: the FILL-history scan behind
         # ``backfill_commissions`` runs once and later passes answer from this cache
         # instead of re-paging up to ``MAX_ACTIVITY_PAGES`` requests every pass. Only a found
@@ -1871,6 +1975,17 @@ class AlpacaLiveAdapter(BaseLiveAdapter):
         # literal ``0.0`` would read as "just ran" and throttle the first
         # periodic pass forever.
         self._expired_stop_heal_last_run = float("-inf")
+        # Entry-parent cancels the broker accepted but that had not settled
+        # when ``cancel_orders`` returned (still listed, or unreadable). The
+        # parent can still fill partly and then settle ``canceled``, which
+        # cascades onto its bracket legs; the next ``cancel_orders`` on the
+        # symbol reads each one by id again and re-protects such a fill
+        # (#649). In memory only: after a restart the protective-stop
+        # maintenance scan's canceled-leg alert is the backstop.
+        self._unsettled_entry_cancels: dict[str, _UnsettledEntryCancel] = {}
+        # Entry parents whose fill was re-protected (insertion-ordered, bounded
+        # by ``_UNSETTLED_ENTRY_CANCEL_LIMIT``): see ``_entry_already_reprotected``.
+        self._reprotected_entry_parents: dict[str, None] = {}
         # A persistent scan failure (for example an order history that
         # outgrows the page budget) would otherwise log an ERROR every tick;
         # the ERROR is throttled to one per heal interval, repeats log at
@@ -2756,14 +2871,19 @@ class AlpacaLiveAdapter(BaseLiveAdapter):
             if entry_signal_id is None:
                 for item in targets:
                     item_status = _order_status(item)
-                    item_filled = _to_float(
-                        _order_attr(item, "filled_qty", None), default=0.0
-                    )
-                    if (
-                        item_status in {"filled", "partially_filled"}
-                        and math.isfinite(item_filled)
-                        and item_filled > 0.0
-                    ):
+                    if item_status not in {"filled", "partially_filled"}:
+                        continue
+                    try:
+                        item_filled = parse_optional(
+                            _order_attr(item, "filled_qty", None)
+                        )
+                    except MoneyParseError:
+                        # A fill-status order whose quantity cannot be read is a fill we
+                        # cannot size, not an unfilled one: flag it like any other
+                        # unattributed fill instead of reading it as 0.0 and moving on
+                        # (#721). The flag is once per broker order id.
+                        item_filled = math.inf
+                    if item_filled is not None and item_filled > 0.0:
                         flag_key = (
                             _bracket_leg_key(_order_attr(item, "id"))
                             or _control_order_id(_order_attr(item, "id"))
@@ -3703,7 +3823,6 @@ class AlpacaLiveAdapter(BaseLiveAdapter):
         # OCO container an exit re-places, #145) goes too, while a terminal one
         # (a filled bracket parent) cannot be cancelled and is skipped.
         cancel_ids = _ancestor_ids_excluding_terminal(order_id, ancestors)
-        qty = _to_float(_order_attr(order, "qty", None), default=0.0)
         found[order_id] = {
             "order_id": order_id,
             "cancel_ids": cancel_ids,
@@ -3711,7 +3830,10 @@ class AlpacaLiveAdapter(BaseLiveAdapter):
             "order_type": order_type,
             "stop_price": _positive_finite(_order_attr(order, "stop_price", None)),
             "limit_price": _positive_finite(_order_attr(order, "limit_price", None)),
-            "qty": qty if math.isfinite(qty) and qty > 0 else None,
+            # ``None`` is "unreadable" (absent, unparseable, non-finite or non-positive): the
+            # re-protect path alerts and keeps its marker pending rather than counting it as
+            # covered or as zero (#350, #721).
+            "qty": _positive_finite(_order_attr(order, "qty", None)),
         }
 
     async def _exit_protection_candidates(
@@ -4825,7 +4947,19 @@ class AlpacaLiveAdapter(BaseLiveAdapter):
             or not math.isfinite(float(exit_qty))
         ):
             return
-        filled_qty = _to_float(_order_attr(fresh, "filled_qty", None), default=0.0)
+        try:
+            filled_qty = parse_money(_order_attr(fresh, "filled_qty", None))
+        except MoneyParseError as exc:
+            # Neither a full nor a short fill is proven: the marker stays for the connect
+            # replay, and the log says the quantity was unreadable rather than letting it
+            # pass as an under-fill of 0.0 (#721).
+            logger.warning(
+                "Alpaca exit marker for %s stays pending: the exit order's "
+                "filled_qty is unreadable: %r",
+                plan.get("symbol"),
+                exc,
+            )
+            return
         if filled_qty + self.position_qty_tolerance(str(plan.get("symbol") or "")) < float(
             exit_qty
         ):
@@ -6096,6 +6230,10 @@ class AlpacaLiveAdapter(BaseLiveAdapter):
         the bound other waiters face. They time out at
         ``ACCOUNT_ORDER_LOCK_TIMEOUT_SECONDS`` (120 s), refuse rather than
         size or submit on a stale read, and are retried next tick (#574).
+        That count assumes an uncontended database: an abandoned flatten also
+        writes its pending stop restore durably under this lock (#686, #692),
+        and a contended SQLite write waits up to its 30 s busy timeout, so a
+        few symbols whose writes contend already reach the bound.
         """
         loop = asyncio.get_running_loop()
         state = getattr(self, "_order_book_lock_state", None)
@@ -6495,7 +6633,9 @@ class AlpacaLiveAdapter(BaseLiveAdapter):
 
         Matches a working order on its broker ``id`` or ``client_order_id``
         (the persisted signal id) and only when the order's symbol is
-        ``symbol``. Only top-level orders are considered - never nested
+        ``symbol`` (in any of its spellings). A ref naming a working order on
+        another symbol is reported ``unidentified``, never cancelled and never
+        skipped silently (#642). Only top-level orders are considered - never nested
         bracket legs, which are position protection, not entries. The order
         book lock is held so the read and the cancels see one snapshot.
         """
@@ -6503,21 +6643,35 @@ class AlpacaLiveAdapter(BaseLiveAdapter):
         refs = {str(ref).strip() for ref in order_refs if str(ref or "").strip()}
         if not refs or not wanted_symbol:
             return ControlOutcome()
+        # Compared on ``crypto_pair_key`` like every other book reader here
+        # (``_book_symbol_matches``): crypto orders are listed as ``BTC/USD``
+        # while the store says ``BTCUSD``, and an order listed without a
+        # symbol is this symbol's, never "another" one.
+        wanted_key = crypto_pair_key(wanted_symbol)
         async with self._order_book_lock():
             client = await self._require_trading_client()
+            (
+                named,
+                executed,
+                followed_up,
+                failed,
+            ) = await self._follow_up_unsettled_entry_cancels(
+                client, wanted_symbol, refs
+            )
             orders = await self._list_open_orders(client)
             completed = 0
             unidentified: list[str] = []
-            failed: list[str] = []
-            named: set[str] = set()
             cancel_accepted: set[str] = set()
             refs_by_order: dict[str, set[str]] = {}
             listed_by_id: dict[str, Any] = {}
             planned: set[str] = set()
-            executed: set[str] = set()
+            # Accepted cancels proven settled (cancelled, expired or filled);
+            # the rest are followed up on the next call (#649).
+            settled_ids: set[str] = set()
+            # Entry parents whose fill this pass tried to re-protect and
+            # placed nothing: handed to the follow-up's bounded retry.
+            reprotect_failed: set[str] = set()
             for order in orders:
-                if _order_symbol(order) != wanted_symbol:
-                    continue
                 order_id = _control_order_id(_order_attr(order, "id"))
                 client_order_id = _control_order_id(
                     _order_attr(order, "client_order_id")
@@ -6527,6 +6681,16 @@ class AlpacaLiveAdapter(BaseLiveAdapter):
                 )
                 if not matched:
                     continue
+                if not _book_symbol_matches(_order_symbol(order), wanted_key):
+                    # A ref naming a working order on ANOTHER symbol is a
+                    # cross-symbol collision: it cannot be proven this
+                    # cancel's to act on, and skipping it silently would let
+                    # a still-working order rest while the outcome reads
+                    # complete. Reported like cTrader's
+                    # ``cancel_orders_by_symbol`` does (#642); its refs stay
+                    # ``unmatched`` since they named nothing on ``symbol``.
+                    unidentified.append(f"order:{order_id or client_order_id}")
+                    continue
                 order_refs = {
                     ref for ref in (order_id, client_order_id) if ref in refs
                 }
@@ -6535,6 +6699,11 @@ class AlpacaLiveAdapter(BaseLiveAdapter):
                     unidentified.append(
                         f"order:{client_order_id or _order_attr(order, 'id', None)!r}"
                     )
+                    continue
+                if order_id in followed_up:
+                    # Read terminal by id a moment ago and followed up there;
+                    # the listing lags that read (#569). Planning it again
+                    # would re-protect the same fill twice (#699 re-check).
                     continue
                 refs_by_order[order_id] = order_refs
                 listed_by_id[order_id] = order
@@ -6562,10 +6731,15 @@ class AlpacaLiveAdapter(BaseLiveAdapter):
                     settled_plan = await self._settled_pending_fill_plan(
                         client, order, reprotect_plan, wanted_symbol
                     )
-                    if settled_plan is not None:
-                        await self._place_pending_fill_protection(
+                    if settled_plan is not None and not (
+                        self._entry_already_reprotected(order_id)
+                    ):
+                        if await self._place_pending_fill_protection(
                             client, settled_plan
-                        )
+                        ):
+                            self._record_entry_reprotect(order_id)
+                        else:
+                            reprotect_failed.add(order_id)
             pending_cancel: list[str] = []
             if cancel_accepted:
                 # Alpaca keeps an accepted cancel listed until it settles -
@@ -6627,27 +6801,122 @@ class AlpacaLiveAdapter(BaseLiveAdapter):
                         if _order_has_executed_qty(settled) or (
                             settled_status == "filled"
                         ):
+                            settled_ids.add(cleared_id)
                             executed |= refs_by_order.get(cleared_id, set())
                             if (
                                 settled_status in {"canceled", "expired"}
                                 and cleared_id not in planned
+                                and not self._entry_already_reprotected(cleared_id)
                             ):
                                 # It filled partly while the cancel was in
                                 # flight and the cascade cancelled its legs:
                                 # no pre-cancel plan covered it (Opus bundle
                                 # 132 E2).
-                                await self._reprotect_fill_during_cancel(
+                                if await self._reprotect_fill_during_cancel(
                                     client,
                                     listed_by_id.get(cleared_id, settled),
                                     wanted_symbol,
-                                )
+                                ):
+                                    self._record_entry_reprotect(cleared_id)
+                                elif (
+                                    _order_class_text(listed_by_id.get(cleared_id))
+                                    in _ENTRY_ORDER_CLASSES
+                                ):
+                                    reprotect_failed.add(cleared_id)
                             continue
                         if settled_status in {"canceled", "expired"}:
+                            settled_ids.add(cleared_id)
                             continue
                         if settled_status == "pending_cancel":
                             pending_cancel.append(cleared_id)
                         else:
                             failed.append(f"verify:{cleared_id}:{settled_status}")
+            # Read before ``_remember_unsettled_entry_cancels`` drops every
+            # handled id: a retry keeps counting toward the bound.
+            prior_attempts = {
+                order_id: entry.reprotect_attempts
+                for order_id, entry in self._unsettled_entry_cancels.items()
+                if order_id in reprotect_failed
+            }
+            self._remember_unsettled_entry_cancels(
+                wanted_symbol,
+                {
+                    order_id: (listed_by_id[order_id], refs_by_order[order_id])
+                    for order_id in sorted(cancel_accepted - settled_ids - planned)
+                },
+                handled=cancel_accepted,
+            )
+            for order_id in sorted(reprotect_failed):
+                # A re-protection on the pre-cancel plan or the in-flight
+                # route that placed nothing gets the same bounded retry and
+                # outstanding report as the follow-up's own (#699 re-check).
+                listed = listed_by_id[order_id]
+                if (
+                    order_id not in self._unsettled_entry_cancels
+                    and len(self._unsettled_entry_cancels)
+                    >= _UNSETTLED_ENTRY_CANCEL_LIMIT
+                ):
+                    logger.critical(
+                        "ALERT: Alpaca re-protection of entry %s on %s placed "
+                        "nothing, and %d entry cancels are already being "
+                        "followed up; this one is not retried - the filled "
+                        "shares may be unprotected",
+                        order_id,
+                        wanted_symbol,
+                        len(self._unsettled_entry_cancels),
+                        extra={
+                            "data": {
+                                "account_id": self.account_id,
+                                "symbol": wanted_symbol,
+                                "order_id": order_id,
+                                "filled_qty": _order_attr(listed, "filled_qty", None),
+                            }
+                        },
+                    )
+                    continue
+                attempts = prior_attempts.get(order_id, 0) + 1
+                if attempts >= _REPROTECT_FOLLOW_UP_ATTEMPTS:
+                    self._unsettled_entry_cancels.pop(order_id, None)
+                    logger.critical(
+                        "ALERT: Alpaca entry %s on %s filled during its cancel "
+                        "and %d re-protection attempts placed nothing; giving "
+                        "up - the filled shares may be unprotected",
+                        order_id,
+                        wanted_symbol,
+                        attempts,
+                        extra={
+                            "data": {
+                                "account_id": self.account_id,
+                                "symbol": wanted_symbol,
+                                "order_id": order_id,
+                                "filled_qty": _order_attr(listed, "filled_qty", None),
+                            }
+                        },
+                    )
+                    continue
+                self._unsettled_entry_cancels[order_id] = _UnsettledEntryCancel(
+                    symbol=wanted_symbol,
+                    order=listed,
+                    refs=frozenset(refs_by_order[order_id]),
+                    reprotect_attempts=attempts,
+                )
+                failed.append(f"reprotect:{order_id}")
+                logger.warning(
+                    "Alpaca re-protection of entry %s on %s placed nothing "
+                    "(attempt %d of %d); retried on the next cancel pass",
+                    order_id,
+                    wanted_symbol,
+                    attempts,
+                    _REPROTECT_FOLLOW_UP_ATTEMPTS,
+                    extra={
+                        "data": {
+                            "account_id": self.account_id,
+                            "symbol": wanted_symbol,
+                            "order_id": order_id,
+                            "filled_qty": _order_attr(listed, "filled_qty", None),
+                        }
+                    },
+                )
         return ControlOutcome(
             completed=completed,
             unidentified=tuple(unidentified),
@@ -6656,6 +6925,243 @@ class AlpacaLiveAdapter(BaseLiveAdapter):
             unmatched=tuple(sorted(refs - named)),
             executed=tuple(sorted(executed)),
         )
+
+    def _remember_unsettled_entry_cancels(
+        self,
+        symbol: str,
+        unsettled: Mapping[str, tuple[Any, set[str]]],
+        *,
+        handled: Collection[str],
+    ) -> None:
+        """Remember accepted entry-parent cancels that have not settled (#649).
+
+        Only bracket/OTO parents: their cancel cascades onto the legs that
+        protect a fill, so a partial fill that lands after the settle bound
+        is unprotected. A parent with a pre-cancel re-protection plan is
+        left to that plan's own stuck-parent alert; one whose re-protection
+        (on any route) placed nothing is remembered by ``cancel_orders``
+        itself for the follow-up's bounded retry.
+
+        ``handled`` is every order this pass cancelled again. Each one is
+        dropped from memory first: this pass already settled it, re-protected
+        it or planned for it. Only the ones in ``unsettled`` are put back, so
+        a later pass never follows up (and re-protects) a fill twice (#699
+        verify F1). A newly stuck cancel is named at ERROR so an operator can
+        tie a later bare position to it. A repeat on a later pass logs at
+        WARNING, so the per-tick retry does not bury the alert channel.
+        """
+        previously = {
+            order_id
+            for order_id in handled
+            if self._unsettled_entry_cancels.pop(order_id, None) is not None
+        }
+        for order_id, (order, order_refs) in unsettled.items():
+            if _order_class_text(order) not in _ENTRY_ORDER_CLASSES:
+                continue
+            if (
+                order_id not in previously
+                and len(self._unsettled_entry_cancels)
+                >= _UNSETTLED_ENTRY_CANCEL_LIMIT
+            ):
+                # Leak guard only: a stuck cancel is rare. Past the cap the
+                # cancel is still reported outstanding to its caller, which
+                # retries it, but it is no longer followed up by id.
+                logger.error(
+                    "Alpaca entry cancel %s on %s did not settle, and %d "
+                    "unsettled entry cancels are already being followed up; "
+                    "this one is not - check its position's stop by hand",
+                    order_id,
+                    symbol,
+                    len(self._unsettled_entry_cancels),
+                    extra={
+                        "data": {
+                            "account_id": self.account_id,
+                            "symbol": symbol,
+                            "order_id": order_id,
+                        }
+                    },
+                )
+                continue
+            self._unsettled_entry_cancels[order_id] = _UnsettledEntryCancel(
+                symbol=symbol, order=order, refs=frozenset(order_refs)
+            )
+            logger.log(
+                logging.WARNING if order_id in previously else logging.ERROR,
+                "Alpaca entry cancel %s on %s did not settle inside the verify "
+                "bound; a fill that lands before it settles loses its bracket "
+                "stop. The next cancel pass on %s re-reads it and re-protects "
+                "such a fill",
+                order_id,
+                symbol,
+                symbol,
+                extra={
+                    "data": {
+                        "account_id": self.account_id,
+                        "symbol": symbol,
+                        "order_id": order_id,
+                    }
+                },
+            )
+
+    def _entry_already_reprotected(self, order_id: str) -> bool:
+        """Whether entry parent ``order_id``'s fill was already re-protected.
+
+        A parent's fill gets at most one completed re-protection per process.
+        The follow-up, the pre-cancel plan and the in-flight branch can each
+        see the same settled parent, because the open listing lags the by-id
+        read (#569). A second full-size OCO over one fill would be refused
+        for reserved quantity, or would over-reduce (#699 re-check). Only a
+        COMPLETED placement is recorded (``_record_entry_reprotect``). An
+        attempt that placed nothing leaves the parent open to the next
+        route or pass.
+        """
+        if order_id not in self._reprotected_entry_parents:
+            return False
+        logger.warning(
+            "Alpaca entry %s was already re-protected; not placing a "
+            "second OCO over the same fill",
+            order_id,
+            extra={"data": {"account_id": self.account_id, "order_id": order_id}},
+        )
+        return True
+
+    def _record_entry_reprotect(self, order_id: str) -> None:
+        """Record a completed re-protection of ``order_id`` (bounded, oldest out)."""
+        self._reprotected_entry_parents[order_id] = None
+        while len(self._reprotected_entry_parents) > _UNSETTLED_ENTRY_CANCEL_LIMIT:
+            del self._reprotected_entry_parents[
+                next(iter(self._reprotected_entry_parents))
+            ]
+
+    async def _follow_up_unsettled_entry_cancels(
+        self, client: Any, symbol: str, refs: set[str]
+    ) -> tuple[set[str], set[str], set[str], list[str]]:
+        """Settle the remembered entry cancels on ``symbol``.
+
+        Returns ``(named, executed, followed_up, failed)``. ``followed_up``
+        holds the ids this follow-up owns: the rest of the pass must not
+        handle them again, even while the open listing still shows them.
+        ``failed`` names a re-protection that placed nothing. That parent stays
+        remembered and is retried on the next pass, up to
+        ``_REPROTECT_FOLLOW_UP_ATTEMPTS`` tries, so the caller's outcome stays
+        outstanding instead of reading complete over a bare fill.
+
+        Each remembered parent is read by id. One still working stays
+        remembered. One that settled ``canceled``/``expired`` with executed
+        quantity filled in the race and its legs were cancelled with it: it
+        is re-protected through ``_reprotect_fill_during_cancel`` (which
+        alerts CRITICAL when it cannot be). ``filled`` kept its live bracket
+        legs, and fill-less ``canceled``/``expired`` is a plain retirement.
+        The refs of a settled parent that this call was handed are returned
+        as named - and as executed when it filled - so a retry reports them
+        the way the first call would have, never as "already gone". Any
+        other terminal status (``replaced``, ``rejected``, ``done_for_day``)
+        cannot be followed and is an ERROR; its refs stay unmatched.
+        """
+        named: set[str] = set()
+        executed: set[str] = set()
+        followed_up: set[str] = set()
+        failed: list[str] = []
+        for order_id, pending in list(self._unsettled_entry_cancels.items()):
+            if pending.symbol != symbol:
+                continue
+            try:
+                settled = await asyncio.to_thread(client.get_order_by_id, order_id)
+            except Exception as exc:  # except-kind: money-decision
+                logger.warning(
+                    "Alpaca unsettled entry cancel %s on %s is still "
+                    "unreadable (%s); retried on the next cancel pass",
+                    order_id,
+                    symbol,
+                    exc,
+                )
+                continue
+            status = _order_status(settled)
+            if status not in _TERMINAL_ORDER_STATUSES:
+                continue
+            del self._unsettled_entry_cancels[order_id]
+            order_refs = set(pending.refs & refs)
+            if status in {"filled", "canceled", "expired"}:
+                # Followed up here: the rest of the pass must not handle it
+                # again. An unfollowable status is left to the pass, which
+                # re-cancels and reports it if it is still listed.
+                followed_up.add(order_id)
+            if status == "filled":
+                named |= order_refs
+                executed |= order_refs
+                continue
+            if status in {"canceled", "expired"}:
+                named |= order_refs
+                if not _order_has_executed_qty(settled):
+                    continue
+                executed |= order_refs
+                if self._entry_already_reprotected(order_id):
+                    continue
+                if await self._reprotect_fill_during_cancel(
+                    client, pending.order, symbol
+                ):
+                    self._record_entry_reprotect(order_id)
+                    continue
+                attempts = pending.reprotect_attempts + 1
+                if attempts < _REPROTECT_FOLLOW_UP_ATTEMPTS:
+                    # Placed nothing (a failed position read, a refused
+                    # submit): retried on the next pass, and reported so the
+                    # caller keeps retrying (#699 re-check).
+                    self._unsettled_entry_cancels[order_id] = pending._replace(
+                        reprotect_attempts=attempts
+                    )
+                    failed.append(f"reprotect:{order_id}")
+                    logger.warning(
+                        "Alpaca re-protection of entry %s on %s placed nothing "
+                        "(attempt %d of %d); retried on the next cancel pass",
+                        order_id,
+                        symbol,
+                        attempts,
+                        _REPROTECT_FOLLOW_UP_ATTEMPTS,
+                        extra={
+                            "data": {
+                                "account_id": self.account_id,
+                                "symbol": symbol,
+                                "order_id": order_id,
+                                "filled_qty": _order_attr(settled, "filled_qty", None),
+                            }
+                        },
+                    )
+                    continue
+                logger.critical(
+                    "ALERT: Alpaca entry %s on %s filled during its cancel and "
+                    "%d re-protection attempts placed nothing; giving up - "
+                    "the filled shares may be unprotected",
+                    order_id,
+                    symbol,
+                    attempts,
+                    extra={
+                        "data": {
+                            "account_id": self.account_id,
+                            "symbol": symbol,
+                            "order_id": order_id,
+                            "filled_qty": _order_attr(settled, "filled_qty", None),
+                        }
+                    },
+                )
+                continue
+            logger.error(
+                "Alpaca unsettled entry cancel %s on %s settled %s; whether "
+                "its shares are protected cannot be followed up - check the "
+                "position's stop",
+                order_id,
+                symbol,
+                status,
+                extra={
+                    "data": {
+                        "account_id": self.account_id,
+                        "symbol": symbol,
+                        "order_id": order_id,
+                        "status": status,
+                    }
+                },
+            )
+        return named, executed, followed_up, failed
 
     @staticmethod
     def _partial_entry_filled_qty(order: Any, symbol: str) -> float | None:
@@ -6778,7 +7284,7 @@ class AlpacaLiveAdapter(BaseLiveAdapter):
 
     async def _reprotect_fill_during_cancel(
         self, client: Any, order: Any, symbol: str
-    ) -> None:
+    ) -> bool:
         """Re-protect a parent that filled partly WHILE its cancel was in flight.
 
         The pre-cancel listing showed it fill-less, so ``cancel_orders`` built
@@ -6787,6 +7293,8 @@ class AlpacaLiveAdapter(BaseLiveAdapter):
         built from the settled parent read by id - the legs stay readable on a
         terminal order - and placed through the same settle-and-size path as a
         pre-cancel plan. A plan that cannot be built is a CRITICAL alert.
+        ``True`` when an OCO was placed in full or no matching position is
+        left to protect (``_place_pending_fill_protection``).
         """
         settled_source = await self._settled_parent_order(
             client, _control_order_id(_order_attr(order, "id"))
@@ -6798,7 +7306,7 @@ class AlpacaLiveAdapter(BaseLiveAdapter):
         )
         if plan is None:
             if _order_class_text(order) not in _ENTRY_ORDER_CLASSES:
-                return
+                return False
             logger.critical(
                 "ALERT: Alpaca pending entry on %s filled partly while its "
                 "cancel was in flight and cannot be re-protected; the filled "
@@ -6811,12 +7319,13 @@ class AlpacaLiveAdapter(BaseLiveAdapter):
                     }
                 },
             )
-            return
+            return False
         settled_plan = await self._settled_pending_fill_plan(
             client, order, plan, symbol
         )
-        if settled_plan is not None:
-            await self._place_pending_fill_protection(client, settled_plan)
+        if settled_plan is None:
+            return False
+        return await self._place_pending_fill_protection(client, settled_plan)
 
     async def _settled_parent_order(self, client: Any, order_id: Any) -> Any | None:
         """The cancelled parent re-read by id once it reads terminal.
@@ -7044,7 +7553,7 @@ class AlpacaLiveAdapter(BaseLiveAdapter):
 
     async def _place_pending_fill_protection(
         self, client: Any, plan: Mapping[str, Any]
-    ) -> None:
+    ) -> bool:
         """Place the recorded SL/TP for a cancelled pending entry's fills.
 
         Runs after the parent cancel has been accepted: the filled quantity
@@ -7055,7 +7564,8 @@ class AlpacaLiveAdapter(BaseLiveAdapter):
         re-read first - a fill already closed out protects nothing. A
         failure is a CRITICAL alert inside ``_place_exit_protection``; the
         position is left for the flatten/kill-switch path, never silently
-        unprotected.
+        unprotected. ``True`` when the OCO was placed in full, or when no
+        matching position is left to protect.
         """
         symbol = str(plan["symbol"])
         side = str(plan["side"])
@@ -7068,15 +7578,24 @@ class AlpacaLiveAdapter(BaseLiveAdapter):
                 symbol,
                 extra={"data": {"symbol": symbol, "error": repr(exc)}},
             )
-            return
+            return False
         if position_qty is None or (position_qty > 0) != (side == "sell"):
-            logger.info(
+            logger.warning(
                 "Alpaca pending-entry re-protection skipped for %s: the "
-                "broker reports no matching open position",
+                "broker reports no matching open position for the %s filled "
+                "shares",
                 symbol,
-                extra={"data": {"symbol": symbol, "position_qty": position_qty}},
+                plan.get("qty"),
+                extra={
+                    "data": {
+                        "symbol": symbol,
+                        "position_qty": position_qty,
+                        "filled_qty": plan.get("qty"),
+                    }
+                },
             )
-            return
+            # Nothing left open to protect: done, not a failure to retry.
+            return True
         # The settled fill can exceed the position the broker reports now
         # (a partial close landed while the cancel settled): never size the
         # OCO past what is actually open, or it would sell into a short.
@@ -7095,8 +7614,8 @@ class AlpacaLiveAdapter(BaseLiveAdapter):
                     }
                 },
             )
-            return
-        await self._place_exit_protection(
+            return False
+        return await self._place_exit_protection(
             client,
             plan,
             qty=qty,
@@ -7106,19 +7625,41 @@ class AlpacaLiveAdapter(BaseLiveAdapter):
 
     @staticmethod
     def _best_stop_price(orders: list[Any], symbol: str) -> float | None:
-        """The stop price to restore if a close is refused.
+        """The stop price to restore if a close is refused; see ``_best_stop``."""
+        return AlpacaLiveAdapter._best_stop(orders, symbol)[0]
 
-        Taken from the protection about to be cancelled, so the position is
-        restored to the stop the strategy chose rather than one invented from a
-        stale quote. A nested stop leg is checked too, because a bracket's stop
-        is sometimes only visible there. The book is already scoped to *symbol*
-        by the caller, and a held leg placed on it through its parent carries no
-        symbol of its own - so an empty top-level symbol is this symbol's order,
-        not another symbol's. The comparison runs on ``crypto_pair_key``: the
-        book spells a crypto order ``BTC/USD`` while *symbol* is the pair key
-        ``BTCUSD``, and a raw-name compare would skip the very stop this reads.
+    @staticmethod
+    def _best_stop(orders: list[Any], symbol: str) -> tuple[float | None, str | None]:
+        """The stop to restore if a close is refused: ``(price, side)``.
+
+        ``price`` is the first usable stop price in the book, protective or
+        not (the long-standing ``_best_stop_price`` choice).
+
+        ``side`` is the side of the position the book's stops protect (a sell
+        stop protects a long), for when that position cannot be read (#692).
+        It is only a gate on a carried level - the restore itself is sided from
+        the live position - so it is reported only when it is unambiguous:
+        every usable stop in the book agrees on one side, and none of them is
+        an entry parent's own trigger (a stop-entry bracket/OTO, which opens
+        exposure on the other side). Anything else is ``None``, and the level
+        stays unsided, loud and never placed.
+
+        A nested ``stop_loss`` on an entry bracket/OTO parent reduces the
+        parent's fill, so its side is the opposite of the parent's. On any
+        other parent (an exit OCO) it is the parent's side.
+
+        A nested stop leg is checked too, because a bracket's stop is sometimes
+        only visible there. The book is already scoped to *symbol* by the
+        caller, and a held leg placed on it through its parent carries no
+        symbol of its own - so an empty top-level symbol is this symbol's
+        order, not another symbol's. The comparison runs on
+        ``crypto_pair_key``: the book spells a crypto order ``BTC/USD`` while
+        *symbol* is the pair key ``BTCUSD``, and a raw-name compare would skip
+        the very stop this reads.
         """
         wanted_key = crypto_pair_key(symbol)
+        first_price: float | None = None
+        sides: set[str | None] = set()
         for order in orders:
             if not _book_symbol_matches(_order_symbol(order), wanted_key):
                 continue
@@ -7126,14 +7667,28 @@ class AlpacaLiveAdapter(BaseLiveAdapter):
                 candidate_symbol = _order_symbol(candidate)
                 if not _book_symbol_matches(candidate_symbol, wanted_key):
                     continue
+                is_entry_parent = (
+                    candidate is order
+                    and _order_class_text(order) in _ENTRY_ORDER_CLASSES
+                )
                 price = _usable_stop_price(candidate)
                 if price is not None and price > 0:
-                    return price
+                    if first_price is None:
+                        first_price = price
+                    # An entry parent's own stop is a trigger, not protection.
+                    sides.add(None if is_entry_parent else _stop_side_text(candidate))
+                    continue
                 nested = _order_attr(candidate, "stop_loss", None)
                 nested_price = _usable_stop_price(nested)
                 if nested_price is not None and nested_price > 0:
-                    return nested_price
-        return None
+                    if first_price is None:
+                        first_price = nested_price
+                    parent_side = _stop_side_text(candidate)
+                    if parent_side is not None and is_entry_parent:
+                        parent_side = {"buy": "sell", "sell": "buy"}[parent_side]
+                    sides.add(parent_side)
+        side = next(iter(sides)) if len(sides) == 1 else None
+        return first_price, side
 
     def _load_stop_order_types(self) -> tuple[Any, Any, Any]:
         try:
@@ -7365,6 +7920,7 @@ class AlpacaLiveAdapter(BaseLiveAdapter):
         reason: str,
         *,
         cancelled: Collection[str],
+        stop_side: str | None = None,
     ) -> str:
         """Report why a flatten stopped, restoring the stop if one was removed.
 
@@ -7378,22 +7934,237 @@ class AlpacaLiveAdapter(BaseLiveAdapter):
         flatten of the symbol retries it (#621): by then the cancelled stop has
         usually left the book, so this attempt would otherwise see nothing it
         removed and nothing to restore at.
+
+        The entry is stored durably (#686) with the side of the position the
+        stop was cut from. It is dropped when the position is now on the other
+        side, and a level stored without a side is never placed - it is
+        reported ``NO-STOP-RESTORED`` with a CRITICAL. ``stop_side`` is the
+        side of the stop this flatten cancelled: when the position cannot be
+        read, it still says which position the level protected, so the entry
+        is stored sided (#692). Only a level with neither is stored unsided.
         """
+        await self._load_pending_stop_restores()
         key = _flatten_marker_key(symbol)
         carried = self._pending_stop_restores.get(key)
         if not cancelled and carried is None:
             return reason
-        settling = frozenset(cancelled)
-        if carried is not None:
-            carried_price, carried_ids = carried
-            settling |= carried_ids
-            if stop_price is None:
-                stop_price = carried_price
-        if await self._restore_stop(client, symbol, stop_price, settling=settling):
-            self._pending_stop_restores.pop(key, None)
+        carried, live_side = await self._side_checked_carry(symbol, key, carried)
+        if not cancelled and carried is None:
             return reason
-        self._pending_stop_restores[key] = (stop_price, settling)
+        stop_price, settling, unsided_level = _merge_carried_restore(
+            symbol, carried, stop_price, frozenset(cancelled)
+        )
+        if await self._restore_stop(client, symbol, stop_price, settling=settling):
+            await self._drop_pending_stop_restore(key)
+            return reason
+        if stop_price is None and unsided_level is not None:
+            # Still only the unsided level: store it unsided again, so no later
+            # attempt takes the side of whatever position is open then.
+            restore = _PendingStopRestore(unsided_level, settling, None)
+        else:
+            if live_side is None and carried is not None:
+                live_side = carried.stop_side
+            if live_side is None:
+                live_side = (await self._live_position(symbol)).stop_side
+            if live_side is None and stop_price is not None:
+                # The position is unreadable, but the stop this flatten
+                # cancelled names the side it protected (#692).
+                live_side = stop_side
+            restore = _PendingStopRestore(stop_price, settling, live_side)
+        self._pending_stop_restores[key] = restore
+        await self._persist_pending_stop_restores(put=(key,))
         return f"{reason};NO-STOP-RESTORED"
+
+    async def _side_checked_carry(
+        self, symbol: str, key: str, carried: _PendingStopRestore | None
+    ) -> tuple[_PendingStopRestore | None, str | None]:
+        """The carried restore if it still belongs to the open position, and the live side read.
+
+        A sided entry whose position is now on the other side was closed and
+        reopened since the stop was cut: its level would sit on the wrong side
+        of the market and fill at once, so the entry is dropped. An unsided or
+        missing entry is returned as is, with no position read.
+        """
+        if carried is None or carried.stop_side is None:
+            return carried, None
+        live_side = (await self._live_position(symbol)).stop_side
+        if live_side is None or live_side == carried.stop_side:
+            return carried, live_side
+        logger.warning(
+            "Dropping a pending stop restore: the position is now on the other side",
+            extra={
+                "data": {
+                    "symbol": symbol,
+                    "carried_stop_side": carried.stop_side,
+                    "live_stop_side": live_side,
+                }
+            },
+        )
+        await self._drop_pending_stop_restore(key)
+        return None, live_side
+
+    async def _load_pending_stop_restores(self) -> None:
+        """Read the durable pending restores back once per adapter (#686).
+
+        An unreadable store is logged and retried on the next call. A write
+        before then is still safe: ``_persist_pending_stop_restores`` merges
+        only its own keys into the stored row, so it can never overwrite
+        entries an earlier process stored (#692).
+        """
+        if self._pending_stop_restores_loaded:
+            return
+        if not self.account_id:
+            # No account id, no durable row to name: in-memory only.
+            self._pending_stop_restores_loaded = True
+            return
+        try:
+            state = await asyncio.to_thread(
+                get_live_adapter_state,
+                self.account_id,
+                _PENDING_STOP_RESTORE_STATE_KEY,
+            )
+        except Exception as exc:  # except-kind: money-decision
+            logger.critical(
+                "Pending stop restores could not be read back; a stop a flatten "
+                "removed before a restart is not restored until they can be",
+                extra={"data": {"account_id": self.account_id, "error": repr(exc)}},
+            )
+            return
+        raw_restores = state.get("restores") if isinstance(state, dict) else None
+        if raw_restores is not None and not isinstance(raw_restores, dict):
+            # Not the shape this file writes. Raising here would escape into
+            # close_all_positions and leave the account unflattenable for as long
+            # as the row stays corrupt; ignoring it loudly keeps flattens working.
+            logger.critical(
+                "Ignoring an unreadable pending stop restore row; a stop a flatten "
+                "removed before a restart may not be restored",
+                extra={
+                    "data": {
+                        "account_id": self.account_id,
+                        "type": type(raw_restores).__name__,
+                    }
+                },
+            )
+            raw_restores = None
+        for key, raw in (raw_restores or {}).items():
+            restore = _parse_pending_stop_restore(raw)
+            if restore is None:
+                logger.critical(
+                    "Ignoring an unreadable pending stop restore; the position may "
+                    "be unprotected",
+                    extra={"data": {"account_id": self.account_id, "key": key}},
+                )
+                continue
+            # An entry this process already made is newer than the stored one.
+            self._pending_stop_restores.setdefault(str(key), restore)
+        self._pending_stop_restores_loaded = True
+
+    async def _persist_pending_stop_restores(
+        self,
+        *,
+        put: Collection[str] = (),
+        drop: Mapping[str, _PendingStopRestore] | None = None,
+    ) -> bool:
+        """Merge this adapter's changes into ``live_adapter_state`` (#686, #692).
+
+        Only the named keys are touched, inside one ``BEGIN IMMEDIATE``
+        transaction (``update_live_adapter_state``); every other stored entry is
+        kept as read there. So an adapter rebuilt beside this one, an old daemon
+        draining while a new one starts, or the stale sweep running outside
+        ``_order_book_lock`` can no longer drop each other's entries, and a
+        stale in-memory copy of an entry another writer dropped is never
+        written back.
+
+        * ``put`` writes the key's in-memory entry. In-memory wins over a
+          different stored value (the issue's rule), but the overwrite is
+          logged: it replaces another writer's protection level.
+        * ``drop`` maps each key to the entry this adapter is dropping, and the
+          key is deleted only while the row still holds that entry
+          (compare-and-delete): a fresh entry another adapter stored for the
+          same key in the meantime survives, and is learned instead.
+
+        Entries the row holds that this adapter did not know are learned from
+        the written value. Returns whether the write landed.
+
+        Runs on the caller's lock (``_order_book_lock``, and for a kill-switch
+        flatten also ``account_order_placement``): the SQLite write lock waits
+        up to its 30 s busy timeout under contention, which then extends that
+        lock's hold beyond the verify window ``_order_book_lock`` budgets.
+        """
+        if not self.account_id:
+            return True
+        puts = {
+            key: _pending_stop_restore_row(restore)
+            for key in put
+            if (restore := self._pending_stop_restores.get(key)) is not None
+        }
+        drops = {key: value for key, value in (drop or {}).items() if key not in puts}
+        if not puts and not drops:
+            return True
+        overwritten: list[str] = []
+
+        def _merge(current: dict[str, Any] | None) -> dict[str, Any]:
+            overwritten.clear()
+            stored = current.get("restores") if isinstance(current, dict) else None
+            # A row this file did not write (not a dict) was already reported
+            # by the load and is replaced rather than merged into.
+            merged = dict(stored) if isinstance(stored, dict) else {}
+            for key, expected in drops.items():
+                if key in merged and _parse_pending_stop_restore(merged[key]) == expected:
+                    merged.pop(key)
+            for key, row in puts.items():
+                if key in merged and merged[key] != row:
+                    overwritten.append(key)
+            merged.update(puts)
+            return {**(current or {}), "restores": merged}
+
+        try:
+            written = await asyncio.to_thread(
+                update_live_adapter_state,
+                self.account_id,
+                _PENDING_STOP_RESTORE_STATE_KEY,
+                _merge,
+            )
+        except Exception as exc:  # except-kind: money-decision
+            logger.critical(
+                "Pending stop restores could not be persisted; a daemon restart "
+                "now forgets a position whose stop was not put back",
+                extra={"data": {"account_id": self.account_id, "error": repr(exc)}},
+            )
+            return False
+        if overwritten:
+            logger.warning(
+                "Pending stop restore replaced a different stored entry for the "
+                "same symbol (another adapter wrote it); this adapter's level wins",
+                extra={"data": {"account_id": self.account_id, "keys": sorted(overwritten)}},
+            )
+        for key, raw in (written.get("restores") or {}).items():
+            if key in self._pending_stop_restores:
+                continue
+            restore = _parse_pending_stop_restore(raw)
+            if restore is not None:
+                self._pending_stop_restores[str(key)] = restore
+        return True
+
+    async def _drop_pending_stop_restore(self, key: str) -> None:
+        """Forget the pending restore for *key*, durably."""
+        await self._drop_pending_stop_restores((key,))
+
+    async def _drop_pending_stop_restores(self, keys: Collection[str]) -> None:
+        """Forget the pending restores for *keys* with one durable write.
+
+        A failed write puts the entries back in memory, so memory never claims
+        a drop the durable row did not take.
+        """
+        await self._load_pending_stop_restores()
+        dropped = {
+            key: restore
+            for key in keys
+            if (restore := self._pending_stop_restores.pop(key, None)) is not None
+        }
+        if dropped and not await self._persist_pending_stop_restores(drop=dropped):
+            for key, restore in dropped.items():
+                self._pending_stop_restores.setdefault(key, restore)
 
     async def _flatten_symbol(
         self,
@@ -7411,10 +8182,11 @@ class AlpacaLiveAdapter(BaseLiveAdapter):
 
     async def _disarm_symbol_orders(
         self, client: Any, symbol: str
-    ) -> tuple[str | None, float | None, frozenset[str]]:
+    ) -> tuple[str | None, float | None, frozenset[str], str | None]:
         """Cancel this symbol's working orders, confirm the book is clear.
 
-        Returns ``(problem, stop_price, cancelled)``. ``problem`` is
+        Returns ``(problem, stop_price, cancelled, stop_side)``; ``stop_side``
+        is the side of the stop ``stop_price`` was read from (#692). ``problem`` is
         ``None`` when nothing rests on the symbol afterwards and a short
         reason when it does; ``stop_price`` is the best stop the cancelled
         book had, so the caller can restore it if its close fails; and
@@ -7436,7 +8208,7 @@ class AlpacaLiveAdapter(BaseLiveAdapter):
         its way out is exactly the case this sweep has to survive.
         """
         on_symbol = await self._working_book_on_symbol(client, symbol)
-        stop_price = self._best_stop_price(on_symbol, symbol)
+        stop_price, stop_side = self._best_stop(on_symbol, symbol)
 
         cancelled: set[str] = set()
         for order in on_symbol:
@@ -7446,6 +8218,7 @@ class AlpacaLiveAdapter(BaseLiveAdapter):
                     f"unreadable-order:{_order_attr(order, 'id', None)!r}",
                     stop_price,
                     frozenset(cancelled),
+                    stop_side,
                 )
             try:
                 await self._cancel_one(client, order_id)
@@ -7461,6 +8234,7 @@ class AlpacaLiveAdapter(BaseLiveAdapter):
                     f"cancel:{order_id}:{exc}",
                     stop_price,
                     frozenset(cancelled),
+                    stop_side,
                 )
             cancelled.add(order_id)
 
@@ -7477,7 +8251,7 @@ class AlpacaLiveAdapter(BaseLiveAdapter):
                 lambda orders: bool(orders),
             )
         except Exception as exc:  # except-kind: money-decision
-            return f"verify:{exc}", stop_price, frozenset(cancelled)
+            return f"verify:{exc}", stop_price, frozenset(cancelled), stop_side
         still_working = [
             _control_order_id(_order_attr(order, "id"))
             for order in remaining_orders
@@ -7488,8 +8262,9 @@ class AlpacaLiveAdapter(BaseLiveAdapter):
                 + ",".join(str(order_id) for order_id in still_working),
                 stop_price,
                 frozenset(cancelled),
+                stop_side,
             )
-        return None, stop_price, frozenset(cancelled)
+        return None, stop_price, frozenset(cancelled), stop_side
 
     async def _flatten_symbol_locked(
         self,
@@ -7509,7 +8284,7 @@ class AlpacaLiveAdapter(BaseLiveAdapter):
         the order cancel alone, and ``close_position`` on a flat symbol would
         only report a failure that can never resolve.
         """
-        problem, stop_price, cancelled = await self._disarm_symbol_orders(
+        problem, stop_price, cancelled, stop_side = await self._disarm_symbol_orders(
             client, symbol
         )
         if problem is not None:
@@ -7519,6 +8294,7 @@ class AlpacaLiveAdapter(BaseLiveAdapter):
                 stop_price,
                 problem,
                 cancelled=cancelled,
+                stop_side=stop_side,
             )
 
         # ``skip_close`` is the flat-symbol half of ``flatten_symbols``: the
@@ -7529,7 +8305,7 @@ class AlpacaLiveAdapter(BaseLiveAdapter):
         # ``flatten_symbols``' closing re-read.
         if skip_close:
             # The caller verified the symbol flat: nothing is left to protect.
-            self._pending_stop_restores.pop(_flatten_marker_key(symbol), None)
+            await self._drop_pending_stop_restore(_flatten_marker_key(symbol))
             return None
 
         # Mark the flatten in flight BEFORE the submit: the stream runs on
@@ -7554,11 +8330,12 @@ class AlpacaLiveAdapter(BaseLiveAdapter):
                 stop_price,
                 f"close:{exc}",
                 cancelled=cancelled,
+                stop_side=stop_side,
             )
         self._remember_flatten_order(close_order, symbol=symbol)
         # The close was accepted: the position is on its way out, and a stop
         # restored next to it would be an orphan once the close fills.
-        self._pending_stop_restores.pop(_flatten_marker_key(symbol), None)
+        await self._drop_pending_stop_restore(_flatten_marker_key(symbol))
         # The marker is deliberately NOT popped here: the stream may have
         # checked ``_flatten_order_ids`` (miss) and be about to consult the
         # marker on its own thread; it expires by TTL instead.
@@ -7615,8 +8392,10 @@ class AlpacaLiveAdapter(BaseLiveAdapter):
             _flatten_marker_key(str(position.get("symbol") or ""))
             for position in positions
         }
-        for key in [key for key in self._pending_stop_restores if key not in open_keys]:
-            self._pending_stop_restores.pop(key, None)
+        await self._load_pending_stop_restores()
+        await self._drop_pending_stop_restores(
+            [key for key in self._pending_stop_restores if key not in open_keys]
+        )
         if not positions:
             return ControlOutcome(completed=0)
 
@@ -7816,7 +8595,10 @@ class AlpacaLiveAdapter(BaseLiveAdapter):
         cannot disarm a live position - and a leg's symbol is read from the
         parent it rests under when the leg itself carries none, because an empty
         symbol would read as "no position" and cancel a live position's stop.
-        A bracket's held stop leg is in scope
+        An order whose symbol neither it nor its parent names is never
+        cancelled: it is reported ``unidentified``
+        (``leg:``/``order:<id>:unresolved-symbol``) and the sweep stays
+        incomplete (#633). A bracket's held stop leg is in scope
         (#245): it is absent from every ``status=open`` listing, so a sweep that
         only read those would leave exactly the leg that can still trigger - and
         a triggered sell-stop with nothing to sell opens a short.
@@ -7872,6 +8654,15 @@ class AlpacaLiveAdapter(BaseLiveAdapter):
                 unidentified.append(f"order:{_order_attr(order, 'id', None)!r}")
                 continue
             symbol = _order_symbol(order) or leg_symbols.get(order_id, "")
+            if not symbol:
+                # Neither the order nor the parent it rests under names a
+                # symbol, so nothing proves it is not a live position's stop -
+                # and since #590 this account-wide sweep runs while other
+                # deployments hold positions. Fail closed: leave it resting
+                # and keep the sweep incomplete (#633).
+                kind = "leg" if order_id in leg_symbols else "order"
+                unidentified.append(f"{kind}:{order_id}:unresolved-symbol")
+                continue
             if crypto_pair_key(symbol) in open_symbol_keys:
                 continue
             try:
@@ -7899,20 +8690,14 @@ class AlpacaLiveAdapter(BaseLiveAdapter):
             # per pass is what turns a long history into a rate limit, and a rate
             # limit fails the sweep closed - the retry then pays the same price. A
             # leg is found under the filled parent of its own symbol, so those
-            # symbols are enough. An id whose symbol could not be resolved has no
-            # such bound, and the sweep reads account-wide rather than assume it.
+            # symbols are enough. Every cancelled id has one: an order whose
+            # symbol could not be resolved is never cancelled (#633).
             #
             # The bound is the symbols, not the count of cancels: one symbol can
             # carry several cancels - both legs of an orphaned bracket, or two
             # brackets on one symbol - and counting ids instead of the symbols they
-            # sit on would fall back to the account-wide re-read on exactly the
-            # ordinary bracket sweep. So only an unresolved symbol, which names no
-            # bound at all, widens the scope.
-            verify_symbols: set[str] | None = {
-                symbol for symbol in cancelled_symbols.values() if symbol
-            }
-            if any(not symbol for symbol in cancelled_symbols.values()):
-                verify_symbols = None
+            # sit on would widen the scope on exactly the ordinary bracket sweep.
+            verify_symbols: set[str] | None = set(cancelled_symbols.values())
             cancelled_ids = set(cancelled)
 
             def _cancelled_still_resting(orders: list[Any]) -> bool:
@@ -10835,12 +11620,19 @@ class AlpacaLiveAdapter(BaseLiveAdapter):
         # status - means shares may be naked until the next connect's
         # replay (or an operator) acts.
         exit_qty = marker.get("exit_qty")
-        filled_qty = _to_float(_order_attr(order, "filled_qty", None), default=0.0)
+        filled_qty: float | None
+        try:
+            filled_qty = parse_money(_order_attr(order, "filled_qty", None))
+        except MoneyParseError:
+            # Unreadable is not "filled 0.0" and not "filled in full": it is never quiet
+            # (``fully_filled`` needs a number) and the alert reports it as unknown (#721).
+            filled_qty = None
         tolerance = (
             self.position_qty_tolerance(symbol) if symbol else 0.0
         )
         fully_filled = (
             status == "filled"
+            and filled_qty is not None
             and isinstance(exit_qty, (int, float))
             and math.isfinite(float(exit_qty))
             and filled_qty + tolerance >= float(exit_qty)

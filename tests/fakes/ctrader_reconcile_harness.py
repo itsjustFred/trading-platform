@@ -828,6 +828,7 @@ def _scoped_stop_soak(root: Path, *, manual: bool) -> dict[str, Any]:
         FakeCTraderBroker,
         FakeCTraderSymbol,
         _ensure_types,
+        broker_fills_in_background,
         fake_ctrader_transport,
     )
 
@@ -986,16 +987,18 @@ def _scoped_stop_soak(root: Path, *, manual: bool) -> dict[str, Any]:
             adapter = await _make_adapter(client)
             ledger: set[str] = set()
             deployments = list_live_deployments()
-            await daemon._enforce_stopped_deployments(
-                deployments,
-                {ACCOUNT: adapter},
-                already_enforced=ledger,
-                account_lookup={
-                    ACCOUNT: LiveAccountConfig(id=ACCOUNT, broker="ctrader")
-                },
-            )
-            # ClosePositionReq is an ack, not a fill: advance the broker so
-            # the accepted close actually flattens A's position.
+            # ClosePositionReq is an ack, not a fill, and the sweep waits for
+            # the fill before it counts the close (#627): let the broker
+            # advance while the enforcement runs.
+            async with broker_fills_in_background(broker):
+                await daemon._enforce_stopped_deployments(
+                    deployments,
+                    {ACCOUNT: adapter},
+                    already_enforced=ledger,
+                    account_lookup={
+                        ACCOUNT: LiveAccountConfig(id=ACCOUNT, broker="ctrader")
+                    },
+                )
             broker.advance(1.0)
             from tests.fakes.ctrader import _ensure_types as _et
 

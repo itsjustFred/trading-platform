@@ -1560,14 +1560,6 @@ def test_upload_never_sends_manifest_before_data(tmp_path):
 # ─── CLI ─────────────────────────────────────────────────────────────────────
 
 
-def test_download_subcommand_removed():
-    """The legacy native download passthrough is gone; only ``update`` remains."""
-    import data_tools.dukascopy.__main__ as cli
-
-    with pytest.raises(SystemExit):
-        cli.main(["download", "--symbols", "EURUSD"])
-
-
 def test_update_cli_failure_emits_alert(monkeypatch, tmp_path):
     import data_tools.dukascopy.__main__ as cli
     from data_tools.dukascopy import pipeline

@@ -6,6 +6,7 @@ import json
 import time
 from datetime import datetime, timedelta, timezone
 from pathlib import Path
+from typing import Any
 from uuid import UUID, uuid4
 
 import pytest
@@ -5439,3 +5440,89 @@ def test_the_skip_page_gate_matches_the_adapters_negative_cache() -> None:
     from live_runner.ctrader_adapter import _ACCOUNT_TYPE_RETRY_SECONDS
 
     assert POSITION_SKIP_RELOG_SECONDS == _ACCOUNT_TYPE_RETRY_SECONDS
+
+
+def test_the_lot_claim_pass_is_wired_to_the_phase_deadline_pending_set_and_order(
+    isolated_db, tmp_path, monkeypatch
+) -> None:
+    """#708 verify: the wiring of ``_resolve_lot_claims`` into
+    ``_position_findings`` is a contract of its own. The helper must spend the
+    SAME phase deadline the ledger reads already spent from, not a fresh
+    window. It must register its shielded reads in the caller's ``pending``
+    set itself, not a copy, so a hung read stays visible to the next pass.
+    And its findings must land between the snapshot findings and the
+    orphan findings."""
+    import time
+
+    from live_runner import broker_reconciliation
+    from live_runner.broker_reconciliation import BrokerStateSnapshot
+
+    database, _engine, _data_dir = isolated_db
+    _seed_db(database)
+    _entry_signal(DEPLOYMENT_ID, qty=10.0, broker_order_id="ord-a", position_id=101)
+    manager = _manager(tmp_path, [])
+
+    original_open_lots = broker_reconciliation.list_live_account_open_position_lots
+
+    def slow_open_lots(account_id: str):
+        # A ledger read that costs the phase time: a fresh resolver window
+        # would start after it, the shared one does not.
+        time.sleep(0.3)
+        return original_open_lots(account_id)
+
+    monkeypatch.setattr(
+        broker_reconciliation, "list_live_account_open_position_lots", slow_open_lots
+    )
+
+    seen: dict[str, Any] = {}
+    real_helper = manager._resolve_lot_claims
+
+    async def spy(**kwargs: Any):
+        seen.update(kwargs)
+        result = await real_helper(**kwargs)
+        seen["lot_findings"] = list(result.findings)
+        return result
+
+    monkeypatch.setattr(manager, "_resolve_lot_claims", spy)
+
+    # 101 holds 7 against the lot's 10: a lot finding. 202 twice: a snapshot
+    # (duplicate-row) finding before the loop. 303 claimed by nobody: an
+    # orphan after it.
+    rows = (
+        _position_row(101, 7.0),
+        _position_row(202, 5.0),
+        _position_row(202, 5.0),
+        _position_row(303, 3.0),
+    )
+    adapter = FakeHedgedAdapter(positions=list(rows), orders=[], stops_supported=False)
+    pending: set[asyncio.Task[Any]] = set()
+
+    async def run() -> tuple[list, float]:
+        started = asyncio.get_running_loop().time()
+        findings, _verified = await manager._position_findings(
+            account_id=ACCOUNT_ID,
+            adapter=adapter,
+            snapshot=BrokerStateSnapshot(positions=rows),
+            config=BrokerReconciliationConfig(),
+            pending=pending,
+        )
+        return findings, started
+
+    findings, started = asyncio.run(run())
+
+    assert seen["pending"] is pending
+    assert seen["resolver_deadline"] <= (
+        started
+        + broker_reconciliation.POSITION_RESOLVER_PHASE_TIMEOUT_SECONDS
+        + 0.15
+    ), "the resolver got a fresh window instead of the shared phase deadline"
+
+    lot_findings = seen["lot_findings"]
+    assert lot_findings, [f.kind for f in findings]
+    start = findings.index(lot_findings[0])
+    assert findings[start : start + len(lot_findings)] == lot_findings
+    before = findings[:start]
+    after = findings[start + len(lot_findings) :]
+    assert before and after, [f.kind for f in findings]
+    assert all("202" in repr(f.detail) for f in before), [f.kind for f in before]
+    assert any("303" in repr(f.detail) for f in after), [f.kind for f in after]

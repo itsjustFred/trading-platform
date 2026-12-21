@@ -298,6 +298,7 @@ case "$footer_style" in
     # (the skill directory's name, not its path), plus whose rules actually
     # ran, so a reader can map the verdict to the rules that produced it.
     skill_name=$(basename "$(dirname "$SKILL_PATH")")
+    # shellcheck disable=SC2016 # the backticks are literal markdown, not command substitution
     {
       printf '\n_Analysed base `%s` ... head `%s`._\n' "${BASE_SHA:0:8}" "${HEAD_SHA:0:8}"
       printf '\n---\n_Automated review using %s with `%s` skill (rules from %s)_\n' \
@@ -313,6 +314,7 @@ case "$footer_style" in
     # retarget, a base branch that moved or a head that moved on can each leave
     # this comment describing a diff nobody is looking at any more.
     skill_name=$(basename "$(dirname "$SKILL_PATH")")
+    # shellcheck disable=SC2016 # the backticks are literal markdown, not command substitution
     {
       printf '\n_Analysed base `%s` ... head `%s`._\n' "${BASE_SHA:0:8}" "${HEAD_SHA:0:8}"
       printf '\n---\n_Automated pre-mortem using %s with `%s` skill (rules from %s)_\n' \

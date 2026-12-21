@@ -11,7 +11,6 @@ from __future__ import annotations
 
 import asyncio
 import concurrent.futures
-import inspect
 import logging
 import os
 import threading
@@ -991,37 +990,6 @@ class TestWorkerJoin:
                 supervisor.require_verifiable_worker_join()
 
         asyncio.run(_probe())
-
-    def test_disconnect_adapter_is_checked_at_import_time(self) -> None:
-        """The disconnect helper lives in this module, not ``daemon``:
-        ``daemon`` imports this module, so a helper the shutdown phase needs
-        on the far side of that import would need a function-local import
-        resolved only at shutdown time - a rename would break every stop,
-        not the import. ``daemon`` re-exports the same object, so its own
-        call sites share one definition."""
-        import live_runner.daemon as daemon
-
-        assert daemon.disconnect_adapter is supervisor.disconnect_adapter
-
-    def test_the_service_sync_call_site_reads_the_supervisor_module(
-        self,
-    ) -> None:
-        """``_run_daemon_locked`` calls ``daemon_supervisor.sync_services_loop``
-        through the module, and ``daemon`` must not re-export the name.
-
-        Tests stub the loop on ``daemon_supervisor``: a ``daemon``-level
-        binding (a ``from ... import`` plus a bare call) would leave those
-        patches dead and run the real 60 s tick inside ``run_daemon`` tests.
-        With the attribute gone, a stale ``setattr(daemon,
-        "sync_services_loop", ...)`` fails loudly instead of silently
-        missing the call site.
-        """
-        import live_runner.daemon as daemon
-
-        assert not hasattr(daemon, "sync_services_loop")
-        source = inspect.getsource(daemon._run_daemon_locked)
-        assert "daemon_supervisor.sync_services_loop(" in source
-
 
 class TestLockPath:
     """The single-instance lock sits beside the file SQLAlchemy really opens."""

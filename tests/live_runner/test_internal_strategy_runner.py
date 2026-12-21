@@ -7419,3 +7419,70 @@ def test_dead_entry_narrowing_matches_crypto_pairs_across_spellings(
 
     assert len(adapter.resolve_calls) == 1
     assert narrowed == {"ETHUSD"}
+
+
+@pytest.mark.parametrize("signal_is_pending", [True, False])
+@pytest.mark.parametrize("signal_action", ["buy", "sell"])
+def test_the_three_supersede_call_sites_retire_the_same_pendings(
+    signal_is_pending: bool, signal_action: str
+) -> None:
+    """#582/#630: the cap subtraction, the hook's refusal check and the actual
+    cancel must retire the SAME resting pendings for every (pending | market)
+    x (same | opposite side) x (fill-less | partially filled) case. A drift in
+    one copy would free a cap slot the cancel never retires (an over-cap
+    second lot) or retire an intent the cap still counts."""
+    resting = [
+        _pending_order(signal_id=f"{side}-{fill}", broker_order_id=f"bo-{side}-{fill}",
+                       action=side, filled_qty=qty)
+        for side in ("buy", "sell")
+        for fill, qty in (("unfilled", 0.0), ("partial", 1.0))
+    ]
+    metadata = (
+        {"pending_entry_order_type": "stop", "pending_entry_level": 105.0}
+        if signal_is_pending
+        else {}
+    )
+    signal = _daemon_signal(action=signal_action, metadata=metadata)
+
+    counted = {
+        order.signal_id
+        for order in InternalStrategyRunner._superseded_counted_pendings(
+            resting, is_pending_entry=signal_is_pending, action=signal_action
+        )
+    }
+    assert InternalStrategyRunner._superseded_pending_count(
+        resting, is_pending_entry=signal_is_pending, action=signal_action
+    ) == len(counted)
+    missing = {
+        order.signal_id
+        for order in InternalStrategyRunner._counted_retirable_pendings_missing(
+            resting, [], signal
+        )
+    }
+    expected = {
+        order.signal_id
+        for order in resting
+        if signal_is_pending or order.action != signal_action
+    }
+    snapshot = list(resting)
+    adapter = _resting_adapter(resting)
+    runner = InternalStrategyRunner(
+        submit_signal=lambda *args, **kwargs: None,
+        load_target=lambda name: None,
+        load_module=lambda p, strategies_dir=None: None,
+    )
+    assert asyncio.run(
+        runner._retire_superseded_pending_entries(
+            adapter, _deployment(), "AAPL", signal, resting
+        )
+    )
+    cancelled_refs = set().union(*(refs for refs, _symbol in adapter.cancelled))
+    retired = {
+        order.signal_id for order in snapshot if order.signal_id in cancelled_refs
+    }
+
+    assert retired == expected
+    # The cap and the hook only ever see the fill-less part of what is retired.
+    fill_less = {sid for sid in expected if sid.endswith("-unfilled")}
+    assert counted == fill_less
+    assert missing == fill_less

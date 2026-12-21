@@ -19,9 +19,13 @@ from pathlib import Path
 import yaml
 
 ROOT = Path(__file__).resolve().parents[1]
-# The families pyproject.toml carried before this change; everything else in
-# `select` is a family that was enabled only after every hit was fixed.
-PRE_EXISTING = {"E", "F", "I", "W"}
+# `E` is the one selected family the blocking step cannot name whole: it contains
+# E501 (line length), whose backlog keeps the plain `ruff check .` step advisory.
+# The blocking step pins E's non-E501 sub-families instead.
+E_FAMILY = "E"
+# E1/E2/E3 beyond E101 are preview rules that `explicit-preview-rules` keeps
+# off, so E1 here pins exactly E101 (mixed spaces and tabs).
+E_NON_E501_SUBFAMILIES = {"E1", "E4", "E7", "E9"}
 MYPY_STEP = "Type check (mypy)"
 RUFF_STEP = "Lint (bug-class families, blocking)"
 
@@ -54,8 +58,11 @@ def _command(step: dict) -> str:
 
 def test_blocking_ruff_step_pins_every_bug_class_family() -> None:
     selected = set(_project()["tool"]["ruff"]["lint"]["select"])
-    bug_class = selected - PRE_EXISTING
-    assert bug_class, "pyproject.toml enables no bug-class family; the ratchet is vacuous"
+    assert E_FAMILY in selected, "pyproject.toml no longer selects E; update this ratchet"
+    bug_class = selected - {E_FAMILY}
+    assert {"F", "I", "W", "B"} <= bug_class, (
+        "pyproject.toml must keep selecting F, I, W and the bug-class families"
+    )
 
     step = _step_by_name(RUFF_STEP)
     assert step.get("continue-on-error") is not True, (
@@ -87,6 +94,19 @@ def test_blocking_ruff_step_pins_every_bug_class_family() -> None:
         f"missing={sorted(bug_class - set(select_args))} "
         f"extra={sorted(set(select_args) - bug_class)}"
     )
+
+    # `E` itself must stay out (it would make E501 blocking and fail on the line
+    # length backlog), but its non-E501 sub-families must be pinned, and nothing
+    # else may sneak in: every token is a selected family, one of the E
+    # sub-families, or nothing.
+    assert E_FAMILY not in selected_tokens, "the blocking step must not select all of E (E501)"
+    assert E_NON_E501_SUBFAMILIES <= set(selected_tokens), (
+        "the blocking step must pin the non-E501 pycodestyle families "
+        f"{sorted(E_NON_E501_SUBFAMILIES)}, got {selected_tokens}"
+    )
+    unknown = set(selected_tokens) - selected - E_NON_E501_SUBFAMILIES
+    assert not unknown, f"the blocking step selects families pyproject does not: {sorted(unknown)}"
+    assert not any(token.startswith("E5") for token in selected_tokens), selected_tokens
 
 
 def test_mypy_step_runs_the_dev_dependency_without_an_overlay() -> None:

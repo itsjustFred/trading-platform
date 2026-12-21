@@ -37,7 +37,6 @@ from dataclasses import dataclass
 
 from live_runner.base_adapter import EXIT_ONLY_RISK_SIZING_MODE
 from shared.logging import get_logger
-from shared.lot_grid import floor_qty_to_step
 from shared.money import is_bool_value
 
 logger = get_logger("live-runner")
@@ -126,12 +125,6 @@ class ExitBelowStepError(ValueError):
         super().__init__(message)
         self.requested_qty = float(requested_qty)
         self.qty_step = float(qty_step)
-
-
-# Deprecated alias for the previous name of ``floor_qty_to_step``. New code
-# should import ``floor_qty_to_step`` from ``shared.lot_grid`` directly;
-# ``pre_submit_caps`` still imports the alias from this module.
-round_exit_qty_down = floor_qty_to_step
 
 
 @dataclass(frozen=True, slots=True)

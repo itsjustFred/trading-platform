@@ -18,8 +18,11 @@ from datetime import datetime, timezone
 from types import SimpleNamespace
 from typing import Any
 
+import pytest
+
 from live_runner import ctrader_payload as payload
 from live_runner.reconciliation import ctrader_scan as scan
+from shared.money import MoneyParseError
 
 DAY_MS = 24 * 60 * 60 * 1000
 WEEK_MS = scan.BROKER_CLOSE_RECONCILE_WINDOW_MS
@@ -433,6 +436,19 @@ def test_resolve_execution_timestamp_ms_precedence() -> None:
     assert payload.resolve_execution_timestamp_ms(order=order, deal=None) == 333
 
 
+def test_resolve_execution_timestamp_ms_skips_a_non_finite_timestamp() -> None:
+    """#611: ``int(inf)`` raises OverflowError. A non-finite timestamp is
+    unreadable like a missing one: the next source is tried, else 0."""
+    deal = _deal(executionTimestamp=math.inf, utcLastUpdateTimestamp=222.0)
+    assert payload.resolve_execution_timestamp_ms(order=None, deal=deal) == 222
+    deal = _deal(executionTimestamp=math.inf, utcLastUpdateTimestamp=math.inf)
+    assert payload.resolve_execution_timestamp_ms(order=None, deal=deal) == 0
+    order = _deal(utcLastUpdateTimestamp=math.inf)
+    assert payload.resolve_execution_timestamp_ms(order=order, deal=None) == 0
+    deal = _deal(executionTimestamp=math.nan, utcLastUpdateTimestamp=222.0)
+    assert payload.resolve_execution_timestamp_ms(order=None, deal=deal) == 222
+
+
 def test_resolve_order_cumulative_volume() -> None:
     assert payload.resolve_order_cumulative_volume(None) == 0.0
     assert payload.resolve_order_cumulative_volume(_deal()) == 0.0
@@ -440,6 +456,85 @@ def test_resolve_order_cumulative_volume() -> None:
     assert payload.resolve_order_cumulative_volume(_deal(executedVolume=0.0)) == 0.0
     assert payload.resolve_order_cumulative_volume(_deal(executedVolume=-2.0)) == 0.0
     assert payload.resolve_order_cumulative_volume(_deal(executedVolume=math.nan)) == 0.0
+
+
+# ─── an unreadable volume is an error, not "nothing filled" (#721) ───────────
+#
+# ``_to_float(..., default=0.0)`` mapped a present-but-unparseable volume onto 0.0, which every
+# caller reads as "no fill" / "no cumulative cap". Absence keeps its documented meaning (the
+# protobuf default, ``0``); only a value the broker *sent* and we cannot read raises.
+
+
+@pytest.mark.parametrize("bad", ["junk", "", [1.0], object(), True])
+def test_resolve_filled_volume_raises_on_an_unparseable_deal_volume(bad: Any) -> None:
+    with pytest.raises(MoneyParseError):
+        payload.resolve_filled_volume(order=None, deal=_deal(filledVolume=bad))
+    # ``volume`` is read when ``filledVolume`` is not positive: garbage there raises too,
+    with pytest.raises(MoneyParseError):
+        payload.resolve_filled_volume(order=None, deal=_deal(filledVolume=0.0, volume=bad))
+
+
+def test_resolve_filled_volume_does_not_fall_through_a_garbage_source() -> None:
+    """A garbage deal volume must not be papered over by the order's executedVolume: the
+    deal's own slice is unknown, and the order's cumulative is a different quantity."""
+    with pytest.raises(MoneyParseError):
+        payload.resolve_filled_volume(
+            order=_deal(executedVolume=7.0), deal=_deal(filledVolume="junk")
+        )
+
+
+def test_resolve_filled_volume_raises_on_an_unparseable_order_executed_volume() -> None:
+    with pytest.raises(MoneyParseError):
+        payload.resolve_filled_volume(order=_deal(executedVolume="junk"), deal=None)
+
+
+def test_resolve_filled_volume_treats_an_absent_attribute_as_nothing_stated() -> None:
+    assert payload.resolve_filled_volume(order=_deal(executedVolume=None), deal=_deal()) == 0.0
+    assert payload.resolve_filled_volume(order=_deal(), deal=_deal(filledVolume=None)) == 0.0
+
+
+@pytest.mark.parametrize("bad", ["junk", "", [1.0], True])
+def test_resolve_order_cumulative_volume_raises_on_an_unparseable_value(bad: Any) -> None:
+    with pytest.raises(MoneyParseError):
+        payload.resolve_order_cumulative_volume(_deal(executedVolume=bad))
+
+
+def test_resolve_order_cumulative_volume_treats_none_as_nothing_stated() -> None:
+    assert payload.resolve_order_cumulative_volume(_deal(executedVolume=None)) == 0.0
+
+
+def test_unparseable_execution_price_is_sent_bad_never_observed() -> None:
+    """Price keeps the documented three-state answer rather than raising: 0.0 plus
+    ``sent_bad`` says "the broker sent a price we cannot use", and refusing the row would
+    drop ``filled_qty`` (a fill the database never saw is how a duplicate order gets
+    submitted). It is never ``observed``."""
+    for bad in ("junk", "", [1.0], object()):
+        deal = _deal(executionPrice=bad)
+        assert payload.resolve_execution_price(order=None, deal=deal) == 0.0
+        assert payload.execution_price_presence(order=None, deal=deal) == "sent_bad"
+    # a garbage deal price still falls through to a readable order price, flagged sent_bad
+    deal = _deal(executionPrice="junk")
+    order = _deal(executionPrice=2.5)
+    assert payload.resolve_execution_price(order=order, deal=deal) == 2.5
+    assert payload.execution_price_presence(order=order, deal=deal) == "sent_bad"
+
+
+@pytest.mark.parametrize("flag", [True, False])
+def test_a_boolean_is_never_a_price_or_a_timestamp(flag: bool) -> None:
+    """``float(True)`` is 1.0, which read as an ``observed`` price of 1.0 and a 1 ms
+    timestamp. The repo's one boolean rule (``shared.money.is_bool_value``) applies here too."""
+    deal = _deal(executionPrice=flag, executionTimestamp=flag, utcLastUpdateTimestamp=222.0)
+    assert payload.resolve_execution_price(order=None, deal=deal) == 0.0
+    assert payload.execution_price_presence(order=None, deal=deal) == "sent_bad"
+    assert payload.resolve_execution_timestamp_ms(order=None, deal=deal) == 222
+    assert payload.read_usable_float(flag) is None
+
+
+def test_unparseable_timestamp_is_unreadable_like_a_missing_one() -> None:
+    deal = _deal(executionTimestamp="junk", utcLastUpdateTimestamp=222.0)
+    assert payload.resolve_execution_timestamp_ms(order=None, deal=deal) == 222
+    unreadable = _deal(executionTimestamp="x")
+    assert payload.resolve_execution_timestamp_ms(order=None, deal=unreadable) == 0
 
 
 # ─── single entry point (#539 pre-mortem) ────────────────────────────────────

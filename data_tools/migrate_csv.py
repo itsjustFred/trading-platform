@@ -1,10 +1,11 @@
 """
-Migrate existing CSV data to the central ~/data/ directory as Parquet.
+Migrate existing CSV data into the configured DATA_DIR (resolved once at import
+from the environment; default: <repo>/data) as Parquet.
 
 Sources:
   1. custom_lean_integration/data/ — XAUUSD (Dukascopy), US equities H1/M15/daily
   2. stockkit_ai_bot/data/*.csv    — 76 US equity 5-min bars (yfinance)
-  3. custom_lean_integration/universe_sp500.txt → ~/data/universes/
+  3. custom_lean_integration/universe_sp500.txt → <DATA_DIR>/universes/sp500_changes.txt
 
 Usage:
     python -m data_tools.migrate_csv              # dry-run (default)
@@ -338,7 +339,9 @@ def _convert_ohlcv(
 
 def main():
     logging.basicConfig(level=logging.INFO, format="%(levelname)s  %(message)s")
-    parser = argparse.ArgumentParser(description="Migrate CSV data to ~/data/ as Parquet")
+    parser = argparse.ArgumentParser(
+        description="Migrate CSV data into the configured DATA_DIR as Parquet"
+    )
     parser.add_argument(
         "--execute", action="store_true", help="Actually perform the migration (default: dry-run)"
     )

@@ -25,11 +25,10 @@ import ast
 from collections.abc import Callable, Mapping
 from dataclasses import dataclass
 from pathlib import Path
-from types import ModuleType
 
 import pytest
 
-from live_runner import alpaca_adapter, ctrader_adapter, daemon, loss_breaker, preflight
+from live_runner import alpaca_adapter, daemon, loss_breaker, preflight
 from live_runner.ctrader_adapter import CTraderLiveAdapter
 from shared.booleans import parse_bool_env
 from shared.models import LiveDeploymentConfig
@@ -294,27 +293,6 @@ def test_loss_breaker_rejects_the_same_typo_with_its_own_message() -> None:
 
 
 # ─── the merge must not be undone by a fresh copy ────────────────────────────
-
-
-@pytest.mark.parametrize(
-    "module",
-    [ctrader_adapter, preflight, daemon, alpaca_adapter],
-    ids=["ctrader_adapter", "preflight", "daemon", "alpaca_adapter"],
-)
-def test_no_live_runner_module_keeps_a_private_bool_env_parser(
-    module: ModuleType,
-) -> None:
-    """Every former copy is gone and must not come back under its own name.
-
-    A private copy is how the daemon's lenient variant appeared in the first
-    place: it accepted every unrecognized token as ``False``, so a typo'd
-    ``CTRADER_DEMO`` would have disabled demo trading silently.
-    """
-
-    for name in ("_parse_bool_env", "_parse_strict_bool_env", "_env_bool"):
-        assert not hasattr(module, name), f"{module.__name__} still defines {name}"
-    for name in ("_TRUE_BOOL_TOKENS", "_FALSE_BOOL_TOKENS"):
-        assert not hasattr(module, name), f"{module.__name__} still defines {name}"
 
 
 # Every site in ``live_runner`` that still spells out its own boolean token

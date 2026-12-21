@@ -3547,6 +3547,47 @@ def test_ctrader_reconcile_sparse_deal_uses_order_executed_volume():
     assert execution.filled_qty == pytest.approx(5000.0)
 
 
+@pytest.mark.parametrize(
+    ("execution_ts", "update_ts", "expected_ms"),
+    [
+        (math.nan, 1_700_000_000_000.0, 1_700_000_000_000),
+        (math.inf, 1_700_000_000_000.0, 1_700_000_000_000),
+        (1_700_000_000_000.0, math.nan, 1_700_000_000_000),
+    ],
+)
+def test_ctrader_reconcile_skips_a_non_finite_deal_timestamp(
+    execution_ts, update_ts, expected_ms
+):
+    """#611 / #693 review: the reconcile path read the deal timestamps with a
+    raw ``int()``, so NaN raised ValueError and inf OverflowError. It uses the
+    guarded resolver now: a non-finite value is unreadable and the next source
+    is used, exactly as on the stream path."""
+    _module, adapter = _make_ctrader_adapter()
+    adapter._order_id_to_symbol[45678] = "EURUSD"
+    _m, mm = _ctrader_messages()
+    deal = SimpleNamespace(
+        dealStatus=mm.ProtoOADealStatus.FILLED,
+        dealId=780,
+        orderId=45678,
+        symbolId=0,
+        filledVolume=2_500_000,
+        volume=2_500_000,
+        executionPrice=1.2345,
+        commission=0,
+        executionTimestamp=execution_ts,
+        utcLastUpdateTimestamp=update_ts,
+    )
+
+    execution = adapter._build_reconciled_execution(
+        deal,
+        signal_uuid=UUID("00000000-0000-0000-0000-000000000002"),
+        broker_order_id="45678",
+    )
+
+    assert execution is not None
+    assert execution.timestamp == datetime.fromtimestamp(expected_ms / 1000, tz=timezone.utc)
+
+
 def test_ctrader_get_positions_qty_matches_volume_contract():
     """get_positions qty must use the same unit as signal metadata qty."""
     _m, mm = _ctrader_messages()

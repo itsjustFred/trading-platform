@@ -266,6 +266,7 @@ from shared.booleans import parse_bool_env
 from shared.constants import normalize_timeframe
 from shared.db.core import DatabaseFileUnresolvableError
 from shared.fill_keys import canonical_utc_timestamp
+from shared.heartbeat import run_heartbeat_loop, stop_heartbeat
 from shared.logging import ensure_log_dir, get_logger
 from shared.lot_grid import floor_qty_to_step
 from shared.models import (
@@ -1245,7 +1246,13 @@ async def _check_entry_deviation(
     except Exception as exc:  # except-kind: money-decision
         logger.warning(
             "Live quote unavailable; refusing the entry (deviation gate fails closed)",
-            extra={"data": {**log_data, "error": str(exc)}},
+            extra={
+                "data": {
+                    **log_data,
+                    "alert": "entry_quote_unavailable",
+                    "error": str(exc),
+                }
+            },
         )
         raise ValueError(
             f"Refusing live entry for {signal.symbol}: no live broker quote for the "
@@ -1256,7 +1263,13 @@ async def _check_entry_deviation(
     except ValueError as exc:
         logger.warning(
             "Live quote unusable; refusing the entry (deviation gate fails closed)",
-            extra={"data": {**log_data, "error": str(exc)}},
+            extra={
+                "data": {
+                    **log_data,
+                    "alert": "entry_quote_unusable",
+                    "error": str(exc),
+                }
+            },
         )
         raise
     quote_price = ask if signal.action == "buy" else bid
@@ -1299,7 +1312,13 @@ async def _check_entry_deviation(
         record["entry_gate_rejection_rule"] = rule
         logger.warning(
             "Live entry deviation gate rejected the signal",
-            extra={"data": {**log_data, **record}},
+            extra={
+                "data": {
+                    **log_data,
+                    **record,
+                    "alert": "entry_deviation_gate_rejected",
+                }
+            },
         )
         error = ValueError(
             f"Refusing live entry for {signal.symbol}: entry deviation gate rejected "
@@ -1350,7 +1369,13 @@ async def _check_pending_entry_quote(
     except Exception as exc:  # except-kind: money-decision
         logger.warning(
             "Live quote unavailable; refusing the pending entry (fails closed)",
-            extra={"data": {**log_data, "error": str(exc)}},
+            extra={
+                "data": {
+                    **log_data,
+                    "alert": "pending_entry_quote_unavailable",
+                    "error": str(exc),
+                }
+            },
         )
         raise ValueError(
             f"Refusing pending live entry for {signal.symbol}: no live broker "
@@ -1361,7 +1386,13 @@ async def _check_pending_entry_quote(
     except ValueError as exc:
         logger.warning(
             "Live quote unusable; refusing the pending entry (fails closed)",
-            extra={"data": {**log_data, "error": str(exc)}},
+            extra={
+                "data": {
+                    **log_data,
+                    "alert": "pending_entry_quote_unusable",
+                    "error": str(exc),
+                }
+            },
         )
         raise
     record, time_rule, quote_age = _entry_quote_record(
@@ -1377,7 +1408,13 @@ async def _check_pending_entry_quote(
         record["entry_gate_rejection_rule"] = time_rule
         logger.warning(
             "Pending entry quote freshness gate rejected the signal",
-            extra={"data": {**log_data, **record}},
+            extra={
+                "data": {
+                    **log_data,
+                    **record,
+                    "alert": "pending_entry_quote_stale",
+                }
+            },
         )
         error = ValueError(
             f"Refusing pending live entry for {signal.symbol}: quote freshness "
@@ -1445,7 +1482,13 @@ async def _resolve_live_pip_value(
     def _refuse(reason: str) -> ValueError:
         logger.warning(
             "Pip value unavailable; refusing the entry (sizing fails closed)",
-            extra={"data": {**log_data, "reason": reason}},
+            extra={
+                "data": {
+                    **log_data,
+                    "alert": "entry_pip_value_unavailable",
+                    "reason": reason,
+                }
+            },
         )
         return ValueError(
             f"Refusing live entry for {signal.symbol}: no trusted pip value in account "
@@ -3460,6 +3503,19 @@ async def _submit_internal_strategy_signal(
     )
 
 
+def _halt_state_unreadable_alert(exc: LiveHaltError) -> dict[str, str]:
+    """The ops-alert marker for a kill-switch refusal whose halt state was unreadable.
+
+    A refusal under a readable halt is the operator's own switch working, and
+    paging on every blocked signal would be noise. An UNREADABLE halt state is
+    different: the entry fails closed because the state cannot be read, which
+    is a fault the operator has to look at (#304).
+    """
+    if exc.state_unreadable:
+        return {"alert": "entry_refused_halt_state_unreadable"}
+    return {}
+
+
 def _record_halt_refusal(decision: SignalDecisionRecorder | None, exc: LiveHaltError) -> None:
     """Write the ``halt_refused`` decision record for a kill-switch refusal (#386).
 
@@ -3689,6 +3745,7 @@ async def _refuse_account_order_lock_timeout(
             "lock could not be acquired in time; nothing was sent to the broker",
             extra={
                 "data": {
+                    "alert": "entry_refused_order_lock_timeout",
                     "account_id": account_id,
                     "deployment_id": str(deployment.id),
                     "symbol": live_signal.symbol,
@@ -3746,6 +3803,7 @@ async def _refuse_signal_aged_out_after_lock(
             "was sent to the broker",
             extra={
                 "data": {
+                    "alert": "entry_refused_signal_aged_out",
                     "account_id": account_id,
                     "deployment_id": str(deployment.id),
                     "symbol": live_signal.symbol,
@@ -3860,6 +3918,7 @@ async def _prepare_claim_and_submit_signal_locked(
             "Entry refused by the kill switch; nothing was sent to the broker",
             extra={
                 "data": {
+                    **_halt_state_unreadable_alert(exc),
                     "account_id": account_id,
                     "deployment_id": str(deployment.id),
                     "symbol": live_signal.symbol,
@@ -3883,6 +3942,11 @@ async def _prepare_claim_and_submit_signal_locked(
             "Entry refused by the loss circuit breaker; nothing was sent to the broker",
             extra={
                 "data": {
+                    **(
+                        {"alert": "entry_refused_loss_breaker_state_unreadable"}
+                        if exc.state_unreadable
+                        else {}
+                    ),
                     "account_id": account_id,
                     "deployment_id": str(deployment.id),
                     "symbol": live_signal.symbol,
@@ -3920,6 +3984,7 @@ async def _prepare_claim_and_submit_signal_locked(
             exc.scope,
             extra={
                 "data": {
+                    "alert": "entry_refused_position_cap",
                     "account_id": account_id,
                     "deployment_id": str(deployment.id),
                     "symbol": live_signal.symbol,
@@ -4022,6 +4087,7 @@ async def _prepare_claim_and_submit_signal_locked(
                 "sent to the broker and the submission lease was never claimed",
                 extra={
                     "data": {
+                        **_halt_state_unreadable_alert(halt_exc),
                         "account_id": account_id,
                         "deployment_id": str(deployment.id),
                         "symbol": live_signal.symbol,
@@ -4119,6 +4185,7 @@ async def _refuse_entry_halted_with_lease(
         "released the lease and nothing was sent to the broker",
         extra={
             "data": {
+                **_halt_state_unreadable_alert(halt_exc),
                 "account_id": account_id,
                 "deployment_id": str(deployment.id),
                 "symbol": live_signal.symbol,
@@ -7486,6 +7553,7 @@ async def _run_daemon_locked(
     scheduler = ServiceScheduler()
     loop_tasks: tuple[asyncio.Task[None], ...] = ()
     stop_waiter: asyncio.Task[None] | None = None
+    heartbeat_task: asyncio.Task[None] | None = None
     cleanup_ok = True
     startup_phase = True
     deployment_snapshot: list[LiveDeploymentConfig] = []
@@ -7587,6 +7655,19 @@ async def _run_daemon_locked(
                 ),
                 name="protective-stop-maintenance",
             )
+            # Liveness file for the systemd watchdog timer (#304). It touches
+            # one file from this event loop and nothing else: no broker, no
+            # database, no trading state, and a write failure is swallowed
+            # inside the loop, so it cannot change a trading decision or crash
+            # the daemon. A dead process or a blocked loop stops beating.
+            # Deliberately NOT in ``loop_tasks``: those are the supervised
+            # trading loops (one ending is a daemon failure, and the shutdown
+            # cleanup cancels them first). The beat must go on through the
+            # graceful shutdown's bounded drain - a daemon that is still
+            # draining is alive - and stops only after it, in ``finally``.
+            heartbeat_task = asyncio.create_task(
+                run_heartbeat_loop(), name="daemon-heartbeat"
+            )
             loop_tasks = (
                 sync_task,
                 service_sync_task,
@@ -7617,7 +7698,7 @@ async def _run_daemon_locked(
         logger.exception(
             "Live daemon failed to start" if startup_phase else "Live daemon crashed"
         )
-        with contextlib.suppress(Exception):
+        with contextlib.suppress(Exception):  # except-kind: loop-survival - telemetry
             capture_exception(
                 exc,
                 service_name="live-runner",
@@ -7639,15 +7720,21 @@ async def _run_daemon_locked(
             runtime.shutdown.request("run_daemon_exit")
         if stop_waiter is not None and not stop_waiter.done():
             stop_waiter.cancel()
-        cleanup_ok = await shutdown_cleanup(
-            loop_tasks=loop_tasks,
-            active_listener_tasks=active_listener_tasks,
-            active_adapters=active_adapters,
-            scheduler=scheduler,
-            shutdown=shutdown,
-            drain_timeout=drain_timeout_seconds,
-            cleanup_timeout=cleanup_timeout_seconds,
-        )
+        try:
+            cleanup_ok = await shutdown_cleanup(
+                loop_tasks=loop_tasks,
+                active_listener_tasks=active_listener_tasks,
+                active_adapters=active_adapters,
+                scheduler=scheduler,
+                shutdown=shutdown,
+                drain_timeout=drain_timeout_seconds,
+                cleanup_timeout=cleanup_timeout_seconds,
+            )
+        finally:
+            # The beat outlives the drain (a daemon still draining is alive) but
+            # must not outlive the run, whatever the cleanup did.
+            if heartbeat_task is not None:
+                await stop_heartbeat(heartbeat_task)
         shutdown.restore_signal_handlers()
         # Only after the cleanup has awaited every in-flight submission's
         # ``_end_submission``: the last submission of this run must still be
@@ -7816,7 +7903,7 @@ async def run_daemon(
         # ERROR records are the ones most likely to be sitting in the queue.
         # Covers startup failures and lock refusals too, where the task-cleanup
         # finally inside ``_run_daemon_locked`` never ran.
-        with contextlib.suppress(Exception):
+        with contextlib.suppress(Exception):  # except-kind: loop-survival - exit path
             close_alert_sink(timeout=SHUTDOWN_FLUSH_SECONDS)
 
 
@@ -7868,7 +7955,7 @@ def _leave_the_process(exit_code: int) -> None:
     flush_sentry(SENTRY_FLUSH_TIMEOUT_SECONDS)
     logging.shutdown()
     for stream in (sys.stdout, sys.stderr):
-        with contextlib.suppress(Exception):
+        with contextlib.suppress(Exception):  # except-kind: loop-survival - exit path
             stream.flush()
     os._exit(exit_code)
 
@@ -7915,7 +8002,7 @@ def main() -> None:
         # A crashed run leaves exactly the leftovers above, so the tail it gets
         # is the bounded one; the exception itself is reported below.
         crashed = exc
-        with contextlib.suppress(BaseException):
+        with contextlib.suppress(BaseException):  # except-kind: loop-survival - exit path
             exit_path_clean = loop.run_until_complete(
                 close_the_loop_bounded(EXIT_PATH_TIMEOUT_SECONDS)
             )
