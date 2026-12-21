@@ -62,11 +62,12 @@ def test_sample_report_german_reads_deals_not_orders() -> None:
     }
 
 
-def test_find_deals_table_ignores_t_p_orders_header() -> None:
-    """An Orders-like header (Direction + Price + T / P, no S / L) must not
+@pytest.mark.parametrize("extra_column", ["S / L", "T / P", "Auftrag"])
+def test_find_deals_table_ignores_an_orders_header(extra_column: str) -> None:
+    """An Orders-like header (Direction + Price, but no Profit) must not
     be mistaken for the deals table; the real Deals table must be returned."""
     orders_header = [
-        "Trade", "Zeit", "Symbol", "Typ", "Richtung", "Volumen", "Preis", "T / P",
+        "Trade", "Zeit", "Symbol", "Typ", "Richtung", "Volumen", "Preis", extra_column,
     ]
     orders_rows = [
         ["1", "2024.01.03 08:00:00", "EURUSD", "buy", "in", "0.10", "1.08500", "1.09500"],
