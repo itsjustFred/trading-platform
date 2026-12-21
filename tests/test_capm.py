@@ -61,6 +61,16 @@ def test_calculate_capm_zero_benchmark_variance_returns_non_finite_without_linre
         assert math.isnan(capm[key])
 
 
+def test_calculate_capm_measures_a_benchmark_with_two_distinct_returns():
+    index = pd.date_range("2024-01-01", periods=6, freq="D", tz="UTC")
+    benchmark = pd.Series([0.01, -0.01] * 3, index=index)
+
+    capm = calculate_capm(benchmark * 2, benchmark)
+
+    assert capm["beta"] == pytest.approx(2.0)
+    assert capm["r_squared"] == pytest.approx(1.0)
+
+
 def test_calculate_capm_propagates_linregress_errors(monkeypatch):
     index = pd.date_range("2024-01-01", periods=4, freq="D", tz="UTC")
     benchmark = pd.Series([0.01, -0.02, 0.005, -0.001], index=index)
