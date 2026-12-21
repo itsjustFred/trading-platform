@@ -17,6 +17,9 @@ What lives here and why:
 * ``ctrader_auth_blocked_accounts`` / ``ctrader_auth_blocked_reasons`` -
   accounts whose broker authorization failed terminally. They are skipped by
   adapter (re)connects and reported - never silently - by the kill switch.
+  The block is a backoff, not a verdict: a refused authorization can also be a
+  broker outage answering wrongly, so ``release_due_ctrader_blocks`` lets one
+  connect attempt through per backoff interval.
 * ``ctrader_account_credential_signatures`` - the last seen cTrader
   credential signature per account; a change clears the auth block above.
 * ``pending_cancel_passes`` - consecutive STOPPED-enforcement passes that
@@ -47,6 +50,7 @@ from __future__ import annotations
 
 import asyncio
 import threading
+import time
 import weakref
 
 from live_runner.ledger.flag_grace import UnresolvedFlagGrace
@@ -63,6 +67,13 @@ _RUNTIME_LOCK = threading.Lock()
 #: this margin; the instance bound is the fallback that keeps the grace
 #: bounded even if a call site omits the override.
 LOT_UNRESOLVED_GAP_MARKET_MARGIN_SECONDS = 7 * 24 * 60 * 60
+
+#: Backoff between connect attempts for an auth-blocked cTrader account. The
+#: first retry comes quickly, because a refusal during a broker outage clears
+#: within minutes; the cap keeps a genuinely revoked account from hammering
+#: the broker while still recovering without a daemon restart.
+CTRADER_AUTH_RETRY_BASE_SECONDS = 60.0
+CTRADER_AUTH_RETRY_MAX_SECONDS = 15 * 60.0
 
 
 class DaemonRuntime:
@@ -101,6 +112,11 @@ class DaemonRuntime:
         self.scoped_stop_blocked_alerted: set[tuple[str, str]] = set()
         self.ctrader_auth_blocked_accounts: set[str] = set()
         self.ctrader_auth_blocked_reasons: dict[str, str] = {}
+        # Consecutive refusals (survives a released block until a connect
+        # succeeds, so the backoff keeps growing) and the monotonic time at
+        # which the current block may be retried.
+        self.ctrader_auth_failure_counts: dict[str, int] = {}
+        self.ctrader_auth_retry_at: dict[str, float] = {}
         self.ctrader_account_credential_signatures: dict[str, str] = {}
         self.shutdown = (
             shutdown if shutdown is not None else ShutdownCoordinator()
@@ -132,14 +148,50 @@ class DaemonRuntime:
     # -- cTrader auth block ----------------------------------------------------
 
     def block_ctrader_account(self, account_id: str, reason: str) -> None:
-        """Mark ``account_id`` auth-blocked with the operator-visible reason."""
-        self.ctrader_auth_blocked_accounts.add(account_id)
+        """Mark ``account_id`` auth-blocked with the operator-visible reason.
+
+        Each new block after a released one doubles the wait before the next
+        connect attempt. Blocking an already blocked account only updates the
+        reason: one refusal reported by several callers is one failure.
+        """
         self.ctrader_auth_blocked_reasons[account_id] = reason
+        if account_id in self.ctrader_auth_blocked_accounts:
+            return
+        self.ctrader_auth_blocked_accounts.add(account_id)
+        failures = self.ctrader_auth_failure_counts.get(account_id, 0) + 1
+        self.ctrader_auth_failure_counts[account_id] = failures
+        delay = CTRADER_AUTH_RETRY_BASE_SECONDS
+        for _ in range(failures - 1):
+            delay = min(delay * 2, CTRADER_AUTH_RETRY_MAX_SECONDS)
+            if delay >= CTRADER_AUTH_RETRY_MAX_SECONDS:
+                break
+        self.ctrader_auth_retry_at[account_id] = time.monotonic() + delay
 
     def clear_ctrader_block(self, account_id: str) -> None:
-        """Lift the auth block (and its stored reason) for ``account_id``."""
+        """Forget the auth block and its backoff for ``account_id``."""
         self.ctrader_auth_blocked_accounts.discard(account_id)
         self.ctrader_auth_blocked_reasons.pop(account_id, None)
+        self.ctrader_auth_failure_counts.pop(account_id, None)
+        self.ctrader_auth_retry_at.pop(account_id, None)
+
+    def release_due_ctrader_blocks(self) -> list[str]:
+        """Unblock accounts whose backoff has elapsed; return their ids.
+
+        The failure count stays, so another refusal waits longer. Only a
+        successful connect or changed credentials reset it. Accounts without a
+        recorded retry time stay blocked.
+        """
+        now = time.monotonic()
+        due = sorted(
+            account_id
+            for account_id in self.ctrader_auth_blocked_accounts
+            if self.ctrader_auth_retry_at.get(account_id, float("inf")) <= now
+        )
+        for account_id in due:
+            self.ctrader_auth_blocked_accounts.discard(account_id)
+            self.ctrader_auth_blocked_reasons.pop(account_id, None)
+            self.ctrader_auth_retry_at.pop(account_id, None)
+        return due
 
     def update_credential_signature(
         self, account_id: str, signature: str

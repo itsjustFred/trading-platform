@@ -572,6 +572,15 @@ def _block_ctrader_account(account_id: str, exc: BaseException | str) -> None:
     current_runtime().block_ctrader_account(account_id, reason)
 
 
+def _release_due_ctrader_blocks() -> None:
+    """Let auth-blocked accounts try to connect again once their backoff is over."""
+    for account_id in current_runtime().release_due_ctrader_blocks():
+        logger.info(
+            "cTrader auth block backoff elapsed; retrying the account",
+            extra={"data": {"account_id": account_id}},
+        )
+
+
 def _risk_config_for_deployment(deployment: LiveDeploymentConfig) -> RiskConfig:
     # Improvement-run G03: the settings -> RiskConfig mapping lives in
     # ``RiskConfig.from_settings``, so the live defaults are the dataclass
@@ -7208,6 +7217,7 @@ async def _ensure_adapter_for_active_account(
         )
         return
 
+    _clear_ctrader_blocked_state(account_id)
     logger.info(
         "Adapter started for active deployment account",
         extra={"data": {"account_id": account_id, "adapter": type(adapter).__name__}},
@@ -7411,6 +7421,7 @@ async def sync_deployments_loop(
                 active_adapters,
                 active_tasks,
             )
+            _release_due_ctrader_blocks()
             account_lookup = {account.id: account for account in accounts}
             _cleanup_finished_listener_tasks(active_tasks)
             _log_deployment_status_observations(deployments, known_deployment_statuses)
