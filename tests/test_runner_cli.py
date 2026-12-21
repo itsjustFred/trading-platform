@@ -854,7 +854,7 @@ def test_cmd_run_survives_sqlite_persist_failure(monkeypatch, tmp_path: Path, ca
 
     def save_without_sqlite(result, **kwargs):
         kwargs["sqlite"] = False
-        written = real_save(result, **kwargs)
+        real_save(result, **kwargs)
         raise runner_cli.backtest_store.BacktestSqlitePersistError(
             "database is locked"
         )

@@ -97,6 +97,116 @@ Payloads are
 redacted with the same rules as the JSON log formatter before they leave the process. Only the
 live daemon installs the sink today; other entry points are unaffected.
 
+### Failed services, missed heartbeats and fail-closed refusals (#304)
+
+The log-record sink above cannot see a daemon that is dead, hung or crash-looping, and it only pages
+on `ERROR` and on explicit markers. Three more mechanisms close that gap. They are handled locally
+with systemd - no external dead-man-switch service - and all three page through the same webhook
+(`OPS_ALERT_WEBHOOK_URL`, read from the `.env` / `.accounts.env` the units already load).
+
+**1. A unit that ends up `failed` pages (`OnFailure=`).** `scripts/setup_services.sh` generates every
+platform unit (`trading-backend`, `trading-daemon`, `trading-frontend`) with
+`OnFailure=trading-alert@%n.service`. That template unit runs
+`scripts/ops/notify_unit_failure.py::main` with the failed unit's name: one alert, sent
+synchronously with a timeout through `shared/alerts.py::send_alert_once` (the same sink and Discord
+body as the daemon), carrying the unit name, the host name and the allowlisted `systemctl show`
+properties `Result`, `ActiveState`, `SubState`, `ExecMainStatus`, `ExecMainCode`, `NRestarts`
+(`scripts/ops/notify_unit_failure.py::SHOW_PROPERTIES`). It never reads the unit's environment,
+command line or journal, so it cannot leak the database URL, broker credentials or account ids;
+the message points the operator at `journalctl -u <unit>` instead. systemd runs `OnFailure=` only
+when a unit ends `failed` for good, **not** on each crash that `Restart=always` absorbs. With
+`RestartSec=5` systemd's default start limit (5 starts in 10 s) can never be reached, so the
+generated units set `StartLimitIntervalSec=600` and `StartLimitBurst=5`
+(`START_LIMIT_INTERVAL_SEC` / `START_LIMIT_BURST` in the script): a crash loop that starts the unit
+five times in ten minutes ends `failed` with `Result=start-limit-hit` and pages. The unit then **stays
+stopped** - that is intended, a restart loop needs a human: fix the cause, then
+`systemctl reset-failed trading-daemon.service && systemctl start trading-daemon.service`. The
+exit-5 start refusal (`RestartPreventExitStatus=5`) ends `failed` at once and pages the same way. A
+daemon that runs longer than the interval between its crashes never trips the limit; each crash
+still pages through the daemon's own `ERROR` alert (`Live daemon crashed`). The notifier exits 0
+when `OPS_ALERT_WEBHOOK_URL` is unset ("alerting disabled") and 1 when the webhook did not accept the
+alert, so a broken channel shows in `systemctl --failed`; the template has no `OnFailure=` of its own,
+so a broken webhook cannot loop. **With no webhook configured the start limit is silent:** a crash
+loop ends `failed` and stays stopped with nothing pushed (`setup_services.sh` prints a warning at
+install time when `OPS_ALERT_WEBHOOK_URL` is not set in `.env` or `.accounts.env`; set it before
+enabling the units).
+
+**2. A missed daemon heartbeat pages (dead-man check).** The daemon touches one small file from its
+event loop every `DAEMON_HEARTBEAT_INTERVAL_SECONDS` (default 30)
+(`shared/heartbeat.py::run_heartbeat_loop`, started in
+`live_runner/daemon.py::_run_daemon_locked` and stopped only after the shutdown cleanup, so a
+daemon that is still draining keeps beating). The write is atomic
+(`shared/heartbeat.py::write_heartbeat`), touches nothing but its own file, and a write failure is
+logged once and swallowed - the heartbeat can never change a trading decision or crash the daemon.
+A dead process stops beating, and so does an event loop blocked in a synchronous call. The timer
+`trading-daemon-heartbeat.timer` runs the oneshot `trading-daemon-heartbeat.service` every minute
+(`scripts/ops/check_daemon_heartbeat.py::main`). It compares the file's mtime with
+`DAEMON_HEARTBEAT_STALE_SECONDS` (default 300, keep it several intervals wide) and keeps a state
+file: it pages `daemon_heartbeat_stale` **once per stale episode** and `daemon_heartbeat_recovered`
+once when the beat returns; the state changes only after the alert is delivered, so an undeliverable
+page is retried on the next run. A missing or unreadable heartbeat file counts as stale (a daemon that never
+started, or a path the daemon and the checker disagree on, must not look healthy). The timer's
+first check is `OnBootSec=6min`, longer than the stale threshold: the file left from before a
+reboot is hours old, so an earlier check would page "dead" and then "recovered" on every reboot
+whose daemon start outlasts it. `DAEMON_HEARTBEAT_INTERVAL_SECONDS` has a floor of 1 second. The path is
+`DAEMON_HEARTBEAT_PATH` (default `<DATA_DIR>/daemon.heartbeat`); the state file is
+`DAEMON_HEARTBEAT_STATE_PATH` (default `<DATA_DIR>/daemon.heartbeat.alert-state.json`). Limits: the
+heartbeat proves the daemon process and its event loop are alive, not that every trading loop is
+making progress (a loop that crashes ends the daemon, which is the unit-failure path above; a loop
+awaiting a hung broker call is not detected here). A **planned** stop pages too once the threshold
+passes: `systemctl stop trading-daemon-heartbeat.timer` for the outage and start it again after the
+daemon is back. The checker has no `OnFailure=` (a failing timer-run unit would re-fire it every
+minute with no dedup); its own failures (exit 1) show in `systemctl --failed`.
+
+**3. Fail-closed refusals logged at `WARNING` page.** The maintainer decided these must alert
+without being promoted to `ERROR`: each site below keeps its `WARNING` level, its message and its
+trading decision, and only gains a `data.alert` marker, which routes past the level floor (the
+sink's dedup then pages at most once per marker and account/deployment/symbol per
+`OPS_ALERT_DEDUP_SECONDS`). Pinned site by site by `tests/test_refusal_alert_markers.py`.
+
+| Marker | Site | Refusal |
+| --- | --- | --- |
+| `entry_quote_unavailable` | `live_runner/daemon.py::_check_entry_deviation` | no live quote for the deviation gate |
+| `entry_quote_unusable` | `live_runner/daemon.py::_check_entry_deviation` | quote is malformed |
+| `entry_deviation_gate_rejected` | `live_runner/daemon.py::_check_entry_deviation` | deviation or freshness rule rejected the entry |
+| `pending_entry_quote_unavailable` | `live_runner/daemon.py::_check_pending_entry_quote` | no live quote for a resting entry |
+| `pending_entry_quote_unusable` | `live_runner/daemon.py::_check_pending_entry_quote` | quote is malformed |
+| `pending_entry_quote_stale` | `live_runner/daemon.py::_check_pending_entry_quote` | freshness rule rejected the resting entry |
+| `entry_pip_value_unavailable` | `live_runner/daemon.py::_resolve_live_pip_value` | no trusted pip value, sizing fails closed |
+| `entry_refused_order_lock_timeout` | `live_runner/daemon.py::_refuse_account_order_lock_timeout` | account order lock not acquired in time |
+| `entry_refused_signal_aged_out` | `live_runner/daemon.py::_refuse_signal_aged_out_after_lock` | signal aged out during the lock wait |
+| `entry_refused_position_cap` | `live_runner/daemon.py::_prepare_claim_and_submit_signal_locked` | account or deployment position cap full |
+| `entry_refused_halt_state_unreadable` | `live_runner/daemon.py::_prepare_claim_and_submit_signal_locked`, `live_runner/daemon.py::_refuse_entry_halted_with_lease` | kill-switch state unreadable (three sites) |
+| `entry_refused_loss_breaker_state_unreadable` | `live_runner/daemon.py::_prepare_claim_and_submit_signal_locked` | loss-breaker state unreadable |
+| `risk_refused_missing_stop` | `risk/engine.py::RiskEngine::calculate_position_size` | no stop and fallback stops disabled |
+| `internal_entry_direction_unresolvable` | `live_runner/internal_strategy_runner.py::InternalStrategyRunner::_evaluate_symbol` | internal entry skipped, direction unreadable |
+| `internal_entry_levels_unreadable` | `live_runner/internal_strategy_runner.py::InternalStrategyRunner::_evaluate_symbol` | internal entry skipped, levels unreadable |
+
+Deliberately **not** marked: a kill-switch or loss-breaker refusal whose state is *readable* (the
+operator set that halt, or the breaker already paged its latch; paging every blocked signal is
+noise - only an *unreadable* state, which fails closed because it cannot be read, pages); the
+generic "signal refused before submission" catch-all in
+`live_runner/daemon.py::_prepare_claim_and_submit_signal_locked` (each refusal reaching it already
+logged at its origin - a cap refusal at `ERROR` - so a marker there would page twice for one event);
+the pre-submit-caps refusals (already `ERROR` with `alert=pre_submit_cap_refusal`); and refusals
+that already log once at `ERROR` per episode (the STOPPED shared-account refusals).
+
+**Operator steps.** Set `OPS_ALERT_WEBHOOK_URL`, then install and arm the units - this script
+writes `/etc/systemd/system` and is never run by tests or CI:
+
+```bash
+sudo bash scripts/setup_services.sh                   # writes the units, daemon-reload
+sudo systemctl enable --now trading-daemon-heartbeat.timer
+sudo systemctl restart trading-daemon.service          # picks up OnFailure= and the heartbeat
+sudo systemctl start trading-alert@trading-daemon.service.service   # one test alert (reports the
+                                                       # unit's current state, so "Result=success")
+```
+
+`OnFailure=` needs no `enable`: it is part of each platform unit. Verify the heartbeat by stopping
+the daemon (`systemctl stop trading-daemon.service`): the page arrives within about six minutes
+(300 s threshold plus up to a minute of timer cadence), and a recovery page follows once the daemon
+is started again.
+
 ## Deployment validation and quarantine
 
 `live_runner/deployment_validation.py::validate_deployment` is the single validity check. Every
@@ -292,7 +402,7 @@ opt-in is refused the same way. There is no path where the mode is silently igno
   failure on every pass and nothing is amended.
 - Real-money accounts are never amended: the loop only receives connected demo/paper adapters,
   the same hard block that applies to orders.
-**Verified on Alpaca paper (2026-11-16, parts re-checked 2026-11-20 and 2026-12-03)**
+**Verified on Alpaca paper (2026-11-16, parts re-checked 2026-11-20, 2026-12-03, 2026-12-04 and 2026-12-14)**
 
 Probe on a paper account (endpoint host checked as `paper-api.alpaca.markets`): 1 share of `F`
 as a market bracket entry (stop 3 % below, take profit 5 % above), then listings, a replace and a
@@ -440,8 +550,8 @@ clean-up.
   take-profit leg takes the stop leg with it, and both then read back by id as `canceled`. The
   run left no working order and no position behind. The flatten and the stop restore on the
   recorded (filled-parent) shape are pinned by `tests/test_alpaca_adapter.py`, which reproduces
-  it. Re-run the sweep check at the next regular session to confirm on the live shape
-  (tracked in #322).
+  it. The sweep check was re-run on the live shape in the regular sessions of 2026-12-03,
+  2026-12-04 and 2026-12-14 (#322, below).
 - Paper run of the filled-bracket shape (2026-12-03, regular session, soak account with one
   deployment and no SPY exposure, symbol SPY qty 1 market brackets TP +5 % / SL -5 %, driven
   through the real `AlpacaLiveAdapter` on main `5423e05f`; account verified flat with no open
@@ -459,8 +569,14 @@ clean-up.
   2026-12-04 (#322): the cancels and the verify re-read cleared on both runs and the symbol was
   flat with no orders 3 s later, but `close_all_positions()` still reported
   `refused ['SPY']` because its post-close position read ran before the market close filled -
-  fixed by the same bounded re-read on the position listing (#591). One more paper run after
-  that fix closes #322.
+  fixed by the same bounded re-read on the position listing (#591). Re-verified on paper on
+  2026-12-14 (#322, 15:01-15:02 UTC regular session, SPY qty 1 brackets, two runs): `close_all_positions()` reported
+  `1 completed, nothing outstanding` (`complete=True`) on both runs, the first read after the
+  flatten showed no positions and no open orders, `cancel_orphaned_protections()` on the flat
+  symbol was complete, and the daemon raised no ledger flag. The STOPPED / kill-switch FLATTEN
+  path now closes an Alpaca bracket position in one pass. Still not exercised on paper: an
+  orphaned `held` leg on a flat symbol (the OCO cancels the stop together with the take profit)
+  and the refused-cancel branch (`live_runner/alpaca_adapter.py::AlpacaLiveAdapter._cancel_already_gone`).
 - `PATCH /v2/orders/{id}` on the `held` stop leg is accepted: the response is a new order id,
   `held`, with the new `stop_price`; the parent's `legs` then show the new stop and the unchanged
   take-profit leg. Through the adapter the stop moved 11.35 -> 11.52 with the take profit intact.
@@ -832,10 +948,17 @@ deployment, the daemon first asks the adapter to prove the account hedges
   reads refuses the same way. The re-read narrows that resume race rather
   than closing it: a resume landing after the re-read and before the
   flatten is still unseen, but the resumed sibling cannot submit until the
-  sweep releases the account order lock. On cTrader a close the broker
-  accepted counts as closed, so a close accepted and then rejected or only
-  partly filled is not caught by the re-read (the same as the hedged scoped
-  and lone-deployment sweeps). Any `account_type` other than a proven
+  sweep releases the account order lock. On cTrader a close counts as
+  closed only once the broker confirms it (#627), the same in the netted,
+  hedged scoped and lone-deployment sweeps (`live_runner/ctrader_adapter.py::CTraderLiveAdapter._close_positions_confirmed`):
+  `ORDER_ACCEPTED` is an acknowledgement, not a fill, so after the closes are
+  sent the adapter re-reads the position book for up to
+  `_CLOSE_CONFIRM_SETTLE_SECONDS` (10 s). A position still listed when the
+  window ends - the broker rejected the close, filled it only partly (the
+  label names the remaining volume) or never filled it - is reported
+  `failed` and logged at ERROR (so the ops alert pages), and an unreadable
+  confirmation read is reported `unknown`; either way the deployment is not
+  stamped and the next sweep retries. Any `account_type` other than a proven
   `netted` on a broker that exposes one (cTrader) - unreadable or
   `spread_betting` - refuses rather than nets: the account type is the only proof of
   per-position ownership, and the netted sweep closes every position on an
@@ -1642,7 +1765,10 @@ that is the signal to find and stop the other daemon, not to delete the lock fil
 handle, the lock is the kernel's. A start refused for an unresolvable `DATABASE_URL` or an unverifiable worker join (exit 5,
 `live_runner/daemon_cli.py::EXIT_START_REFUSED`) is different: the unit sets
 `RestartPreventExitStatus=5`, so systemd does not retry a configuration that cannot succeed - fix
-the `DATABASE_URL` or the loop policy and `systemctl start` again.
+the `DATABASE_URL` or the loop policy and `systemctl start` again. Both end the unit `failed`, which
+pages through `OnFailure=` ("Ops Alert Channel (#304)"); a second-instance restart loop (exit 3) is
+stopped by the unit's start limit after five starts in ten minutes and pages the same way, so
+`systemctl reset-failed trading-daemon.service` is needed before the next `systemctl start`.
 
 **A newer build runs data migrations.** Starting a build whose schema or one-time data migrations
 the running build does not have yet applies them on startup (see "Commission sign migration

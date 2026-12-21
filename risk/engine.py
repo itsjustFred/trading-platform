@@ -7,6 +7,7 @@ from typing import Any
 
 from risk.config import DEFAULT_MAX_NOTIONAL_PER_TRADE, RiskConfig
 from risk.models import RiskDecision, SizedOrder, TradeSignal
+from shared.logging import get_logger
 from shared.money import is_bool_value, parse_optional_distance
 from shared.trailing import (
     RISK_ENGINE_SUPPORTED_TRAILING_MODES,
@@ -502,10 +503,20 @@ class RiskEngine:
             raise ValueError("stop_loss must be finite and > 0")
         stop_source = "signal"
         if stop_loss is None and (reject_missing_stop or not fallback_allowed):
-            logger.warning(
+            # A managed ``trading.*`` logger, resolved at emission: the ops alert
+            # handler is attached only to those, so the module logger
+            # (``risk.engine``) would drop this ``data.alert`` marker unpaged (#304).
+            get_logger("risk").warning(
                 "Rejecting %s/%s: no signal stop_loss and fallback stops are disabled",
                 signal.symbol,
                 signal.timeframe,
+                extra={
+                    "data": {
+                        "alert": "risk_refused_missing_stop",
+                        "symbol": signal.symbol,
+                        "timeframe": signal.timeframe,
+                    }
+                },
             )
             return self._sized_order(
                 signal=signal,

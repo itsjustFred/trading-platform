@@ -307,7 +307,7 @@ def test_in_process_reports_missing_sqlite_row_without_failing(monkeypatch, tmp_
 
     def save_without_sqlite(result, **kwargs):
         kwargs["sqlite"] = False
-        written = real_save(result, **kwargs)
+        real_save(result, **kwargs)
         raise bg.backtest_store.BacktestSqlitePersistError("database is locked")
 
     monkeypatch.setattr(bg.backtest_store, "save", save_without_sqlite)

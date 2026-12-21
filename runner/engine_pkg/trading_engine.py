@@ -2468,6 +2468,7 @@ class TradeEngine:
                 take_profit_levels=[dict(level) for level in order.take_profit_levels],
                 meta=position_meta,
                 entry_trigger_time=order.entry_trigger_time,
+                entry_price_side=order.entry_price_side,
             )
         )
         # F21 (D2): the position's entry leg is owed from this fill, so the
@@ -2562,6 +2563,55 @@ class TradeEngine:
         if gapped_through_stop and limit_marketable_at_open:
             return float(trigger_open)
         return float(limit_price)
+
+    @staticmethod
+    def _pending_entry_fills_at_open(order: Order, trigger_open: float) -> bool:
+        """Whether a pending entry fills at ``trigger_open`` rather than a level (#533).
+
+        ``trigger_open`` is the open on the order's own side (bar or sub-bar).
+        The same open-vs-level decision ``_pending_stop_fill_price``,
+        ``_pending_stop_limit_fill_price`` and the LIMIT branch make when they
+        price the fill: a stop gapped through (``>=`` / ``<=`` the level), a
+        limit opened at or better than its level, a stop-limit gapped through
+        its stop while the limit is marketable there. A comparison against a
+        NaN open is False, so an unpriced open reads as a level fill. That is
+        also what happens to the price: STOP and LIMIT propagate the NaN into
+        the fail-closed unpriced-fill check, which refuses the fill, and a
+        STOP_LIMIT prices it at its limit, which the ``"limit"`` label then
+        describes correctly. This is the only open-vs-level rule;
+        ``_fill_pending_orders`` calls it for every pending fill path.
+        """
+        long_ = order.direction == "LONG"
+        if order.order_type == OrderType.LIMIT and order.limit_price is not None:
+            return (
+                trigger_open <= order.limit_price
+                if long_
+                else trigger_open >= order.limit_price
+            )
+        if order.order_type == OrderType.STOP and order.stop_price is not None:
+            return (
+                trigger_open >= order.stop_price
+                if long_
+                else trigger_open <= order.stop_price
+            )
+        if (
+            order.order_type == OrderType.STOP_LIMIT
+            and order.stop_price is not None
+            and order.limit_price is not None
+        ):
+            if long_:
+                return order.stop_price <= trigger_open <= order.limit_price
+            return order.limit_price <= trigger_open <= order.stop_price
+        return False
+
+    @staticmethod
+    def _pending_entry_level_side(order: Order) -> str:
+        """``entry_fill.price_side`` of a pending entry filled at its level (#533).
+
+        A STOP fills at its stop price; a LIMIT and a STOP_LIMIT (which rests
+        at its limit once the stop leg has fired) fill at their limit price.
+        """
+        return "stop" if order.order_type == OrderType.STOP else "limit"
 
     def _pending_order_triggered(self, order: Order, sub_row: pd.Series) -> bool:
         """Whether one intrabar row triggers ``order`` (#528).
@@ -2782,12 +2832,10 @@ class TradeEngine:
                     filled = i > order.created_index and buy_low <= order.limit_price
                     if filled:
                         fill_price = min(buy_open, order.limit_price)
-                        fill_at_open = buy_open <= order.limit_price
                 elif order.direction == "SHORT" and order.limit_price is not None:
                     filled = i > order.created_index and bar_high >= order.limit_price
                     if filled:
                         fill_price = max(bar_open, order.limit_price)
-                        fill_at_open = bar_open >= order.limit_price
             elif order.order_type == OrderType.STOP:
                 if order.direction == "LONG" and order.stop_price is not None:
                     filled = i > order.created_index and buy_high >= order.stop_price
@@ -2797,7 +2845,6 @@ class TradeEngine:
                             order.stop_price,
                             buy_open,
                         )
-                        fill_at_open = buy_open >= order.stop_price
                 elif order.direction == "SHORT" and order.stop_price is not None:
                     filled = i > order.created_index and bar_low <= order.stop_price
                     if filled:
@@ -2806,7 +2853,6 @@ class TradeEngine:
                             order.stop_price,
                             bar_open,
                         )
-                        fill_at_open = bar_open <= order.stop_price
             elif order.order_type == OrderType.STOP_LIMIT:
                 # The trigger is evaluated per bar, not latched: trigger and
                 # limit must both be reached on the same bar. Whether #339
@@ -2826,10 +2872,6 @@ class TradeEngine:
                             order.limit_price,
                             buy_open,
                         )
-                        fill_at_open = (
-                            buy_open >= order.stop_price
-                            and buy_open <= order.limit_price
-                        )
                 elif order.direction == "SHORT" and order.stop_price is not None:
                     trigger = trigger and bar_low <= order.stop_price
                     filled = (
@@ -2844,10 +2886,16 @@ class TradeEngine:
                             order.limit_price,
                             bar_open,
                         )
-                        fill_at_open = (
-                            bar_open <= order.stop_price
-                            and bar_open >= order.limit_price
-                        )
+
+            if filled and order.order_type != OrderType.MARKET:
+                # #533: one open-vs-level rule for every pending fill path,
+                # evaluated on the open the fill price above was formed from
+                # (the triggering sub-bar's for an expiry-clipped fill).
+                if expiry_row is not None:
+                    side_open = sub_open
+                else:
+                    side_open = buy_open if order.direction == "LONG" else bar_open
+                fill_at_open = self._pending_entry_fills_at_open(order, side_open)
 
             if filled:
                 # Fail closed on an unpriced fill bar (e.g. an all-NaN OHLC
@@ -2864,6 +2912,13 @@ class TradeEngine:
                         f"{fill_price!r} is not finite and > 0 (unpriced bar)."
                     )
                 if order.order_type != OrderType.MARKET:
+                    # #533: label the price the fill was formed from. Pure
+                    # metadata — the fill price above is already final.
+                    order.entry_price_side = (
+                        self._execution_model.entry_price_side
+                        if fill_at_open
+                        else self._pending_entry_level_side(order)
+                    )
                     # #528: record WHERE in the fill bar the entry triggered
                     # so the scoped SL/TP re-check only sees post-entry
                     # prices. An expiry-clipped fill triggers on its
@@ -3293,7 +3348,10 @@ class TradeEngine:
         requested_price = position_meta.pop("entry_requested_price", None)
         entry_fill: dict[str, Any] = {
             "order_type": position.order_type,
-            "price_side": self._execution_model.entry_price_side,
+            # #533: a pending fill at its stop/limit level says so; MARKET
+            # and open fills keep the execution model's entry price side.
+            "price_side": position.entry_price_side
+            or self._execution_model.entry_price_side,
             "timestamp": position.entry_time,
             "price": position.entry_price,
         }
@@ -3658,8 +3716,15 @@ class TradeEngine:
         *,
         favorable_cap: float | None = None,
         adverse_cap: float | None = None,
+        post_entry_range: tuple[float, float] | None = None,
     ) -> None:
         """Record this bar's maximum favourable and adverse excursion.
+
+        `post_entry_range` is the ``(high, low)`` of the sub-bars from a mid-bar
+        pending entry's trigger onward (#533), already on the side the position
+        trades (the same extremes the fill-bar stop check uses). It replaces
+        the whole bar's high/low: prices printed before the entry never
+        belonged to the position. ``None`` keeps the whole bar.
 
         `favorable_cap` and `adverse_cap` bound one side each. They are supplied
         only for stop and take-profit exits, because those fills are levels
@@ -3701,8 +3766,11 @@ class TradeEngine:
         if qty <= 0:
             return
         if position.direction == "LONG":
-            high = bar_price(row, "high")
-            low = bar_price(row, "low")
+            if post_entry_range is not None:
+                high, low = post_entry_range
+            else:
+                high = bar_price(row, "high")
+                low = bar_price(row, "low")
             if favorable_cap is not None:
                 high = min(high, favorable_cap)
             if adverse_cap is not None:
@@ -3710,9 +3778,12 @@ class TradeEngine:
             favorable = (high - position.entry_price) * qty
             adverse = (low - position.entry_price) * qty
         else:
-            ask_high, ask_low = self._ask_bar(row)
-            ref_high = ask_high if ask_high is not None else bar_price(row, "high")
-            ref_low = ask_low if ask_low is not None else bar_price(row, "low")
+            if post_entry_range is not None:
+                ref_high, ref_low = post_entry_range
+            else:
+                ask_high, ask_low = self._ask_bar(row)
+                ref_high = ask_high if ask_high is not None else bar_price(row, "high")
+                ref_low = ask_low if ask_low is not None else bar_price(row, "low")
             if favorable_cap is not None:
                 ref_low = max(ref_low, favorable_cap)
             if adverse_cap is not None:
@@ -4084,11 +4155,34 @@ class TradeEngine:
                         level=float(position.stop_loss),
                         allow_gap=allow_gap,
                     )
+            # #533: a pending entry that triggered MID-bar only owns the prices
+            # from its trigger sub-bar on, so with an eligible intrabar window
+            # the excursion is measured over exactly that window. A fill at
+            # the bar's open (gap / better-than-level) owns the whole bar, and
+            # without a usable window the whole-bar excursion stays (the
+            # documented fallback, no pre-trigger prices can be excluded).
+            # A level fill (``entry_price_side`` "stop"/"limit") is scoped even
+            # when it triggered on the bar's first sub-bar, so its excursion
+            # uses the same sub-bar extremes as the SL/TP re-check above. An
+            # open-side fill is scoped only when expiry clipping made it
+            # trigger after the bar's open.
+            post_entry_range: tuple[float, float] | None = None
+            if (
+                entry_window is not None
+                and position.entry_trigger_time is not None
+                and (
+                    position.entry_trigger_time > bar_time
+                    or position.entry_price_side in ("stop", "limit")
+                )
+            ):
+                post_entry_range = (eff_high, eff_low)
+                position.excursion_scoped_index = i
             self._record_bar_excursion(
                 position,
                 row,
                 favorable_cap=excursion_favorable_cap,
                 adverse_cap=excursion_adverse_cap,
+                post_entry_range=post_entry_range,
             )
 
             # A-L5/A-H7/#472: a SHORT's protective levels are ask-denominated —
@@ -4244,26 +4338,35 @@ class TradeEngine:
                 ) * position.remaining_qty
         return total
 
+    def _record_whole_bar_excursion(self, position: Position, row: pd.Series) -> None:
+        """Widen ``position``'s MAE/MFE by this bar's whole high/low range."""
+        if position.direction == "LONG":
+            high_pnl = (bar_price(row, "high") - position.entry_price) * position.remaining_qty
+            low_pnl = (bar_price(row, "low") - position.entry_price) * position.remaining_qty
+        else:
+            # A-L5/#472: SHORT exits trigger on the ASK whenever the
+            # frame carries ask data — MAE/MFE must be measured on the
+            # same side the position would actually trade, not on bid
+            # high/low.
+            ask_high, ask_low = self._ask_bar(row)
+            ref_high = ask_high if ask_high is not None else bar_price(row, "high")
+            ref_low = ask_low if ask_low is not None else bar_price(row, "low")
+            high_pnl = (position.entry_price - ref_low) * position.remaining_qty
+            low_pnl = (position.entry_price - ref_high) * position.remaining_qty
+
+        position.mfe = max(position.mfe, high_pnl)
+        position.mae = min(position.mae, low_pnl)
+
     def _update_equity(self, row: pd.Series, i: int) -> None:
         close_price = self._mark_close(row)
 
         for position in self.positions:
-            if position.direction == "LONG":
-                high_pnl = (bar_price(row, "high") - position.entry_price) * position.remaining_qty
-                low_pnl = (bar_price(row, "low") - position.entry_price) * position.remaining_qty
-            else:
-                # A-L5/#472: SHORT exits trigger on the ASK whenever the
-                # frame carries ask data — MAE/MFE must be measured on the
-                # same side the position would actually trade, not on bid
-                # high/low.
-                ask_high, ask_low = self._ask_bar(row)
-                ref_high = ask_high if ask_high is not None else bar_price(row, "high")
-                ref_low = ask_low if ask_low is not None else bar_price(row, "low")
-                high_pnl = (position.entry_price - ref_low) * position.remaining_qty
-                low_pnl = (position.entry_price - ref_high) * position.remaining_qty
-
-            position.mfe = max(position.mfe, high_pnl)
-            position.mae = min(position.mae, low_pnl)
+            # #533: on a scoped fill bar the excursion was already recorded
+            # over the post-trigger sub-bars by the fill-bar check; the whole
+            # bar would re-count prices from before the entry. Only the
+            # excursion update is skipped.
+            if position.excursion_scoped_index != i:
+                self._record_whole_bar_excursion(position, row)
 
         self.equity = (
             self.config.initial_capital

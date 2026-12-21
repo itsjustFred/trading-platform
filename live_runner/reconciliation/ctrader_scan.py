@@ -63,6 +63,7 @@ from live_runner.ledger.store import (
 )
 from live_runner.ledger.writer import LedgerReconciliationCause, cause_value
 from shared.logging import get_logger
+from shared.money import MoneyParseError
 
 # The moved code logs through the adapter's logger so record metadata
 # (``name``) is unchanged by the extraction.
@@ -839,7 +840,16 @@ class CTraderBrokerCloseScan:
         exactly like the Alpaca leg path; the deal's own ``filledVolume`` is the
         slice this fill contributes.
         """
-        filled_volume = self._resolve_filled_volume(order=order, deal=deal)
+        try:
+            filled_volume = self._resolve_filled_volume(order=order, deal=deal)
+            # Resolved with the fill volume: an unparseable cumulative would otherwise read
+            # as "no cap" and let the booking exceed what the broker filled (#721).
+            cumulative_volume = self._resolve_order_cumulative_volume(order)
+        except MoneyParseError:
+            # A quantity the broker sent but we cannot read is flagged exactly like a zero
+            # one - the fill is never booked as "nothing" - and the dedupe key stays free so
+            # a later pass can book it from a readable payload.
+            return 0.0, LedgerReconciliationCause.UNUSABLE_VOLUME
         if filled_volume <= 0:
             return 0.0, LedgerReconciliationCause.UNUSABLE_VOLUME
         symbol = self._fill_symbol_name(order_id=order_id, order=order, deal=deal)
@@ -852,7 +862,6 @@ class CTraderBrokerCloseScan:
             # The ledger is ordered by fill time; an invented epoch stamp could
             # not be corrected later, so the fill is refused and flagged.
             return 0.0, LedgerReconciliationCause.UNUSABLE_TIMESTAMP
-        cumulative_volume = self._resolve_order_cumulative_volume(order)
         cumulative_qty = (
             _ctrader_adapter._broker_volume_to_qty(cumulative_volume, scale.volume_per_qty)
             if cumulative_volume > 0
@@ -1207,9 +1216,29 @@ class CTraderBrokerCloseScan:
         position_id = self._position_id_from_payload(None, deal)
         if position_id is None:
             return 0
-        if self._resolve_filled_volume(order=None, deal=deal) <= 0:
-            return 0
         deal_id = _ctrader_adapter._deal_id_or_none(deal)
+        try:
+            deal_volume = self._resolve_filled_volume(order=None, deal=deal)
+        except MoneyParseError:
+            # Present but unparseable is not "no volume": a close the broker reported must not
+            # vanish from the scan. Flag it (once per deal) so the ledger is reconciled by an
+            # operator (#721); the zero-volume skip below stays silent, as before.
+            self._flag_ledger_reconciliation(
+                self._fill_symbol_name(order_id=None, order=None, deal=deal) or "",
+                LedgerReconciliationCause.UNUSABLE_VOLUME,
+                {
+                    "position_id": position_id,
+                    "deal_id": deal_id,
+                    "deal_timestamp_ms": self._resolve_execution_timestamp_ms(
+                        order=None, deal=deal
+                    ),
+                    "source": "reconcile",
+                },
+                flagged_ids=flagged_deal_ids,
+            )
+            return 0
+        if deal_volume <= 0:
+            return 0
         if deal_id is None:
             return 0
         dedupe_key = ledger_writer.ctrader_deal_dedupe_key(deal_id)
