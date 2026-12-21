@@ -24,7 +24,11 @@ from typing import Any
 import pandas as pd
 
 from runner.agent_process import build_backtest_child_env
-from runner.approval_gate import require_generated_strategy_approval
+from runner.approval_gate import (
+    decode_strategy_source,
+    read_strategy_bytes,
+    require_generated_strategy_approval,
+)
 from runner.codegen_safety import BANNED_CALL_NAMES, import_root
 from runner.engines import contract
 from runner.engines._drawings import _normalize_drawings
@@ -386,7 +390,10 @@ class PyneCoreAdapter(EngineAdapter):
             workdir_path = tmpdir_path / "workdir"
             workdir_path.mkdir()
             strategy_copy_path = tmpdir_path / Path(strategy_path).name
-            strategy_copy_path.write_text(Path(strategy_path).read_text())
+            # The CLI executes the copy, so it gets the very bytes checked here.
+            strategy_bytes = read_strategy_bytes(strategy_path)
+            require_generated_strategy_approval(strategy_path, source_bytes=strategy_bytes)
+            strategy_copy_path.write_bytes(strategy_bytes)
 
             csv_path = tmpdir_path / f"{symbol}_{config.timeframe}.csv"
             df[["timestamp", "open", "high", "low", "close", "volume"]].to_csv(
@@ -616,8 +623,10 @@ def _pyne_meta(
 
 def _load_strategy_artifacts(path: str, fallback_name: str) -> tuple[str, Any, Any]:
     source_path = Path(path).resolve()
-    source = source_path.read_text()
-    tree = ast.parse(source, filename=str(source_path))
+    source_bytes = read_strategy_bytes(source_path)
+    tree = ast.parse(
+        decode_strategy_source(source_bytes, source_path), filename=str(source_path)
+    )
 
     strategy_name = fallback_name
 
@@ -631,27 +640,32 @@ def _load_strategy_artifacts(path: str, fallback_name: str) -> tuple[str, Any, A
                             strategy_name = str(strategy_meta.get("name", strategy_name))
                     except (ValueError, SyntaxError):
                         pass
-    helpers = _load_strategy_helper_namespace(source_path, source)
+    helpers = _load_strategy_helper_namespace(source_path, source_bytes)
     return strategy_name, helpers.get("build_trade_context"), helpers.get("build_drawings")
 
 
-def _load_strategy_helper_namespace(strategy_path: Path, source: str) -> dict[str, Any]:
-    require_generated_strategy_approval(strategy_path)
+def _load_strategy_helper_namespace(
+    strategy_path: Path, source_bytes: bytes
+) -> dict[str, Any]:
+    require_generated_strategy_approval(strategy_path, source_bytes=source_bytes)
     namespace: dict[str, Any] = {}
 
     helper_path = strategy_path.with_name(f"{strategy_path.stem}_context.py")
     if helper_path.exists():
+        helper_bytes = read_strategy_bytes(helper_path)
         namespace.update(
             _compile_helper_namespace(
                 helper_path,
-                helper_path.read_text(),
+                decode_strategy_source(helper_bytes, helper_path),
+                source_bytes=helper_bytes,
                 strict_structure=True,
             )
         )
 
     source_namespace = _compile_helper_namespace(
         strategy_path,
-        source,
+        decode_strategy_source(source_bytes, strategy_path),
+        source_bytes=source_bytes,
         function_names={"build_trade_context", "build_drawings"},
         # The main strategy file is a PyneCore script executed out-of-process
         # by the ``pyne`` CLI; its ``pynecore`` imports are the engine contract
@@ -776,8 +790,9 @@ def _compile_helper_namespace(
     function_names: set[str] | None = None,
     strict_structure: bool = False,
     ignored_roots: frozenset[str] | None = None,
+    source_bytes: bytes | None = None,
 ) -> dict[str, Any]:
-    require_generated_strategy_approval(source_path)
+    require_generated_strategy_approval(source_path, source_bytes=source_bytes)
     tree = ast.parse(source, filename=str(source_path))
     helper_nodes: list[ast.stmt] = []
     allowed_names = function_names or {"build_trade_context", "build_drawings"}
@@ -809,7 +824,7 @@ def _compile_helper_namespace(
     helper_module = ast.Module(body=helper_nodes, type_ignores=[])
     ast.fix_missing_locations(helper_module)
     namespace: dict[str, Any] = {}
-    exec(compile(helper_module, str(source_path), "exec"), namespace)
+    exec(compile(helper_module, str(source_path), "exec", dont_inherit=True), namespace)
     return {name: namespace.get(name) for name in allowed_names}
 
 

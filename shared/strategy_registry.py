@@ -8,7 +8,6 @@ explicit :func:`load_strategy_module` entry point used by real backtest runs.
 from __future__ import annotations
 
 import ast
-import importlib.util
 import logging
 from collections.abc import Iterable
 from dataclasses import dataclass

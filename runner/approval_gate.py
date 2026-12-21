@@ -16,12 +16,15 @@ from __future__ import annotations
 
 import ast
 import hashlib
+import importlib.util
 import json
 import os
 import sys
 import tempfile
+import threading
 from datetime import datetime, timezone
 from pathlib import Path
+from types import ModuleType
 from typing import Any
 
 from runner.codegen_safety import screen_strategy_source
@@ -91,10 +94,15 @@ def require_approval(
     strategy_path: Path | str,
     *,
     strategies_root: Path | str | None = None,
+    source_bytes: bytes | None = None,
 ) -> dict[str, Any]:
-    """Return the matching approval record or raise ``StrategyNotApprovedError``."""
+    """Return the matching approval record or raise ``StrategyNotApprovedError``.
+
+    ``source_bytes`` is the snapshot a loader is about to execute; without it
+    the file is hashed from disk.
+    """
     path = Path(strategy_path)
-    record = _matching_record(path, strategies_root)
+    record = _matching_record(path, strategies_root, source_bytes=source_bytes)
     if record is None:
         raise StrategyNotApprovedError(
             "Strategy file is not covered by a human review approval "
@@ -142,12 +150,20 @@ def require_generated_strategy_approval(
     force: bool = False,
     source_bytes: bytes | None = None,
 ) -> dict[str, Any] | None:
+    """Refuse generated strategy code that no valid approval covers.
+
+    Provenance detection, safety screening and the hash comparison all work on
+    one snapshot of the source: ``source_bytes`` when the caller is going to
+    execute exactly that buffer, otherwise a single read here.
+    """
     path = Path(strategy_path)
+    if source_bytes is None and path.is_file():
+        source_bytes = read_strategy_bytes(path)
     marker_path = generated_marker_path_for(path)
     ledger_path = approval_path_for(path)
     has_marker = marker_path.exists()
     has_ledger = ledger_path.exists()
-    source_generated = _source_declares_generated(path)
+    source_generated = _source_declares_generated(path, source_bytes)
     ledger_generated = _approval_record_declares_generated(ledger_path)
     generated_evidence = (
         has_marker
@@ -158,7 +174,7 @@ def require_generated_strategy_approval(
 
     if not generated_evidence and not force:
         return None
-    if not path.exists():
+    if source_bytes is None:
         raise StrategyNotApprovedError(f"Generated strategy file is missing: {path}")
     if not has_marker:
         if force or source_generated or ledger_generated is not False:
@@ -169,17 +185,7 @@ def require_generated_strategy_approval(
 
     marker = _valid_generated_marker(path, strategies_root)
     if path.suffix.casefold() == ".py":
-        try:
-            source = (
-                source_bytes.decode("utf-8")
-                if source_bytes is not None
-                else path.read_text(encoding="utf-8")
-            )
-        except OSError as exc:
-            raise StrategyNotApprovedError(
-                f"Could not read generated strategy for approval screening: {path}"
-            ) from exc
-        screening = screen_strategy_source(source)
+        screening = screen_strategy_source(decode_strategy_source(source_bytes, path))
         if not screening.allowed:
             raise StrategyNotApprovedError(
                 "Generated strategy failed safety screening: "
@@ -189,56 +195,94 @@ def require_generated_strategy_approval(
     effective_root = strategies_root
     if effective_root is None:
         effective_root = _marker_strategies_root(path, marker)
-    return _require_approval_bytes(
-        path, strategies_root=effective_root, source_bytes=source_bytes
-    )
+    return require_approval(path, strategies_root=effective_root, source_bytes=source_bytes)
 
 
-def _require_approval_bytes(
-    path: Path, *, strategies_root: Path | str | None, source_bytes: bytes | None
-) -> dict[str, Any]:
-    """Check the approval against the exact source buffer a loader will execute."""
-    record = _matching_record(path, strategies_root, source_bytes=source_bytes)
-    if record is None:
-        raise StrategyNotApprovedError(
-            "Strategy file is not covered by a human review approval "
-            f"(approval is bound to the file's SHA256 hash): {path}"
-        )
-    return record
-
-
-def execute_strategy_module(path: Path | str, module_name: str, *, strategies_root=None):
-    """Compile and execute one source snapshot after checking its approval."""
-    source_path = Path(path).resolve()
+def read_strategy_bytes(path: Path | str) -> bytes:
+    """The one snapshot of a strategy file that is checked and then executed."""
     try:
-        source_bytes = source_path.read_bytes()
+        return Path(path).read_bytes()
     except OSError as exc:
-        raise StrategyNotApprovedError(f"Could not read strategy source: {source_path}") from exc
+        raise StrategyNotApprovedError(f"Could not read strategy source: {path}") from exc
+
+
+def decode_strategy_source(source_bytes: bytes, path: Path | str) -> str:
+    """Decode a snapshot exactly as the interpreter will when compiling it.
+
+    Honouring the BOM and the PEP 263 coding line matters for the screen: a
+    fixed UTF-8 decode would screen different text than ``compile`` executes.
+    """
+    try:
+        return importlib.util.decode_source(source_bytes)
+    except (SyntaxError, UnicodeError, LookupError) as exc:
+        raise StrategyNotApprovedError(f"Could not decode strategy source: {path}") from exc
+
+
+#: One lock per module name, held while that module executes: two threads
+#: loading the same file must not swap each other's ``sys.modules`` entry.
+_MODULE_LOCKS: dict[str, threading.RLock] = {}
+_MODULE_LOCKS_GUARD = threading.Lock()
+
+
+def _module_lock(name: str) -> threading.RLock:
+    with _MODULE_LOCKS_GUARD:
+        return _MODULE_LOCKS.setdefault(name, threading.RLock())
+
+
+def execute_strategy_module(
+    path: Path | str,
+    name_prefix: str,
+    *,
+    strategies_root: Path | str | None = None,
+) -> ModuleType:
+    """Check the approval of one source snapshot, then compile and execute it.
+
+    The file is read once. No second disk read and no ``__pycache__`` lookup can
+    put other code into the module than the bytes that were hashed.
+
+    The module stays registered in ``sys.modules`` (``dataclasses`` and
+    ``typing`` resolve annotations through it) as ``<name_prefix>_<path
+    digest>``: stable per file, so reloads replace the entry instead of
+    accumulating, and distinct per file, so two strategies never share one. A
+    load that fails puts the previous entry back.
+    """
+    source_path = Path(path)
+    source_bytes = read_strategy_bytes(source_path)
     require_generated_strategy_approval(
         source_path, strategies_root=strategies_root, source_bytes=source_bytes
     )
-    import importlib.util
-
-    spec = importlib.util.spec_from_file_location(module_name, source_path)
+    resolved = source_path.resolve()
+    digest = hashlib.sha256(os.fsencode(resolved)).hexdigest()[:8]
+    module_name = f"{name_prefix}_{digest}"
+    spec = importlib.util.spec_from_file_location(module_name, resolved)
     if spec is None:
         raise ImportError(f"Could not load strategy module from {source_path}")
     module = importlib.util.module_from_spec(spec)
-    code = compile(source_bytes, str(source_path), "exec")
-    sys.modules[module_name] = module
-    try:
-        exec(code, module.__dict__)
-    except BaseException:
-        sys.modules.pop(module_name, None)
-        raise
+    # dont_inherit: this module's ``from __future__`` flags must not leak into
+    # the strategy.
+    code = compile(source_bytes, str(resolved), "exec", dont_inherit=True)
+    with _module_lock(module_name):
+        previous = sys.modules.get(module_name)
+        sys.modules[module_name] = module
+        try:
+            exec(code, module.__dict__)  # noqa: S102 - the approved snapshot
+        except BaseException:
+            if previous is None:
+                sys.modules.pop(module_name, None)
+            else:
+                sys.modules[module_name] = previous
+            raise
     return module
 
 
-def _source_declares_generated(path: Path) -> bool:
-    if not path.exists() or path.suffix.casefold() != ".py":
+def _source_declares_generated(path: Path, source_bytes: bytes | None = None) -> bool:
+    if path.suffix.casefold() != ".py":
         return False
     try:
-        tree = ast.parse(path.read_text(encoding="utf-8"))
-    except (OSError, SyntaxError, UnicodeError):
+        if source_bytes is None:
+            source_bytes = path.read_bytes()
+        tree = ast.parse(importlib.util.decode_source(source_bytes))
+    except (OSError, SyntaxError, UnicodeError, LookupError, ValueError):
         return False
     for node in tree.body:
         targets: list[ast.expr] = []
@@ -367,7 +411,11 @@ def _matching_record(
     if str(record.get("file") or "") != relative_name(path, strategies_root):
         return None
 
-    digest = hashlib.sha256(source_bytes).hexdigest() if source_bytes is not None else sha256_of(path)
+    digest = (
+        hashlib.sha256(source_bytes).hexdigest()
+        if source_bytes is not None
+        else sha256_of(path)
+    )
     if str(record.get("sha256") or "") != digest:
         return None
     return record

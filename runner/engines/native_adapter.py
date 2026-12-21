@@ -1,6 +1,5 @@
 from __future__ import annotations
 
-import importlib.util
 import inspect
 import logging
 from datetime import datetime, timezone
@@ -82,8 +81,7 @@ def native_unsupported_signal_key_errors(path: str) -> list[str]:
 
 
 def load_strategy_module(path: str):
-    resolved = Path(path).resolve()
-    return execute_strategy_module(resolved, "strategy")
+    return execute_strategy_module(path, "strategy")
 
 
 def _signature_parameter_default(func: Any, name: str) -> Any:
