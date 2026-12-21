@@ -100,6 +100,11 @@ def _inject_atr(mod, atr_by_day: pd.Series, period: int):
 def run_case(key: str, args) -> tuple[dict, pd.DataFrame]:
     folder, csv_glob, log_name, clock_name = CASES[key]
     clock = resolve_broker_clock(clock_name)
+    # Gate the executed strategy before any audit data is loaded: an
+    # unapproved generated ``--strategy-file`` must refuse quickly instead of
+    # after parsing the feed (mutation survivor #15).
+    mod = load_strategy_module(str(args.strategy_file))
+    params = mod.STRATEGY_META["parameters"].copy()
     ref_dir = args.references / folder
     csv_path = next(ref_dir.glob(csv_glob))
     frame = _load_feed(csv_path, clock)
@@ -111,8 +116,6 @@ def run_case(key: str, args) -> tuple[dict, pd.DataFrame]:
             f"{key}: feed prices no spread (spread_price_col is all zero) — "
             "refusing a zero-cost audit run"
         )
-    mod = load_strategy_module(str(args.strategy_file))
-    params = mod.STRATEGY_META["parameters"].copy()
     _inject_atr(mod, _logged_atr(ref_dir / log_name), int(params["atr_period"]))
     params.update({"broker_clock": clock_name, "confirmation_timeframe": "15m"})
 

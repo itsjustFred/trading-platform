@@ -404,6 +404,26 @@ def test_source_encodings_load(tmp_path, source, restore_sys_modules):
     assert _both_loaders(tmp_path)["registry"](strategy).VALUE == "\u00e9"
 
 
+@pytest.mark.parametrize("loader", _LOADERS)
+def test_unapproved_generated_strategy_is_refused_by_both_loaders(
+    tmp_path, loader, restore_sys_modules
+):
+    """Survivor #5: neither loader entry point may execute generated code that
+    was marked generated but never approved. ``require_generated_strategy_approval``
+    must be called from ``execute_strategy_module`` for both loaders.
+    """
+    strategy = tmp_path / "demo.py"
+    strategy.write_text("VALUE = 1\n", encoding="utf-8")
+    mark_generated_strategy(strategy, strategies_root=tmp_path)
+    # deliberately not approved: no ``.approved.json`` ledger exists
+
+    load = _both_loaders(tmp_path)[loader]
+    with pytest.raises(
+        StrategyNotApprovedError, match="not covered by a human review approval"
+    ):
+        load(strategy)
+
+
 def test_screen_reads_the_source_as_the_compiler_decodes_it(tmp_path):
     """A coding line must not hide statements from the static screen."""
     strategy = _approved_generated(
