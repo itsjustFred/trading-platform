@@ -2149,3 +2149,78 @@ def test_parse_rules_arg_round_trips_the_canonical_form():
     rules = {"loss_breaker": {"daily_loss_fraction": 0.02, "flatten_on_trip": True}}
     canonical = canonical_rule_set(rules)
     assert canonical_rule_set(parse_rules_arg(json.dumps(canonical))) == canonical
+
+
+# ─── #746: the strategy's own ``lot_step`` grid from order to replay ─────────
+
+
+def test_lot_step_does_not_drop_a_fixed_risk_order_at_its_estimate():
+    # A ``stop_distance``-only fixed-risk order is estimated on the pct path
+    # (0.5% of 100k / 2% fallback stop = below one 1000 step) and sized by
+    # the fixed-risk branch at the fill: 2000 / 1.0 = 2000 units.
+    result = _run_entries(
+        _ohlcv_frame(_flat_bars(8)),
+        {0: {"stop_distance": 1.0}},
+        parameters={
+            "fees": "zero",
+            "slippage": "none",
+            "fixed_risk_amount": 2000.0,
+            "cap_fixed_risk_by_leverage": False,
+            "lot_step": 1000.0,
+        },
+        risk_per_trade_pct=0.005,
+    )
+    assert [t.quantity for t in result.trades] == [pytest.approx(2000.0)]
+
+
+def test_lot_step_binds_a_percent_risk_order_at_the_fill_not_the_estimate():
+    # The signal bar closes at 100.1 (1% / 1.1 = 909 units, below one step);
+    # the next open is 99.9 (1111 units), so the broker takes 1000.
+    bars = _flat_bars(8)
+    frame = _ohlcv_frame(bars)
+    frame.loc[0, "close"] = 100.1
+    frame.loc[1, "open"] = 99.9
+    result = _run_entries(
+        frame,
+        {0: {"sl_price": 99.0}},
+        parameters={"fees": "zero", "slippage": "none", "lot_step": 1000.0},
+        max_leverage=10.0,
+    )
+    assert [t.quantity for t in result.trades] == [pytest.approx(1000.0)]
+    assert result.trades[0].meta["lot_step"] == 1000.0
+
+
+def _replay_lot_step_pair(first_pnl: float, *, stamp: object = 1000.0):
+    from runner.engines._shared import replay_shared_equity
+
+    first = _replay_trade(
+        1, "AAA", 1000.0, "2024-01-01T00:00:00+00:00",
+        "2024-01-02T00:00:00+00:00", exit_price=100.0 + first_pnl / 1000.0,
+    )
+    second = _replay_trade(
+        2, "BBB", 2000.0, "2024-01-03T00:00:00+00:00",
+        "2024-01-04T00:00:00+00:00", exit_price=100.25,
+    )
+    for trade in (first, second):
+        trade.meta["lot_step"] = stamp
+    return replay_shared_equity([first, second], 100_000.0)
+
+
+def test_replay_refloors_a_rescaled_size_onto_the_lot_step():
+    trades, _, summary = _replay_lot_step_pair(-10_000.0)
+    assert [t.quantity for t in trades] == [1000.0, 1000.0]  # 1800 re-scaled
+    assert trades[1].pnl == pytest.approx(250.0)
+    assert summary["lot_step_dropped"] == 0
+
+
+@pytest.mark.parametrize("first_pnl", [-60_000.0, -100_000.0, -110_000.0])
+def test_replay_drops_a_trade_rescaled_below_one_lot_step(first_pnl):
+    trades, _, summary = _replay_lot_step_pair(first_pnl)
+    assert [t.id for t in trades] == [1]
+    assert summary["lot_step_dropped"] == 1
+
+
+@pytest.mark.parametrize("stamp", ["junk", 0.0, float("nan")])
+def test_replay_refuses_a_malformed_lot_step_stamp(stamp):
+    with pytest.raises(ValueError, match="lot_step"):
+        _replay_lot_step_pair(0.0, stamp=stamp)

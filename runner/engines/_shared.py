@@ -487,6 +487,29 @@ def _volume_grid_from_meta(trade: Trade) -> tuple[str, float, float] | None:
     return str(mode), min_volume, volume_step
 
 
+def _lot_step_from_meta(trade: Trade) -> float | None:
+    """The strategy ``lot_step`` stamped on ``trade.meta`` (#746), validated.
+
+    ``None`` when the trade carries no stamp. A malformed stamp raises for
+    the same reason ``_volume_grid_from_meta`` does.
+    """
+    stamp = (trade.meta or {}).get("lot_step")
+    if stamp is None:
+        return None
+    try:
+        lot_step = float(stamp)
+    except (TypeError, ValueError) as exc:
+        raise ValueError(
+            f"trade {trade.id}: meta['lot_step'] must be a number, got {stamp!r}"
+        ) from exc
+    if not math.isfinite(lot_step) or lot_step <= 0:
+        raise ValueError(
+            f"trade {trade.id}: meta['lot_step'] must be finite and positive, "
+            f"got {stamp!r}"
+        )
+    return lot_step
+
+
 #: Exit reasons an engine books AFTER its end-of-bar breaker observation:
 #: the ``flatten_on_trip`` close an account loss-breaker latch fires at the
 #: end of the bar, and the forced close after the last bar. The shared-equity
@@ -528,6 +551,10 @@ def replay_shared_equity(
     ``summary["broker_volume_dropped"]`` — a key published only when at
     least one trade carried the stamp, so rule-free replays keep the
     pre-rule key set.
+    Proportional trades carrying ``meta["lot_step"]`` (#746) are re-floored
+    onto that step the same way; one that lands below a single step is
+    dropped and counted on ``summary["lot_step_dropped"]``, published only
+    when at least one trade carried the stamp.
     Single-symbol runs must NOT call this (identity modulo rounding — the
     adapters skip the replay when ``len(symbols) == 1``).
     """
@@ -576,6 +603,10 @@ def replay_shared_equity(
     ruled = any(
         (trade.meta or {}).get("broker_volume") is not None for trade in trades
     )
+    # #746: the strategy's own ``lot_step`` grid, stamped when no
+    # ``broker_volume`` rule replaces it.
+    lot_step_dropped = 0
+    lot_stepped = any((trade.meta or {}).get("lot_step") is not None for trade in trades)
     kept: list[Trade] = []
 
     # #659: a same-stamp round trip (entry and last exit at one stamp, e.g.
@@ -638,6 +669,11 @@ def replay_shared_equity(
             if proportional and basis > 0 and orig_qty > 0
             else None
         )
+        lot_step = (
+            _lot_step_from_meta(trade)
+            if proportional and basis > 0 and orig_qty > 0
+            else None
+        )
         if proportional and basis > 0:
             unit_coeff = orig_qty / basis
             new_qty = unit_coeff * shared
@@ -656,6 +692,14 @@ def replay_shared_equity(
                     else:
                         broker_volume_dropped += 1
                         continue
+            elif lot_step is not None:
+                if not math.isfinite(new_qty) or new_qty <= 0:
+                    new_qty = 0.0
+                else:
+                    new_qty = floor_qty_to_step(new_qty, lot_step)
+                if new_qty <= 0:
+                    lot_step_dropped += 1
+                    continue
         else:
             new_qty = orig_qty
         kept.append(trade)
@@ -680,7 +724,9 @@ def replay_shared_equity(
         # step — ``round(..., 4)`` would push a step finer than 1e-4 back
         # off the grid the replay just enforced.
         trade.quantity = (
-            new_qty if volume_grid is not None else round(new_qty, 4)
+            new_qty
+            if volume_grid is not None or lot_step is not None
+            else round(new_qty, 4)
         )
         trade.pnl = round(new_pnl, 2)
         if trade.fees is not None:
@@ -737,6 +783,8 @@ def replay_shared_equity(
         }
         if ruled:
             summary["broker_volume_dropped"] = broker_volume_dropped
+        if lot_stepped:
+            summary["lot_step_dropped"] = lot_step_dropped
         return [], [], summary
     first_time = start_time or str(kept[0].entry_time)
     equity_curve: list[EquityPoint] = [
@@ -771,4 +819,6 @@ def replay_shared_equity(
         # reported here since ``broker_volume_refusals`` only counts
         # sizing-time refusals.
         summary["broker_volume_dropped"] = broker_volume_dropped
+    if lot_stepped:
+        summary["lot_step_dropped"] = lot_step_dropped
     return kept, equity_curve, summary

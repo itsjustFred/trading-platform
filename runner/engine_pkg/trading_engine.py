@@ -1777,7 +1777,13 @@ class TradeEngine:
             # off-grid size, so the pct path floors to the strategy's
             # declared grid exactly like the fixed-risk branch above. With
             # no ``lot_step`` (``0.0``) there is no grid and the size is
-            # untouched.
+            # untouched. The creation-time estimate stays raw, as it does
+            # under a ``broker_volume`` rule: every fill re-sizes, and an
+            # estimate floored to zero would drop an order whose fill-time
+            # size is at least one step — including a ``stop_distance``-only
+            # fixed-risk order, which is only *estimated* on this path.
+            if creation_estimate:
+                lot_step = 0.0
             if lot_step > 0:
                 shares = _floor_to_lot_grid(shares, lot_step)
         capped = self._apply_notional_caps(
@@ -1786,16 +1792,15 @@ class TradeEngine:
             exposure_limit=exposure_limit,
             lot_step=lot_step,
         )
+        # Post-cap the size can sit off the grid again (a cap that bound is a
+        # raw equity/price ratio): re-floor a cap-reduced size only — an
+        # uncapped size may legitimately sit off-grid (e.g. ``round_up``
+        # raised it to an off-grid minimum) and must stay untouched.
+        if capped < shares and lot_step > 0:
+            capped = _floor_to_lot_grid(capped, lot_step)
         if pct_rule is not None:
-            # Post-cap the size can sit off the broker grid again (a cap
-            # that bound is a raw equity/price ratio): re-floor the
-            # cap-reduced volume to the broker grid (an uncapped size may
-            # legitimately sit off-grid — e.g. round_up raised it to an
-            # off-grid minimum — and must stay untouched), then apply the
-            # minimum to the final volume — ``refuse`` counts and skips
-            # it, ``round_up`` skips rather than raise above the cap.
-            if capped < shares and lot_step > 0:
-                capped = _floor_to_lot_grid(capped, lot_step)
+            # The minimum applies to the final volume — ``refuse`` counts and
+            # skips it, ``round_up`` skips rather than raise above the cap.
             if pct_rule.min_volume > 0 and capped < pct_rule.min_volume:
                 if (
                     lot_step > 0
@@ -2457,6 +2462,13 @@ class TradeEngine:
                 "min_volume": applied_volume_grid.min_volume,
                 "volume_step": applied_volume_grid.volume_step,
             }
+        elif self._broker_volume is None:
+            # #746: the same for the strategy's own ``lot_step`` grid.
+            lot_step = _sizing_value(
+                "lot_step", self.config.parameters.get("lot_step"), 0.0
+            )
+            if lot_step > 0:
+                position_meta["lot_step"] = lot_step
         # A-M4 (D5): transient proportionality flag from _create_order
         # (fixed-amount sizing must not be re-scaled by the shared replay).
         position_meta["equity_proportional_sizing"] = bool(

@@ -1005,6 +1005,30 @@ class TestFreeMarginLeverageCap:
         )
         assert qty == pytest.approx(1500.0)
 
+    @pytest.mark.parametrize(
+        ("capital", "lot_step", "expected"),
+        [(141_830.4, 0.01, 7091.52), (99_999.997, 1000.0, 5000.0)],
+    )
+    def test_percent_risk_size_a_cap_takes_a_hair_off_is_floored_again(
+        self, tmp_path: Path, capital: float, lot_step: float, expected: float
+    ):
+        """#746: the floor's noise band may round up by 1e-6 of a step; the
+        exposure cap then takes that back and must not leave float dust."""
+        engine = self._engine(
+            tmp_path,
+            initial_capital=capital,
+            risk_per_trade_pct=0.01,
+            max_leverage=100.0,
+            max_position_exposure_pct=0.5,
+            parameters={"lot_step": lot_step},
+        )
+        qty = engine._calculate_position_size(
+            entry_price=10.0,
+            stop_loss_price=9.99,
+            direction="LONG",
+        )
+        assert qty == expected
+
     def test_percent_risk_size_without_lot_step_is_untouched(
         self, tmp_path: Path
     ):

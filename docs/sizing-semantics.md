@@ -85,6 +85,13 @@ documented here.
   produces broker-grid sizes like `MathFloor(lot/step)*step`. With
   neither a `lot_step` nor a `rules.broker_volume` rule configured the size
   is untouched; the rule brings its own grid and replaces `lot_step`.
+  A size one of the notional caps reduced is floored again. The size
+  estimated when an order is created is not floored on the percent-risk
+  path: the fill sets the final size, and a floored estimate could drop an
+  order whose fill-time size is at least one step. On multi-symbol runs the
+  shared-equity replay floors the re-scaled quantity onto the step stamped on
+  `trade.meta["lot_step"]` as well; a trade left with less than one step is
+  dropped and counted on `meta.data["shared_equity"]["lot_step_dropped"]`.
   Since #347 the leverage check is MT5-style: the order's margin
   (notional / `max_leverage`) must fit **free margin** — mark-to-market
   equity minus the margin already used by open positions — and an order that
