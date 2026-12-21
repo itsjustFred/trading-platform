@@ -315,25 +315,6 @@ def test_ledger_pip_value_cache_serves_repeat_reads_without_broker_call() -> Non
     assert calls == 1
 
 
-def test_alpaca_get_pip_value_warms_the_ledger_cache() -> None:
-    """The real Alpaca get_pip_value (1.0 for a USD account) feeds the same
-    cache the booking path reads (#784)."""
-    from live_runner.alpaca_adapter import AlpacaLiveAdapter
-
-    adapter = AlpacaLiveAdapter.__new__(AlpacaLiveAdapter)
-    adapter._connected = True
-    adapter._trading_client = SimpleNamespace(
-        get_account=lambda: SimpleNamespace(currency="USD")
-    )
-
-    async def _run() -> None:
-        resolved = await adapter.get_pip_value("AAPL")
-        assert resolved.value == pytest.approx(1.0)
-        assert adapter._ledger_pip_value_for_fill("AAPL") == pytest.approx(1.0)
-
-    asyncio.run(_run())
-
-
 def test_writer_forwards_pip_value_to_broker_close(database) -> None:
     parent = _seed_signal(database)
     database.set_live_signal_broker_order_id(parent, "entry-1")
@@ -453,16 +434,9 @@ def test_pip_value_read_never_raises_into_the_booking_path(monkeypatch) -> None:
     assert adapter._ledger_pip_value_for_fill("EURUSD") is None
 
 
-@pytest.mark.parametrize("broker", ["ctrader", "alpaca"])
-def test_disconnect_cancels_the_background_lookup(broker) -> None:
-    from live_runner.alpaca_adapter import AlpacaLiveAdapter
-
+def test_disconnect_cancels_the_background_lookup() -> None:
     async def _run() -> None:
-        if broker == "ctrader":
-            adapter = _connected_adapter()
-        else:
-            adapter = AlpacaLiveAdapter(api_key="k", secret_key="s")
-            adapter._connected = True
+        adapter = _connected_adapter()
         started = asyncio.Event()
 
         async def _hang(symbol: str):

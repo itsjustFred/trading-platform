@@ -733,6 +733,9 @@ class BaseLiveAdapter(ABC):
     # The quote->account rate moves, so an old value also starts a lookup, but
     # the fill being booked still takes the last one: the stored value can lag
     # by the time since this symbol's last lookup.
+    #
+    # Only cTrader stamps its fills: it is the broker that declares
+    # ``fills_need_pip_value`` (``shared/broker_facts.py``).
 
     #: A cached value older than this is looked up again in the background.
     _LEDGER_PIP_VALUE_REFRESH_SECONDS = 300.0
@@ -743,7 +746,7 @@ class BaseLiveAdapter(ABC):
     def _note_pip_value_for_ledger(self, symbol: str, value: float) -> None:
         """Cache ``value`` as ``symbol``'s ledger pip value (#784).
 
-        Called by each adapter's ``get_pip_value`` on success. Non-finite or
+        Called by ``get_pip_value`` on success. Non-finite or
         non-positive values are refused: they would corrupt every PnL derived
         from the rows.
         """
@@ -812,7 +815,7 @@ class BaseLiveAdapter(ABC):
         tasks[symbol] = loop.create_task(self._refresh_ledger_pip_value(symbol))
 
     def _cancel_ledger_pip_value_refreshes(self) -> None:
-        """Stop background lookups; every adapter's ``disconnect`` calls this."""
+        """Stop background lookups; a stamping adapter's ``disconnect`` calls this."""
         tasks = getattr(self, "_ledger_pip_value_tasks", None)
         if not tasks:
             return

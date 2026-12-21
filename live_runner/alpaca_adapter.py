@@ -2577,9 +2577,6 @@ class AlpacaLiveAdapter(BaseLiveAdapter):
             close_side=_order_side(leg),
             order_type=_order_type(leg) or None,
             requested_qty=_requested_order_qty(leg),
-            # #784: best-effort cached value; NULL when the lookup has not
-            # resolved yet - the viewer reports the money as unknown.
-            pip_value=self._ledger_pip_value_for_fill(_order_symbol(leg)),
         )
         if persisted_qty <= 0.0:
             return False
@@ -2701,9 +2698,6 @@ class AlpacaLiveAdapter(BaseLiveAdapter):
                     ),
                     order_type=_order_type(order) or None,
                     requested_qty=_requested_order_qty(order),
-                    # #784: best-effort cached value; NULL when the lookup has
-                    # not resolved yet - the viewer reports money as unknown.
-                    pip_value=self._ledger_pip_value_for_fill(_order_symbol(order)),
                 )
                 persisted_qty = (
                     await ledger_writer.record_fill(
@@ -3203,7 +3197,6 @@ class AlpacaLiveAdapter(BaseLiveAdapter):
         # the client teardown below. Markers it did not reach stay pending
         # for the next connect.
         await self._cancel_exit_reprotection_recovery()
-        self._cancel_ledger_pip_value_refreshes()
         stream = self._trading_stream
         self._trading_stream = None
         self._subscribed_stream = None
@@ -5879,9 +5872,6 @@ class AlpacaLiveAdapter(BaseLiveAdapter):
                 f"Alpaca account currency is {currency or 'unknown'!r}, not USD; "
                 "refusing to size with a 1.0 USD pip value."
             )
-        # #784: every resolved value also warms the ledger cache the fill
-        # booking path reads, so executions stamp their pip_value.
-        self._note_pip_value_for_ledger(normalized_symbol, 1.0)
         return LivePipValue(
             value=1.0,
             units_per_qty=1.0,
@@ -11483,9 +11473,6 @@ class AlpacaLiveAdapter(BaseLiveAdapter):
             close_side=_order_side(order),
             order_type=_order_type(order) or None,
             requested_qty=_requested_order_qty(order),
-            # #784: best-effort cached value; NULL when the lookup has not
-            # resolved yet - the viewer reports the money as unknown.
-            pip_value=self._ledger_pip_value_for_fill(_order_symbol(order)),
         )
         logger.info(
             (
@@ -11961,9 +11948,6 @@ class AlpacaLiveAdapter(BaseLiveAdapter):
                 dedupe_key=dedupe_key,
                 order_type=_order_type(order) or None,
                 requested_qty=_requested_order_qty(order),
-                # #784: best-effort cached value; NULL when the lookup has not
-                # resolved yet - the viewer reports the money as unknown.
-                pip_value=self._ledger_pip_value_for_fill(_order_symbol(order)),
             )
             persisted_qty = await self._persist_execution_fill(
                 execution, cumulative_filled_qty
