@@ -2410,6 +2410,22 @@ def test_a_real_hole_next_to_a_holiday_still_fails(tmp_path):
     assert report["failed_downloads"]
 
 
+@pytest.mark.parametrize(
+    ("resumes", "status"),
+    [("2024-01-03T09:00:00Z", "warning"), ("2024-01-03T10:00:00Z", "failed")],
+)
+def test_twelve_open_hours_beside_the_closure_are_the_limit(tmp_path, resumes, status):
+    """One open hour on Friday plus the hours after the closure ends on
+    2024-01-02 at 22:00 UTC: 12 are excused, 13 are a data hole."""
+    after = pd.date_range(resumes, periods=3, freq="h").strftime("%Y-%m-%dT%H:%M:%SZ")
+    stamps = ["2023-12-29T20:00:00Z", "2023-12-29T21:00:00Z", *after]
+    report = _cfd_report(
+        tmp_path, "dukascopy", "EURUSD", "1h", stamps, "forex"
+    )
+
+    assert report["status"] == status, report
+
+
 def test_a_hole_wider_than_the_closure_still_fails(tmp_path):
     """Same New Year shape, but the series stays dead through 2024-01-05 —
     two extra trading days beyond every modeled closure."""
