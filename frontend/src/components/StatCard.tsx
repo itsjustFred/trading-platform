@@ -2,6 +2,7 @@ import { memo } from "react";
 
 import { toPercentPoints, type PercentScale } from "../api/metricScale";
 import {
+  fixedOrExponential,
   formatStatCardValue,
   isUnavailableStatValue,
   UNAVAILABLE_STAT_TEXT,
@@ -64,7 +65,7 @@ export const StatCard = memo(function StatCard({
     formatted =
       percentPoints == null
         ? UNAVAILABLE_STAT_TEXT
-        : `${percentPoints.toFixed(2)}%`;
+        : `${fixedOrExponential(percentPoints, 2)}%`;
   } else if (format === "none") {
     formatted = unavailable ? UNAVAILABLE_STAT_TEXT : String(value);
   } else {
