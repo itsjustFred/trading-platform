@@ -1082,51 +1082,97 @@ def test_order_expectations_survives_a_raising_step_lookup() -> None:
     assert [item["signal_id"] for item in expected] == ["sig-1"]
 
 
-def test_order_state_lookups_share_one_phase_deadline(tmp_path, monkeypatch) -> None:
-    """Ten slow lookups must not serialize into a ten-minute stall (#303).
-
-    The first lookup answers at once, the second hangs until the phase deadline
-    ends it, so the third is never asked. Nothing depends on how fast the
-    machine is (#284).
-    """
-    import live_runner.broker_reconciliation as recon
-
-    monkeypatch.setattr(recon, "ORDER_STATE_LOOKUP_PHASE_TIMEOUT_SECONDS", 0.07)
-    monkeypatch.setattr(recon, "BROKER_READ_TIMEOUT_SECONDS", 5.0)
-
-    calls: list[str] = []
-
-    class SlowLookupAdapter(FakeAdapter):
-        async def get_order_state(self, order_id: str, *, client_order_id: str = ""):
-            calls.append(order_id)
-            if order_id != "ord-0":
-                await asyncio.Event().wait()
-            return "terminal"
-
-    findings = [
+def _missing_order_findings(recon: Any, count: int) -> list[Any]:
+    return [
         recon.ReconciliationFinding(
             kind="missing_working_order",
             detail={"broker_order_id": f"ord-{index}"},
         )
-        for index in range(3)
+        for index in range(count)
     ]
+
+
+def test_order_state_lookups_share_one_phase_deadline(tmp_path, monkeypatch) -> None:
+    """Ten slow lookups must not serialize into a ten-minute stall (#303).
+
+    Each lookup answers after 40 s of a 60 s phase, so the second one uses the
+    phase up and the third is never asked. No read is left pending: only the
+    shared deadline can stop the third lookup. The seconds pass on the loop's
+    clock, not in real time, so the machine's speed does not matter (#284).
+    """
+    import live_runner.broker_reconciliation as recon
+
+    monkeypatch.setattr(recon, "ORDER_STATE_LOOKUP_PHASE_TIMEOUT_SECONDS", 60.0)
+    monkeypatch.setattr(recon, "BROKER_READ_TIMEOUT_SECONDS", 3600.0)
+
+    calls: list[str] = []
+    skipped_seconds = 0.0
+
+    class SlowLookupAdapter(FakeAdapter):
+        async def get_order_state(self, order_id: str, *, client_order_id: str = ""):
+            nonlocal skipped_seconds
+            calls.append(order_id)
+            skipped_seconds += 40.0
+            return "terminal"
+
     summary: dict = {}
     pending: set[asyncio.Task] = set()
     manager = BrokerReconciliationManager(report_path=tmp_path / "report.json")
 
-    kept = asyncio.run(
-        manager._resolve_terminal_missing_orders(
+    async def run_phase() -> list[Any]:
+        loop = asyncio.get_running_loop()
+        real_time = loop.time
+        monkeypatch.setattr(loop, "time", lambda: real_time() + skipped_seconds)
+        return await manager._resolve_terminal_missing_orders(
             ACCOUNT_ID,
             SlowLookupAdapter(),
-            findings,
+            _missing_order_findings(recon, 3),
             summary,
             pending,
         )
-    )
+
+    kept = asyncio.run(run_phase())
 
     assert calls == ["ord-0", "ord-1"]
-    assert len(kept) == 2
-    assert kept[0].detail.get("broker_order_state") == "unknown"
+    assert all(task.done() for task in pending)
+    # ``ord-1`` answers past the deadline, so whether that answer still counts is
+    # not asserted; ``ord-2`` was never asked and must stay a finding.
+    assert kept[-1].detail == {"broker_order_id": "ord-2"}
+
+
+def test_a_hung_order_state_lookup_ends_with_the_phase(tmp_path, monkeypatch) -> None:
+    """A lookup gets only what is left of the phase, not its own full timeout."""
+    import live_runner.broker_reconciliation as recon
+
+    monkeypatch.setattr(recon, "ORDER_STATE_LOOKUP_PHASE_TIMEOUT_SECONDS", 0.07)
+    monkeypatch.setattr(recon, "BROKER_READ_TIMEOUT_SECONDS", 3600.0)
+
+    calls: list[str] = []
+
+    class HungLookupAdapter(FakeAdapter):
+        async def get_order_state(self, order_id: str, *, client_order_id: str = ""):
+            calls.append(order_id)
+            await asyncio.Event().wait()
+
+    manager = BrokerReconciliationManager(report_path=tmp_path / "report.json")
+
+    async def run_phase() -> list[Any]:
+        return await asyncio.wait_for(
+            manager._resolve_terminal_missing_orders(
+                ACCOUNT_ID,
+                HungLookupAdapter(),
+                _missing_order_findings(recon, 2),
+                {},
+                set(),
+            ),
+            timeout=30.0,
+        )
+
+    kept = asyncio.run(run_phase())
+
+    assert calls == ["ord-0"]
+    assert [finding.detail["broker_order_id"] for finding in kept] == ["ord-0", "ord-1"]
+    assert kept[0].detail["broker_order_state"] == "unknown"
 
 
 def test_halt_is_written_and_audited_only_on_transition(
