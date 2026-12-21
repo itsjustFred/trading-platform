@@ -100,7 +100,7 @@ export function LoggingPage() {
         const newest = named
           .map((entry) => entry.modified)
           .filter((value): value is string => value !== null)
-          .sort()
+          .sort((a, b) => a.localeCompare(b))
           .at(-1);
         const rows: LogFileRow[] = [
           { name: ALL_LOGS, sizeBytes: totalBytes, modified: newest ?? null },

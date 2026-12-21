@@ -82,7 +82,7 @@ export function OptimizationsPage() {
     );
   }, [optimizationsQuery.data, backtestsQuery.data]);
 
-  const metrics = useMemo(() => [...new Set(rows.map((row) => row.metric))].sort(), [rows]);
+  const metrics = useMemo(() => [...new Set(rows.map((row) => row.metric))].sort((a, b) => a.localeCompare(b)), [rows]);
   const visible = useMemo(
     () => sortOptimizationRows(filterOptimizationRows(rows, query), query.sort, query.order),
     [rows, query],

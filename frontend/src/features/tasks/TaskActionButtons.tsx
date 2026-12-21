@@ -25,7 +25,10 @@ export function TaskActionButtons({
   return (
     <div
       className="flex flex-wrap justify-end gap-1"
+      // Keep clicks and key presses on the buttons from toggling the task row.
       onClick={(event) => event.stopPropagation()}
+      onKeyDown={(event) => event.stopPropagation()}
+      role="group"
     >
       {task.can_pause ? (
         <Button
