@@ -33,6 +33,7 @@ from live_runner.control_state import (
     reanchor_live_loss_breaker_deployment,
     reset_live_loss_breaker_drawdown,
 )
+from live_runner.ctrader_adapter import CTraderAuthTerminalError
 from live_runner.deployments_store import update_live_deployment_account
 from live_runner.ledger.store import (
     save_live_execution,
@@ -3866,6 +3867,63 @@ def test_recovered_transient_pip_value_starts_a_new_grace(caplog, monkeypatch):
     assert len(alerts) == 1
     assert alerts[0].data["reason"] == "pip_value_transient"
     assert alerts[0].data["account_gap_seconds"] == PNL_UNMEASURABLE_PAGE_GRACE_SECONDS
+
+
+@pytest.mark.parametrize(
+    "error",
+    [
+        ValueError("no lotSize for symbol"),
+        CTraderAuthTerminalError("Trading account is not authorized", error_code=""),
+    ],
+    ids=["contract-refusal", "terminal-auth"],
+)
+def test_a_permanent_pip_value_failure_pages_at_once_even_while_unauthenticated(
+    caplog, error
+):
+    """A terminal auth failure itself clears ``_authenticated``, so the
+    connection state must not turn a permanent failure into a graced one."""
+    dep_id = str(uuid4())
+    _persist_fill("acc-pipperm", dep_id, "AAPL", "buy", 10.0, 100.0)
+
+    class _RefusedPip(_PnlAdapter):
+        _authenticated = False
+
+        async def get_pip_value(self, symbol):
+            raise error
+
+    with caplog.at_level(logging.ERROR, logger=loss_breaker.logger.name):
+        assert asyncio.run(
+            account_deployment_trading_pnls(_RefusedPip(), "acc-pipperm", page_grace=True)
+        ) is None
+    alerts = _unmeasurable_alerts(caplog)
+    assert [alert.data["reason"] for alert in alerts] == ["missing_pip_value"]
+
+
+def test_answered_pip_values_end_the_pip_gap_even_if_the_quote_fails(caplog, monkeypatch):
+    """The pip lookup recovered, so its clock must not keep running behind a
+    quote gap and page on the next single pip miss."""
+    clock = [1000.0]
+    monkeypatch.setattr(loss_breaker, "_monotonic", lambda: clock[0])
+    dep_id = str(uuid4())
+    _persist_fill("acc-pipquote", dep_id, "AAPL", "buy", 10.0, 100.0)
+
+    class _NoQuote(_PnlAdapter):
+        async def get_quote(self, symbol):
+            raise TimeoutError("quote")
+
+    def _measure(adapter):
+        return asyncio.run(
+            account_deployment_trading_pnls(adapter, "acc-pipquote", page_grace=True)
+        )
+
+    with caplog.at_level(logging.ERROR, logger=loss_breaker.logger.name):
+        assert _measure(_pip_timeout_adapter()) is None
+        clock[0] += 20.0
+        assert _measure(_NoQuote()) is None
+        loss_breaker._PIP_VALUE_CACHE.clear()
+        clock[0] += 30.0
+        assert _measure(_pip_timeout_adapter()) is None
+    assert _unmeasurable_alerts(caplog) == []
 
 
 def test_disconnected_adapter_pip_value_miss_is_transient(caplog, monkeypatch):

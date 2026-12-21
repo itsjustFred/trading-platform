@@ -859,12 +859,26 @@ def _pip_value_lookup_transient(exc: BaseException, adapter: Any) -> bool:
     API errors, auth-terminal errors, unexpected exceptions) is permanent:
     the lookup answered or will never answer usefully, so it pages at once.
     """
+    if isinstance(exc, ValueError) or _is_ctrader_terminal_auth_error(exc):
+        # Checked before the connection state: a terminal auth failure itself
+        # sets ``_authenticated`` False, and a contract refusal stays a refusal
+        # whatever the session does.
+        return False
     if isinstance(exc, OSError):
         return True
     return _is_ctrader_deferred_timeout(exc) or (
         getattr(adapter, "_connected", None) is False
         or getattr(adapter, "_authenticated", None) is False
     )
+
+
+def _is_ctrader_terminal_auth_error(exc: BaseException) -> bool:
+    """A broker verdict on the credentials (lazy import, cTrader is optional)."""
+    try:
+        from live_runner.ctrader_adapter import CTraderAuthTerminalError
+    except Exception:  # except-kind: loop-survival - cTrader optional here
+        return False
+    return isinstance(exc, CTraderAuthTerminalError)
 
 
 def _is_ctrader_deferred_timeout(exc: BaseException) -> bool:
@@ -1047,6 +1061,8 @@ async def account_deployment_trading_pnls(
                 )
             return None
         pip_values[symbol] = lookup.value
+    # Every pip value answered: that gap is over even if a quote fails next.
+    _PNL_UNMEASURABLE_PAGE_GAP.pop((str(account_id), PIP_VALUE_TRANSIENT_REASON), None)
     open_symbols = {
         symbol
         for dep in flows.values()

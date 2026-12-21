@@ -1976,8 +1976,8 @@ ERROR with `data.alert = "loss_breaker_pnl_unmeasurable"` and a `reason`:
   (e.g. no broker `lotSize`); it pages on the first miss. `pip_value_transient`
   means the lookup never answered - a timeout or the adapter not yet connected
   right after a restart (#744); `unusable_quote` is the same shape for the
-  quote lookup (#663). All three are usually transient (market closed, symbol
-  halted); if they persist, check the symbol's market-data classification and
+  quote lookup (#663). These two usually clear by themselves (market closed,
+  symbol halted); if they persist, or on any `missing_pip_value`, check the symbol's market-data classification and
   the adapter's quote/pip path.
   On the daemon's balance poll (no entry is refused there), the two transient
   reasons page only once the account's gap has lasted

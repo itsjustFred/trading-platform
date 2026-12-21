@@ -128,6 +128,36 @@ def test_ensure_adapter_for_active_account_blocks_ctrader_terminal_auth(monkeypa
     assert "not authorized" in current_runtime().ctrader_auth_blocked_reasons["acc-ctrader"].lower()
 
 
+def test_a_new_session_forgets_the_page_gaps_of_the_previous_one(monkeypatch) -> None:
+    """However the old adapter was dropped, its downtime is not part of a gap."""
+
+    @dataclass(slots=True)
+    class _ConnectingAdapter:
+        demo: bool = True
+
+        @property
+        def is_demo(self) -> bool:
+            return True
+
+        async def connect(self) -> None:
+            return None
+
+    monkeypatch.setattr(
+        daemon, "_create_adapter_for_account", lambda *_a, **_k: _ConnectingAdapter()
+    )
+    forgotten: list[str] = []
+    monkeypatch.setattr(daemon, "forget_pnl_unmeasurable_page_gaps", forgotten.append)
+    account = LiveAccountConfig(id="acc-1", broker="ctrader", name="Demo")
+
+    asyncio.run(
+        daemon._ensure_adapter_for_active_account(
+            "acc-1", {"acc-1": account}, {}, accounts_env_values={}
+        )
+    )
+
+    assert forgotten == ["acc-1"]
+
+
 def test_disconnect_inactive_adapters_removes_and_disconnects() -> None:
     keep_adapter = _TrackingAdapter()
     drop_adapter = _TrackingAdapter()
