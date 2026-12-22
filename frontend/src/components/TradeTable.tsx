@@ -126,7 +126,7 @@ export function TradeTable({
               field: "slippage",
               headerName: "Slippage",
               headerTooltip:
-                "Slippage vs signal price in account currency; positive = better than the signal price (buy filled below / sell filled above), negative = worse; — when the signal price or money scale is unknown",
+                "Slippage vs signal price in account currency; positive = better than the signal price (buy filled below / sell filled above), negative = worse; — when the signal price, slippage, fill size or money scale is unknown",
               minWidth: 120,
               flex: 0.95,
               type: "numericColumn",

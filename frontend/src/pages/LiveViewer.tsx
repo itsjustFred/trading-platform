@@ -34,6 +34,7 @@ import {
 import { stringifyUnknownValue } from "../lib/unknownValue";
 import {
   closedTradePnlSummary,
+  needsExitMarker,
   positionPnlPercent,
   toTradeHistoryRows,
   unknownReasonLabel,
@@ -107,10 +108,6 @@ function signalMarker(signal: LiveSignalLog): TradeMarker | null {
 
 /** Chart marker for one closed-trade exit. */
 function exitMarker(trade: ViewerTrade): TradeMarker | null {
-  // #799: a broker-side close is now a closing row in the trades payload,
-  // but it already has its own broker-close signal marker (#144); drawing
-  // both would mark the same close twice.
-  if (trade.isBrokerClose) return null;
   if (trade.exit === null) return null;
   const t = toChartTime(trade.exitTimeUnix);
   if (t === null) return null;
@@ -130,12 +127,17 @@ function buildTradeMarkers(
   trades: ViewerTrade[],
 ): TradeMarker[] {
   const out: TradeMarker[] = [];
+  const markedSignalIds = new Set<string>();
   for (const signal of signals) {
     const marker = signalMarker(signal);
-    if (marker) out.push(marker);
+    if (!marker) continue;
+    out.push(marker);
+    markedSignalIds.add(signal.signal_id);
   }
   for (const trade of trades) {
-    const marker = exitMarker(trade);
+    const marker = needsExitMarker(trade, markedSignalIds)
+      ? exitMarker(trade)
+      : null;
     if (marker) out.push(marker);
   }
   return out.sort((left, right) => Number(left.time) - Number(right.time));

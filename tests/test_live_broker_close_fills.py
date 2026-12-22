@@ -1178,6 +1178,7 @@ def test_broker_close_fills_are_closing_rows_in_the_trades_payload(database, mon
 
     payload = asyncio.run(viewer.http_helpers._live_trades_payload(ACCOUNT))
 
+    assert len(payload["trades"]) == 2
     by_id = {row["signal_id"]: row for row in payload["trades"]}
     assert set(by_id) == {parent, database.broker_close_signal_id(parent)}
     assert by_id[parent]["realized_pnl"] is None

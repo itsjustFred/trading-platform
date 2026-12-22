@@ -11,6 +11,7 @@ import { stringifyUnknownValue } from "./unknownValue.ts";
 
 export type ViewerTrade = {
   id: string;
+  signalId: string;
   symbol: string;
   side: "BUY" | "SELL";
   /** null when the broker did not state a usable fill size (G22). */
@@ -25,7 +26,7 @@ export type ViewerTrade = {
   pnlMissingReason: string | null;
   /** Slippage vs signal price in account currency; positive is in our favour. */
   slippage: number | null;
-  /** A close the broker made (#144) already has a signal marker on the chart. */
+  /** A close the broker made (#144), which also appears in the signal log. */
   isBrokerClose: boolean;
   exitReason: string;
   time: string;
@@ -40,6 +41,17 @@ function asFinite(value: unknown, fallback: number): number {
     if (Number.isFinite(numeric)) return numeric;
   }
   return fallback;
+}
+
+/**
+ * A broker-side close already has a signal marker (#144), so its trade row
+ * adds an exit marker only when that signal marker is not on the chart (#799).
+ */
+export function needsExitMarker(
+  trade: Pick<ViewerTrade, "isBrokerClose" | "signalId">,
+  markedSignalIds: ReadonlySet<string>,
+): boolean {
+  return !(trade.isBrokerClose && markedSignalIds.has(trade.signalId));
 }
 
 export function toTradeHistoryRows(
@@ -58,6 +70,7 @@ export function toTradeHistoryRows(
     const metadata = row.signal_metadata ?? {};
     return {
       id: `${row.execution_id || row.signal_id}`,
+      signalId: row.signal_id,
       symbol: row.symbol,
       side,
       size: sizeUsable ? asFinite(row.filled_qty, 0) : null,

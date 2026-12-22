@@ -4,6 +4,7 @@ import test from "node:test";
 import type { LiveTradeSlippage } from "../src/api/types.ts";
 import {
   closedTradePnlSummary,
+  needsExitMarker,
   positionPnlPercent,
   toTradeHistoryRows,
   unknownReasonLabel,
@@ -240,4 +241,19 @@ test("an unstated pip value requirement leaves slippage unknown, never scale 1 (
   const [row] = rows([fill({ slippage: 0.0005 })]);
 
   assert.equal(row.slippage, null);
+});
+
+test("a broker close keeps its exit marker unless its signal marker is drawn", () => {
+  const [close, own] = toTradeHistoryRows(
+    [
+      fill({ signal_id: "close-1", signal_metadata: { broker_side_close: true } }),
+      fill({ signal_id: "sig-2", execution_id: "exec-2" }),
+    ],
+    false,
+  );
+
+  assert.equal(needsExitMarker(close, new Set(["close-1", "sig-2"])), false);
+  // Outside the chart's signal window the trade row is the only source.
+  assert.equal(needsExitMarker(close, new Set()), true);
+  assert.equal(needsExitMarker(own, new Set(["sig-2"])), true);
 });

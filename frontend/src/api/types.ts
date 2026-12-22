@@ -919,7 +919,8 @@ export interface LiveTradeSlippage {
   /**
    * #799: realized PnL of the round trip this fill closed, computed once on
    * the server (broker-side closes included). null on an opening fill or when
-   * the figure is unknown (see `realized_pnl_missing_reason`), never 0.
+   * the figure is unknown (see `realized_pnl_missing_reason`); 0 only for a
+   * measured breakeven close.
    */
   realized_pnl?: number | null;
   /** Why `realized_pnl` is unknown: missing fill price or missing pip value. */
