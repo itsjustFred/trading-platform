@@ -168,6 +168,32 @@ def test_plain_order_keeps_the_seven_day_horizon(ledger: None, tmp_path: Any) ->
     assert _missing(report) == {"ord-market-young"}
 
 
+@pytest.mark.parametrize(("offset", "expected"), [(-1, []), (0, ["ord-market"])])
+def test_plain_order_is_expected_up_to_exactly_seven_days(
+    offset: int, expected: list[str]
+) -> None:
+    row = {
+        "signal_id": "sig-market",
+        "broker_order_id": "ord-market",
+        "deployment_id": DEPLOYMENT_ID,
+        "symbol": "AAPL",
+        "timestamp": NOW
+        - recon.ORDER_EXPECTATION_MAX_AGE
+        + timedelta(microseconds=offset),
+        "metadata": {"qty": 10.0},
+    }
+
+    rows, _tracked = recon._order_expectations(
+        [row],
+        lambda _symbol: 0.0,
+        step_for=lambda _symbol: None,
+        expected_deployment_ids={DEPLOYMENT_ID},
+        now=NOW,
+    )
+
+    assert [item["broker_order_id"] for item in rows] == expected
+
+
 def test_only_the_newest_old_pending_entry_of_a_symbol_is_expected(
     ledger: None, tmp_path: Any
 ) -> None:
@@ -210,6 +236,10 @@ def test_the_first_ended_stamp_wins(ledger: None) -> None:
 
     metadata = get_live_signal_metadata(signal_id) or {}
     assert metadata[PENDING_ENTRY_ENDED_AT_KEY] == NOW.isoformat()
+
+
+def test_an_unknown_signal_is_not_reported_as_stamped(ledger: None) -> None:
+    assert stamp_live_pending_entry_ended("no-such-signal", NOW) is False
 
 
 def test_plain_terminal_order_is_not_stamped(ledger: None, tmp_path: Any) -> None:
