@@ -121,6 +121,10 @@ class DaemonRuntime:
         # reported at ERROR for it; both end with the failure count.
         self.ctrader_auth_outage_since: dict[str, float] = {}
         self.ctrader_auth_outage_paged: set[str] = set()
+        #: Accounts whose current refusal has survived a successful token
+        #: refresh. Another one would only rotate the pair the healthy
+        #: accounts share.
+        self.ctrader_refresh_spent_accounts: set[str] = set()
         self.ctrader_account_credential_signatures: dict[str, str] = {}
         self.shutdown = (
             shutdown if shutdown is not None else ShutdownCoordinator()
@@ -193,6 +197,7 @@ class DaemonRuntime:
         self.ctrader_auth_blocked_accounts.discard(account_id)
         self.ctrader_auth_blocked_reasons.pop(account_id, None)
         self.ctrader_auth_failure_counts.pop(account_id, None)
+        self.ctrader_refresh_spent_accounts.discard(account_id)
         self.ctrader_auth_retry_at.pop(account_id, None)
         self.ctrader_auth_outage_since.pop(account_id, None)
         paged = account_id in self.ctrader_auth_outage_paged

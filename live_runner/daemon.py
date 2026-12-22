@@ -590,6 +590,12 @@ def _forget_unneeded_ctrader_outages(needed_account_ids: set[str]) -> None:
         _clear_ctrader_blocked_state(account_id)
 
 
+def _note_spent_ctrader_refresh(account_id: str, adapter: BaseLiveAdapter) -> None:
+    """Carry a refresh that did not answer the refusal over to the next adapter."""
+    if isinstance(adapter, CTraderLiveAdapter) and not adapter.refresh_on_account_refusal:
+        current_runtime().ctrader_refresh_spent_accounts.add(account_id)
+
+
 def _block_ctrader_account(account_id: str, exc: BaseException | str) -> None:
     if not isinstance(exc, CTraderAuthTerminalError) and not _is_terminal_ctrader_runtime_error(
         exc
@@ -4716,6 +4722,7 @@ async def _handle_terminal_balance_error(
     adapter: BaseLiveAdapter,
     exc: BaseException,
 ) -> None:
+    _note_spent_ctrader_refresh(account_id, adapter)
     _block_ctrader_account(account_id, exc)
     adapters.pop(account_id, None)
     forget_unusable_quote_gap(account_id)
@@ -7247,15 +7254,17 @@ async def _ensure_adapter_for_active_account(
             return
         active_adapters[account_id] = adapter
 
-    if isinstance(adapter, CTraderLiveAdapter):
-        # A retry after a refusal must not spend the token pair the healthy
-        # cTrader accounts share: every refresh rotates all of them.
-        adapter.refresh_on_account_refusal = (
-            account_id not in current_runtime().ctrader_auth_failure_counts
-        )
+    if (
+        isinstance(adapter, CTraderLiveAdapter)
+        and account_id in current_runtime().ctrader_refresh_spent_accounts
+    ):
+        # A new adapter does not know that a refresh already failed to answer
+        # this refusal. Every further one rotates the healthy accounts' pair.
+        adapter.refresh_on_account_refusal = False
     try:
         await adapter.connect()
     except Exception as exc:  # except-kind: money-decision
+        _note_spent_ctrader_refresh(account_id, adapter)
         if _is_terminal_ctrader_runtime_error(exc):
             _block_ctrader_account(account_id, exc)
             active_adapters.pop(account_id, None)
@@ -7288,8 +7297,6 @@ async def _ensure_adapter_for_active_account(
         )
         return
 
-    if isinstance(adapter, CTraderLiveAdapter):
-        adapter.refresh_on_account_refusal = True
     if _clear_ctrader_blocked_state(account_id):
         logger.info(
             _ACCOUNT_AUTH_OUTAGE_OVER_LOG,
