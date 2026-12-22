@@ -3314,6 +3314,35 @@ def list_live_signal_broker_order_conflicts(limit: int | None = 200) -> list[dic
     return conflicts
 
 
+def conflicting_broker_order_ids_of_deployment(
+    session: Session, deployment_id: str
+) -> tuple[str, ...]:
+    """One deployment's unresolved conflicting broker order ids, sorted.
+
+    Reads in the caller's transaction, so a write that depends on the answer can hold
+    the write lock around both.
+    """
+    metadata_rows = session.exec(
+        select(LiveSignalModel.metadata_json)
+        .where(LiveSignalModel.deployment_id == deployment_id)
+        .where(
+            func.json_array_length(
+                LiveSignalModel.metadata_json, f"$.{BROKER_ORDER_CONFLICTS_KEY}"
+            )
+            > 0
+        )
+    ).all()
+    return tuple(
+        sorted(
+            {
+                conflicting_id
+                for metadata in metadata_rows
+                for conflicting_id in _conflicting_broker_order_ids(metadata or {})
+            }
+        )
+    )
+
+
 def resolve_live_signal_broker_order_conflicts(signal_id: str) -> list[str]:
     """Clear the recorded conflicting broker order ids for one signal.
 

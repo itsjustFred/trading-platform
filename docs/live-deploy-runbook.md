@@ -628,7 +628,14 @@ wait for the broker, so the row is compared once more in the transaction that
 writes `ACTIVE`
 (`live_runner/deployments_store.py::update_live_deployment_status`, `expected`):
 a stop, pause, re-point or entry halt that landed in the meantime stays in force
-and the resume gets a `409`.
+and the resume gets a `409`. So does an edit of its account, or a broker order id
+conflict recorded meanwhile.
+
+Deleting an `ACTIVE` deployment pauses it first and puts `ACTIVE` back if the
+delete is refused because signals or executions still reference it. The same
+comparison guards that rollback: if a stop, pause or halt landed during the
+delete, the deployment stays as it is now, and the `409` says so
+(`status_restored: null`, `current_status`).
 
 **Risk policy (maintainer decision 2026-11-22).**
 
