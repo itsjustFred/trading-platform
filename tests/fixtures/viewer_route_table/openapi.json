@@ -5815,7 +5815,7 @@
       "description": "Activation is refused because the stored deployment failed validation"
      },
      "409": {
-      "description": "Activation is refused because the deployment cannot trade, by the promotion gate (#165) or by an unresolved broker order id conflict (#126)"
+      "description": "Activation is refused because the deployment is STOPPED, cannot trade or was changed during the checks, by the promotion gate (#165) or by an unresolved broker order id conflict (#126)"
      },
      "422": {
       "content": {

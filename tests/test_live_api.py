@@ -297,7 +297,7 @@ def test_live_deployments_crud_endpoints(monkeypatch, isolated_db):
     monkeypatch.setattr(
         viewer.routers.live,
         "update_live_deployment_status",
-        lambda _deployment_id, _status: LiveDeploymentConfig(
+        lambda _deployment_id, _status, *, expected=None: LiveDeploymentConfig(
             id=_deployment_id,
             strategy_name=created_deployment["strategy_name"],
             account_id=created_deployment["account_id"],
@@ -3101,7 +3101,7 @@ def test_a_live_control_audit_row_records_who_asked(monkeypatch, isolated_db):
     monkeypatch.setattr(
         viewer.routers.live,
         "update_live_deployment_status",
-        lambda _deployment_id, _status: _deployment_config(_deployment_id, "PAUSED"),
+        lambda _deployment_id, _status, *, expected=None: _deployment_config(_deployment_id, "PAUSED"),
     )
 
     client = TestClient(viewer_main_module.app)

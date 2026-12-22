@@ -21,7 +21,7 @@ from datetime import datetime, timezone
 from pathlib import Path
 from textwrap import dedent
 from types import ModuleType
-from typing import Any, Iterator
+from typing import Any, Callable, Iterator
 
 import pytest
 from fastapi.testclient import TestClient
@@ -699,13 +699,21 @@ def _paused_internal_deployment(
     return did
 
 
-def _activate(monkeypatch: pytest.MonkeyPatch, did: str, *, broker_confirms_demo: bool):
+def _activate(
+    monkeypatch: pytest.MonkeyPatch,
+    did: str,
+    *,
+    broker_confirms_demo: bool,
+    during_broker_check: Callable[[], None] | None = None,
+):
     import viewer.main as viewer
 
     broker_calls: list[str] = []
 
     async def _reverify(account_id: str) -> bool:
         broker_calls.append(account_id)
+        if during_broker_check is not None:
+            during_broker_check()
         return broker_confirms_demo
 
     monkeypatch.setattr(vrl, "_reverify_account_against_broker", _reverify)
@@ -776,6 +784,94 @@ def test_viewer_activation_of_a_promoted_internal_deployment_still_needs_a_demo_
     assert "could not confirm the account is a demo account" in detail
     assert "Promotion gate refused" not in detail
     assert broker_calls == ["acc-1"]
+    assert database_module.get_live_deployment(did).status == "PAUSED"
+
+
+def _refused_activations(did: str) -> list[str]:
+    from live_runner.control_state import list_live_control_audit
+
+    return [
+        item["detail"]["reason"]
+        for item in list_live_control_audit()
+        if item.get("target_id") == did and not item.get("succeeded")
+    ]
+
+
+@pytest.mark.parametrize("change", ["stop", "stop_and_pause", "repoint", "entries_halt"])
+def test_a_change_during_the_broker_check_wins_over_the_resume(
+    strategies_dir: Path, isolated_db_sandbox, monkeypatch: pytest.MonkeyPatch, change: str
+) -> None:
+    """The checks describe the row as it was read. A stop sent while the resume
+    waits for the broker was confirmed to the operator and must stay in force."""
+    from live_runner.control_state import set_live_deployment_entries_halt
+    from live_runner.deployments_store import ENTRIES_HALT_SETTINGS_KEY
+
+    database_module, _engine, _data_dir = isolated_db_sandbox
+    did = _paused_internal_deployment(database_module)
+    database_module.ensure_live_account(
+        "acc-2", "alpaca", is_demo=True, broker_login="PA3T0MQAGQ52"
+    )
+
+    def concurrent_change() -> None:
+        if change == "repoint":
+            database_module.update_live_deployment_account(did, "acc-2")
+        elif change == "entries_halt":
+            set_live_deployment_entries_halt(did, {"reason": "mismatch"})
+        else:
+            database_module.update_live_deployment_status(did, "STOPPED")
+            if change == "stop_and_pause":
+                database_module.update_live_deployment_status(did, "PAUSED")
+
+    response, _calls = _activate(
+        monkeypatch, did, broker_confirms_demo=True, during_broker_check=concurrent_change
+    )
+
+    assert response.status_code == 409, response.text
+    assert "was changed while" in response.json()["detail"]
+    row = database_module.get_live_deployment(did)
+    assert row.status == ("STOPPED" if change == "stop" else "PAUSED")
+    assert row.account_id == ("acc-2" if change == "repoint" else "acc-1")
+    assert (ENTRIES_HALT_SETTINGS_KEY in row.settings) is (
+        change == "entries_halt"
+    )
+    assert any("was changed while" in reason for reason in _refused_activations(did))
+
+
+def test_viewer_activation_of_a_stopped_deployment_is_refused(
+    strategies_dir: Path, isolated_db_sandbox, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    """Only a paused row resumes: a stop may still be cancelling and flattening."""
+    database_module, _engine, _data_dir = isolated_db_sandbox
+    did = _paused_internal_deployment(database_module)
+    database_module.update_live_deployment_status(did, "STOPPED")
+
+    response, broker_calls = _activate(monkeypatch, did, broker_confirms_demo=True)
+
+    assert response.status_code == 409, response.text
+    assert "is STOPPED" in response.json()["detail"]
+    assert broker_calls == []
+    assert database_module.get_live_deployment(did).status == "STOPPED"
+    assert any("STOPPED" in reason for reason in _refused_activations(did))
+
+
+def test_viewer_activation_of_a_row_with_a_foreign_source_type_is_refused(
+    strategies_dir: Path, isolated_db_sandbox, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    """The runner needs the source type and its name to be internal; a row with
+    only the name would show ACTIVE and never trade."""
+    database_module, _engine, _data_dir = isolated_db_sandbox
+    did = _paused_internal_deployment(database_module)
+    with database_module.get_session() as session:
+        record = session.get(database_module.LiveDeploymentModel, did)
+        record.signal_source_type = "discord"
+        session.add(record)
+        session.commit()
+
+    response, broker_calls = _activate(monkeypatch, did, broker_confirms_demo=True)
+
+    assert response.status_code == 409, response.text
+    assert "without signal_source_type 'internal'" in response.json()["detail"]
+    assert broker_calls == []
     assert database_module.get_live_deployment(did).status == "PAUSED"
 
 

@@ -622,6 +622,14 @@ promotion/real-money gate
 (`viewer/live_control.py::promotion_gate_refusal`), on top of the confirmation
 and unresolved broker-order-id conflict checks (#126).
 
+Only a `PAUSED` deployment resumes; a `STOPPED` one is refused with `409`,
+because the daemon may still be cancelling its orders and flattening. The checks
+wait for the broker, so the row is compared once more in the transaction that
+writes `ACTIVE`
+(`live_runner/deployments_store.py::update_live_deployment_status`, `expected`):
+a stop, pause, re-point or entry halt that landed in the meantime stays in force
+and the resume gets a `409`.
+
 **Risk policy (maintainer decision 2026-11-22).**
 
 - An entry with **no take-profit level** is allowed: it is stamped
