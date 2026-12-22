@@ -7513,3 +7513,20 @@ def test_the_three_supersede_call_sites_retire_the_same_pendings(
     fill_less = {sid for sid in expected if sid.endswith("-unfilled")}
     assert counted == fill_less
     assert missing == fill_less
+
+
+def test_an_adapter_that_does_not_declare_its_timeframes_is_refused_not_polled() -> None:
+    """#765: overriding ``get_market_data`` alone does not claim any timeframe."""
+    from live_runner.base_adapter import BaseLiveAdapter
+    from live_runner.internal_strategy_runner import _adapter_serves_bars
+    from tests.helpers.adapter import FakeLiveAdapter
+
+    class _UndeclaredFeed(FakeLiveAdapter):
+        async def get_market_data(self, symbol: str, timeframe: str, limit: int) -> pd.DataFrame:
+            raise AssertionError("an undeclared timeframe must never be polled")
+
+    adapter = _UndeclaredFeed()
+    assert type(adapter).supports_market_data_timeframe is (
+        BaseLiveAdapter.supports_market_data_timeframe
+    )
+    assert _adapter_serves_bars(adapter, "1h") is False
