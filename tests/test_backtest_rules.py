@@ -2359,3 +2359,93 @@ def test_a_stopless_market_order_is_floored_and_the_drop_count_published(
         assert result.stats[LOT_STEP_DROPPED_KEY] == 0
     else:
         assert LOT_STEP_DROPPED_KEY not in result.stats
+
+
+def test_adapter_sums_rejected_signal_counts_and_caps_merged_entries(
+    tmp_path, monkeypatch, caplog
+):
+    # #801: merging symbols must sum each engine's full count (not
+    # len(entries)) and keep at most 1000 entries in total.
+    import logging
+    from types import SimpleNamespace
+
+    import runner.engines.native_adapter as native_adapter
+    from runner.engines import contract
+    from shared import ohlcv_store
+    from tests.builders import make_backtest_config
+
+    frame = _ohlcv_frame(_flat_bars(40))
+    for symbol in ("AAA", "BBB"):
+        ohlcv_store.write_frame(
+            tmp_path, "test_source", symbol, "1h", frame, asset_class="forex"
+        )
+    strategy_path = tmp_path / "two_symbol_entry.py"
+    strategy_path.write_text(_TWO_SYMBOL_STRATEGY)
+
+    def rejected_entries(symbol: str, count: int) -> list[dict[str, str]]:
+        return [
+            {
+                "time": f"2024-01-01T00:{index // 60:02d}:{index % 60:02d}+00:00",
+                "symbol": symbol,
+                "reason": contract.REJECTED_SIGNAL_REASON_STOP_EQUALS_ENTRY,
+            }
+            for index in range(count)
+        ]
+
+    entries_by_symbol = {
+        "AAA": rejected_entries("AAA", 600),
+        "BBB": rejected_entries("BBB", 600),
+    }
+    stats_by_symbol = {
+        "AAA": {
+            contract.REJECTED_SIGNALS_KEY: {
+                "count": 600,
+                "entries": entries_by_symbol["AAA"],
+            }
+        },
+        "BBB": {
+            contract.REJECTED_SIGNALS_KEY: {
+                "count": 1200,
+                "entries": entries_by_symbol["BBB"],
+            }
+        },
+    }
+
+    class _StubEngine:
+        def __init__(self, *args, symbol=None, **kwargs):
+            self.symbol = symbol
+            self.slippage_model = SimpleNamespace(describe=lambda: {})
+
+        def run(self, data, strategy_fn):
+            return SimpleNamespace(
+                stats=stats_by_symbol[self.symbol],
+                meta=SimpleNamespace(data={}),
+                trades=[],
+                drawings=[],
+            )
+
+    monkeypatch.setattr(native_adapter, "TradeEngine", _StubEngine)
+    config = make_backtest_config(
+        strategy_name="two_symbol_entry",
+        symbols=["AAA", "BBB"],
+        timeframe="1h",
+        start_date="2024-01-01",
+        end_date="2024-01-10",
+        initial_capital=100_000.0,
+        risk_per_trade_pct=0.01,
+        parameters={"fees": "zero", "slippage": "none"},
+        data_dir=str(tmp_path),
+    )
+    with caplog.at_level(logging.WARNING, logger="runner.engines.native_adapter"):
+        result = native_adapter.NativeAdapter().run(config, str(strategy_path))
+
+    rejected = result.stats[contract.REJECTED_SIGNALS_KEY]
+    assert rejected["count"] == 1800
+    assert len(rejected["entries"]) == contract.REJECTED_SIGNALS_MAX_ENTRIES == 1000
+    assert rejected["entries"][0] == entries_by_symbol["AAA"][0]
+    assert rejected["entries"][599] == entries_by_symbol["AAA"][599]
+    assert rejected["entries"][600] == entries_by_symbol["BBB"][0]
+    assert rejected["entries"][-1] == entries_by_symbol["BBB"][399]
+    warnings = [record for record in caplog.records if record.levelno == logging.WARNING]
+    assert len(warnings) == 1
+    assert "1800" in warnings[0].getMessage()

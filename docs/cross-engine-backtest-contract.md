@@ -734,8 +734,12 @@ Implementation:
   `{"count": N, "entries": [{"time", "symbol", "reason":
   "stop_equals_entry"}]}` — published only when `N > 0`, so runs without
   such a signal stay byte-identical — and the engine logs one WARNING per
-  run with the count (not one per signal). `NativeAdapter` merges the
-  entries across symbols and logs the same single summary warning.
+  run with the count (not one per signal). `count` is always the full
+  number of refusals; `entries` stores at most the first 1000 entries per
+  run (also after `NativeAdapter` merges symbols, which sums the counts
+  and keeps at most 1000 entries in total) so a long 1m run cannot bloat
+  the stored stats. The backtest detail page shows one notice when
+  `count > 0`, with the first 10 entries expandable.
 - **`entry` is the price the order actually fills at**, for every order type
   (MARKET: the next bar's open on the order's side — the ask open for a
   LONG on a two-sided frame, #472; LIMIT: its limit price;

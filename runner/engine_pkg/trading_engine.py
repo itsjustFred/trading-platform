@@ -348,7 +348,7 @@ class TradeEngine:
         self._trade_counter = 0
         self._signals_frame: pd.DataFrame | None = None
         self._warned_exit_order_keys: set[str] = set()
-        # #525: pending-entry lifecycle counters (#525): published on
+        # Pending-entry lifecycle counters (#525): published on
         # ``result.stats["pending_entry_orders"]`` so expired and cancelled
         # orders are visible in the run's stats, not just silently dropped.
         self._pending_entry_stats = dict.fromkeys(
@@ -358,7 +358,10 @@ class TradeEngine:
         # price (zero risk distance). Recorded with time/symbol/reason and
         # published on ``result.stats["rejected_signals"]`` only when at
         # least one refusal happened, so runs without one stay byte-identical.
+        # The count is always full; the entries list is capped so a 1m run
+        # cannot bloat the stored stats.
         self._rejected_signals: list[dict[str, str]] = []
+        self._rejected_signals_count = 0
         self._last_sizing_refusal_reason: str | None = None
         # #528: pending-entry trades whose fill-bar SL/TP check ran on the
         # pessimistic whole-bar fallback because no intrabar chronology was
@@ -1383,6 +1386,9 @@ class TradeEngine:
 
     def _record_rejected_signal(self, timestamp: Any) -> None:
         """Record a refused entry (#801) for the stored result."""
+        self._rejected_signals_count += 1
+        if len(self._rejected_signals) >= contract.REJECTED_SIGNALS_MAX_ENTRIES:
+            return
         self._rejected_signals.append(
             {
                 "time": self._to_iso(timestamp),
@@ -5018,12 +5024,12 @@ class TradeEngine:
 
     def _log_rejected_signals(self) -> None:
         """Log one WARNING per run when entries were refused (#801)."""
-        if not self._warn_rejected_signals or not self._rejected_signals:
+        if not self._warn_rejected_signals or not self._rejected_signals_count:
             return
         logger.warning(
             "Refused %d entry signal(s) whose stop_loss equals the entry "
             "price used for sizing; see result.stats[%r]",
-            len(self._rejected_signals),
+            self._rejected_signals_count,
             contract.REJECTED_SIGNALS_KEY,
         )
 
@@ -5049,9 +5055,9 @@ class TradeEngine:
         # #801: entries refused because the sizing stop equals the entry
         # price. Published only when at least one refusal happened so runs
         # without one keep byte-identical stats (golden fixtures pin that).
-        if self._rejected_signals:
+        if self._rejected_signals_count:
             result.stats[contract.REJECTED_SIGNALS_KEY] = {
-                "count": len(self._rejected_signals),
+                "count": self._rejected_signals_count,
                 "entries": list(self._rejected_signals),
             }
         # #431: entries the ``broker_volume`` rule refused (mode

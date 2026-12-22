@@ -2420,3 +2420,36 @@ def test_flat_stop_does_not_hide_other_sizing_errors():
     engine = _engine({"fixed_risk_amount": 500.0, "tick_value": 0.0})
     with pytest.raises(ValueError, match="tick_value"):
         engine.run(frame, strategy)
+
+
+def test_rejected_signal_entries_are_capped_while_count_stays_full():
+    # #801: a long 1m run can refuse thousands of entries; keep the full
+    # count in the stats but store at most the first 1000 entries.
+    timestamps = pd.date_range("2024-01-01", periods=1005, freq="1min", tz="UTC")
+    frame = pd.DataFrame(
+        {
+            "timestamp": timestamps,
+            "open": [100.0] * 1005,
+            "high": [100.5] * 1005,
+            "low": [99.5] * 1005,
+            "close": [100.0] * 1005,
+            "volume": [1000.0] * 1005,
+        }
+    )
+
+    def strategy(df, params):
+        signals = pd.DataFrame(index=df.index)
+        signals["entries"] = True
+        signals["exits"] = False
+        signals["direction"] = "LONG"
+        signals["sl_price"] = df["close"]
+        return signals
+
+    result = _engine().run(frame, strategy)
+
+    rejected = result.stats[contract.REJECTED_SIGNALS_KEY]
+    assert rejected["count"] == 1005
+    assert len(rejected["entries"]) == contract.REJECTED_SIGNALS_MAX_ENTRIES == 1000
+    assert rejected["entries"][0]["time"] == timestamps[0].isoformat()
+    assert rejected["entries"][-1]["time"] == timestamps[999].isoformat()
+    assert result.trades == []
