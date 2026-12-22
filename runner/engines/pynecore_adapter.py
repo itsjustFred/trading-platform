@@ -9,6 +9,7 @@ parsed trade with logic-relevant indicator values in trade.meta.
 from __future__ import annotations
 
 import ast
+import copy
 import csv
 import inspect
 import logging
@@ -335,7 +336,7 @@ class PyneCoreAdapter(EngineAdapter):
                 config,
                 strategy_path,
                 strategy_bytes,
-                dict(resolved_parameters),
+                copy.deepcopy(resolved_parameters),
                 symbol,
                 df,
                 context_builder,
