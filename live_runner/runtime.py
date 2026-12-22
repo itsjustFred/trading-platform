@@ -20,6 +20,8 @@ What lives here and why:
   The block is a backoff, not a verdict: a refused authorization can also be a
   broker outage answering wrongly, so ``release_due_ctrader_blocks`` lets one
   connect attempt through per backoff interval.
+* ``token_refresh_budgets`` - per account, whether it may still rotate the
+  token pair all cTrader accounts share (``live_runner/token_refresh_budget.py``).
 * ``ctrader_account_credential_signatures`` - the last seen cTrader
   credential signature per account; a change releases the auth block above.
 * ``pending_cancel_passes`` - consecutive STOPPED-enforcement passes that
@@ -55,6 +57,7 @@ import weakref
 
 from live_runner.ledger.flag_grace import UnresolvedFlagGrace
 from live_runner.shutdown import ShutdownCoordinator
+from live_runner.token_refresh_budget import TokenRefreshBudget
 
 _RUNTIME: DaemonRuntime | None = None
 # Guards the check-then-set in ``ensure_runtime``.
@@ -112,15 +115,13 @@ class DaemonRuntime:
         self.scoped_stop_blocked_alerted: set[tuple[str, str]] = set()
         self.ctrader_auth_blocked_accounts: set[str] = set()
         self.ctrader_auth_blocked_reasons: dict[str, str] = {}
-        # Consecutive refusals (survives a released block until a connect
-        # succeeds, so the backoff keeps growing) and the monotonic time at
-        # which the current block may be retried.
+        # Refusals of the current outage (survives a released block and a
+        # connect until the session has settled, so the backoff keeps growing)
+        # and the monotonic time at which the current block may be retried.
         self.ctrader_auth_failure_counts: dict[str, int] = {}
         self.ctrader_auth_retry_at: dict[str, float] = {}
-        #: Accounts whose current refusal has survived a successful token
-        #: refresh. Another one would only rotate the pair the healthy
-        #: accounts share.
-        self.ctrader_refresh_spent_accounts: set[str] = set()
+        #: Per account, because it has to outlive the adapter of one attempt.
+        self.token_refresh_budgets: dict[str, TokenRefreshBudget] = {}
         self.ctrader_account_credential_signatures: dict[str, str] = {}
         self.shutdown = (
             shutdown if shutdown is not None else ShutdownCoordinator()
@@ -161,6 +162,7 @@ class DaemonRuntime:
         self.ctrader_auth_blocked_reasons[account_id] = reason
         if account_id in self.ctrader_auth_blocked_accounts:
             return
+        self.token_refresh_budget(account_id).restart_quiet_period()
         self.ctrader_auth_blocked_accounts.add(account_id)
         failures = self.ctrader_auth_failure_counts.get(account_id, 0) + 1
         self.ctrader_auth_failure_counts[account_id] = failures
@@ -176,8 +178,23 @@ class DaemonRuntime:
         self.ctrader_auth_blocked_accounts.discard(account_id)
         self.ctrader_auth_blocked_reasons.pop(account_id, None)
         self.ctrader_auth_failure_counts.pop(account_id, None)
-        self.ctrader_refresh_spent_accounts.discard(account_id)
         self.ctrader_auth_retry_at.pop(account_id, None)
+        self.token_refresh_budget(account_id).reset()
+
+    def token_refresh_budget(self, account_id: str) -> TokenRefreshBudget:
+        return self.token_refresh_budgets.setdefault(account_id, TokenRefreshBudget())
+
+    def note_ctrader_session_ok(self, account_id: str) -> None:
+        """A broker request succeeded; end the outage once the session has held.
+
+        A connect alone proves little: the broker can accept it and refuse the
+        account at the next request.
+        """
+        if (
+            account_id not in self.ctrader_auth_blocked_accounts
+            and self.token_refresh_budget(account_id).is_settled()
+        ):
+            self.clear_ctrader_block(account_id)
 
     def release_due_ctrader_blocks(self) -> list[str]:
         """Unblock accounts whose backoff has elapsed; return their ids.
@@ -198,8 +215,9 @@ class DaemonRuntime:
         """Allow one more connect attempt for ``account_id``.
 
         The failure count stays, so another refusal waits longer.
-        :meth:`clear_ctrader_block` resets it: after a successful connect, or
-        when the account has no active deployment any more.
+        :meth:`clear_ctrader_block` resets it: when the session has settled
+        (:meth:`note_ctrader_session_ok`), or when the account has no active
+        deployment any more.
         """
         self.ctrader_auth_blocked_accounts.discard(account_id)
         self.ctrader_auth_blocked_reasons.pop(account_id, None)
