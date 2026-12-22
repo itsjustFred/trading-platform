@@ -548,7 +548,11 @@ def _recorded_dataset_values(
     datasets = meta_data.get("datasets")
     if not isinstance(datasets, dict) or not datasets:
         return []
-    return [str((datasets.get(symbol) or {}).get(field) or "") for symbol in symbols]
+    records = [datasets.get(symbol) for symbol in symbols]
+    return [
+        str(record.get(field) or "") if isinstance(record, dict) else ""
+        for record in records
+    ]
 
 
 def _result_venue_context(result: BacktestResult) -> dict[str, Any]:

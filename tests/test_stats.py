@@ -1729,3 +1729,13 @@ def _recorded_books(datasets, **context):
 )
 def test_recorded_datasets_decide_the_venue_context(datasets, context, expected):
     assert _recorded_books(datasets, **context) == expected
+
+
+@pytest.mark.parametrize("record", [None, "yfinance", ["yfinance"], 42])
+def test_an_unreadable_dataset_record_is_unknown(record):
+    meta = {"symbols": ["A"], "source": "ohlcv", "datasets": {"A": record}}
+    result = SimpleNamespace(meta=SimpleNamespace(data=meta), trades=[])
+
+    resolved = stats_module._result_venue_context(result)
+
+    assert (resolved["data_source"], resolved["asset_class"]) == (None, None)
