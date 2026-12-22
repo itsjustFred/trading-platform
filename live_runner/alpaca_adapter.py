@@ -3667,7 +3667,7 @@ class AlpacaLiveAdapter(BaseLiveAdapter):
             qty = position_qty
         # A partial of a fractional position (1/3 of 0.5 = 0.1666...) has more
         # decimals than Alpaca accepts.
-        return floor_exit_qty_to_step(symbol, qty, self.exit_qty_step(symbol))
+        return floor_exit_qty_to_step(symbol, qty=qty, step=self.exit_qty_step(symbol))
 
     # ── Exit on a protected position (#145) ─────────────────────────────────
     #

@@ -2318,9 +2318,9 @@ def test_the_shared_exit_floor_rounds_down_and_refuses_less_than_one_step() -> N
     """The one floor the daemon and both broker adapters use (#722)."""
     from live_runner.exit_signals import ExitBelowStepError, floor_exit_qty_to_step
 
-    assert floor_exit_qty_to_step("AAPL", 0.59, 0.2) == pytest.approx(0.4)
-    assert floor_exit_qty_to_step("AAPL", 0.2, 0.2) == pytest.approx(0.2)
+    assert floor_exit_qty_to_step("AAPL", qty=0.59, step=0.2) == pytest.approx(0.4)
+    assert floor_exit_qty_to_step("AAPL", qty=0.2, step=0.2) == pytest.approx(0.2)
     with pytest.raises(ExitBelowStepError, match="AAPL") as excinfo:
-        floor_exit_qty_to_step("AAPL", 0.19, 0.2)
+        floor_exit_qty_to_step("AAPL", qty=0.19, step=0.2)
     assert excinfo.value.requested_qty == pytest.approx(0.19)
     assert excinfo.value.qty_step == pytest.approx(0.2)

@@ -1619,7 +1619,7 @@ def _round_exit_qty_to_adapter_step(
         raise ValueError(
             f"exit quantity step for {symbol} must be a number, got {step_raw!r}"
         )
-    return floor_exit_qty_to_step(symbol, qty, float(step_raw))
+    return floor_exit_qty_to_step(symbol, qty=qty, step=float(step_raw))
 
 
 def _log_exit_below_step(

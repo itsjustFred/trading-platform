@@ -128,11 +128,13 @@ class ExitBelowStepError(ValueError):
         self.qty_step = float(qty_step)
 
 
-def floor_exit_qty_to_step(symbol: str, qty: float, step: float) -> float:
-    """An exit's ``qty`` rounded DOWN to ``step``, never up (#121).
+def floor_exit_qty_to_step(symbol: str, *, qty: float, step: float) -> float:
+    """An exit's ``qty`` rounded DOWN to ``step`` (#121).
 
     Rounding to nearest could close more than the deployment owns or was asked
-    to close. Raises :class:`ExitBelowStepError` when less than one step is left.
+    to close. Only the float noise band of ``floor_qty_to_step`` (1e-6 of a step)
+    counts as a full step. Raises :class:`ExitBelowStepError` when less than one
+    step is left.
     """
     floored = floor_qty_to_step(qty, step)
     if floored <= 0.0:

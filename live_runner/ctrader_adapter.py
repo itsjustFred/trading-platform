@@ -3560,7 +3560,7 @@ class CTraderLiveAdapter(BaseLiveAdapter, CTraderBrokerCloseScan):
         when less than one step remains.
         """
         step_qty = float(max(int(scale.step_volume), 1)) / float(scale.volume_per_qty)
-        floored_qty = floor_exit_qty_to_step(symbol, qty, step_qty)
+        floored_qty = floor_exit_qty_to_step(symbol, qty=qty, step=step_qty)
         # A whole number of steps: round() on a float returns an int, and this
         # only removes float noise.
         return round(floored_qty * float(scale.volume_per_qty))
