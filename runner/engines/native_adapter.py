@@ -348,6 +348,7 @@ class NativeAdapter(EngineAdapter):
             broker_volume_refusals = 0
             loss_breaker_trips = 0
             loss_breaker_refused_entries = 0
+            warmup_entries_dropped = 0
             # #431/S-6: each engine publishes its resolved rule grids
             # under ``meta.data["rules"][<rule>][symbol]``; merge them
             # here so the adapter result carries every symbol's grid and
@@ -557,6 +558,10 @@ class NativeAdapter(EngineAdapter):
                     else:
                         loss_breaker_refused_entries += raw
 
+                warmup_entries_dropped += symbol_stats.get(
+                    contract.WARMUP_ENTRIES_DROPPED_KEY, 0
+                )
+
                 all_trades.extend(symbol_result.trades)
                 # Normalize exactly as the vectorbt adapter does. The native engine
                 # stores the strategy's drawings verbatim, so a strategy that puts a
@@ -751,6 +756,8 @@ class NativeAdapter(EngineAdapter):
         result.stats[contract.PENDING_ENTRY_FILL_BAR_FALLBACK_KEY] = (
             pending_entry_fill_bar_fallback
         )
+        if warmup_entries_dropped:
+            result.stats[contract.WARMUP_ENTRIES_DROPPED_KEY] = warmup_entries_dropped
         # Published only when the rule is configured — same condition the
         # per-symbol engines use — so rule-free runs keep byte-identical
         # stats (golden fixtures pin that).

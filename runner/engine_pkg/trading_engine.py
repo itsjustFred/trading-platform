@@ -91,6 +91,7 @@ from shared.money import (
     parse_optional_distance_absence,
 )
 from shared.strategy_registry import engine_dead_signal_keys
+from shared.trading_start import TRADING_START_ATTR
 
 logger = logging.getLogger(__name__)
 
@@ -357,6 +358,8 @@ class TradeEngine:
         # available. Published as
         # ``result.stats["pending_entry_fill_bar_fallback"]``.
         self._pending_entry_fill_bar_fallbacks = 0
+        # #748: entry signals run() ignored on warm-up bars.
+        self._warmup_entries_dropped = 0
         # Owner decision 2026-11-13: signal exits fill at the NEXT bar's open
         # (``signal_exit_fill="next_open"``, default). The exit signal of bar N
         # is parked here and executed at the open of bar N+1, before that bar's
@@ -4987,6 +4990,10 @@ class TradeEngine:
             rules_config = self.config.rules.model_dump(exclude_none=True)
             if rules_config:
                 result.meta.data["rules_config"] = rules_config
+        if self._warmup_entries_dropped:
+            result.stats[contract.WARMUP_ENTRIES_DROPPED_KEY] = (
+                self._warmup_entries_dropped
+            )
         return result
 
     def _resolve_two_sided_slippage(self, frame: pd.DataFrame) -> None:
@@ -5056,12 +5063,6 @@ class TradeEngine:
         frame["timestamp"] = pd.to_datetime(frame["timestamp"], utc=True, errors="coerce")
         frame = frame.dropna(subset=["timestamp"]).reset_index(drop=True)
 
-        signal_output = self._call_strategy(strategy_fn, frame)
-        entries, exits, indicators, drawings = self._normalize_strategy_output(signal_output, frame)
-        self._refuse_dead_signal_keys(indicators if isinstance(indicators, dict) else {})
-        self._indicator_series = self._build_indicator_series(indicators, frame)
-        self.drawings = drawings
-
         # Indicator warmup gate. When
         # config.warmup_start is set, bars before start_date feed the
         # indicators only — no orders, no exits, no equity points.
@@ -5079,6 +5080,18 @@ class TradeEngine:
                     f"({getattr(self.config, 'start_date', '')!r}) is empty or "
                     "unparseable — the warmup gate cannot derive trade_from"
                 )
+        # #748: tell the strategy, so its own position state ignores warm-up
+        # bars. None (no attr) means no restriction.
+        if trade_from is None:
+            frame.attrs.pop(TRADING_START_ATTR, None)
+        else:
+            frame.attrs[TRADING_START_ATTR] = trade_from.isoformat()
+
+        signal_output = self._call_strategy(strategy_fn, frame)
+        entries, exits, indicators, drawings = self._normalize_strategy_output(signal_output, frame)
+        self._refuse_dead_signal_keys(indicators if isinstance(indicators, dict) else {})
+        self._indicator_series = self._build_indicator_series(indicators, frame)
+        self.drawings = drawings
 
         total_bars = len(frame)
         progress_span = max(0.0, self._progress_end - self._progress_start)
@@ -5092,6 +5105,21 @@ class TradeEngine:
         timestamps = list(frame["timestamp"])
         entries_arr = entries.to_numpy(dtype=bool)
         exits_arr = exits.to_numpy(dtype=bool)
+
+        # #748 safety net: the loop below skips warm-up bars, so an entry there
+        # never becomes an order. Say so once.
+        if trade_from is not None:
+            warmup_mask = (frame["timestamp"] < trade_from).to_numpy()
+            self._warmup_entries_dropped = int(entries_arr[warmup_mask].sum())
+            if self._warmup_entries_dropped:
+                logger.warning(
+                    "%s: dropped %d entry signal(s) on warm-up bars before the "
+                    "trading start %s. A strategy with its own position state "
+                    "must skip those bars (shared.trading_start).",
+                    self.symbol,
+                    self._warmup_entries_dropped,
+                    trade_from.isoformat(),
+                )
 
         for i in range(total_bars):
             row = frame.iloc[i]
