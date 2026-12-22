@@ -621,6 +621,11 @@ def test_a_skipped_fold_does_not_decide_the_annualisation() -> None:
     for skipped in (
         {"oos_status": "insufficient_oos_bars", "oos_equity_curve": _AGGREGATE_CURVE},
         {"oos_equity_curve": []},
+        # One point gives no return, so its factor has no say either.
+        {
+            "oos_equity_curve": _AGGREGATE_CURVE[:1],
+            "oos_stats": {"equity_return_periods_per_year": 252.0},
+        },
     ):
         assert wf_module._aggregate_oos_metrics([crypto, skipped])[0] == pytest.approx(alone)
 
