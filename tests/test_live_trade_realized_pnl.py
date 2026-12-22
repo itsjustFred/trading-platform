@@ -2,8 +2,8 @@
 
 The Live pages show the realized PnL of the closed part of each fill, computed
 once by the server's round-trip walk (``viewer/live_stats.py``).  Opening fills
-carry no realized PnL, broker-side closes are closing rows, and the sum of the
-per-trade figures matches the stats endpoint's realized PnL for the same rows.
+carry no realized PnL, broker-side closes are closing rows, and where
+the stats endpoint reports a total, it is the rounded sum of the per-trade figures.
 """
 
 from __future__ import annotations
