@@ -2259,25 +2259,24 @@ def _indicator_to_points(
     """Convert a pandas Series to time/value points filtered to the OHLCV window.
 
     The series may carry non-contiguous labels (e.g. a row slice that keeps its
-    original index), so values are paired with timestamps positionally: iterate
-    the series values in order and index the frame positions with `.iloc`,
-    never treating a label as a position.
+    original index), so values are paired with timestamps positionally, never
+    treating a label as a position.
 
     ``direction`` (1 up / -1 down per bar) is added to each point so the chart
     can colour a line that switches sides and break it at the flip.
     """
+    # Columns are read once: `df.iloc[i]` per bar builds a whole row each time and
+    # took most of a 1m replay's load time.
+    sides = [None] * len(series) if direction is None else direction.tolist()
     points = []
-    values = series.reset_index(drop=True)
-    for i in range(len(values)):
-        val = values.iloc[i]
-        if i >= len(df) or not pd.notna(val):
+    for ts, val, side in zip(df["timestamp"], series.tolist(), sides, strict=False):
+        if not pd.notna(val):
             continue
-        ts = df.iloc[i]["timestamp"]
         unix_ts = ts.timestamp() if hasattr(ts, "timestamp") else pd.Timestamp(ts).timestamp()
         if unix_ts in time_set:
             point: dict[str, float | int] = {"time": unix_ts, "value": round(float(val), 6)}
             if direction is not None:
-                point["direction"] = 1 if direction.iloc[i] == 1 else -1
+                point["direction"] = 1 if side == 1 else -1
             points.append(point)
     return points
 
