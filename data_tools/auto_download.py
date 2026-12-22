@@ -825,13 +825,11 @@ def _uses_us_equity_calendar(
 
 
 #: Widest stretch of *unexplained* open time a 24x5 CFD closure gap may
-#: contain and still be excused, in minutes. Measured against real Dukascopy
-#: data (2016-2025, all FX/metals/index symbols and timeframes): genuine
-#: Christmas/New-Year/Easter closures leave at most ~9.5h of open time inside
-#: the hole — boundary days where the venue thinly traded before fully
-#: closing — while holes caused by unmodelled local holidays (DAX Whitsun,
-#: FTSE bank holidays, ...) leave 25h or more. 12h sits between the two
-#: populations; anything wider is a data hole, not a closure.
+#: contain and still be excused, in minutes. A feed often stops hours before a
+#: holiday and resumes hours after it: in the Dukascopy data since 2015 that
+#: leaves up to 6 h of open time for metals and up to 12 h for index CFDs. A
+#: lost trading day adds 24 h, so half a day keeps the two apart. The US index
+#: closures at the end of 2015 (13-14 h) stay above it and are refused.
 _CFD_24X5_MAX_UNEXPLAINED_OPEN_MINUTES = 12.0 * 60.0
 
 
@@ -1007,23 +1005,20 @@ def has_sufficient_segment_coverage(
     if explicit_session is not None and step_minutes < 1440.0:
         session_window = explicit_session
         session_minutes = session_window[1] - session_window[0]
-        if session_minutes < 2.0 * step_minutes:
-            # #679 option 1: a configured session narrower than two bars of
-            # the data's step cannot prove coverage — expected_trading_bars
-            # counts ~one bar a day, so density passes while real holes
-            # inside the window measure zero trading minutes. Refuse the
+        if session_minutes <= step_minutes:
+            # #679 option 1: a session no longer than one step holds one bar a
+            # day and cannot prove coverage — density passes while holes of
+            # several days measure almost no trading minutes. Refuse the
             # configuration, fail closed, with a clear reason.
             logger.warning(
-                "Session window %02d:%02d-%02d:%02d (%d minutes) is narrower "
-                "than two %s bars (%d minutes); refusing coverage for %s %s "
-                "%s -> %s",
+                "Session window %02d:%02d-%02d:%02d (%d minutes) holds only one "
+                "%s bar a day; refusing coverage for %s %s %s -> %s",
                 session_window[0] // 60,
                 session_window[0] % 60,
                 session_window[1] // 60,
                 session_window[1] % 60,
                 session_minutes,
                 normalized_timeframe,
-                int(2.0 * step_minutes),
                 symbol,
                 normalized_timeframe,
                 start,

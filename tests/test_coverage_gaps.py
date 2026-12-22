@@ -2556,6 +2556,13 @@ def test_one_dataset_outside_the_24x5_classes_gets_no_holiday_excuse(tmp_path):
         # Metals and US indices close on Good Friday, not on Easter Monday.
         ("XAUUSD", "metals", "2024-03-28T20:00:00Z", "2024-04-02T07:00:00Z"),
         ("NAS100", "indices", "2024-03-28T20:00:00Z", "2024-04-02T07:00:00Z"),
+        # The DAX and the FTSE traded on Easter Monday and 2 January 2024, and
+        # the DAX on 24, 26 and 31 December 2024.
+        ("DAX", "indices", "2024-03-28T20:00:00Z", "2024-04-02T07:00:00Z"),
+        ("FTSE100", "indices", "2024-03-28T20:00:00Z", "2024-04-02T07:00:00Z"),
+        ("DAX", "indices", "2023-12-29T20:00:00Z", "2024-01-03T07:00:00Z"),
+        ("DAX", "indices", "2024-12-23T21:00:00Z", "2024-12-27T08:00:00Z"),
+        ("DAX", "indices", "2024-12-30T21:00:00Z", "2025-01-03T08:00:00Z"),
     ],
 )
 def test_a_hole_over_days_the_venue_trades_fails(
@@ -2579,10 +2586,11 @@ def test_a_daily_fx_hole_over_easter_fails(tmp_path):
     assert report["status"] == "failed", report
 
 
-def test_the_dax_closes_on_easter_monday_too(tmp_path):
+def test_the_dax_closes_on_good_friday(tmp_path):
+    """The published gap of 2024: the DAX traded again on Easter Monday."""
     stamps = [
         "2024-03-28T19:00:00Z", "2024-03-28T20:00:00Z",
-        "2024-04-02T06:00:00Z", "2024-04-02T07:00:00Z",
+        "2024-03-31T23:00:00Z", "2024-04-01T00:00:00Z",
     ]
     report = _cfd_report(tmp_path, "dukascopy", "DAX", "1h", stamps, "indices")
 

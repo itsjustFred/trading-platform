@@ -1118,13 +1118,7 @@ def _closures(first: str, last: str, group: str) -> list[str]:
     [
         ("fx", ["2023-12-25", "2024-01-01"]),
         ("us_holidays", ["2023-12-25", "2024-01-01", "2024-03-29"]),
-        (
-            "eu_index",
-            [
-                "2023-12-25", "2023-12-26", "2024-01-01", "2024-01-02",
-                "2024-03-29", "2024-04-01",
-            ],
-        ),
+        ("eu_index", ["2023-12-25", "2024-01-01", "2024-03-29"]),
     ],
 )
 def test_each_group_closes_only_on_the_days_it_really_closes(group, expected):
@@ -1139,6 +1133,8 @@ def test_metals_and_us_indices_close_on_the_observed_weekday():
     assert _closures("2022-12-01", "2023-01-31", "us_holidays") == [
         "2022-12-26", "2023-01-02",
     ]
+    # The DAX traded on 2 January 2023.
+    assert _closures("2022-12-01", "2023-01-31", "eu_index") == []
     assert _closures("2022-12-01", "2023-01-31", "fx") == []
 
 
@@ -1163,8 +1159,8 @@ def test_closure_group(symbol, classes, group):
     assert venue_calendar.closure_group(symbol, classes) == group
 
 
-@pytest.mark.parametrize(("group", "sessions"), [("fx", 1), ("eu_index", 2)])
-def test_fx_holiday_calendar_removes_the_closure_days_open_time(group, sessions):
+@pytest.mark.parametrize("group", ["fx", "us_holidays", "eu_index"])
+def test_fx_holiday_calendar_removes_the_closure_days_open_time(group):
     calendar = venue_calendar.FxHolidayCalendar(group)
     plain = venue_calendar.FxWeekCalendar()
     for first, last in (("2023-12-20", "2023-12-29"), ("2023-12-28", "2024-01-05")):
@@ -1172,7 +1168,7 @@ def test_fx_holiday_calendar_removes_the_closure_days_open_time(group, sessions)
         removed = plain.trading_minutes_between(
             start, end
         ) - calendar.trading_minutes_between(start, end)
-        assert removed == sessions * 24 * 60
+        assert removed == 24 * 60
 
 
 def test_fx_holiday_calendar_reads_naive_bounds_as_utc():

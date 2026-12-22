@@ -376,9 +376,9 @@ def fx_week_closure_dates(
     - ``"us_holidays"`` (metals, US indices): these two days, their observed
       weekday when they fall on a weekend (Friday 24 or Monday 26 December,
       Monday 2 January), and Good Friday.
-    - ``"eu_index"``: 24-26 December, 31 December to 2 January, Good Friday
-      and Easter Monday. The exchanges differ from year to year, so this list
-      also holds days on which one of them traded.
+    - ``"eu_index"``: 25 December, 1 January and Good Friday. The days around
+      them (24, 26 and 31 December, 2 January, Easter Monday) are closed in
+      some years and traded in others, so they are never excused.
 
     Good Friday comes from ``pandas``' rule, so no table is kept by hand. Only
     weekdays are returned: a weekend needs no subtraction.
@@ -394,27 +394,21 @@ def fx_week_closure_dates(
             continue
         # Naive bounds by necessity: `Holiday.dates` is a naive-datetime API,
         # the same constraint `shared.market_calendar.holidays` documents.
-        good_fridays = {
+        found |= {
             moment.date()
             for moment in GoodFriday.dates(
                 dt.datetime(year, 1, 1),  # noqa: DTZ001
                 dt.datetime(year, 12, 31),  # noqa: DTZ001
             )
         }
-        found |= good_fridays
-        if group == "us_holidays":
-            if christmas.weekday() == 5:
-                found.add(dt.date(year, 12, 24))
-            if christmas.weekday() == 6:
-                found.add(dt.date(year, 12, 26))
-            if new_year.weekday() == 6:
-                found.add(dt.date(year, 1, 2))
+        if group == "eu_index":
             continue
-        found |= {
-            dt.date(year, 12, 24), dt.date(year, 12, 26),
-            dt.date(year, 12, 31), dt.date(year, 1, 2),
-        }
-        found |= {day + dt.timedelta(days=3) for day in good_fridays}
+        if christmas.weekday() == 5:
+            found.add(dt.date(year, 12, 24))
+        if christmas.weekday() == 6:
+            found.add(dt.date(year, 12, 26))
+        if new_year.weekday() == 6:
+            found.add(dt.date(year, 1, 2))
     return frozenset(day for day in found if first <= day <= last and day.weekday() < 5)
 
 
