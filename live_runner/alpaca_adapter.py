@@ -6169,7 +6169,15 @@ class AlpacaLiveAdapter(BaseLiveAdapter):
         if filled > 0.0:
             await self._book_refused_stop_close(row, entry_signal_id, order)
         if status == "filled" and filled <= 0.0:
+            # The shares are gone, but without a fill there is nothing to book.
             filled = float(close.get("qty") or 0.0)
+            await self._refused_stop_alert(
+                row,
+                "close_not_booked",
+                "the market close filled but the broker names no filled quantity, so "
+                "it is not in the ledger; the next connect reconciles it",
+                **detail,
+            )
         owed = reduce_closed_stops(parse_refused_stops(marker), filled)
         if status == "filled" and not owed:
             await _clear_exit_reprotection_marker(

@@ -30,6 +30,10 @@ _THROUGH_MARKET_REFUSAL = {
 }
 
 
+#: Half of Alpaca's quantity step (1e-9): float noise is below it, a real residual is not.
+_QTY_NOISE = 0.5e-9
+
+
 class RefusedStop(NamedTuple):
     """One recorded stop, and the shares it was to protect, that is not at the broker.
 
@@ -58,7 +62,10 @@ class StopPlacementFailure(NamedTuple):
 def _positive(value: Any) -> float | None:
     if isinstance(value, bool) or not isinstance(value, (int, float)):
         return None
-    number = float(value)
+    try:
+        number = float(value)
+    except OverflowError:
+        return None
     return number if math.isfinite(number) and number > 0 else None
 
 
@@ -120,6 +127,6 @@ def reduce_closed_stops(stops: Sequence[RefusedStop], filled: float) -> list[Ref
             taken = min(stop.qty, left)
             left -= taken
             stop = stop._replace(qty=stop.qty - taken, closing=False)
-        if stop.qty > 1e-9:
+        if stop.qty > _QTY_NOISE:
             owed.append(stop)
     return owed

@@ -18,6 +18,7 @@ import asyncio
 import json
 import logging
 import types
+from dataclasses import replace
 from datetime import datetime, timedelta, timezone
 from typing import Any
 from uuid import UUID, uuid4
@@ -30,7 +31,9 @@ import live_runner.alpaca_adapter as alpaca_module
 from live_runner.alpaca_adapter import AlpacaLiveAdapter
 from live_runner.base_adapter import EXIT_REPROTECTION_METADATA_KEY
 from live_runner.refused_stops import (
+    RefusedStop,
     parse_refused_stops,
+    reduce_closed_stops,
     refusal_says_through_market,
     stop_is_through_market,
 )
@@ -695,6 +698,54 @@ def test_a_stop_with_an_unknown_outcome_blocks_the_close_in_that_pass(world) -> 
     assert world.marker() is not None
 
 
+def test_one_stop_with_an_unknown_outcome_blocks_the_close_of_another(world) -> None:
+    """On a retry, 128.67 is to be closed while the 120 stop times out."""
+    world.persist_marker(
+        stop_price=None,
+        take_profit_price=None,
+        protection=[_tranche(STOP, 200.0), _tranche(120.0, 179.0)],
+    )
+    world.move_through_the_stop()
+    real_submit = world.broker.submit_order
+
+    def _time_out_the_lower_stop(order_data: Any = None):
+        if getattr(order_data, "stop_price", None) == 120.0:
+            raise TimeoutError("read timed out")
+        return real_submit(order_data)
+
+    world.broker.submit_order = _time_out_the_lower_stop
+    world.restart()
+    world.tick()
+    assert world.broker.market_orders == []
+    assert world.marker() is not None
+
+    world.broker.submit_order = real_submit
+    world.tick()
+    assert [float(o.qty) for o in world.broker.market_orders] == [200.0]
+
+
+def test_an_exit_that_cannot_be_looked_up_blocks_the_close(world) -> None:
+    """Not knowing whether the exit still works is not proof that it is gone."""
+    signal_id = world.persist_marker()
+    world.move_through_the_stop()
+    real_lookup = world.broker.get_order_by_client_id
+
+    def _lookup(client_id: str):
+        if client_id == signal_id:
+            raise _api_error(50010000, "internal server error", 500)
+        return real_lookup(client_id)
+
+    world.broker.get_order_by_client_id = _lookup
+    world.restart()
+    world.tick()
+    assert world.broker.market_orders == []
+    assert world.marker() is not None
+
+    world.broker.get_order_by_client_id = real_lookup
+    world.tick()
+    assert [float(o.qty) for o in world.broker.market_orders] == [QTY]
+
+
 def test_a_working_exit_is_never_doubled(world) -> None:
     world.persist_marker()
     world.move_through_the_stop()
@@ -854,6 +905,28 @@ def test_a_close_that_dies_partly_filled_is_finished_with_a_new_order(world, cap
     assert world.ledger == pytest.approx(0.0)
 
 
+def test_a_filled_close_without_a_quantity_is_reported_as_not_booked(world, caplog) -> None:
+    """The shares are gone, so nothing more is sold, but the ledger still shows them."""
+    world.refused_exit()
+    (close,) = world.broker.market_orders
+    _fill(world)
+    real_by_id = world.broker.get_order_by_id
+    real_by_client_id = world.broker.get_order_by_client_id
+
+    def _without_qty(order):
+        return replace(order, filled_qty=None) if order.id == close.id else order
+
+    world.broker.get_order_by_id = lambda *a, **k: _without_qty(real_by_id(*a, **k))
+    world.broker.get_order_by_client_id = lambda cid: _without_qty(real_by_client_id(cid))
+    world.tick()
+    world.tick()
+
+    assert len(world.broker.market_orders) == 1
+    assert world.marker() is None
+    assert world.ledger == QTY
+    assert _alert_reasons(caplog).count("close_not_booked") == 1
+
+
 def test_a_close_that_stays_unfilled_is_reported_once(world, caplog) -> None:
     world.refused_exit()
     world.monkeypatch.setattr(alpaca_module, "_CLOSE_UNPROVEN_ALERT_SECONDS", 0.0)
@@ -945,10 +1018,19 @@ def test_only_the_brokers_through_market_refusal_is_proof(side, message, proof) 
         [None],
         [{"stop_price": 128.67}],
         [{"stop_price": 128.67, "qty": 1.0}, {"stop_price": float("nan"), "qty": 1.0}],
+        [{"stop_price": 128.67, "qty": 10**400}],
     ],
 )
 def test_an_unreadable_record_is_not_acted_on(rows) -> None:
     assert parse_refused_stops({"refused_stops": rows}) == []
+
+
+def test_a_residual_of_one_quantity_step_stays_owed() -> None:
+    """Alpaca counts in steps of 1e-9, so one step is still an open position."""
+    stop = RefusedStop(128.67, None, None, 3e-9, closing=True)
+    (owed,) = reduce_closed_stops([stop], 2e-9)
+    assert owed.qty == pytest.approx(1e-9)
+    assert reduce_closed_stops([stop], 3e-9) == []
 
 
 def test_the_marker_update_never_revives_a_spent_marker(world) -> None:
