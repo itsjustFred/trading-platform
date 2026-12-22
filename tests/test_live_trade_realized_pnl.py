@@ -214,6 +214,23 @@ def test_missing_price_marks_fill_and_later_closes_unknown_with_reason(monkeypat
     assert trades["e4"]["realized_outcome"] is None
 
 
+def test_a_zero_price_is_never_walked_as_a_fill_price(monkeypatch):
+    """Even a row whose price verdict reads as usable: nothing fills at 0."""
+    rows = [
+        _row("e1", "AAPL", "buy", 100.0, 1.0, 0),
+        _row("e2", "AAPL", "sell", 0.0, 1.0, 5),
+        _row("e3", "AAPL", "sell", 110.0, 1.0, 10),
+    ]
+
+    realized = live_stats.calculate_realized_live_pnl(rows, pip_value_required=False)
+
+    assert realized.total_pnl == pytest.approx(10.0)
+    trades = _by_execution(_payload(monkeypatch, rows))
+    assert trades["e2"]["realized_pnl"] is None
+    assert trades["e2"]["realized_pnl_missing_reason"] == "price"
+    assert _stats(monkeypatch, rows)["total_pnl"] is None
+
+
 def test_per_trade_pnl_sums_to_stats_endpoint_total(monkeypatch):
     rows = [
         _row("e1", "AAPL", "buy", 100.0, 2.0, 0),
