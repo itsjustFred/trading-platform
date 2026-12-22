@@ -797,6 +797,52 @@ def test_a_lost_stop_is_still_healed_once_the_oco_is_gone(monkeypatch) -> None:
     assert float(client.submitted[1].stop_price) == pytest.approx(141.0)
 
 
+def test_an_old_resize_does_not_alert_as_an_operator_cancel(monkeypatch) -> None:
+    """The proof that a cancel was ours expires after a week, the position may
+    live longer. The ``oco`` still protects it, so there is nothing to report."""
+    client, adapter, audits, _entry_id, stop = _oversized_bracket(monkeypatch)
+    client.faithful_leg_nesting = True
+    assert _resize(adapter, stop) is True
+    adapter._heal_replaced_order_ids.clear()
+
+    async def _expired():
+        return frozenset()
+
+    monkeypatch.setattr(adapter, "_persisted_replace_cancel_ids", _expired)
+
+    _maintain(adapter)
+    assert len(client.submitted) == 1
+    assert "canceled_stop_unproven" not in _alert_reasons(audits)
+
+    # Without the ``oco`` the canceled stop is worth the alert.
+    client.orders = [order for order in client.orders if order.order_class != "oco"]
+    _maintain(adapter)
+    assert "canceled_stop_unproven" in _alert_reasons(audits)
+
+
+@pytest.mark.parametrize("case", ["dead leg", "other symbol"])
+def test_only_a_live_oco_leg_on_the_symbol_counts_as_protection(monkeypatch, case) -> None:
+    """The nested listing also shows legs that protect nothing here.
+
+    A canceled leg can stay nested under a take-profit that still rests, and
+    another symbol's leg may carry no symbol of its own.
+    """
+    client, adapter, _audits, _entry_id, stop = _oversized_bracket(monkeypatch)
+    client.faithful_leg_nesting = True
+    assert _resize(adapter, stop) is True
+    replacement = client.orders[-1]
+    if case == "dead leg":
+        replacement.legs[0].status = "canceled"
+    else:
+        replacement.symbol = "AAPL"
+        replacement.legs[0].symbol = ""
+
+    _maintain(adapter)
+
+    assert len(client.submitted) == 2
+    assert float(client.submitted[1].stop_price) == pytest.approx(141.0)
+
+
 def test_an_unreadable_nested_listing_heals_nothing(monkeypatch) -> None:
     client, adapter, audits, _entry_id, stop = _oversized_bracket(monkeypatch)
     assert _resize(adapter, stop) is True
@@ -909,9 +955,10 @@ def test_a_heal_after_an_unfinished_resize_reports_the_lost_take_profit(
     assert [detail["take_profit_price"] for detail in dropped] == [160.0]
 
 
-def test_a_fractional_position_is_not_resized(monkeypatch, caplog) -> None:
+@pytest.mark.parametrize("held", [99.5, 100.00000005])
+def test_a_fractional_position_is_not_resized(monkeypatch, caplog, held) -> None:
     """GTC and OCO orders refuse fractions: a cancel would leave no stop at all."""
-    client, adapter, _audits, _entry_id, stop = _oversized_bracket(monkeypatch, held=99.5)
+    client, adapter, _audits, _entry_id, stop = _oversized_bracket(monkeypatch, held=held)
 
     with caplog.at_level(logging.WARNING):
         assert _resize(adapter, stop) is False

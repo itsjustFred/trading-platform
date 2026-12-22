@@ -384,8 +384,9 @@ opt-in is refused the same way. There is no path where the mode is silently igno
   is waited out of the book, the position is re-read and one GTC replacement is placed over the
   quantity held - an `oco` with the recorded stop and take-profit when a take-profit still rested,
   otherwise a plain stop. A crash after the cancel leaves a cancel the next maintenance pass reads
-  as its own and heals, and so does a cancel that has not settled after 10 s (reason
-  `replace_cancel_pending`). That heal re-places the **stop only**: the take-profit is gone and is
+  as its own and heals. A cancel that has not settled after 10 s ends the resize with an alert
+  (reason `replace_cancel_pending`); the first maintenance pass after the broker reports the stop
+  as `canceled` heals it. That heal re-places the **stop only**: the take-profit is gone and is
   reported with reason `take_profit_dropped`, so set the exit target again by hand if it is wanted.
   Until that pass the position has no stop. A failed placement - refused by the broker, answered with a terminal
   order, or a replacement that cannot be built - puts a stop back at the recorded level.

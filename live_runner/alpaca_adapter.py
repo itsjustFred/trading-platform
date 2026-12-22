@@ -11051,9 +11051,13 @@ class AlpacaLiveAdapter(BaseLiveAdapter):
         )
         try:
             working = await self._working_book_on_symbol(client, symbol)
+            oco_legs = await self._resting_oco_legs(client, symbol)
         except Exception:  # except-kind: money-decision
             return
-        if self._find_working_stop_order(working, symbol, side) is not None:
+        if (
+            self._find_working_stop_order([*working, *oco_legs], symbol, side)
+            is not None
+        ):
             return
         if self._find_exit_in_flight_order(working, symbol, side) is not None:
             return
@@ -11580,7 +11584,7 @@ class AlpacaLiveAdapter(BaseLiveAdapter):
                 position = (qty, "sell" if qty > 0 else "buy")
                 if position[1] != stop.side:
                     return False
-                if not math.isclose(_floor_to_whole_shares(abs(qty)), abs(qty)):
+                if abs(abs(qty) - round(abs(qty))) > self.position_qty_tolerance(symbol):
                     # The replacement is a GTC or OCO order, which Alpaca
                     # refuses for a fraction: after the cancel neither it nor
                     # the restore could be placed.
