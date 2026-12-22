@@ -190,6 +190,8 @@ MUST_NOT_SKIP_PATTERNS: tuple[re.Pattern[str], ...] = tuple(
         r"^tests\.test_fees",
         r"^tests\.test_execution_timing",
         r"^tests\.test_fill_dedupe",
+        # test_trading_start pins from which bar a backtest may trade.
+        r"^tests\.test_trading_start",
         r"^tests\.test_trailing_modes",
         r"^tests\.test_signal_replay_adapter",
         r"^tests\.test_stockkit",
