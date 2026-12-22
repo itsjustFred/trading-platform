@@ -193,7 +193,7 @@ def test_compute_supertrend_series_uses_active_band_and_ready_mask():
     label, data, pane, _color, _style = payloads[0]
     assert label == "SuperTrend"
     assert pane == "overlay"
-    assert data == core._indicator_to_points(df, expected_line, time_set)
+    assert data == core._indicator_to_points(df, expected_line, time_set, result.trend)
 
     ready_times = {
         ts.timestamp() for ts, ready in zip(df["timestamp"], result.ready, strict=False) if ready

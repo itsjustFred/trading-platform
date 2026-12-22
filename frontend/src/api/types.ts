@@ -259,6 +259,8 @@ export interface DataCheckResponse {
 export interface IndicatorPoint {
   time: number;
   value: number | null;
+  /** 1 (up) / -1 (down), only on a line that switches sides (Supertrend). */
+  direction?: 1 | -1;
 }
 
 export interface IndicatorStyle {
@@ -1285,6 +1287,8 @@ export interface MatrixGridRow {
   finished_at?: string | null;
   duration_minutes?: number | null;
   total_trades: number;
+  /** Entries refused because their stop equalled the entry price (#801); null = unknown. */
+  rejected_signals?: number | null;
   total_pnl?: number | null;
   net_profit_pct?: number | null;
   sharpe?: number | null;

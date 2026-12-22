@@ -302,3 +302,20 @@ def test_a_malformed_artifact_has_no_psr_instead_of_breaking_the_overview(tmp_pa
     artifact.write_text("[]", encoding="utf-8")
 
     assert module.compute_psr_from_trades(str(artifact), 100000.0) is None
+
+
+def test_rejected_signal_count_separates_none_from_unknown(tmp_path: Path) -> None:
+    """The Matrix page shows refused entries (#801); a broken artifact must not read as 0."""
+    count = _load_generator().rejected_signal_count
+
+    def artifact(name: str, payload: Any) -> str:
+        path = tmp_path / name
+        path.write_text(json.dumps(payload), encoding="utf-8")
+        return str(path)
+
+    assert count(artifact("some", {"stats": {"rejected_signals": {"count": 57, "entries": []}}})) == 57
+    assert count(artifact("none", {"stats": {"psr": 0.5}})) == 0
+    assert count(artifact("odd", {"stats": {"rejected_signals": {"count": "57"}}})) is None
+    assert count(artifact("bare", {"trades": []})) is None
+    assert count(str(tmp_path / "missing")) is None
+    assert count("") is None

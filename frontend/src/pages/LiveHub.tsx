@@ -16,7 +16,7 @@ import {
 } from "../api/client";
 import { ConfirmDialog } from "../components/ConfirmDialog";
 import { LiveKillSwitchPanel } from "../components/LiveKillSwitchPanel";
-import { Sparkline } from "../components/Sparkline";
+import { FluidSparkline } from "../components/Sparkline";
 import { SignalReplayModal } from "../components/SignalReplayModal";
 import { StatCard } from "../components/StatCard";
 import { useLiveAccountsStream } from "../hooks/liveStreams";
@@ -606,7 +606,7 @@ function AccountCard({
 
       <div className="rounded-md border border-border/60 bg-background/40 px-2.5 pb-1.5 pt-2">
         {sparklinePoints.length > 1 ? (
-          <Sparkline data={sparklinePoints} width={300} height={42} />
+          <FluidSparkline data={sparklinePoints} height={42} />
         ) : (
           <div className="flex h-[42px] items-center justify-center text-xs text-muted-foreground">
             {hasNoTradeData ? "No trades yet" : "Waiting for equity points…"}

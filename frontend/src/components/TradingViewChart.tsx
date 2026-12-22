@@ -9,6 +9,7 @@ import {
   createChart,
   createSeriesMarkers,
 } from "lightweight-charts";
+import { isDirectional, styledLineData, type IndicatorLinePoint } from "../lib/indicatorLine";
 import type {
   CandlestickData,
   HistogramData,
@@ -59,7 +60,7 @@ export type TradingViewChartIndicator = {
   pane: "overlay" | "panel";
   autoDetected: boolean;
   lineStyle?: number;
-  data: Array<{ time: number; value: number | null }>;
+  data: IndicatorLinePoint[];
 };
 
 type RangeMode = "trade" | "100" | "250" | "all";
@@ -190,6 +191,7 @@ export function TradingViewChart({
         color: indicator.color,
         pane: indicator.pane,
         autoDetected: indicator.autoDetected,
+        directional: isDirectional(indicator.data),
       })),
     [indicators],
   );
@@ -338,13 +340,9 @@ export function TradingViewChart({
         },
         paneIndex,
       );
-      const data: Array<LineData<Time> | WhitespaceData<Time>> = indicator.data
-        .filter((point) => barTimes.has(point.time))
-        .map((point) =>
-          point.value === null || !Number.isFinite(point.value)
-            ? { time: asTime(point.time) }
-            : { time: asTime(point.time), value: point.value },
-        );
+      const data: Array<LineData<Time> | WhitespaceData<Time>> = styledLineData(
+        indicator.data.filter((point) => barTimes.has(point.time)),
+      ).map((point) => ({ ...point, time: asTime(point.time) }));
       series.setData(data);
       added.push(series);
     }
@@ -586,7 +584,14 @@ export function TradingViewChart({
                       title={off ? "Show on chart" : "Hide from chart"}
                       className={cn("flex items-center gap-1.5 hover:text-foreground", off && "opacity-40")}
                     >
-                      <span className="inline-block h-0.5 w-3 rounded" style={{ background: item.color }} />
+                      <span
+                        className="inline-block h-0.5 w-3 rounded"
+                        style={{
+                          background: item.directional
+                            ? `linear-gradient(90deg, ${CHART_COLORS.success} 50%, ${CHART_COLORS.danger} 50%)`
+                            : item.color,
+                        }}
+                      />
                       <span className="text-foreground">{item.name}</span>
                       {value !== undefined && !off ? (
                         <span className="font-mono tabular-nums text-muted-foreground">

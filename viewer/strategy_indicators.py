@@ -26,16 +26,25 @@ import ast
 import inspect
 import math
 from collections.abc import Callable
-from typing import Any
+from typing import Any, NamedTuple
 
 import pandas as pd
 
 from shared.indicators import core as indicators
 from shared.indicators import presets as indicator_presets
 
-# (label, series, pane, color, line_style) — the shape core._compute_indicator_series returns,
-# with a Series instead of points so the caller owns the timestamp pairing.
-SeriesRow = tuple[str, pd.Series, str, str, int]
+
+class SeriesRow(NamedTuple):
+    """One chart line, as a Series so the caller owns the timestamp pairing."""
+
+    label: str
+    series: pd.Series
+    pane: str
+    color: str
+    line_style: int = 0
+    # 1 (up) / -1 (down) per bar for a line that switches sides, e.g. Supertrend.
+    direction: pd.Series | None = None
+
 
 STRATEGY_KIND = "STRATEGY"
 
@@ -56,6 +65,7 @@ _PRESET_BUILDERS: dict[str, tuple[str, dict[str, int]]] = {
     "supertrend_pine_dema": ("supertrend", {"period": 3, "multiplier": 4}),
     "supertrend_ramjet": ("supertrend", {"period": 3, "multiplier": 4}),
     "supertrend_chart": ("supertrend", {"period": 3, "multiplier": 4}),
+    "supertrend_custom_swings": ("supertrend", {"period": 3, "multiplier": 4}),
 }
 
 # Builders whose first argument is a price series that must be the close.
@@ -92,6 +102,7 @@ class _Resolver:
     def __init__(self, tree: ast.AST, params: dict[str, Any]) -> None:
         self._params = params
         self._assigns: dict[str, list[ast.expr]] = {}
+        self._signature = _signal_function_defaults(tree)
         for node in ast.walk(tree):
             if isinstance(node, ast.Assign):
                 for target in node.targets:
@@ -115,13 +126,22 @@ class _Resolver:
                 value = self.resolve(candidate, depth + 1)
                 if value is not None:
                     return value
-            return None
+            return self._resolve_argument(node.id, depth)
         if isinstance(node, ast.Subscript):
             key = _string_constant(node.slice)
             return _numeric(self._params.get(key)) if key is not None else None
         if isinstance(node, ast.Call):
             return self._resolve_call(node, depth)
         return None
+
+    def _resolve_argument(self, name: str, depth: int) -> float | None:
+        """A ``generate_signals(df, period=12)`` argument: the engine passes the
+        run's parameter of that name, else the signature default applies."""
+        if name not in self._signature:
+            return None
+        if name in self._params:
+            return _numeric(self._params[name])
+        return self.resolve(self._signature[name], depth + 1)
 
     def _resolve_call(self, node: ast.Call, depth: int) -> float | None:
         func = node.func
@@ -148,6 +168,18 @@ class _Resolver:
                 default = next((kw.value for kw in node.keywords if kw.arg == "default"), None)
             return self.resolve(default, depth + 1)
         return None
+
+
+def _signal_function_defaults(tree: ast.AST) -> dict[str, ast.expr | None]:
+    """Argument name -> default expression of the strategy's ``generate_signals``."""
+    for node in ast.walk(tree):
+        if isinstance(node, ast.FunctionDef) and node.name == "generate_signals":
+            positional = [*node.args.posonlyargs, *node.args.args]
+            defaults = node.args.defaults
+            padded = [None] * (len(positional) - len(defaults)) + list(defaults)
+            pairs = [*zip(positional, padded, strict=True), *zip(node.args.kwonlyargs, node.args.kw_defaults, strict=True)]
+            return {argument.arg: default for argument, default in pairs}
+    return {}
 
 
 def _string_constant(node: ast.AST) -> str | None:
@@ -283,6 +315,14 @@ def _no_preset(*_args: Any, **_kwargs: Any) -> Any:
     raise ValueError("indicator spec has no shared preset")
 
 
+def active_supertrend_band(result: Any) -> pd.Series:
+    """Support in an uptrend, the ratcheted resistance otherwise.
+
+    Masked to ready bars so warm-up never draws a fabricated line.
+    """
+    return result.lower_band.where(result.trend == 1, result.upper_band).where(result.ready)
+
+
 def compute_strategy_indicator(df: pd.DataFrame, spec: dict[str, Any]) -> list[SeriesRow]:
     """Chart series for one spec, built by the preset the strategy itself calls."""
     builder = spec["builder"]
@@ -296,28 +336,25 @@ def compute_strategy_indicator(df: pd.DataFrame, spec: dict[str, Any]) -> list[S
     if builder == "donchian":
         upper, lower = indicator_presets.donchian_channel(high, low, period)
         return [
-            (f"Donchian Upper ({period})", upper, "overlay", color, 0),
-            (f"Donchian Lower ({period})", lower, "overlay", color, 0),
+            SeriesRow(f"Donchian Upper ({period})", upper, "overlay", color, 0),
+            SeriesRow(f"Donchian Lower ({period})", lower, "overlay", color, 0),
         ]
     if builder in {"ema", "dema", "rsi"}:
         pane = "panel" if builder == "rsi" else "overlay"
-        return [(label, preset(close, period), pane, color, 0)]
+        return [SeriesRow(label, preset(close, period), pane, color, 0)]
     if builder == "ewm":
         # shared.indicators only has the recursive (adjust=False) EMA. A source
         # written with pandas' default adjust=True differs from it only over the
         # first bars, which is fine for an auto-detected chart line.
-        return [(label, indicators.ema(close, period, seed="first", min_periods=1), "overlay", color, 0)]
+        return [SeriesRow(label, indicators.ema(close, period, seed="first", min_periods=1), "overlay", color, 0)]
     if builder == "sma":
-        return [(label, indicators.sma(close, period), "overlay", color, 0)]
+        return [SeriesRow(label, indicators.sma(close, period), "overlay", color, 0)]
     if builder == "atr_tr":
         true_range = indicators.true_range(high, low, close, first_bar="hl")
-        return [(label, preset(true_range, period), "panel", color, 0)]
+        return [SeriesRow(label, preset(true_range, period), "panel", color, 0)]
     if builder == "atr_hlc":
-        return [(label, preset(high, low, close, period), "panel", color, 0)]
+        return [SeriesRow(label, preset(high, low, close, period), "panel", color, 0)]
     if builder == "supertrend":
         result = preset(high, low, close, period, float(args["multiplier"]))
-        # Active band: support in an uptrend, the ratcheted resistance otherwise,
-        # masked to ready bars so warm-up never draws a fabricated line.
-        line = result.lower_band.where(result.trend == 1, result.upper_band).where(result.ready)
-        return [(label, line, "overlay", color, 0)]
+        return [SeriesRow(label, active_supertrend_band(result), "overlay", color, 0, result.trend)]
     return []

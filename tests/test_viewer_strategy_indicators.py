@@ -216,8 +216,8 @@ def test_every_mapped_preset_computes_a_series_on_sample_ohlcv(preset_name):
     rows = strategy_indicators.compute_strategy_indicator(_ohlcv(), spec)
 
     assert rows, preset_name
-    for _label, series, _pane, _color, _style in rows:
-        assert series.notna().any(), preset_name
+    for row in rows:
+        assert row.series.notna().any(), preset_name
 
 
 def test_an_auto_detected_indicator_that_breaks_is_skipped_not_a_500(monkeypatch):
@@ -237,3 +237,44 @@ def test_an_auto_detected_indicator_that_breaks_is_skipped_not_a_500(monkeypatch
     names = {payload["name"] for payload in core._compute_indicators(df, specs, times)}
 
     assert names == {"ATR(4)", "Donchian Upper (10)", "Donchian Lower (10)"}
+
+
+CUSTOM_SWINGS_LIKE = '''
+from shared.indicators import presets
+
+def generate_signals(df, st_period=12, st_multiplier=3.0):
+    st = presets.supertrend_custom_swings(
+        df["high"], df["low"], df["close"], st_period, st_multiplier
+    )
+'''
+
+
+def test_supertrend_points_carry_the_trend_direction():
+    """The chart colours the line by direction and breaks it at a flip."""
+    df = _ohlcv(200)
+    times = [ts.timestamp() for ts in df["timestamp"]]
+    specs = strategy_indicators.detect_strategy_indicators(SUPERTREND_DEMA_LIKE, {})
+
+    payloads = {p["name"]: p for p in core._compute_indicators(df, specs, times)}
+
+    from shared.indicators import presets
+
+    result = presets.supertrend_pine_dema(df["high"], df["low"], df["close"], 10, 3.0)
+    expected = {
+        time: int(trend)
+        for time, trend, ready in zip(times, result.trend, result.ready, strict=True)
+        if ready
+    }
+    points = payloads["SuperTrend(10, 3)"]["data"]
+    assert {point["time"]: point["direction"] for point in points} == expected
+    assert set(expected.values()) == {1, -1}
+    # Only a line with a direction carries one.
+    assert all("direction" not in point for point in payloads["DEMA(9)"]["data"])
+
+
+def test_custom_swings_supertrend_uses_the_run_parameters():
+    """It fell back to the chart's fixed (7, 3) Supertrend, a line the strategy never computed."""
+    params = {"st_period": 9, "st_multiplier": 2.0}
+
+    assert _labels(CUSTOM_SWINGS_LIKE, params) == ["SuperTrend(9, 2)"]
+    assert _labels(CUSTOM_SWINGS_LIKE, {}) == ["SuperTrend(12, 3)"]

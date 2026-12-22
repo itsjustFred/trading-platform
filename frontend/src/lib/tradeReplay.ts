@@ -168,7 +168,11 @@ export function sanitizeIndicatorPoints(
         value = numeric;
       }
     }
-    pointsByTime.set(time, { time, value });
+    const { direction } = point;
+    pointsByTime.set(
+      time,
+      direction === 1 || direction === -1 ? { time, value, direction } : { time, value },
+    );
   });
   return Array.from(pointsByTime.values()).sort(
     (left, right) => left.time - right.time,

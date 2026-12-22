@@ -2121,10 +2121,14 @@ def _compute_indicators(
         try:
             if kind == strategy_indicators.STRATEGY_KIND:
                 series_payloads = [
-                    (label, _indicator_to_points(df, series, time_set), pane, color, line_style)
-                    for label, series, pane, color, line_style in strategy_indicators.compute_strategy_indicator(
-                        df, ind
+                    (
+                        row.label,
+                        _indicator_to_points(df, row.series, time_set, row.direction),
+                        row.pane,
+                        row.color,
+                        row.line_style,
                     )
+                    for row in strategy_indicators.compute_strategy_indicator(df, ind)
                 ]
             else:
                 series_payloads = _compute_indicator_series(
@@ -2239,22 +2243,26 @@ def _compute_supertrend_series(
     result = indicator_presets.supertrend_chart(
         df["high"], df["low"], df["close"], 7, 3.0
     )
-    # The overlay line is the active band: support in an uptrend, the
-    # ratcheted resistance in a downtrend — masked to ready bars so the
-    # warm-up never draws a fabricated line.
-    line = result.lower_band.where(result.trend == 1, result.upper_band)
-    line = line.where(result.ready)
-    data = _indicator_to_points(df, line, time_set)
+    line = strategy_indicators.active_supertrend_band(result)
+    data = _indicator_to_points(df, line, time_set, result.trend)
     return [("SuperTrend", data, "overlay", "#22c55e", 0)]
 
 
-def _indicator_to_points(df: pd.DataFrame, series: pd.Series, time_set: set[float]) -> list[dict]:
+def _indicator_to_points(
+    df: pd.DataFrame,
+    series: pd.Series,
+    time_set: set[float],
+    direction: pd.Series | None = None,
+) -> list[dict]:
     """Convert a pandas Series to time/value points filtered to the OHLCV window.
 
     The series may carry non-contiguous labels (e.g. a row slice that keeps its
     original index), so values are paired with timestamps positionally: iterate
     the series values in order and index the frame positions with `.iloc`,
     never treating a label as a position.
+
+    ``direction`` (1 up / -1 down per bar) is added to each point so the chart
+    can colour a line that switches sides and break it at the flip.
     """
     points = []
     values = series.reset_index(drop=True)
@@ -2265,7 +2273,10 @@ def _indicator_to_points(df: pd.DataFrame, series: pd.Series, time_set: set[floa
         ts = df.iloc[i]["timestamp"]
         unix_ts = ts.timestamp() if hasattr(ts, "timestamp") else pd.Timestamp(ts).timestamp()
         if unix_ts in time_set:
-            points.append({"time": unix_ts, "value": round(float(val), 6)})
+            point: dict[str, float | int] = {"time": unix_ts, "value": round(float(val), 6)}
+            if direction is not None:
+                point["direction"] = 1 if direction.iloc[i] == 1 else -1
+            points.append(point)
     return points
 
 

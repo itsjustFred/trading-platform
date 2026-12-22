@@ -35,6 +35,15 @@ export function finiteOrNull(value: number | null | undefined): number | null {
   return value == null || !Number.isFinite(value) ? null : value;
 }
 
+/** "3 skipped" when the run refused entries (#801), else null: 0 and unknown stay quiet. */
+export function skippedEntriesLabel(row: MatrixGridRow): string | null {
+  const count = finiteOrNull(row.rejected_signals);
+  return count !== null && count > 0 ? `${count.toLocaleString("en-US")} skipped` : null;
+}
+
+export const SKIPPED_ENTRIES_HINT =
+  "Entries the backtest did not take because their stop equalled the entry price";
+
 /** The measured value of one grid metric for a row, or null when unmeasured. */
 export function gridMetricValue(row: MatrixGridRow, metric: GridMetric): number | null {
   switch (metric) {

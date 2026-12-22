@@ -354,6 +354,8 @@ export interface IndicatorLegendItem {
   color: string;
   pane: "overlay" | "panel";
   autoDetected: boolean;
+  /** The line is coloured by direction, not in one colour. */
+  directional: boolean;
 }
 
 export interface OhlcReadout {

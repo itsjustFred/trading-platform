@@ -5,6 +5,8 @@ import {
   formatGridNumber,
   formatGridPercent,
   gridCellTone,
+  SKIPPED_ENTRIES_HINT,
+  skippedEntriesLabel,
   type MatrixSortDir,
   type MatrixSortKey,
 } from "../../lib/matrixGrid";
@@ -95,7 +97,14 @@ export function MatrixGridTable({
                 <Td>
                   <StatusBadge status={row.status} />
                 </Td>
-                <NumberCell value={row.total_trades} digits={0} />
+                <Td align="right" mono>
+                  {formatGridNumber(row.total_trades, 0)}
+                  {skippedEntriesLabel(row) ? (
+                    <div className="text-[10px] text-warning" title={SKIPPED_ENTRIES_HINT}>
+                      {skippedEntriesLabel(row)}
+                    </div>
+                  ) : null}
+                </Td>
                 <NumberCell value={row.total_pnl} digits={0} tone={TONE_TEXT[gridCellTone(row.total_pnl ?? null, "net_profit_pct")]} />
                 <Td align="right" mono className={TONE_TEXT[gridCellTone(row.net_profit_pct ?? null, "net_profit_pct")]}>
                   {formatGridPercent(row.net_profit_pct, "net_profit_pct", 2)}

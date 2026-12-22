@@ -81,8 +81,8 @@ function BacktestCard({
         </div>
       </div>
 
-      <div className="flex justify-center overflow-hidden rounded border border-border/70 bg-background/50 py-2">
-        <EquitySpark preview={preview} startDate={item.start_date} endDate={item.end_date} width={300} height={84} />
+      <div className="flex h-24 items-center justify-center overflow-hidden rounded border border-border/70 bg-background/50">
+        <EquitySpark preview={preview} startDate={item.start_date} endDate={item.end_date} width="fill" height={96} />
       </div>
 
       <div className="grid grid-cols-3 gap-2">

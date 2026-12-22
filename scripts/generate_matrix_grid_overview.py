@@ -97,6 +97,27 @@ def compute_psr_from_trades(output_path: str, capital: float | None) -> float | 
     return psr if math.isfinite(psr) else None
 
 
+def rejected_signal_count(output_path: str) -> int | None:
+    """Entries the run refused because their stop equalled the entry price (#801).
+
+    The engine writes ``stats.rejected_signals`` only when it refused one, so a
+    readable artifact without it means 0; an unreadable one means unknown.
+    """
+    try:
+        with Path(output_path).open('r', encoding='utf-8') as fh:
+            payload = json.load(fh)
+    except (OSError, json.JSONDecodeError):
+        return None
+    stats = payload.get('stats') if isinstance(payload, dict) else None
+    if not isinstance(stats, dict):
+        return None
+    rejected = stats.get('rejected_signals')
+    if rejected is None:
+        return 0
+    count = rejected.get('count') if isinstance(rejected, dict) else None
+    return count if isinstance(count, int) and not isinstance(count, bool) and count >= 0 else None
+
+
 def load_backtest_id(output_path: str, fallback: str | None = None) -> str:
     if not output_path:
         return fallback or ''
@@ -261,6 +282,7 @@ for item in report.get('strategies', []):
                 and math.isfinite(run['total_trades'])
                 else None
             ),
+            'rejected_signals': rejected_signal_count(run.get('output') or ''),
             'total_pnl': safe_round(as_float(run.get('total_pnl'), None), 2),
             # None, not 0: a failed cell never measured these, and a stored 0
             # would print "+0.00%" beside the cell's other em-dashes (G22).

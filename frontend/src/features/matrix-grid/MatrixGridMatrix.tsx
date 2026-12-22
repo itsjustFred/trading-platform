@@ -9,6 +9,8 @@ import {
   gridMetricValue,
   GRID_METRICS,
   runBacktestHref,
+  SKIPPED_ENTRIES_HINT,
+  skippedEntriesLabel,
   type GridCell,
   type GridMetric,
   type MatrixGridModel,
@@ -18,6 +20,7 @@ import { TONE_TEXT } from "../../ui/tone";
 
 function FilledCell({ row, metric }: Readonly<{ row: MatrixGridRow; metric: GridMetric }>) {
   const value = gridMetricValue(row, metric);
+  const skipped = skippedEntriesLabel(row);
   const body = (
     <>
       <div className={`font-mono text-sm font-semibold tabular-nums ${TONE_TEXT[gridCellTone(value, metric)]}`}>
@@ -29,6 +32,11 @@ function FilledCell({ row, metric }: Readonly<{ row: MatrixGridRow; metric: Grid
       <div className="font-mono text-[10px] text-muted-foreground tabular-nums">
         {formatGridNumber(row.total_trades, 0)} trades · win {formatGridPercent(row.win_rate, "win_rate", 1)}
       </div>
+      {skipped ? (
+        <div className="font-mono text-[10px] text-warning tabular-nums" title={SKIPPED_ENTRIES_HINT}>
+          {skipped}
+        </div>
+      ) : null}
     </>
   );
   if (!row.backtest_id) {

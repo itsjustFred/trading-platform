@@ -1,4 +1,4 @@
-import { memo, useMemo, useState } from "react";
+import { memo, useLayoutEffect, useMemo, useRef, useState, type ComponentProps } from "react";
 
 import { sparklineSeries } from "../lib/sparkline";
 import { formatSignedPercent } from "../lib/statFormat";
@@ -212,3 +212,26 @@ export const Sparkline = memo(function Sparkline({
     </div>
   );
 });
+
+/** Sparkline as wide as its container, following it on resize. */
+export function FluidSparkline(props: Readonly<Omit<ComponentProps<typeof Sparkline>, "width">>) {
+  const containerRef = useRef<HTMLDivElement>(null);
+  const [width, setWidth] = useState(0);
+
+  useLayoutEffect(() => {
+    const container = containerRef.current;
+    if (!container) return;
+    const measure = () => setWidth(Math.floor(container.clientWidth));
+    measure();
+    const observer = new ResizeObserver(measure);
+    observer.observe(container);
+    return () => observer.disconnect();
+  }, []);
+
+  // min-w-0: the svg must never keep a shrinking card at its old width.
+  return (
+    <div ref={containerRef} className="w-full min-w-0" style={{ height: props.height }}>
+      {width > 0 ? <Sparkline {...props} width={width} /> : null}
+    </div>
+  );
+}

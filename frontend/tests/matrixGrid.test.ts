@@ -16,6 +16,7 @@ import {
   parseMatrixGridQuery,
   rankingTone,
   runBacktestHref,
+  skippedEntriesLabel,
   sortMatrixRows,
   topRowsBy,
 } from "../src/lib/matrixGrid.ts";
@@ -234,4 +235,11 @@ test("a degenerate percent switches to exponent notation instead of a digit run"
   assert.equal(formatGridPercent(3.1e21, "cagr"), "+3.10e+23%");
   assert.equal(formatGridPercent(-15000, "cagr"), "-1.50e+6%");
   assert.equal(formatGridPercent(9999.99, "cagr"), "+999999.00%");
+});
+
+test("skipped entries are named only when the run really refused some", () => {
+  assert.equal(skippedEntriesLabel(row({ rejected_signals: 1204 })), "1,204 skipped");
+  assert.equal(skippedEntriesLabel(row({ rejected_signals: 0 })), null);
+  assert.equal(skippedEntriesLabel(row({ rejected_signals: null })), null);
+  assert.equal(skippedEntriesLabel(row()), null);
 });
