@@ -3,6 +3,7 @@
 from __future__ import annotations
 
 import asyncio
+import math
 from datetime import (
     datetime,
     timezone,
@@ -1640,15 +1641,19 @@ def _fallback_live_quote_payload(symbol: str, *, limit: int = 500) -> dict[str, 
                 timestamp = pd.to_datetime(getattr(row, "timestamp", None), utc=True, errors="coerce")
                 if pd.isna(timestamp):
                     continue
+                prices = {
+                    field: _vh._safe_float(getattr(row, field, None), math.nan)
+                    for field in ("open", "high", "low", "close")
+                }
+                if any(math.isnan(price) for price in prices.values()):
+                    # A gap in the stored series is not a quote of 0.0.
+                    continue
                 bars.append(
                     {
                         "symbol": candidate_symbol,
                         "timestamp": pd.Timestamp(timestamp).isoformat(),
                         "time": float(pd.Timestamp(timestamp).timestamp()),
-                        "open": _vh._safe_float(getattr(row, "open", None), 0.0),
-                        "high": _vh._safe_float(getattr(row, "high", None), 0.0),
-                        "low": _vh._safe_float(getattr(row, "low", None), 0.0),
-                        "close": _vh._safe_float(getattr(row, "close", None), 0.0),
+                        **prices,
                         "volume": _vh._safe_float(getattr(row, "volume", None), 0.0),
                     }
                 )

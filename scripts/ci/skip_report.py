@@ -121,6 +121,8 @@ MUST_NOT_SKIP_PATTERNS: tuple[re.Pattern[str], ...] = tuple(
         r"^tests\.test_preflight",
         r"^tests\.test_loss_breaker",
         r"^tests\.test_account_",
+        # Approval gate and the strategy loaders of both engines.
+        r"^tests\.test_approval_gate",
         r"^tests\.test_promotion",
         r"^tests\.test_deployment_policy",
         # The .accounts.env resolution/loading/redaction module every live

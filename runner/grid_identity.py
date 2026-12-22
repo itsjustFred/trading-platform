@@ -55,8 +55,9 @@ GRID_IDENTITY_VERSION = 1
 #:
 #: 2: net-of-fees window accounting, calendar-consistent daily returns on both
 #:    daily-equity paths, ratios undefined on an unreadable clock (#107/#113).
+#: 3: percent-risk sizes are floored to the declared ``lot_step`` (#746).
 #: Unversioned (pre-#113) artifacts carry no value and therefore never match.
-ACCOUNTING_VERSION = 2
+ACCOUNTING_VERSION = 3
 
 #: Where the identity lives inside a persisted ``BacktestResult``.
 GRID_IDENTITY_KEY = "grid_identity"

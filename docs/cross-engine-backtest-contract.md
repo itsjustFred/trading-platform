@@ -706,7 +706,10 @@ Implementation:
   `qty = (equity × risk_per_trade_pct) / |entry − stop|`, capped by the
   max-position notional (`equity × max_position_pct`) and the max-leverage
   notional (`equity × max_leverage`). When the risk target cannot be met
-  inside the caps, the position is filled up to the cap (never beyond) —
+  inside the caps, the position is filled up to the cap (never beyond). The
+  native engine floors the size at the fill (#746), to the `volume_step` of a
+  `rules.broker_volume` rule or else to a declared `lot_step`; see
+  `docs/sizing-semantics.md`.
   vectorbt records the decision in `trade.meta["risk_math"]`
   (`sizing_mode`, `risk_target_usd`, `stop_distance`, `required_notional`,
   `final_notional`, `capped_by_max_position`, `capped_by_max_leverage`).
