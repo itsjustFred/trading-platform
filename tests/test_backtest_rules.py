@@ -2272,7 +2272,7 @@ def test_replay_floors_the_size_from_before_the_fill_time_floor():
     assert summary["lot_step_dropped"] == 0
 
 
-@pytest.mark.parametrize("unfloored", [None, "junk", 0.0, float("nan")])
+@pytest.mark.parametrize("unfloored", [None, "junk", 0.0, float("nan"), True])
 def test_replay_refuses_a_lot_step_stamp_without_the_unfloored_size(unfloored):
     with pytest.raises(ValueError, match="unfloored_quantity"):
         _replay_lot_step_pair(0.0, unfloored=unfloored)

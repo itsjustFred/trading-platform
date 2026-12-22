@@ -496,6 +496,8 @@ def _volume_grid_from_meta(trade: Trade) -> tuple[str, float, float, float] | No
 def _positive_meta_number(trade: Trade, key: str) -> float:
     stamp = (trade.meta or {}).get(key)
     try:
+        if is_bool_value(stamp):
+            raise TypeError("a boolean is not a number")
         value = float(stamp)  # type: ignore[arg-type]
     except (TypeError, ValueError) as exc:
         raise ValueError(
