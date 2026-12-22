@@ -90,12 +90,16 @@ class TestCompareBacktestsArity:
 
 
 def _hourly_curve(symbol_step: float) -> list[list]:
-    """20 days of hourly points in Unix seconds, as `_equity_to_viewer` builds them."""
+    """20 days of hourly points in Unix seconds, as `_equity_to_viewer` builds them.
+
+    Every third day loses, so the curve has a Sortino ratio.
+    """
     start = 1_704_067_200  # 2024-01-01T00:00:00Z, a Monday
     equity = 100_000.0
     curve = []
     for hour in range(20 * 24):
-        equity *= 1 + symbol_step * (1 if hour % 7 < 4 else -1)
+        direction = -1 if hour // 24 % 3 == 2 else 1
+        equity *= 1 + direction * symbol_step * (1 if hour % 7 < 4 else -1)
         curve.append([start + hour * 3600, equity])
     return curve
 
@@ -123,8 +127,7 @@ def test_combined_ratios_use_the_canonical_daily_definition(symbol):
     )
     stats = view["combined_stats"]
     assert stats["sharpe"] == round(expected["sharpe_ratio"], 3)
-    sortino = expected["sortino_ratio"]
-    assert stats["sortino"] == (None if sortino is None else round(sortino, 3))
+    assert stats["sortino"] == round(expected["sortino_ratio"], 3)
     assert stats["max_drawdown"] == round(expected["max_drawdown_pct"], 4)
     assert stats["max_drawdown"] < 0
     assert stats["sharpe"] > 0
