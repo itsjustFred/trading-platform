@@ -2481,10 +2481,8 @@ def test_backtest_grid_cell_artifact_and_sqlite_match_legacy(
     # run timestamp and the provenance block are identical.
     assert legacy_payload["trades"] == job_payload["trades"]
     assert legacy_payload.get("equity_curve") == job_payload.get("equity_curve")
-    # Venue resolution must see the SAME inputs on both artifacts — the
-    # routed artifact's provenance block may carry venue keys, but the
-    # stripped ``execution_context`` plus identical ``meta.data``
-    # fallbacks must resolve identically (annualisation parity).
+    # Venue resolution must see the SAME inputs on both artifacts: both carry
+    # the venue context in ``execution_context``, so both annualise alike.
     from runner.stats import _result_venue_context
     from shared.models import BacktestResult
 
@@ -2493,8 +2491,7 @@ def test_backtest_grid_cell_artifact_and_sqlite_match_legacy(
     ) == _result_venue_context(BacktestResult.load(job_record["output"]))
     # The top-level venue FALLBACKS ``_result_venue_context``/
     # ``book_asset_class`` read (``asset_class``/``source``/``data_dir``)
-    # must also match — the ``execution_context`` strip does not touch
-    # them, so a routed artifact carrying one the legacy artifact lacks
+    # must also match: a routed artifact carrying one the legacy artifact lacks
     # would silently switch the annualisation convention.
     for key in ("asset_class", "source", "data_dir"):
         assert (

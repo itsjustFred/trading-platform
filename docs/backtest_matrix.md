@@ -56,7 +56,8 @@ Every grid and matrix cell reports the full canonical stats
 `run_job`, the legacy direct path or `--subprocess`. The asset class the OHLCV
 manifest declares for the symbol (`runner/stats.py::book_asset_class`) sets the
 calendar: Sharpe and Sortino annualise with 365 days for `crypto` and 252
-otherwise, and the p-value is the one-sided t-test on the daily returns of that
+otherwise (a broker schedule cached for a `crypto` symbol does not change
+that), and the p-value is the one-sided t-test on the daily returns of that
 calendar (not annualised). The symbol's name shape decides only when no
 manifest class exists.
 
@@ -67,8 +68,9 @@ manifest class exists.
 
 The convention is versioned (`runner/stats.py::STATS_CONVENTION_VERSION`) and
 part of the grid identity below. Version 2 changed published Sharpe/Sortino/
-p-value for symbols whose manifest class disagrees with their name shape;
-grid results SQLite rows written before it keep their old numbers.
+p-value in two cases: symbols whose manifest class disagrees with their name
+shape, and US equities from `shared/venue_calendar.py::US_EQUITY_SOURCES`, whose
+returns are now counted on NYSE sessions instead of Monday to Friday. Grid results SQLite rows written before it keep their old numbers.
 
 ## Grid identity: when a cached cell may be reused
 

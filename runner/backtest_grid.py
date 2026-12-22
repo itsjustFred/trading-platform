@@ -372,7 +372,7 @@ def _stamp_cell_identity(
     *,
     data_root: str = "",
     save_sqlite: bool = False,
-) -> bool:
+) -> bool | None:
     """Write a cell's identity into its persisted artifact.
 
     ``extra_meta`` carries routing-provenance markers (e.g.
@@ -381,7 +381,9 @@ def _stamp_cell_identity(
     stamps them here and ``--resume`` can rebuild the row's markers from
     the artifact.
 
-    Returns False when the artifact could not be stamped, which the caller must
+    Returns whether the SQLite row landed, like :func:`_finalize_cell_artifact`
+    (a skipped write counts as persisted); a missing row does not fail the cell.
+    Returns ``None`` when the artifact could not be stamped, which the caller must
     treat as a failed cell: an unstamped artifact is one that the next
     ``--resume`` is obliged to refuse, so shipping it as a finished cell only
     buys a silent recompute later. Nothing here may raise: a save failure in
@@ -410,14 +412,12 @@ def _stamp_cell_identity(
         )
         merge_canonical_stats(backtest_result)
         backtest_store.save(backtest_result, path=path, sqlite=save_sqlite)
-    except (
-        ValidationError,
-        OSError,
-        ValueError,
-        backtest_store.BacktestSqlitePersistError,
-    ) as exc:
-        logger.warning("Could not stamp the grid identity on %s: %s", path, exc)
+    except backtest_store.BacktestSqlitePersistError as exc:
+        logger.warning("Stamped %s, but its SQLite row was not written: %s", path, exc)
         return False
+    except (ValidationError, OSError, ValueError) as exc:
+        logger.warning("Could not stamp the grid identity on %s: %s", path, exc)
+        return None
     return True
 
 
@@ -1143,13 +1143,14 @@ def run_one_backtest(
             # could not express this cell"); the grid summary counts it
             # and a later --resume rebuilds the marker from the artifact.
             identity = _cell_identity(request, resolved_start, resolved_end)
-            if not _stamp_cell_identity(
+            sqlite_persisted = _stamp_cell_identity(
                 path,
                 identity,
                 extra_meta={"subprocess_unpinned": True},
                 data_root=data_dir,
                 save_sqlite=save_sqlite,
-            ):
+            )
+            if sqlite_persisted is None:
                 result["status"] = "failed"
                 result["error"] = (
                     f"grid identity could not be stamped on {path}; the cell is "
@@ -1159,6 +1160,7 @@ def run_one_backtest(
             result.update(read_backtest_stats(path))
             result["grid_identity"] = identity["fingerprint"]
             result["subprocess_unpinned"] = True
+            result["sqlite_persisted"] = sqlite_persisted
             result["status"] = "ok"
         else:
             result["status"] = "failed"

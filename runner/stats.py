@@ -872,7 +872,16 @@ def _resolve_return_convention(
     normalized_symbols = list(dict.fromkeys(normalized_symbols))
 
     calendars: list[venue_calendar.VenueCalendar | None] = []
+    # The declared class decides, also against a broker schedule cached for the
+    # symbol: otherwise the same dataset would annualise at 365 or 252 days
+    # depending on whether someone fetched that schedule (#596).
+    declared_crypto = (
+        str(asset_class or "").strip().lower() in venue_calendar.CRYPTO_ASSET_CLASSES
+    )
     for symbol in normalized_symbols:
+        if declared_crypto:
+            calendars.append(venue_calendar.ContinuousCalendar())
+            continue
         try:
             calendars.append(
                 venue_calendar.resolve_venue_calendar(

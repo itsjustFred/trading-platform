@@ -26,6 +26,7 @@ from runner.stats import STATS_CONVENTION_VERSION, compute_stats_for_result
 from shared import ohlcv_store
 from shared.constants import DATA_DIR
 from shared.models import BacktestResult
+from shared.venue_calendar import load_cached_calendar, save_cached_calendar
 from tests.helpers import deterministic_ohlcv_frame, two_sided_ohlcv_frame
 
 # Inside the store's 1500 hourly bars, so no runner tries to download.
@@ -37,6 +38,18 @@ CANONICAL_KEYS = frozenset(
         "max_drawdown_pct", "psr", "p_value", "equity_return_periods_per_year",
     }
 )
+
+#: A broker schedule that is open Monday to Friday only, like a crypto CFD's can be.
+CTRADER_WEEKDAY_SCHEDULE = {
+    "kind": "broker_schedule",
+    "name": "ctrader-CVSCHED",
+    "source": "ctrader",
+    "symbol": "CVSCHED",
+    "schedule_timezone": "UTC",
+    "fetched_at": "2026-01-01T00:00:00+00:00",
+    "schedule": [{"start_second": 86_400, "end_second": 6 * 86_400}],
+    "holidays": [],
+}
 
 
 @pytest.fixture(autouse=True)
@@ -87,8 +100,7 @@ def _backtest_grid_artifact(symbol: str, output_dir: Path, **overrides) -> tuple
         symbols=[symbol],
         timeframes=["1h"],
         output_dir=output_dir,
-        save_sqlite=False,
-        **{**WINDOW, **overrides},
+        **{"save_sqlite": False, **WINDOW, **overrides},
     )
     row = summary["runs"][0]
     assert row["status"] in {"ok", "skipped_existing"}, row
@@ -192,6 +204,56 @@ def test_subprocess_cell_matches_the_in_process_cell(monkeypatch, tmp_path):
     assert row["sharpe_ratio"] == in_process.stats["sharpe_ratio"]
 
 
+def test_subprocess_cell_reports_a_missing_sqlite_row_without_failing(monkeypatch, tmp_path):
+    """The artifact is stamped and resumable, so the cell is ok, as in-process."""
+    _write_store("CVLOCK")
+    _row, in_process = _backtest_grid_artifact("CVLOCK", tmp_path / "in")
+
+    def fake_cli(cmd, **kwargs):
+        in_process.save(Path(cmd[cmd.index("--output") + 1]))
+        return SimpleNamespace(returncode=0, stdout="")
+
+    def locked(_result):
+        raise RuntimeError("database is locked")
+
+    monkeypatch.setattr(backtest_grid.subprocess, "run", fake_cli)
+    monkeypatch.setattr(backtest_grid.backtest_store, "save_result_to_sqlite", locked)
+    output_dir = tmp_path / "sub"
+    row, _artifact = _backtest_grid_artifact(
+        "CVLOCK", output_dir, use_subprocess=True, save_sqlite=True
+    )
+
+    assert row["status"] == "ok"
+    assert row["sqlite_persisted"] is False
+    row, _artifact = _backtest_grid_artifact("CVLOCK", output_dir, skip_existing=True)
+    assert row["status"] == "skipped_existing"
+
+
+def test_a_cached_broker_schedule_does_not_change_the_crypto_convention(tmp_path):
+    """A cTrader crypto dataset stays at 365 days, whether or not a schedule is cached."""
+    ohlcv_store.write_frame(
+        DATA_DIR,
+        "ctrader",
+        "CVSCHED",
+        "1h",
+        two_sided_ohlcv_frame(deterministic_ohlcv_frame(periods=1500)),
+        asset_class="crypto",
+    )
+    _row, before = _backtest_grid_artifact("CVSCHED", tmp_path / "before")
+    save_cached_calendar(
+        data_dir=DATA_DIR,
+        source="ctrader",
+        symbol="CVSCHED",
+        payload=CTRADER_WEEKDAY_SCHEDULE,
+    )
+    _row, after = _backtest_grid_artifact("CVSCHED", tmp_path / "after")
+
+    assert load_cached_calendar(data_dir=DATA_DIR, source="ctrader", symbol="CVSCHED")
+    assert after.stats["equity_return_periods_per_year"] == 365.0
+    assert after.stats["sharpe_ratio"] == before.stats["sharpe_ratio"]
+    assert after.stats["p_value"] == before.stats["p_value"]
+
+
 def test_identity_carries_stats_convention_version(tmp_path, monkeypatch):
     _write_store("CVIDENT")
     _row, artifact = _backtest_grid_artifact("CVIDENT", tmp_path / "out")
@@ -213,7 +275,7 @@ def test_resume_recomputes_an_artifact_from_an_older_stats_convention(tmp_path):
 
     # The viewer has no request to compare against; it refuses on the version.
     reason = grid_identity.data_staleness_reason(identity)
-    assert reason is not None and "stats convention" in reason
+    assert "stats convention" in (reason or "")
 
     row, _artifact = _backtest_grid_artifact("CVOLD", output_dir, skip_existing=True)
     assert row["status"] == "ok"
