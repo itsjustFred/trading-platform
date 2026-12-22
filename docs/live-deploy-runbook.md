@@ -426,6 +426,11 @@ opt-in is refused the same way. There is no path where the mode is silently igno
   A plain partial sell while the bracket legs rest is refused by Alpaca (`insufficient qty`: the
   legs reserve every share), and the live partial exit re-protects the remainder with an OCO of
   the exact quantity, so a signal-driven partial exit does not leave an oversized stop.
+  That includes protection that is `done_for_day`: a partial or full exit cancels it too, and a
+  partial exit re-places it for the remainder (#632). If its cancel is refused or does not settle
+  within 10 s, the exit is refused with a CRITICAL (`protection orders ... are still working`),
+  nothing is sold and the old stop keeps covering the whole position. A take-profit cancelled in
+  the same pass is not put back; the exit marker stays and a later replay reports it as missing.
 
 **Limits to know when operating it**
 

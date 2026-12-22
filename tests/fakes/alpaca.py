@@ -899,9 +899,12 @@ class FakeAlpacaTradingClient:
         for order in self.book():
             if order.id != order_id:
                 continue
-            if _text(order.status) in _TERMINAL_ORDER_STATUSES:
+            if _text(order.status) in _TERMINAL_ORDER_STATUSES - {"done_for_day"}:
                 # Alpaca answers a cancel of a terminal order with a 422,
                 # not a 404: the order exists, it just cannot be cancelled.
+                # ``done_for_day`` can: "An order may be canceled through the
+                # API up until the point it reaches a state of either filled,
+                # canceled, or expired" (Alpaca docs, "Orders at Alpaca").
                 raise _api_error(42210000, "order is not cancelable", 422)
             if self.cancel_settles:
                 order.status = OrderStatus.CANCELED

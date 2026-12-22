@@ -598,18 +598,19 @@ def _order_class_text(order: Any) -> str:
 #: The rest - ``new``, ``accepted``, ``partially_filled``, ``held``,
 #: ``pending_*`` - still counts as live for protection purposes (a
 #: ``pending_cancel`` order can still fill in a cancel/fill race). This set
-#: drives the ancestor walk, exit markers, the heal and reprotect reconcile,
-#: ``_iter_working_items``, the exit plan's protection filter
-#: (``_add_exit_protection_candidate``), the trailing path's amendable-stop
-#: boundary (``_protective_stop_of``); it is NOT the sweeps' resting-leg
-#: boundary (``_SWEEP_GONE_LEG_STATUSES`` below), which the exit's post-cancel
-#: re-read (``_working_ids_for_symbol``) also uses, and every one of those
-#: readers is pinned against its set in ``tests/test_alpaca_adapter.py``.
+#: drives the ancestor walk, the bounded re-reads of an exit or a cancelled
+#: entry, and the trailing path's amendable-stop boundary
+#: (``_protective_stop_of``); it is NOT the resting boundary
+#: (``_SWEEP_GONE_LEG_STATUSES`` below), which the sweeps, the exit plan
+#: (``_add_exit_protection_candidate``, #632), its post-cancel re-read
+#: (``_working_ids_for_symbol``), ``_iter_working_items`` and the exit markers
+#: use. The readers are pinned against their set in
+#: ``tests/test_alpaca_adapter.py``.
 _TERMINAL_ORDER_STATUSES = frozenset(
     {"filled", "canceled", "expired", "rejected", "done_for_day", "replaced"}
 )
 
-#: Statuses the flatten verify and orphan sweep may treat as gone. This is a
+#: Statuses the flatten verify, orphan sweep and exits may treat as gone. This is a
 #: separate denylist, not a reuse of ``_TERMINAL_ORDER_STATUSES``:
 #: ``done_for_day`` resumes with the next session, so a leg in that state can
 #: still fill and must keep resting here (#606 review). Anything else -
@@ -2900,7 +2901,9 @@ class AlpacaLiveAdapter(BaseLiveAdapter):
             statuses = [
                 _order_status(item) for item in [order, *_order_legs(order)]
             ]
-            if any(status not in _TERMINAL_ORDER_STATUSES for status in statuses):
+            # A ``done_for_day`` order can still fill next session, so it holds
+            # the watermark like a working one (#632).
+            if any(status not in _SWEEP_GONE_LEG_STATUSES for status in statuses):
                 working_times = [
                     value
                     for value in submitted_candidates
@@ -3851,7 +3854,10 @@ class AlpacaLiveAdapter(BaseLiveAdapter):
             item_side = _order_side(parent)
         if item_side != side:
             return
-        if _order_status(order) in _TERMINAL_ORDER_STATUSES:
+        # ``done_for_day`` stays in: the order resumes with the next session, so
+        # an exit that left it alone would leave it larger than the remainder
+        # (#632, maintainer decision 2026-12-22).
+        if _order_status(order) in _SWEEP_GONE_LEG_STATUSES:
             return
         order_type = _order_type(order)
         if "market" in order_type:
@@ -3893,7 +3899,7 @@ class AlpacaLiveAdapter(BaseLiveAdapter):
     async def _exit_protection_candidates(
         self, client: Any, symbol: str, side: str
     ) -> list[dict[str, Any]]:
-        """Every working order reserving ``symbol``'s quantity on ``side``.
+        """Every resting order protecting ``symbol``'s position on ``side``.
 
         The ``status=open`` listing sees top-level orders (a filled bracket's
         take-profit leg, a working OCO parent); the ``status=all`` listing of
@@ -4102,13 +4108,24 @@ class AlpacaLiveAdapter(BaseLiveAdapter):
 
         The ``status=open`` page sees top-level orders and OCO legs; the
         ``status=all`` page of filled parents sees a held bracket stop leg
-        that no open listing returns (#174). Callers that reconcile the
-        position against the book share this one listing pair so the two
-        views cannot come from different moments (#367 review).
+        that no open listing returns (#174). Any order that is, or has a leg,
+        ``done_for_day`` - a lone stop, or the ``oco`` an earlier exit placed -
+        is taken from that page too: whether the open listing shows it is not
+        documented (#632). An order listed twice is harmless to every caller.
+        Callers that reconcile the position against the book share this one
+        listing pair so the two views cannot come from different moments
+        (#367 review).
         """
         orders = await self._list_open_orders(client, nested=True)
+        history = await self._held_leg_history(client, symbols)
+        orders.extend(self._parents_with_resting_legs(history))
         orders.extend(
-            await self._list_filled_parents_with_held_legs(client, symbols)
+            order
+            for order in history
+            if any(
+                _order_status(item) == "done_for_day"
+                for item in (order, *_order_legs(order))
+            )
         )
         return orders
 
@@ -4118,16 +4135,17 @@ class AlpacaLiveAdapter(BaseLiveAdapter):
     ) -> Iterator[tuple[Any, Any]]:
         """``(parent, item)`` for every working order and leg on ``symbol``.
 
-        Terminal orders and items naming another symbol are excluded; a leg
-        with no symbol of its own counts under its parent's. The parent is
-        yielded alongside so callers can weigh its class and client order id.
+        Orders that are gone and items naming another symbol are excluded; a
+        ``done_for_day`` one can still fill and stays (#632). A leg with no
+        symbol of its own counts under its parent's. The parent is yielded
+        alongside so callers can weigh its class and client order id.
         """
         for order in orders:
             for item in (order, *_order_legs(order)):
                 item_symbol = _order_symbol(item) or _order_symbol(order)
                 if item_symbol != symbol:
                     continue
-                if _order_status(item) in _TERMINAL_ORDER_STATUSES:
+                if _order_status(item) in _SWEEP_GONE_LEG_STATUSES:
                     continue
                 yield order, item
 
@@ -4142,12 +4160,11 @@ class AlpacaLiveAdapter(BaseLiveAdapter):
         a settled ``canceled``/``filled``/``expired``/``rejected``/``replaced``
         sibling drops out, but a ``done_for_day`` item stays working, because it
         resumes with the next session. The result is intersected with the ids
-        the exit plan cancelled, so an *unplanned* ``done_for_day`` leg can
-        never hold the exit open; a *planned* leg whose refused cancel left it
-        ``done_for_day`` must, or the exit sells part of the position and
-        leaves a full-size leg to resume over the remainder (#606 review). The
-        orphan sweeps do not run after a routine strategy exit, so nothing
-        else would catch that leg.
+        the exit plan cancelled. A planned leg whose cancel was refused or never
+        settled and that still reads ``done_for_day`` must hold the exit, or it
+        sells part of the position and leaves a full-size leg to resume over the
+        remainder (#606 review). The orphan sweeps do not run after a routine
+        strategy exit, so nothing else would catch that leg.
 
         The listing itself is account-wide (``_list_open_orders`` carries no
         symbol); the caller's intersection with the plan is what keeps another
@@ -4361,11 +4378,10 @@ class AlpacaLiveAdapter(BaseLiveAdapter):
         # order (rejected/canceled on arrival): that is a failed placement,
         # not protection - verify the submitted order is actually working.
         status = _order_status(order)
-        if status in {"rejected", "canceled", "expired", "done_for_day", "replaced"}:
-            if status != "done_for_day":
-                # A done-for-day order rests until the next session: it is not
-                # refused, and nothing may be sold or placed beside it.
-                self._note_stop_failure(failures, plan, qty)
+        # ``done_for_day`` counts as placed (#763): the order rests until the
+        # next session, and nothing may be sold or placed beside it.
+        if status in {"rejected", "canceled", "expired", "replaced"}:
+            self._note_stop_failure(failures, plan, qty)
             if plan.get("stop_price") is not None:
                 critical(
                     "Alpaca exit re-protection for %s was %s on submission; "
@@ -6216,7 +6232,9 @@ class AlpacaLiveAdapter(BaseLiveAdapter):
         ``True``/``False`` from the broker's order status; ``None`` when the
         outcome cannot be determined (no persisted order id or a failed
         lookup). ``None`` never counts as finished: protection is only topped
-        up on a proven-terminal exit, never against one that may still work.
+        up on a proven-terminal exit, never against one that may still work. A
+        ``done_for_day`` exit still works: it sells its open shares next
+        session, and a stop topped up over them would then be too large (#632).
         """
         order_id = str(row.get("broker_order_id") or "").strip()
         if not order_id:
@@ -6240,7 +6258,7 @@ class AlpacaLiveAdapter(BaseLiveAdapter):
                 },
             )
             return None
-        return _order_status(order) in _TERMINAL_ORDER_STATUSES
+        return _order_status(order) in _SWEEP_GONE_LEG_STATUSES
 
     async def _top_up_exit_protection(
         self,
@@ -10115,10 +10133,11 @@ class AlpacaLiveAdapter(BaseLiveAdapter):
                 },
             )
         lost = parts.get("lost", [])
-        if lost and any(
+        resumes = any(
             self._working_stop_protection_kind(item, symbol, position[0]) is not None
             for _parent, item in parts.get("done_for_day", [])
-        ):
+        )
+        if lost and resumes:
             # #763: such a stop resumes with the next session and still
             # reserves the shares, but no open listing has to show it. A
             # second stop beside it would cover the position twice.
@@ -10134,7 +10153,9 @@ class AlpacaLiveAdapter(BaseLiveAdapter):
         if expiring:
             await self._replace_expiring_stop(client, symbol, position, expiring)
         canceled = parts.get("canceled", [])
-        if canceled:
+        # The position is not bare while such a stop rests: the canceled one is
+        # what an exit replaced with it (#632).
+        if canceled and not resumes:
             await self._alert_unproven_canceled_stop(
                 client, symbol, position, canceled
             )
@@ -12034,17 +12055,23 @@ class AlpacaLiveAdapter(BaseLiveAdapter):
         is not swallowed either way: a missing stop would be reported as "no stop" for
         a position that does have one.
         """
+        return self._parents_with_resting_legs(
+            await self._held_leg_history(client, symbols)
+        )
+
+    async def _held_leg_history(
+        self, client: Any, symbols: set[str] | None
+    ) -> list[Any]:
+        """The ``status=all`` page behind ``_list_filled_parents_with_held_legs``."""
         get_orders = getattr(client, "get_orders", None)
         if not callable(get_orders):
             return []
         if symbols is not None and not symbols:
             return []
         after = await self._held_leg_scan_after(symbols)
-        result = await self._list_orders_status_all(
+        return await self._list_orders_status_all(
             client, symbols=symbols, after=after
         )
-
-        return self._parents_with_resting_legs(result)
 
     async def _held_leg_scan_after(self, symbols: set[str] | None) -> datetime | None:
         """Lower ``submitted_at`` bound for the held-leg ``status=all`` scan.
