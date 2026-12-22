@@ -1775,6 +1775,20 @@ def test_a_partial_exit_rounds_down_to_the_step(monkeypatch) -> None:
     assert signal.metadata["explicit_qty"] == pytest.approx(0.16)
 
 
+def test_a_boolean_exit_step_is_refused_before_anything_is_sent(
+    monkeypatch, caplog
+) -> None:
+    """``float(True)`` is 1.0: such a step would floor every exit to whole units."""
+    deployment = _deployment(allow_short=False)
+    _patch_ledger(monkeypatch, deployment, 2.5)
+    adapter = _SteppedAdapter([{"symbol": "AAPL", "qty": 2.5}], step=True)
+
+    _run_submit(adapter, deployment, _exit_trade_signal())
+
+    assert adapter.submitted == []
+    assert "exit quantity step for AAPL must be a number, got True" in caplog.text
+
+
 def test_a_full_exit_rounds_down_to_the_step(monkeypatch) -> None:
     deployment = _deployment(allow_short=False)
     _patch_ledger(monkeypatch, deployment, 0.567)
