@@ -2242,7 +2242,10 @@ monitored; stops already resting at the broker stay there.
 - The first refusal is a `WARNING` only, because a broker outage can cause it and clear by itself.
 - `ERROR` with `alert=account_auth_outage`, once per outage and daemon process: the account is refused again at
   least 60 s after the first refusal. The quick retry after our own token refresh does not count.
-- `INFO` `The broker accepts the account again` ends an outage that had paged.
+- `INFO` `The broker accepts the account again` ends an outage that had paged. It comes with
+  the first balance poll after 15 minutes without a refusal, not with the reconnect: the
+  broker can accept a connect and refuse the next request. A refusal within these 15
+  minutes belongs to the same outage and does not page again.
 
 If the alert comes, check the account's authorization at the broker and what the account
 holds.

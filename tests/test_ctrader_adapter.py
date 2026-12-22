@@ -1162,11 +1162,15 @@ def test_concurrent_rotations_keep_invalidation_skip_until_last_finishes(
 
     async def _run() -> None:
         task_a = asyncio.create_task(
-            adapter._rotate_token_pair_and_reauthenticate()
+            adapter._rotate_token_pair_and_reauthenticate(
+                failed_access_token="old_access"
+            )
         )
         await _wait_for_auth_reqs(1)
         task_b = asyncio.create_task(
-            adapter._rotate_token_pair_and_reauthenticate()
+            adapter._rotate_token_pair_and_reauthenticate(
+                failed_access_token="old_access"
+            )
         )
         await _wait_for_auth_reqs(2)
         assert adapter._own_token_rotation_in_flight == 2

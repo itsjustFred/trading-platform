@@ -93,7 +93,12 @@ from live_runner.control_state import (
     list_stopped_enforced_deployment_ids,
     mark_live_deployment_stopped_enforced,
 )
-from live_runner.ctrader_adapter import CTraderAuthTerminalError, CTraderLiveAdapter
+from live_runner.ctrader_adapter import (
+    CTraderApiError,
+    CTraderAuthTerminalError,
+    CTraderLiveAdapter,
+    _is_terminal_auth_error,
+)
 from live_runner.daemon_supervisor import (
     ShutdownBudgetError,
     WorkerJoinTimeout,
@@ -363,6 +368,10 @@ def initialize_runtime() -> None:
 def _is_terminal_ctrader_runtime_error(exc: BaseException | str) -> bool:
     if isinstance(exc, CTraderAuthTerminalError):
         return True
+    if isinstance(exc, CTraderApiError) and _is_terminal_auth_error(
+        exc.error_code, str(exc)
+    ):
+        return True
     message = str(exc).strip().lower()
     if not message:
         return False
@@ -571,9 +580,8 @@ def _refresh_ctrader_blocked_state_for_accounts(
     return changed_account_ids
 
 
-def _clear_ctrader_blocked_state(account_id: str) -> bool:
-    """Forget the account's auth block; return whether its outage had paged."""
-    return current_runtime().clear_ctrader_block(account_id)
+def _clear_ctrader_blocked_state(account_id: str) -> None:
+    current_runtime().clear_ctrader_block(account_id)
 
 
 def _forget_unneeded_ctrader_outages(needed_account_ids: set[str]) -> None:
@@ -588,12 +596,6 @@ def _forget_unneeded_ctrader_outages(needed_account_ids: set[str]) -> None:
         current_runtime().ctrader_auth_failure_counts.keys() - needed_account_ids
     ):
         _clear_ctrader_blocked_state(account_id)
-
-
-def _note_spent_ctrader_refresh(account_id: str, adapter: BaseLiveAdapter) -> None:
-    """Carry a refresh that did not answer the refusal over to the next adapter."""
-    if isinstance(adapter, CTraderLiveAdapter) and not adapter.refresh_on_account_refusal:
-        current_runtime().ctrader_refresh_spent_accounts.add(account_id)
 
 
 def _block_ctrader_account(account_id: str, exc: BaseException | str) -> None:
@@ -4722,7 +4724,6 @@ async def _handle_terminal_balance_error(
     adapter: BaseLiveAdapter,
     exc: BaseException,
 ) -> None:
-    _note_spent_ctrader_refresh(account_id, adapter)
     _block_ctrader_account(account_id, exc)
     adapters.pop(account_id, None)
     forget_unusable_quote_gap(account_id)
@@ -4743,6 +4744,11 @@ async def _poll_adapter_balance(
 ) -> None:
     try:
         balance, equity = await adapter.get_balance()
+        if current_runtime().note_ctrader_session_ok(account_id):
+            logger.info(
+                _ACCOUNT_AUTH_OUTAGE_OVER_LOG,
+                extra={"data": {"account_id": account_id}},
+            )
         record = LiveBalanceRecord(
             account_id=account_id,
             timestamp=snapshot_time,
@@ -7254,17 +7260,12 @@ async def _ensure_adapter_for_active_account(
             return
         active_adapters[account_id] = adapter
 
-    if (
-        isinstance(adapter, CTraderLiveAdapter)
-        and account_id in current_runtime().ctrader_refresh_spent_accounts
-    ):
-        # A new adapter does not know that a refresh already failed to answer
-        # this refusal. Every further one rotates the healthy accounts' pair.
-        adapter.refresh_on_account_refusal = False
+    refresh_budget = current_runtime().token_refresh_budget(account_id)
+    if isinstance(adapter, CTraderLiveAdapter):
+        adapter.token_refresh_budget = refresh_budget
     try:
         await adapter.connect()
     except Exception as exc:  # except-kind: money-decision
-        _note_spent_ctrader_refresh(account_id, adapter)
         if _is_terminal_ctrader_runtime_error(exc):
             _block_ctrader_account(account_id, exc)
             active_adapters.pop(account_id, None)
@@ -7297,11 +7298,7 @@ async def _ensure_adapter_for_active_account(
         )
         return
 
-    if _clear_ctrader_blocked_state(account_id):
-        logger.info(
-            _ACCOUNT_AUTH_OUTAGE_OVER_LOG,
-            extra={"data": {"account_id": account_id}},
-        )
+    refresh_budget.restart_quiet_period()
     logger.info(
         "Adapter started for active deployment account",
         extra={"data": {"account_id": account_id, "adapter": type(adapter).__name__}},

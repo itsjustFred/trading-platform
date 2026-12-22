@@ -9,9 +9,11 @@ attempt.
 from __future__ import annotations
 
 import asyncio
+import contextlib
 import logging
 import os
 import types
+from datetime import UTC, datetime, timedelta
 from pathlib import Path
 
 import pytest
@@ -20,15 +22,17 @@ pytest.importorskip("ctrader_open_api")
 from ctrader_open_api.messages import OpenApiMessages_pb2 as messages
 
 import live_runner.daemon as daemon
-from live_runner import ctrader_adapter
+from live_runner import ctrader_adapter, token_refresh_budget
 from live_runner import runtime as runtime_module
 from live_runner.ctrader_adapter import (
     CTraderApiError,
     CTraderAuthTerminalError,
     CTraderLiveAdapter,
 )
+from live_runner.ledger.store import save_live_signal
 from live_runner.runtime import current_runtime
-from shared.models import LiveAccountConfig
+from shared.models import LiveAccountConfig, LiveSignal
+from tests.conftest import seed_live_deployments
 
 ACCOUNT = "acc-ctrader"
 
@@ -36,9 +40,9 @@ ACCOUNT = "acc-ctrader"
 @pytest.fixture
 def clock(monkeypatch):
     now = types.SimpleNamespace(value=1_000.0)
-    monkeypatch.setattr(
-        runtime_module, "time", types.SimpleNamespace(monotonic=lambda: now.value)
-    )
+    fake_time = types.SimpleNamespace(monotonic=lambda: now.value)
+    monkeypatch.setattr(runtime_module, "time", fake_time)
+    monkeypatch.setattr(token_refresh_budget, "time", fake_time)
     return now
 
 
@@ -115,21 +119,22 @@ def test_repeated_refusals_double_the_wait_up_to_the_cap(clock, broker):
     assert broker.attempts == 7
 
 
-def test_a_successful_connect_resets_the_backoff(clock, broker):
+@pytest.mark.parametrize(("held_seconds", "next_wait"), [(899.0, 480.0), (900.0, 60.0)])
+def test_only_a_session_that_held_resets_the_backoff(clock, broker, held_seconds, next_wait):
+    """The broker can accept a connect and refuse the account a moment later."""
     for _ in range(3):
         _ensure({})
         clock.value = current_runtime().ctrader_auth_retry_at[ACCOUNT]
         asyncio.run(daemon._release_due_ctrader_blocks({}))
     broker.refuse = False
     _ensure({})
+    clock.value += held_seconds
+    current_runtime().note_ctrader_session_ok(ACCOUNT)
 
     broker.refuse = True
     _ensure({})
 
-    assert (
-        current_runtime().ctrader_auth_retry_at[ACCOUNT] - clock.value
-        == runtime_module.CTRADER_AUTH_RETRY_BASE_SECONDS
-    )
+    assert current_runtime().ctrader_auth_retry_at[ACCOUNT] - clock.value == next_wait
 
 
 def test_a_second_report_of_the_same_refusal_neither_extends_nor_escalates(clock):
@@ -185,9 +190,18 @@ def test_an_account_refused_again_after_the_backoff_pages_once_per_outage(
         _refused_again(clock)
     assert _errors(caplog) == [daemon._ACCOUNT_AUTH_OUTAGE_LOG]
 
+    # A connect that does not hold is still the same outage.
     broker.refuse = False
     _refused_again(clock)
-    assert caplog.messages.count(daemon._ACCOUNT_AUTH_OUTAGE_OVER_LOG) == 1
+    broker.refuse = True
+    _ensure({})
+    assert _errors(caplog) == [daemon._ACCOUNT_AUTH_OUTAGE_LOG]
+
+    broker.refuse = False
+    _refused_again(clock)
+    clock.value += token_refresh_budget.AUTH_SETTLE_SECONDS
+    assert current_runtime().note_ctrader_session_ok(ACCOUNT) is True
+    assert current_runtime().note_ctrader_session_ok(ACCOUNT) is False
 
     broker.refuse = True
     _ensure({})
@@ -340,6 +354,7 @@ def shared_token(tmp_path, clock, monkeypatch):
         refuse_at=messages.ProtoOAAccountAuthReq,
         refusal=("INVALID_REQUEST", "Trading account is not authorized"),
         only_first_token=False,
+        real_reconcile=False,
         healthy=_Listening(types.SimpleNamespace(refuse=False, attempts=0)),
     )
 
@@ -378,6 +393,17 @@ def shared_token(tmp_path, clock, monkeypatch):
             return response
         if isinstance(request, messages.ProtoOAReconcileReq):
             return messages.ProtoOAReconcileRes(**account)
+        if isinstance(request, messages.ProtoOAOrderListReq):
+            return messages.ProtoOAOrderListRes(**account)
+        if isinstance(request, messages.ProtoOADealListReq):
+            return messages.ProtoOADealListRes(**account)
+        if isinstance(request, messages.ProtoOATraderReq):
+            response = messages.ProtoOATraderRes(**account)
+            response.trader.ctidTraderAccountId = 11111111
+            response.trader.balance = 10_000
+            response.trader.depositAssetId = 1
+            response.trader.moneyDigits = 2
+            return response
         raise AssertionError(f"unexpected request {type(request).__name__}")
 
     def _create(account, *, accounts_env_values, **_kwargs):
@@ -389,6 +415,7 @@ def shared_token(tmp_path, clock, monkeypatch):
             access_token=accounts_env_values["CTRADER_ACCESS_TOKEN"],
             refresh_token=accounts_env_values["CTRADER_REFRESH_TOKEN"],
             account_id="11111111",
+            account_config_id=account.id,
             accounts_env_path=env_path,
             demo=True,
         )
@@ -413,7 +440,8 @@ def shared_token(tmp_path, clock, monkeypatch):
         monkeypatch.setattr(adapter, "_send_request", _send)
         monkeypatch.setattr(adapter, "connect", _connect)
         monkeypatch.setattr(adapter, "listen_executions", _listen)
-        monkeypatch.setattr(adapter, "reconcile_executions", _reconcile)
+        if not state.real_reconcile:
+            monkeypatch.setattr(adapter, "reconcile_executions", _reconcile)
         return adapter
 
     monkeypatch.setenv("CTRADER_CONNECT_BACKOFF_S", "0")
@@ -435,7 +463,7 @@ CONNECT_REQUESTS = [
 def _block_after_a_refresh() -> None:
     """The account is blocked and its refusal has already survived a refresh."""
     current_runtime().block_ctrader_account(ACCOUNT, "Trading account is not authorized")
-    current_runtime().ctrader_refresh_spent_accounts.add(ACCOUNT)
+    current_runtime().token_refresh_budget(ACCOUNT).spend()
 
 
 @pytest.mark.parametrize("refuse_at", CONNECT_REQUESTS)
@@ -540,7 +568,8 @@ def test_an_outage_is_forgotten_once_no_deployment_needs_the_account(
 def test_a_retry_still_refreshes_an_invalid_token(
     isolated_db_sandbox, clock, shared_token, monkeypatch
 ):
-    _block_after_a_refresh()
+    """The block came without a refresh, so the outage still has one to spend."""
+    current_runtime().block_ctrader_account(ACCOUNT, "Trading account is not authorized")
     shared_token.refusal = ("CH_ACCESS_TOKEN_INVALID", "Invalid access token")
     shared_token.only_first_token = True
 
@@ -555,7 +584,141 @@ def test_a_retry_still_refreshes_an_invalid_token(
 
     assert shared_token.refreshes == 1
     assert current_runtime().ctrader_auth_blocked_accounts == set()
-    assert current_runtime().ctrader_auth_failure_counts == {}
+
+
+@pytest.mark.parametrize("settled", [False, True], ids=["first_refusal", "settled_block"])
+@pytest.mark.parametrize(
+    "refusal",
+    [
+        ("CH_ACCESS_TOKEN_INVALID", "Invalid access token"),
+        ("CH_ACCESS_TOKEN_INVALID", "invalid token"),
+        ("NOT_AUTHORIZED", "not authorized"),
+    ],
+)
+def test_a_token_error_that_survives_a_refresh_blocks_and_does_not_refresh_again(
+    isolated_db_sandbox, clock, shared_token, monkeypatch, refusal, settled
+):
+    """The broker's wording must not decide how often the shared pair rotates."""
+    if settled:
+        current_runtime().block_ctrader_account(ACCOUNT, "Trading account is not authorized")
+    shared_token.refusal = refusal
+
+    _run_loop(
+        monkeypatch,
+        clock,
+        shared_token.env_path,
+        account_ids=[ACCOUNT, HEALTHY],
+        ticks=60,
+        tick_seconds=10,
+    )
+
+    assert shared_token.refreshes == 1
+    assert shared_token.healthy.disconnects <= 1
+    assert ACCOUNT in current_runtime().ctrader_auth_blocked_accounts
+    assert len(shared_token.attempts) <= 4
+
+
+def test_a_refusal_that_the_reconciliation_swallows_does_not_reopen_the_refresh(
+    isolated_db_sandbox, clock, shared_token, monkeypatch
+):
+    """``connect`` succeeds although the broker refused the order list.
+
+    That used to count as "the broker accepts the account again".
+    """
+    seed_live_deployments(None, ["dep"], account_id=ACCOUNT)
+    save_live_signal(
+        LiveSignal(
+            id="00000000-0000-4000-8000-000000000769",
+            deployment_id="dep",
+            symbol="EURUSD",
+            action="buy",
+            theoretical_price=1.1,
+            timestamp=datetime.now(UTC) - timedelta(minutes=20),
+            metadata={},
+        )
+    )
+    shared_token.real_reconcile = True
+    shared_token.refuse_at = messages.ProtoOAOrderListReq
+
+    _run_loop(
+        monkeypatch,
+        clock,
+        shared_token.env_path,
+        account_ids=[ACCOUNT, HEALTHY],
+        ticks=60,
+        tick_seconds=10,
+    )
+
+    assert shared_token.refreshes == 1
+    assert shared_token.healthy.disconnects <= 1
+
+
+def test_a_refusal_in_the_balance_poll_waits_longer_each_time(
+    isolated_db_sandbox, clock, shared_token, monkeypatch
+):
+    """Every reconnect succeeds and the poll after it is refused again."""
+    shared_token.refuse_at = messages.ProtoOATraderReq
+    waits = []
+
+    async def _poll(_number, adapters):
+        adapter = adapters.get(ACCOUNT)
+        if adapter is None or not daemon._adapter_is_ready(adapter):
+            return
+        with contextlib.suppress(CTraderAuthTerminalError):
+            await daemon._poll_adapter_balance(
+                adapters, ACCOUNT, adapter, datetime.now(UTC)
+            )
+        waits.append(current_runtime().ctrader_auth_retry_at[ACCOUNT] - clock.value)
+
+    _run_loop(
+        monkeypatch,
+        clock,
+        shared_token.env_path,
+        account_ids=[ACCOUNT, HEALTHY],
+        ticks=60,
+        tick_seconds=10,
+        on_tick=_poll,
+    )
+
+    # The first refresh releases the first block for a try with the new pair.
+    assert waits == [60.0, 120.0, 240.0, 480.0]
+    assert shared_token.refreshes == 1
+    assert shared_token.healthy.disconnects <= 1
+
+
+def test_a_successful_balance_poll_ends_the_outage_of_a_session_that_held(
+    isolated_db_sandbox, clock, shared_token, monkeypatch, caplog
+):
+    """The wiring: the poll is the periodic proof that the broker answers."""
+    _block_after_a_refresh()
+    current_runtime().release_ctrader_block(ACCOUNT)
+    current_runtime().ctrader_auth_outage_paged.add(ACCOUNT)
+    caplog.set_level(logging.INFO, logger=daemon.logger.name)
+    shared_token.refuse_at = ()
+    failures = {}
+    over_at = []
+
+    async def _poll(_number, adapters):
+        await daemon._poll_adapter_balance(
+            adapters, ACCOUNT, adapters[ACCOUNT], datetime.now(UTC)
+        )
+        failures[clock.value - 1_000.0] = dict(current_runtime().ctrader_auth_failure_counts)
+        if daemon._ACCOUNT_AUTH_OUTAGE_OVER_LOG in caplog.messages:
+            over_at.append(clock.value - 1_000.0)
+
+    _run_loop(
+        monkeypatch,
+        clock,
+        shared_token.env_path,
+        account_ids=[ACCOUNT],
+        ticks=4,
+        tick_seconds=300,
+        on_tick=_poll,
+    )
+
+    assert over_at == [900.0]
+    assert failures == {0.0: {ACCOUNT: 1}, 300.0: {ACCOUNT: 1}, 600.0: {ACCOUNT: 1}, 900.0: {}}
+    assert current_runtime().token_refresh_budget(ACCOUNT).available()
 
 
 def test_a_released_account_listens_on_its_new_adapter(
@@ -656,40 +819,36 @@ def test_a_listener_that_already_failed_is_left_for_the_cleanup_to_log():
     asyncio.run(_main())
 
 
-def test_a_reconnected_account_may_refresh_on_its_next_refusal(
-    isolated_db_sandbox, clock, shared_token
+@pytest.mark.parametrize(("held_seconds", "refreshes"), [(899.0, 0), (900.0, 1)])
+def test_a_reconnected_account_may_refresh_again_once_its_session_held(
+    isolated_db_sandbox, clock, shared_token, held_seconds, refreshes
 ):
-    """The successful connect ends the episode that withheld the refresh."""
+    """A successful connect alone does not end the outage that spent the refresh."""
     _block_after_a_refresh()
     clock.value += runtime_module.CTRADER_AUTH_RETRY_BASE_SECONDS
-    shared_token.only_first_token = True
-    env_text = shared_token.env_path.read_text(encoding="utf-8")
-    shared_token.env_path.write_text(
-        env_text.replace("access-0", "access-9").replace("refresh-0", "refresh-9"),
-        encoding="utf-8",
-    )
     adapters: dict = {}
 
     async def _connect_then_refuse():
         await daemon._release_due_ctrader_blocks({})
+        shared_token.refuse_at = ()
         await daemon._ensure_adapter_for_active_account(
             ACCOUNT,
             {ACCOUNT: LiveAccountConfig(id=ACCOUNT, broker="ctrader", name=ACCOUNT)},
             adapters,
             accounts_env_values={
-                "CTRADER_ACCESS_TOKEN": "access-9",
-                "CTRADER_REFRESH_TOKEN": "refresh-9",
+                "CTRADER_ACCESS_TOKEN": "access-0",
+                "CTRADER_REFRESH_TOKEN": "refresh-0",
             },
         )
-        assert shared_token.refreshes == 0
-        assert ACCOUNT not in current_runtime().ctrader_refresh_spent_accounts
-        shared_token.only_first_token = False
-        with pytest.raises(CTraderApiError):
+        clock.value += held_seconds
+        current_runtime().note_ctrader_session_ok(ACCOUNT)
+        shared_token.refuse_at = messages.ProtoOAAccountAuthReq
+        with pytest.raises((CTraderApiError, CTraderAuthTerminalError)):
             await adapters[ACCOUNT]._send_account_auth_with_recovery()
 
     asyncio.run(_connect_then_refuse())
 
-    assert shared_token.refreshes == 1
+    assert shared_token.refreshes == refreshes
 
 
 @pytest.mark.parametrize("refuse_at", CONNECT_REQUESTS)
@@ -742,12 +901,13 @@ def test_a_refusal_after_the_symbols_loaded_refreshes_once_too(
         asyncio.run(adapter.connect())
 
     assert shared_token.refreshes == 1
-    assert adapter.refresh_on_account_refusal is False
+    assert not adapter.token_refresh_budget.available()
 
 
-def test_a_refresh_that_answers_the_refusal_leaves_the_next_one_available(
-    isolated_db_sandbox, shared_token
+def test_a_refresh_that_answers_the_refusal_is_spent_until_the_session_held(
+    isolated_db_sandbox, clock, shared_token
 ):
+    """The next token expiry of a healthy session must find a refresh again."""
     shared_token.refuse_at = messages.ProtoOAReconcileReq
     shared_token.only_first_token = True
     adapter = shared_token.create(
@@ -757,6 +917,7 @@ def test_a_refresh_that_answers_the_refusal_leaves_the_next_one_available(
             "CTRADER_REFRESH_TOKEN": "refresh-0",
         },
     )
+    budget = adapter.token_refresh_budget = current_runtime().token_refresh_budget(ACCOUNT)
 
     async def _request():
         adapter._loop = asyncio.get_running_loop()
@@ -768,12 +929,16 @@ def test_a_refresh_that_answers_the_refusal_leaves_the_next_one_available(
     asyncio.run(_request())
 
     assert shared_token.refreshes == 1
-    assert adapter.refresh_on_account_refusal is True
+    assert not budget.available()
+    clock.value += token_refresh_budget.AUTH_SETTLE_SECONDS
+    current_runtime().note_ctrader_session_ok(ACCOUNT)
+    assert budget.available()
 
 
-def test_a_refusal_in_the_balance_poll_remembers_that_a_refresh_was_spent(
+def test_a_spent_refresh_still_adopts_the_pair_a_sibling_wrote(
     isolated_db_sandbox, clock, shared_token
 ):
+    """Taking over a persisted pair rotates nothing, so it costs nothing."""
     adapter = shared_token.create(
         LiveAccountConfig(id=ACCOUNT, broker="ctrader", name=ACCOUNT),
         accounts_env_values={
@@ -781,17 +946,97 @@ def test_a_refusal_in_the_balance_poll_remembers_that_a_refresh_was_spent(
             "CTRADER_REFRESH_TOKEN": "refresh-0",
         },
     )
-    adapter.refresh_on_account_refusal = False
-
-    asyncio.run(
-        daemon._handle_terminal_balance_error(
-            {ACCOUNT: adapter},
-            ACCOUNT,
-            adapter,
-            CTraderAuthTerminalError(
-                "Trading account is not authorized", error_code="INVALID_REQUEST"
-            ),
-        )
+    adapter.token_refresh_budget.spend()
+    text = shared_token.env_path.read_text(encoding="utf-8")
+    shared_token.env_path.write_text(
+        text.replace("access-0", "access-9").replace("refresh-0", "refresh-9"),
+        encoding="utf-8",
     )
 
-    assert current_runtime().ctrader_refresh_spent_accounts == {ACCOUNT}
+    async def _refresh():
+        adapter._loop = asyncio.get_running_loop()
+        adapter._load_openapi_types()
+        return await adapter._refresh_access_token(failed_access_token="access-0")
+
+    assert asyncio.run(_refresh()) is True
+    assert adapter.access_token == "access-9"
+    assert shared_token.refreshes == 0
+
+
+def test_a_withheld_refresh_counts_as_a_refusal(clock, isolated_db_sandbox, shared_token):
+    """Otherwise a session whose requests are refused could settle all the same."""
+    adapter = shared_token.create(
+        LiveAccountConfig(id=ACCOUNT, broker="ctrader", name=ACCOUNT),
+        accounts_env_values={
+            "CTRADER_ACCESS_TOKEN": "access-0",
+            "CTRADER_REFRESH_TOKEN": "refresh-0",
+        },
+    )
+    budget = adapter.token_refresh_budget
+    budget.spend()
+    clock.value += token_refresh_budget.AUTH_SETTLE_SECONDS - 1
+
+    async def _refresh():
+        adapter._loop = asyncio.get_running_loop()
+        adapter._load_openapi_types()
+        return await adapter._refresh_access_token(failed_access_token="access-0")
+
+    assert asyncio.run(_refresh()) is False
+    clock.value += 1
+    assert not budget.is_settled()
+
+
+def test_an_account_that_stays_refused_may_refresh_again_after_a_day(clock):
+    """Its token can expire meanwhile, and nothing else would replace it."""
+    budget = token_refresh_budget.TokenRefreshBudget()
+    budget.spend()
+
+    clock.value += token_refresh_budget.REFRESH_REOPEN_SECONDS - 1
+    assert not budget.available()
+    clock.value += 1
+    assert budget.available()
+
+
+def test_two_accounts_have_their_own_refresh(clock):
+    current_runtime().token_refresh_budget(ACCOUNT).spend()
+
+    assert not current_runtime().token_refresh_budget(ACCOUNT).available()
+    assert current_runtime().token_refresh_budget(HEALTHY).available()
+
+
+def test_a_refused_account_auth_uses_the_pair_another_request_just_got(
+    clock, isolated_db_sandbox, shared_token, monkeypatch
+):
+    """The refresh of the other request already answers this refusal."""
+    shared_token.only_first_token = True
+    adapter = shared_token.create(
+        LiveAccountConfig(id=ACCOUNT, broker="ctrader", name=ACCOUNT),
+        accounts_env_values={
+            "CTRADER_ACCESS_TOKEN": "access-0",
+            "CTRADER_REFRESH_TOKEN": "refresh-0",
+        },
+    )
+    answer = adapter._send_request
+
+    async def _send(request, **kwargs):
+        if (
+            isinstance(request, messages.ProtoOAAccountAuthReq)
+            and request.accessToken == "access-0"
+        ):
+            await adapter._refresh_access_token(failed_access_token="access-0")
+            raise CTraderApiError(
+                error_code="CH_ACCESS_TOKEN_INVALID", description="Invalid access token"
+            )
+        return await answer(request, **kwargs)
+
+    monkeypatch.setattr(adapter, "_send_request", _send)
+
+    async def _auth():
+        adapter._loop = asyncio.get_running_loop()
+        adapter._load_openapi_types()
+        await adapter._send_account_auth_with_recovery()
+
+    asyncio.run(_auth())
+
+    assert shared_token.refreshes == 1
+    assert adapter._session_access_token == "access-1"
