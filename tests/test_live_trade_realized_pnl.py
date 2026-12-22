@@ -271,3 +271,21 @@ def test_unreadable_quantity_marks_the_symbol_unknown_like_the_stats(monkeypatch
     assert trades["e3"]["realized_pnl"] is None
     assert trades["e3"]["realized_pnl_missing_reason"] == "price"
     assert trades["e3"]["realized_outcome"] is None
+
+
+@pytest.mark.parametrize(
+    ("cover_price", "expected", "outcome"),
+    [(100.0, 10.0, "win"), (120.0, -10.0, "loss"), (110.0, 0.0, "breakeven")],
+)
+def test_closing_a_short_realizes_the_inverted_price_move(
+    monkeypatch, cover_price, expected, outcome
+):
+    rows = [
+        _row("e1", "AAPL", "sell", 110.0, 1.0, 0),
+        _row("e2", "AAPL", "buy", cover_price, 1.0, 5),
+    ]
+
+    trades = _by_execution(_payload(monkeypatch, rows))
+
+    assert trades["e2"]["realized_pnl"] == pytest.approx(expected)
+    assert trades["e2"]["realized_outcome"] == outcome
