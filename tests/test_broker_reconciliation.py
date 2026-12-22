@@ -1190,6 +1190,43 @@ def test_a_hung_order_state_lookup_ends_with_the_phase(tmp_path, monkeypatch) ->
     ]
 
 
+def test_no_order_state_lookup_starts_while_one_still_hangs(tmp_path, monkeypatch) -> None:
+    """A read given up on its own timeout keeps running, so no second one is started.
+
+    Almost the whole phase is left here: only the unfinished read stops the loop.
+    """
+    import live_runner.broker_reconciliation as recon
+
+    monkeypatch.setattr(recon, "ORDER_STATE_LOOKUP_PHASE_TIMEOUT_SECONDS", 3600.0)
+    monkeypatch.setattr(recon, "BROKER_READ_TIMEOUT_SECONDS", 0.01)
+
+    calls: list[str] = []
+
+    class HungLookupAdapter(FakeAdapter):
+        async def get_order_state(self, order_id: str, *, client_order_id: str = ""):
+            calls.append(order_id)
+            await asyncio.Event().wait()
+
+    manager = BrokerReconciliationManager(report_path=tmp_path / "report.json")
+
+    kept = asyncio.run(
+        manager._resolve_terminal_missing_orders(
+            ACCOUNT_ID,
+            HungLookupAdapter(),
+            _missing_order_findings(recon, 3),
+            {},
+            set(),
+        )
+    )
+
+    assert calls == ["ord-0"]
+    assert [finding.detail for finding in kept] == [
+        {"broker_order_id": "ord-0", "broker_order_state": "unknown"},
+        {"broker_order_id": "ord-1"},
+        {"broker_order_id": "ord-2"},
+    ]
+
+
 def test_halt_is_written_and_audited_only_on_transition(
     isolated_db, tmp_path
 ) -> None:
