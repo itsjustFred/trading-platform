@@ -255,6 +255,10 @@ def compute_stats(
                     rf=risk_free_rate,
                     periods=annualization_periods,
                 )
+                if float(returns_series.std()) <= _CONSTANT_RETURNS_STD:
+                    # quantstats divides by the rounding residue and returns ~1e14.
+                    sharpe_ratio = None
+                    undefined_metrics.add("sharpe_ratio")
                 sortino_ratio = _safe_qs(
                     qs.stats.sortino,
                     returns_series,
@@ -1352,8 +1356,8 @@ def _sharpe_manual(
     mean_excess = sum(excess) / len(excess)
     variance = sum((value - mean_excess) ** 2 for value in excess) / (len(excess) - 1)
     std = math.sqrt(variance) if variance > 0 else 0
-    if std == 0:
-        return 0.0
+    if std <= _CONSTANT_RETURNS_STD:
+        return math.nan  # no dispersion: undefined, as on the quantstats path
     return (mean_excess / std) * math.sqrt(periods_per_year)
 
 
@@ -1385,7 +1389,7 @@ def _sortino_manual(
     downside_variance = sum(min(value, 0.0) ** 2 for value in excess) / len(excess)
     downside_std = math.sqrt(downside_variance) if downside_variance > 0 else 0
     if downside_std == 0:
-        return 0.0
+        return math.nan  # no losing day: undefined, as on the quantstats path
     return (mean_excess / downside_std) * math.sqrt(periods_per_year)
 
 
