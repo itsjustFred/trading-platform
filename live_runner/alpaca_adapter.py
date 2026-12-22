@@ -10737,14 +10737,16 @@ class AlpacaLiveAdapter(BaseLiveAdapter):
         """Whether ``order`` may be resized although no quote is usable (#764).
 
         Maintainer decision 2026-12-22: crypto has no quote feed here, and the
-        quote check is about price. A resize re-places the same stop price, so
-        it may go ahead when a stop-limit's limit price can be kept as well.
+        quote check is about price. A resize re-places the same prices, so it
+        may go ahead - but only for a ``stop_limit`` with a readable limit
+        price. Alpaca takes no plain ``stop`` for crypto, so any other
+        replacement would be refused after the old stop is already gone.
         """
         if not self._heal_quote_gap_is_structural(symbol):
             return False
         return (
-            _order_type(order) != "stop_limit"
-            or _positive_finite(_order_attr(order, "limit_price", None)) is not None
+            _order_type(order) == "stop_limit"
+            and _positive_finite(_order_attr(order, "limit_price", None)) is not None
         )
 
     async def _heal_price_decision(
@@ -11687,14 +11689,14 @@ class AlpacaLiveAdapter(BaseLiveAdapter):
                 # The resize has no aged cancel to fall back on: the oversized
                 # stop stays in force and untrailed, and the trailing loop
                 # asks again on its next bar. A crypto resize needs no quote
-                # (#764) unless the stop's limit price cannot be read; then it
-                # never runs, so an operator has to resize by hand.
+                # (#764) for a stop-limit with a readable limit price; any
+                # other stop never gets one, so an operator has to resize it.
                 if warn_structural:
                     self._heal_replace_quote_warned.add(warned_key)
                     logger.warning(
                         "Alpaca protective-stop resize of %s on %s deferred "
-                        "(%s); without a quote only a stop whose limit price "
-                        "can be read is resized, and this one's cannot - the "
+                        "(%s); without a quote only a stop-limit with a "
+                        "readable limit price is resized, and this is none - the "
                         "oversized stop stays in force and untrailed until it "
                         "is resized by hand (or Alpaca's ~90-day aged cancel "
                         "lets the lost-stop heal re-place it over the held "

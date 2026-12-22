@@ -421,12 +421,15 @@ opt-in is refused the same way. There is no path where the mode is silently igno
   quantity changes while the stop price and limit price stay the same. All other checks apply, and
   a fractional crypto position is resized too. Between the cancel and the new order the position
   has no stop. If the new stop is refused, or its outcome is unknown, the adapter alerts
-  (`place_failed`, plus a CRITICAL when no stop could be put back) and the next maintenance pass
-  re-places it at the recorded prices. If the market is already past the stop, Alpaca refuses it
-  on every pass: nothing is sold automatically, because the market close of a passed stop (#770)
-  only covers stops released by an exit. Close or protect such a position by hand. A stop-limit
-  whose limit price cannot be read is not resized (one WARNING per stop,
-  `Alpaca protective-stop resize of <order> on <symbol> deferred`): resize it by hand.
+  (`place_failed`, plus a CRITICAL when no stop could be put back). The next maintenance pass
+  checks the book first: it places the stop at the recorded prices only if none rests by then.
+  How Alpaca treats a crypto stop-limit the market has already passed has not been checked: it may
+  refuse it or trigger it at once. The resize cannot tell without a quote, and nothing is closed at
+  market automatically, because the market close of a passed stop (#770) only covers stops
+  released by an exit. After such an alert, check the position and protect or close it by hand.
+  A plain `stop`, or a stop-limit whose limit price cannot be read, is not resized without a quote
+  (one WARNING per stop, `Alpaca protective-stop resize of <order> on <symbol> deferred`): resize
+  it by hand.
   **Until #241 nothing triggers this resize for crypto:** the platform opens no Alpaca crypto
   positions, the trailing loop is offered only plain `stop` orders while Alpaca takes only
   `stop_limit` for crypto, and orders say `BTC/USD` where positions say `BTCUSD`, which this path

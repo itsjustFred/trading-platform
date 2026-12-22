@@ -394,25 +394,43 @@ class _CryptoClient(_FakeTradingClient):
     refuse: Exception | None = None
     lose_response = False
 
+    def __init__(self, **kwargs) -> None:
+        super().__init__(**kwargs)
+        #: Every order sent, refused ones included.
+        self.sent: list[str] = []
+
     def submit_order(self, order_data):
+        self.sent.append(type(order_data).__name__)
         if type(order_data).__name__ == "StopOrderRequest":
             raise RuntimeError("422: invalid order type for crypto order")
         if self.refuse is not None:
             raise self.refuse
         order = super().submit_order(order_data)
+        # The shared double books it as a plain limit order without its ids.
+        booked = self.orders[-1]
+        booked.order_type = "stop_limit"
+        booked.stop_price = float(order_data.stop_price)
+        booked.limit_price = float(order_data.limit_price)
+        booked.client_order_id = order_data.client_order_id
         if self.lose_response:
             raise TimeoutError("read timed out")
         return order
 
 
-def _crypto_stop(monkeypatch, *, limit_price: float | None = 89_000.0, **ledger):
+def _crypto_stop(
+    monkeypatch,
+    *,
+    order_type: str = "stop_limit",
+    limit_price: float | None = 89_000.0,
+    **ledger,
+):
     """A stop-limit over 1.35 BTC while 0.5 are held, and no quote feed."""
     entry_id = str(uuid4())
     order = _FakeOrder(
         "crypto-stop-1",
         _CRYPTO,
         "sell",
-        order_type="stop_limit",
+        order_type=order_type,
         qty=1.35,
         stop_price=90_000.0,
         limit_price=limit_price,
@@ -496,11 +514,17 @@ def test_an_aged_crypto_replacement_still_needs_a_quote(monkeypatch) -> None:
     assert client.cancelled == []
 
 
-def test_a_crypto_stop_with_an_unreadable_limit_is_left_and_warned_once(
-    monkeypatch, caplog
+@pytest.mark.parametrize(
+    "order_type", ["stop_limit", "stop"], ids=["unreadable_limit", "plain_stop"]
+)
+def test_a_crypto_stop_that_cannot_be_reproduced_is_left_and_warned_once(
+    monkeypatch, caplog, order_type
 ) -> None:
-    """The same limit price cannot be promised, so the old stop stays."""
-    client, adapter, _audits, stop = _crypto_stop(monkeypatch, limit_price=None)
+    """Alpaca takes only ``stop_limit`` for crypto: without a limit price the
+    replacement would be refused after the old stop is gone."""
+    client, adapter, _audits, stop = _crypto_stop(
+        monkeypatch, order_type=order_type, limit_price=None
+    )
     # An earlier aged-replace warning for the same order must not swallow it.
     adapter._heal_replace_quote_warned.add("crypto-stop-1")
 
@@ -542,14 +566,22 @@ def test_a_crypto_replacement_with_an_unknown_outcome_gets_no_second_stop(
     monkeypatch,
 ) -> None:
     client, adapter, audits, stop = _crypto_stop(monkeypatch)
+    old = client.orders[0]
     client.lose_response = True
 
     assert _resize(adapter, stop) is False
-    client.lose_response = False
-    _maintain(adapter)
-
     assert "place_failed" in _alert_reasons(audits)
-    assert len(client.submitted) == 1
+
+    # The maintenance pass sees the old stop as lost and the accepted one resting.
+    client.lose_response = False
+    client.parents.append(old)
+    _maintain(adapter)
+    assert client.sent == ["StopLimitOrderRequest"]
+
+    # Without the accepted order the same pass does place one, so it was looking.
+    client.orders.clear()
+    _maintain(adapter)
+    assert client.sent == ["StopLimitOrderRequest"] * 2
 
 
 def test_an_unknown_replace_purpose_is_refused(monkeypatch) -> None:
