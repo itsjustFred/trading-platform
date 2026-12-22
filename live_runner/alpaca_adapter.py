@@ -10155,6 +10155,25 @@ class AlpacaLiveAdapter(BaseLiveAdapter):
                 symbol,
                 extra={"data": {"account_id": self.account_id, "symbol": symbol}},
             )
+        elif lost and parts.get("done_for_day"):
+            # Too small, or of an unreadable quantity: it does not protect the
+            # position, but it resumes too, and a full-size stop beside it would
+            # sell more than is held. Same answer as for a working stop that is
+            # not ours (``_verify_heal_context``): alert, place nothing.
+            await self._expired_stop_heal_alert(
+                symbol,
+                "stop_already_working",
+                {
+                    "leg_order_ids": [
+                        str(_control_order_id(_order_attr(item, "id")) or "?")
+                        for _parent, item in lost
+                    ],
+                    "done_for_day_order_ids": [
+                        str(_control_order_id(_order_attr(item, "id")) or "?")
+                        for _parent, item in parts["done_for_day"]
+                    ],
+                },
+            )
         elif lost:
             await self._heal_lost_stop(client, symbol, position, lost)
         expiring = parts.get("expiring", [])

@@ -229,11 +229,20 @@ def test_a_replacement_done_for_day_on_arrival_counts_as_placed(
 
 def test_an_exit_that_is_done_for_day_gets_no_stop_over_its_open_shares(world) -> None:
     """It resumes and sells them: topping up now leaves the stop too large then."""
+    # A broker that would take the extra stop, so only the adapter can prevent it.
+    world.broker.allow_shorting = True
     _bracket(world)
     signal = world.exit_signal(EXIT)
     asyncio.run(world.adapter.submit_order(signal, qty=EXIT))
     order = next(o for o in world.broker.submissions if _text(o.order_type) == "market")
+    # 40 of the 100 are sold; the other 60 follow next session.
     order.status = OrderStatus.DONE_FOR_DAY
+    order.filled_qty = 40.0
+    world.broker.positions[SYMBOL].qty = QTY - 40.0
+    # As after a maintenance replace: otherwise the broker refuses the top-up for its
+    # reused client order id, and the test would pass whatever the adapter decides.
+    resting = next(o for o in world.broker.submissions if o.legs)
+    resting.client_order_id = f"{world.entry_id}-reprotect-{resting.id}"
     row = {
         "signal_id": str(signal.id),
         "symbol": SYMBOL,
@@ -250,3 +259,70 @@ def test_an_exit_that_is_done_for_day_gets_no_stop_over_its_open_shares(world) -
 
     assert asyncio.run(world.adapter._recover_exit_reprotection(row)) == "pending"
     assert _resting_stops(world) == [REST]
+    # Once it is over, the shares it did not sell do get their stop.
+    order.status = OrderStatus.EXPIRED
+    assert asyncio.run(world.adapter._recover_exit_reprotection(row)) == "resolved"
+    assert sorted(_resting_stops(world)) == [60.0, REST]
+
+
+def _lost_stop(world: _World) -> None:
+    """The position's only recorded stop expired without firing."""
+    lost = _rest(world, OrderType.STOP, OrderClass.SIMPLE, stop_price=STOP)
+    lost.status = OrderStatus.EXPIRED
+
+
+def _stop_beside_it(world: _World, *, qty: float | str) -> None:
+    """A second stop, out for the day, that nothing ties to our entry."""
+    order = _rest(world, OrderType.STOP, OrderClass.SIMPLE, stop_price=STOP - 5.0)
+    order.client_order_id = str(uuid4())
+    order.qty = qty  # type: ignore[assignment]
+
+
+@pytest.mark.parametrize(
+    ("beside", "placed", "reasons"),
+    [
+        (None, 1, set()),
+        (QTY, 0, set()),
+        # Recognised by nothing: too small, or a quantity nobody can read. It still
+        # resumes, so a full-size stop beside it would sell more than is held.
+        (10.0, 0, {"stop_already_working"}),
+        ("n/a", 0, {"stop_already_working"}),
+    ],
+    ids=["none", "covering", "too_small", "unreadable"],
+)
+def test_a_lost_stop_beside_a_done_for_day_one(
+    world, caplog, beside, placed, reasons
+) -> None:
+    """Healed only while no other stop rests, as with a working stop."""
+    # A broker that would take a second stop, so only the adapter can prevent it.
+    world.broker.allow_shorting = True
+    _lost_stop(world)
+    if beside is not None:
+        _stop_beside_it(world, qty=beside)
+
+    with caplog.at_level(logging.INFO):
+        world.tick()
+
+    assert len(world.broker.submissions) == placed
+    alerts = {
+        str(record.data.get("reason"))
+        for record in caplog.records
+        if (getattr(record, "data", None) or {}).get("alert") == "expired_entry_stop_heal"
+    }
+    assert alerts == reasons
+
+
+@pytest.mark.parametrize("rests", [True, False])
+def test_a_canceled_stop_is_only_reported_when_no_done_for_day_stop_rests(
+    world, caplog, rests
+) -> None:
+    canceled = _rest(world, OrderType.STOP, OrderClass.SIMPLE, stop_price=STOP)
+    canceled.status = OrderStatus.CANCELED
+    if rests:
+        _lone_stop(world)
+
+    with caplog.at_level(logging.INFO):
+        world.tick()
+
+    assert ("canceled_stop_unproven" in caplog.text) is not rests
+    assert world.broker.submissions == []

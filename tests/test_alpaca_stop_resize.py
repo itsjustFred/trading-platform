@@ -881,10 +881,11 @@ def test_a_done_for_day_replacement_gets_no_second_stop(monkeypatch, leg_status)
     assert len(client.submitted) == 2
 
 
-def test_a_done_for_day_stop_that_covers_too_little_does_not_block_the_heal(
+def test_a_done_for_day_stop_that_covers_too_little_alerts_instead_of_healing(
     monkeypatch,
 ) -> None:
-    client, adapter, _audits, _entry_id, stop = _oversized_bracket(monkeypatch)
+    """Both would trigger next session and sell 110 of the 100 shares held."""
+    client, adapter, audits, _entry_id, stop = _oversized_bracket(monkeypatch)
     client.orders = [
         _FakeOrder(
             "small-stop",
@@ -902,7 +903,8 @@ def test_a_done_for_day_stop_that_covers_too_little_does_not_block_the_heal(
 
     _maintain(adapter)
 
-    assert len(client.submitted) == 1
+    assert client.submitted == []
+    assert "stop_already_working" in _alert_reasons(audits)
 
 
 def test_the_resize_outlasts_a_cancel_that_settles_slowly(monkeypatch) -> None:

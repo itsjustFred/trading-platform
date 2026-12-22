@@ -391,7 +391,9 @@ opt-in is refused the same way. There is no path where the mode is silently igno
   Until that pass the position has no stop. A failed placement - refused by the broker, answered with a terminal
   order, or a replacement that cannot be built - puts a stop back at the recorded level.
   `done_for_day` on arrival counts as placed: the order resumes with the next session, and the
-  maintenance pass places no second stop beside it. Until then the trail finds no stop to amend.
+  maintenance pass places no second stop beside it. If a stop is lost while another one that is
+  `done_for_day` covers too little (or its quantity cannot be read), the pass places nothing either
+  and alerts with reason `stop_already_working`: fix the protection by hand. Until then the trail finds no stop to amend.
   A successful
   resize is logged at INFO (`Resized an oversized live protective stop to the quantity held`) and
   audited (`alpaca_expired_entry_stop_heal`, outcome `oco_resized_to_position` or
