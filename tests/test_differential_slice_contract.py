@@ -549,6 +549,21 @@ def _prestore_trading_days(cache_dir: Path) -> dict[datetime, str]:
     return urls
 
 
+def test_raw_cache_paths_keep_the_instrument_of_other_urls(tmp_path):
+    """Tick files of two symbols for the same hour must not share a stored file."""
+    hour = datetime(2026, 2, 20, 13, tzinfo=timezone.utc)
+    paths = {
+        dukascopy_native._raw_cache_path(
+            tmp_path,
+            f"https://datafeed.dukascopy.com/datafeed/{symbol}/2026/01/20/13h_ticks.bi5",
+            hour,
+        )
+        for symbol in ("EURUSD", "GBPUSD")
+    }
+    assert len(paths) == 2
+    assert all(path.is_relative_to(tmp_path) for path in paths)
+
+
 def test_a_stored_raw_day_is_read_before_any_network_request(tmp_path, monkeypatch):
     cache = tmp_path / "raw"
     urls = _prestore_trading_days(cache)

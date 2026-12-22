@@ -23,8 +23,9 @@ names another path. It is cached, not committed: CI restores it from
 runs: a valid stored day is read before any network request and a successful,
 non-empty, parseable day is written atomically, so a retry only fetches what
 is still missing. Failed or empty responses are never stored. CI restores and
-saves this directory under a key that depends only on symbol, side and
-window, including partial progress after a failed fetch.
+saves this directory under one key per run and restores the newest one by a
+prefix that depends only on symbol, side and window, so partial progress after
+a failed fetch is kept too.
 
 Deterministic and verifiable: the window is fixed, the resample rules are the
 platform's own (``data_tools/resample.py``), and the written file is validated

@@ -663,7 +663,7 @@ def _raw_cache_path(raw_cache_dir: Path, url: str, dt: datetime) -> Path:
 
     Daily candles use the same tree as :mod:`data_tools.dukascopy.fetch`
     (``<root>/<SYM>/<SIDE>/<YYYY>/<MM>/<DD>.bi5``, month 1-based). Other URLs
-    fall back to their date stamp and file name.
+    fall back to their date stamp and URL path, which keeps the instrument.
     """
     root = Path(raw_cache_dir)
     parts = [
@@ -691,7 +691,7 @@ def _raw_cache_path(raw_cache_dir: Path, url: str, dt: datetime) -> Path:
                 / f"{month_0 + 1:02d}"
                 / f"{day:02d}.bi5"
             )
-    return root / dt.strftime("%Y-%m-%d") / filename
+    return root / dt.strftime("%Y-%m-%d") / Path(*(parts or [filename]))
 
 
 def _valid_bi5_payload(data: bytes, record_size: int) -> bool:
