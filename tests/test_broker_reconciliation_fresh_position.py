@@ -255,6 +255,59 @@ def test_other_findings_page_at_once_and_the_held_one_joins_later(
     ]
 
 
+@pytest.mark.parametrize(("opened_after", "read_seconds"), [(0.5, 0.0), (2.0, 3.0)])
+def test_a_second_position_that_ripens_during_the_follow_up_pages(
+    harness, caplog, monkeypatch, opened_after, read_seconds
+) -> None:
+    """The follow-up for a booked position must not swallow its neighbour's page."""
+    harness.adapter.positions = [
+        harness.position(101, age=3.0),
+        harness.position(102, age=3.0 - opened_after),
+    ]
+    harness.scheduled_pass()
+    _book(101)
+    read = harness.adapter.get_positions
+
+    async def slow_read() -> list[dict]:
+        await harness.clock.sleep(read_seconds)
+        return await read()
+
+    monkeypatch.setattr(harness.adapter, "get_positions", slow_read)
+
+    harness.run_recheck()
+    if harness.manager.next_recheck_delay() is not None:
+        harness.run_recheck()
+
+    (page,) = _pages(caplog)
+    assert _paged_positions(page) == [("position_without_ledger_lot", 102)]
+    assert harness.clock.elapsed <= 65.0
+
+
+def test_follow_up_that_reads_the_position_without_its_id_pages(harness, caplog) -> None:
+    """An anonymous row is no proof that the held position was booked or closed."""
+    harness.adapter.positions = [harness.position(age=1.0)]
+    harness.scheduled_pass()
+    harness.adapter.positions = [harness.position(None, age=1.0)]
+
+    harness.run_recheck()
+
+    assert len(_pages(caplog)) == 1
+
+
+def test_follow_up_does_not_repeat_the_page_of_an_older_position(harness, caplog) -> None:
+    harness.adapter.positions = [
+        harness.position(101, age=3600.0),
+        harness.position(102, age=1.0),
+    ]
+    harness.scheduled_pass()
+    assert len(_pages(caplog)) == 1
+    _book(102)
+
+    harness.run_recheck()
+
+    assert len(_pages(caplog)) == 1
+
+
 def test_follow_up_waits_for_the_page_window(harness, caplog) -> None:
     """A page just went out for another finding and the held position matures
     inside the per-account page window: the follow-up moves to the window edge

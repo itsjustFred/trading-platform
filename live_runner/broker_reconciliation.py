@@ -3033,8 +3033,11 @@ class BrokerReconciliationManager:
             if not verified:
                 findings = [*matured.values(), *findings]
             pageable = self._hold_fresh_positions(account_id, findings, verified)
+            # Not only the ``matured`` ones: a position held beside them can come
+            # due during the read, and a row without an id cannot be matched.
+            # An older set that already paged is not a change and stays quiet.
             if verified and not any(
-                _unclaimed_position_id(finding) in matured for finding in pageable
+                finding.kind == "position_without_ledger_lot" for finding in pageable
             ):
                 logger.info(
                     "Broker reconciliation follow-up found no page to send",

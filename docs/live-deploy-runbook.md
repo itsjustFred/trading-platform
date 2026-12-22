@@ -1140,9 +1140,17 @@ out, because of the page bound below). The grace counts from the broker's open
 time, so later passes and daemon restarts do not restart it. A missing or
 unusable open time, one further in the future than
 `live_runner/broker_reconciliation.py::FRESH_POSITION_CLOCK_SKEW_SECONDS`, or a
-row without a position id pages at once. Every other finding in the same pass
-pages at once, and the served report lists the held finding from the first pass
-until the next regular pass replaces it.
+row without a position id is not held. Neither is any other finding of the same
+pass: they page right away, subject only to the page bound below. The served
+report lists the held finding from the first pass until the next regular pass
+replaces it.
+
+Two limits. A follow-up page opens the account's page window like any other, so a
+different finding first seen inside that window owes its page to the next regular
+pass; with the default interval of 300 s that needs several follow-ups in a row.
+And if no active or paused deployment is left on the account when the follow-up is
+due, the held position is dropped without a page, because the account is no longer
+reconciled.
 
 Only this page waits. The follow-up runs the per-position check alone and never
 moves `consecutive_mismatches`, the entry halt or its release. The net-per-symbol
