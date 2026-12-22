@@ -464,6 +464,10 @@ class TradeEngine:
         # it onto ``order.applied_volume_grid`` so the fill-time quantity —
         # not a later sizing call — decides the stamped grid.
         self._last_volume_grid: BrokerVolumeGrid | None = None
+        # #746: that call's size before the strategy ``lot_step`` floor, after
+        # the caps. ``None`` when no ``lot_step`` bound. Travels the same way,
+        # as ``order.unfloored_quantity``.
+        self._last_unfloored_size: float | None = None
         # #431: the ``loss_breaker`` rule keeps the same equity-series state
         # machine live runs (``shared.loss_breaker``), observed once per bar
         # at the close on the reporting (mark-to-market) equity. ``None``
@@ -1415,6 +1419,7 @@ class TradeEngine:
         volume_rule = None if creation_estimate else self._broker_volume
         pct_rule = None if creation_estimate else self._broker_volume_pct_grid
         self._last_volume_grid = None
+        self._last_unfloored_size = None
 
         if risk_amount > 0 and stop_loss_price is not None:
             # #170: the tick pair and the broker grid only apply to the
@@ -1574,15 +1579,31 @@ class TradeEngine:
                 # #347: the exposure cap (realized cash) and the free-margin
                 # leverage clamp live in `_apply_notional_caps`; the opt-out
                 # `cap_fixed_risk_by_leverage=false` skips only the margin clamp.
+                cap_by_leverage = bool(
+                    self.config.parameters.get("cap_fixed_risk_by_leverage", True)
+                )
                 shares = self._apply_notional_caps(
                     shares,
                     entry_price=float(entry_price),
                     exposure_limit=exposure_limit,
                     lot_step=lot_step,
-                    cap_by_leverage=bool(
-                        self.config.parameters.get("cap_fixed_risk_by_leverage", True)
-                    ),
+                    cap_by_leverage=cap_by_leverage,
                 )
+                if lot_step > 0:
+                    # Under a ``broker_volume`` rule the replay applies the
+                    # minimum itself, so it needs the size before the raise.
+                    unfloored = (
+                        max(raw_shares, min_lot) if volume_rule is None else raw_shares
+                    )
+                    if max_lot > 0:
+                        unfloored = min(unfloored, max_lot_grid)
+                    self._last_unfloored_size = self._apply_notional_caps(
+                        unfloored,
+                        entry_price=float(entry_price),
+                        exposure_limit=exposure_limit,
+                        lot_step=0.0,
+                        cap_by_leverage=cap_by_leverage,
+                    )
                 # Issue #151: the leverage/exposure cap is a raw
                 # equity/price ratio, so it can leave a size off the
                 # `lot_step` grid -- a size the broker would reject. Only a
@@ -1762,6 +1783,12 @@ class TradeEngine:
             # final volume, like live's submitted-volume check.
             lot_step = pct_rule.volume_step
             if pct_rule.volume_step > 0:
+                self._last_unfloored_size = self._apply_notional_caps(
+                    shares,
+                    entry_price=float(entry_price),
+                    exposure_limit=exposure_limit,
+                    lot_step=0.0,
+                )
                 shares = _floor_to_lot_grid(shares, pct_rule.volume_step)
             if pct_rule.mode == "round_up" and pct_rule.min_volume > 0:
                 shares = max(shares, pct_rule.min_volume)
@@ -1772,22 +1799,41 @@ class TradeEngine:
             lot_step = 0.0
         else:
             lot_step = _sizing_value("lot_step", self.config.parameters.get("lot_step"), 0.0)
+            # #746: MT5 floors percent-risk lots to ``SYMBOL_VOLUME_STEP``
+            # (``MathFloor(lot/step)*step``) — a broker would reject an
+            # off-grid size, so the pct path floors to the strategy's
+            # declared grid exactly like the fixed-risk branch above. With
+            # no ``lot_step`` (``0.0``) there is no grid and the size is
+            # untouched. The creation-time estimate stays raw, as it does
+            # under a ``broker_volume`` rule: every fill re-sizes, and an
+            # estimate floored to zero would drop an order whose fill-time
+            # size is at least one step — including a ``stop_distance``-only
+            # fixed-risk order, which is only *estimated* on this path.
+            if creation_estimate:
+                lot_step = 0.0
+            if lot_step > 0:
+                self._last_unfloored_size = self._apply_notional_caps(
+                    shares,
+                    entry_price=float(entry_price),
+                    exposure_limit=exposure_limit,
+                    lot_step=0.0,
+                )
+                shares = _floor_to_lot_grid(shares, lot_step)
         capped = self._apply_notional_caps(
             shares,
             entry_price=float(entry_price),
             exposure_limit=exposure_limit,
             lot_step=lot_step,
         )
+        # Post-cap the size can sit off the grid again (a cap that bound is a
+        # raw equity/price ratio): re-floor a cap-reduced size only — an
+        # uncapped size may legitimately sit off-grid (e.g. ``round_up``
+        # raised it to an off-grid minimum) and must stay untouched.
+        if capped < shares and lot_step > 0:
+            capped = _floor_to_lot_grid(capped, lot_step)
         if pct_rule is not None:
-            # Post-cap the size can sit off the broker grid again (a cap
-            # that bound is a raw equity/price ratio): re-floor the
-            # cap-reduced volume to the broker grid (an uncapped size may
-            # legitimately sit off-grid — e.g. round_up raised it to an
-            # off-grid minimum — and must stay untouched), then apply the
-            # minimum to the final volume — ``refuse`` counts and skips
-            # it, ``round_up`` skips rather than raise above the cap.
-            if capped < shares and lot_step > 0:
-                capped = _floor_to_lot_grid(capped, lot_step)
+            # The minimum applies to the final volume — ``refuse`` counts and
+            # skips it, ``round_up`` skips rather than raise above the cap.
             if pct_rule.min_volume > 0 and capped < pct_rule.min_volume:
                 if (
                     lot_step > 0
@@ -2449,6 +2495,17 @@ class TradeEngine:
                 "min_volume": applied_volume_grid.min_volume,
                 "volume_step": applied_volume_grid.volume_step,
             }
+            # The replay refuses a grid without this size (#806).
+            position_meta["unfloored_quantity"] = order.unfloored_quantity
+        elif self._broker_volume is None:
+            # #746: the same for the strategy's own ``lot_step`` grid.
+            lot_step = _sizing_value(
+                "lot_step", self.config.parameters.get("lot_step"), 0.0
+            )
+            if lot_step > 0:
+                position_meta["lot_step"] = lot_step
+                # The replay refuses a step without this size.
+                position_meta["unfloored_quantity"] = order.unfloored_quantity
         # A-M4 (D5): transient proportionality flag from _create_order
         # (fixed-amount sizing must not be re-scaled by the shared replay).
         position_meta["equity_proportional_sizing"] = bool(
@@ -3047,6 +3104,7 @@ class TradeEngine:
                         exclude_order=order,
                     )
                     order.applied_volume_grid = self._last_volume_grid
+                    order.unfloored_quantity = self._last_unfloored_size
                     # F21 (D2): the quantity was just recomputed from the
                     # fill-time ledger, so that is now the basis to record.
                     order._sizing_equity = float(self._sizing_equity)
@@ -3122,6 +3180,7 @@ class TradeEngine:
                             exclude_order=order,
                         )
                         order.applied_volume_grid = self._last_volume_grid
+                        order.unfloored_quantity = self._last_unfloored_size
                         # F21 (D2): same as the LIMIT/STOP re-size above — the
                         # surviving quantity is the fill-time one, so the
                         # fill-time basis is the one to record.
@@ -3176,6 +3235,7 @@ class TradeEngine:
                             exclude_order=order,
                         )
                         order.applied_volume_grid = self._last_volume_grid
+                        order.unfloored_quantity = self._last_unfloored_size
                         # F21 (D2): same as the re-size paths above — the
                         # surviving quantity is the fill-time one, so the
                         # fill-time basis is the one to record.
