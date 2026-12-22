@@ -1150,7 +1150,10 @@ def test_metals_and_us_indices_close_on_the_observed_weekday():
         ("NAS100", {"indices"}, "us_holidays"),
         ("dax", {"index"}, "eu_index"),
         ("DEUIDXEUR", {"indices"}, "eu_index"),
-        ("JPNIDXJPY", {"indices"}, "us_holidays"),
+        ("USATECHIDXUSD", {"indices"}, "us_holidays"),
+        # Tokyo trades on 25 December and Good Friday.
+        ("JPNIDXJPY", {"indices"}, None),
+        ("NEWINDEX", {"index"}, None),
         ("BRENT", {"energy"}, None),
         ("EURUSD", {"forex", "indices"}, None),
         ("EURUSD", set(), None),

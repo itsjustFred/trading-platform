@@ -1135,23 +1135,36 @@ _EU_INDEX_SYMBOLS = frozenset(
     }
 )
 
+#: US index CFDs, under every spelling the pipeline uses.
+_US_INDEX_SYMBOLS = frozenset(
+    {
+        "NAS100", "US100", "USTEC", "USATECHIDXUSD",
+        "SP500", "US500", "USA500IDXUSD",
+        "US30", "USA30IDXUSD",
+    }
+)
+
 
 def closure_group(symbol: str, asset_classes: Iterable[str]) -> ClosureGroup | None:
     """Which closure list applies to a 24x5 CFD, or ``None`` if none does.
 
-    Only a symbol known to be a European index gets the long list. Every other
-    index gets the shorter US one, so an unknown index is refused rather than
-    excused.
+    An index gets a list only if it is known to be a European or a US one. Any
+    other index is refused rather than excused: Tokyo, for example, trades on
+    25 December and Good Friday.
     """
     classes = frozenset(asset_classes)
     if not classes:
         return None
     if classes <= FOREX_ASSET_CLASSES:
         return "fx"
-    if classes <= INDEX_ASSET_CLASSES and symbol.strip().upper() in _EU_INDEX_SYMBOLS:
-        return "eu_index"
-    if classes <= METALS_ASSET_CLASSES or classes <= INDEX_ASSET_CLASSES:
+    if classes <= METALS_ASSET_CLASSES:
         return "us_holidays"
+    if classes <= INDEX_ASSET_CLASSES:
+        name = symbol.strip().upper()
+        if name in _EU_INDEX_SYMBOLS:
+            return "eu_index"
+        if name in _US_INDEX_SYMBOLS:
+            return "us_holidays"
     return None
 
 
