@@ -515,6 +515,17 @@ export interface OptimizationDetail {
   three_way?: ThreeWayPayload;
 }
 
+export interface RejectedSignalEntry {
+  time?: string;
+  symbol?: string;
+  reason?: string;
+}
+
+export interface RejectedSignalsStat {
+  count: number;
+  entries?: RejectedSignalEntry[];
+}
+
 export interface BacktestStats {
   // null when the producer could not measure the figure (named in the stats'
   // undefined_metrics); the card renders an em dash instead of a measured 0.
@@ -551,6 +562,8 @@ export interface BacktestStats {
   ruin_time?: string | null;
   /** Why each unmeasured figure is missing, keyed by payload field name. */
   missing_reasons?: Record<string, string>;
+  /** #801: entries skipped because their sizing stop equalled the entry price. */
+  rejected_signals?: RejectedSignalsStat | null;
   [key: string]: unknown;
 }
 

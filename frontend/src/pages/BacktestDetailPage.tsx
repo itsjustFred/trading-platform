@@ -15,6 +15,7 @@ import { TradeTable, type TradeTableRow } from "../components/TradeTable";
 import { describeError } from "../lib/errorMessage";
 import { psrTone, sharpeTone } from "../lib/statFormat";
 import { ConfirmDialog } from "../components/ConfirmDialog";
+import { RejectedSignalsNotice } from "../components/RejectedSignalsNotice";
 import { RenameModal } from "../components/RenameModal";
 import { OptimizeModal } from "../components/OptimizeModal";
 import { ArrowLeft, ArrowUpRight, PencilLine, Target } from "lucide-react";
@@ -682,6 +683,9 @@ export function BacktestDetailPage() {
           . Metrics stop at that point; return ratios are undefined.
         </div>
       )}
+
+      {/* #801: one notice when the engine skipped entries whose stop equalled entry. */}
+      <RejectedSignalsNotice rejectedSignals={stats?.rejected_signals} />
 
       {/* Stats Grid */}
       {stats && (
