@@ -3476,7 +3476,10 @@ async def run_backtest_signals(payload: BacktestRunSignalsRequest) -> dict[str, 
                 ohlcv_by_symbol: dict[str, pd.DataFrame] = {}
                 missing_symbols: list[str] = []
                 for symbol in symbols:
-                    frame = _vh.legacy_viewer._load_ohlcv_df(symbol, timeframe)
+                    # The replay prices fills, so it needs the stored spread.
+                    frame = _vh.legacy_viewer._load_ohlcv_df(
+                        symbol, timeframe, ask_side=True
+                    )
                     if frame is None or frame.empty:
                         missing_symbols.append(symbol)
                         continue
