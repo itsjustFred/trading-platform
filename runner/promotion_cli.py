@@ -149,7 +149,11 @@ def record_promotion(args: argparse.Namespace) -> dict[str, Any]:
     """
     # Imported here: the live runner pulls in broker adapters, which the
     # backtest commands of this CLI have no business loading.
-    from live_runner.promotion import PromotionTargetError, signal_bot_target, strategy_target
+    from live_runner.promotion import (
+        PromotionTargetError,
+        signal_bot_target,
+        strategy_promotion_target,
+    )
 
     params = _parse_params(args.params)
     try:
@@ -161,7 +165,7 @@ def record_promotion(args: argparse.Namespace) -> dict[str, Any]:
                     "--params applies to --signal-processor only; a strategy is "
                     "promoted with its STRATEGY_META defaults"
                 )
-            target = strategy_target(args.strategy)
+            target = strategy_promotion_target(args.strategy)
     except PromotionTargetError as exc:
         raise InvalidPromotionError(str(exc)) from exc
 
@@ -201,6 +205,7 @@ def record_promotion(args: argparse.Namespace) -> dict[str, Any]:
         parameters=target.parameters,
         evidence=evidence,
         promoted_by=args.promoted_by,
+        imported_modules_sha256=target.imported_modules_sha256,
         root=target.root,
         thresholds=load_promotion_thresholds(),
     )
