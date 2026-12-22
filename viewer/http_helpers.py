@@ -5447,9 +5447,9 @@ async def _live_trades_payload(account_id: str) -> dict[str, Any]:
 
     trades: list[dict[str, Any]] = []
     for row in rows:
-        fill_realized = realized.fill_realized.get(id(row))
-        if fill_realized is None:
-            fill_realized = _live_stats.FillRealizedPnl(None)
+        fill_realized = realized.fill_realized.get(
+            id(row), _live_stats.FillRealizedPnl(None)
+        )
         signal_metadata = row.get("signal_metadata")
         metadata = signal_metadata if isinstance(signal_metadata, dict) else {}
         signal_iso, signal_unix = _serialize_live_timestamp(row.get("signal_timestamp"))

@@ -238,3 +238,36 @@ def test_per_trade_pnl_sums_to_stats_endpoint_total(monkeypatch):
     losses = sum(1 for trade in trades if trade["realized_outcome"] == "loss")
     assert wins == stats["winning_trades"]
     assert losses == stats["losing_trades"]
+
+
+def test_unpriced_opening_fill_marks_every_later_fill_of_the_symbol_unknown(monkeypatch):
+    """The walk skips the unpriced buy, so it cannot tell what later fills close."""
+    rows = [
+        _row("e1", "AAPL", "buy", None, 1.0, 0, observed="derived_unavailable"),
+        _row("e2", "AAPL", "sell", 110.0, 1.0, 5),
+        _row("e3", "MSFT", "buy", 100.0, 1.0, 10),
+        _row("e4", "MSFT", "sell", 101.0, 1.0, 15),
+    ]
+
+    trades = _by_execution(_payload(monkeypatch, rows))
+
+    assert trades["e2"]["realized_pnl"] is None
+    assert trades["e2"]["realized_pnl_missing_reason"] == "price"
+    assert trades["e4"]["realized_pnl"] == pytest.approx(1.0)
+
+
+@pytest.mark.parametrize("bad_qty", [float("nan"), float("inf"), True, "junk"])
+def test_unreadable_quantity_marks_the_symbol_unknown_like_the_stats(monkeypatch, bad_qty):
+    rows = [
+        _row("e1", "AAPL", "buy", 100.0, 1.0, 0),
+        _row("e2", "AAPL", "buy", 100.0, bad_qty, 5),
+        _row("e3", "AAPL", "sell", 110.0, 1.0, 10),
+    ]
+
+    trades = _by_execution(_payload(monkeypatch, rows))
+    stats = _stats(monkeypatch, rows)
+
+    assert stats["total_pnl"] is None
+    assert trades["e3"]["realized_pnl"] is None
+    assert trades["e3"]["realized_pnl_missing_reason"] == "price"
+    assert trades["e3"]["realized_outcome"] is None

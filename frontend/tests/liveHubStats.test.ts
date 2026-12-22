@@ -129,3 +129,17 @@ test("a measurable fallback total carries no missing reason", () => {
   assert.equal(stats.totalPnl, 10);
   assert.deepEqual(stats.missingReasons, {});
 });
+
+test("a breakeven close is not a trade, as on the stats endpoint", () => {
+  const stats = buildLiveHubFallbackStats(
+    balances,
+    [
+      fill({ action: "sell", realized_pnl: 10, realized_outcome: "win" }),
+      fill({ action: "sell", realized_pnl: 0, realized_outcome: "breakeven" }),
+    ],
+    0,
+  );
+
+  assert.equal(stats.tradesCount, 1);
+  assert.equal(stats.winRate, 100);
+});

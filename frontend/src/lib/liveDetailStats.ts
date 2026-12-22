@@ -105,7 +105,7 @@ export function normalizeLiveDetailStats(
 }
 
 export function incompleteReasonFor(realized: RealizedTradeStats): string | null {
-  if (!realized.complete) return `${realized.unpricedFills} fill(s) have an unknown price`;
+  if (!realized.complete) return `${realized.unpricedFills} fill(s) are affected by an unknown price`;
   if (realized.pipComplete) return null;
   return `${realized.pipValueMissingFills} closing fill(s) have no stored pip value`;
 }
@@ -115,11 +115,11 @@ export function buildFallbackLiveDetailStats(
   trades: LiveTradeSlippage[],
 ): LiveDetailStats {
   // #799: the fallback reads the server-computed per-fill realized PnL and
-  // counts closed round trips, not fills.
+  // counts closed round trips (a win or a loss, as the server does), not fills.
   const realized = summarizeFillRealizedPnl(trades);
   const decided = realized.winningTrades + realized.losingTrades;
   const winRate =
-    realized.complete && Number.isFinite(decided) && decided > 0
+    decided > 0 // false for the NaN of an incomplete result
       ? (realized.winningTrades / decided) * 100
       : null;
   const latest = balances.at(-1);
@@ -135,7 +135,7 @@ export function buildFallbackLiveDetailStats(
       ? metricValue(value)
       : missingMetric(incompleteReason);
   return {
-    totalTrades: countMetric(realized.closedTrades),
+    totalTrades: countMetric(decided),
     winningTrades: countMetric(realized.winningTrades),
     losingTrades: countMetric(realized.losingTrades),
     winRate:

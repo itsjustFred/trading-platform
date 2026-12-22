@@ -42,23 +42,21 @@ export function buildLiveHubFallbackStats(
   const realized = summarizeFillRealizedPnl(trades);
   const reason = incompleteReasonFor(realized);
   const decided = realized.winningTrades + realized.losingTrades;
-  const hasClosedRoundTrips = realized.complete && Number.isFinite(decided) && decided > 0;
-  const winRate = hasClosedRoundTrips
-    ? (realized.winningTrades / decided) * 100
-    : Number.NaN;
+  // NaN > 0 is false: an incomplete result has no win rate either.
+  const winRate = decided > 0 ? (realized.winningTrades / decided) * 100 : Number.NaN;
   const missingReasons: Record<string, string> = {};
   if (!realized.complete) {
     const incomplete = reason ?? "some fills have an unknown price";
     for (const key of FALLBACK_STAT_KEYS) missingReasons[key] = incomplete;
   } else {
-    if (!hasClosedRoundTrips) missingReasons.win_rate = "no closed round trips";
+    if (decided === 0) missingReasons.win_rate = "no closed round trips";
     if (!realized.pipComplete) {
       missingReasons.total_pnl = reason ?? "a closing fill has no stored pip value";
     }
   }
 
   return {
-    tradesCount: realized.closedTrades,
+    tradesCount: decided,
     winRate,
     totalPnl: realized.totalPnl,
     openPositions,

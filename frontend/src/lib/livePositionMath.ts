@@ -119,12 +119,11 @@ export function fillSlippagePnl(
   pipValueRequired: boolean,
 ): number | null {
   if (!signalPriceIsUsable(fill.theoretical_price)) return null;
-  return slippagePnl(fill, pipValueRequired);
+  // Only an explicit false skips the stored value: unstated is unknown (#784).
+  return slippagePnl(fill, pipValueRequired !== false);
 }
 
 export interface RealizedTradeStats extends RealizedStats {
-  /** Number of fills that closed (part of) a position - the closed round trips. */
-  closedTrades: number;
   /** False when any fill has real quantity at an unknown price. */
   complete: boolean;
   unpricedFills: number;
@@ -139,8 +138,7 @@ export interface RealizedTradeStats extends RealizedStats {
 
 /**
  * Reduces the server-computed per-fill realized PnL (#799) into the stats
- * card shape. Opening fills carry neither PnL nor an outcome and are ignored;
- * a fill the server marked with a missing reason keeps its money unknown.
+ * card shape. A fill that closed nothing has neither PnL, outcome nor reason.
  */
 export function summarizeFillRealizedPnl(
   fills: readonly {
@@ -153,7 +151,6 @@ export function summarizeFillRealizedPnl(
     totalPnl: 0,
     winningTrades: 0,
     losingTrades: 0,
-    closedTrades: 0,
     complete: true,
     unpricedFills: 0,
     pipComplete: true,
@@ -161,50 +158,25 @@ export function summarizeFillRealizedPnl(
   };
 
   for (const fill of fills) {
-    const reason = fill.realized_pnl_missing_reason ?? null;
-    const outcome = fill.realized_outcome ?? null;
-    const pnl = fill.realized_pnl;
-    if (reason === "price") {
+    const { pnl, unknownReason } = fillRealizedPnl(fill);
+    if (unknownReason === "price") {
       stats.unpricedFills += 1;
       stats.complete = false;
       continue;
     }
-    if (reason === "pip_value") {
+    if (unknownReason === "pip_value") {
       stats.pipValueMissingFills += 1;
       stats.pipComplete = false;
-      if (outcome !== null) {
-        stats.closedTrades += 1;
-        if (outcome === "win") stats.winningTrades += 1;
-        else if (outcome === "loss") stats.losingTrades += 1;
-      }
-      continue;
     }
-    if (reason !== null) {
-      stats.unpricedFills += 1;
-      stats.complete = false;
-      continue;
-    }
-    if (outcome === null && (pnl === null || pnl === undefined)) {
-      // Opening or adding fill: it closed nothing.
-      continue;
-    }
-    if (outcome !== null && (typeof pnl !== "number" || !Number.isFinite(pnl))) {
-      // A closing fill whose money the server did not state is unknown.
-      stats.unpricedFills += 1;
-      stats.complete = false;
-      continue;
-    }
-    stats.closedTrades += 1;
-    if (outcome === "win") stats.winningTrades += 1;
-    else if (outcome === "loss") stats.losingTrades += 1;
-    if (typeof pnl === "number" && Number.isFinite(pnl)) stats.totalPnl += pnl;
+    if (fill.realized_outcome === "win") stats.winningTrades += 1;
+    else if (fill.realized_outcome === "loss") stats.losingTrades += 1;
+    stats.totalPnl += pnl ?? 0;
   }
 
   if (!stats.complete) {
     stats.totalPnl = Number.NaN;
     stats.winningTrades = Number.NaN;
     stats.losingTrades = Number.NaN;
-    stats.closedTrades = Number.NaN;
   } else if (!stats.pipComplete) {
     stats.totalPnl = Number.NaN;
   }

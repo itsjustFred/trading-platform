@@ -232,3 +232,12 @@ test("an unstated fill size renders null and leaves the server PnL unknown", () 
   assert.equal(row.size, null);
   assert.equal(row.pnl, null);
 });
+
+test("an unstated pip value requirement leaves slippage unknown, never scale 1 (#784)", () => {
+  const rows = toTradeHistoryRows as unknown as (
+    ...args: unknown[]
+  ) => ReturnType<typeof toTradeHistoryRows>;
+  const [row] = rows([fill({ slippage: 0.0005 })]);
+
+  assert.equal(row.slippage, null);
+});

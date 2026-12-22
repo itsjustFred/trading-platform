@@ -273,8 +273,10 @@ export function TradeTable({
         {
           field: "pnl",
           headerName: "P&L",
-          headerTooltip:
-            "Realized P&L of the round trip this fill closed; — on opening fills or when the figure is unknown",
+          // Only the live tables have per-fill round-trip figures.
+          headerTooltip: showSlippageColumn
+            ? "Realized P&L of the round trip this fill closed; — on opening fills or when the figure is unknown"
+            : undefined,
           minWidth: 120,
           flex: 0.95,
           type: "numericColumn",
