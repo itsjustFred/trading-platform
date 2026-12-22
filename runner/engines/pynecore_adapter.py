@@ -47,7 +47,7 @@ from runner.engines.base import (
     resolve_strategy_parameters,
 )
 from runner.fees import resolve_fee_model
-from runner.stats import compute_stats_for_result
+from runner.stats import compute_stats_for_result, datasets_meta
 from shared import ohlcv_store
 from shared.constants import DATA_DIR
 from shared.models import (
@@ -307,6 +307,7 @@ class PyneCoreAdapter(EngineAdapter):
         all_stats: dict[str, Any] = {}
         all_drawings: list[dict[str, Any]] = []
         asset_classes: dict[str, str] = {}
+        dataset_entries: dict[str, Any] = {}
         trade_counter = 0
         total_bars = 0
         strategy_name, context_builder, drawings_builder = _load_strategy_artifacts(
@@ -342,6 +343,7 @@ class PyneCoreAdapter(EngineAdapter):
                 context_builder,
                 trade_counter,
             )
+            dataset_entries[symbol] = entry
             asset_class = _infer_asset_class(entry)
             asset_classes[str(symbol).upper()] = asset_class
             trade_counter += len(trades)
@@ -367,7 +369,9 @@ class PyneCoreAdapter(EngineAdapter):
             fee_model=fee_model,
         )
         result = BacktestResult(
-            meta=_pyne_meta(config, strategy_name, resolved_parameters, total_bars),
+            meta=_pyne_meta(
+                config, strategy_name, resolved_parameters, total_bars, dataset_entries
+            ),
             trades=all_trades,
             equity_curve=_equity_curve_from_trades(config, all_trades),
             stats=all_stats,
@@ -599,6 +603,7 @@ def _pyne_meta(
     strategy_name: str,
     resolved_parameters: dict[str, Any],
     total_bars: int,
+    dataset_entries: dict[str, Any],
 ) -> BacktestMeta:
     """Assemble the BacktestMeta for a pyne run."""
     duration_days = backtest_duration_days(config.start_date, config.end_date)
@@ -618,6 +623,7 @@ def _pyne_meta(
             "symbols": config.symbols,
             "universe": "",
             "source": "yfinance",
+            "datasets": datasets_meta(dataset_entries),
         },
         initial_capital=config.initial_capital,
         risk_per_trade_pct=config.risk_per_trade_pct,

@@ -148,6 +148,9 @@ export function LiveViewerPage() {
   const [account, setAccount] = useState<LiveAccount | null>(null);
   const [deployments, setDeployments] = useState<LiveDeploymentConfig[]>([]);
   const [fills, setFills] = useState<LiveTradeSlippage[]>([]);
+  // #784: whether this account's broker needs a stored pip_value per fill
+  // (cTrader); set with every trades payload the fills came from.
+  const [pipValueRequired, setPipValueRequired] = useState(true);
   const [selectedSymbol, setSelectedSymbol] = useState("");
   const [loadingHeader, setLoadingHeader] = useState(true);
   const [headerError, setHeaderError] = useState("");
@@ -180,6 +183,7 @@ export function LiveViewerPage() {
         setAccount(foundAccount);
         setDeployments(accountDeployments);
         setFills(sortedFills);
+        setPipValueRequired(tradesPayload.pip_value_required !== false);
         setFillsError("");
         setSelectedSymbol((current) => {
           if (current && symbols.includes(current)) return current;
@@ -223,6 +227,7 @@ export function LiveViewerPage() {
       return;
     }
     setFills(sortLiveTrades(executionsStream.data.trades));
+    setPipValueRequired(executionsStream.data.pip_value_required !== false);
     setFillsError("");
   }, [executionsStream.data]);
 
@@ -238,6 +243,7 @@ export function LiveViewerPage() {
           return;
         }
         setFills(sortLiveTrades(payload.trades));
+        setPipValueRequired(payload.pip_value_required !== false);
         setFillsError("");
       } catch (error: unknown) {
         if (cancelled) {
@@ -292,7 +298,10 @@ export function LiveViewerPage() {
   const signalsPayloadSignals = signalsPayload?.signals;
   const positions = useMemo(() => positionsPayloadPositions ?? [], [positionsPayloadPositions]);
   const signals = useMemo(() => signalsPayloadSignals ?? [], [signalsPayloadSignals]);
-  const trades = useMemo(() => toTradeHistoryRows(fills), [fills]);
+  const trades = useMemo(
+    () => toTradeHistoryRows(fills, pipValueRequired),
+    [fills, pipValueRequired],
+  );
   const symbols = useMemo(
     () => uniqueSymbols(deployments, fills, positions, signals),
     [deployments, fills, positions, signals],

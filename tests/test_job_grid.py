@@ -665,35 +665,23 @@ def test_job_cell_matches_legacy_engine_run(store, tmp_path):
     ]
     assert len(legacy.trades) == job_result.trade_count
 
-    # Stats: canonical stats agree on every shared key; the job path adds
-    # the canonical metrics the engine itself never populated (grid cells
-    # previously read raw engine stats, which carry no performance keys).
-    for key, value in legacy.stats.items():
-        assert job_stats.get(key) == value, key
-    for key in (
-        "total_trades",
-        "total_pnl",
-        "total_return",
-        "win_rate",
-        "max_drawdown_pct",
-        "sharpe_ratio",
-    ):
-        assert key in job_stats
+    # Stats (#596): one function under one convention on both paths.
+    from runner.job_grid import cell_stats, legacy_cell_stats
 
-    # The stats dict the grid/matrix cell runners consume must be the
-    # engine's own stats verbatim — same keys, same values, no canonical
-    # extras leaking into cell payloads (full-dict equality, not a subset).
-    assert job_result.engine_stats == legacy.stats
-    # And it must be a pre-merge SNAPSHOT, not a reference to the merged
-    # dict — rebinding it to ``result.stats`` would leak canonical
-    # metrics into every routed cell payload.
-    assert job_result.engine_stats is not job_result.stats
+    assert job_stats["sharpe_ratio"] is not None
+    assert legacy_cell_stats(
+        legacy,
+        data_root=data_root,
+        symbol=kwargs["symbol"],
+        timeframe=kwargs["timeframe"],
+        start=kwargs["start"],
+        end=kwargs["end"],
+    ) == cell_stats(job_result)
 
 
 def test_cell_from_job_result_matches_grid_tester_payload(store):
-    """``_cell_from_stats`` on ``cell_stats`` yields the same cell
-    payload the legacy direct engine path produced — canonical metrics
-    stay out of grid cells in this PR."""
+    """``_cell_from_stats`` on ``cell_stats`` surfaces the job's canonical
+    metrics on the cell (#596)."""
     from runner.grid_tester import _cell_from_stats
     from runner.job_grid import cell_stats
 
@@ -708,9 +696,8 @@ def test_cell_from_job_result_matches_grid_tester_payload(store):
     )
     assert cell["status"] == "success"
     assert cell["total_trades"] == job_result.trade_count
-    # The legacy cell never saw canonical metrics; the routed cell must not
-    # gain them either (follow-up issue covers surfacing them deliberately).
-    assert "sharpe_ratio" not in cell
+    assert cell["sharpe_ratio"] == job_result.stats["sharpe_ratio"]
+    assert "daily_returns" not in cell["stats"]
 
 
 def test_run_job_reverifies_manifest_pin_after_engine_run(store, monkeypatch):
@@ -746,7 +733,7 @@ def test_run_cell_job_artifact_paths_do_not_survive(store):
 def test_grid_cell_payload_matches_legacy(monkeypatch):
     """``grid_tester._run_grid_cell`` routed through ``run_job`` must
     return the SAME cell payload the legacy direct ``engine.run`` path
-    produces — the stats convention is decided once in ``cell_stats``."""
+    produces — both report the canonical stats (#596)."""
     import runner.grid_tester as grid_tester_module
     from runner.engine_pkg import trading_engine
     from runner.fees import ZeroFeeModel
@@ -801,8 +788,8 @@ def _assert_engine_run_requests_match(
     legacy_request: EngineRunRequest, routed_request: EngineRunRequest
 ) -> None:
     """Field-for-field ``EngineRunRequest`` parity between a legacy cell
-    and its routed twin. ``data_source`` is excluded (pin provenance the
-    cell strips before stats, not an engine knob); ``data_dir`` compares
+    and its routed twin. ``data_source`` is excluded (pin provenance, not
+    an engine knob); ``data_dir`` compares
     effective values — the legacy runners spell the default ``""`` where
     ``run_job`` records the resolved root, and every engine treats
     ``""`` as ``DATA_DIR``."""
@@ -894,8 +881,7 @@ def test_grid_cell_engine_run_request_matches_between_paths(monkeypatch):
 
 def test_matrix_cell_payloads_match_legacy(monkeypatch, tmp_path):
     """``backtest_matrix.run_strategy_grid`` routed cells must persist the
-    SAME per-cell payload the legacy path produces — stats convention is
-    decided once in ``cell_stats``."""
+    SAME per-cell payload the legacy path produces (#596)."""
     import runner.backtest_matrix as matrix_module
     from runner.engine_pkg import trading_engine
     from runner.fees import ZeroFeeModel
@@ -1822,145 +1808,6 @@ def test_resume_of_routed_cell_stays_unflagged(store, tmp_path, monkeypatch):
     assert after.stats == stats_before
 
 
-def test_venue_context_keys_cover_every_execution_context_read():
-    """``VENUE_CONTEXT_KEYS`` must name every ``execution_context`` key
-    ``_result_venue_context``/``book_asset_class`` reads that steers
-    venue resolution — a new venue input added to stats.py without the
-    same edit here would leave routed artifacts annualising under a
-    convention legacy cells never saw. ``symbols`` is the deliberate
-    exception: it identifies the book, not the venue, and legacy
-    artifacts resolve it identically."""
-    import re
-
-    import runner.stats as stats_module
-
-    source = Path(stats_module.__file__).read_text()
-    read_keys = set(
-        re.findall(r'execution_context\.get\("(\w+)"\)', source)
-    )
-    assert read_keys == set(stats_module.VENUE_CONTEXT_KEYS) | {"symbols"}
-    # And the strip set must not name keys stats.py never reads.
-    assert stats_module.VENUE_CONTEXT_KEYS <= read_keys
-
-
-def test_venue_context_guard_covers_meta_data_fallback_reads():
-    """``_result_venue_context``/``book_asset_class`` also read venue
-    inputs off the TOP-LEVEL ``meta.data`` fallbacks (``source``,
-    ``data_dir``, ``asset_class``, ``timeframes``) — the strip only
-    touches ``execution_context``, so a routed artifact carrying a
-    top-level venue key the legacy artifact lacks would still switch
-    the annualisation convention. This guard pins the exact set of
-    ``meta_data.get`` keys those two functions read: a new venue
-    fallback added to stats.py fails here until it is dispositioned
-    (stripped, proven identical on both paths, or exempted)."""
-    import re
-
-    import runner.stats as stats_module
-
-    source = Path(stats_module.__file__).read_text()
-    venue_source = ""
-    for fn in ("_result_venue_context", "book_asset_class"):
-        match = re.search(
-            rf"\ndef {fn}\(.*?(?=\ndef |\Z)", source, re.DOTALL
-        )
-        assert match is not None, fn
-        venue_source += match.group(0)
-    meta_keys = set(re.findall(r'meta_data\.get\("(\w+)"\)', venue_source))
-    assert meta_keys == {
-        "asset_class",
-        "data_dir",
-        "execution_context",
-        "source",
-        "symbols",
-        "timeframes",
-    }
-
-
-def test_non_venue_execution_context_reads_survive_the_cell_strip():
-    """The routed-cell strip is an ALLOWLIST
-    (``EXECUTION_CONTEXT_CELL_KEPT_KEYS``): every ``execution_context``
-    key stats.py reads that is NOT a venue input must be in the kept set,
-    or a routed cell loses provenance/convention input the legacy cell
-    still resolves. Venue keys are deliberately absent — dropping them
-    IS the strip."""
-    import re
-
-    import runner.stats as stats_module
-
-    source = Path(stats_module.__file__).read_text()
-    read_keys = set(
-        re.findall(r'execution_context\.get\("(\w+)"\)', source)
-    )
-    non_venue_reads = read_keys - set(stats_module.VENUE_CONTEXT_KEYS)
-    assert non_venue_reads <= set(
-        stats_module.EXECUTION_CONTEXT_CELL_KEPT_KEYS
-    )
-
-
-def test_routed_cell_keeps_allowlisted_execution_context_keys(
-    tmp_path, monkeypatch
-):
-    """The routed-cell strip keeps EVERY allowlisted ``execution_context``
-    key and drops the rest — the WRITE-side membership needs a behavioral
-    pin of its own: the read-side guard above stays green while a key
-    (e.g. ``risk_config``) is deleted from
-    ``EXECUTION_CONTEXT_CELL_KEPT_KEYS``, silently stripping provenance
-    the routed artifact must carry exactly like the legacy cell's."""
-    import runner.backtest_grid as bg
-    from shared.models import BacktestMeta, BacktestResult
-
-    artifact = tmp_path / "cell.trades.json"
-    BacktestResult(
-        meta=BacktestMeta(
-            id="guard-strip",
-            created_at="2024-01-06T00:00:00+00:00",
-            engine="native",
-            strategies=["demo"],
-            backtest_start="2024-01-01",
-            backtest_end="2024-01-05",
-            initial_capital=10_000.0,
-            data={
-                "symbols": ["PARITY"],
-                "timeframes": ["1h"],
-                "execution_context": {
-                    "engine": "native",
-                    "symbols": ["PARITY"],
-                    "timeframe": "1h",
-                    "initial_capital": 10_000.0,
-                    "risk_config": {"max_risk_per_trade": 0.01},
-                    # Venue inputs the legacy cell never wrote — the
-                    # strip exists to drop them.
-                    "asset_class": "equities",
-                    "data_dir": "/data",
-                    "data_source": "testsrc",
-                    # A future venue input must be dropped by the
-                    # allowlist, never kept by omission.
-                    "future_venue_input": "x",
-                },
-            },
-        ),
-        trades=[],
-        equity_curve=[],
-        stats={},
-    ).save(artifact)
-
-    monkeypatch.setattr(
-        bg,
-        "run_job",
-        lambda spec, out, **kwargs: SimpleNamespace(result_path=artifact),
-    )
-
-    result = bg._run_routed_cell_spec(object(), str(tmp_path), "PARITY", "1h", {})
-    assert result is not None
-    assert result.meta.data["execution_context"] == {
-        "engine": "native",
-        "symbols": ["PARITY"],
-        "timeframe": "1h",
-        "initial_capital": 10_000.0,
-        "risk_config": {"max_risk_per_trade": 0.01},
-    }
-
-
 def test_only_daily_equity_writes_equity_frequency():
     """``backtest_grid`` skips ``attach_daily_equity`` on artifacts that
     already carry ``meta.data["equity_frequency"]`` — the stamp is the
@@ -2025,91 +1872,6 @@ def test_routing_markers_round_trip_to_the_csv_writers(tmp_path):
     )
 
 
-def test_engine_stats_snapshot_precedes_post_processing(store, monkeypatch):
-    """``run_job`` must snapshot ``engine_stats`` before ANY post-
-    processor mutates ``result.stats`` — ``attach_daily_equity`` runs
-    first and may add daily-return keys. Spy on it: the stats it sees
-    must equal the published ``engine_stats`` exactly, or routed cells
-    would report canonical-flavoured metrics legacy cells never did."""
-    data_root, _sha = store
-    spec = cell_job_spec(**_cell_kwargs(data_root))
-    assert spec is not None
-
-    captured: dict = {}
-    real_attach = rjob.attach_daily_equity
-
-    def _spy_attach(result, **kwargs):
-        captured["stats_at_attach"] = dict(result.stats or {})
-        return real_attach(result, **kwargs)
-
-    monkeypatch.setattr(rjob, "attach_daily_equity", _spy_attach)
-    job_result = run_cell_job(spec, data_root=data_root)
-
-    assert job_result.engine_stats
-    assert job_result.engine_stats == captured["stats_at_attach"]
-
-
-def test_no_runner_reads_canonical_stats_off_a_job_result():
-    """Cell payloads report ``cell_stats(job_result)`` — the engine's own
-    stats — never ``JobResult.stats`` (the canonical venue-annualised
-    merge). A future cell runner reading ``.stats`` off a ``JobResult``
-    would silently mix conventions within one grid."""
-    import re
-
-    import runner.backtest_grid as grid_module
-
-    # Scan EVERY package that can hold a JobResult — a hard-coded
-    # module list is exactly how a fourth cell runner would slip past,
-    # and so is a scan limited to ``runner/``: a consumer in
-    # ``scheduler/``, ``scripts/`` or ``viewer/`` would otherwise be
-    # invisible (pre-mortem on #589).
-    repo_root = Path(grid_module.__file__).resolve().parent.parent
-    modules = []
-    scanned_roots = []
-    for package in ("runner", "scheduler", "scripts", "viewer"):
-        package_dir = repo_root / package
-        if not package_dir.is_dir():
-            continue
-        scanned_roots.append(package)
-        for path in sorted(package_dir.rglob("*.py")):
-            if "__pycache__" in path.parts:
-                continue
-            source = path.read_text()
-            if re.search(r"\b(run_job|run_cell_job|JobResult)\b", source):
-                modules.append((path.stem, source))
-    assert set(scanned_roots) >= {"runner"}
-    assert {name for name, _ in modules} >= {
-        "backtest_grid",
-        "backtest_matrix",
-        "grid_tester",
-        "job",
-        "job_grid",
-    }
-
-    tester_source = matrix_source = ""
-    for name, source in modules:
-        assert not re.search(r"job_result\.stats\b", source), name
-        assert not re.search(r"run_cell_job\([^)]*\)\.stats\b", source), name
-        # Renaming the local must not evade the guard: bind every name
-        # assigned from ``run_job``/``run_cell_job`` and assert ``.stats``
-        # is never read off it — ``JobResult.stats`` is the canonical
-        # venue-annualised merge, not the engine's own stats.
-        for bound in re.findall(
-            r"(\w+)\s*=\s*(?:run_job|run_cell_job)\(", source
-        ):
-            assert not re.search(rf"\b{bound}\.stats\b", source), (name, bound)
-        if name == "grid_tester":
-            tester_source = source
-        elif name == "backtest_matrix":
-            matrix_source = source
-    # The two runners that build cell payloads from a JobResult must go
-    # through ``cell_stats`` — the single stats-convention decision
-    # point. (``backtest_grid`` re-persists the full artifact instead;
-    # its docstring records why it does not consume the helper.)
-    assert "cell_stats(" in tester_source
-    assert "cell_stats(" in matrix_source
-
-
 def test_no_engine_source_writes_equity_frequency_marker():
     """``_run_backtest_in_process_body`` skips ``attach_daily_equity`` when
     ``meta.data["equity_frequency"]`` is already present; only
@@ -2127,61 +1889,6 @@ def test_no_engine_source_writes_equity_frequency_marker():
         if "equity_frequency" in path.read_text()
     }
     assert offenders == {"daily_equity.py", "backtest_grid.py"}
-
-
-def test_routed_cell_strips_venue_inputs_from_execution_context(
-    store, tmp_path, monkeypatch
-):
-    """``meta.data.execution_context`` on a routed artifact must not carry
-    ``data_dir``/``data_source`` — the venue inputs
-    ``stats._result_venue_context`` reads — because the legacy cell
-    artifact never wrote them and ``merge_canonical_stats`` would
-    annualise under the manifest asset class. The remaining provenance
-    keys stay."""
-    import runner.backtest_grid as bg
-
-    data_root, _sha = store
-    monkeypatch.setattr(bg, "ensure_backtest_data", lambda **kwargs: {})
-
-    strategy_path = str(rjob.resolve_strategy_path("example_sma"))
-    request = bg.CellRequest(
-        strategy=strategy_path,
-        symbol="PARITY",
-        timeframe="1h",
-        start="2024-01-01",
-        end="2024-06-30",
-        engine="native",
-        capital=100_000.0,
-        risk_pct=0.01,
-        params={"fees": "zero"},
-        output_dir=tmp_path / "cells",
-        data_dir=str(data_root),
-        save_sqlite=False,
-    )
-    record = bg.run_one_backtest_in_process(request)
-    assert record["status"] == "ok", record.get("error")
-    # A cleanly pinned routed cell carries no degradation marker —
-    # ``pin_fallback`` means "pin attempted and failed".
-    assert "pin_fallback" not in record
-
-    payload = json.loads(Path(record["output"]).read_text())
-    execution_context = payload["meta"]["data"]["execution_context"]
-    assert isinstance(execution_context, dict)
-    from runner.stats import VENUE_CONTEXT_KEYS
-
-    for key in VENUE_CONTEXT_KEYS:
-        assert key not in execution_context, key
-    assert execution_context.get("symbols")
-    # The TOP-LEVEL venue fallbacks must be absent too:
-    # ``_result_venue_context``/``book_asset_class`` read
-    # ``meta.data["asset_class"]``/``["data_dir"]`` when
-    # ``execution_context`` lacks them, so a routed artifact carrying
-    # one the legacy artifact never wrote would flip the annualisation
-    # convention. (``source``/``timeframes``/``symbols`` exist on BOTH
-    # paths identically — the engine writes them — so they are pinned
-    # by the routed-vs-legacy artifact-parity differential instead.)
-    for key in ("asset_class", "data_dir"):
-        assert key not in payload["meta"]["data"], key
 
 
 def test_backtest_grid_cell_falls_back_for_non_native_engine(
@@ -2288,8 +1995,8 @@ def test_routed_and_legacy_cells_build_identical_engine_run_requests(
     added to the legacy cell path without a ``JobSpec`` counterpart, the
     routed ``EngineRunRequest`` ``run_job`` builds diverges from the
     legacy one and this test fails — the spec cannot silently ignore a
-    sizing/fill knob. ``data_source`` is excluded: it is pin provenance
-    the cell strips before stats, not an engine knob."""
+    sizing/fill knob. ``data_source`` is excluded: it is pin provenance,
+    not an engine knob."""
     import runner.backtest_grid as bg
 
     data_root, _sha = store
@@ -2331,19 +2038,14 @@ def test_routed_and_legacy_cells_build_identical_engine_run_requests(
     assert len(legacy_requests) == len(routed_requests) == 1
     _assert_engine_run_requests_match(legacy_requests[0], routed_requests[0])
 
-    # The routed artifact's ``execution_context`` survives only as the
-    # allowlisted non-venue subset — a future venue input is dropped by
-    # construction, not by ``VENUE_CONTEXT_KEYS`` staying complete.
-    from runner.stats import (
-        EXECUTION_CONTEXT_CELL_KEPT_KEYS,
-        VENUE_CONTEXT_KEYS,
-    )
+    # Both artifacts carry the same venue inputs, so their stats resolve
+    # the same manifest asset class (#596).
+    from runner.stats import _result_venue_context
     from shared.models import BacktestResult
 
-    routed_artifact = BacktestResult.load(Path(routed_record["output"]))
-    exec_ctx = routed_artifact.meta.data["execution_context"]
-    assert set(exec_ctx) <= set(EXECUTION_CONTEXT_CELL_KEPT_KEYS)
-    assert not (set(exec_ctx) & VENUE_CONTEXT_KEYS)
+    assert _result_venue_context(
+        BacktestResult.load(legacy_record["output"])
+    ) == _result_venue_context(BacktestResult.load(routed_record["output"]))
 
 
 def test_run_job_refuses_spec_pinned_against_a_different_data_root(
@@ -2713,9 +2415,8 @@ def _cell_sqlite_snapshot(run_id: str):
     [
         ("equities", "PARITY"),
         # The manifest's asset_class disagrees with what the symbol-shape
-        # heuristics guess for "PARITY" (non-crypto shape -> 252). The
-        # legacy cell path never sees the manifest class, so a routed cell
-        # must persist the SAME annualisation — not the manifest's 365.
+        # heuristics guess for "PARITY" (non-crypto shape -> 252): both
+        # paths must annualise at the manifest's 365 (#596).
         ("crypto", "PARITY"),
     ],
 )
@@ -2780,10 +2481,8 @@ def test_backtest_grid_cell_artifact_and_sqlite_match_legacy(
     # run timestamp and the provenance block are identical.
     assert legacy_payload["trades"] == job_payload["trades"]
     assert legacy_payload.get("equity_curve") == job_payload.get("equity_curve")
-    # Venue resolution must see the SAME inputs on both artifacts — the
-    # routed artifact's provenance block may carry venue keys, but the
-    # stripped ``execution_context`` plus identical ``meta.data``
-    # fallbacks must resolve identically (annualisation parity).
+    # Venue resolution must see the SAME inputs on both artifacts: both carry
+    # the venue context in ``execution_context``, so both annualise alike.
     from runner.stats import _result_venue_context
     from shared.models import BacktestResult
 
@@ -2792,8 +2491,7 @@ def test_backtest_grid_cell_artifact_and_sqlite_match_legacy(
     ) == _result_venue_context(BacktestResult.load(job_record["output"]))
     # The top-level venue FALLBACKS ``_result_venue_context``/
     # ``book_asset_class`` read (``asset_class``/``source``/``data_dir``)
-    # must also match — the ``execution_context`` strip does not touch
-    # them, so a routed artifact carrying one the legacy artifact lacks
+    # must also match: a routed artifact carrying one the legacy artifact lacks
     # would silently switch the annualisation convention.
     for key in ("asset_class", "source", "data_dir"):
         assert (
@@ -2820,6 +2518,13 @@ def test_backtest_grid_cell_artifact_and_sqlite_match_legacy(
         legacy_data.pop(marker, None)
         job_data.pop(marker, None)
     assert legacy_meta == job_meta
+    assert legacy_payload["stats"]["equity_return_periods_per_year"] == (
+        365.0 if asset_class == "crypto" else 252.0
+    )
+    # The job path's ``execution_context`` is the fuller CLI contract; the
+    # legacy one carries the venue inputs stats read.
+    legacy_context = legacy_data.pop("execution_context")
+    assert legacy_context.items() <= job_data["execution_context"].items()
     for key, value in legacy_data.items():
         assert job_data.get(key) == value, key
     assert set(job_data) - set(legacy_data) <= _JOB_PROVENANCE_META_KEYS
@@ -2857,6 +2562,8 @@ def test_backtest_grid_cell_artifact_and_sqlite_match_legacy(
     ):
         legacy_row_data.pop(marker, None)
         job_row_data.pop(marker, None)
+    legacy_row_context = legacy_row_data.pop("execution_context")
+    assert legacy_row_context.items() <= job_row_data["execution_context"].items()
     for key, value in legacy_row_data.items():
         assert job_row_data.get(key) == value, key
     assert set(job_row_data) - set(legacy_row_data) <= (

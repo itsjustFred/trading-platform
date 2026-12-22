@@ -60,8 +60,9 @@ class Order:
     # and leave the replay publishing an off-grid volume (same
     # convention as ``entry_trigger_time`` above).
     applied_volume_grid: BrokerVolumeGrid | None = None
-    # #746: the size the last sizing call computed before it floored to the
-    # strategy's ``lot_step`` (``None`` without a step). The shared-equity
+    # #746/#806: the size the last sizing call computed before it floored to
+    # the ``broker_volume`` step or the strategy's ``lot_step`` (``None``
+    # without a step). The shared-equity
     # replay re-scales this one: flooring an already floored size again would
     # cost a whole step for any small loss of equity.
     unfloored_quantity: float | None = None

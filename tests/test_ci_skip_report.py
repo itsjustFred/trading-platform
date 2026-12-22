@@ -410,6 +410,7 @@ def test_is_money_path_covers_live_runner_and_engine_tests() -> None:
     assert is_money_path("tests.test_risk_engine.TestGrouping")
     assert is_money_path("tests.test_pynecore_sizing_semantics")
     assert is_money_path("tests.test_live_daemon_sizing")
+    assert is_money_path("tests.test_grid_canonical_stats")
     # The shared broker fakes' contract tests drive the real adapters; a skip
     # there must fail CI, so the classification is pinned here — including
     # the classname variants a different rootdir/import-mode can emit.

@@ -4,13 +4,16 @@ from __future__ import annotations
 
 import math
 from collections.abc import Iterator
+from dataclasses import dataclass
 from typing import Any
 
 # Module-level name binding on purpose: tests monkeypatch
 # ``live_stats.load_live_account_stats_inputs``; inlining the call through
 # the ledger store would silently detach the seam.
 from live_runner.ledger.store import load_live_account_stats_inputs
-from shared.models import execution_price_is_usable
+from shared.broker_facts import find_broker_facts
+from shared.logging import get_logger
+from shared.models import execution_price_is_usable, usable_pip_value
 from viewer.utils import known_commission, safe_float, serialize_live_timestamp
 
 # Residual position size below this threshold is treated as flat. Broker
@@ -18,6 +21,30 @@ from viewer.utils import known_commission, safe_float, serialize_live_timestamp
 # leaves dust positions open and pollutes the average price of the next fill.
 # 1e-6 also absorbs the float error of closing fills that overshoot by dust.
 LIVE_POSITION_FLAT_THRESHOLD = 1e-6
+
+logger = get_logger("viewer")
+
+
+@dataclass(frozen=True)
+class RealizedLivePnl:
+    """The realized-PnL walk's result (#784).
+
+    ``total_pnl`` is account currency when every closing fill carried a usable
+    ``pip_value`` (or the account does not require one); it is ``None`` when a
+    required value is missing, because a partially-scaled sum would be a wrong
+    number that looks complete. ``__iter__`` keeps the historical
+    ``total_pnl, wins, losses = ...`` unpack working.
+    """
+
+    total_pnl: float | None
+    wins: int
+    losses: int
+    pip_value_missing_count: int = 0
+
+    def __iter__(self) -> Iterator[float | int | None]:
+        yield self.total_pnl
+        yield self.wins
+        yield self.losses
 
 
 def _iter_live_position_fills(
@@ -60,13 +87,33 @@ def _iter_live_position_fills(
 
 def calculate_realized_live_pnl(
     rows: list[dict[str, Any]],
-) -> tuple[float, int, int]:
+    *,
+    pip_value_required: bool,
+) -> RealizedLivePnl:
+    """Realized PnL in account currency, plus closed-round-trip win/loss counts.
+
+    ``filled_qty`` is in each broker's own quantity units: for cTrader one unit
+    is ``volume_per_qty`` base units (a 0.01-lot step), so ``(price - avg) *
+    qty`` is neither account currency nor contract size - the stored per-fill
+    ``pip_value`` (the ``LivePipValue.value`` the risk engine sizes with)
+    carries both the contract size and the quote->account conversion, and the
+    CLOSING fill's value scales its realized slice (#784). When
+    ``pip_value_required`` (a cTrader account) a closing fill without a usable
+    stored value makes ``total_pnl`` ``None`` - unknown, never a wrong number -
+    while the win/loss counts still report: a positive pip value can never
+    flip a round trip's sign. Brokers whose qty unit is already account
+    currency per 1.0 price move (Alpaca shares in a USD account) pass
+    ``pip_value_required=False`` and keep the pre-#784 numbers, stored value
+    or not.
+    """
     positions: dict[str, dict[str, float]] = {}
     total_pnl = 0.0
+    pnl_known = True
+    pip_value_missing_count = 0
     wins = 0
     losses = 0
 
-    for symbol, direction, quantity, price, _row in _iter_live_position_fills(rows):
+    for symbol, direction, quantity, price, row in _iter_live_position_fills(rows):
         delta = quantity * direction
         state = positions.setdefault(symbol, {"qty": 0.0, "avg": 0.0})
         current_qty = state["qty"]
@@ -89,7 +136,16 @@ def calculate_realized_live_pnl(
         closed_qty = min(abs(current_qty), abs(delta))
         if closed_qty > 0:
             side_sign = 1.0 if current_qty > 0 else -1.0
-            realized = (price - current_avg) * closed_qty * side_sign
+            realized_units = (price - current_avg) * closed_qty * side_sign
+            pip_value = usable_pip_value(row.get("pip_value"))
+            if pip_value is None:
+                pip_value_missing_count += 1
+                if pip_value_required:
+                    pnl_known = False
+                scale = 1.0
+            else:
+                scale = pip_value
+            realized = realized_units * scale
             total_pnl += realized
             if realized > 0:
                 wins += 1
@@ -106,7 +162,14 @@ def calculate_realized_live_pnl(
             state["qty"] = new_qty
             state["avg"] = price
 
-    return total_pnl, wins, losses
+    return RealizedLivePnl(
+        total_pnl=total_pnl if pnl_known else None,
+        wins=wins,
+        losses=losses,
+        pip_value_missing_count=(
+            pip_value_missing_count if pip_value_required else 0
+        ),
+    )
 
 
 def _live_commission_totals(
@@ -266,6 +329,8 @@ def _live_missing_reasons(
     closed_commission_known: bool = True,
     total_trades: int = 0,
     has_balances: bool = True,
+    pip_value_complete: bool = True,
+    pip_value_missing_count: int = 0,
 ) -> dict[str, str]:
     """Why each null stat in the live stats payload is missing (G22)."""
     reasons: dict[str, str] = {}
@@ -273,7 +338,11 @@ def _live_missing_reasons(
         reasons.update(
             _live_price_incomplete_reasons(price_unknown_count)
         )
-    if net_pnl is None:
+    if not pip_value_complete:
+        _add_pip_value_reasons(
+            reasons, pip_value_missing_count, closed_commission_known
+        )
+    if net_pnl is None and "net_pnl" not in reasons:
         price_reason = reasons.get("total_pnl")
         if price_reason and not closed_commission_known:
             # Both legs are unknown: name the commission cause too, or the
@@ -286,13 +355,8 @@ def _live_missing_reasons(
                 "the commission of a closed round trip is unknown"
             )
     if total_commission is None:
-        reasons["total_commission"] = (
-            f"commission is unknown for {commission_unknown_count} execution(s)"
-            + (
-                f" ({commission_corrupt_count} stored value(s) rejected as unreadable)"
-                if commission_corrupt_count
-                else ""
-            )
+        reasons["total_commission"] = _unknown_commission_reason(
+            commission_unknown_count, commission_corrupt_count
         )
     if total_trades == 0 and "win_rate" not in reasons:
         reasons["win_rate"] = "no closed round trips to measure"
@@ -305,6 +369,34 @@ def _live_missing_reasons(
         ):
             reasons[key] = "no balance snapshots recorded yet"
     return reasons
+
+
+def _unknown_commission_reason(unknown_count: int, corrupt_count: int) -> str:
+    reason = f"commission is unknown for {unknown_count} execution(s)"
+    if corrupt_count:
+        reason += f" ({corrupt_count} stored value(s) rejected as unreadable)"
+    return reason
+
+
+def _add_pip_value_reasons(
+    reasons: dict[str, str], missing_count: int, closed_commission_known: bool
+) -> None:
+    """Explain the money figures a missing pip value nulls (#784).
+
+    The win/loss counts stay measured, so only the currency fields get it; a
+    price cause already in ``reasons`` is kept, and net PnL names it too.
+    """
+    pip_reason = (
+        f"{missing_count} closing fill(s) have no stored pip "
+        "value, so the account-currency P&L they realize is unknown"
+    )
+    price_reason = reasons.get("total_pnl")
+    for key in ("total_pnl", "net_pnl"):
+        cause = price_reason
+        text = f"{cause}; {pip_reason}" if cause else pip_reason
+        if key == "net_pnl" and not closed_commission_known:
+            text += "; the commission of a closed round trip is unknown"
+        reasons[key] = text
 
 
 def _live_price_incomplete_reasons(price_unknown_count: int) -> dict[str, str]:
@@ -325,16 +417,53 @@ def _live_price_incomplete_reasons(price_unknown_count: int) -> dict[str, str]:
     )
 
 
+def pip_value_required_for_broker(broker: str | None) -> bool:
+    """Whether ``broker``'s money figures need a stored ``pip_value`` (#784).
+
+    Fails closed: an unknown broker requires one.
+    """
+    facts = find_broker_facts(str(broker or "").strip().lower())
+    return facts is None or facts.fills_need_pip_value
+
+
+def get_live_account_broker(account_id: str) -> str | None:
+    """The registered broker name for ``account_id``, or None if unreadable."""
+    try:
+        # Lazy: avoids a module-level cycle through the live_runner package.
+        from live_runner.accounts_store import get_live_account
+
+        account = get_live_account(str(account_id))
+    except Exception:  # except-kind: stats-display
+        logger.warning(
+            "Account lookup failed; live money figures need stored pip values",
+            exc_info=True,
+        )
+        return None
+    return None if account is None else account.broker
+
+
 def _live_account_stats_payload_from_inputs(
     account_id: str,
     balances: list[Any],
     execution_rows: list[dict[str, Any]],
+    *,
+    pip_value_required: bool,
 ) -> dict[str, Any]:
-    total_pnl_realized, wins, losses = calculate_realized_live_pnl(execution_rows)
+    realized = calculate_realized_live_pnl(
+        execution_rows, pip_value_required=pip_value_required
+    )
+    total_pnl_realized = realized.total_pnl
+    wins = realized.wins
+    losses = realized.losses
+    pip_value_missing_count = realized.pip_value_missing_count
+    pip_value_complete = pip_value_missing_count == 0
     # A fill at an unknown price makes realized PnL unknown, like an unknown fee makes net PnL
     # unknown: never a 0.0 price.
     price_unknown_count = _live_unpriced_fill_count(execution_rows)
     pnl_complete = price_unknown_count == 0
+    # Also None when a close lacks a required pip value (#784): the money is
+    # then unknown even though the counts still report.
+    gross_pnl = total_pnl_realized if pnl_complete else None
     # `total_pnl` is gross (price PnL of closed round trips). Net PnL (#149)
     # subtracts only the commissions attributable to those SAME closed
     # round trips — entry fees released at the open position's average fee
@@ -354,8 +483,8 @@ def _live_account_stats_payload_from_inputs(
         commission_corrupt_count,
     ) = _live_commission_totals(execution_rows)
     net_pnl = (
-        round(total_pnl_realized - closed_commission, 2)
-        if closed_commission is not None and pnl_complete
+        round(gross_pnl - closed_commission, 2)
+        if closed_commission is not None and gross_pnl is not None
         else None
     )
     # Win rate denominators are closed round trips (a win or a loss), never raw
@@ -411,15 +540,21 @@ def _live_account_stats_payload_from_inputs(
         closed_commission_known=closed_commission is not None,
         total_trades=total_trades,
         has_balances=bool(balances),
+        pip_value_complete=pip_value_complete,
+        pip_value_missing_count=pip_value_missing_count,
     )
 
     return {
         "account_id": account_id,
         **win_loss_fields,
         "missing_reasons": missing_reasons,
-        "total_pnl": round(total_pnl_realized, 2) if pnl_complete else None,
+        "total_pnl": round(gross_pnl, 2) if gross_pnl is not None else None,
         "pnl_complete": pnl_complete,
         "price_unknown_count": price_unknown_count,
+        # #784: whether every closing fill carried the pip value its money
+        # figures need. False means the currency stats are unknown, not zero.
+        "pip_value_complete": pip_value_complete,
+        "pip_value_missing_count": pip_value_missing_count,
         "total_commission": (
             round(total_commission, 2) if total_commission is not None else None
         ),
@@ -445,7 +580,13 @@ def _live_account_stats_payload_from_inputs(
 
 def live_account_stats_payload(account_id: str) -> dict[str, Any]:
     balances, execution_rows = load_live_account_stats_inputs(account_id)
-    return _live_account_stats_payload_from_inputs(account_id, balances, execution_rows)
+    broker = get_live_account_broker(account_id)
+    return _live_account_stats_payload_from_inputs(
+        account_id,
+        balances,
+        execution_rows,
+        pip_value_required=pip_value_required_for_broker(broker),
+    )
 
 
 __all__ = [

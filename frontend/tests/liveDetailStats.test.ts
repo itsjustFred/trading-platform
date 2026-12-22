@@ -76,7 +76,7 @@ function closedRoundTrip(): LiveTradeSlippage[] {
 }
 
 test("normalizeLiveDetailStats keeps measured balance and equity", () => {
-  const stats = normalizeLiveDetailStats(statsPayload(), [], []);
+  const stats = normalizeLiveDetailStats(statsPayload(), [], [], false);
 
   assert.equal(stats.currentBalance, 10120);
   assert.equal(stats.currentEquity, 10130);
@@ -86,36 +86,45 @@ test("normalizeLiveDetailStats falls back to balances, null when none", () => {
   const withBalances = normalizeLiveDetailStats(
     statsPayload({ current_balance: null, current_equity: null }),
     [balanceRecord(9000, 9100)],
-    [],
-  );
+    [], false);
   assert.equal(withBalances.currentBalance, 9000);
   assert.equal(withBalances.currentEquity, 9100);
 
   const noBalances = normalizeLiveDetailStats(
     statsPayload({ current_balance: null, current_equity: null }),
     [],
-    [],
-  );
+    [], false);
   assert.equal(noBalances.currentBalance, null);
   assert.equal(noBalances.currentEquity, null);
 });
 
 test("buildFallbackLiveDetailStats never invents a zero balance", () => {
-  const empty = buildFallbackLiveDetailStats([], []);
+  const empty = buildFallbackLiveDetailStats([], [], false);
   assert.equal(empty.currentBalance, null);
   assert.equal(empty.currentEquity, null);
 
   const withBalances = buildFallbackLiveDetailStats(
     [balanceRecord(5000, 5050)],
-    closedRoundTrip(),
-  );
+    closedRoundTrip(), false);
   assert.equal(withBalances.currentBalance, 5000);
   assert.equal(withBalances.currentEquity, 5050);
 });
 
 test("buildFallbackLiveDetailStats marks net pnl unknown without commissions", () => {
-  const stats = buildFallbackLiveDetailStats([], closedRoundTrip());
+  const stats = buildFallbackLiveDetailStats([], closedRoundTrip(), false);
 
   assert.equal(stats.netPnl.value, null);
   assert.match(stats.netPnl.missingReason ?? "", /commission/);
+});
+
+test("an unstated pip value requirement counts as required, never scale 1 (#784)", () => {
+  // The flag is mandatory in the types; a caller that still omits it at runtime
+  // (unknown account or broker) must not get money scaled by 1.
+  const build = buildFallbackLiveDetailStats as unknown as (
+    ...args: unknown[]
+  ) => ReturnType<typeof buildFallbackLiveDetailStats>;
+  const stats = build([], closedRoundTrip());
+
+  assert.equal(stats.totalPnl.value, null);
+  assert.match(stats.totalPnl.missingReason ?? "", /pip value/);
 });
