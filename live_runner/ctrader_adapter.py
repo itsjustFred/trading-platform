@@ -2233,7 +2233,7 @@ class CTraderLiveAdapter(BaseLiveAdapter, CTraderBrokerCloseScan):
                 )
                 return False
             # Before the write: the broker has rotated the pair either way.
-            self.token_refresh_budget.spend(access_token)
+            self.token_refresh_budget.spend(refresh_token)
             try:
                 _write_env_keys(
                     self.accounts_env_path,

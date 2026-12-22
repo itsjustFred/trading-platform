@@ -210,15 +210,15 @@ class DaemonRuntime:
         return self.token_refresh_budgets.setdefault(account_id, TokenRefreshBudget())
 
     def allow_refresh_for_entered_credentials(
-        self, account_id: str, access_token: str
+        self, account_id: str, refresh_token: str
     ) -> None:
-        """Give the account its refresh back if the changed pair is not our own.
+        """Give the account its refresh back if the refresh token is not our own.
 
-        A pair one of our refreshes wrote answers nothing new. One that somebody
-        entered can hold an expired access token and a working refresh token.
+        A token one of our refreshes was granted answers nothing new. One that
+        somebody entered can work even if the access token is expired.
         """
         if all(
-            budget.granted_access_token != access_token
+            budget.granted_refresh_token != refresh_token
             for budget in self.token_refresh_budgets.values()
         ):
             self.token_refresh_budget(account_id).reset()

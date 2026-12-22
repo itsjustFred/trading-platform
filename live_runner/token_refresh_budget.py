@@ -28,8 +28,8 @@ class TokenRefreshBudget:
     def __init__(self) -> None:
         self._spent_at: float | None = None
         self._quiet_since = time.monotonic()
-        #: The access token of the last refresh, to recognise our own pair.
-        self.granted_access_token = ""
+        #: The refresh token of the last refresh, to recognise our own pair.
+        self.granted_refresh_token = ""
 
     def available(self) -> bool:
         return (
@@ -37,9 +37,9 @@ class TokenRefreshBudget:
             or time.monotonic() - self._spent_at >= REFRESH_REOPEN_SECONDS
         )
 
-    def spend(self, access_token: str) -> None:
+    def spend(self, refresh_token: str) -> None:
         """The broker granted a new pair."""
-        self.granted_access_token = access_token
+        self.granted_refresh_token = refresh_token
         self._spent_at = time.monotonic()
         self.restart_quiet_period()
 
