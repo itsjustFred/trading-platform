@@ -603,6 +603,9 @@ def test_cold_recovered_deal_is_valued_and_the_total_becomes_known(database) -> 
         await _settle()
 
     asyncio.run(_run())
+    # The entry was booked before the first lookup answered. The total alone
+    # does not show whether it was valued: the exit fill carries the scale.
+    assert _stored_pip_values() == [900.0, 900.0]
     _balances, rows = ledger_store.load_live_account_stats_inputs("acc-1")
     realized = live_stats.calculate_realized_live_pnl(rows, pip_value_required=True)
     assert realized.total_pnl == pytest.approx(0.001 * 200.0 * 900.0)
@@ -747,6 +750,34 @@ def test_trades_payload_states_whether_the_account_needs_pip_values(
     payload = asyncio.run(http_helpers._live_trades_payload("acc-payload"))
 
     assert payload["pip_value_required"] is required
+
+
+def test_an_older_database_gets_the_column_and_keeps_its_fills(database, monkeypatch) -> None:
+    import sqlite3
+
+    database.save_live_execution(_execution(_seed_signal(database), pip_value=5.0))
+    _db_core.get_engine().dispose()
+    with sqlite3.connect(_db_core.DB_PATH) as conn:
+        conn.execute("ALTER TABLE live_executions DROP COLUMN pip_value")
+
+    for _ in range(2):  # the second start changes nothing
+        monkeypatch.setattr(_db_core, "_DB_INITIALIZED", False)
+        _db_core.init_db()
+        assert _stored_pip_values() == [None]
+
+
+def test_trades_payload_carries_the_stored_pip_value_of_each_fill(database) -> None:
+    from viewer import http_helpers
+
+    signal_id = _seed_signal(database)
+    for order_id, pip_value in (("order-1", 900.0), ("order-2", None)):
+        database.save_live_execution(
+            _execution(signal_id, broker_order_id=order_id, pip_value=pip_value)
+        )
+
+    payload = asyncio.run(http_helpers._live_trades_payload("acc-1"))
+
+    assert sorted((t["pip_value"] for t in payload["trades"]), key=str) == [900.0, None]
 
 
 @pytest.mark.parametrize("bad", [float("nan"), float("inf"), 0.0, -1.0])
