@@ -34,6 +34,7 @@ import {
 import { stringifyUnknownValue } from "../lib/unknownValue";
 import {
   closedTradePnlSummary,
+  brokerClosesMarkedPerFill,
   needsExitMarker,
   positionPnlPercent,
   toTradeHistoryRows,
@@ -128,7 +129,9 @@ function buildTradeMarkers(
 ): TradeMarker[] {
   const out: TradeMarker[] = [];
   const markedSignalIds = new Set<string>();
+  const markedPerFill = brokerClosesMarkedPerFill(trades);
   for (const signal of signals) {
+    if (markedPerFill.has(signal.signal_id)) continue;
     const marker = signalMarker(signal);
     if (!marker) continue;
     out.push(marker);

@@ -4,6 +4,7 @@ import test from "node:test";
 import type { LiveTradeSlippage } from "../src/api/types.ts";
 import {
   closedTradePnlSummary,
+  brokerClosesMarkedPerFill,
   needsExitMarker,
   positionPnlPercent,
   toTradeHistoryRows,
@@ -256,4 +257,39 @@ test("a broker close keeps its exit marker unless its signal marker is drawn", (
   // Outside the chart's signal window the trade row is the only source.
   assert.equal(needsExitMarker(close, new Set()), true);
   assert.equal(needsExitMarker(own, new Set(["sig-2"])), true);
+});
+
+test("partial broker closes sharing one signal are marked per fill", () => {
+  const broker = { signal_metadata: { broker_side_close: true } };
+  const rows = toTradeHistoryRows(
+    [
+      fill({ ...broker, signal_id: "close-1", execution_id: "exec-1" }),
+      fill({ ...broker, signal_id: "close-1", execution_id: "exec-2" }),
+      fill({ ...broker, signal_id: "close-2", execution_id: "exec-3" }),
+      fill({ signal_id: "sig-4", execution_id: "exec-4" }),
+      fill({ signal_id: "sig-4", execution_id: "exec-5" }),
+    ],
+    false,
+  );
+  const perFill = brokerClosesMarkedPerFill(rows);
+  assert.deepEqual([...perFill], ["close-1"]);
+
+  // Every signal is in the chart window; the page skips those marked per fill.
+  const marked = new Set(["close-1", "close-2", "sig-4"].filter((id) => !perFill.has(id)));
+  assert.deepEqual(
+    rows.filter((row) => needsExitMarker(row, marked)).map((row) => row.id),
+    ["exec-1", "exec-2", "exec-4", "exec-5"],
+  );
+});
+
+test("partial broker closes without any price keep the signal marker", () => {
+  const broker = { signal_id: "close-1", signal_metadata: { broker_side_close: true } };
+  const rows = toTradeHistoryRows(
+    [
+      fill({ ...broker, execution_id: "exec-1", actual_price: null }),
+      fill({ ...broker, execution_id: "exec-2", actual_price: null }),
+    ],
+    false,
+  );
+  assert.equal(brokerClosesMarkedPerFill(rows).size, 0);
 });

@@ -34,12 +34,14 @@ def _row(
     pip_value: float | None = None,
     observed: str | None = "observed",
     slippage: float | None = None,
+    deployment: str = DEPLOYMENT,
+    commission: float | None = 0.0,
 ) -> dict[str, Any]:
     stamp = datetime(2026, 1, 1, 10, minute, tzinfo=timezone.utc)
     return {
         "signal_id": f"signal-{execution_id}",
         "execution_id": execution_id,
-        "deployment_id": DEPLOYMENT,
+        "deployment_id": deployment,
         "symbol": symbol,
         "action": action,
         "source": source,
@@ -50,7 +52,7 @@ def _row(
         "slippage_bps": None,
         "filled_qty": qty,
         "pip_value": pip_value,
-        "commission": 0.0,
+        "commission": commission,
         "signal_timestamp": stamp,
         "execution_timestamp": stamp,
         "broker_order_id": f"order-{execution_id}",
@@ -302,3 +304,76 @@ def test_closing_a_short_realizes_the_inverted_price_move(
 
     assert trades["e2"]["realized_pnl"] == pytest.approx(expected)
     assert trades["e2"]["realized_outcome"] == outcome
+
+
+def _two_deployments_on_one_symbol() -> list[dict[str, Any]]:
+    """A holds a long and B a short in one symbol at the same time."""
+    return [
+        _row("a-open", "EURUSD", "buy", 100.0, 1.0, 0, pip_value=1.0, deployment="a"),
+        _row("b-open", "EURUSD", "sell", 110.0, 1.0, 1, pip_value=1.0, deployment="b"),
+        _row(
+            "a-close", "EURUSD", "sell", 120.0, 1.0, 2, pip_value=1.0,
+            deployment="a", commission=1.0,
+        ),
+        _row(
+            "b-close", "EURUSD", "buy", 120.0, 1.0, 3, pip_value=1.0,
+            deployment="b", commission=2.0,
+        ),
+    ]
+
+
+def test_deployments_sharing_a_symbol_realize_their_own_round_trips_when_hedged(
+    monkeypatch,
+):
+    rows = _two_deployments_on_one_symbol()
+
+    trades = _by_execution(_payload(monkeypatch, rows, broker="ctrader"))
+
+    assert {key: trade["realized_pnl"] for key, trade in trades.items()} == {
+        "a-open": None,
+        "b-open": None,
+        "a-close": pytest.approx(20.0),
+        "b-close": pytest.approx(-10.0),
+    }
+    assert trades["b-open"]["realized_outcome"] is None
+
+    stats = _stats(monkeypatch, rows, broker="ctrader")
+    assert stats["total_pnl"] == pytest.approx(10.0)
+    assert (stats["winning_trades"], stats["losing_trades"]) == (1, 1)
+
+
+def test_net_pnl_nets_the_fees_of_the_same_per_deployment_round_trips(monkeypatch):
+    """With A closed and B open, B's entry fee is not part of any closed trade."""
+    rows = _two_deployments_on_one_symbol()[:3]
+    rows[1]["commission"] = 7.0
+
+    stats = _stats(monkeypatch, rows, broker="ctrader")
+
+    assert stats["total_pnl"] == pytest.approx(20.0)
+    assert stats["net_pnl"] == pytest.approx(19.0)
+
+
+def test_deployments_sharing_a_symbol_share_one_position_on_a_netted_broker(
+    monkeypatch,
+):
+    rows = _two_deployments_on_one_symbol()
+
+    trades = _by_execution(_payload(monkeypatch, rows, broker="alpaca"))
+
+    # The broker holds one position: B's sell closes what A bought.
+    assert trades["b-open"]["realized_pnl"] == pytest.approx(10.0)
+    assert trades["a-close"]["realized_pnl"] is None
+    assert trades["b-close"]["realized_pnl"] == pytest.approx(0.0)
+
+
+def test_unpriced_fill_leaves_another_deployments_position_known_when_hedged(
+    monkeypatch,
+):
+    rows = _two_deployments_on_one_symbol()
+    rows[1].update(actual_price=None, actual_price_observed="absent")
+
+    trades = _by_execution(_payload(monkeypatch, rows, broker="ctrader"))
+
+    assert trades["a-close"]["realized_pnl"] == pytest.approx(20.0)
+    assert trades["b-close"]["realized_pnl"] is None
+    assert trades["b-close"]["realized_pnl_missing_reason"] == "price"

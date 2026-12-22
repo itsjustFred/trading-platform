@@ -54,6 +54,30 @@ export function needsExitMarker(
   return !(trade.isBrokerClose && markedSignalIds.has(trade.signalId));
 }
 
+/**
+ * Broker-close signals that closed in several fills. All of them share one
+ * signal, whose single marker cannot show each time and price, so the fills
+ * get their own exit markers and the signal marker is left out (#799).
+ */
+export function brokerClosesMarkedPerFill(
+  trades: readonly Pick<ViewerTrade, "isBrokerClose" | "signalId" | "exit">[],
+): Set<string> {
+  const fills = new Map<string, { count: number; priced: boolean }>();
+  for (const trade of trades) {
+    if (!trade.isBrokerClose) continue;
+    const seen = fills.get(trade.signalId) ?? { count: 0, priced: false };
+    fills.set(trade.signalId, {
+      count: seen.count + 1,
+      priced: seen.priced || trade.exit !== null,
+    });
+  }
+  return new Set(
+    [...fills]
+      .filter(([, { count, priced }]) => count > 1 && priced)
+      .map(([signalId]) => signalId),
+  );
+}
+
 export function toTradeHistoryRows(
   rows: LiveTradeSlippage[],
   pipValueRequired: boolean,

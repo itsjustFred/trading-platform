@@ -5442,7 +5442,9 @@ async def _live_trades_payload(account_id: str) -> dict[str, Any]:
     # instead of a second client-side calculation (and broker-side closes are
     # priced like any other closing fill).
     realized = _live_stats.calculate_realized_live_pnl(
-        rows, pip_value_required=pip_value_required
+        rows,
+        pip_value_required=pip_value_required,
+        per_deployment=_live_stats.deployment_books_for_broker(broker),
     )
 
     trades: list[dict[str, Any]] = []

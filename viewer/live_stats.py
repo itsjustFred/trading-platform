@@ -71,14 +71,30 @@ class RealizedLivePnl:
         yield self.losses
 
 
+_BookKey = tuple[str, str]
+
+
+def _position_book(row: dict[str, Any], *, per_deployment: bool) -> _BookKey:
+    """The position a fill moves: ``(deployment, symbol)``.
+
+    On an account that can hedge, deployments sharing a symbol hold separate
+    positions, so each has its own book. A netted account has one position per
+    symbol whoever traded it, and the deployment part stays empty (#799).
+    """
+    deployment = str(row.get("deployment_id") or "") if per_deployment else ""
+    return deployment, str(row.get("symbol") or "UNKNOWN").upper()
+
+
 def _iter_live_position_fills(
     rows: list[dict[str, Any]],
-) -> Iterator[tuple[str, float, float, float, dict[str, Any]]]:
-    """Position-moving fills in execution order: ``(symbol, direction, qty, price, row)``.
+    *,
+    per_deployment: bool,
+) -> Iterator[tuple[_BookKey, float, float, float, dict[str, Any]]]:
+    """Position-moving fills in execution order: ``(book, direction, qty, price, row)``.
 
     The shared preamble of the realised-PnL walk and the closed-round-trip
     commission walk (#149): buy/sell rows with a usable quantity and price,
-    sorted by the serialized execution timestamp, symbol upper-cased, and
+    sorted by the serialized execution timestamp, keyed by ``_position_book``, and
     direction ``+1`` for buys / ``-1`` for sells. Both walks must keep closing
     the same quantities — change them together.
     """
@@ -93,7 +109,6 @@ def _iter_live_position_fills(
         ),
     )
     for row in ordered_rows:
-        symbol = str(row.get("symbol") or "UNKNOWN").upper()
         action = str(row.get("action") or "").strip().lower()
         if action == "buy":
             direction = 1.0
@@ -106,19 +121,22 @@ def _iter_live_position_fills(
         price = safe_float(row.get("actual_price"), 0.0)
         if quantity <= 0.0 or price <= 0.0:
             continue
-        yield symbol, direction, quantity, price, row
+        book = _position_book(row, per_deployment=per_deployment)
+        yield book, direction, quantity, price, row
 
 
 def _unknown_after_unpriced_fills(
     rows: list[dict[str, Any]],
+    *,
+    per_deployment: bool,
 ) -> dict[int, FillRealizedPnl]:
-    """Mark an unpriced fill and every later fill of its symbol as unknown (#799).
+    """Mark an unpriced fill and every later fill of its position as unknown (#799).
 
     Such a fill still moved the position, so what any later fill closes, and at
     which average, is unknown - including a fill the walk took for an opening.
     """
     unknown: dict[int, FillRealizedPnl] = {}
-    tainted: set[str] = set()
+    tainted: set[_BookKey] = set()
     ordered = sorted(
         rows,
         key=lambda row: (
@@ -127,10 +145,10 @@ def _unknown_after_unpriced_fills(
         ),
     )
     for row in ordered:
-        symbol = str(row.get("symbol") or "UNKNOWN").upper()
+        book = _position_book(row, per_deployment=per_deployment)
         if _is_unpriced_fill(row):
-            tainted.add(symbol)
-        if symbol in tainted:
+            tainted.add(book)
+        if book in tainted:
             unknown[id(row)] = FillRealizedPnl(None, "price")
     return unknown
 
@@ -139,6 +157,7 @@ def calculate_realized_live_pnl(
     rows: list[dict[str, Any]],
     *,
     pip_value_required: bool,
+    per_deployment: bool = False,
 ) -> RealizedLivePnl:
     """Realized PnL in account currency, plus closed-round-trip win/loss counts.
 
@@ -155,8 +174,12 @@ def calculate_realized_live_pnl(
     currency per 1.0 price move (Alpaca shares in a USD account) pass
     ``pip_value_required=False`` and keep the pre-#784 numbers, stored value
     or not.
+
+    ``per_deployment`` nets each deployment's fills on their own, for accounts
+    that can hedge (``deployment_books_for_broker``); otherwise all fills of a
+    symbol share the account's one position.
     """
-    positions: dict[str, dict[str, float]] = {}
+    positions: dict[_BookKey, dict[str, float]] = {}
     total_pnl = 0.0
     pnl_known = True
     pip_value_missing_count = 0
@@ -164,9 +187,11 @@ def calculate_realized_live_pnl(
     losses = 0
     fill_realized: dict[int, FillRealizedPnl] = {}
 
-    for symbol, direction, quantity, price, row in _iter_live_position_fills(rows):
+    for book, direction, quantity, price, row in _iter_live_position_fills(
+        rows, per_deployment=per_deployment
+    ):
         delta = quantity * direction
-        state = positions.setdefault(symbol, {"qty": 0.0, "avg": 0.0})
+        state = positions.setdefault(book, {"qty": 0.0, "avg": 0.0})
         current_qty = state["qty"]
         current_avg = state["avg"]
 
@@ -221,7 +246,9 @@ def calculate_realized_live_pnl(
             state["qty"] = new_qty
             state["avg"] = price
 
-    fill_realized.update(_unknown_after_unpriced_fills(rows))
+    fill_realized.update(
+        _unknown_after_unpriced_fills(rows, per_deployment=per_deployment)
+    )
 
     return RealizedLivePnl(
         total_pnl=total_pnl if pnl_known else None,
@@ -263,14 +290,17 @@ def _live_commission_totals(
     return (None if unknown else total), unknown, corrupt
 
 
-def closed_round_trip_commission(rows: list[dict[str, Any]]) -> float | None:
+def closed_round_trip_commission(
+    rows: list[dict[str, Any]], *, per_deployment: bool = False
+) -> float | None:
     """Commission attributable to CLOSED round trips only (#149).
 
     ``net_pnl`` is realised PnL of closed trades minus the fees of exactly
     those trades, so commissions are attributed per round trip on the SAME
-    average-cost basis as ``calculate_realized_live_pnl``. Per symbol a
-    pool tracks the open position's signed quantity, the total commission
-    paid to build it (``fee_pool``) and whether any pooled fee is unknown.
+    average-cost basis as ``calculate_realized_live_pnl`` (pass the same
+    ``per_deployment``). Per position a pool tracks the open position's
+    signed quantity, the total commission paid to build it (``fee_pool``)
+    and whether any pooled fee is unknown.
     A same-direction fill adds its whole commission to the pool — that
     exposure is still open, so its fee stays unrealised. An opposing fill
     releases the pool's pro-rata share for the closed quantity
@@ -287,15 +317,17 @@ def closed_round_trip_commission(rows: list[dict[str, Any]]) -> float | None:
     when any fee touching a closed round trip is unknown (NULL commission —
     the broker has not reported it yet, e.g. an unposted Alpaca ``CFEE``).
     """
-    state: dict[str, dict[str, Any]] = {}
+    state: dict[_BookKey, dict[str, Any]] = {}
     closed_fees = 0.0
     fees_known = True
-    for symbol, direction, quantity, _price, row in _iter_live_position_fills(rows):
+    for book, direction, quantity, _price, row in _iter_live_position_fills(
+        rows, per_deployment=per_deployment
+    ):
         fee = known_commission(row.get("commission"))
         rate = None if fee is None else fee / quantity
         delta = quantity * direction
         st = state.setdefault(
-            symbol, {"qty": 0.0, "fee_pool": 0.0, "fee_unknown": False}
+            book, {"qty": 0.0, "fee_pool": 0.0, "fee_unknown": False}
         )
         current = float(st["qty"])
         if abs(current) < LIVE_POSITION_FLAT_THRESHOLD:
@@ -490,6 +522,16 @@ def pip_value_required_for_broker(broker: str | None) -> bool:
     return facts is None or facts.fills_need_pip_value
 
 
+def deployment_books_for_broker(broker: str | None) -> bool:
+    """Whether ``broker``'s fills are netted per deployment (#799).
+
+    An unknown broker is treated like one that can hedge, as it is for the pip
+    value: its money figures then need a stored value, too.
+    """
+    facts = find_broker_facts(str(broker or "").strip().lower())
+    return facts is None or facts.accounts_can_hedge
+
+
 def get_live_account_broker(account_id: str) -> str | None:
     """The registered broker name for ``account_id``, or None if unreadable."""
     try:
@@ -512,9 +554,12 @@ def _live_account_stats_payload_from_inputs(
     execution_rows: list[dict[str, Any]],
     *,
     pip_value_required: bool,
+    per_deployment: bool = False,
 ) -> dict[str, Any]:
     realized = calculate_realized_live_pnl(
-        execution_rows, pip_value_required=pip_value_required
+        execution_rows,
+        pip_value_required=pip_value_required,
+        per_deployment=per_deployment,
     )
     total_pnl_realized = realized.total_pnl
     wins = realized.wins
@@ -537,7 +582,9 @@ def _live_account_stats_payload_from_inputs(
     # cent to a few cents per sale (TAF capped per trade), Alpaca does not
     # break them out per execution, and net PnL therefore slightly
     # overstates the true net on equity round trips by those small amounts.
-    closed_commission = closed_round_trip_commission(execution_rows)
+    closed_commission = closed_round_trip_commission(
+        execution_rows, per_deployment=per_deployment
+    )
     # `total_commission`/`commission_unknown_count` still describe ALL
     # executions (open legs included) for transparency; they no longer
     # gate `net_pnl`, whose completeness is `closed_commission is not None`.
@@ -650,6 +697,7 @@ def live_account_stats_payload(account_id: str) -> dict[str, Any]:
         balances,
         execution_rows,
         pip_value_required=pip_value_required_for_broker(broker),
+        per_deployment=deployment_books_for_broker(broker),
     )
 
 
@@ -658,5 +706,6 @@ __all__ = [
     "LIVE_POSITION_FLAT_THRESHOLD",
     "calculate_realized_live_pnl",
     "closed_round_trip_commission",
+    "deployment_books_for_broker",
     "live_account_stats_payload",
 ]
