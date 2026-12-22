@@ -377,3 +377,14 @@ def test_unpriced_fill_leaves_another_deployments_position_known_when_hedged(
     assert trades["a-close"]["realized_pnl"] == pytest.approx(20.0)
     assert trades["b-close"]["realized_pnl"] is None
     assert trades["b-close"]["realized_pnl_missing_reason"] == "price"
+
+
+def test_the_walks_net_by_account_unless_told_otherwise():
+    """Both walks share the default, so net PnL never mixes two readings."""
+    rows = _two_deployments_on_one_symbol()[:2]
+    rows[1]["commission"] = 7.0
+
+    realized = live_stats.calculate_realized_live_pnl(rows, pip_value_required=True)
+
+    assert realized.total_pnl == pytest.approx(10.0)
+    assert live_stats.closed_round_trip_commission(rows) == pytest.approx(7.0)
