@@ -229,6 +229,30 @@ def test_subprocess_cell_reports_a_missing_sqlite_row_without_failing(monkeypatc
     assert row["status"] == "skipped_existing"
 
 
+def test_a_subprocess_cell_that_cannot_be_stamped_fails(monkeypatch, tmp_path):
+    """``--resume`` has to refuse such an artifact, so the cell is not ok."""
+
+    def fake_cli(cmd, **kwargs):
+        Path(cmd[cmd.index("--output") + 1]).write_text("not an artifact", encoding="utf-8")
+        return SimpleNamespace(returncode=0, stdout="")
+
+    monkeypatch.setattr(backtest_grid.subprocess, "run", fake_cli)
+
+    summary = backtest_grid.run_backtest_grid(
+        strategy=str(rjob.resolve_strategy_path("example_sma")),
+        symbols=["CVLOCK"],
+        timeframes=["1h"],
+        output_dir=tmp_path,
+        save_sqlite=False,
+        use_subprocess=True,
+        **WINDOW,
+    )
+    row = summary["runs"][0]
+
+    assert row["status"] == "failed"
+    assert "could not be stamped" in row["error"]
+
+
 def test_a_cached_broker_schedule_does_not_change_the_crypto_convention(tmp_path):
     """A cTrader crypto dataset stays at 365 days, whether or not a schedule is cached."""
     ohlcv_store.write_frame(
