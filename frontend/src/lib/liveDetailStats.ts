@@ -15,7 +15,10 @@ import type {
   LiveBalanceRecord,
   LiveTradeSlippage,
 } from "../api/types.ts";
-import { calculateRealizedTradeStats } from "./livePositionMath.ts";
+import {
+  calculateRealizedTradeStats,
+  type RealizedTradeStats,
+} from "./livePositionMath.ts";
 import {
   metricValue,
   missingMetric,
@@ -43,31 +46,38 @@ export function normalizeLiveDetailStats(
   stats: LiveAccountStats,
   balances: LiveBalanceRecord[],
   trades: LiveTradeSlippage[],
+  pipValueRequired: boolean,
 ): LiveDetailStats {
-  const fallback = buildFallbackLiveDetailStats(balances, trades);
-  const pnlIncomplete = stats.pnl_complete === false || stats.total_pnl === null;
+  const fallback = buildFallbackLiveDetailStats(balances, trades, pipValueRequired);
+  // #784: an unknown pip value nulls the money figures but not the win/loss
+  // counts - only `pnl_complete === false` (an unpriced fill) makes them
+  // incomplete, because a positive pip scale cannot flip a round trip's sign.
+  const countsIncomplete = stats.pnl_complete === false;
+  const pnlIncomplete = countsIncomplete || stats.total_pnl === null;
   const reason = (key: string) => missingReasonFor(stats.missing_reasons, key);
   // A stat the server marks incomplete is unknown (missing), never a fallback
   // number and never a fabricated zero (#124, G22).
   const realizedMetric = (key: string, value: number | null): MetricValue =>
     pnlIncomplete ? missingMetric(reason(key)) : metricValue(value, reason(key));
+  const countMetric = (key: string, value: number | null): MetricValue =>
+    countsIncomplete ? missingMetric(reason(key)) : metricValue(value, reason(key));
   const netPnlComplete = stats.net_pnl_complete !== false && stats.net_pnl != null;
   return {
-    totalTrades: realizedMetric(
+    totalTrades: countMetric(
       "total_trades",
       finiteOrNull(stats.total_trades),
     ),
-    winningTrades: realizedMetric(
+    winningTrades: countMetric(
       "winning_trades",
       finiteOrNull(stats.winning_trades),
     ),
-    losingTrades: realizedMetric(
+    losingTrades: countMetric(
       "losing_trades",
       finiteOrNull(stats.losing_trades),
     ),
-    winRate: realizedMetric(
+    winRate: countMetric(
       "win_rate",
-      pnlIncomplete ? null : liveWinRateToPoints(stats.win_rate),
+      countsIncomplete ? null : liveWinRateToPoints(stats.win_rate),
     ),
     // Gross realized PnL; net PnL gets its own card so commissions are not
     // silently netted into (or hidden from) the headline figure (#149).
@@ -95,11 +105,18 @@ export function normalizeLiveDetailStats(
   };
 }
 
+export function incompleteReasonFor(realized: RealizedTradeStats): string | null {
+  if (!realized.complete) return `${realized.unpricedFills} fill(s) have an unknown price`;
+  if (realized.pipComplete) return null;
+  return `${realized.pipValueMissingFills} closing fill(s) have no stored pip value`;
+}
+
 export function buildFallbackLiveDetailStats(
   balances: LiveBalanceRecord[],
   trades: LiveTradeSlippage[],
+  pipValueRequired: boolean,
 ): LiveDetailStats {
-  const realized = calculateRealizedTradeStats(trades);
+  const realized = calculateRealizedTradeStats(trades, { pipValueRequired });
   const totalTrades = trades.length;
   const winRate =
     totalTrades > 0 && Number.isFinite(realized.winningTrades)
@@ -109,16 +126,18 @@ export function buildFallbackLiveDetailStats(
   const latest = balances.at(-1);
   const currentBalance = latest ? finiteOrNull(latest.balance) : null;
   const currentEquity = latest ? finiteOrNull(latest.equity) : null;
-  const incompleteReason = realized.complete
-    ? null
-    : `${realized.unpricedFills} fill(s) have an unknown price`;
+  const incompleteReason = incompleteReasonFor(realized);
   const realizedMetric = (value: number): MetricValue =>
-    realized.complete ? metricValue(value) : missingMetric(incompleteReason);
+    realized.complete && realized.pipComplete
+      ? metricValue(value)
+      : missingMetric(incompleteReason);
+  const countMetric = (value: number | null): MetricValue =>
+    realized.complete ? metricValue(value, incompleteReason) : missingMetric(incompleteReason);
   return {
     totalTrades: metricValue(totalTrades),
-    winningTrades: realizedMetric(realized.winningTrades),
-    losingTrades: realizedMetric(realized.losingTrades),
-    winRate: metricValue(winRate, incompleteReason),
+    winningTrades: countMetric(realized.winningTrades),
+    losingTrades: countMetric(realized.losingTrades),
+    winRate: countMetric(winRate),
     totalPnl: realizedMetric(realized.totalPnl),
     // The fallback walk has no commission data at all, so net PnL is unknown
     // rather than equal to gross.

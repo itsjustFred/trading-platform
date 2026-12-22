@@ -37,6 +37,7 @@ from runner.engines.mtm_equity import (
     describe_basis,
 )
 from runner.engines.rules import resolve_loss_breaker_rule
+from runner.stats import datasets_meta
 from shared import ohlcv_store
 from shared.constants import DATA_DIR
 from shared.loss_breaker import LossBreakerLimits
@@ -301,6 +302,7 @@ class NativeAdapter(EngineAdapter):
         symbol_inputs: dict[str, dict[str, Any]] = {}
         bar_times: dict[str, list[Any]] = {}
         used_timeframes = [config.timeframe]
+        dataset_entries: dict[str, ohlcv_store.DatasetEntry | None] = {}
         symbols_total = max(len(config.symbols), 1)
         total_loaded_bars = 0
         symbol_closes: dict[str, pd.Series] = {}
@@ -405,6 +407,7 @@ class NativeAdapter(EngineAdapter):
                         data_root, symbol, config.timeframe,
                         data_source=config.data_source or "",
                     )
+                    dataset_entries[symbol] = entry
                     asset_class = entry.asset_class if entry is not None else ""
                     cached = {
                         "data": data,
@@ -685,6 +688,7 @@ class NativeAdapter(EngineAdapter):
                 "symbols": config.symbols,
                 "universe": "",
                 "source": "ohlcv",
+                "datasets": datasets_meta(dataset_entries),
                 # A-M4 (D5): shared-equity replay summary for multi-symbol
                 # runs (empty for single-symbol legacy path).
                 "shared_equity": shared_summary,
