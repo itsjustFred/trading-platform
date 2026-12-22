@@ -5710,7 +5710,9 @@ class AlpacaLiveAdapter(BaseLiveAdapter):
                     verdict = await self._recover_exit_reprotection(row, quiet=True)
                     if verdict == "resolved":
                         await self._clear_superseded_markers_after_resolution(symbol, row)
-                    elif not await self._deferred_restore_is_settling(client, row):
+                    elif DEFERRED_RESTORE_KEY in row[
+                        "marker"
+                    ] and not await self._deferred_restore_is_settling(client, row):
                         # The replay ran once; what it left is a refused stop
                         # or was alerted for an operator. Not again per tick.
                         await asyncio.to_thread(
