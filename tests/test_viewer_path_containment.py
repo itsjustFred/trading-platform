@@ -1686,6 +1686,23 @@ def test_a_time_range_reads_a_file_above_the_row_budget(monkeypatch, tmp_path, f
     assert not core._OHLCV_DF_CACHE
 
 
+def test_a_time_range_is_not_answered_from_the_cached_whole_file(monkeypatch, tmp_path):
+    from viewer import core
+
+    monkeypatch.setattr(core, "DATA_DIR", tmp_path)
+    core._OHLCV_DF_CACHE.clear()
+    _write_grouped_bid_ask_store(tmp_path)
+    stamps = pd.date_range("2024-01-01T00:00:00Z", periods=40, freq="1h")
+
+    assert len(core._load_ohlcv_df("EURUSD", "1h")) == 40
+    assert core._OHLCV_DF_CACHE
+    ranged = core._load_ohlcv_df("EURUSD", "1h", time_range=(stamps[8], stamps[12]))
+
+    assert list(ranged["timestamp"]) == list(stamps[8:13])
+    assert len(core._load_ohlcv_df("EURUSD", "1h")) == 40
+    core._OHLCV_DF_CACHE.clear()
+
+
 def test_a_time_range_above_the_row_budget_is_refused_with_the_limit(
     monkeypatch, tmp_path, caplog
 ):
