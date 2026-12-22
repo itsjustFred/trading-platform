@@ -288,6 +288,12 @@ def _aggregate_oos_metrics(folds: list[dict[str, Any]]) -> tuple[float | None, f
         if not curve:
             continue
         daily_equity = _daily_close_series(curve)
+        fold_stats = fold.get("oos_stats") or {}
+        periods = _float_or_none(fold_stats.get("equity_return_periods_per_year"))
+        if periods is not None and periods >= 365.0 and not daily_equity.empty:
+            # A book that counts every calendar day: a day without a bar is a
+            # flat day, as in the fold's own stats, not a day to leave out.
+            daily_equity = daily_equity.asfreq("D").ffill()
         fold_returns: list[float] = []
         for previous_timestamp, timestamp in zip(
             daily_equity.index[:-1], daily_equity.index[1:], strict=False
@@ -303,8 +309,7 @@ def _aggregate_oos_metrics(folds: list[dict[str, Any]]) -> tuple[float | None, f
                 fold_returns.append(float(end / start - 1.0))
         return_values.extend(fold_returns)
         if fold_returns:
-            fold_stats = fold.get("oos_stats") or {}
-            fold_periods.add(_float_or_none(fold_stats.get("equity_return_periods_per_year")))
+            fold_periods.add(periods)
         running = 1.0
         peak = 1.0
         for value in fold_returns:
