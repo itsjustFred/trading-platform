@@ -121,6 +121,17 @@ def test_generated_marker_with_wrong_provenance_fails_closed(tmp_path):
         require_generated_strategy_approval(strategy, strategies_root=tmp_path)
 
 
+def test_generated_marker_with_another_state_fails_closed(tmp_path):
+    strategy = _approved_generated(tmp_path, "x = 1\n")
+    marker = generated_marker_path_for(strategy)
+    changed = marker.read_text(encoding="utf-8").replace('"awaiting_approval"', '"approved"')
+    assert '"approved"' in changed
+    marker.write_text(changed, encoding="utf-8")
+
+    with pytest.raises(StrategyNotApprovedError, match="invalid state"):
+        require_generated_strategy_approval(strategy, strategies_root=tmp_path)
+
+
 def test_force_does_not_bypass_generated_marker_requirement(tmp_path):
     strategy = tmp_path / "generated.py"
     strategy.write_text(
@@ -482,6 +493,16 @@ def test_parameter_defaults_come_from_the_loaded_snapshot(tmp_path, restore_sys_
         assert resolve_strategy_parameters(
             strategy, {"x": 2}, source_bytes=strategy_source_bytes(module)
         ) == {"risk": 1, "x": 2}
+
+
+def test_parameter_defaults_are_decoded_as_the_compiler_decodes_them(tmp_path):
+    from runner.engines.base import resolve_strategy_parameters
+
+    source = "# coding: latin-1\nSTRATEGY_META = {'parameters': {'label': '\xe9'}}\n"
+
+    assert resolve_strategy_parameters(
+        tmp_path / "demo.py", None, source_bytes=source.encode("latin-1")
+    ) == {"label": "\xe9"}
 
 
 def test_approval_check_reads_the_source_once(tmp_path, monkeypatch):

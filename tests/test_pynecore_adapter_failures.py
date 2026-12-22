@@ -211,8 +211,11 @@ def test_pyne_cli_executes_the_approval_bound_bytes(tmp_path, monkeypatch):
     assert copied_bytes and copied_bytes[0] == file_bytes
 
 
-def test_a_run_keeps_the_code_and_defaults_it_read_first(tmp_path, monkeypatch):
+@pytest.mark.parametrize("swap", ["after the first read", "during the first symbol"])
+def test_a_run_keeps_the_code_and_defaults_it_read_first(tmp_path, monkeypatch, swap):
     """A file swapped during the run changes neither the parameters nor the code."""
+    from runner.engines import pynecore_adapter
+
     source = "STRATEGY_META = {{'name': 'pyne_demo', 'parameters': {{'risk': {risk}}}}}\n"
     strategy = _write_strategy(tmp_path)
     strategy.write_text(source.format(risk=1), encoding="utf-8")
@@ -224,10 +227,23 @@ def test_a_run_keeps_the_code_and_defaults_it_read_first(tmp_path, monkeypatch):
     executed: list[str] = []
     fill_parameters: list[int] = []
 
+    real_read = pynecore_adapter.read_strategy_bytes
+
+    def swap_file():
+        strategy.write_text(source.format(risk=99), encoding="utf-8")
+
+    def read_then_swap(path):
+        read = real_read(path)
+        if swap == "after the first read":
+            swap_file()
+        return read
+
+    monkeypatch.setattr(pynecore_adapter, "read_strategy_bytes", read_then_swap)
+
     def fake_run(cmd, *args, **kwargs):
         executed.append(Path(cmd[cmd.index("run") + 1]).read_text(encoding="utf-8"))
         Path(cmd[cmd.index("--trade") + 1]).write_text("", encoding="utf-8")
-        strategy.write_text(source.format(risk=99), encoding="utf-8")
+        swap_file()
         return subprocess.CompletedProcess(cmd, returncode=0, stdout="", stderr="")
 
     monkeypatch.setattr("runner.engines.pynecore_adapter.subprocess.run", fake_run)
