@@ -138,7 +138,9 @@ export interface RealizedTradeStats extends RealizedStats {
 
 /**
  * Reduces the server-computed per-fill realized PnL (#799) into the stats
- * card shape. A fill that closed nothing has neither PnL, outcome nor reason.
+ * card shape. A fill that closed nothing has neither PnL, outcome nor reason,
+ * except after an unpriced fill: the position is unknown then, so every later
+ * fill of that symbol carries the "price" reason.
  */
 export function summarizeFillRealizedPnl(
   fills: readonly {

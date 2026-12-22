@@ -175,6 +175,19 @@ def test_missing_pip_value_marks_closing_fill_unknown_with_reason(monkeypatch):
     assert trades["e2"]["realized_outcome"] == "win"
 
 
+def test_missing_pip_value_leaves_the_account_total_unknown(monkeypatch):
+    rows = [
+        _row("e1", "EURUSD", "buy", 1.1, 1.0, 0, pip_value=1000.0),
+        _row("e2", "EURUSD", "sell", 1.2, 1.0, 5, pip_value=None),
+    ]
+
+    stats = _stats(monkeypatch, rows, broker="ctrader")
+
+    assert stats["total_pnl"] is None
+    assert stats["pip_value_complete"] is False
+    assert "pip" in stats["missing_reasons"]["total_pnl"]
+
+
 def test_missing_price_marks_fill_and_later_closes_unknown_with_reason(monkeypatch):
     rows = [
         _row("e1", "AAPL", "buy", 100.0, 1.0, 0),
