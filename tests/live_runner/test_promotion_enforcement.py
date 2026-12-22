@@ -763,6 +763,22 @@ def test_viewer_activation_of_a_tradeable_internal_deployment_still_checks_promo
     assert database_module.get_live_deployment(did).status == "PAUSED"
 
 
+def test_viewer_activation_of_a_promoted_internal_deployment_still_needs_a_demo_account(
+    strategies_dir: Path, isolated_db_sandbox, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    """A valid promotion does not lift the demo-only block on resume."""
+    database_module, _engine, _data_dir = isolated_db_sandbox
+    did = _paused_internal_deployment(database_module)
+    promote_strategy_file(strategies_dir)
+    response, broker_calls = _activate(monkeypatch, did, broker_confirms_demo=False)
+    assert response.status_code == 409, response.text
+    detail = response.json()["detail"]
+    assert "could not confirm the account is a demo account" in detail
+    assert "Promotion gate refused" not in detail
+    assert broker_calls == ["acc-1"]
+    assert database_module.get_live_deployment(did).status == "PAUSED"
+
+
 def test_viewer_activation_of_an_unresolvable_strategy_is_refused_before_the_broker(
     strategies_dir: Path, isolated_db_sandbox, monkeypatch: pytest.MonkeyPatch
 ) -> None:
