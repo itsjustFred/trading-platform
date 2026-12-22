@@ -227,6 +227,7 @@ _OHLCV_MAX_BYTES = 256 * 1024 * 1024
 _OHLCV_MAX_ROWS = 2_000_000
 _OHLCV_DF_CACHE_LOCK = threading.RLock()
 _OHLCV_SOURCE_SIGNATURE = tuple[tuple[str, int, int], ...]
+_TIME_RANGE = tuple[pd.Timestamp, pd.Timestamp]
 #: Symbol, timeframe and whether the frame carries the ask side.
 _OHLCV_CACHE_KEY = tuple[str, str, bool]
 _OHLCV_DF_CACHE: dict[
@@ -697,9 +698,44 @@ def _parquet_row_count(path: Path) -> int:
     return rows
 
 
+def _utc_timestamp(value: datetime) -> pd.Timestamp:
+    stamp = pd.Timestamp(value)
+    return stamp.tz_localize("UTC") if stamp.tzinfo is None else stamp.tz_convert("UTC")
+
+
+def _row_groups_in_range(
+    parquet_file: pq.ParquetFile, column: str, time_range: _TIME_RANGE
+) -> list[int]:
+    """Row groups that can hold a bar of ``time_range``, by their statistics.
+
+    A group without datetime statistics is kept: its rows are filtered anyway.
+    """
+    metadata = parquet_file.metadata
+    index = parquet_file.schema.names.index(column)
+    groups: list[int] = []
+    for group in range(metadata.num_row_groups):
+        statistics = metadata.row_group(group).column(index).statistics
+        if statistics is not None and statistics.has_min_max:
+            low, high = statistics.min, statistics.max
+            if isinstance(low, datetime) and isinstance(high, datetime):
+                if _utc_timestamp(high) < time_range[0] or _utc_timestamp(low) > time_range[1]:
+                    continue
+        groups.append(group)
+    return groups
+
+
 def _read_parquet_frame_bounded(
-    path: Path, max_rows: int, *, ask_side: bool = False
+    path: Path,
+    max_rows: int,
+    *,
+    ask_side: bool = False,
+    time_range: _TIME_RANGE | None = None,
 ) -> pd.DataFrame | None:
+    """The OHLCV columns of ``path``, or ``None`` above ``max_rows`` rows.
+
+    With ``time_range`` (both ends included) only the rows inside it are kept
+    and counted.
+    """
     row_limit = max(0, int(max_rows))
     parquet_file = pq.ParquetFile(path)
     try:
@@ -727,48 +763,60 @@ def _read_parquet_frame_bounded(
             read_columns += [
                 canonical_names[column] for column in _OHLCV_ASK_COLUMNS if column in canonical_names
             ]
-        columns = read_columns
-        batches = iter(
-            parquet_file.iter_batches(
-                columns=columns,
-                batch_size=min(65_536, max(1, row_limit)),
-            )
+        timestamp_column = canonical_names["timestamp"]
+        batches = parquet_file.iter_batches(
+            columns=read_columns,
+            batch_size=65_536 if time_range else min(65_536, max(1, row_limit)),
+            row_groups=(
+                _row_groups_in_range(parquet_file, timestamp_column, time_range)
+                if time_range
+                else None
+            ),
         )
         frames: list[pd.DataFrame] = []
         rows = 0
-        while True:
-            if rows >= row_limit:
-                extra = next(batches, None)
-                if extra is not None and extra.num_rows:
-                    return None
-                break
-            batch = next(batches, None)
-            if batch is None:
-                break
-            if rows + int(batch.num_rows) > row_limit:
-                return None
+        for batch in batches:
             frame = batch.to_pandas()
-            rows += int(batch.num_rows)
-            if not frame.empty:
-                frames.append(frame)
+            if time_range:
+                stamps = pd.to_datetime(frame[timestamp_column], utc=True, errors="coerce")
+                frame = frame[(stamps >= time_range[0]) & (stamps <= time_range[1])]
+            if frame.empty:
+                continue
+            rows += len(frame)
+            if rows > row_limit:
+                return None
+            frames.append(frame)
         if not frames:
             return pd.DataFrame()
         if len(frames) == 1:
-            return frames[0]
+            return frames[0].reset_index(drop=True)
         return pd.concat(frames, ignore_index=True, sort=False)
     finally:
         parquet_file.close()
 
 
 def _load_ohlcv_df(
-    symbol: str, timeframe: str, *, ask_side: bool = False
+    symbol: str,
+    timeframe: str,
+    *,
+    ask_side: bool = False,
+    time_range: tuple[datetime, datetime] | None = None,
 ) -> pd.DataFrame | None:
     """The stored bars with the canonical OHLCV columns, bounded in size.
 
     ``ask_side=True`` keeps the ``ask_*`` prices a two-sided file has. A
     caller that prices fills needs them: without the ask side the bar-spread
     slippage model charges a fixed-bps guess instead of the stored spread.
+
+    ``time_range`` (both ends included, naive bounds are UTC) loads only those
+    bars, so a file with more than ``_OHLCV_MAX_ROWS`` rows can still serve a
+    short window (#805). Such a frame is never cached.
     """
+    utc_range = (
+        None
+        if time_range is None
+        else (_utc_timestamp(time_range[0]), _utc_timestamp(time_range[1]))
+    )
     normalized_symbol = str(symbol or "").strip().upper()
     normalized_timeframe = normalize_timeframe(str(timeframe or "").strip())
     cache_key = (normalized_symbol, normalized_timeframe, ask_side)
@@ -807,15 +855,15 @@ def _load_ohlcv_df(
     signature: _OHLCV_SOURCE_SIGNATURE = tuple(signature_parts)
 
     with _OHLCV_DF_CACHE_LOCK:
-        cached_entry = _OHLCV_DF_CACHE.get(cache_key)
+        cached_entry = None if utc_range else _OHLCV_DF_CACHE.get(cache_key)
     cached = cached_entry if cached_entry is not None and cached_entry[0] == signature else None
     if cached is not None and cached[2] is not None:
         return cached[2].copy(deep=False)
 
+    total_rows = 0
     if cached is not None:
         total_rows = cached[1]
-    else:
-        total_rows = 0
+    elif utc_range is None:
         for path in matches:
             try:
                 total_rows += _parquet_row_count(path)
@@ -827,13 +875,14 @@ def _load_ohlcv_df(
     if total_rows > _OHLCV_MAX_ROWS:
         _invalidate_ohlcv_cache(cache_key)
         logger.warning(
-            "OHLCV row budget exceeded for %s %s",
+            "OHLCV row budget exceeded for %s %s (limit %d)",
             normalized_symbol,
             normalized_timeframe,
+            _OHLCV_MAX_ROWS,
         )
         return None
 
-    if cached is None:
+    if cached is None and utc_range is None:
         with _OHLCV_DF_CACHE_LOCK:
             _OHLCV_DF_CACHE[cache_key] = (signature, total_rows, None)
 
@@ -845,6 +894,7 @@ def _load_ohlcv_df(
                 path,
                 _OHLCV_MAX_ROWS - materialized_rows,
                 ask_side=ask_side,
+                time_range=utc_range,
             )
         except (ValueError, KeyError, OSError, pa.ArrowException) as exc:
             logger.warning("Could not load OHLCV segment from %s: %s", _log_safe(path), exc)
@@ -852,9 +902,10 @@ def _load_ohlcv_df(
         if frame is None:
             _invalidate_ohlcv_cache(cache_key)
             logger.warning(
-                "OHLCV row budget exceeded while streaming %s %s",
+                "OHLCV row budget exceeded while streaming %s %s (limit %d)",
                 normalized_symbol,
                 normalized_timeframe,
+                _OHLCV_MAX_ROWS,
             )
             return None
         materialized_rows += len(frame)
@@ -891,8 +942,9 @@ def _load_ohlcv_df(
     else:
         merged = merged.drop_duplicates().reset_index(drop=True)
 
-    with _OHLCV_DF_CACHE_LOCK:
-        _OHLCV_DF_CACHE[cache_key] = (signature, total_rows, merged)
+    if utc_range is None:
+        with _OHLCV_DF_CACHE_LOCK:
+            _OHLCV_DF_CACHE[cache_key] = (signature, total_rows, merged)
     return merged.copy(deep=False)
 
 

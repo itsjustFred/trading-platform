@@ -446,14 +446,15 @@ def _trade_stop_distance(trade: Trade) -> float | None:
     return None
 
 
-def _volume_grid_from_meta(trade: Trade) -> tuple[str, float, float] | None:
+def _volume_grid_from_meta(trade: Trade) -> tuple[str, float, float, float] | None:
     """The ``broker_volume`` grid stamped on ``trade.meta`` (#431), validated.
 
-    Returns ``(mode, min_volume, volume_step)`` or ``None`` when the trade
-    carries no stamp. A stamp that exists but is malformed — a renamed key,
-    a missing ``volume_step``, a non-positive step — raises instead of
-    silently disabling the re-floor: a ``refuse`` run that cannot name its
-    grid must fail loudly, not publish off-grid volumes.
+    Returns ``(mode, min_volume, volume_step, unfloored_quantity)`` or
+    ``None`` when the trade carries no stamp. A stamp that exists but is
+    malformed — a renamed key, a missing ``volume_step``, a non-positive step,
+    no size from before the floor (#806) — raises instead of silently
+    disabling the re-floor: a ``refuse`` run that cannot name its grid must
+    fail loudly, not publish off-grid volumes.
     """
     meta = trade.meta or {}
     stamp = meta.get("broker_volume")
@@ -484,12 +485,19 @@ def _volume_grid_from_meta(trade: Trade) -> tuple[str, float, float] | None:
             f"{stamp!r} — expected mode in {{'refuse','round_up'}} and "
             "volume_step > 0"
         )
-    return str(mode), min_volume, volume_step
+    return (
+        str(mode),
+        min_volume,
+        volume_step,
+        _positive_meta_number(trade, "unfloored_quantity"),
+    )
 
 
 def _positive_meta_number(trade: Trade, key: str) -> float:
     stamp = (trade.meta or {}).get(key)
     try:
+        if is_bool_value(stamp):
+            raise TypeError("a boolean is not a number")
         value = float(stamp)  # type: ignore[arg-type]
     except (TypeError, ValueError) as exc:
         raise ValueError(
@@ -554,14 +562,14 @@ def replay_shared_equity(
     fixed-amount sizing is absolute-$) keep their quantity — exposure is
     still summed and PnL still credited, only the re-scale is skipped.
     Proportional trades carrying ``meta["broker_volume"]`` (#431) are
-    re-floored onto that grid after the re-scale; a ``refuse``-mode trade
+    re-scaled from ``meta["unfloored_quantity"]``, the size before the
+    fill-time floor, and floored onto that grid once (#806); a ``refuse``-mode trade
     that lands below the minimum is dropped and counted on
     ``summary["broker_volume_dropped"]`` — a key published only when at
     least one trade carried the stamp, so rule-free replays keep the
     pre-rule key set.
     Proportional trades carrying ``meta["lot_step"]`` (#746) are re-scaled
-    from ``meta["unfloored_quantity"]``, the size before the fill-time floor,
-    and floored onto that step once; one that lands below a single step is
+    and floored the same way; one that lands below a single step is
     dropped and counted on ``summary["lot_step_dropped"]``, published only
     when at least one trade carried the stamp.
     Single-symbol runs must NOT call this (identity modulo rounding — the
@@ -687,7 +695,8 @@ def replay_shared_equity(
             unit_coeff = orig_qty / basis
             new_qty = unit_coeff * shared
             if volume_grid is not None:
-                grid_mode, grid_min, grid_step = volume_grid
+                grid_mode, grid_min, grid_step, unfloored_qty = volume_grid
+                new_qty = unfloored_qty / basis * shared
                 if not math.isfinite(new_qty) or new_qty <= 0:
                     # A NaN shared equity propagates a NaN re-scale —
                     # drop like a non-positive volume instead of crashing

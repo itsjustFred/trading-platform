@@ -866,6 +866,13 @@ export interface LiveAccountStats {
   total_pnl: number | null;
   pnl_complete?: boolean;
   price_unknown_count?: number;
+  /**
+   * #784: false when a closing fill has no stored pip_value on a broker whose
+   * qty unit is not account currency per 1.0 price move (cTrader). The money
+   * figures are then unknown, not wrong; win/loss counts still report.
+   */
+  pip_value_complete?: boolean;
+  pip_value_missing_count?: number;
   total_commission?: number | null;
   commission_unknown_count?: number;
   commission_corrupt_count?: number;
@@ -914,6 +921,12 @@ export interface LiveTradeSlippage {
   broker_ack_at?: string | null;
   /** null: the filled size was not stated or is not usable (G22). */
   filled_qty: number | null;
+  /**
+   * #784: account-currency value of one filled_qty unit per 1.0 price move.
+   * null on rows written before the column existed or when the best-effort
+   * lookup failed; on a pip-value-required account that makes money unknown.
+   */
+  pip_value?: number | null;
   /** null: the fee is not known yet (Alpaca posts crypto fees end of day); not a zero fee. */
   commission: number | null;
   position_size?: number | null;
@@ -937,6 +950,12 @@ export interface LiveTradesResponse {
   account_id: string;
   deployment_ids: string[];
   trades: LiveTradeSlippage[];
+  /**
+   * #784: true when the account's broker qty unit is not account currency per
+   * 1.0 price move (cTrader) or the broker is unknown, so a fill without
+   * `pip_value` has unknown money. Only an explicit false skips it.
+   */
+  pip_value_required?: boolean;
 }
 
 export interface LiveDashboardAccount extends LiveAccount {
