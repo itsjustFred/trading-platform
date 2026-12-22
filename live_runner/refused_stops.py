@@ -62,7 +62,7 @@ def _positive(value: Any) -> float | None:
     return number if math.isfinite(number) and number > 0 else None
 
 
-def refused_stop_from_levels(levels: Mapping[str, Any], qty: float) -> RefusedStop | None:
+def refused_stop_from_levels(levels: Mapping[str, Any], qty: Any) -> RefusedStop | None:
     """The stop described by a protection plan's level keys, or ``None`` without one."""
     stop_price = _positive(levels.get("stop_price"))
     usable_qty = _positive(qty)

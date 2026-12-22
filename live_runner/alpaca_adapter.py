@@ -5966,7 +5966,7 @@ class AlpacaLiveAdapter(BaseLiveAdapter):
         if not to_close or ambiguous:
             return "pending"
         stop_prices = [stop.stop_price for stop in to_close]
-        quote = {
+        quote: dict[str, Any] = {
             "bid": bid if quote_problem is None else None,
             "ask": ask if quote_problem is None else None,
         }
@@ -6189,7 +6189,7 @@ class AlpacaLiveAdapter(BaseLiveAdapter):
             booked = await asyncio.to_thread(
                 get_live_signal_filled_qty_for_broker_order,
                 broker_close_signal_id(entry_signal_id),
-                _bracket_leg_key(_order_attr(order, "id")),
+                _bracket_leg_key(_order_attr(order, "id")) or "",
             )
             error = None
         except Exception as exc:  # except-kind: money-decision
