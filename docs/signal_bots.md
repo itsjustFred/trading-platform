@@ -542,6 +542,28 @@ SL/TP, Exit-Flag) stehen im `discord_signal_received`-Record. Bewusst
 **nicht** drin, weil sie extra Daten bräuchten (Follow-ups): Bid/Ask-Spread
 (braucht Quotes), session-ankererter VWAP, Multi-Window-Perzentile.
 
-**Nächste Schritte (Issue #308, separat).** Jeder Signal bekommt später ein
-Triple-Barrier-Label mit den SL/TP des Bots; daraus wird ein
+**Triple-Barrier-Labels.** `scripts/signal_archive_labels.py` beantwortet für
+jedes archivierte Einstiegssignal, was nach der Nachricht zuerst kam: der
+eigene Stop, das eigene Target oder das Zeitlimit. Pro Archiv-Tag entsteht
+`signal_log/labels/discord_signal_labels-<tag>.jsonl` (abgeleitet, pro Lauf
+komplett neu geschrieben).
+
+- **Einstieg:** Open des ersten Balkens, der zur Nachrichtenzeit oder später
+  beginnt. Der Einstiegsbalken zählt schon mit.
+- **Ausstieg:** Barrierenpreis; öffnet ein Balken jenseits der Barriere, dann
+  dessen Open.
+- **`ambiguous`:** Ein Balken erreicht beide Barrieren. Die Reihenfolge ist aus
+  OHLC nicht ablesbar, gezählt wird der Stop.
+- **`unlabelled`:** Die Daten beantworten die Frage nicht; `reason` nennt den
+  Grund (`missing_stop_or_target`, `levels_on_wrong_side`, `no_ohlcv`,
+  `data_gap`, `data_ends_early`, …). Signale ohne eigenes SL oder TP bekommen
+  also kein Label.
+- `return_r` ist das Ergebnis in Vielfachen des Stop-Abstands, auf
+  Bid-Preisen und ohne Kosten.
+
+```bash
+python -m scripts.signal_archive_labels [--since YYYY-MM-DD] [--until YYYY-MM-DD] [--time-limit-bars N] [--data-source SRC]
+```
+
+**Nächster Schritt (Issue #308, separat).** Aus Features und Labels wird ein
 regularisierter Filter trainiert und walk-forward validiert.

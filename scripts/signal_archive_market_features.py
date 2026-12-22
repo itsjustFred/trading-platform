@@ -49,7 +49,7 @@ _guard.ensure_own_checkout("signal_archive_market_features")
 import argparse
 import json
 import sys
-from collections.abc import Iterator, Mapping
+from collections.abc import Mapping
 from pathlib import Path
 from typing import Any
 
@@ -57,15 +57,22 @@ import pandas as pd
 
 from live_runner.signal_archive import (
     ARCHIVE_DIR_NAME,
-    ARCHIVE_FILE_PREFIX,
     ARCHIVE_SUFFIX,
     market_features_from_frame,
     utcnow_iso,
 )
 from live_runner.signal_sources.execution_timing import timeframe_seconds
+from scripts.signal_archive_common import (
+    archive_day,
+    archive_files,
+    dedupe_key,
+    iter_records,
+    parse_signal_time,
+    signal_fields,
+)
 from shared import ohlcv_store
 from shared.atomic_io import write_text_atomically
-from shared.constants import DATA_DIR, normalize_timeframe
+from shared.constants import DATA_DIR
 from shared.logging import ensure_log_dir, get_logger, route_console_logs_to_stderr
 
 logger = get_logger("signal-archive-features")
@@ -79,85 +86,6 @@ FEATURES_SCHEMA_VERSION = 1
 #: depending on how much history the parquet happens to hold. 250 bars covers
 #: the slowest feature input (SMA50) roughly five times over.
 DEFAULT_LOOKBACK_BARS = 250
-
-
-def _archive_day(path: Path) -> str:
-    """The ``YYYY-MM-DD`` an archive filename carries, or ""."""
-    name = path.name
-    if not (name.startswith(ARCHIVE_FILE_PREFIX) and name.endswith(ARCHIVE_SUFFIX)):
-        return ""
-    return name[len(ARCHIVE_FILE_PREFIX) : -len(ARCHIVE_SUFFIX)]
-
-
-def _archive_files(signal_log_dir: Path, since: str = "", until: str = "") -> list[Path]:
-    """Daily archive files in scope, oldest first."""
-    files = sorted(
-        path
-        for path in signal_log_dir.glob(f"{ARCHIVE_FILE_PREFIX}*{ARCHIVE_SUFFIX}")
-        if _archive_day(path)
-    )
-    if since:
-        files = [p for p in files if _archive_day(p) >= since]
-    if until:
-        files = [p for p in files if _archive_day(p) <= until]
-    return files
-
-
-def _iter_records(path: Path) -> Iterator[dict[str, Any]]:
-    """Parse a JSONL archive file, skipping lines that do not parse."""
-    try:
-        text = path.read_text(encoding="utf-8")
-    except OSError as exc:
-        logger.warning(
-            "Signal archive file unreadable; skipping",
-            extra={"data": {"path": str(path), "error": str(exc)}},
-        )
-        return
-    for line in text.splitlines():
-        line = line.strip()
-        if not line:
-            continue
-        try:
-            record = json.loads(line)
-        except ValueError:
-            # A crash mid-write can leave a partial line; the archive contract
-            # says readers skip it.
-            continue
-        if isinstance(record, dict):
-            yield record
-
-
-def _signal_fields(record: Mapping[str, Any]) -> tuple[str, str, str] | None:
-    """``(symbol, timeframe, message_created_at)`` for an archivable signal.
-
-    Only ``discord_signal_received`` records carry the raw signal; rejected
-    parses have no symbol to join on and are skipped by the caller's count.
-    """
-    if record.get("type") != "discord_signal_received":
-        return None
-    if record.get("parse_status") != "parsed":
-        return None
-    signal = record.get("signal")
-    if not isinstance(signal, Mapping):
-        return None
-    symbol = str(signal.get("symbol") or "").strip().upper()
-    if not symbol:
-        return None
-    timeframe = normalize_timeframe(str(signal.get("timeframe") or ""))
-    created_at = str(record.get("message_created_at") or "").strip()
-    return symbol, timeframe, created_at
-
-
-def _parse_signal_time(created_at: str) -> pd.Timestamp | None:
-    try:
-        moment = pd.Timestamp(created_at)
-    except (ValueError, TypeError):
-        return None
-    if pd.isna(moment):
-        return None
-    if moment.tzinfo is None:
-        moment = moment.tz_localize("UTC")
-    return moment.tz_convert("UTC")
 
 
 def _closed_bars(frame: pd.DataFrame, signal_time: pd.Timestamp, bar_seconds: int) -> pd.DataFrame:
@@ -253,7 +181,7 @@ def enrich_record(
         "features": {},
         "skip_reason": None,
     }
-    fields = _signal_fields(record)
+    fields = signal_fields(record)
     if fields is None:
         out["skip_reason"] = (
             "not_a_parsed_received_signal"
@@ -264,7 +192,7 @@ def enrich_record(
     symbol, timeframe, created_at = fields
     out["symbol"] = symbol
     out["timeframe"] = timeframe or None
-    signal_time = _parse_signal_time(created_at)
+    signal_time = parse_signal_time(created_at)
     if signal_time is None:
         out["skip_reason"] = "bad_message_created_at"
         return out
@@ -301,28 +229,6 @@ def enrich_record(
     return out
 
 
-def _dedupe_key(record: Mapping[str, Any]) -> tuple[str, str, str] | None:
-    """Dedupe identity of a record, or ``None`` when it is never deduped.
-
-    Only ``discord_signal_received`` records dedupe: a restart can re-archive
-    the same message, and one message can also be *received* by two bot
-    listeners running different parsers, so the key carries the listener
-    identity (``bot_name``/``account_id``) next to the message id. Every
-    other record type - ``discord_signal_decision`` shares the received
-    record's ``discord_message_id`` - always produces its own sidecar record.
-    """
-    if record.get("type") != "discord_signal_received":
-        return None
-    message_id = str(record.get("discord_message_id") or "")
-    if not message_id:
-        return None
-    return (
-        message_id,
-        str(record.get("bot_name") or ""),
-        str(record.get("account_id") or ""),
-    )
-
-
 def process_archive_file(
     input_path: Path,
     output_path: Path,
@@ -336,9 +242,9 @@ def process_archive_file(
     counts = {"records": 0, "features": 0, "skipped": 0, "duplicates": 0}
     lines: list[str] = []
     seen = seen_keys if seen_keys is not None else set()
-    for record in _iter_records(input_path):
+    for record in iter_records(input_path):
         counts["records"] += 1
-        key = _dedupe_key(record)
+        key = dedupe_key(record)
         if key is not None:
             if key in seen:
                 # A restart can re-archive the same message; the sidecar is
@@ -365,7 +271,7 @@ def process_archive_file(
 
 
 def _features_path_for(input_path: Path, out_dir: Path) -> Path:
-    return out_dir / f"{FEATURES_FILE_PREFIX}{_archive_day(input_path)}{ARCHIVE_SUFFIX}"
+    return out_dir / f"{FEATURES_FILE_PREFIX}{archive_day(input_path)}{ARCHIVE_SUFFIX}"
 
 
 def main(argv: list[str] | None = None) -> int:
@@ -416,7 +322,7 @@ def main(argv: list[str] | None = None) -> int:
     )
     output_dir.mkdir(parents=True, exist_ok=True)
 
-    files = _archive_files(signal_log_dir, since=args.since, until=args.until)
+    files = archive_files(signal_log_dir, since=args.since, until=args.until)
     if not files:
         logger.info(
             "No signal archive files in scope",
