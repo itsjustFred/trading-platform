@@ -2300,7 +2300,18 @@ def test_parked_signal_exit_on_a_zero_print_open_fails_closed():
         _fallback_engine(0.01).run(frame, strategy)
 
 
-def test_signal_with_stop_equal_to_entry_is_refused_and_run_continues(caplog):
+@pytest.mark.parametrize(
+    ("parameters", "risk_per_trade_pct"),
+    [
+        (None, 0.01),
+        # Without a percentage risk nothing behind the fixed-risk branch refuses.
+        ({"fixed_risk_amount": 500.0, "tick_value": 1.0, "tick_size": 1.0}, None),
+    ],
+    ids=["percent_risk", "fixed_risk"],
+)
+def test_signal_with_stop_equal_to_entry_is_refused_and_run_continues(
+    caplog, parameters, risk_per_trade_pct
+):
     # #801: one signal whose stop equals its entry price used to abort the
     # whole run with "entry_price and stop_loss must differ for risk sizing".
     # Only that entry is refused, it is marked in the result, and the other
@@ -2332,7 +2343,9 @@ def test_signal_with_stop_equal_to_entry_is_refused_and_run_continues(caplog):
         return signals
 
     with caplog.at_level(logging.WARNING, logger="runner.engine_pkg.trading_engine"):
-        result = _engine().run(frame, strategy)
+        result = _engine(
+            parameters, risk_per_trade_pct=risk_per_trade_pct
+        ).run(frame, strategy)
 
     assert [trade.entry_time for trade in result.trades] == [
         timestamps[1].isoformat(),
