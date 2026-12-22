@@ -3,7 +3,6 @@
 import ast
 import math
 from datetime import datetime, timedelta, timezone
-from types import SimpleNamespace
 
 import pytest
 
@@ -1700,7 +1699,8 @@ def test_moments_of_a_constant_growth_curve_are_undefined():
     assert daily_returns_moments(curve) is None
 
 
-def _recorded_books(datasets, **context):
+def _recorded_convention(datasets, **context):
+    """Periods and trading dates of January 2024 for a book with these datasets."""
     meta = {
         "symbols": list(datasets),
         "source": "ohlcv",
@@ -1710,32 +1710,54 @@ def _recorded_books(datasets, **context):
         },
         "execution_context": context,
     }
-    result = SimpleNamespace(meta=SimpleNamespace(data=meta), trades=[])
-    resolved = stats_module._result_venue_context(result)
-    return resolved["data_source"], resolved["asset_class"]
+    curve = [
+        EquityPoint(time=f"2024-01-{day:02d}T23:00:00+00:00", equity=10_000.0 + day)
+        for day in range(1, 32)
+    ]
+    return _resolve_return_convention(
+        equity_curve=curve, **stats_module.venue_context(meta)
+    )
 
 
 @pytest.mark.parametrize(
-    ("datasets", "context", "expected"),
+    ("datasets", "context", "periods", "holiday_trades", "saturday_trades"),
     [
-        ({"A": ("yfinance", "equity")}, {}, ("yfinance", "equity")),
-        # A source the run named explicitly still wins.
-        ({"A": ("yfinance", "equity")}, {"data_source": "x"}, ("x", "equity")),
-        # A mixed book has no single source or class.
-        ({"A": ("s1", "crypto"), "B": ("s2", "equity")}, {}, (None, None)),
+        ({"A": ("yfinance", "equity")}, {}, 252, False, False),
+        # Two US sources and classes in one book are still one US calendar.
+        ({"A": ("yfinance", "etf"), "B": ("dolthub", "equity")}, {}, 252, False, False),
+        # A venue that is not on US sessions keeps the US holiday a trading day.
+        ({"A": ("yfinance", "equity"), "B": ("dukascopy", "equity")}, {}, 252, True, False),
+        ({"A": ("dukascopy", "equity"), "B": ("other", "equity")}, {}, 252, True, False),
+        ({"A": ("s1", "crypto"), "B": ("s2", "crypto")}, {}, 365, True, True),
+        ({"A": ("s1", "crypto"), "B": ("yfinance", "equity")}, {}, 252, True, True),
+        # A source the run named explicitly wins over the record.
+        ({"A": ("yfinance", "equity")}, {"data_source": "dukascopy"}, 252, True, False),
         # An unclassified dataset is unknown, never the placeholder "ohlcv".
-        ({"A": ("", "")}, {}, (None, None)),
+        ({"A": ("", "")}, {}, 252, True, False),
     ],
 )
-def test_recorded_datasets_decide_the_venue_context(datasets, context, expected):
-    assert _recorded_books(datasets, **context) == expected
+def test_every_symbol_keeps_the_calendar_of_its_recorded_dataset(
+    datasets, context, periods, holiday_trades, saturday_trades
+):
+    resolved_periods, dates = _recorded_convention(datasets, **context)
+
+    assert resolved_periods == periods
+    assert (datetime(2024, 1, 15, tzinfo=timezone.utc).date() in dates) is holiday_trades  # MLK Day
+    assert (datetime(2024, 1, 13, tzinfo=timezone.utc).date() in dates) is saturday_trades
 
 
 @pytest.mark.parametrize("record", [None, "yfinance", ["yfinance"], 42])
 def test_an_unreadable_dataset_record_is_unknown(record):
     meta = {"symbols": ["A"], "source": "ohlcv", "datasets": {"A": record}}
-    result = SimpleNamespace(meta=SimpleNamespace(data=meta), trades=[])
 
-    resolved = stats_module._result_venue_context(result)
+    context = stats_module.venue_context(meta)
 
-    assert (resolved["data_source"], resolved["asset_class"]) == (None, None)
+    assert context["symbol_venues"] == {"A": (None, None)}
+    assert context["data_source"] is None
+
+
+def test_an_artifact_without_a_record_keeps_the_old_lookup():
+    context = stats_module.venue_context({"symbols": ["A"], "source": "yfinance"})
+
+    assert context["data_source"] == "yfinance"
+    assert context["symbol_venues"] == {}

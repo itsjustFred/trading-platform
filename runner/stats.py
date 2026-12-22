@@ -68,6 +68,10 @@ except ImportError:
     logger.warning("quantstats not installed — falling back to manual calculations")
 
 
+#: ``(source, asset class)`` of the dataset behind one symbol.
+SymbolVenue = tuple[str | None, str | None]
+
+
 def compute_stats(
     trades: list[Trade],
     initial_capital: float = 100_000.0,
@@ -80,6 +84,7 @@ def compute_stats(
     data_source: str | None = None,
     asset_class: str | None = None,
     data_dir: str | Path | None = None,
+    symbol_venues: Mapping[str, SymbolVenue] | None = None,
 ) -> dict[str, Any]:
     """Compute comprehensive performance metrics from a list of trades.
 
@@ -96,6 +101,8 @@ def compute_stats(
         asset_class: Book-level asset class, forwarded to venue-calendar
             resolution.
         data_dir: Data root for cached broker venue calendars.
+        symbol_venues: Source and class per symbol; they win over the
+            book-level ``data_source`` and ``asset_class``.
 
     Returns:
         Dictionary of metric name → value.
@@ -186,6 +193,7 @@ def compute_stats(
             data_source=data_source,
             asset_class=asset_class,
             data_dir=data_dir,
+            symbol_venues=symbol_venues,
         )
         daily_returns = _daily_returns_from_equity_curve(
             equity_curve, trading_dates=trading_dates
@@ -459,8 +467,7 @@ def book_asset_class(
 ) -> str | None:
     """Best-effort book-level asset class for the Sharpe convention (#229).
 
-    Explicit ``asset_class`` metadata wins, then the class the engine recorded
-    for the datasets it read (``datasets_meta``). Otherwise it is recovered
+    Explicit ``asset_class`` metadata wins. Otherwise the class is recovered
     from the manifest OHLCV store's dataset entry via
     ``runner.engines.contract`` — the same classification the data path
     itself carries. A book only gets a class when EVERY symbol resolves to
@@ -471,9 +478,6 @@ def book_asset_class(
     explicit = meta_data.get("asset_class") or execution_context.get("asset_class")
     if explicit:
         return str(explicit)
-    recorded = _recorded_dataset_values(meta_data, symbols, "asset_class")
-    if recorded and all(recorded):
-        return recorded[0] if len(set(recorded)) == 1 else None
     if not data_dir or not symbols:
         return None
 
@@ -541,52 +545,71 @@ def datasets_meta(
     }
 
 
-def _recorded_dataset_values(
-    meta_data: Mapping[str, Any], symbols: Sequence[str], field: str
-) -> list[str]:
-    """``field`` of every symbol's recorded dataset; empty when none was recorded."""
+def _recorded_symbol_venues(
+    meta_data: Mapping[str, Any],
+    data_source: str | None,
+    asset_class: str | None,
+) -> dict[str, SymbolVenue]:
+    """Source and class per symbol from ``datasets_meta``; empty without a record.
+
+    A source the run named and an explicit book class win over the record.
+    """
     datasets = meta_data.get("datasets")
-    if not isinstance(datasets, dict) or not datasets:
-        return []
-    records = [datasets.get(symbol) for symbol in symbols]
-    return [
-        str(record.get(field) or "") if isinstance(record, dict) else ""
-        for record in records
-    ]
+    if not isinstance(datasets, dict):
+        return {}
+    venues: dict[str, SymbolVenue] = {}
+    for symbol, record in datasets.items():
+        fields = record if isinstance(record, dict) else {}
+        venues[str(symbol).strip().upper()] = (
+            data_source or str(fields.get("source") or "") or None,
+            asset_class or str(fields.get("asset_class") or "") or None,
+        )
+    return venues
 
 
-def _result_venue_context(result: BacktestResult) -> dict[str, Any]:
-    """Venue/asset-class context a persisted result carries for stats (#229).
+def venue_context(
+    meta_data: Mapping[str, Any], trade_symbols: Sequence[str] = ()
+) -> dict[str, Any]:
+    """The venue arguments ``compute_stats`` takes, from an artifact's ``meta.data``.
 
     ``execution_context`` is written at run time and wins; the datasets the
-    engine recorded come next. ``meta.data["source"]`` is the fallback for
-    older artifacts only: the engines write a constant there.
+    engine recorded come next, one venue per symbol, so a book that mixes
+    sources or classes keeps every symbol's own calendar. ``source`` is the
+    fallback for older artifacts only: the engines write a constant there.
     """
-    meta_data = result.meta.data or {}
-    execution_context = meta_data.get("execution_context") or {}
+    execution_context = meta_data.get("execution_context")
+    if not isinstance(execution_context, dict):
+        execution_context = {}
     symbols = (
-        execution_context.get("symbols")
-        or meta_data.get("symbols")
-        or [trade.symbol for trade in result.trades if getattr(trade, "symbol", "")]
+        execution_context.get("symbols") or meta_data.get("symbols") or trade_symbols
     )
-    symbol_list = [str(symbol) for symbol in (symbols or []) if str(symbol or "").strip()]
-    recorded_sources = _recorded_dataset_values(meta_data, symbol_list, "source")
-    data_source = execution_context.get("data_source") or None
-    if data_source is None and recorded_sources:
-        # One source for the whole book, or none: a mixed book has no single one.
-        unique = set(recorded_sources)
-        data_source = (unique.pop() if len(unique) == 1 else "") or None
-    elif data_source is None:
+    symbol_list = [str(symbol) for symbol in symbols if str(symbol or "").strip()]
+    named_source = execution_context.get("data_source") or None
+    explicit_class = (
+        meta_data.get("asset_class") or execution_context.get("asset_class") or None
+    )
+    symbol_venues = _recorded_symbol_venues(meta_data, named_source, explicit_class)
+    data_source = named_source
+    if data_source is None and not symbol_venues:
         data_source = meta_data.get("source") or None
     data_dir = execution_context.get("data_dir") or meta_data.get("data_dir")
     return {
         "symbols": symbol_list or None,
         "data_source": data_source,
         "asset_class": book_asset_class(
-            meta_data, execution_context, symbol_list, data_source, data_dir
+            dict(meta_data), execution_context, symbol_list, data_source, data_dir
         ),
         "data_dir": data_dir,
+        "symbol_venues": symbol_venues,
     }
+
+
+def _result_venue_context(result: BacktestResult) -> dict[str, Any]:
+    """``venue_context`` of a result, naming its trades' symbols if no other are."""
+    return venue_context(
+        result.meta.data or {},
+        [trade.symbol for trade in result.trades if getattr(trade, "symbol", "")],
+    )
 
 
 def compute_stats_for_result(
@@ -885,6 +908,7 @@ def _resolve_return_convention(
     data_source: str | None,
     asset_class: str | None,
     data_dir: str | Path | None,
+    symbol_venues: Mapping[str, SymbolVenue] | None = None,
 ) -> tuple[float, set[dt.date] | None]:
     """Sharpe/Sortino annualisation convention for this equity curve (#229).
 
@@ -924,19 +948,22 @@ def _resolve_return_convention(
     # The declared class decides, also against a broker schedule cached for the
     # symbol: otherwise the same dataset would annualise at 365 or 252 days
     # depending on whether someone fetched that schedule (#596).
-    declared_crypto = (
-        str(asset_class or "").strip().lower() in venue_calendar.CRYPTO_ASSET_CLASSES
-    )
     for symbol in normalized_symbols:
-        if declared_crypto:
+        symbol_source, symbol_class = (symbol_venues or {}).get(
+            symbol, (data_source, asset_class)
+        )
+        if (
+            str(symbol_class or "").strip().lower()
+            in venue_calendar.CRYPTO_ASSET_CLASSES
+        ):
             calendars.append(venue_calendar.ContinuousCalendar())
             continue
         try:
             calendars.append(
                 venue_calendar.resolve_venue_calendar(
                     symbol=symbol,
-                    asset_class=asset_class,
-                    source=data_source,
+                    asset_class=symbol_class,
+                    source=symbol_source,
                     data_dir=str(data_dir) if data_dir else "",
                 )
             )
