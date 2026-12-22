@@ -1075,10 +1075,64 @@ once per lost leg and writes a
 `alpaca_expired_entry_stop_heal` audit row; heals only run when the ledger
 proves the position is a single deployment's open lot matching the broker
 quantity, no exit is in flight, and no `exit_reprotection` marker is
-pending. A position left without a working protective stop for any other
+pending (such a marker has its own retry, see below). A position left without a working protective stop for any other
 reason still surfaces as the reconciler's
 `position_without_protective_stop` finding (entry halt after the
 consecutive-mismatch threshold).
+
+### A recorded stop the market has already passed (#770)
+
+An exit cancels the position's bracket before it is sent. When the exit is then
+refused, or the process dies in between, the recorded stop goes back. Alpaca
+refuses that stop once the market is through it (`42210000 stop price must be
+less than current price`). The position is then closed at market in the regular
+session, and a CRITICAL alert says so (maintainer decision 2026-12-22). It is
+what the stop would have done.
+
+When it closes (`live_runner/alpaca_adapter.py::AlpacaLiveAdapter._settle_refused_stops`):
+
+- Right after the refused exit, in the connect-time replay after a restart, and
+  on the maintenance tick (every 60 s while the market is open, every 5 minutes
+  otherwise) for as long as the stop is owed.
+- A usable quote must show the market through the stop: the bid at or below a
+  long's stop, the ask at or above a short's. Without a usable quote, only the
+  broker's refusal with exactly that reason, in the same pass, counts. A usable
+  quote on the safe side always wins over the refusal.
+- With neither proof, or outside the regular session, nothing is sold. The alert
+  stays and the next pass tries again. If the market came back, the stop and
+  target are placed again and nothing is closed.
+- It waits while the exit, another reducing order or a stop with an unknown
+  outcome may still work. It also waits while the exit's own cancels settle; that
+  case no longer needs a restart to be restored.
+- It sells at most the shares the refused stop covered, the uncovered part of the
+  broker position, and what the deployment's ledger holds beyond working
+  protection. A sibling deployment's shares are not sold.
+
+The order is a DAY market order with the client order id
+`{entry}-reprotect-close-...`, written to the `exit_reprotection` marker before it
+is sent. A restart looks that id up first and never sends a second order beside
+it. The fill is booked against the entry signal, and the marker is cleared only
+when the broker reports the close filled.
+
+Alerts carry `data.alert = stop_through_market_close` and a `reason`, once per
+reason and exit for the life of the process:
+
+| `reason` | Meaning | What to do |
+|---|---|---|
+| `closing_at_market` | The close is at the broker; symbol, quantity, stop and quote are in the data | Nothing |
+| `waiting_for_session` | Unprotected until the regular session opens | Close by hand if you do not want to wait |
+| `close_refused` | The broker refused the close; every pass retries | Read `submit_error`, close by hand if it persists |
+| `close_failed` | The close was cancelled or expired before it filled | The next pass decides again |
+| `close_outcome_unknown` | The broker could not say whether it took the close | Look up `client_order_id`; nothing else is sent |
+| `close_unproven` | At the broker for more than a minute without a fill | Check for a halt in the symbol |
+| `close_not_attributable` | The ledger does not show the shares as this deployment's | Reconcile the ledger, then protect or close by hand |
+| `close_not_recorded` | The order id could not be stored, so nothing was sent | Check the database |
+| `close_not_booked` | Closed, but the fill is not in the ledger | The next connect books it |
+| `protection_unreadable`, `stop_missing_beside_target` | Other protection makes the quantity unclear | Reconcile by hand |
+| `retry_failed` | A pass raised | Read `error`; the next pass retries |
+
+Not yet run on paper: the refusal wording for a **buy** stop is assumed to mirror
+the sell wording. If it differs, a short is closed on the quote alone.
 
 Unreadable broker state is a mismatch (fail closed), but it must not flap: a
 deployment's entries are halted only after
