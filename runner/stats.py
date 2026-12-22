@@ -255,6 +255,10 @@ def compute_stats(
                     rf=risk_free_rate,
                     periods=annualization_periods,
                 )
+                if float(returns_series.std()) <= _CONSTANT_RETURNS_STD:
+                    # quantstats divides by the rounding residue and returns ~1e14.
+                    sharpe_ratio = None
+                    undefined_metrics.add("sharpe_ratio")
                 sortino_ratio = _safe_qs(
                     qs.stats.sortino,
                     returns_series,
@@ -279,7 +283,7 @@ def compute_stats(
                 sortino_ratio = _sortino_manual(
                     daily_returns, risk_free_rate, periods_per_year=annualization_periods
                 )
-                psr = _probabilistic_sharpe_manual(daily_returns)
+                psr = _probabilistic_sharpe(pd.Series(daily_returns, dtype=float))
                 if psr is None:
                     undefined_metrics.add("psr")
             elif return_frequency == UNKNOWN_RETURN_FREQUENCY:
@@ -1352,8 +1356,8 @@ def _sharpe_manual(
     mean_excess = sum(excess) / len(excess)
     variance = sum((value - mean_excess) ** 2 for value in excess) / (len(excess) - 1)
     std = math.sqrt(variance) if variance > 0 else 0
-    if std == 0:
-        return 0.0
+    if std <= _CONSTANT_RETURNS_STD:
+        return math.nan  # no dispersion: undefined, as on the quantstats path
     return (mean_excess / std) * math.sqrt(periods_per_year)
 
 
@@ -1385,14 +1389,20 @@ def _sortino_manual(
     downside_variance = sum(min(value, 0.0) ** 2 for value in excess) / len(excess)
     downside_std = math.sqrt(downside_variance) if downside_variance > 0 else 0
     if downside_std == 0:
-        return 0.0
+        return math.nan  # no losing day: undefined, as on the quantstats path
     return (mean_excess / downside_std) * math.sqrt(periods_per_year)
+
+
+#: Standard deviation of daily returns at or below which the series counts as constant.
+#: Float rounding leaves a constant series around 1e-16 instead of exactly 0; a series with
+#: real dispersion is many orders of magnitude above this.
+_CONSTANT_RETURNS_STD = 1e-12
 
 
 def _probabilistic_sharpe(
     returns_series: pd.Series, sr_benchmark: float = 0.0
 ) -> float | None:
-    """Probabilistic Sharpe Ratio using returns series (QuantStats path).
+    """Probabilistic Sharpe Ratio of a returns series, with or without quantstats.
     PSR = Φ((SR - SR*) × √(n-1) / √(1 - skew×SR + ((kurt-1)/4)×SR²))
     Uses per-observation (non-annualized) SR for correct PSR calculation.
     """
@@ -1402,7 +1412,7 @@ def _probabilistic_sharpe(
             return None
         mean_r = float(returns_series.mean())
         std_r = float(returns_series.std())
-        if std_r == 0:
+        if std_r <= _CONSTANT_RETURNS_STD:
             return None
         sr_obs = mean_r / std_r  # per-observation Sharpe (NOT annualized)
         skew = float(returns_series.skew())
@@ -1411,26 +1421,6 @@ def _probabilistic_sharpe(
     except Exception:  # except-kind: best-effort - PSR failure degrades to undefined (None)
         logger.debug("Probabilistic Sharpe computation failed", exc_info=True)
         return None
-
-
-def _probabilistic_sharpe_manual(
-    returns: list[float], sr_benchmark: float = 0.0
-) -> float | None:
-    """PSR from raw returns list (manual fallback). Uses per-observation SR."""
-    n = len(returns)
-    if n < 10:
-        return None
-    mean = sum(returns) / n
-    m2 = sum((r - mean) ** 2 for r in returns) / n
-    std = math.sqrt(m2) if m2 > 0 else 0
-    if std == 0:
-        return None
-    sr_obs = mean / std
-    m3 = sum((r - mean) ** 3 for r in returns) / n
-    m4 = sum((r - mean) ** 4 for r in returns) / n
-    skew = m3 / (std**3)
-    kurt = m4 / (std**4)  # raw kurtosis
-    return _psr_formula(sr_obs, sr_benchmark, n, skew, kurt)
 
 
 def _psr_formula(sr: float, sr_bench: float, n: int, skew: float, kurt: float) -> float | None:
@@ -1464,8 +1454,8 @@ def daily_returns_moments(
     DSR moments on the identical observation set.
 
     Returns ``None`` when the moments are undefined: fewer than four daily
-    returns (sample kurtosis needs four), or a standard deviation that is zero
-    or undefined. Keys:
+    returns (sample kurtosis needs four), or a standard deviation that is
+    undefined or zero up to float rounding. Keys:
 
     - ``count``: number of daily return observations
     - ``sharpe_per_obs``: per-observation Sharpe, NOT annualised
@@ -1478,8 +1468,7 @@ def daily_returns_moments(
     if returns is None or len(returns) < 2:
         return None
     std_r = float(returns.std())
-    # A standard deviation is never negative, so "<= 0" is exactly "is zero".
-    if not math.isfinite(std_r) or std_r <= 0.0:
+    if not math.isfinite(std_r) or std_r <= _CONSTANT_RETURNS_STD:
         return None
     skew = float(returns.skew())
     kurtosis = float(returns.kurtosis()) + 3.0

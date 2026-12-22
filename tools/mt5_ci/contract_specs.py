@@ -16,6 +16,13 @@ from __future__ import annotations
 
 from dataclasses import dataclass
 
+#: The calc_mode names ``ImportCustomSymbol.mq5`` maps to an
+#: ENUM_SYMBOL_CALC_MODE. A name outside this set has no safe default —
+#: the EA must fail the import rather than silently fall back to forex
+#: margin/profit maths (#758). ``tests/tools/test_mt5_ci_import_symbol.py``
+#: pins this set to the names the .mq5 actually accepts.
+CALC_MODES = frozenset({"forex", "cfd", "cfdindex", "cfdleverage"})
+
 
 @dataclass(frozen=True)
 class ContractSpec:
@@ -32,7 +39,15 @@ class ContractSpec:
     currency_base: str
     currency_profit: str
     currency_margin: str
-    calc_mode: str  # forex | cfd | cfdindex | cfdleverage
+    calc_mode: str  # one of CALC_MODES
+
+    def __post_init__(self) -> None:
+        if self.calc_mode not in CALC_MODES:
+            raise ValueError(
+                f"calc_mode {self.calc_mode!r} is not one of "
+                f"{sorted(CALC_MODES)}; ImportCustomSymbol.mq5 cannot map it "
+                "and would silently import forex margin/profit maths"
+            )
 
     @property
     def custom_symbol(self) -> str:

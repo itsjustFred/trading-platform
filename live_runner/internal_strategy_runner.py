@@ -186,6 +186,7 @@ from live_runner.shutdown import BrokerMutationGate
 from live_runner.signal_sources.execution_timing import timeframe_seconds
 from live_runner.symbol_class import classify_symbol
 from risk.models import TradeSignal
+from runner.approval_gate import strategy_source_bytes
 from runner.engine_pkg.orders import OrderType
 from runner.engine_pkg.trading_engine import TRADE_ENGINE_MAX_POSITIONS, TradeEngine
 from runner.engines.base import resolve_strategy_parameters
@@ -948,7 +949,9 @@ class InternalStrategyRunner:
             generate_signals = getattr(module, "generate_signals", None)
             if not callable(generate_signals):
                 raise ValueError("strategy module does not define generate_signals")
-            parameters = resolve_strategy_parameters(path, None)
+            parameters = resolve_strategy_parameters(
+                path, None, source_bytes=strategy_source_bytes(module)
+            )
             engine_symbol = str(deployment.symbols[0] if deployment.symbols else "")
             # #556: the bundle's engine config comes from the same shared
             # request->config builder every backtest entry point uses —

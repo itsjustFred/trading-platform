@@ -536,3 +536,32 @@ def test_agent_step_one_prompt_recommends_native_first():
 
     prompt = step_one_developer_prompt(requested_engine=None)
     assert "native" in prompt
+
+
+def test_native_run_uses_the_parameter_defaults_of_the_loaded_source(
+    monkeypatch, tmp_path: Path
+):
+    """A file swapped right after the load must not change the defaults (#735)."""
+    from runner.engines import native_adapter
+
+    source = (
+        "import pandas as pd\n\n"
+        "STRATEGY_META = {{'parameters': {{'lookback': {lookback}}}}}\n\n\n"
+        "def generate_signals(df, params):\n"
+        "    empty = pd.Series(False, index=df.index)\n"
+        "    return empty, empty, {{}}, []\n"
+    )
+    strategy = tmp_path / "swapped_strategy.py"
+    _write_strategy(strategy, source.format(lookback=1))
+    real_load = native_adapter.load_strategy_module
+
+    def _load_then_swap(path):
+        module = real_load(path)
+        _write_strategy(strategy, source.format(lookback=99))
+        return module
+
+    monkeypatch.setattr(native_adapter, "load_strategy_module", _load_then_swap)
+
+    result = native_adapter.NativeAdapter().run(_native_run_config(tmp_path), str(strategy))
+
+    assert result.meta.parameters["lookback"] == 1

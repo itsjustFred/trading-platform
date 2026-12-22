@@ -9,6 +9,7 @@ parsed trade with logic-relevant indicator values in trade.meta.
 from __future__ import annotations
 
 import ast
+import copy
 import csv
 import inspect
 import logging
@@ -24,7 +25,10 @@ from typing import Any
 import pandas as pd
 
 from runner.agent_process import build_backtest_child_env
-from runner.approval_gate import require_generated_strategy_approval
+from runner.approval_gate import (
+    read_strategy_bytes,
+    require_generated_strategy_approval,
+)
 from runner.codegen_safety import BANNED_CALL_NAMES, import_root
 from runner.engines import contract
 from runner.engines._drawings import _normalize_drawings
@@ -286,10 +290,15 @@ class PyneCoreAdapter(EngineAdapter):
         strategy_path: str,
         progress_callback: ProgressCallback | None = None,
     ) -> BacktestResult:
-        require_generated_strategy_approval(strategy_path)
         config = _frozen_signal_exit_fill(config)
+        # One read for the whole run: the approval, the parameter defaults, the
+        # helpers and the copy the CLI executes for every symbol.
+        strategy_bytes = read_strategy_bytes(strategy_path)
+        require_generated_strategy_approval(strategy_path, source_bytes=strategy_bytes)
         data_root = Path(config.data_dir) if config.data_dir else DATA_DIR
-        resolved_parameters = resolve_strategy_parameters(strategy_path, config.parameters)
+        resolved_parameters = resolve_strategy_parameters(
+            strategy_path, config.parameters, source_bytes=strategy_bytes
+        )
         # #84: missing fee/slippage config is a hard error, never silent gross.
         fee_model = resolve_fee_model(resolved_parameters)
         # Fail before any per-symbol work when the CLI is absent.
@@ -301,7 +310,7 @@ class PyneCoreAdapter(EngineAdapter):
         trade_counter = 0
         total_bars = 0
         strategy_name, context_builder, drawings_builder = _load_strategy_artifacts(
-            strategy_path, config.strategy_name
+            strategy_path, config.strategy_name, strategy_bytes
         )
 
         for symbol in config.symbols:
@@ -324,7 +333,14 @@ class PyneCoreAdapter(EngineAdapter):
 
             total_bars += len(df)
             trades, symbol_stats = self._run_pyne_for_symbol(
-                config, strategy_path, symbol, df, context_builder, trade_counter
+                config,
+                strategy_path,
+                strategy_bytes,
+                copy.deepcopy(resolved_parameters),
+                symbol,
+                df,
+                context_builder,
+                trade_counter,
             )
             asset_class = _infer_asset_class(entry)
             asset_classes[str(symbol).upper()] = asset_class
@@ -370,13 +386,14 @@ class PyneCoreAdapter(EngineAdapter):
         self,
         config: BacktestConfig,
         strategy_path: str,
+        strategy_bytes: bytes,
+        resolved_parameters: dict[str, Any],
         symbol: str,
         df: Any,
         context_builder: Any,
         trade_counter: int,
     ) -> tuple[list[Trade], dict[str, Any]]:
         """Run the pyne CLI for one symbol and parse its trade/stats output."""
-        resolved_parameters = resolve_strategy_parameters(strategy_path, config.parameters)
         trade_context = _build_trade_context(context_builder, df, resolved_parameters)
         trades: list[Trade] = []
         stats: dict[str, Any] = {}
@@ -386,7 +403,8 @@ class PyneCoreAdapter(EngineAdapter):
             workdir_path = tmpdir_path / "workdir"
             workdir_path.mkdir()
             strategy_copy_path = tmpdir_path / Path(strategy_path).name
-            strategy_copy_path.write_text(Path(strategy_path).read_text())
+            # The CLI executes the copy, so it gets the very bytes ``run`` checked.
+            strategy_copy_path.write_bytes(strategy_bytes)
 
             csv_path = tmpdir_path / f"{symbol}_{config.timeframe}.csv"
             df[["timestamp", "open", "high", "low", "close", "volume"]].to_csv(
@@ -614,10 +632,13 @@ def _pyne_meta(
     )
 
 
-def _load_strategy_artifacts(path: str, fallback_name: str) -> tuple[str, Any, Any]:
+def _load_strategy_artifacts(
+    path: str, fallback_name: str, source_bytes: bytes | None = None
+) -> tuple[str, Any, Any]:
     source_path = Path(path).resolve()
-    source = source_path.read_text()
-    tree = ast.parse(source, filename=str(source_path))
+    if source_bytes is None:
+        source_bytes = read_strategy_bytes(source_path)
+    tree = ast.parse(source_bytes, filename=str(source_path))
 
     strategy_name = fallback_name
 
@@ -631,27 +652,30 @@ def _load_strategy_artifacts(path: str, fallback_name: str) -> tuple[str, Any, A
                             strategy_name = str(strategy_meta.get("name", strategy_name))
                     except (ValueError, SyntaxError):
                         pass
-    helpers = _load_strategy_helper_namespace(source_path, source)
+    helpers = _load_strategy_helper_namespace(source_path, source_bytes)
     return strategy_name, helpers.get("build_trade_context"), helpers.get("build_drawings")
 
 
-def _load_strategy_helper_namespace(strategy_path: Path, source: str) -> dict[str, Any]:
-    require_generated_strategy_approval(strategy_path)
+def _load_strategy_helper_namespace(
+    strategy_path: Path, source_bytes: bytes
+) -> dict[str, Any]:
+    require_generated_strategy_approval(strategy_path, source_bytes=source_bytes)
     namespace: dict[str, Any] = {}
 
     helper_path = strategy_path.with_name(f"{strategy_path.stem}_context.py")
     if helper_path.exists():
+        helper_bytes = read_strategy_bytes(helper_path)
         namespace.update(
             _compile_helper_namespace(
                 helper_path,
-                helper_path.read_text(),
+                helper_bytes,
                 strict_structure=True,
             )
         )
 
     source_namespace = _compile_helper_namespace(
         strategy_path,
-        source,
+        source_bytes,
         function_names={"build_trade_context", "build_drawings"},
         # The main strategy file is a PyneCore script executed out-of-process
         # by the ``pyne`` CLI; its ``pynecore`` imports are the engine contract
@@ -771,13 +795,15 @@ def _helper_screen_nodes(nodes: list[ast.stmt], source_path: Path) -> None:
 
 def _compile_helper_namespace(
     source_path: Path,
-    source: str,
+    source: str | bytes,
     *,
     function_names: set[str] | None = None,
     strict_structure: bool = False,
     ignored_roots: frozenset[str] | None = None,
 ) -> dict[str, Any]:
-    require_generated_strategy_approval(source_path)
+    require_generated_strategy_approval(
+        source_path, source_bytes=source if isinstance(source, bytes) else None
+    )
     tree = ast.parse(source, filename=str(source_path))
     helper_nodes: list[ast.stmt] = []
     allowed_names = function_names or {"build_trade_context", "build_drawings"}
@@ -809,7 +835,7 @@ def _compile_helper_namespace(
     helper_module = ast.Module(body=helper_nodes, type_ignores=[])
     ast.fix_missing_locations(helper_module)
     namespace: dict[str, Any] = {}
-    exec(compile(helper_module, str(source_path), "exec"), namespace)
+    exec(compile(helper_module, str(source_path), "exec", dont_inherit=True), namespace)
     return {name: namespace.get(name) for name in allowed_names}
 
 

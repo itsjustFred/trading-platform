@@ -17,6 +17,7 @@ from pathlib import Path
 
 import pandas as pd
 
+from runner.approval_gate import mark_generated_strategy
 from tests.conftest import sandboxed_env
 
 REPO_ROOT = Path(__file__).resolve().parents[1]
@@ -233,6 +234,40 @@ def test_run_native_window_refuses_unpriced_spread(tmp_path: Path) -> None:
     )
     assert proc.returncode != 0
     assert "spread" in (proc.stderr + proc.stdout).lower()
+
+
+def test_run_native_window_refuses_unapproved_generated_strategy_file(
+    tmp_path: Path,
+) -> None:
+    """Survivor #15: an unapproved generated strategy passed via
+    ``--strategy-file`` is refused before any audit data is loaded; the run is
+    cheap because the gate trips before the feed is parsed."""
+    strategy = tmp_path / "unapproved_ivb.py"
+    strategy.write_text("STRATEGY_META = {'name': 'unapproved'}\n", encoding="utf-8")
+    mark_generated_strategy(strategy, strategies_root=tmp_path)
+    # deliberately not approved: no ``.approved.json`` ledger exists
+
+    references, ref_dir = _write_ivb_references(tmp_path)
+    # Without its feed the case cannot get past loading data, so only a gate
+    # that runs first can report the missing approval.
+    (references / "mt5-eurusd-h1" / "EURUSD_M1_2026.01.csv").unlink()
+    proc = _run_script(
+        [
+            "scripts/intraday_volatility_breakout_audit/run_native_window.py",
+            "--ref-dir",
+            str(ref_dir),
+            "--references",
+            str(references),
+            "--symbols",
+            "eurusd",
+            "--strategy-file",
+            str(strategy),
+        ],
+        timeout=900,
+    )
+    assert proc.returncode != 0
+    combined = (proc.stdout + proc.stderr).lower()
+    assert "strategy file is not covered by a human review approval" in combined
 
 
 # ─── scripts/regenerate_backtests.py ─────────────────────────────────────────
