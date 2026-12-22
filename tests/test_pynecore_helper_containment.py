@@ -11,6 +11,11 @@ from pathlib import Path
 
 import pytest
 
+from runner.approval_gate import (
+    StrategyNotApprovedError,
+    approve_strategy,
+    mark_generated_strategy,
+)
 from runner.engines.pynecore_adapter import (
     HELPER_ALLOWED_IMPORT_ROOTS,
     HELPER_BANNED_CALL_NAMES,
@@ -168,3 +173,40 @@ def test_helper_rejects_non_string_top_level_expression():
     source = "print('hello')\n\n\ndef build_trade_context(df, params):\n    return {}\n"
     with pytest.raises(RuntimeError, match="Only imports and helper functions"):
         _compile_helper_namespace(Path('demo_context.py'), source, strict_structure=True)
+
+
+def test_helper_approval_is_bound_to_the_screened_snapshot(tmp_path):
+    """Survivor #8: the helper-namespace approval must bind to the screened
+    snapshot, not re-read the file from disk. A generated
+    helper whose disk content differs from the snapshot must be refused,
+    because the disk re-read would hide the change from the gate.
+    """
+    helper = tmp_path / "demo_context.py"
+    helper.write_text("VALUE = 'on-disk'\n", encoding="utf-8")
+    mark_generated_strategy(helper, strategies_root=tmp_path)
+    approve_strategy(helper, approved_by="alice", strategies_root=tmp_path)
+
+    snapshot = b"def build_trade_context(df, params):\n    return {}\n"
+    with pytest.raises(StrategyNotApprovedError):
+        _compile_helper_namespace(
+            helper,
+            snapshot,
+            strict_structure=True,
+        )
+
+
+def test_helper_exec_does_not_inherit_future_annotation_flags():
+    """Survivor #9: the helper ``exec(compile(..., dont_inherit=True))`` must not
+    inherit the runner module's ``from __future__ import annotations``. With
+    the flag inherited, annotated helpers would see stringized annotations
+    (``__annotations__["x"] == "int"``) instead of live ones.
+    """
+    source = (
+        "def build_trade_context(df, params, x: int):\n"
+        "    return {'x': x}\n"
+    )
+    namespace = _compile_helper_namespace(
+        Path("demo_context.py"), source.encode(), strict_structure=True
+    )
+    builder = namespace["build_trade_context"]
+    assert builder.__annotations__["x"] is int

@@ -5131,7 +5131,7 @@ def test_backtest_run_signals_registers_task_manager_progress(viewer_client, mon
     monkeypatch.setattr(
         viewer.core,
         "_load_ohlcv_df",
-        lambda symbol, timeframe: _tiny_replay_ohlcv_df(),
+        lambda symbol, timeframe, **_kwargs: _tiny_replay_ohlcv_df(),
     )
 
     class _FakeSignalReplayAdapter:
@@ -10747,7 +10747,7 @@ def _stub_signal_replay_pipeline(viewer_app_module, monkeypatch, adapter_init_kw
     monkeypatch.setattr(
         viewer.core,
         "_load_ohlcv_df",
-        lambda symbol, timeframe: _tiny_replay_ohlcv_df(),
+        lambda symbol, timeframe, **_kwargs: _tiny_replay_ohlcv_df(),
     )
 
     class _FakeSignalReplayAdapter:
