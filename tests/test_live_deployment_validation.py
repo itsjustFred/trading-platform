@@ -722,6 +722,60 @@ def test_resolve_signal_source_columns() -> None:
     )
 
 
+def test_resuming_reads_the_breaker_limits_of_the_accounts_env(
+    monkeypatch, isolated_db_sandbox
+) -> None:
+    """Resume must hand the accounts env to the validator like every other
+    entry point: a malformed breaker limit there refuses the resume."""
+    from fastapi.testclient import TestClient
+
+    import live_runner.loss_breaker as loss_breaker_module
+    import viewer.main as viewer_main_module
+    from live_runner.deployments_store import get_live_deployment
+
+    database, _engine, _data_dir = isolated_db_sandbox
+    _seed_accounts(database)
+    # Without the env argument the validator reads the accounts env itself; pin
+    # that read to empty so a dropped argument cannot pass this test.
+    monkeypatch.setattr(loss_breaker_module, "_accounts_env_values", lambda: {})
+    monkeypatch.setattr(
+        viewer.routers.live,
+        "_accounts_env_values_for_validation",
+        lambda: {"LOSS_BREAKER_DAILY_LOSS_FRACTION": "steep"},
+    )
+    deployment = _stored_deployment(
+        _deployment_spec(
+            strategy_name="example_sma",
+            status="PAUSED",
+            settings={"internal_runner_enabled": True},
+        )
+    )
+    _insert_stored(database, deployment)
+
+    broker_calls: list[str] = []
+
+    async def _verified(account_id: str) -> bool:
+        broker_calls.append(account_id)
+        return True
+
+    monkeypatch.setattr(
+        viewer.routers.live, "_reverify_account_against_broker", _verified
+    )
+    response = TestClient(viewer_main_module.app).put(
+        f"/api/live/deployments/{deployment.id}/status",
+        json={
+            "status": "ACTIVE",
+            "confirmation": {"confirmed_deployment_id": str(deployment.id)},
+        },
+    )
+
+    assert response.status_code == 400, response.text
+    assert "LOSS_BREAKER_DAILY_LOSS_FRACTION" in response.json()["detail"]
+    assert broker_calls == []
+    stored = get_live_deployment(str(deployment.id))
+    assert stored is not None and stored.status == "PAUSED"
+
+
 def test_resuming_an_invalid_stored_deployment_is_refused(
     monkeypatch, isolated_db_sandbox
 ) -> None:
