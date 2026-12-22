@@ -160,7 +160,7 @@ def test_one_refusal_that_clears_on_the_retry_does_not_page(clock, broker, caplo
 
     assert broker.attempts == 2
     assert _errors(caplog) == []
-    assert daemon._CTRADER_AUTH_OUTAGE_OVER_LOG not in caplog.messages
+    assert daemon._ACCOUNT_AUTH_OUTAGE_OVER_LOG not in caplog.messages
 
 
 def test_an_account_refused_again_after_the_backoff_pages_once_per_outage(
@@ -171,20 +171,24 @@ def test_an_account_refused_again_after_the_backoff_pages_once_per_outage(
     assert _errors(caplog) == []
 
     _refused_again(clock)
-    assert _errors(caplog) == [daemon._CTRADER_AUTH_OUTAGE_LOG]
+    assert _errors(caplog) == [daemon._ACCOUNT_AUTH_OUTAGE_LOG]
+    [page] = [r for r in caplog.records if r.levelno >= logging.ERROR]
+    # The marker routes the record to the ops webhook (``shared/alerts.py``).
+    assert page.data["alert"] == "account_auth_outage"
+    assert page.data["account_id"] == ACCOUNT
 
     for _ in range(3):
         _refused_again(clock)
-    assert _errors(caplog) == [daemon._CTRADER_AUTH_OUTAGE_LOG]
+    assert _errors(caplog) == [daemon._ACCOUNT_AUTH_OUTAGE_LOG]
 
     broker.refuse = False
     _refused_again(clock)
-    assert caplog.messages.count(daemon._CTRADER_AUTH_OUTAGE_OVER_LOG) == 1
+    assert caplog.messages.count(daemon._ACCOUNT_AUTH_OUTAGE_OVER_LOG) == 1
 
     broker.refuse = True
     _ensure({})
     _refused_again(clock)
-    assert _errors(caplog) == [daemon._CTRADER_AUTH_OUTAGE_LOG] * 2
+    assert _errors(caplog) == [daemon._ACCOUNT_AUTH_OUTAGE_LOG] * 2
 
 
 def test_the_sync_loop_releases_a_due_block_before_it_connects(
@@ -439,7 +443,7 @@ def test_the_quick_retry_after_a_token_refresh_is_too_early_to_page(
 
     assert [at - start for at in shared_token.attempts] == [0.0, 10.0, 130.0]
     assert paged_at == [130.0]
-    assert _errors(caplog) == [daemon._CTRADER_AUTH_OUTAGE_LOG]
+    assert _errors(caplog) == [daemon._ACCOUNT_AUTH_OUTAGE_LOG]
 
 
 def test_an_outage_is_forgotten_once_no_deployment_needs_the_account(
@@ -450,7 +454,7 @@ def test_an_outage_is_forgotten_once_no_deployment_needs_the_account(
 
     async def _on_tick(done, _adapters):
         if done == 20:
-            assert _errors(caplog) == [daemon._CTRADER_AUTH_OUTAGE_LOG]
+            assert _errors(caplog) == [daemon._ACCOUNT_AUTH_OUTAGE_LOG]
             wanted.clear()
 
     _run_loop(
@@ -458,12 +462,13 @@ def test_an_outage_is_forgotten_once_no_deployment_needs_the_account(
         clock,
         shared_token.env_path,
         account_ids=wanted,
-        ticks=60,
+        ticks=22,  # the running backoff would last until second 370
         tick_seconds=10,
         on_tick=_on_tick,
     )
 
     runtime = current_runtime()
+    assert ACCOUNT not in runtime.ctrader_auth_blocked_accounts
     assert ACCOUNT not in runtime.ctrader_auth_failure_counts
     assert ACCOUNT not in runtime.ctrader_auth_outage_since
     assert ACCOUNT not in runtime.ctrader_auth_outage_paged

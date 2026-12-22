@@ -2231,20 +2231,21 @@ there is deliberately no `runner.cli` subcommand for it.
 
 `live_executions.commission` is a positive cost for every broker. The first `init_db` of a build with this change converts existing cTrader rows once (`abs` of the stored value, recorded in `schema_data_migrations`). Stop the daemon (and any process on the same SQLite file) before starting the new build: an old build that still writes cTrader fills after the marker is recorded stores a raw negative charge, which is indistinguishable from a new-convention rebate and is never converted. Roll out as stop, deploy, start; do not run old and new builds side by side.
 
-## cTrader account refused by the broker (#768, #795)
+## Account refused by the broker (#768, #795)
 
-When cTrader refuses an account ("Trading account is not authorized"), the daemon drops
-its adapter and retries after 60 s, then at doubling intervals of at most 15 minutes. Until
-a retry succeeds the account is neither traded nor monitored; stops already resting at the
-broker stay there.
+When cTrader refuses an account ("Trading account is not authorized"), the daemon drops its
+adapter and retries after 60 s, then at doubling intervals of at most 15 minutes. Changed
+cTrader credentials are tried at the next sync tick instead. An "unauthorized" answer from
+Alpaca is handled the same way. Until a retry succeeds the account is neither traded nor
+monitored; stops already resting at the broker stay there.
 
 - The first refusal is a `WARNING` only, because a broker outage can cause it and clear by itself.
-- `ERROR` with `alert=ctrader_auth_outage`, once per outage: the account is refused again at
+- `ERROR` with `alert=account_auth_outage`, once per outage and daemon process: the account is refused again at
   least 60 s after the first refusal. The quick retry after our own token refresh does not count.
-- `INFO` `cTrader accepts the account again` ends an outage that had paged.
+- `INFO` `The broker accepts the account again` ends an outage that had paged.
 
-If the alert comes, check the account's authorization for the app at cTrader and what the
-account holds. A changed token in the accounts env file is tried at once.
+If the alert comes, check the account's authorization at the broker and what the account
+holds.
 
 ## Conflicting broker order id on a duplicate signal (#126)
 
