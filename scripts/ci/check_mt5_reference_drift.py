@@ -12,14 +12,17 @@ really a stale baseline.
 The sha256 of each ``mt5/*.mq5`` (and ``mt5/*.mqh``) is recorded next to the
 references in ``reference/source_hashes.json`` together with free-text notes
 (date, commit, broker, MT5 build). This check walks every
-``strategies/*/mt5/`` that has a sibling ``reference/`` dir, hashes the
+strategy that has a ``reference/`` dir and either ``mt5/`` or a manifest, hashes the
 tracked source files, and fails loudly when the current hash is not in the
 manifest or a recorded source is gone:
 
-    strategies/<slug>/mt5/<EA>.mq5 changed since its references were generated
+    strategies/<slug>: mt5/<EA>.mq5 changed since its hash was recorded
        recorded: <hash>
        current:  <hash>
-    regenerate the references and update reference/source_hashes.json
+
+The fix is to regenerate the MT5 references and update the manifest. A port
+without an MT5 report has nothing to regenerate: check its parity with the EA
+again instead.
 
 A bare hash bump without new reference files is visible in review by design.
 Strategies without a ``reference/`` directory are skipped.
@@ -73,8 +76,7 @@ def check_strategy(strategy_dir: Path) -> list[str]:
     entries = manifest.get("sources", {}) if isinstance(manifest, dict) else {}
     present = {source.relative_to(strategy_dir).as_posix() for source in sources}
     failures.extend(
-        f"strategies/{slug}: {rel} is gone, but {manifest_path} says the references "
-        "were generated from it"
+        f"strategies/{slug}: {rel} is gone, but {manifest_path} still records it"
         for rel in sorted(set(entries) - present)
     )
     if not sources:
@@ -107,26 +109,27 @@ def check_strategy(strategy_dir: Path) -> list[str]:
 
     for rel, recorded, current in drift:
         failures.append(
-            f"strategies/{slug}: {rel} changed since its references were generated\n"
+            f"strategies/{slug}: {rel} changed since its hash was recorded\n"
             f"   recorded: {recorded}\n"
-            f"   current:  {current}\n"
-            f"   regenerate the references and update {manifest_path}"
+            f"   current:  {current}"
         )
     return failures
 
 
 def check_root(root: Path) -> list[str]:
-    """Walk every ``strategies/*/`` that has both ``mt5/`` and ``reference/``."""
+    """Check every strategy with a ``reference/`` dir and an ``mt5/`` dir or manifest."""
     strategies = root / "strategies"
     if not strategies.is_dir():
         # A wrong root would otherwise check nothing and report "no drift".
         return [f"{strategies} is not a directory: nothing was checked"]
     failures: list[str] = []
     for strategy_dir in sorted(p for p in strategies.iterdir() if p.is_dir()):
-        if not (strategy_dir / "mt5").is_dir():
-            continue
-        if not (strategy_dir / "reference").is_dir():
+        reference_dir = strategy_dir / "reference"
+        if not reference_dir.is_dir():
             continue  # no references -> nothing to detect drift against
+        # A manifest without ``mt5/`` means the folder was deleted or renamed.
+        if not ((strategy_dir / "mt5").is_dir() or (reference_dir / MANIFEST_NAME).is_file()):
+            continue
         failures.extend(check_strategy(strategy_dir))
     return failures
 
@@ -147,8 +150,9 @@ def main(argv: list[str] | None = None) -> int:
         for failure in failures:
             print(f"  - {failure}", file=sys.stderr)
         print(
-            "Regenerate the references and update reference/source_hashes.json "
-            "in the same commit.",
+            "Regenerate the MT5 references and update reference/source_hashes.json in "
+            "the same commit. Without an MT5 report, check parity with the EA again "
+            "and update the hash.",
             file=sys.stderr,
         )
         return 1

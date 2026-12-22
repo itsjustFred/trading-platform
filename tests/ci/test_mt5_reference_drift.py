@@ -75,7 +75,7 @@ def test_mismatching_hash_fails_names_both_hashes(tmp_path: Path) -> None:
     assert result.returncode == 1, result.stderr
     text = result.stdout + result.stderr
     assert "strategies/alpha" in text
-    assert "mt5/alpha.mq5 changed since its references were generated" in text
+    assert "mt5/alpha.mq5 changed since its hash was recorded" in text
     assert "0000" * 16 in text  # recorded
     assert _hash(mq5) in text  # current
 
@@ -94,7 +94,7 @@ def test_changed_include_file_fails(tmp_path: Path) -> None:
     )
     result = _run(tmp_path)
     assert result.returncode == 1, result.stderr
-    assert "mt5/common.mqh changed since its references were generated" in result.stderr
+    assert "mt5/common.mqh changed since its hash was recorded" in result.stderr
     assert "mt5/alpha.mq5 changed" not in result.stderr
 
 
@@ -145,6 +145,24 @@ def test_a_recorded_source_that_is_gone_fails(tmp_path: Path) -> None:
     result = _run(tmp_path)
     assert result.returncode == 1, result.stdout
     assert "mt5/alpha.mq5 is gone" in result.stderr
+
+    # git keeps no empty directory: deleting or renaming ``mt5/`` looks like this.
+    mt5_dir.rmdir()
+    result = _run(tmp_path)
+    assert result.returncode == 1, result.stdout
+    assert "mt5/alpha.mq5 is gone" in result.stderr
+
+
+def test_the_failure_says_what_to_do_without_an_mt5_report(tmp_path: Path) -> None:
+    """A port whose only reference comes from Python has nothing to regenerate in MT5."""
+    _make_strategy(tmp_path, "alpha", b"// changed\n")
+    _write_manifest(
+        tmp_path / "strategies" / "alpha" / "reference",
+        {"mt5/alpha.mq5": {"sha256": _hash(b"// original\n")}},
+    )
+    result = _run(tmp_path)
+    assert result.returncode == 1, result.stdout
+    assert "Without an MT5 report, check parity with the EA again" in result.stderr
 
 
 def test_windows_line_endings_are_no_change(tmp_path: Path) -> None:
