@@ -83,13 +83,13 @@ jobs:
     environment: cloudflare_r2
     timeout-minutes: 120
     steps:
-      - uses: actions/checkout@v4
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
 
-      - uses: actions/setup-python@v5
+      - uses: actions/setup-python@6d4fd22b20465ccc0f7354476588e8df7c9ca0e0 # v7.1.0
         with:
           python-version: "3.12"
 
-      - uses: astral-sh/setup-uv@68559e99cc807c1eb7e9238fd43a15bba460eec2 # v10.3.3
+      - uses: astral-sh/setup-uv@36300bab3f61b84e19f32b6bd26b7897f3c7e951 # v10.4.2
         with:
           version: "0.10.4"
           enable-cache: true
@@ -150,7 +150,7 @@ jobs:
       # number to pin deliberately and invalidate the cache on upgrade.
       - name: Restore cached MT5 terminal
         id: terminal-cache
-        uses: actions/cache@v4
+        uses: actions/cache@55cc8345863c7cc4c66a329aec7e433d2d1c52a9 # v6.1.0
         with:
           path: ${{ runner.temp }}\mt5-terminal.zip
           key: mt5-terminal-${{ runner.os }}-v2-${{ vars.MT5_TERMINAL_BUILD }}
@@ -302,10 +302,17 @@ jobs:
             $reportName = "mt5_ci_${env:STRATEGY}_${idx}_$($custom.ToLower())"
             $expert = "$env:STRATEGY\$env:EA_NAME.ex5"
             # The tester refuses a bare [Tester] ini: "tester not started
-            # because the account is not specified". It only checks that an
-            # account is *configured* — authorization fails (Invalid account)
-            # yet the test runs on the emulated Deposit/Currency/Leverage
-            # account and local symbol history. Placeholders, no real account.
+            # because the account is not specified". Recent MT5 builds
+            # require a *configured* account before the tester starts, and
+            # the only way to configure one from an ini is [Common]
+            # Login/Password/Server — which makes the terminal attempt a
+            # real sign-in on every run. The placeholder credentials can
+            # never authorise, so the journal gains an "Invalid account"
+            # line and the run makes one network call it does not need;
+            # the tester then proceeds on the emulated
+            # Deposit/Currency/Leverage account and local symbol history
+            # regardless (#760 — verified on build 6416: a [Common] Login
+            # alone still fails with "account is not specified").
             $iniLines = @(
               '[Common]',
               "Login=$env:TESTER_LOGIN",
@@ -387,7 +394,7 @@ jobs:
 
       - name: Upload MT5 trades/reports
         if: always()
-        uses: actions/upload-artifact@ea165f8d65b6e75b540449e92b4886f43607fa02 # v4.6.2
+        uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7.0.2
         with:
           name: parity-mt5-${{ inputs.strategy }}
           path: parity/mt5/artifact

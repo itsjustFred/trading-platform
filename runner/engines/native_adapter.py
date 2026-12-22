@@ -1,6 +1,5 @@
 from __future__ import annotations
 
-import importlib.util
 import inspect
 import logging
 from datetime import datetime, timezone
@@ -9,7 +8,11 @@ from typing import Any
 
 import pandas as pd
 
-from runner.approval_gate import require_generated_strategy_approval
+from runner.approval_gate import (
+    execute_strategy_module,
+    require_generated_strategy_approval,
+    strategy_source_bytes,
+)
 from runner.engine import TradeEngine
 from runner.engines import contract
 from runner.engines._drawings import _normalize_drawings
@@ -82,13 +85,7 @@ def native_unsupported_signal_key_errors(path: str) -> list[str]:
 
 
 def load_strategy_module(path: str):
-    require_generated_strategy_approval(path)
-    resolved = Path(path).resolve()
-    spec = importlib.util.spec_from_file_location("strategy", str(resolved))
-    module = importlib.util.module_from_spec(spec)
-    assert spec.loader is not None
-    spec.loader.exec_module(module)
-    return module
+    return execute_strategy_module(path, "strategy")
 
 
 def _signature_parameter_default(func: Any, name: str) -> Any:
@@ -249,7 +246,11 @@ class NativeAdapter(EngineAdapter):
             raise ValueError(f"Strategy {strategy_path} must define generate_signals")
 
         data_root = Path(config.data_dir) if config.data_dir else DATA_DIR
-        resolved_parameters = resolve_strategy_parameters(strategy_path, config.parameters)
+        resolved_parameters = resolve_strategy_parameters(
+            strategy_path,
+            config.parameters,
+            source_bytes=strategy_source_bytes(strategy_module),
+        )
         effective_parameters = dict(resolved_parameters)
         if NATIVE_TRAILING_SL_PARAM not in effective_parameters:
             signature_default = _signature_parameter_default(
@@ -765,6 +766,10 @@ class NativeAdapter(EngineAdapter):
                 result.stats[contract.BROKER_VOLUME_DROPPED_KEY] = int(
                     shared_summary.get("broker_volume_dropped", 0)
                 )
+        if contract.LOT_STEP_DROPPED_KEY in shared_summary:
+            result.stats[contract.LOT_STEP_DROPPED_KEY] = shared_summary[
+                contract.LOT_STEP_DROPPED_KEY
+            ]
         # Same publish-only-when-configured contract: multi-symbol runs
         # report the summed trips/refusals across every symbol's engine,
         # plus the account scope's latch count ONCE (#603 — the scope is

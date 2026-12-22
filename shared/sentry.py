@@ -167,7 +167,7 @@ def capture_exception(
 ) -> str | None:
     """Capture an exception with optional structured context."""
 
-    with sentry_sdk.push_scope() as scope:
+    with sentry_sdk.new_scope() as scope:
         if service_name:
             scope.set_tag("service", service_name)
         if context:
@@ -190,7 +190,7 @@ def capture_message(
     tagged, the context attached and redacted by ``before_send``.
     """
 
-    with sentry_sdk.push_scope() as scope:
+    with sentry_sdk.new_scope() as scope:
         if service_name:
             scope.set_tag("service", service_name)
         if context:

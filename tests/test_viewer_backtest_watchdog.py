@@ -314,7 +314,7 @@ def test_signal_replay_worker_marks_task_and_job_failed_on_error(
     monkeypatch.setattr(
         viewer.core,
         "_load_ohlcv_df",
-        lambda symbol, timeframe: pd.DataFrame(
+        lambda symbol, timeframe, **_kwargs: pd.DataFrame(
             {
                 "timestamp": [
                     "2024-01-01T12:00:00+00:00",
