@@ -1340,9 +1340,10 @@ The gate sits in the daemon, the preflight and the viewer. The operator tools
 `live_runner/test_signal_trigger.py --live` and `scripts/live_smoke.py` do not
 go through it: they are explicit, human-driven commands and bypass the gate.
 
-**Changes to shared code demote promotions.** A signal bot's closure includes the
-adapters, `risk/` and `shared/`, so a change there invalidates every signal-bot
-promotion. Strategies mostly share `shared/strategy_markers.py`,
+**Changes to shared code demote promotions.** Each promotion covers
+exactly the modules its own file imports, directly or through others. For a signal
+bot that is mostly `shared/` and, depending on the processor, `risk/` or the
+adapters. Strategies mostly share `shared/strategy_markers.py`,
 `shared/indicators/`, `shared/bar_timing.py` and the `__init__.py` of `shared/`
 and `strategies/`; a change to one of these invalidates every strategy promotion
 that imports it. Record those promotions again before trading real money. The
