@@ -9,6 +9,7 @@ stats. The store symbols below are deliberately not crypto-shaped, so a
 from __future__ import annotations
 
 import json
+import sys
 from pathlib import Path
 from types import SimpleNamespace
 
@@ -18,7 +19,7 @@ import runner.backtest_grid as backtest_grid
 import runner.backtest_matrix as backtest_matrix
 import runner.grid_tester as grid_tester
 import runner.job as rjob
-from runner import grid_identity
+from runner import cli, grid_identity
 from runner.engine_pkg import trading_engine
 from runner.engines.registry import get_engine
 from runner.fees import ZeroFeeModel
@@ -57,10 +58,12 @@ def _zero_fees(monkeypatch):
     monkeypatch.setattr(trading_engine, "resolve_fee_model", lambda params: ZeroFeeModel())
 
 
-def _write_store(symbol: str, *, asset_class: str = "crypto") -> None:
+def _write_store(
+    symbol: str, *, asset_class: str = "crypto", source: str = "gridstats"
+) -> None:
     ohlcv_store.write_frame(
         DATA_DIR,
-        "gridstats",
+        source,
         symbol,
         "1h",
         two_sided_ohlcv_frame(deterministic_ohlcv_frame(periods=1500)),
@@ -173,6 +176,44 @@ def test_backtest_grid_artifacts_agree_across_paths(monkeypatch, tmp_path):
         # from, so a later recompute (resume, viewer) reproduces them.
         recomputed = compute_stats_for_result(artifact)
         assert recomputed["sharpe_ratio"] == artifact.stats["sharpe_ratio"]
+
+
+def _cli_artifact(symbol: str, output: Path, monkeypatch) -> BacktestResult:
+    argv = [
+        "runner.cli", "run", "--engine", "native",
+        "--strategy", str(rjob.resolve_strategy_path("example_sma")),
+        "--symbols", symbol, "--timeframe", "1h",
+        "--start", WINDOW["start"], "--end", WINDOW["end"],
+        "--risk-pct", "0.01", "--output", str(output), "--skip-sqlite",
+    ]
+    monkeypatch.setattr(sys, "argv", argv)
+    cli.main()
+    return BacktestResult.load(output)
+
+
+@pytest.mark.parametrize(
+    ("symbol", "source", "asset_class", "periods"),
+    [
+        ("CVCLI", "gridstats", "crypto", 365.0),
+        # Sessions of a US equity source: exchange holidays are not trading days.
+        ("CVEQ", "yfinance", "equity", 252.0),
+    ],
+)
+def test_a_single_cli_run_reports_the_stats_of_the_grid_cell(
+    symbol, source, asset_class, periods, monkeypatch, tmp_path
+):
+    """``runner.cli run`` names no source, so the engine has to record what it read."""
+    _write_store(symbol, asset_class=asset_class, source=source)
+
+    row, cell = _backtest_grid_artifact(symbol, tmp_path / "grid")
+    single = _cli_artifact(symbol, tmp_path / "single.trades.json", monkeypatch)
+
+    assert row["total_trades"] > 0
+    assert [t.pnl for t in single.trades] == [t.pnl for t in cell.trades]
+    assert single.stats["equity_return_periods_per_year"] == periods
+    assert {k: single.stats[k] for k in CANONICAL_KEYS} == {
+        k: cell.stats[k] for k in CANONICAL_KEYS
+    }
 
 
 def test_backtest_grid_symbol_shape_is_only_the_fallback(tmp_path):

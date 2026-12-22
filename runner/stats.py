@@ -13,6 +13,7 @@ from __future__ import annotations
 import datetime as dt
 import logging
 import math
+from collections.abc import Mapping, Sequence
 from functools import lru_cache
 from pathlib import Path
 from typing import Any
@@ -23,6 +24,7 @@ from scipy.stats import ttest_1samp
 
 from shared import venue_calendar
 from shared.models import BacktestResult, BacktestStats, EquityPoint, Trade
+from shared.ohlcv_store import DatasetEntry
 
 logger = logging.getLogger(__name__)
 
@@ -457,7 +459,8 @@ def book_asset_class(
 ) -> str | None:
     """Best-effort book-level asset class for the Sharpe convention (#229).
 
-    Explicit ``asset_class`` metadata wins. Otherwise the class is recovered
+    Explicit ``asset_class`` metadata wins, then the class the engine recorded
+    for the datasets it read (``datasets_meta``). Otherwise it is recovered
     from the manifest OHLCV store's dataset entry via
     ``runner.engines.contract`` — the same classification the data path
     itself carries. A book only gets a class when EVERY symbol resolves to
@@ -468,6 +471,9 @@ def book_asset_class(
     explicit = meta_data.get("asset_class") or execution_context.get("asset_class")
     if explicit:
         return str(explicit)
+    recorded = _recorded_dataset_values(meta_data, symbols, "asset_class")
+    if recorded and all(recorded):
+        return recorded[0] if len(set(recorded)) == 1 else None
     if not data_dir or not symbols:
         return None
 
@@ -516,11 +522,41 @@ def _ohlcv_asset_class_for(
     return entry.asset_class
 
 
+def datasets_meta(
+    entries: Mapping[str, DatasetEntry | None],
+) -> dict[str, dict[str, str]]:
+    """``meta.data["datasets"]``: source and class of the dataset read per symbol.
+
+    The engine records it, because only the engine knows which dataset an
+    unfiltered lookup selected. Without it a run that names no source (the CLI,
+    the optimizer) annualises by symbol shape while a grid cell of the same
+    data uses the manifest class (#596).
+    """
+    return {
+        symbol: {
+            "source": str(entry.source or "") if entry is not None else "",
+            "asset_class": str(entry.asset_class or "") if entry is not None else "",
+        }
+        for symbol, entry in entries.items()
+    }
+
+
+def _recorded_dataset_values(
+    meta_data: Mapping[str, Any], symbols: Sequence[str], field: str
+) -> list[str]:
+    """``field`` of every symbol's recorded dataset; empty when none was recorded."""
+    datasets = meta_data.get("datasets")
+    if not isinstance(datasets, dict) or not datasets:
+        return []
+    return [str((datasets.get(symbol) or {}).get(field) or "") for symbol in symbols]
+
+
 def _result_venue_context(result: BacktestResult) -> dict[str, Any]:
     """Venue/asset-class context a persisted result carries for stats (#229).
 
-    ``execution_context`` is written by the CLI at run time; top-level
-    ``meta.data`` fields are the fallback for artifacts that predate it.
+    ``execution_context`` is written at run time and wins; the datasets the
+    engine recorded come next. ``meta.data["source"]`` is the fallback for
+    older artifacts only: the engines write a constant there.
     """
     meta_data = result.meta.data or {}
     execution_context = meta_data.get("execution_context") or {}
@@ -530,9 +566,14 @@ def _result_venue_context(result: BacktestResult) -> dict[str, Any]:
         or [trade.symbol for trade in result.trades if getattr(trade, "symbol", "")]
     )
     symbol_list = [str(symbol) for symbol in (symbols or []) if str(symbol or "").strip()]
-    data_source = (
-        execution_context.get("data_source") or meta_data.get("source") or None
-    )
+    recorded_sources = _recorded_dataset_values(meta_data, symbol_list, "source")
+    data_source = execution_context.get("data_source") or None
+    if data_source is None and recorded_sources:
+        # One source for the whole book, or none: a mixed book has no single one.
+        unique = set(recorded_sources)
+        data_source = (unique.pop() if len(unique) == 1 else "") or None
+    elif data_source is None:
+        data_source = meta_data.get("source") or None
     data_dir = execution_context.get("data_dir") or meta_data.get("data_dir")
     return {
         "symbols": symbol_list or None,

@@ -3,9 +3,11 @@
 import ast
 import math
 from datetime import datetime, timedelta, timezone
+from types import SimpleNamespace
 
 import pytest
 
+from runner import stats as stats_module
 from runner.stats import (
     _daily_returns,
     _daily_returns_from_equity_curve,
@@ -1696,3 +1698,34 @@ def test_moments_of_a_constant_growth_curve_are_undefined():
         for day in range(1, 25)
     ]
     assert daily_returns_moments(curve) is None
+
+
+def _recorded_books(datasets, **context):
+    meta = {
+        "symbols": list(datasets),
+        "source": "ohlcv",
+        "datasets": {
+            symbol: {"source": source, "asset_class": asset_class}
+            for symbol, (source, asset_class) in datasets.items()
+        },
+        "execution_context": context,
+    }
+    result = SimpleNamespace(meta=SimpleNamespace(data=meta), trades=[])
+    resolved = stats_module._result_venue_context(result)
+    return resolved["data_source"], resolved["asset_class"]
+
+
+@pytest.mark.parametrize(
+    ("datasets", "context", "expected"),
+    [
+        ({"A": ("yfinance", "equity")}, {}, ("yfinance", "equity")),
+        # A source the run named explicitly still wins.
+        ({"A": ("yfinance", "equity")}, {"data_source": "x"}, ("x", "equity")),
+        # A mixed book has no single source or class.
+        ({"A": ("s1", "crypto"), "B": ("s2", "equity")}, {}, (None, None)),
+        # An unclassified dataset is unknown, never the placeholder "ohlcv".
+        ({"A": ("", "")}, {}, (None, None)),
+    ],
+)
+def test_recorded_datasets_decide_the_venue_context(datasets, context, expected):
+    assert _recorded_books(datasets, **context) == expected

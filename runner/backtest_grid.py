@@ -386,8 +386,8 @@ def _stamp_cell_identity(
     Returns ``None`` when the artifact could not be stamped, which the caller must
     treat as a failed cell: an unstamped artifact is one that the next
     ``--resume`` is obliged to refuse, so shipping it as a finished cell only
-    buys a silent recompute later. Nothing here may raise: a save failure in
-    the serial fan-out would otherwise abort the whole grid over one cell.
+    buys a silent recompute later. A save failure must not raise: in the serial
+    fan-out it would otherwise abort the whole grid over one cell.
     """
     try:
         backtest_result = BacktestResult.load(path)
@@ -401,8 +401,7 @@ def _stamp_cell_identity(
             GRID_IDENTITY_KEY: dict(identity),
             **dict(extra_meta or {}),
         }
-        # ``runner.cli`` records no data source, which the venue calendar
-        # reads; recompute so a subprocess cell matches an in-process one.
+        # Same venue inputs as an in-process cell records, then recompute.
         config = identity["config"]
         stamp_venue_context(
             backtest_result,

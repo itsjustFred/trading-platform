@@ -61,6 +61,12 @@ that), and the p-value is the one-sided t-test on the daily returns of that
 calendar (not annualised). The symbol's name shape decides only when no
 manifest class exists.
 
+A single run follows the same convention. The native and PyneCore engines
+record source and class of the dataset they read in `meta.data.datasets`
+(`runner/stats.py::datasets_meta`), so a `runner.cli run` that names no source
+reports the numbers of the matching grid cell. Older single-run artifacts
+without that record keep the old lookup until they are run again.
+
 - `.trades.json` cells carry the stats in `stats`.
 - The single-strategy quick grids (`runner/grid_tester.py::run_strategy_grid`,
   `runner/backtest_matrix.py::run_strategy_grid`) carry them in each cell's
