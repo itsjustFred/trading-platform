@@ -438,3 +438,28 @@ def test_supertrend_pine_ta_nz_fallback_upper_band_after_gap() -> None:
     _assert_close(result.trend.tolist(), ST_NZ_UP_TREND, msg="trend")
     _assert_close(result.upper_band.tolist(), ST_NZ_UP_UPPER, msg="upper")
     _assert_close(result.lower_band.tolist(), ST_NZ_UP_LOWER, msg="lower")
+
+
+# The lower-band half after the same kind of gap (bar 0 stays bullish):
+#   bar 0: hl2=10, bands 9.6/10.4, close 10 not < up1=9.6 -> bullish.
+#   bar 1: all-NaN bar -> both bands NaN, direction persists.
+#   bar 2: hl2=11, bands 10.6/11.4; up1 = nz(up[1], up) = 10.6 and
+#          close 10.55 < 10.6 -> bearish. Bar 0's band 9.6 carried across the
+#          gap, or a NaN up1, would keep it bullish.
+ST_NZ_LO_HIGH = [10.5, _NAN, 11.5]
+ST_NZ_LO_LOW = [9.5, _NAN, 10.5]
+ST_NZ_LO_CLOSE = [10.0, _NAN, 10.55]
+ST_NZ_LO_TREND = [1.0, 1.0, -1.0]
+ST_NZ_LO_UPPER = [10.4, _NAN, 11.4]
+ST_NZ_LO_LOWER = [9.6, _NAN, 10.6]
+
+
+def test_supertrend_pine_ta_nz_fallback_lower_band_after_gap() -> None:
+    """Pin ``nz(up[1], up)`` after a gap: a bullish direction flips on the
+    current raw lower band, not on the band before the gap."""
+    df = _st_frame(ST_NZ_LO_HIGH, ST_NZ_LO_LOW, ST_NZ_LO_CLOSE)
+    high, low, close = _ohlc(df)
+    result = presets.supertrend_pine_ta(high, low, close, 1, 0.4)
+    _assert_close(result.trend.tolist(), ST_NZ_LO_TREND, msg="trend")
+    _assert_close(result.upper_band.tolist(), ST_NZ_LO_UPPER, msg="upper")
+    _assert_close(result.lower_band.tolist(), ST_NZ_LO_LOWER, msg="lower")
