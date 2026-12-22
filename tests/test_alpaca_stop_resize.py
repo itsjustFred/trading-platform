@@ -732,6 +732,11 @@ def test_an_unreadable_oco_lookup_alerts_and_cancels_nothing(monkeypatch) -> Non
         (None, 0.0, False),
         (PROTECTIVE_STOP_QTY_TOLERANCE, 0.0, False),
         (2 * PROTECTIVE_STOP_QTY_TOLERANCE, 0.0, True),
+        # Literal quantities, so a changed tolerance fails here: one step of
+        # Alpaca's 9-decimal quantities is over-coverage, float noise is not.
+        (0.000143383, 0.000143382, True),
+        (100.000000001, 100.0, True),
+        (0.1 + 0.2, 0.3, False),
         (100.0, -100.0, False),
         (135.0, -100.0, True),
     ],

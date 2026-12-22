@@ -1003,10 +1003,14 @@ class BaseLiveAdapter(ABC):
         ``True`` when the broker now holds protection sized to the position;
         ``False`` when nothing was resized this time (the stop no longer
         covers more than is held, it left the book, or a safety check deferred
-        or refused the resize - the implementation alerts on the refusals
-        itself). Unlike :meth:`amend_protective_stop` this may cancel before it
-        places: a broker that cannot change an order's quantity in place can
-        only resize by cancel and re-place, and the implementation then owns
+        or refused the resize). The implementation logs what kept an oversized
+        stop from being resized. It returns ``False`` without a log when there
+        is nothing to resize: the position is flat or on the other side, or the
+        stop left the book or no longer covers too much.
+
+        Unlike :meth:`amend_protective_stop` this may cancel before it places:
+        a broker that cannot change an order's quantity in place can only
+        resize by cancel and re-place, and the implementation then owns
         putting protection back when the placement fails.
 
         An implementation that cancels first must re-establish, under its own
