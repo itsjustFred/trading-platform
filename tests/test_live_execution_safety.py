@@ -8932,7 +8932,12 @@ def test_alpaca_exit_only_entry_passes_through_normalization_unchanged(monkeypat
     request = client.submission_requests[0]
     assert float(request.qty) == 3.9
     assert getattr(request, "stop_loss", None) is None
-    assert saved[0].metadata == {"risk_sizing_mode": EXIT_ONLY_RISK_SIZING_MODE}
+    # No bracket levels and no whole-share floor; only the submitted qty is stamped (#578).
+    assert saved[0].metadata == {
+        "risk_sizing_mode": EXIT_ONLY_RISK_SIZING_MODE,
+        "qty": 3.9,
+        "explicit_qty": 3.9,
+    }
 
 
 def _record_ledger_alerts(monkeypatch) -> list:
