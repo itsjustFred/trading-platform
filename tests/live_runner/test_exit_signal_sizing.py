@@ -1775,6 +1775,20 @@ def test_a_partial_exit_rounds_down_to_the_step(monkeypatch) -> None:
     assert signal.metadata["explicit_qty"] == pytest.approx(0.16)
 
 
+def test_a_boolean_exit_step_is_refused_before_anything_is_sent(
+    monkeypatch, caplog
+) -> None:
+    """``float(True)`` is 1.0: such a step would floor every exit to whole units."""
+    deployment = _deployment(allow_short=False)
+    _patch_ledger(monkeypatch, deployment, 2.5)
+    adapter = _SteppedAdapter([{"symbol": "AAPL", "qty": 2.5}], step=True)
+
+    _run_submit(adapter, deployment, _exit_trade_signal())
+
+    assert adapter.submitted == []
+    assert "exit quantity step for AAPL must be a number, got True" in caplog.text
+
+
 def test_a_full_exit_rounds_down_to_the_step(monkeypatch) -> None:
     deployment = _deployment(allow_short=False)
     _patch_ledger(monkeypatch, deployment, 0.567)
@@ -2312,3 +2326,15 @@ def test_entries_are_skipped_while_the_reconciliation_halt_is_set(
         daemon.claim_live_deployment_submission = original_claim
         daemon.release_live_deployment_submission = original_release
     assert len(adapter.submitted) == 1
+
+
+def test_the_shared_exit_floor_rounds_down_and_refuses_less_than_one_step() -> None:
+    """The one floor the daemon and both broker adapters use (#722)."""
+    from live_runner.exit_signals import ExitBelowStepError, floor_exit_qty_to_step
+
+    assert floor_exit_qty_to_step("AAPL", qty=0.59, step=0.2) == pytest.approx(0.4)
+    assert floor_exit_qty_to_step("AAPL", qty=0.2, step=0.2) == pytest.approx(0.2)
+    with pytest.raises(ExitBelowStepError, match="AAPL") as excinfo:
+        floor_exit_qty_to_step("AAPL", qty=0.19, step=0.2)
+    assert excinfo.value.requested_qty == pytest.approx(0.19)
+    assert excinfo.value.qty_step == pytest.approx(0.2)

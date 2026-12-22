@@ -7,6 +7,7 @@ entry gate asks for a restart.
 
 from __future__ import annotations
 
+import hashlib
 import importlib
 import os
 import sys
@@ -327,3 +328,48 @@ def test_importing_live_runner_starts_the_recorder() -> None:
     import live_runner.promotion
 
     assert loaded_code.loaded_sha256(live_runner.promotion.__file__)
+
+
+def _load_changing_strategy(tmp_path, monkeypatch, *, second_source: bytes):
+    """Load a strategy whose file is rewritten right after its bytes were read."""
+    from runner import approval_gate
+
+    path = tmp_path / "changing.py"
+    path.write_bytes(b"VALUE = 1\n")
+    real_read = approval_gate.read_strategy_bytes
+
+    def read_then_change(target):
+        data = real_read(target)
+        path.write_bytes(second_source)
+        return data
+
+    monkeypatch.setattr(approval_gate, "read_strategy_bytes", read_then_change)
+    module = approval_gate.execute_strategy_module(path, "strategy", strategies_root=tmp_path)
+    monkeypatch.setattr(approval_gate, "read_strategy_bytes", real_read)
+    return path, module
+
+
+def test_strategy_changed_during_its_load_counts_as_stale(tmp_path, monkeypatch):
+    """The approved snapshot is what runs, so its hash is what is recorded."""
+    path, module = _load_changing_strategy(tmp_path, monkeypatch, second_source=b"VALUE = 2\n")
+
+    assert module.VALUE == 1
+    assert loaded_code.loaded_sha256(path) == {hashlib.sha256(b"VALUE = 1\n").hexdigest()}
+    on_disk = hashlib.sha256(path.read_bytes()).hexdigest()
+    assert loaded_code.stale_files({path: on_disk}) == [path]
+
+
+def test_failed_strategy_reload_keeps_the_recorded_hash(tmp_path):
+    """A reload that raises leaves the old module running, and its record too."""
+    from runner.approval_gate import execute_strategy_module
+
+    path = tmp_path / "broken_later.py"
+    path.write_bytes(b"VALUE = 1\n")
+    execute_strategy_module(path, "strategy", strategies_root=tmp_path)
+    recorded = loaded_code.loaded_sha256(path)
+
+    path.write_bytes(b"raise RuntimeError('broken')\n")
+    with pytest.raises(RuntimeError, match="broken"):
+        execute_strategy_module(path, "strategy", strategies_root=tmp_path)
+
+    assert loaded_code.loaded_sha256(path) == recorded

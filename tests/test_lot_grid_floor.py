@@ -116,12 +116,15 @@ def test_engine_floor_is_the_shared_helper() -> None:
 
 
 def test_live_floors_are_the_shared_helper() -> None:
-    # The daemon's exit step floor and both adapters' exit floors call the
-    # same function; the Alpaca whole-share entry floor and the cTrader
-    # qty->volume entry floor go through it as well.
-    from live_runner import alpaca_adapter, ctrader_adapter, daemon
+    # The daemon's exit step floor and both adapters' exit floors call
+    # ``exit_signals.floor_exit_qty_to_step``, which floors with the shared
+    # helper; the Alpaca whole-share entry floor and the cTrader qty->volume
+    # entry floor call the shared helper directly.
+    from live_runner import alpaca_adapter, ctrader_adapter, daemon, exit_signals
 
     for module in (daemon, alpaca_adapter, ctrader_adapter):
+        assert module.floor_exit_qty_to_step is exit_signals.floor_exit_qty_to_step
+    for module in (exit_signals, alpaca_adapter, ctrader_adapter):
         assert module.floor_qty_to_step is floor_qty_to_step
     for qty, _step in _PARITY_CASES:
         assert alpaca_adapter._floor_to_whole_shares(qty) == floor_qty_to_step(qty, 1.0)

@@ -167,3 +167,23 @@ def build_drawings(df, params, trades, symbol):
     assert len(drawings) == 1
     assert drawings[0]["text"] == "SPY:1"
     assert drawings[0]["symbol"] == "SPY"
+
+
+def test_strategy_meta_extraction_decodes_as_compiler_sees_it(tmp_path: Path):
+    """Survivor #10: metadata is extracted from the source exactly as the
+    compiler decodes it, honouring the PEP 263 coding cookie. A latin-1
+    cookie makes the non-ASCII metadata a single byte per character, which is
+    invalid UTF-8: a naive ``source_bytes.decode('utf-8')`` would see
+    different text than ``compile`` (or fail), so extraction must parse the
+    raw bytes.
+    """
+    source = (
+        "# -*- coding: latin-1 -*-\n"
+        "STRATEGY_META = {'name': 'Cr\u00e8me br\u00fbl\u00e9e'}\n"
+    ).encode("latin-1")
+    strategy = tmp_path / "demo.py"
+    strategy.write_bytes(source)
+
+    strategy_name, _, _ = _load_strategy_artifacts(str(strategy), "fallback")
+
+    assert strategy_name == "Cr\u00e8me br\u00fbl\u00e9e"

@@ -18,7 +18,6 @@ from __future__ import annotations
 import hashlib
 import importlib.abc
 import importlib.machinery
-import importlib.util
 import sys
 from collections.abc import Mapping, Sequence
 from pathlib import Path
@@ -95,20 +94,14 @@ def install() -> None:
     sys.meta_path.insert(position, _RepositoryFinder())
 
 
-def load_file(module_name: str, path: Path | str) -> ModuleType:
-    """Execute the file at ``path`` as a fresh module and record its hash.
+def record_executed(path: Path | str, source_bytes: bytes) -> None:
+    """Record that this process now runs ``path`` as ``source_bytes``.
 
     For files loaded by path (strategies), which are re-loaded when they change:
-    the newest successful load replaces what was recorded for the file.
+    the newest successful load replaces what was recorded for the file. Call it
+    only after the execution succeeded, with exactly the bytes that were compiled.
     """
-    loader = _RecordingLoader(module_name, str(path))
-    spec = importlib.util.spec_from_file_location(module_name, str(path), loader=loader)
-    if spec is None:
-        raise ImportError(f"Could not load module from {path}")
-    module = importlib.util.module_from_spec(spec)
-    loader.exec_module(module)
-    _LOADED[str(Path(path).resolve())] = {loader._sha256}
-    return module
+    _LOADED[str(Path(path).resolve())] = {hashlib.sha256(source_bytes).hexdigest()}
 
 
 def loaded_sha256(path: Path | str) -> frozenset[str]:
