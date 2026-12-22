@@ -1095,6 +1095,64 @@ class TestWithoutQuantStats:
         )
         assert "sharpe_ratio" not in stats["undefined_metrics"]
 
+    @pytest.mark.parametrize(
+        "returns",
+        [
+            [0.004, 0.012, 0.006, 0.002, 0.003, 0.009, 0.001, 0.002, 0.005, 0.007, 0.011],
+            [0.001] * 11,
+            [0.0] * 11,
+        ],
+        ids=["no_losing_day", "constant_growth", "flat"],
+    )
+    def test_fallback_leaves_the_same_ratios_undefined_as_quantstats(self, monkeypatch, returns):
+        """A ratio without a denominator is undefined, not 0 and not 1e14.
+
+        Runs on a bare install too: there both calls take the fallback path.
+        """
+        kwargs = {
+            "trades": [],
+            "equity_curve": _equity_curve_from_returns(returns),
+            "risk_free_rate": 0.0,
+            "symbols": ["BTCUSD"],
+        }
+
+        default = compute_stats(**kwargs)
+        fallback = self._compute_without_quantstats(monkeypatch, **kwargs)
+
+        for stats in (default, fallback):
+            assert stats["sortino_ratio"] is None
+            assert "sortino_ratio" in stats["undefined_metrics"]
+            if len(set(returns)) == 1:
+                assert stats["sharpe_ratio"] is None
+                assert "sharpe_ratio" in stats["undefined_metrics"]
+        assert fallback["sharpe_ratio"] == default["sharpe_ratio"]
+        assert fallback["undefined_metrics"] == default["undefined_metrics"]
+
+    def test_fallback_publishes_the_same_risk_metrics_as_quantstats(self, monkeypatch):
+        """One definition per metric (#282), also for the skew-sensitive PSR."""
+        pytest.importorskip("quantstats.stats")
+        returns = [0.012, -0.008, 0.004, -0.031, 0.006, 0.002, -0.003, 0.009, 0.001, -0.002, 0.005]
+        kwargs = {
+            "trades": [],
+            "equity_curve": _equity_curve_from_returns(returns),
+            "risk_free_rate": 0.04,
+            "symbols": ["BTCUSD"],
+        }
+
+        with_quantstats = compute_stats(**kwargs)
+        fallback = self._compute_without_quantstats(monkeypatch, **kwargs)
+
+        assert fallback["psr"] is not None
+        for metric in (
+            "sharpe_ratio",
+            "sortino_ratio",
+            "calmar_ratio",
+            "max_drawdown_pct",
+            "psr",
+            "p_value",
+        ):
+            assert fallback[metric] == with_quantstats[metric], metric
+
     def test_fallback_declares_the_ratios_undefined_when_the_clock_is_unparseable(
         self, monkeypatch
     ):
@@ -1574,9 +1632,6 @@ def test_psr_helper_none_result_is_named_undefined(monkeypatch):
     import runner.stats as stats_module
 
     monkeypatch.setattr(stats_module, "_probabilistic_sharpe", lambda *a, **k: None)
-    monkeypatch.setattr(
-        stats_module, "_probabilistic_sharpe_manual", lambda *a, **k: None
-    )
     curve = _equity_curve_from_returns([0.01, -0.02, 0.03, -0.01, 0.02])
 
     stats = compute_stats([], equity_curve=curve)
@@ -1585,3 +1640,41 @@ def test_psr_helper_none_result_is_named_undefined(monkeypatch):
     # is what consumers key on, and .get() reads the absent key as null.
     assert stats.get("psr") is None
     assert "psr" in stats["undefined_metrics"]
+
+
+@pytest.mark.parametrize(("count", "defined"), [(9, False), (10, True)])
+def test_psr_needs_ten_returns(count, defined):
+    import pandas as pd
+
+    from runner.stats import _probabilistic_sharpe
+
+    returns = pd.Series([0.01, -0.004, 0.006, -0.002, 0.003] * 2)[:count]
+
+    assert (_probabilistic_sharpe(returns) is not None) is defined
+
+
+@pytest.mark.parametrize("daily_return", [0.001, -0.001, 0.1])
+def test_psr_of_a_constant_return_series_is_undefined(daily_return):
+    """Rounding leaves a constant series a standard deviation around 1e-17, not 0.
+
+    Divided by that, the Sharpe ratio is astronomic and the PSR reads as a
+    measured certainty (or impossibility) for a series without any dispersion.
+    """
+    import pandas as pd
+
+    from runner.stats import _probabilistic_sharpe
+
+    returns = pd.Series([daily_return] * 12)
+    assert 0.0 < float(returns.std()) < 1e-15  # the case an exact zero check misses
+    assert _probabilistic_sharpe(returns) is None
+
+
+def test_moments_of_a_constant_growth_curve_are_undefined():
+    """The deflated Sharpe reads these moments and must agree with the PSR."""
+    from runner.stats import daily_returns_moments
+
+    curve = [
+        EquityPoint(time=f"2024-01-{day:02d}T00:00:00+00:00", equity=10_000 * 1.001**day)
+        for day in range(1, 25)
+    ]
+    assert daily_returns_moments(curve) is None
