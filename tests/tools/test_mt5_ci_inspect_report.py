@@ -11,6 +11,7 @@ from __future__ import annotations
 
 from pathlib import Path
 
+import pandas as pd
 import pytest
 
 from tools.mt5_ci import inspect_report
@@ -236,3 +237,75 @@ def test_main_trades_csv_flag(tmp_path: Path) -> None:
         ]
     )
     assert rc == 1
+
+
+def _write_report(path: Path, *, deals_header: str, closing: str = "</table>") -> Path:
+    path.write_text(
+        "<html><body><table>"
+        "<tr><td>Expert:</td><td>Demo</td></tr>"
+        "<tr><td>Total Trades:</td><td>1</td></tr>"
+        "</table><table>"
+        f"<tr><th>Time</th><th>Type</th><th>{deals_header}</th><th>Price</th><th>Profit</th></tr>"
+        "<tr><td>2026.01.05 10:00:00</td><td>buy</td><td>in</td><td>1.1</td><td></td></tr>"
+        "<tr><td>2026.01.05 11:00:00</td><td>sell</td><td>out</td><td>1.2</td><td>10.00</td></tr>"
+        f"{closing}</body></html>",
+        encoding="utf-8",
+    )
+    return path
+
+
+def test_trades_without_a_recognised_deals_table_fail_at_min_trades_zero(tmp_path) -> None:
+    """The workflow passes ``--min-trades 0``; a renamed column must still fail."""
+    good = _write_report(tmp_path / "good.html", deals_header="Direction")
+    renamed = _write_report(tmp_path / "renamed.html", deals_header="Entry")
+
+    assert inspect_report.check(inspect_report.summarise(good), None, None, 0) == []
+    failures = inspect_report.check(inspect_report.summarise(renamed), None, None, 0)
+    assert failures == ["report totals 1 trades but no deals were found in it"]
+
+
+def test_a_report_without_trades_needs_no_deals() -> None:
+    summary = {**_summary(), "total_trades_value": 0.0, "deals": [], "deal_rows": 0}
+    assert inspect_report.check(summary, None, None, 0) == []
+
+
+def test_an_unclosed_table_is_read_and_reported(tmp_path) -> None:
+    """A report cut off in the middle must not pass, nor lose its rows silently."""
+    summary = inspect_report.summarise(
+        _write_report(tmp_path / "cut.html", deals_header="Direction", closing="")
+    )
+    assert summary["deal_rows"] == 2
+    assert inspect_report.check(summary, None, None, 0) == [
+        "report has 1 table(s) that are never closed: the file is cut off or malformed"
+    ]
+
+
+def test_a_converted_xlsx_report_shows_all_its_deals(tmp_path, monkeypatch) -> None:
+    """The converter once left its deals table open, so the inspector saw none."""
+    from scripts import mt5_xlsx_report_to_html as converter
+
+    deals = ["Zeit", "Deal", "Symbol", "Typ", "Richtung", "Volumen", "Preis", "Gewinn"]
+    grid = [
+        ["Expertenprogramm:", "Demo"],
+        ["Ergebnisse"],
+        ["Gesamtanzahl Trades:", "1"],
+        ["Orders"],
+        ["Zeit", "Auftrag", "Symbol", "Typ"],
+        ["2026.01.05 10:00:00", "1", "EURUSD", "buy"],
+        ["Trades"],
+        deals,
+        ["2026.01.05 10:00:00", "1", "EURUSD", "buy", "in", "0.1", "1.1", ""],
+        ["2026.01.05 11:00:00", "2", "EURUSD", "sell", "out", "0.1", "1.2", "10.00"],
+    ]
+    # openpyxl is not a project dependency, so the workbook read is replaced.
+    monkeypatch.setattr(
+        converter.pd,
+        "read_excel",
+        lambda *_a, **_k: pd.DataFrame([row + [""] * (len(deals) - len(row)) for row in grid]),
+    )
+    converted = tmp_path / "report.htm"
+    converter.convert(tmp_path / "report.xlsx", converted)
+
+    summary = inspect_report.summarise(converted)
+    assert summary["deal_rows"] == 2
+    assert inspect_report.check(summary, None, None, 0) == []
