@@ -1,0 +1,240 @@
+"""Issue #799: per-fill realized PnL on the live trades payload.
+
+The Live pages show the realized PnL of the closed part of each fill, computed
+once by the server's round-trip walk (``viewer/live_stats.py``).  Opening fills
+carry no realized PnL, broker-side closes are closing rows, and the sum of the
+per-trade figures matches the stats endpoint's realized PnL for the same rows.
+"""
+
+from __future__ import annotations
+
+import asyncio
+from datetime import datetime, timezone
+from types import SimpleNamespace
+from typing import Any
+
+import pytest
+
+from viewer import http_helpers, live_stats
+
+ACCOUNT = "acc-round-trip"
+DEPLOYMENT = "dep-round-trip"
+
+
+def _row(
+    execution_id: str,
+    symbol: str,
+    action: str,
+    price: float | None,
+    qty: float,
+    minute: int,
+    *,
+    source: str = "internal",
+    theoretical_price: float | None = None,
+    pip_value: float | None = None,
+    observed: str | None = "observed",
+    slippage: float | None = None,
+) -> dict[str, Any]:
+    stamp = datetime(2026, 1, 1, 10, minute, tzinfo=timezone.utc)
+    return {
+        "signal_id": f"signal-{execution_id}",
+        "execution_id": execution_id,
+        "deployment_id": DEPLOYMENT,
+        "symbol": symbol,
+        "action": action,
+        "source": source,
+        "theoretical_price": price if theoretical_price is None else theoretical_price,
+        "actual_price": price,
+        "actual_price_observed": observed,
+        "slippage": slippage,
+        "slippage_bps": None,
+        "filled_qty": qty,
+        "pip_value": pip_value,
+        "commission": 0.0,
+        "signal_timestamp": stamp,
+        "execution_timestamp": stamp,
+        "broker_order_id": f"order-{execution_id}",
+        "signal_metadata": {},
+    }
+
+
+def _payload(monkeypatch, rows, *, broker: str = "alpaca") -> dict[str, Any]:
+    monkeypatch.setattr(
+        http_helpers,
+        "list_live_deployments_for_account",
+        lambda _account: [
+            SimpleNamespace(id=DEPLOYMENT, strategy_name="s", account_id=ACCOUNT)
+        ],
+    )
+    monkeypatch.setattr(
+        http_helpers,
+        "list_live_signal_executions_for_deployments",
+        lambda _deployment_ids: rows,
+    )
+    monkeypatch.setattr(live_stats, "get_live_account_broker", lambda _account: broker)
+    return asyncio.run(http_helpers._live_trades_payload(ACCOUNT))
+
+
+def _stats(monkeypatch, rows, *, broker: str = "alpaca") -> dict[str, Any]:
+    monkeypatch.setattr(
+        live_stats, "load_live_account_stats_inputs", lambda _account: ([], rows)
+    )
+    monkeypatch.setattr(live_stats, "get_live_account_broker", lambda _account: broker)
+    return live_stats.live_account_stats_payload(ACCOUNT)
+
+
+def _by_execution(payload: dict[str, Any]) -> dict[str, dict[str, Any]]:
+    return {trade["execution_id"]: trade for trade in payload["trades"]}
+
+
+def test_opening_fill_has_no_realized_pnl_and_closing_fill_carries_it(monkeypatch):
+    rows = [
+        _row("e1", "AAPL", "buy", 100.0, 1.0, 0),
+        _row("e2", "AAPL", "sell", 110.0, 1.0, 5),
+    ]
+
+    trades = _by_execution(_payload(monkeypatch, rows))
+
+    assert trades["e1"]["realized_pnl"] is None
+    assert trades["e1"]["realized_pnl_missing_reason"] is None
+    assert trades["e1"]["realized_outcome"] is None
+    assert trades["e2"]["realized_pnl"] == pytest.approx(10.0)
+    assert trades["e2"]["realized_pnl_missing_reason"] is None
+    assert trades["e2"]["realized_outcome"] == "win"
+
+
+def test_partial_close_add_and_reversal_realize_only_the_closed_quantity(monkeypatch):
+    rows = [
+        _row("e1", "AAPL", "buy", 100.0, 2.0, 0),
+        # Closes 1 of the 2 long -> 10.
+        _row("e2", "AAPL", "sell", 110.0, 1.0, 5),
+        # Adds 1 @ 120: average becomes (1*100 + 1*120) / 2 = 110, no realized PnL.
+        _row("e3", "AAPL", "buy", 120.0, 1.0, 10),
+        # Sells 3: closes 2 @ 110 (+20) and opens a short of 1 at 120.
+        _row("e4", "AAPL", "sell", 120.0, 3.0, 15),
+    ]
+
+    trades = _by_execution(_payload(monkeypatch, rows))
+
+    assert trades["e1"]["realized_pnl"] is None
+    assert trades["e2"]["realized_pnl"] == pytest.approx(10.0)
+    assert trades["e3"]["realized_pnl"] is None
+    assert trades["e4"]["realized_pnl"] == pytest.approx(20.0)
+    assert trades["e4"]["realized_outcome"] == "win"
+    assert round(
+        sum(
+            trade["realized_pnl"]
+            for trade in trades.values()
+            if trade["realized_pnl"] is not None
+        ),
+        2,
+    ) == pytest.approx(30.0)
+
+
+def test_broker_side_close_is_included_as_a_closing_row(monkeypatch):
+    rows = [
+        _row("e1", "AAPL", "buy", 100.0, 10.0, 0, theoretical_price=100.0),
+        _row(
+            "e2",
+            "AAPL",
+            "sell",
+            95.0,
+            10.0,
+            5,
+            source="broker_close",
+            theoretical_price=0.0,
+            slippage=None,
+        ),
+    ]
+
+    trades = _by_execution(_payload(monkeypatch, rows))
+
+    assert set(trades) == {"e1", "e2"}
+    assert trades["e1"]["realized_pnl"] is None
+    assert trades["e2"]["realized_pnl"] == pytest.approx(-50.0)
+    assert trades["e2"]["realized_pnl_missing_reason"] is None
+    assert trades["e2"]["realized_outcome"] == "loss"
+    # A broker close has no signal price, so it carries no slippage either.
+    assert trades["e2"]["slippage"] is None
+
+
+def test_missing_pip_value_marks_closing_fill_unknown_with_reason(monkeypatch):
+    rows = [
+        _row("e1", "EURUSD", "buy", 1.1, 1.0, 0, pip_value=1000.0),
+        _row("e2", "EURUSD", "sell", 1.2, 1.0, 5, pip_value=None),
+    ]
+
+    payload = _payload(monkeypatch, rows, broker="ctrader")
+    trades = _by_execution(payload)
+
+    assert trades["e1"]["realized_pnl"] is None
+    assert trades["e1"]["realized_pnl_missing_reason"] is None
+    assert trades["e2"]["realized_pnl"] is None
+    assert trades["e2"]["realized_pnl_missing_reason"] == "pip_value"
+    # The sign is still known: a positive pip value cannot flip a round trip.
+    assert trades["e2"]["realized_outcome"] == "win"
+
+
+def test_missing_price_marks_fill_and_later_closes_unknown_with_reason(monkeypatch):
+    rows = [
+        _row("e1", "AAPL", "buy", 100.0, 1.0, 0),
+        _row("e2", "AAPL", "sell", 0.0, 1.0, 5, observed="derived_unavailable"),
+        _row("e3", "AAPL", "buy", 100.0, 1.0, 10),
+        _row("e4", "AAPL", "sell", 110.0, 1.0, 15),
+    ]
+
+    trades = _by_execution(_payload(monkeypatch, rows))
+
+    assert trades["e1"]["realized_pnl"] is None
+    assert trades["e2"]["realized_pnl"] is None
+    assert trades["e2"]["realized_pnl_missing_reason"] == "price"
+    assert trades["e2"]["realized_outcome"] is None
+    # The unpriced fill was skipped by the walk, so later closes on that symbol
+    # cannot be priced from the stale average either.
+    assert trades["e4"]["realized_pnl"] is None
+    assert trades["e4"]["realized_pnl_missing_reason"] == "price"
+    assert trades["e4"]["realized_outcome"] is None
+
+
+def test_per_trade_pnl_sums_to_stats_endpoint_total(monkeypatch):
+    rows = [
+        _row("e1", "AAPL", "buy", 100.0, 2.0, 0),
+        _row("e2", "AAPL", "sell", 110.0, 1.0, 5),
+        _row("e3", "AAPL", "sell", 105.0, 1.0, 10),
+        _row("e4", "MSFT", "sell", 200.0, 1.0, 15),
+        _row("e5", "MSFT", "buy", 190.0, 1.0, 20),
+        _row(
+            "e6",
+            "TSLA",
+            "buy",
+            50.0,
+            4.0,
+            25,
+            theoretical_price=50.0,
+        ),
+        _row(
+            "e7",
+            "TSLA",
+            "sell",
+            48.0,
+            4.0,
+            30,
+            source="broker_close",
+            theoretical_price=0.0,
+        ),
+    ]
+
+    trades = _payload(monkeypatch, rows)["trades"]
+    stats = _stats(monkeypatch, rows)
+
+    realized = [
+        trade["realized_pnl"]
+        for trade in trades
+        if trade["realized_pnl"] is not None
+    ]
+    assert len(realized) == 4
+    assert round(sum(realized), 2) == stats["total_pnl"]
+    wins = sum(1 for trade in trades if trade["realized_outcome"] == "win")
+    losses = sum(1 for trade in trades if trade["realized_outcome"] == "loss")
+    assert wins == stats["winning_trades"]
+    assert losses == stats["losing_trades"]

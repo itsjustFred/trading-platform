@@ -4,7 +4,7 @@ from __future__ import annotations
 
 import math
 from collections.abc import Iterator
-from dataclasses import dataclass
+from dataclasses import dataclass, field
 from typing import Any
 
 # Module-level name binding on purpose: tests monkeypatch
@@ -26,6 +26,26 @@ logger = get_logger("viewer")
 
 
 @dataclass(frozen=True)
+class FillRealizedPnl:
+    """What one fill's closing part realized (#799).
+
+    ``realized_pnl`` is account currency, or ``None`` when the fill closed
+    nothing (an opening or adding fill) or when the closing part's money is
+    unknown.  ``missing_reason`` is ``"price"`` / ``"pip_value"`` only when a
+    closing part exists and its money cannot be computed, so a caller can tell
+    "nothing closed" (em dash, no reason) from "unknown" (em dash with reason).
+    ``outcome`` is the sign of the closed round trip (``"win"`` / ``"loss"`` /
+    ``"breakeven"``), or ``None`` when no close happened or its sign is
+    unknown; a missing pip value cannot flip the sign, so the win/loss counts
+    stay measurable while the money is unknown (#784).
+    """
+
+    realized_pnl: float | None
+    missing_reason: str | None = None
+    outcome: str | None = None
+
+
+@dataclass(frozen=True)
 class RealizedLivePnl:
     """The realized-PnL walk's result (#784).
 
@@ -33,18 +53,36 @@ class RealizedLivePnl:
     ``pip_value`` (or the account does not require one); it is ``None`` when a
     required value is missing, because a partially-scaled sum would be a wrong
     number that looks complete. ``__iter__`` keeps the historical
-    ``total_pnl, wins, losses = ...`` unpack working.
+    ``total_pnl, wins, losses = ...`` unpack working.  ``fill_realized`` maps
+    each input row's object id to what that fill's closing part realized (#799),
+    so the trades payload reuses this one round-trip walk instead of a second
+    client-side one.
     """
 
     total_pnl: float | None
     wins: int
     losses: int
     pip_value_missing_count: int = 0
+    fill_realized: dict[int, FillRealizedPnl] = field(default_factory=dict)
 
     def __iter__(self) -> Iterator[float | int | None]:
         yield self.total_pnl
         yield self.wins
         yield self.losses
+
+
+def _ordered_live_rows(rows: list[dict[str, Any]]) -> list[dict[str, Any]]:
+    """Execution rows in walk order, with the loader's stable id tie-break."""
+    return sorted(
+        rows,
+        key=lambda row: (
+            serialize_live_timestamp(row.get("execution_timestamp"))[1],
+            # Stable tie-break matching the loader's ``ORDER BY timestamp, id``:
+            # equal timestamps keep execution-id order instead of falling back
+            # to whatever order the caller handed us.
+            str(row.get("execution_id") or ""),
+        ),
+    )
 
 
 def _iter_live_position_fills(
@@ -58,17 +96,7 @@ def _iter_live_position_fills(
     direction ``+1`` for buys / ``-1`` for sells. Both walks must keep closing
     the same quantities — change them together.
     """
-    ordered_rows = sorted(
-        rows,
-        key=lambda row: (
-            serialize_live_timestamp(row.get("execution_timestamp"))[1],
-            # Stable tie-break matching the loader's ``ORDER BY timestamp, id``:
-            # equal timestamps keep execution-id order instead of falling back
-            # to whatever order the caller handed us.
-            str(row.get("execution_id") or ""),
-        ),
-    )
-    for row in ordered_rows:
+    for row in _ordered_live_rows(rows):
         symbol = str(row.get("symbol") or "UNKNOWN").upper()
         action = str(row.get("action") or "").strip().lower()
         if action == "buy":
@@ -112,8 +140,40 @@ def calculate_realized_live_pnl(
     pip_value_missing_count = 0
     wins = 0
     losses = 0
+    fill_realized: dict[int, FillRealizedPnl] = {}
+    tainted_symbols: set[str] = set()
 
-    for symbol, direction, quantity, price, row in _iter_live_position_fills(rows):
+    for row in _ordered_live_rows(rows):
+        symbol = str(row.get("symbol") or "UNKNOWN").upper()
+        action = str(row.get("action") or "").strip().lower()
+        if action == "buy":
+            direction = 1.0
+        elif action == "sell":
+            direction = -1.0
+        else:
+            fill_realized[id(row)] = FillRealizedPnl(None)
+            continue
+
+        quantity = abs(safe_float(row.get("filled_qty"), 0.0))
+        if quantity <= 0.0:
+            fill_realized[id(row)] = FillRealizedPnl(None)
+            continue
+        price = safe_float(row.get("actual_price"), 0.0)
+        price_usable = price > 0.0 and execution_price_is_usable(
+            row.get("actual_price"), row.get("actual_price_observed")
+        )
+        row_missing_reason: str | None = None
+        if not price_usable:
+            # An unpriced fill cannot be priced, and skipping it leaves the
+            # symbol's average unknown for every later close too (#124, #799).
+            row_missing_reason = "price"
+            tainted_symbols.add(symbol)
+            fill_realized[id(row)] = FillRealizedPnl(None, "price")
+            if price <= 0.0:
+                continue
+            # A positive price with a rejected verdict keeps the historical
+            # walk's price > 0 gate, while its realized money stays unknown.
+
         delta = quantity * direction
         state = positions.setdefault(symbol, {"qty": 0.0, "avg": 0.0})
         current_qty = state["qty"]
@@ -122,6 +182,7 @@ def calculate_realized_live_pnl(
         if abs(current_qty) < LIVE_POSITION_FLAT_THRESHOLD:
             state["qty"] = delta
             state["avg"] = price
+            fill_realized[id(row)] = FillRealizedPnl(None, row_missing_reason)
             continue
 
         if current_qty * delta > 0:
@@ -131,9 +192,11 @@ def calculate_realized_live_pnl(
                     (abs(current_qty) * current_avg) + (abs(delta) * price)
                 ) / combined_qty
             state["qty"] = current_qty + delta
+            fill_realized[id(row)] = FillRealizedPnl(None, row_missing_reason)
             continue
 
         closed_qty = min(abs(current_qty), abs(delta))
+        outcome: str | None = None
         if closed_qty > 0:
             side_sign = 1.0 if current_qty > 0 else -1.0
             realized_units = (price - current_avg) * closed_qty * side_sign
@@ -149,8 +212,27 @@ def calculate_realized_live_pnl(
             total_pnl += realized
             if realized > 0:
                 wins += 1
+                outcome = "win"
             elif realized < 0:
                 losses += 1
+                outcome = "loss"
+            else:
+                outcome = "breakeven"
+            missing_reason = row_missing_reason
+            if missing_reason is None and symbol in tainted_symbols:
+                missing_reason = "price"
+            if missing_reason is None and pip_value is None and pip_value_required:
+                missing_reason = "pip_value"
+            if missing_reason is not None:
+                # A price cause leaves the win/loss sign unknown too; a missing
+                # pip value cannot flip the sign, so the outcome stays.
+                fill_realized[id(row)] = FillRealizedPnl(
+                    None,
+                    missing_reason,
+                    None if missing_reason == "price" else outcome,
+                )
+            else:
+                fill_realized[id(row)] = FillRealizedPnl(realized, None, outcome)
 
         new_qty = current_qty + delta
         if abs(new_qty) < LIVE_POSITION_FLAT_THRESHOLD:
@@ -161,6 +243,8 @@ def calculate_realized_live_pnl(
         else:
             state["qty"] = new_qty
             state["avg"] = price
+        if closed_qty <= 0:
+            fill_realized[id(row)] = FillRealizedPnl(None, row_missing_reason)
 
     return RealizedLivePnl(
         total_pnl=total_pnl if pnl_known else None,
@@ -169,6 +253,7 @@ def calculate_realized_live_pnl(
         pip_value_missing_count=(
             pip_value_missing_count if pip_value_required else 0
         ),
+        fill_realized=fill_realized,
     )
 
 
@@ -590,6 +675,7 @@ def live_account_stats_payload(account_id: str) -> dict[str, Any]:
 
 
 __all__ = [
+    "FillRealizedPnl",
     "LIVE_POSITION_FLAT_THRESHOLD",
     "calculate_realized_live_pnl",
     "closed_round_trip_commission",
