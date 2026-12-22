@@ -1412,7 +1412,7 @@ def test_viewer_ohlcv_loader_reads_bid_ask_only_dukascopy_schema(
     core._OHLCV_DF_CACHE.clear()
 
 
-def _write_two_sided_store_ohlcv(tmp_path, *, spread: float) -> None:
+def _write_two_sided_store_ohlcv(tmp_path, *, spread: float, rows: int = 30) -> None:
     prices = {"open": 100.0, "high": 101.0, "low": 99.0, "close": 100.0}
     _write_store_ohlcv(
         tmp_path,
@@ -1422,10 +1422,10 @@ def _write_two_sided_store_ohlcv(tmp_path, *, spread: float) -> None:
         asset_class="forex",
         frame=pd.DataFrame(
             {
-                "timestamp": pd.date_range("2024-01-01", periods=30, freq="h", tz="UTC"),
-                **{f"bid_{column}": [price] * 30 for column, price in prices.items()},
-                **{f"ask_{column}": [price + spread] * 30 for column, price in prices.items()},
-                "bid_volume": [1000.0] * 30,
+                "timestamp": pd.date_range("2024-01-01", periods=rows, freq="h", tz="UTC"),
+                **{f"bid_{column}": [price] * rows for column, price in prices.items()},
+                **{f"ask_{column}": [price + spread] * rows for column, price in prices.items()},
+                "bid_volume": [1000.0] * rows,
             }
         ),
     )
@@ -1450,8 +1450,15 @@ def test_viewer_ohlcv_loader_keeps_the_ask_side_only_on_request(monkeypatch, tmp
     core._OHLCV_DF_CACHE.clear()
 
 
-def test_signal_replay_charges_the_stored_ask_side(viewer_client, monkeypatch, tmp_path):
-    """A saved replay on bid/ask data must pay the quoted spread, not a bps guess."""
+@pytest.mark.parametrize("above_row_budget", [False, True])
+def test_signal_replay_charges_the_stored_ask_side(
+    viewer_client, monkeypatch, tmp_path, above_row_budget
+):
+    """A saved replay on bid/ask data must pay the quoted spread, not a bps guess.
+
+    #805: also from a file with more rows than the budget; only the replayed
+    days count.
+    """
     import threading
 
     from viewer import core
@@ -1459,7 +1466,9 @@ def test_signal_replay_charges_the_stored_ask_side(viewer_client, monkeypatch, t
     monkeypatch.setattr(core, "DATA_DIR", tmp_path)
     monkeypatch.setattr(viewer.http_helpers, "DATA_DIR", core.DATA_DIR)
     core._OHLCV_DF_CACHE.clear()
-    _write_two_sided_store_ohlcv(tmp_path, spread=0.5)
+    _write_two_sided_store_ohlcv(tmp_path, spread=0.5, rows=100)
+    if above_row_budget:
+        monkeypatch.setattr(core, "_OHLCV_MAX_ROWS", 60)
     saved = []
     real_adapter = viewer.routers.backtests.SignalReplayAdapter
 
@@ -1638,6 +1647,124 @@ def test_viewer_ohlcv_loader_rejects_row_budget_before_materialization(monkeypat
     monkeypatch.setattr(core, "_read_parquet_frame_bounded", fail_materialization)
 
     assert core._load_ohlcv_df("EURUSD", "1h") is None
+
+
+def _write_grouped_bid_ask_store(root, rows=40, group=10):
+    """One hourly two-sided file with several row groups, like the Dukascopy ones."""
+    path = _write_store_ohlcv(root, "dukascopy", "EURUSD", asset_class="forex")
+    frame = pd.DataFrame(
+        {"timestamp": pd.date_range("2024-01-01T00:00:00Z", periods=rows, freq="1h")}
+    )
+    for side, price in (("bid", 1.0), ("ask", 1.1)):
+        for column in ("open", "high", "low", "close", "volume"):
+            frame[f"{side}_{column}"] = price
+    frame.to_parquet(path, index=False, row_group_size=group)
+    return path
+
+
+@pytest.mark.parametrize(
+    ("first", "last"), [(8, 12), (0, 4), (35, 39), (19, 19)]
+)
+def test_a_time_range_reads_a_file_above_the_row_budget(monkeypatch, tmp_path, first, last):
+    """#805: the budget counts the rows of the range, not those of the file."""
+    from viewer import core
+
+    monkeypatch.setattr(core, "DATA_DIR", tmp_path)
+    monkeypatch.setattr(core, "_OHLCV_MAX_ROWS", 5)
+    core._OHLCV_DF_CACHE.clear()
+    _write_grouped_bid_ask_store(tmp_path)
+    stamps = pd.date_range("2024-01-01T00:00:00Z", periods=40, freq="1h")
+
+    loaded = core._load_ohlcv_df(
+        "EURUSD", "1h", ask_side=True, time_range=(stamps[first], stamps[last])
+    )
+
+    assert loaded is not None
+    assert list(loaded["timestamp"]) == list(stamps[first : last + 1])
+    assert set(loaded["ask_close"]) == {1.1}
+    # A partial frame must never answer a later request for the whole file.
+    assert not core._OHLCV_DF_CACHE
+
+
+def test_a_time_range_above_the_row_budget_is_refused_with_the_limit(
+    monkeypatch, tmp_path, caplog
+):
+    from viewer import core
+
+    monkeypatch.setattr(core, "DATA_DIR", tmp_path)
+    monkeypatch.setattr(core, "_OHLCV_MAX_ROWS", 5)
+    core._OHLCV_DF_CACHE.clear()
+    _write_grouped_bid_ask_store(tmp_path)
+    stamps = pd.date_range("2024-01-01T00:00:00Z", periods=40, freq="1h")
+
+    with caplog.at_level("WARNING"):
+        assert core._load_ohlcv_df("EURUSD", "1h") is None
+        assert (
+            core._load_ohlcv_df("EURUSD", "1h", time_range=(stamps[8], stamps[13])) is None
+        )
+    messages = [r.getMessage() for r in caplog.records if "row budget" in r.getMessage()]
+    assert len(messages) == 2
+    assert all("limit 5" in message for message in messages)
+
+
+@pytest.mark.parametrize(
+    ("start", "end", "expected"),
+    [("2024-01-10", "2024-01-11", 361), ("", "2024-01-11", None), ("junk", "x", None)],
+)
+def test_a_backtest_chart_falls_back_to_its_window_on_a_large_file(
+    monkeypatch, tmp_path, start, end, expected
+):
+    """#805: the window plus seven days on each side, when the file is too large."""
+    from types import SimpleNamespace
+
+    from viewer import core
+    from viewer.routers import backtests
+
+    monkeypatch.setattr(core, "DATA_DIR", tmp_path)
+    monkeypatch.setattr(core, "_OHLCV_MAX_ROWS", 500)
+    core._OHLCV_DF_CACHE.clear()
+    _write_grouped_bid_ask_store(tmp_path, rows=1000, group=100)
+    result = SimpleNamespace(meta=SimpleNamespace(backtest_start=start, backtest_end=end))
+
+    loaded = backtests._load_backtest_ohlcv_df("EURUSD", "1h", result)
+
+    assert (None if loaded is None else len(loaded)) == expected
+
+
+def test_a_backtest_chart_still_uses_the_whole_file_when_it_fits(monkeypatch, tmp_path):
+    from types import SimpleNamespace
+
+    from viewer import core
+    from viewer.routers import backtests
+
+    monkeypatch.setattr(core, "DATA_DIR", tmp_path)
+    core._OHLCV_DF_CACHE.clear()
+    _write_grouped_bid_ask_store(tmp_path, rows=1000, group=100)
+    result = SimpleNamespace(
+        meta=SimpleNamespace(backtest_start="2024-01-10", backtest_end="2024-01-11")
+    )
+
+    assert len(backtests._load_backtest_ohlcv_df("EURUSD", "1h", result)) == 1000
+    core._OHLCV_DF_CACHE.clear()
+
+
+def test_a_time_range_only_reads_the_row_groups_it_overlaps(tmp_path):
+    import pyarrow.parquet as pq
+
+    from viewer import core
+
+    path = _write_grouped_bid_ask_store(tmp_path)
+    stamps = pd.date_range("2024-01-01T00:00:00Z", periods=40, freq="1h")
+    parquet_file = pq.ParquetFile(path)
+
+    assert core._row_groups_in_range(
+        parquet_file, "timestamp", (stamps[9], stamps[10])
+    ) == [0, 1]
+    assert core._row_groups_in_range(
+        parquet_file,
+        "timestamp",
+        (stamps[39] + pd.Timedelta("1h"), stamps[39] + pd.Timedelta("2h")),
+    ) == []
 
 
 def test_failed_maintenance_rollback_retains_journal_and_requires_manual_cleanup(

@@ -2137,11 +2137,35 @@ def _replay_timeframe(result: _vh.BacktestResult) -> str:
     raw = configured[0] if configured else "1h"
     return _vh.normalize_timeframe(str(raw or "1h"))
 
+#: Bars kept around the backtest window, for the chart and indicator warm-up.
+_BACKTEST_RANGE_PAD = pd.Timedelta(days=7)
+
+def _load_backtest_ohlcv_df(
+    symbol: str, timeframe: str, result: _vh.BacktestResult
+) -> pd.DataFrame | None:
+    """The whole series, or the backtest window when the series is too large (#805)."""
+    df = _vh.legacy_viewer._load_ohlcv_df(symbol, timeframe)
+    if df is not None:
+        return df
+    bounds = pd.to_datetime(
+        pd.Series([str(result.meta.backtest_start or ""), str(result.meta.backtest_end or "")]),
+        utc=True,
+        errors="coerce",
+        format="ISO8601",
+    )
+    if bounds.isna().any():
+        return None
+    return _vh.legacy_viewer._load_ohlcv_df(
+        symbol,
+        timeframe,
+        time_range=(bounds[0] - _BACKTEST_RANGE_PAD, bounds[1] + _BACKTEST_RANGE_PAD),
+    )
+
 def _load_symbol_ohlcv_with_details(
     symbol: str, timeframe: str, result: _vh.BacktestResult
 ) -> tuple[pd.DataFrame | None, dict[str, Any] | None]:
     """Load a symbol frame, or the user-facing missing-data details for it."""
-    df = _vh.legacy_viewer._load_ohlcv_df(symbol, timeframe)
+    df = _load_backtest_ohlcv_df(symbol, timeframe, result)
     if df is None or len(df) == 0:
         return None, _vh.legacy_viewer._missing_ohlcv_details(
             symbol,
@@ -2337,7 +2361,7 @@ def _replay_indicators(
     if not detected:
         return indicators
 
-    df = _vh.legacy_viewer._load_ohlcv_df(primary_symbol, timeframe)
+    df = _load_backtest_ohlcv_df(primary_symbol, timeframe, result)
     if df is None or len(df) == 0:
         return indicators
 
@@ -2410,7 +2434,7 @@ def _backtest_ohlcv_payload(backtest_id: str) -> dict[str, Any]:
 
     ohlcv_data: dict[str, Any] = {}
     for symbol in symbols[:10]:
-        df = _vh.legacy_viewer._load_ohlcv_df(symbol, timeframe)
+        df = _load_backtest_ohlcv_df(symbol, timeframe, result)
         if df is not None:
             ohlcv_data[symbol] = _vh.legacy_viewer._df_to_ohlcv_records(df)
     return ohlcv_data
@@ -3477,7 +3501,10 @@ async def run_backtest_signals(payload: BacktestRunSignalsRequest) -> dict[str, 
                 for symbol in symbols:
                     # The replay prices fills, so it needs the stored spread.
                     frame = _vh.legacy_viewer._load_ohlcv_df(
-                        symbol, timeframe, ask_side=True
+                        symbol,
+                        timeframe,
+                        ask_side=True,
+                        time_range=(start_dt, end_dt),
                     )
                     if frame is None or frame.empty:
                         missing_symbols.append(symbol)
