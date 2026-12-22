@@ -140,6 +140,7 @@ def test_a_bar_that_is_still_forming_is_not_used():
     [
         ({"stop_loss": None}, _bars(QUIET), "missing_stop_or_target"),
         ({"take_profit": None}, _bars(QUIET), "missing_stop_or_target"),
+        ({"stop_loss": True}, _bars(QUIET), "missing_stop_or_target"),
         ({"stop_loss": 100.0}, _bars(QUIET), "levels_on_wrong_side"),
         ({"take_profit": 100.0}, _bars(QUIET), "levels_on_wrong_side"),
         ({"action": "SELL"}, _bars(QUIET), "levels_on_wrong_side"),
@@ -148,6 +149,7 @@ def test_a_bar_that_is_still_forming_is_not_used():
         ({"signal_type": "partial_exit"}, _bars(QUIET), "exit_signal"),
         ({"timeframe": ""}, _bars(QUIET), "unknown_timeframe"),
         ({}, None, "no_ohlcv"),
+        ({}, pd.DataFrame(), "no_ohlcv"),
         ({}, _bars(QUIET, start="2026-01-04T01:00"), "no_bars_after_signal"),
         ({}, _bars(QUIET, start="2026-01-20T01:00"), "data_gap"),
         ({}, _bars(QUIET, QUIET), "data_ends_early"),
@@ -173,6 +175,18 @@ def test_a_holiday_weekend_is_not_a_gap():
     frame = pd.concat([_bars(QUIET), _bars((100, 111, 99, 100), start="2026-01-09T01:00")])
 
     assert _label(_record(), frame)["outcome"] == "target"
+
+
+@pytest.mark.parametrize(("days", "outcome"), [(7, "target"), (14, "unlabelled")])
+def test_a_missing_weekly_bar_is_a_gap(days, outcome):
+    second = str(pd.Timestamp("2026-01-11") + pd.Timedelta(days=days))
+    frame = pd.concat(
+        [_bars(QUIET, start="2026-01-11"), _bars((100, 111, 99, 100), start=second)]
+    )
+
+    result = _label(_record(timeframe="1w"), frame, now=pd.Timestamp("2026-03-01", tz="UTC"))
+
+    assert result["outcome"] == outcome
 
 
 def test_a_bad_message_time_is_named():

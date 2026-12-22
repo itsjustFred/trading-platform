@@ -552,7 +552,7 @@ komplett neu geschrieben).
   beginnt. Der Einstiegsbalken zählt schon mit.
 - **Ausstieg:** Barrierenpreis; öffnet ein Balken jenseits der Barriere, dann
   dessen Open.
-- **`ambiguous`:** Ein Balken erreicht beide Barrieren. Die Reihenfolge ist aus
+- **`ambiguous`:** Ein Balken öffnet zwischen den Barrieren und erreicht beide. Die Reihenfolge ist aus
   OHLC nicht ablesbar, gezählt wird der Stop.
 - **`unlabelled`:** Die Daten beantworten die Frage nicht; `reason` nennt den
   Grund (`missing_stop_or_target`, `levels_on_wrong_side`, `no_ohlcv`,

@@ -8,8 +8,8 @@ sidecar per archive day, rewritten whole on every run.
 
 The entry is the open of the first bar that starts at or after the message, so
 no bar the author could already see counts. OHLC bars do not tell which side of
-a bar came first: a bar that reaches both barriers is ``ambiguous`` and counts
-as a stop. A signal the data cannot answer stays ``unlabelled`` with a reason.
+a bar came first: a bar that opens between the barriers and reaches both is
+``ambiguous`` and counts as a stop. A signal the data cannot answer stays ``unlabelled`` with a reason.
 Prices are the store's bid side, without costs.
 
     python -m scripts.signal_archive_labels
@@ -72,6 +72,8 @@ FrameLoader = Callable[[str, str], pd.DataFrame | None]
 
 
 def _price(value: Any) -> float | None:
+    if isinstance(value, bool):  # float(True) is 1.0
+        return None
     try:
         number = float(value)
     except (TypeError, ValueError):
@@ -101,7 +103,7 @@ def _outcome(
     """The label fields. ``side`` is +1 for long and -1 for short."""
     if bars.empty:
         return {"reason": "no_bars_after_signal"}
-    max_gap = max(MAX_BAR_GAP, 2 * bar)
+    max_gap = max(MAX_BAR_GAP, bar)
     entry = _price(bars.iloc[0]["open"])
     entry_time = bars.iloc[0]["timestamp"]
     if entry_time - signal_time > max_gap:
@@ -207,7 +209,7 @@ def label_record(
     if bar_seconds is None:
         return {**out, "reason": "unknown_timeframe"}
     frame = load_frame(symbol, timeframe)
-    if frame is None:
+    if frame is None or "timestamp" not in frame:
         return {**out, "reason": "no_ohlcv"}
     bar = pd.Timedelta(seconds=bar_seconds)
     bars = _finished_bars_from(
