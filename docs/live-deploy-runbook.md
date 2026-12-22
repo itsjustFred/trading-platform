@@ -427,8 +427,8 @@ opt-in is refused the same way. There is no path where the mode is silently igno
   legs reserve every share), and the live partial exit re-protects the remainder with an OCO of
   the exact quantity, so a signal-driven partial exit does not leave an oversized stop.
   That includes protection that is `done_for_day`: a partial or full exit cancels it too, and a
-  partial exit re-places it for the remainder (#632). If its cancel is refused or does not settle
-  within 10 s, the exit is refused with a CRITICAL (`protection orders ... are still working`),
+  partial exit re-places it for the remainder (#632). If it still rests 10 s after the cancel
+  was sent, the exit is refused with a CRITICAL (`protection orders ... are still working`),
   nothing is sold and the old stop keeps covering the whole position. A take-profit cancelled in
   the same pass is not put back; the exit marker stays and a later replay reports it as missing.
 
