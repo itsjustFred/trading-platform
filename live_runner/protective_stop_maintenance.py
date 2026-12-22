@@ -2,7 +2,8 @@
 
 The Alpaca adapter's ``maintain_protective_stops`` re-protects positions
 whose stop order the broker expired or will age out (GTC orders ~90 days),
-and closes at market when the recorded stop is already through the market.
+and closes at market when the recorded stop is already through the market. The
+same tick retries a recorded stop an exit could not put back (#770).
 This loop gives that pass a daemon cadence under the broker mutation gate:
 the pass can place, cancel and close orders, so the shutdown drain must wait
 for it and no pass may start once the stop flag is set - the same contract

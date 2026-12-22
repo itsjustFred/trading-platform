@@ -3040,6 +3040,39 @@ def clear_live_signal_metadata_key(signal_id: str, key: str) -> bool:
     return True
 
 
+def update_exit_reprotection_marker(
+    signal_id: str, changes: Mapping[str, Any]
+) -> dict[str, Any] | None:
+    """Merge ``changes`` into a signal's ``exit_reprotection`` marker (#770).
+
+    A ``None`` value removes its key. Returns the stored marker, or ``None`` when the
+    signal carries no marker (any more): a spent marker is never brought back.
+    """
+    normalized_signal_id = str(signal_id or "").strip()
+    if not normalized_signal_id:
+        return None
+    # Lazy: keeps shared/ free of an import-time dependency on live_runner.
+    from live_runner.base_adapter import EXIT_REPROTECTION_METADATA_KEY
+
+    init_db()
+    with get_session() as session:
+        session.connection().exec_driver_sql(_SQLITE_BEGIN_IMMEDIATE)
+        record = session.get(LiveSignalModel, normalized_signal_id)
+        if record is None:
+            return None
+        metadata = dict(record.metadata_json or {})
+        stored = metadata.get(EXIT_REPROTECTION_METADATA_KEY)
+        if not isinstance(stored, dict):
+            return None
+        marker = {key: value for key, value in stored.items() if key not in changes}
+        marker.update({key: value for key, value in changes.items() if value is not None})
+        metadata[EXIT_REPROTECTION_METADATA_KEY] = marker
+        record.metadata_json = metadata
+        session.add(record)
+        session.commit()
+    return marker
+
+
 def set_live_signal_broker_order_id(
     signal_id: str,
     broker_order_id: str,
