@@ -2227,6 +2227,28 @@ def test_a_fixed_risk_order_records_its_size_from_before_the_floor():
     assert result.trades[0].meta["unfloored_quantity"] == pytest.approx(2900.0)
 
 
+def test_a_round_up_order_records_its_size_from_before_the_minimum():
+    # 500 / 1.0 = 500 units, raised to the broker minimum of 1000. The replay
+    # applies the minimum itself, so it needs the 500.
+    result = _run_entries(
+        _ohlcv_frame(_flat_bars(8)),
+        {0: {"stop_distance": 1.0}},
+        parameters={
+            "fees": "zero",
+            "slippage": "none",
+            "fixed_risk_amount": 500.0,
+            "cap_fixed_risk_by_leverage": False,
+        },
+        rules={
+            "broker_volume": {
+                "mode": "round_up", "min_volume": 1000.0, "volume_step": 1000.0,
+            }
+        },
+    )
+    assert [t.quantity for t in result.trades] == [pytest.approx(1000.0)]
+    assert result.trades[0].meta["unfloored_quantity"] == pytest.approx(500.0)
+
+
 def test_lot_step_binds_a_percent_risk_order_at_the_fill_not_the_estimate():
     # The signal bar closes at 100.1 (1% / 1.1 = 909 units, below one step);
     # the next open is 99.9 (1111 units), so the broker takes 1000.
