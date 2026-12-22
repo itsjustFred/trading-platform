@@ -262,8 +262,9 @@ not on the values' provenance. Every ruled position also carries
 the applied grid on `trade.meta["broker_volume"]` (in the quantity's own
 unit): on a multi-symbol run the shared-equity replay re-scales
 percent-sized quantities by the running portfolio equity — a raw ratio
-that can land off the broker grid — so it re-floors the re-scaled volume
-onto the stamped grid. A `refuse`-mode trade that lands below the minimum
+that can land off the broker grid. It starts from the size before the
+fill-time floor (`trade.meta["unfloored_quantity"]`) and floors the
+re-scaled volume onto the stamped grid once. A `refuse`-mode trade that lands below the minimum
 after the re-scale is dropped (the broker never would have booked it —
 a non-positive re-scale on negative shared equity drops too) and counted
 on `meta.data["shared_equity"]["broker_volume_dropped"]` and, for
