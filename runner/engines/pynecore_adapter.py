@@ -290,11 +290,11 @@ class PyneCoreAdapter(EngineAdapter):
         strategy_path: str,
         progress_callback: ProgressCallback | None = None,
     ) -> BacktestResult:
+        config = _frozen_signal_exit_fill(config)
         # One read for the whole run: the approval, the parameter defaults, the
         # helpers and the copy the CLI executes for every symbol.
         strategy_bytes = read_strategy_bytes(strategy_path)
         require_generated_strategy_approval(strategy_path, source_bytes=strategy_bytes)
-        config = _frozen_signal_exit_fill(config)
         data_root = Path(config.data_dir) if config.data_dir else DATA_DIR
         resolved_parameters = resolve_strategy_parameters(
             strategy_path, config.parameters, source_bytes=strategy_bytes
