@@ -873,7 +873,7 @@ def test_signal_replay_accepts_csv_inside_data_dir(
         viewer.http_helpers,
         "legacy_viewer",
         SimpleNamespace(
-            _load_ohlcv_df=lambda symbol, timeframe: pd.DataFrame(
+            _load_ohlcv_df=lambda symbol, timeframe, **_kwargs: pd.DataFrame(
                 {
                     "timestamp": pd.date_range("2024-01-01T00:00:00Z", periods=4, freq="1h"),
                     "open": [1.0] * 4,
@@ -1409,6 +1409,98 @@ def test_viewer_ohlcv_loader_reads_bid_ask_only_dukascopy_schema(
     assert loaded["low"].tolist() == [0.9, 1.0]
     assert loaded["close"].tolist() == [1.1, 1.2]
     assert loaded["volume"].tolist() == [2.0, 3.0]
+    core._OHLCV_DF_CACHE.clear()
+
+
+def _write_two_sided_store_ohlcv(tmp_path, *, spread: float) -> None:
+    prices = {"open": 100.0, "high": 101.0, "low": 99.0, "close": 100.0}
+    _write_store_ohlcv(
+        tmp_path,
+        "dukascopy",
+        "EURUSD",
+        "1h",
+        asset_class="forex",
+        frame=pd.DataFrame(
+            {
+                "timestamp": pd.date_range("2024-01-01", periods=30, freq="h", tz="UTC"),
+                **{f"bid_{column}": [price] * 30 for column, price in prices.items()},
+                **{f"ask_{column}": [price + spread] * 30 for column, price in prices.items()},
+                "bid_volume": [1000.0] * 30,
+            }
+        ),
+    )
+
+
+def test_viewer_ohlcv_loader_keeps_the_ask_side_only_on_request(monkeypatch, tmp_path):
+    """The two views of one file must not answer for each other from the cache."""
+    from viewer import core
+
+    monkeypatch.setattr(core, "DATA_DIR", tmp_path)
+    monkeypatch.setattr(viewer.http_helpers, "DATA_DIR", core.DATA_DIR)
+    core._OHLCV_DF_CACHE.clear()
+    _write_two_sided_store_ohlcv(tmp_path, spread=0.5)
+
+    for _ in range(2):
+        chart = core._load_ohlcv_df("EURUSD", "1h")
+        replay = core._load_ohlcv_df("EURUSD", "1h", ask_side=True)
+        assert list(chart.columns) == core._OHLCV_COLUMNS
+        assert replay["close"].tolist() == [100.0] * 30
+        assert replay["ask_close"].tolist() == [100.5] * 30
+        assert "ask_volume" not in replay.columns
+    core._OHLCV_DF_CACHE.clear()
+
+
+def test_signal_replay_charges_the_stored_ask_side(viewer_client, monkeypatch, tmp_path):
+    """A saved replay on bid/ask data must pay the quoted spread, not a bps guess."""
+    import threading
+
+    from viewer import core
+
+    monkeypatch.setattr(core, "DATA_DIR", tmp_path)
+    monkeypatch.setattr(viewer.http_helpers, "DATA_DIR", core.DATA_DIR)
+    core._OHLCV_DF_CACHE.clear()
+    _write_two_sided_store_ohlcv(tmp_path, spread=0.5)
+    saved = []
+    real_adapter = viewer.routers.backtests.SignalReplayAdapter
+
+    class _RecordingAdapter(real_adapter):
+        def run(self, **kwargs):
+            result = super().run(**kwargs)
+            saved.append(result)
+            return result
+
+    monkeypatch.setattr(viewer.routers.backtests, "SignalReplayAdapter", _RecordingAdapter)
+
+    response = viewer_client.post(
+        "/api/backtests/run-signals",
+        json={
+            "signals": [
+                {
+                    "timestamp": "2024-01-01T12:00:00Z",
+                    "symbol": "EURUSD",
+                    "action": "buy",
+                    "entry_price": 100.0,
+                    "stop_loss": 90.0,
+                    "take_profit": 120.0,
+                    "timeframe": "1h",
+                }
+            ],
+            "start_date": "2024-01-01",
+            "end_date": "2024-01-02",
+            "timeframe": "1h",
+            "auto_download": False,
+            "fees_zero": True,
+        },
+    )
+    assert response.status_code == 202
+    thread = viewer.http_helpers.DATA_TASKS[response.json()["task_id"]]["thread"]
+    assert isinstance(thread, threading.Thread)
+    thread.join(timeout=30)
+    assert not thread.is_alive()
+
+    assert len(saved) == 1
+    assert saved[0].meta.data["slippage"]["models"]["EURUSD"]["price_basis"] == "bid_ask"
+    assert [trade.entry_price for trade in saved[0].trades] == [pytest.approx(100.5)]
     core._OHLCV_DF_CACHE.clear()
 
 

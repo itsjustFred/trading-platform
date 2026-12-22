@@ -218,6 +218,8 @@ def evict_jobs(*, max_age_seconds: float = 3600.0) -> int:
 BARS_BEFORE = 60
 BARS_AFTER = 25
 _OHLCV_COLUMNS = list(OHLCV_COLUMNS)
+#: Quoted ask prices of a two-sided file; the engines never price from ``ask_volume``.
+_OHLCV_ASK_COLUMNS = ("ask_open", "ask_high", "ask_low", "ask_close")
 _OHLCV_SYMBOL_RE = re.compile(r"^[A-Za-z0-9][A-Za-z0-9._/+:-]{0,63}$")
 _OHLCV_TIMEFRAME_RE = re.compile(r"^[A-Za-z0-9]{1,16}$")
 _OHLCV_MAX_MATCHES = 32
@@ -225,13 +227,15 @@ _OHLCV_MAX_BYTES = 256 * 1024 * 1024
 _OHLCV_MAX_ROWS = 2_000_000
 _OHLCV_DF_CACHE_LOCK = threading.RLock()
 _OHLCV_SOURCE_SIGNATURE = tuple[tuple[str, int, int], ...]
+#: Symbol, timeframe and whether the frame carries the ask side.
+_OHLCV_CACHE_KEY = tuple[str, str, bool]
 _OHLCV_DF_CACHE: dict[
-    tuple[str, str],
+    _OHLCV_CACHE_KEY,
     tuple[_OHLCV_SOURCE_SIGNATURE, int, pd.DataFrame | None],
 ] = {}
 
 
-def _invalidate_ohlcv_cache(cache_key: tuple[str, str]) -> None:
+def _invalidate_ohlcv_cache(cache_key: _OHLCV_CACHE_KEY) -> None:
     with _OHLCV_DF_CACHE_LOCK:
         _OHLCV_DF_CACHE.pop(cache_key, None)
 
@@ -693,7 +697,9 @@ def _parquet_row_count(path: Path) -> int:
     return rows
 
 
-def _read_parquet_frame_bounded(path: Path, max_rows: int) -> pd.DataFrame | None:
+def _read_parquet_frame_bounded(
+    path: Path, max_rows: int, *, ask_side: bool = False
+) -> pd.DataFrame | None:
     row_limit = max(0, int(max_rows))
     parquet_file = pq.ParquetFile(path)
     try:
@@ -717,6 +723,10 @@ def _read_parquet_frame_bounded(path: Path, max_rows: int) -> pd.DataFrame | Non
                 read_columns.append(bid)
         if missing:
             raise ValueError(f"OHLCV parquet is missing canonical columns: {missing}")
+        if ask_side:
+            read_columns += [
+                canonical_names[column] for column in _OHLCV_ASK_COLUMNS if column in canonical_names
+            ]
         columns = read_columns
         batches = iter(
             parquet_file.iter_batches(
@@ -750,10 +760,18 @@ def _read_parquet_frame_bounded(path: Path, max_rows: int) -> pd.DataFrame | Non
         parquet_file.close()
 
 
-def _load_ohlcv_df(symbol: str, timeframe: str) -> pd.DataFrame | None:
+def _load_ohlcv_df(
+    symbol: str, timeframe: str, *, ask_side: bool = False
+) -> pd.DataFrame | None:
+    """The stored bars with the canonical OHLCV columns, bounded in size.
+
+    ``ask_side=True`` keeps the ``ask_*`` prices a two-sided file has. A
+    caller that prices fills needs them: without the ask side the bar-spread
+    slippage model charges a fixed-bps guess instead of the stored spread.
+    """
     normalized_symbol = str(symbol or "").strip().upper()
     normalized_timeframe = normalize_timeframe(str(timeframe or "").strip())
-    cache_key = (normalized_symbol, normalized_timeframe)
+    cache_key = (normalized_symbol, normalized_timeframe, ask_side)
     if (
         _OHLCV_SYMBOL_RE.fullmatch(normalized_symbol) is None
         or _OHLCV_TIMEFRAME_RE.fullmatch(normalized_timeframe) is None
@@ -826,6 +844,7 @@ def _load_ohlcv_df(symbol: str, timeframe: str) -> pd.DataFrame | None:
             frame = _read_parquet_frame_bounded(
                 path,
                 _OHLCV_MAX_ROWS - materialized_rows,
+                ask_side=ask_side,
             )
         except (ValueError, KeyError, OSError, pa.ArrowException) as exc:
             logger.warning("Could not load OHLCV segment from %s: %s", _log_safe(path), exc)
@@ -845,7 +864,11 @@ def _load_ohlcv_df(symbol: str, timeframe: str) -> pd.DataFrame | None:
             # canonical OHLCV with the same shared bid-side convention the
             # backtest engine uses (``ohlcv_store.normalize_ohlcv_frame``).
             frame = ohlcv_store.normalize_ohlcv_frame(frame)
-            frame = frame.loc[:, list(_OHLCV_COLUMNS)]
+            kept = [
+                *_OHLCV_COLUMNS,
+                *(column for column in _OHLCV_ASK_COLUMNS if ask_side and column in frame.columns),
+            ]
+            frame = frame.loc[:, kept]
             frame["timestamp"] = pd.to_datetime(frame["timestamp"], utc=True, errors="coerce")
             frame = frame.dropna(subset=["timestamp"])
         if not frame.empty:
