@@ -2208,6 +2208,25 @@ def test_lot_step_does_not_drop_a_fixed_risk_order_at_its_estimate():
     assert [t.quantity for t in result.trades] == [pytest.approx(2000.0)]
 
 
+def test_a_fixed_risk_order_records_its_size_from_before_the_floor():
+    # 2900 / 1.0 = 2900 units, floored to two steps of 1000. The shared-equity
+    # replay re-scales the size from before the floor.
+    result = _run_entries(
+        _ohlcv_frame(_flat_bars(8)),
+        {0: {"stop_distance": 1.0}},
+        parameters={
+            "fees": "zero",
+            "slippage": "none",
+            "fixed_risk_amount": 2900.0,
+            "cap_fixed_risk_by_leverage": False,
+            "lot_step": 1000.0,
+        },
+        risk_per_trade_pct=0.005,
+    )
+    assert [t.quantity for t in result.trades] == [pytest.approx(2000.0)]
+    assert result.trades[0].meta["unfloored_quantity"] == pytest.approx(2900.0)
+
+
 def test_lot_step_binds_a_percent_risk_order_at_the_fill_not_the_estimate():
     # The signal bar closes at 100.1 (1% / 1.1 = 909 units, below one step);
     # the next open is 99.9 (1111 units), so the broker takes 1000.
