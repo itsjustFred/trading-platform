@@ -1105,8 +1105,10 @@ class TestWithoutQuantStats:
         ids=["no_losing_day", "constant_growth", "flat"],
     )
     def test_fallback_leaves_the_same_ratios_undefined_as_quantstats(self, monkeypatch, returns):
-        """A ratio without a denominator is undefined, not 0 and not 1e14."""
-        pytest.importorskip("quantstats.stats")
+        """A ratio without a denominator is undefined, not 0 and not 1e14.
+
+        Runs on a bare install too: there both calls take the fallback path.
+        """
         kwargs = {
             "trades": [],
             "equity_curve": _equity_curve_from_returns(returns),
@@ -1114,17 +1116,17 @@ class TestWithoutQuantStats:
             "symbols": ["BTCUSD"],
         }
 
-        with_quantstats = compute_stats(**kwargs)
+        default = compute_stats(**kwargs)
         fallback = self._compute_without_quantstats(monkeypatch, **kwargs)
 
-        for stats in (with_quantstats, fallback):
+        for stats in (default, fallback):
             assert stats["sortino_ratio"] is None
             assert "sortino_ratio" in stats["undefined_metrics"]
             if len(set(returns)) == 1:
                 assert stats["sharpe_ratio"] is None
                 assert "sharpe_ratio" in stats["undefined_metrics"]
-        assert fallback["sharpe_ratio"] == with_quantstats["sharpe_ratio"]
-        assert fallback["undefined_metrics"] == with_quantstats["undefined_metrics"]
+        assert fallback["sharpe_ratio"] == default["sharpe_ratio"]
+        assert fallback["undefined_metrics"] == default["undefined_metrics"]
 
     def test_fallback_publishes_the_same_risk_metrics_as_quantstats(self, monkeypatch):
         """One definition per metric (#282), also for the skew-sensitive PSR."""
