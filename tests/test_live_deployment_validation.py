@@ -720,3 +720,47 @@ def test_resolve_signal_source_columns() -> None:
         "discord",
         "discord",
     )
+
+
+def test_resuming_an_invalid_stored_deployment_is_refused(
+    monkeypatch, isolated_db_sandbox
+) -> None:
+    """Arming a stored row runs the same validator as create/re-point: a row
+    holding settings create refuses cannot be armed through resume either."""
+    from fastapi.testclient import TestClient
+
+    import viewer.main as viewer_main_module
+    from live_runner.deployments_store import get_live_deployment
+
+    database, _engine, _data_dir = isolated_db_sandbox
+    _seed_accounts(database)
+    deployment = _stored_deployment(
+        _deployment_spec(
+            strategy_name="example_sma",
+            status="PAUSED",
+            settings={
+                "internal_runner_enabled": True,
+                "max_entry_deviation_sl_fraction": 25,
+            },
+        )
+    )
+    _insert_stored(database, deployment)
+
+    async def _verified(_account_id: str) -> bool:
+        return True
+
+    monkeypatch.setattr(
+        viewer.routers.live, "_reverify_account_against_broker", _verified
+    )
+    response = TestClient(viewer_main_module.app).put(
+        f"/api/live/deployments/{deployment.id}/status",
+        json={
+            "status": "ACTIVE",
+            "confirmation": {"confirmed_deployment_id": str(deployment.id)},
+        },
+    )
+
+    assert response.status_code == 400, response.text
+    assert "max_entry_deviation_sl_fraction" in response.json()["detail"]
+    stored = get_live_deployment(str(deployment.id))
+    assert stored is not None and stored.status == "PAUSED"

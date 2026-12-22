@@ -605,6 +605,21 @@ the daemon warns once per row at startup and never dispatches them.
 operator sets the flag per deployment — there is no way to distinguish a
 pre-existing ACTIVE row from a new one, so the flag gates all of them.
 
+**Pausing and resuming.** A paused internal deployment can be set back to
+`ACTIVE` through `PUT /api/live/deployments/{id}/status` when the daemon would
+really trade it (#785): the endpoint asks
+`live_runner/internal_strategy_runner.py::internal_runner_untradeable_reason`
+about the ACTIVE row the write would create (the opt-in and strategy
+resolution are checked) and refuses with `409` carrying that reason when it
+names a blocker. A tradeable row then passes the same gates as the
+create-and-arm flow: the one deployment validator
+(`live_runner/deployment_validation.py::validate_deployment`), the fresh
+broker demo re-verification
+(`viewer/live_control.py::reverify_account_against_broker`) and the
+promotion/real-money gate
+(`viewer/live_control.py::promotion_gate_refusal`), on top of the confirmation
+and unresolved broker-order-id conflict checks (#126).
+
 **Risk policy (maintainer decision 2026-11-22).**
 
 - An entry with **no take-profit level** is allowed: it is stamped
