@@ -3,7 +3,7 @@
   "generated_from": {
     "commit": "06e5a5857",
     "commit_title": "feat(strategy): port the DonchianBreakoutATR MT5 EA (#745)",
-    "commit_date": "2026-12-02T01:43:47Z",
+    "commit_date": "2026-12-20T15:59:23+01:00",
     "note": "DonchianBreakoutATR.mq5 and the reference (native_golden.json) were committed in the same commit, so the reference was generated from this exact source revision. `git log` shows no change to mt5/DonchianBreakoutATR.mq5 after the reference was committed - no drift to report."
   },
   "sources": {
