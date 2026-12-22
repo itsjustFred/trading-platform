@@ -590,6 +590,9 @@ _AGGREGATE_CURVE = [
         # Folds that disagree or do not say: the conservative factor.
         ([365.0, 252.0], 252.0),
         ([365.0, None], 252.0),
+        # Not a usable factor: a finished run must not be lost over it.
+        ([-365.0, -365.0], 252.0),
+        ([0.0, 0.0], 252.0),
     ],
 )
 def test_aggregate_oos_sharpe_is_annualised_like_its_folds(fold_periods, expected_periods) -> None:

@@ -317,9 +317,9 @@ def _aggregate_oos_metrics(folds: list[dict[str, Any]]) -> tuple[float | None, f
     variance = sum((value - mean) ** 2 for value in return_values) / len(return_values)
     std = math.sqrt(variance)
     # The factor the folds' own Sharpe used: 365 for a 24/7 book, otherwise 252.
-    # Folds that disagree or do not say get 252, the smaller of the two.
+    # Folds that disagree or carry no usable value get 252, the smaller of the two.
     shared_periods = fold_periods.pop() if len(fold_periods) == 1 else None
-    periods_per_year = shared_periods or 252.0
+    periods_per_year = shared_periods if shared_periods and shared_periods > 0 else 252.0
     sharpe = mean / std * math.sqrt(periods_per_year) if std > 0 else 0.0
     return sharpe, max_drawdown
 
