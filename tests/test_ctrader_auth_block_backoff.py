@@ -9,6 +9,7 @@ attempt.
 from __future__ import annotations
 
 import asyncio
+import logging
 import os
 import types
 from pathlib import Path
@@ -140,6 +141,52 @@ def test_a_second_report_of_the_same_refusal_neither_extends_nor_escalates(clock
     assert runtime.ctrader_auth_blocked_reasons[ACCOUNT] == "second"
 
 
+def _errors(caplog) -> list[str]:
+    return [r.getMessage() for r in caplog.records if r.levelno >= logging.ERROR]
+
+
+def _refused_again(clock) -> None:
+    """Let the running backoff end and connect once more."""
+    clock.value = current_runtime().ctrader_auth_retry_at[ACCOUNT]
+    asyncio.run(daemon._release_due_ctrader_blocks({}))
+    _ensure({})
+
+
+def test_one_refusal_that_clears_on_the_retry_does_not_page(clock, broker, caplog):
+    caplog.set_level(logging.INFO, logger=daemon.logger.name)
+    _ensure({})
+    broker.refuse = False
+    _refused_again(clock)
+
+    assert broker.attempts == 2
+    assert _errors(caplog) == []
+    assert daemon._CTRADER_AUTH_OUTAGE_OVER_LOG not in caplog.messages
+
+
+def test_an_account_refused_again_after_the_backoff_pages_once_per_outage(
+    clock, broker, caplog
+):
+    caplog.set_level(logging.INFO, logger=daemon.logger.name)
+    _ensure({})
+    assert _errors(caplog) == []
+
+    _refused_again(clock)
+    assert _errors(caplog) == [daemon._CTRADER_AUTH_OUTAGE_LOG]
+
+    for _ in range(3):
+        _refused_again(clock)
+    assert _errors(caplog) == [daemon._CTRADER_AUTH_OUTAGE_LOG]
+
+    broker.refuse = False
+    _refused_again(clock)
+    assert caplog.messages.count(daemon._CTRADER_AUTH_OUTAGE_OVER_LOG) == 1
+
+    broker.refuse = True
+    _ensure({})
+    _refused_again(clock)
+    assert _errors(caplog) == [daemon._CTRADER_AUTH_OUTAGE_LOG] * 2
+
+
 def test_the_sync_loop_releases_a_due_block_before_it_connects(
     isolated_db_sandbox, clock, broker, monkeypatch
 ):
@@ -222,6 +269,7 @@ class _Listening(_Adapter):
 def _run_loop(monkeypatch, clock, env_path, *, account_ids, ticks, tick_seconds, on_tick=None):
     """Run ``ticks`` real sync ticks ``tick_seconds`` apart; return the live adapters."""
     accounts = [LiveAccountConfig(id=i, broker="ctrader", name=i) for i in account_ids]
+    # ``account_ids`` is read again on every tick, so a test can change it.
     real_sleep = asyncio.sleep
     done = 0
 
@@ -365,6 +413,60 @@ def test_a_first_refusal_refreshes_once_and_then_backs_off(
 
     assert [at - start for at in shared_token.attempts] == [0.0, 10.0, 130.0]
     assert shared_token.refreshes == 1
+
+
+def test_the_quick_retry_after_a_token_refresh_is_too_early_to_page(
+    isolated_db_sandbox, clock, shared_token, monkeypatch, caplog
+):
+    """The refresh gives a second refusal after 10 s. The broker may still be
+    recovering then; the retry after the backoff is the one that counts."""
+    paged_at = []
+
+    async def _on_tick(_done, _adapters):
+        if not paged_at and _errors(caplog):
+            paged_at.append(clock.value - start)
+
+    start = clock.value
+    _run_loop(
+        monkeypatch,
+        clock,
+        shared_token.env_path,
+        account_ids=[ACCOUNT],
+        ticks=20,
+        tick_seconds=10,
+        on_tick=_on_tick,
+    )
+
+    assert [at - start for at in shared_token.attempts] == [0.0, 10.0, 130.0]
+    assert paged_at == [130.0]
+    assert _errors(caplog) == [daemon._CTRADER_AUTH_OUTAGE_LOG]
+
+
+def test_an_outage_is_forgotten_once_no_deployment_needs_the_account(
+    isolated_db_sandbox, clock, shared_token, monkeypatch, caplog
+):
+    """Otherwise a deployment started again days later would never page."""
+    wanted = {ACCOUNT}
+
+    async def _on_tick(done, _adapters):
+        if done == 20:
+            assert _errors(caplog) == [daemon._CTRADER_AUTH_OUTAGE_LOG]
+            wanted.clear()
+
+    _run_loop(
+        monkeypatch,
+        clock,
+        shared_token.env_path,
+        account_ids=wanted,
+        ticks=60,
+        tick_seconds=10,
+        on_tick=_on_tick,
+    )
+
+    runtime = current_runtime()
+    assert ACCOUNT not in runtime.ctrader_auth_failure_counts
+    assert ACCOUNT not in runtime.ctrader_auth_outage_since
+    assert ACCOUNT not in runtime.ctrader_auth_outage_paged
 
 
 def test_a_retry_still_refreshes_an_invalid_token(

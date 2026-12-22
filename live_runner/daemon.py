@@ -303,6 +303,11 @@ logger = get_logger("live-runner")
 _ACCOUNT_NOT_AUTHORIZED_LOG = (
     "Account %s not authorized for token; blocked and retried with a backoff"
 )
+_CTRADER_AUTH_OUTAGE_LOG = (
+    "cTrader keeps refusing an account; it is neither traded nor monitored "
+    "until a retry succeeds"
+)
+_CTRADER_AUTH_OUTAGE_OVER_LOG = "cTrader accepts the account again"
 
 BALANCE_POLL_INTERVAL_SECONDS = 60
 DEPLOYMENT_POLL_INTERVAL_SECONDS = 10
@@ -564,8 +569,26 @@ def _refresh_ctrader_blocked_state_for_accounts(
     return changed_account_ids
 
 
-def _clear_ctrader_blocked_state(account_id: str) -> None:
-    current_runtime().clear_ctrader_block(account_id)
+def _clear_ctrader_blocked_state(account_id: str) -> bool:
+    """Forget the account's auth block; return whether its outage had paged."""
+    return current_runtime().clear_ctrader_block(account_id)
+
+
+def _forget_unneeded_ctrader_outages(needed_account_ids: set[str]) -> None:
+    """Drop the refusal history of accounts no deployment needs any more.
+
+    Without an adapter, ``_disconnect_inactive_adapters`` never sees them. A
+    deployment started later would inherit the old outage: a long first wait,
+    and no page because that outage already had one. Accounts still in their
+    backoff are skipped, since the caller's set leaves out blocked accounts.
+    """
+    runtime = current_runtime()
+    for account_id in (
+        runtime.ctrader_auth_failure_counts.keys()
+        - runtime.ctrader_auth_blocked_accounts
+        - needed_account_ids
+    ):
+        _clear_ctrader_blocked_state(account_id)
 
 
 def _block_ctrader_account(account_id: str, exc: BaseException | str) -> None:
@@ -574,7 +597,17 @@ def _block_ctrader_account(account_id: str, exc: BaseException | str) -> None:
     ):
         return
     reason = str(exc).strip() or "cTrader authorization failed"
-    current_runtime().block_ctrader_account(account_id, reason)
+    if current_runtime().block_ctrader_account(account_id, reason):
+        logger.error(
+            _CTRADER_AUTH_OUTAGE_LOG,
+            extra={
+                "data": {
+                    "account_id": account_id,
+                    "alert": "ctrader_auth_outage",
+                    "error": reason,
+                }
+            },
+        )
 
 
 async def _release_due_ctrader_blocks(
@@ -7258,7 +7291,11 @@ async def _ensure_adapter_for_active_account(
 
     if isinstance(adapter, CTraderLiveAdapter):
         adapter.refresh_on_account_refusal = True
-    _clear_ctrader_blocked_state(account_id)
+    if _clear_ctrader_blocked_state(account_id):
+        logger.info(
+            _CTRADER_AUTH_OUTAGE_OVER_LOG,
+            extra={"data": {"account_id": account_id}},
+        )
     logger.info(
         "Adapter started for active deployment account",
         extra={"data": {"account_id": account_id, "adapter": type(adapter).__name__}},
@@ -7506,6 +7543,7 @@ async def sync_deployments_loop(
             # B2: disconnect against retained (blocked-excluded) ids — a
             # blocked account must never keep a live adapter via either path.
             await _disconnect_inactive_adapters(active_adapters, retained_account_ids)
+            _forget_unneeded_ctrader_outages(retained_account_ids)
 
             await _connect_active_accounts(
                 retained_account_ids,

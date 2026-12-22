@@ -117,6 +117,10 @@ class DaemonRuntime:
         # which the current block may be retried.
         self.ctrader_auth_failure_counts: dict[str, int] = {}
         self.ctrader_auth_retry_at: dict[str, float] = {}
+        # When the refusals began (monotonic) and which accounts were already
+        # reported at ERROR for it; both end with the failure count.
+        self.ctrader_auth_outage_since: dict[str, float] = {}
+        self.ctrader_auth_outage_paged: set[str] = set()
         self.ctrader_account_credential_signatures: dict[str, str] = {}
         self.shutdown = (
             shutdown if shutdown is not None else ShutdownCoordinator()
@@ -147,16 +151,21 @@ class DaemonRuntime:
 
     # -- cTrader auth block ----------------------------------------------------
 
-    def block_ctrader_account(self, account_id: str, reason: str) -> None:
+    def block_ctrader_account(self, account_id: str, reason: str) -> bool:
         """Mark ``account_id`` auth-blocked with the operator-visible reason.
 
         Each new block after a released one doubles the wait before the next
         connect attempt. Blocking an already blocked account only updates the
         reason: one refusal reported by several callers is one failure.
+
+        Returns whether this refusal has to page: once per outage, when the
+        account is refused again a full first backoff after the first refusal.
+        The second refusal alone is not enough, because our own token refresh
+        causes one within seconds.
         """
         self.ctrader_auth_blocked_reasons[account_id] = reason
         if account_id in self.ctrader_auth_blocked_accounts:
-            return
+            return False
         self.ctrader_auth_blocked_accounts.add(account_id)
         failures = self.ctrader_auth_failure_counts.get(account_id, 0) + 1
         self.ctrader_auth_failure_counts[account_id] = failures
@@ -165,14 +174,30 @@ class DaemonRuntime:
             delay = min(delay * 2, CTRADER_AUTH_RETRY_MAX_SECONDS)
             if delay >= CTRADER_AUTH_RETRY_MAX_SECONDS:
                 break
-        self.ctrader_auth_retry_at[account_id] = time.monotonic() + delay
+        now = time.monotonic()
+        self.ctrader_auth_retry_at[account_id] = now + delay
+        since = self.ctrader_auth_outage_since.setdefault(account_id, now)
+        if (
+            now - since < CTRADER_AUTH_RETRY_BASE_SECONDS
+            or account_id in self.ctrader_auth_outage_paged
+        ):
+            return False
+        self.ctrader_auth_outage_paged.add(account_id)
+        return True
 
-    def clear_ctrader_block(self, account_id: str) -> None:
-        """Forget the auth block and its backoff for ``account_id``."""
+    def clear_ctrader_block(self, account_id: str) -> bool:
+        """Forget the auth block and its backoff for ``account_id``.
+
+        Returns whether the outage that ends here had paged.
+        """
         self.ctrader_auth_blocked_accounts.discard(account_id)
         self.ctrader_auth_blocked_reasons.pop(account_id, None)
         self.ctrader_auth_failure_counts.pop(account_id, None)
         self.ctrader_auth_retry_at.pop(account_id, None)
+        self.ctrader_auth_outage_since.pop(account_id, None)
+        paged = account_id in self.ctrader_auth_outage_paged
+        self.ctrader_auth_outage_paged.discard(account_id)
+        return paged
 
     def release_due_ctrader_blocks(self) -> list[str]:
         """Unblock accounts whose backoff has elapsed; return their ids.
