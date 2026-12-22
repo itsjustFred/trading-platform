@@ -1003,10 +1003,10 @@ class BaseLiveAdapter(ABC):
         ``True`` when the broker now holds protection sized to the position;
         ``False`` when nothing was resized this time (the stop no longer
         covers more than is held, it left the book, or a safety check deferred
-        or refused the resize). The implementation logs what kept an oversized
-        stop from being resized. It returns ``False`` without a log when there
-        is nothing to resize: the position is flat or on the other side, or the
-        stop left the book or no longer covers too much.
+        or refused the resize). Not every ``False`` is logged, so a caller must
+        not rely on the implementation to report a stop that stays oversized;
+        the trailing loop reports it itself
+        (``LiveTrailingStopManager._report_oversized_transition``).
 
         Unlike :meth:`amend_protective_stop` this may cancel before it places:
         a broker that cannot change an order's quantity in place can only

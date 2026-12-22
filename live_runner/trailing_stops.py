@@ -1050,7 +1050,7 @@ class LiveTrailingStopManager:
 
         Reached when the adapter cannot resize the stop or the resize did not
         go through this pass (deferred to an open session, refused by a safety
-        check - the adapter alerts its own refusals). What the broker does when
+        check - the adapter does not log every refusal). What the broker does when
         such a stop triggers (cap, oversell, reject) has never been observed,
         so the stop is left exactly as the broker has it: the price is not
         moved either.
