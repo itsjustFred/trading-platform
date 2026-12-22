@@ -69,7 +69,7 @@ from shared.strategy_registry import (
 )
 
 SIGNAL_BOTS_ROOT = Path(__file__).resolve().parent.parent / "signal_bots"
-#: Repository root that the import closure of a signal bot is resolved against.
+#: Repository root that import closures are resolved against.
 REPOSITORY_ROOT = SIGNAL_BOTS_ROOT.parent
 STRATEGY_PARAMETERS_KEY = "strategy_parameters"
 
