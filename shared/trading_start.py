@@ -24,7 +24,10 @@ TRADING_START_ATTR = "trading_start"
 
 
 def trading_start(df: pd.DataFrame) -> pd.Timestamp | None:
-    """First bar time (tz-aware UTC) on which ``df``'s strategy may signal.
+    """Time (tz-aware UTC) from which ``df``'s strategy may signal.
+
+    It is the configured start of the trading window, not necessarily the time
+    of a bar: compare with ``>=``.
 
     ``None`` means no restriction: the run has no warm-up, or the caller is
     live trading, where every bar handed to the strategy may signal.
