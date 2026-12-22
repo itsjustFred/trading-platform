@@ -33,7 +33,7 @@ function fill(overrides: Partial<LiveTradeSlippage> = {}): LiveTradeSlippage {
 }
 
 test("a usable fill prices its P&L from entry to exit", () => {
-  const [row] = toTradeHistoryRows([fill()]);
+  const [row] = toTradeHistoryRows([fill()], false);
 
   // (1.1005 - 1.1) * 2 * +1 for a buy
   assert.ok(row.pnl !== null);
@@ -45,7 +45,7 @@ test("a stored 0.0 exit price is not a price: pnl stays unknown", () => {
   // fabricated (0 - entry) * qty loss in the header totals (G22).
   const [row] = toTradeHistoryRows([
     fill({ actual_price: 0.0, actual_price_observed: "sent_bad" }),
-  ]);
+  ], false);
 
   assert.equal(row.pnl, null);
   assert.equal(row.pnlUnknownLeg, "exit");
@@ -56,7 +56,7 @@ test("a stored 0.0 entry price is not a price either", () => {
   // it would fabricate a notional-scale P&L in the header totals (G22).
   const [row] = toTradeHistoryRows([
     fill({ theoretical_price: 0.0, actual_price_observed: "sent_bad" }),
-  ]);
+  ], false);
 
   assert.equal(row.pnl, null);
   assert.equal(row.pnlUnknownLeg, "entry");
@@ -70,7 +70,7 @@ test("a negative or rejected-verdict price stays unknown too", () => {
     { actual_price: 1.1005, actual_price_observed: "derived_unavailable" },
     { actual_price: null },
   ] as const) {
-    const [row] = toTradeHistoryRows([fill(overrides)]);
+    const [row] = toTradeHistoryRows([fill(overrides)], false);
     assert.equal(row.pnl, null, JSON.stringify(overrides));
   }
 });
@@ -84,7 +84,7 @@ test("one unknown closed trade makes the header total unknown, not smaller", () 
       actual_price: 0.0,
       actual_price_observed: "sent_bad",
     }),
-  ]);
+  ], false);
 
   const summary = closedTradePnlSummary(rows);
 
@@ -94,7 +94,7 @@ test("one unknown closed trade makes the header total unknown, not smaller", () 
 });
 
 test("all-known closed trades still sum to a measured total", () => {
-  const rows = toTradeHistoryRows([fill(), fill({ execution_id: "exec-2" })]);
+  const rows = toTradeHistoryRows([fill(), fill({ execution_id: "exec-2" })], false);
 
   const summary = closedTradePnlSummary(rows);
 
@@ -130,9 +130,18 @@ test("positionPnlPercent is unknown, not 0%, when entry or size is unstated", ()
 });
 
 test("an unstated fill size makes P&L unknown and size renders null", () => {
-  const [row] = toTradeHistoryRows([fill({ filled_qty: null })]);
+  const [row] = toTradeHistoryRows([fill({ filled_qty: null })], false);
 
   assert.equal(row.size, null);
   assert.equal(row.pnl, null);
   assert.equal(row.pnlUnknownLeg, "size");
+});
+
+test("an unstated pip value requirement leaves a row's P&L unknown (#784)", () => {
+  const rows = toTradeHistoryRows as unknown as (
+    ...args: unknown[]
+  ) => ReturnType<typeof toTradeHistoryRows>;
+  const [row] = rows([fill()]);
+
+  assert.equal(row.pnl, null);
 });

@@ -1589,8 +1589,12 @@ class TradeEngine:
                     lot_step=lot_step,
                     cap_by_leverage=cap_by_leverage,
                 )
-                if lot_step > 0 and volume_rule is None:
-                    unfloored = max(raw_shares, min_lot)
+                if lot_step > 0:
+                    # Under a ``broker_volume`` rule the replay applies the
+                    # minimum itself, so it needs the size before the raise.
+                    unfloored = (
+                        max(raw_shares, min_lot) if volume_rule is None else raw_shares
+                    )
                     if max_lot > 0:
                         unfloored = min(unfloored, max_lot_grid)
                     self._last_unfloored_size = self._apply_notional_caps(
@@ -1779,6 +1783,12 @@ class TradeEngine:
             # final volume, like live's submitted-volume check.
             lot_step = pct_rule.volume_step
             if pct_rule.volume_step > 0:
+                self._last_unfloored_size = self._apply_notional_caps(
+                    shares,
+                    entry_price=float(entry_price),
+                    exposure_limit=exposure_limit,
+                    lot_step=0.0,
+                )
                 shares = _floor_to_lot_grid(shares, pct_rule.volume_step)
             if pct_rule.mode == "round_up" and pct_rule.min_volume > 0:
                 shares = max(shares, pct_rule.min_volume)
@@ -2485,6 +2495,8 @@ class TradeEngine:
                 "min_volume": applied_volume_grid.min_volume,
                 "volume_step": applied_volume_grid.volume_step,
             }
+            # The replay refuses a grid without this size (#806).
+            position_meta["unfloored_quantity"] = order.unfloored_quantity
         elif self._broker_volume is None:
             # #746: the same for the strategy's own ``lot_step`` grid.
             lot_step = _sizing_value(

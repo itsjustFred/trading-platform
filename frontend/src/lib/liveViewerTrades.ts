@@ -1,5 +1,9 @@
 import type { LivePosition, LiveTradeSlippage } from "../api/types.ts";
-import { fillPriceIsUsable, signalPriceIsUsable } from "./livePositionMath.ts";
+import {
+  fillPriceIsUsable,
+  pipValueScale,
+  signalPriceIsUsable,
+} from "./livePositionMath.ts";
 import { stringifyUnknownValue } from "./unknownValue.ts";
 
 export type ViewerTrade = {
@@ -13,7 +17,7 @@ export type ViewerTrade = {
   exit: number | null;
   pnl: number | null;
   /** Which leg made pnl unknown, so the tooltip can name the real cause. */
-  pnlUnknownLeg: "entry" | "exit" | "size" | null;
+  pnlUnknownLeg: "entry" | "exit" | "size" | "pip_value" | null;
   exitReason: string;
   time: string;
   /** Unix seconds of the exit fill; falls back to the signal time when no execution exists. */
@@ -29,7 +33,10 @@ function asFinite(value: unknown, fallback: number): number {
   return fallback;
 }
 
-export function toTradeHistoryRows(rows: LiveTradeSlippage[]): ViewerTrade[] {
+export function toTradeHistoryRows(
+  rows: LiveTradeSlippage[],
+  pipValueRequired: boolean,
+): ViewerTrade[] {
   return rows.map((row) => {
     const entry = asFinite(row.theoretical_price, 0);
     const exit = Number.isFinite(row.actual_price)
@@ -37,10 +44,14 @@ export function toTradeHistoryRows(rows: LiveTradeSlippage[]): ViewerTrade[] {
       : null;
     const side = String(row.action || "").toLowerCase() === "sell" ? "SELL" : "BUY";
     const sideFactor = side === "BUY" ? 1 : -1;
+    // #784: filled_qty is in the broker's own units; the stored pip_value
+    // carries contract size and quote->account conversion into account
+    // currency. Missing on a pip-value-required account means unknown, not 1.0.
+    const pipScale = pipValueScale(row, pipValueRequired !== false);
     const computedPnl =
       exit == null
         ? null
-        : (exit - entry) * asFinite(row.filled_qty, 0) * sideFactor;
+        : (exit - entry) * asFinite(row.filled_qty, 0) * sideFactor * (pipScale ?? 1);
     // A fill whose stored price is unusable (0.0, sent_bad, absent, ...) has
     // no measurable P&L: the header must not sum a fabricated number, the
     // same rule LiveDetail applies through resolveTradePnl (G22). The entry
@@ -59,6 +70,8 @@ export function toTradeHistoryRows(rows: LiveTradeSlippage[]): ViewerTrade[] {
       pnlUnknownLeg = "exit";
     } else if (!sizeUsable) {
       pnlUnknownLeg = "size";
+    } else if (pipScale === null) {
+      pnlUnknownLeg = "pip_value";
     }
     const pnl = pnlUnknownLeg === null ? computedPnl : null;
     return {
@@ -102,7 +115,7 @@ export function positionPnlPercent(position: LivePosition): number | null {
  * the whole total unknown rather than a smaller, wrong-looking number
  * (#124, G22).
  */
-export type PnlUnknownLeg = "entry" | "exit" | "size";
+export type PnlUnknownLeg = "entry" | "exit" | "size" | "pip_value";
 
 /** Human label for the legs that made a P&L unknown, for tooltip text. */
 export function unknownLegLabel(legs: readonly PnlUnknownLeg[]): string {
@@ -110,6 +123,7 @@ export function unknownLegLabel(legs: readonly PnlUnknownLeg[]): string {
     entry: "entry price",
     exit: "exit price",
     size: "fill size",
+    pip_value: "pip value",
   };
   const named = legs.map((leg) => phrases[leg]);
   if (named.length <= 1) return named[0] ?? "exit price";

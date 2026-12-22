@@ -310,6 +310,12 @@
         }
       ],
       "daily_return_count": 3,
+      "datasets": {
+        "PARITY": {
+          "asset_class": "equities",
+          "source": "golden"
+        }
+      },
       "engine_curve_reconciliation": {
         "drift": 0.0017411773151252419,
         "engine_final_equity": 100462.71,
