@@ -7,7 +7,11 @@ from typing import Any
 import pytest
 
 import live_runner.broker_reconciliation as recon
-from live_runner.ledger.store import get_live_signal_metadata, save_live_signal
+from live_runner.ledger.store import (
+    get_live_signal_metadata,
+    save_live_signal,
+    stamp_live_pending_entry_ended,
+)
 from live_runner.pending_entries import (
     PENDING_ENTRY_ENDED_AT_KEY,
     PENDING_ENTRY_EXPIRY_TIME_KEY,
@@ -115,6 +119,44 @@ def test_old_pending_entry_past_its_expiry_is_not_expected(
     assert adapter.lookups == []
 
 
+def test_young_pending_entry_past_its_expiry_is_still_expected(
+    ledger: None, tmp_path: Any
+) -> None:
+    """The expiry only extends the seven days; the broker has to prove the end."""
+    _signal("ord-young", age_days=2, expiry=NOW - timedelta(days=1))
+
+    report = _reconcile(
+        _manager(tmp_path, []), [_deployment()], {ACCOUNT_ID: _StatefulAdapter()}
+    )
+
+    assert _missing(report) == {"ord-young"}
+
+
+@pytest.mark.parametrize(("offset", "expected"), [(-1, True), (0, False), (1, False)])
+def test_an_old_pending_entry_may_rest_until_just_before_its_expiry(
+    offset: int, expected: bool
+) -> None:
+    row = {
+        "deployment_id": DEPLOYMENT_ID,
+        "symbol": "AAPL",
+        "metadata": {
+            PENDING_ENTRY_ORDER_TYPE_KEY: "limit",
+            PENDING_ENTRY_LEVEL_KEY: 100.0,
+            PENDING_ENTRY_EXPIRY_TIME_KEY: NOW.isoformat(),
+        },
+    }
+
+    assert (
+        recon._pending_entry_may_rest(
+            row,
+            NOW - timedelta(days=30),
+            newest={},
+            now=NOW + timedelta(microseconds=offset),
+        )
+        is expected
+    )
+
+
 def test_plain_order_keeps_the_seven_day_horizon(ledger: None, tmp_path: Any) -> None:
     _signal("ord-market-old", age_days=8, pending=False)
     _signal("ord-market-young", age_days=6, pending=False)
@@ -158,6 +200,16 @@ def test_ended_pending_entry_is_remembered_across_restarts(
     assert adapter.lookups == ["ord-cancelled"]
     metadata = get_live_signal_metadata(signal_id) or {}
     assert datetime.fromisoformat(metadata[PENDING_ENTRY_ENDED_AT_KEY]).tzinfo
+
+
+def test_the_first_ended_stamp_wins(ledger: None) -> None:
+    signal_id = _signal("ord-cancelled", age_days=30)
+
+    assert stamp_live_pending_entry_ended(signal_id, NOW)
+    assert stamp_live_pending_entry_ended(signal_id, NOW + timedelta(days=1))
+
+    metadata = get_live_signal_metadata(signal_id) or {}
+    assert metadata[PENDING_ENTRY_ENDED_AT_KEY] == NOW.isoformat()
 
 
 def test_plain_terminal_order_is_not_stamped(ledger: None, tmp_path: Any) -> None:

@@ -1067,7 +1067,8 @@ count as orders the ledger still expects to be working, with one exception:
 the newest resting pending entry (`pending_entry_order_type`) of a deployment
 and symbol stays expected until its `pending_entry_expiry_time`, or without a
 time limit when it has none, so one that vanishes at the broker after weeks
-still raises `missing_working_order`
+still raises `missing_working_order`. The expiry only extends the 7 days, it
+never shortens them
 (`live_runner/broker_reconciliation.py::_pending_entry_may_rest`). Once the
 broker reports it cancelled, expired, rejected or filled, the signal metadata
 is stamped `pending_entry_ended_at` and it is never expected again. The other
