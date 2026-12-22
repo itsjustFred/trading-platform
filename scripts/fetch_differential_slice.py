@@ -19,6 +19,13 @@ names another path. It is cached, not committed: CI restores it from
 ``actions/cache`` and only downloads when the cache misses, which is why
 ``--skip-if-valid`` exists.
 
+``--raw-cache-dir`` opts into keeping the raw daily ``.bi5`` files between
+runs: a valid stored day is read before any network request and a successful,
+non-empty, parseable day is written atomically, so a retry only fetches what
+is still missing. Failed or empty responses are never stored. CI restores and
+saves this directory under a key that depends only on symbol, side and
+window, including partial progress after a failed fetch.
+
 Deterministic and verifiable: the window is fixed, the resample rules are the
 platform's own (``data_tools/resample.py``), and the written file is validated
 against the row-count/OHLC contract before it lands. A run that cannot produce
@@ -106,6 +113,15 @@ def _parser() -> argparse.ArgumentParser:
         ),
     )
     parser.add_argument(
+        "--raw-cache-dir",
+        type=Path,
+        default=None,
+        help=(
+            "opt-in directory to keep downloaded raw daily .bi5 files in and reuse "
+            "valid stored days before requesting them; off by default"
+        ),
+    )
+    parser.add_argument(
         "--batch-size",
         type=int,
         default=4,
@@ -188,6 +204,7 @@ def main(argv: list[str] | None = None) -> int:
                 attempts=args.attempts,
                 retry_pause_seconds=args.retry_pause_seconds,
                 log_callback=print if not args.quiet else None,
+                raw_cache_dir=args.raw_cache_dir,
             )
         )
     except SliceDownloadError as exc:

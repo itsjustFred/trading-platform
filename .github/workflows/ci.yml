@@ -33,6 +33,9 @@ jobs:
       # always required there and a permanent outage is noticed. A present
       # malformed slice still fails inside the tests either way.
       DIFFERENTIAL_REAL_SLICE_CSV: ${{ github.workspace }}/.cache/differential/eurusd_15m_slice.csv
+      # Raw daily .bi5 files kept between runs for the slice fetch only; the
+      # fetch step opts in by passing this path with --raw-cache-dir.
+      DIFFERENTIAL_RAW_CACHE_DIR: ${{ github.workspace }}/.cache/differential/raw
     steps:
       - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
       - uses: actions/setup-python@6d4fd22b20465ccc0f7354476588e8df7c9ca0e0 # v7.1.0
@@ -87,6 +90,18 @@ jobs:
         # overlay, no second copy of the type-checker, and a version bump is one
         # lock change.
         run: uv run --no-sync --no-build mypy
+      - name: Restore the differential slice raw days
+        id: restore-raw-days
+        uses: actions/cache/restore@55cc8345863c7cc4c66a329aec7e433d2d1c52a9 # v6.1.0
+        with:
+          path: ${{ env.DIFFERENTIAL_RAW_CACHE_DIR }}
+          # Finished daily history: the key depends only on symbol, side and the
+          # slice window, never on data_tools code. The unique run suffix makes
+          # every save a fresh immutable entry; restore-keys picks up the most
+          # recent partial progress so a retry only downloads missing days.
+          key: differential-slice-raw-EURUSD-bid-2026-02-20T00-00-00Z_2026-03-02T06-00-00Z-${{ github.run_id }}-${{ github.run_attempt }}
+          restore-keys: |
+            differential-slice-raw-EURUSD-bid-2026-02-20T00-00-00Z_2026-03-02T06-00-00Z-
       - name: Restore the differential real-data slice
         uses: actions/cache@55cc8345863c7cc4c66a329aec7e433d2d1c52a9 # v6.1.0
         with:
@@ -96,15 +111,31 @@ jobs:
           # and the 15m resample rules (resample.py). A change to any of them must
           # regenerate the slice, not reuse one built under the old rules. A hit means
           # the download below is skipped entirely, so the network is touched rarely.
+          # Raw days keep their own key above because they do not depend on this code.
           key: differential-slice-${{ hashFiles('scripts/fetch_differential_slice.py', 'data_tools/**/*.py') }}
       - name: Fetch the differential real-data slice
         id: fetch-slice
         shell: bash
         run: |
+          snapshot_raw_days() {
+            if [ -d "$DIFFERENTIAL_RAW_CACHE_DIR" ]; then
+              find "$DIFFERENTIAL_RAW_CACHE_DIR" -type f -printf '%P %s %T@\n' | LC_ALL=C sort
+            fi
+          }
+          before="$(mktemp)"
+          after="$(mktemp)"
+          trap 'rm -f "$before" "$after"' EXIT
+          snapshot_raw_days > "$before"
           set +e
-          uv run --no-sync --no-build python -m scripts.fetch_differential_slice --skip-if-valid
+          uv run --no-sync --no-build python -m scripts.fetch_differential_slice --skip-if-valid --raw-cache-dir "$DIFFERENTIAL_RAW_CACHE_DIR"
           status=$?
           set -e
+          snapshot_raw_days > "$after"
+          if cmp -s "$before" "$after"; then
+            echo "raw_days_fetched=false" >> "$GITHUB_OUTPUT"
+          else
+            echo "raw_days_fetched=true" >> "$GITHUB_OUTPUT"
+          fi
           # Exit 3 is a download failure with no usable cache. On pull requests
           # (and workflow_dispatch) that warns and skips the real-data tests;
           # on push to main the slice is required, so the step - and the job -
@@ -115,6 +146,14 @@ jobs:
             exit 0
           fi
           exit "$status"
+      - name: Save the differential slice raw days
+        # Save partial progress even when the fetch failed; never save when the
+        # run did not fetch any new raw day (e.g. the slice cache was reused).
+        if: always() && steps.fetch-slice.outputs.raw_days_fetched == 'true'
+        uses: actions/cache/save@55cc8345863c7cc4c66a329aec7e433d2d1c52a9 # v6.1.0
+        with:
+          path: ${{ env.DIFFERENTIAL_RAW_CACHE_DIR }}
+          key: differential-slice-raw-EURUSD-bid-2026-02-20T00-00-00Z_2026-03-02T06-00-00Z-${{ github.run_id }}-${{ github.run_attempt }}
       - name: Tests
         env:
           REQUIRE_REAL_DATA_SLICE: ${{ steps.fetch-slice.outputs.download_failed == 'true' && '0' || '1' }}

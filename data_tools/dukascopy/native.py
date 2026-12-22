@@ -30,11 +30,12 @@ from datetime import datetime, timedelta, timezone
 from pathlib import Path
 from threading import Event
 from typing import Any, Callable
+from urllib.parse import unquote, urlparse
 
 import pandas as pd
 
 from data_tools.downloaders.base import Downloader, DownloadResult, SourceMeta
-from shared.atomic_io import write_text_atomically
+from shared.atomic_io import atomic_replace, write_text_atomically
 from shared.constants import DATA_DIR, resolve_genesis_path
 
 logger = logging.getLogger(__name__)
@@ -489,6 +490,7 @@ async def download_bi5_files(
     stop_event: Event | None = None,
     pause_event: Event | None = None,
     log_callback: Callable[[str], None] | None = None,
+    raw_cache_dir: Path | None = None,
 ) -> list[tuple[datetime, bytes]]:
     """Download .bi5 files asynchronously in controllable batches.
 
@@ -496,16 +498,19 @@ async def download_bi5_files(
     ``max_retries`` the per-file retry count; both are positional-compatible
     so call sites cannot pass them twice. ``pipeline_batches`` multiplies the
     in-flight window (``batch_size * pipeline_batches``).
-    """
-    import aiohttp
 
+    ``raw_cache_dir`` is opt-in: when given, a valid stored day is read before
+    any network request and a successful, non-empty, parseable response is
+    written there atomically. A corrupt stored day is ignored and fetched
+    again; failed or empty responses are never stored. Without it this
+    function is the plain download path every other caller uses.
+    """
     effective_batch_size = max(1, int(batch_size))
     effective_pipeline_batches = max(1, int(pipeline_batches))
     window_size = effective_batch_size * effective_pipeline_batches
     base_pause_ms = max(0, int(pause_ms))
     current_pause_ms = base_pause_ms
     semaphore = asyncio.Semaphore(window_size)
-    results: list[tuple[datetime, bytes]] = []
     total = len(urls)
     completed = 0
 
@@ -515,13 +520,39 @@ async def download_bi5_files(
         _report_progress(report_progress, 100.0, f"No {unit} to download")
         return []
 
+    cache_root = Path(raw_cache_dir).expanduser() if raw_cache_dir is not None else None
+    results_by_index: list[tuple[datetime, bytes] | None] = [None] * total
+    pending: list[tuple[int, datetime, str]] = []
+    if cache_root is not None:
+        for index, (dt, url) in enumerate(urls):
+            record_size = _raw_cache_record_size(url)
+            cache_path = _raw_cache_path(cache_root, url, dt)
+            cached = _read_cached_bi5(cache_path, record_size)
+            if cached is not None:
+                results_by_index[index] = (dt, cached)
+                completed += 1
+            else:
+                pending.append((index, dt, url))
+        if completed:
+            _emit_log_message(
+                f"Reused {completed}/{total} raw {unit} from {cache_root}",
+                log_callback=log_callback,
+            )
+        if not pending:
+            _report_progress(report_progress, 100.0, f"Downloaded {total}/{total} {unit}")
+            return _ordered_bi5_results(results_by_index)
+    else:
+        pending = [(index, dt, url) for index, (dt, url) in enumerate(urls)]
+
+    import aiohttp
+
     connector = aiohttp.TCPConnector(limit=window_size, force_close=False)
     timeout = aiohttp.ClientTimeout(total=60, connect=15)
     async with aiohttp.ClientSession(connector=connector, timeout=timeout) as session:
-        for batch_index, offset in enumerate(range(0, total, window_size), start=1):
+        for batch_index, offset in enumerate(range(0, len(pending), window_size), start=1):
             await _wait_for_control(pause_event, stop_event)
             batch_started_at_cap = current_pause_ms >= MAX_BATCH_PAUSE_MS
-            batch = urls[offset : offset + window_size]
+            batch = pending[offset : offset + window_size]
             tasks = [
                 asyncio.create_task(
                     _fetch_one(
@@ -534,7 +565,7 @@ async def download_bi5_files(
                         stop_event=stop_event,
                     )
                 )
-                for dt, url in batch
+                for _index, dt, url in batch
             ]
             try:
                 batch_results = await asyncio.gather(*tasks)
@@ -551,8 +582,12 @@ async def download_bi5_files(
 
             batch_throttled = False
             cooldown_required = False
-            for result in batch_results:
-                results.append((result.dt, result.data))
+            for (index, _dt, url), result in zip(batch, batch_results, strict=True):
+                results_by_index[index] = (result.dt, result.data)
+                if cache_root is not None:
+                    record_size = _raw_cache_record_size(url)
+                    cache_path = _raw_cache_path(cache_root, url, result.dt)
+                    _store_cached_bi5(cache_path, result.data, record_size)
                 batch_throttled = batch_throttled or result.throttle_signal
                 cooldown_required = cooldown_required or result.cooldown_required
                 completed += 1
@@ -605,7 +640,102 @@ async def download_bi5_files(
 
             await _sleep_with_control(current_pause_ms / 1000.0, pause_event, stop_event)
 
-    return results
+    return _ordered_bi5_results(results_by_index)
+
+
+# ─── Opt-in raw-day cache ──────────────────────────────────────────────────
+
+_RAW_CACHE_CANDLE_SUFFIX = "_candles_min_1.bi5"
+_RAW_CACHE_TICK_SUFFIX = "_ticks.bi5"
+
+
+def _raw_cache_record_size(url: str) -> int:
+    path = urlparse(url).path
+    if path.endswith(_RAW_CACHE_CANDLE_SUFFIX):
+        return CANDLE_STRUCT.size
+    if path.endswith(_RAW_CACHE_TICK_SUFFIX):
+        return TICK_STRUCT.size
+    return 1
+
+
+def _raw_cache_path(raw_cache_dir: Path, url: str, dt: datetime) -> Path:
+    """Deterministic cache path for a raw .bi5 URL.
+
+    Daily candles use the same tree as :mod:`data_tools.dukascopy.fetch`
+    (``<root>/<SYM>/<SIDE>/<YYYY>/<MM>/<DD>.bi5``, month 1-based). Other URLs
+    fall back to their date stamp and file name.
+    """
+    root = Path(raw_cache_dir)
+    parts = [
+        part
+        for part in unquote(urlparse(url).path).split("/")
+        if part and part not in {".", ".."}
+    ]
+    if parts and parts[0] == "datafeed":
+        parts = parts[1:]
+    filename = parts[-1] if parts else "day.bi5"
+    if (
+        len(parts) >= 5
+        and filename.endswith(_RAW_CACHE_CANDLE_SUFFIX)
+        and all(part.isdigit() for part in parts[-4:-1])
+    ):
+        symbol = parts[-5]
+        side = filename[: -len(_RAW_CACHE_CANDLE_SUFFIX)]
+        year, month_0, day = (int(part) for part in parts[-4:-1])
+        if symbol and side and 1 <= month_0 + 1 <= 12 and 1 <= day <= 31:
+            return (
+                root
+                / symbol.upper()
+                / side.upper()
+                / f"{year:04d}"
+                / f"{month_0 + 1:02d}"
+                / f"{day:02d}.bi5"
+            )
+    return root / dt.strftime("%Y-%m-%d") / filename
+
+
+def _valid_bi5_payload(data: bytes, record_size: int) -> bool:
+    """Whether ``data`` is a non-empty, decompressible, parseable .bi5 body."""
+    if not data or _looks_like_html(data):
+        return False
+    try:
+        raw = lzma.decompress(data)
+    except (lzma.LZMAError, EOFError):
+        return False
+    return bool(raw) and len(raw) % record_size == 0
+
+
+def _read_cached_bi5(path: Path, record_size: int) -> bytes | None:
+    """Read a stored raw day; a missing or corrupt file is a cache miss."""
+    try:
+        data = path.read_bytes()
+    except OSError:
+        return None
+    if not _valid_bi5_payload(data, record_size):
+        logger.warning("ignoring corrupt cached raw day %s; fetching it again", path)
+        return None
+    return data
+
+
+def _store_cached_bi5(path: Path, data: bytes, record_size: int) -> None:
+    """Atomically store a successful, parseable raw day; never store failures."""
+    if not _valid_bi5_payload(data, record_size):
+        return
+    try:
+        atomic_replace(path, lambda target: target.write_bytes(data))
+    except (OSError, ValueError) as exc:
+        logger.warning("could not store cached raw day %s: %s", path, exc)
+
+
+def _ordered_bi5_results(
+    results_by_index: list[tuple[datetime, bytes] | None],
+) -> list[tuple[datetime, bytes]]:
+    ordered: list[tuple[datetime, bytes]] = []
+    for item in results_by_index:
+        if item is None:
+            raise RuntimeError("a requested .bi5 file produced no result")
+        ordered.append(item)
+    return ordered
 
 
 # ─── LZMA decompression + binary parsing ────────────────────────────────────
@@ -856,6 +986,7 @@ async def _download_minute_side_dataframe(
     stop_event: Event | None = None,
     pause_event: Event | None = None,
     log_callback: Callable[[str], None] | None = None,
+    raw_cache_dir: Path | None = None,
 ) -> pd.DataFrame:
     urls = generate_minute_urls(instrument, start_dt, end_dt, side)
     target_unit = "days"
@@ -863,18 +994,33 @@ async def _download_minute_side_dataframe(
         f"Downloading {len(urls)} daily chunks for {side}...",
         log_callback=log_callback,
     )
-    bi5_results = await download_bi5_files(
-        urls,
-        batch_size,
-        max_retries,
-        pipeline_batches=pipeline_batches,
-        pause_ms=pause_ms,
-        report_progress=report_progress,
-        progress_unit=target_unit,
-        stop_event=stop_event,
-        pause_event=pause_event,
-        log_callback=log_callback,
-    )
+    if raw_cache_dir is None:
+        bi5_results = await download_bi5_files(
+            urls,
+            batch_size,
+            max_retries,
+            pipeline_batches=pipeline_batches,
+            pause_ms=pause_ms,
+            report_progress=report_progress,
+            progress_unit=target_unit,
+            stop_event=stop_event,
+            pause_event=pause_event,
+            log_callback=log_callback,
+        )
+    else:
+        bi5_results = await download_bi5_files(
+            urls,
+            batch_size,
+            max_retries,
+            pipeline_batches=pipeline_batches,
+            pause_ms=pause_ms,
+            report_progress=report_progress,
+            progress_unit=target_unit,
+            stop_event=stop_event,
+            pause_event=pause_event,
+            log_callback=log_callback,
+            raw_cache_dir=raw_cache_dir,
+        )
     non_empty = sum(1 for _, d in bi5_results if d)
     _emit_log_message(
         f"Received {non_empty}/{len(urls)} non-empty {target_unit} for {side}",
@@ -897,6 +1043,7 @@ async def download_minute_candles(
     stop_event: Event | None = None,
     pause_event: Event | None = None,
     log_callback: Callable[[str], None] | None = None,
+    raw_cache_dir: Path | None = None,
 ) -> pd.DataFrame:
     """Fetch raw 1m candle data for a window and return it as a frame.
 
@@ -906,6 +1053,12 @@ async def download_minute_candles(
     OHLCV store, plus a ``source_meta.json`` entry and smart-resume merge), which is not what a
     one-off reference slice wants: it must be reproducible from a fixed window
     and must not touch the catalog of the machine it runs on.
+
+    ``raw_cache_dir`` is opt-in and only for callers that want raw daily files
+    kept between runs (the differential slice fetch): when set, valid stored
+    days are used before any network request and successful, non-empty,
+    parseable responses are written atomically. Without it the normal download
+    path is unchanged.
 
     The download itself is the same code the downloader uses (per-file retries,
     throttle-aware batch pauses, 404 tolerance for hours/days with no data), so
@@ -940,6 +1093,7 @@ async def download_minute_candles(
         stop_event=stop_event,
         pause_event=pause_event,
         log_callback=log_callback,
+        raw_cache_dir=raw_cache_dir,
     )
 
 
