@@ -37,8 +37,8 @@ def add_promote_parser(subparsers: Any) -> argparse.ArgumentParser:
         help="Promote a strategy or signal bot to production (real-money accounts)",
         description=(
             "Record a promotion in the ledger next to the promoted file. The "
-            "promotion is bound to the file's SHA256 and to the parameter set; "
-            "all three pieces of evidence are required."
+            "promotion is bound to the file's SHA256, to the parameter set and to the "
+            "repository modules the file imports; all three pieces of evidence are required."
         ),
     )
     target = parser.add_mutually_exclusive_group(required=True)

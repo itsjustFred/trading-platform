@@ -365,7 +365,7 @@ def _refuse_bare_folder_imports(path: Path, closure: Mapping[str, str]) -> None:
                 if _module_file(top, root) is not None:
                     continue
                 for beside in (current.parent, folder):
-                    if (beside / f"{top}.py").is_file() or any((beside / top).glob("*.py")):
+                    if (beside / f"{top}.py").is_file() or any((beside / top).rglob("*.py")):
                         raise PromotionTargetError(
                             f"'{top}' imported by {current.name} is a file beside the "
                             "strategy and cannot be bound; import it by its full "

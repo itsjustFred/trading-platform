@@ -186,6 +186,26 @@ def test_an_import_that_cannot_be_bound_is_refused(repo: Path, statement: str) -
     assert strategy_target(STRATEGY_NAME).path == _strategy_path(repo)
 
 
+@pytest.mark.parametrize(
+    ("module", "statement"),
+    [
+        ("sibling/__init__.py", "import sibling"),
+        # A package without an ``__init__.py`` and with its code further down.
+        ("sibling/inner/rules.py", "from sibling.inner import rules"),
+    ],
+)
+def test_a_package_beside_the_strategy_imported_by_its_bare_name_is_refused(
+    repo: Path, module: str, statement: str
+) -> None:
+    path = _strategy_path(repo).parent / module
+    path.parent.mkdir(parents=True)
+    path.write_text("VALUE = 1\n", encoding="utf-8")
+    _strategy_path(repo).write_text(statement + "\n" + STRATEGY_SOURCE, encoding="utf-8")
+
+    with pytest.raises(StrategyNotPromotedError, match=r"'sibling'.*cannot be bound"):
+        _gate()
+
+
 def test_a_helper_beside_the_strategy_imported_by_its_full_name_is_bound(repo: Path) -> None:
     helper = _strategy_path(repo).with_name("sibling.py")
     helper.write_text("VALUE = 1\n", encoding="utf-8")
