@@ -209,6 +209,20 @@ class DaemonRuntime:
     def token_refresh_budget(self, account_id: str) -> TokenRefreshBudget:
         return self.token_refresh_budgets.setdefault(account_id, TokenRefreshBudget())
 
+    def allow_refresh_for_entered_credentials(
+        self, account_id: str, access_token: str
+    ) -> None:
+        """Give the account its refresh back if the changed pair is not our own.
+
+        A pair one of our refreshes wrote answers nothing new. One that somebody
+        entered can hold an expired access token and a working refresh token.
+        """
+        if all(
+            budget.granted_access_token != access_token
+            for budget in self.token_refresh_budgets.values()
+        ):
+            self.token_refresh_budget(account_id).reset()
+
     def note_ctrader_session_ok(self, account_id: str) -> bool:
         """A broker request succeeded; end the outage once the session has held.
 
@@ -244,8 +258,9 @@ class DaemonRuntime:
         The failure count stays, so another refusal waits longer.
         :meth:`clear_ctrader_block` resets it: when the session has settled
         (:meth:`note_ctrader_session_ok`), or when the account has no active
-        deployment any more.
+        deployment any more. The time spent blocked is no quiet time.
         """
+        self.token_refresh_budget(account_id).restart_quiet_period()
         self.ctrader_auth_blocked_accounts.discard(account_id)
         self.ctrader_auth_blocked_reasons.pop(account_id, None)
         self.ctrader_auth_retry_at.pop(account_id, None)
