@@ -766,6 +766,10 @@ class NativeAdapter(EngineAdapter):
                 result.stats[contract.BROKER_VOLUME_DROPPED_KEY] = int(
                     shared_summary.get("broker_volume_dropped", 0)
                 )
+        if contract.LOT_STEP_DROPPED_KEY in shared_summary:
+            result.stats[contract.LOT_STEP_DROPPED_KEY] = shared_summary[
+                contract.LOT_STEP_DROPPED_KEY
+            ]
         # Same publish-only-when-configured contract: multi-symbol runs
         # report the summed trips/refusals across every symbol's engine,
         # plus the account scope's latch count ONCE (#603 — the scope is
