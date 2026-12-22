@@ -185,7 +185,7 @@ def require_generated_strategy_approval(
 
     marker = _valid_generated_marker(path, strategies_root)
     if path.suffix.casefold() == ".py":
-        screening = screen_strategy_source(decode_strategy_source(source_bytes, path))
+        screening = screen_strategy_source(source_bytes)
         if not screening.allowed:
             raise StrategyNotApprovedError(
                 "Generated strategy failed safety screening: "
@@ -206,16 +206,17 @@ def read_strategy_bytes(path: Path | str) -> bytes:
         raise StrategyNotApprovedError(f"Could not read strategy source: {path}") from exc
 
 
-def decode_strategy_source(source_bytes: bytes, path: Path | str) -> str:
-    """Decode a snapshot exactly as the interpreter will when compiling it.
+#: Module attribute holding the bytes ``execute_strategy_module`` executed.
+_SOURCE_BYTES_ATTRIBUTE = "__strategy_source_bytes__"
 
-    Honouring the BOM and the PEP 263 coding line matters for the screen: a
-    fixed UTF-8 decode would screen different text than ``compile`` executes.
+
+def strategy_source_bytes(module: object) -> bytes | None:
+    """The checked snapshot ``module`` was executed from.
+
+    ``None`` for a module that did not come from ``execute_strategy_module``.
     """
-    try:
-        return importlib.util.decode_source(source_bytes)
-    except (SyntaxError, UnicodeError, LookupError) as exc:
-        raise StrategyNotApprovedError(f"Could not decode strategy source: {path}") from exc
+    source_bytes = getattr(module, _SOURCE_BYTES_ATTRIBUTE, None)
+    return source_bytes if isinstance(source_bytes, bytes) else None
 
 
 #: One lock per module name, held while that module executes: two threads
@@ -272,6 +273,8 @@ def execute_strategy_module(
             else:
                 sys.modules[module_name] = previous
             raise
+    # Set last, so strategy code cannot leave another value here.
+    setattr(module, _SOURCE_BYTES_ATTRIBUTE, source_bytes)
     return module
 
 
@@ -281,7 +284,7 @@ def _source_declares_generated(path: Path, source_bytes: bytes | None = None) ->
     try:
         if source_bytes is None:
             source_bytes = path.read_bytes()  # NOSONAR - operator-named strategy file
-        tree = ast.parse(importlib.util.decode_source(source_bytes))
+        tree = ast.parse(source_bytes)
     except (OSError, SyntaxError, LookupError, ValueError):
         return False
     for node in tree.body:

@@ -86,7 +86,11 @@ after a SHA256-bound approval (`runner/approval_gate.py`,
 invalidates it. Loaders go through
 `runner/approval_gate.py::execute_strategy_module`: the file is read once, that
 snapshot is screened and hashed, and the same bytes are compiled in memory, so
-neither a swap after the check nor a `__pycache__` entry can change what runs.
+neither a swap after the check nor a `__pycache__` entry can change the code that
+runs. The native engine and the live runner take the `STRATEGY_META` parameter
+defaults from that snapshot too. Parameters a caller resolved earlier (CLI, job
+spec) are inputs of the run: they are recorded with it, the approval does not
+cover them.
 The module is registered in `sys.modules` under a name that is unique per file.
 (The external `lean` CLI reads the path itself and is not covered; the `pyne`
 CLI gets a copy written from the checked bytes.) Any new execution route for generated

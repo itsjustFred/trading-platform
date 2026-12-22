@@ -27,6 +27,7 @@ from runner.approval_gate import (
     mark_generated_strategy,
     require_approval,
     require_generated_strategy_approval,
+    strategy_source_bytes,
 )
 
 
@@ -433,6 +434,54 @@ def test_screen_reads_the_source_as_the_compiler_decodes_it(tmp_path):
 
     with pytest.raises(StrategyNotApprovedError, match="screening"):
         require_generated_strategy_approval(strategy, strategies_root=tmp_path)
+
+
+_HIDDEN_CALL = b"\r# coding: unicode_escape\n# \\u000aeval('1')\nVALUE = 1\n"
+_HIDDEN_PROVENANCE = (
+    b"\r# coding: unicode_escape\n"
+    b"# \\u000aSTRATEGY_META = {'provenance': {'generated': True}}\n"
+)
+
+
+@pytest.mark.parametrize("loader", _LOADERS)
+def test_a_carriage_return_before_the_coding_line_hides_nothing(
+    tmp_path, loader, restore_sys_modules
+):
+    """The compiler ends line 1 at a lone ``\\r`` and honours the coding line."""
+    strategy = _approved_generated(tmp_path, _HIDDEN_CALL)
+
+    with pytest.raises(StrategyNotApprovedError, match="screening"):
+        _both_loaders(tmp_path)[loader](strategy)
+
+
+def test_provenance_is_read_as_the_compiler_decodes_it(tmp_path):
+    strategy = tmp_path / "demo.py"
+    strategy.write_bytes(_HIDDEN_PROVENANCE)
+
+    assert is_generated_strategy(strategy)
+
+
+def test_an_unparsable_generated_file_is_refused(tmp_path):
+    strategy = _approved_generated(tmp_path, b"# coding: no_such_codec\nVALUE = 1\n")
+
+    with pytest.raises(StrategyNotApprovedError, match="screening"):
+        require_generated_strategy_approval(strategy, strategies_root=tmp_path)
+
+
+def test_parameter_defaults_come_from_the_loaded_snapshot(tmp_path, restore_sys_modules):
+    """A swap after the load must not change the approved defaults."""
+    from runner.engines.base import resolve_strategy_parameters
+
+    source = "STRATEGY_META = {{'parameters': {{'risk': {risk}}}}}\n"
+    strategy = _approved_generated(tmp_path, source.format(risk=1))
+    for load in _both_loaders(tmp_path).values():
+        strategy.write_text(source.format(risk=1), encoding="utf-8")
+        module = load(strategy)
+        strategy.write_text(source.format(risk=99), encoding="utf-8")
+
+        assert resolve_strategy_parameters(
+            strategy, {"x": 2}, source_bytes=strategy_source_bytes(module)
+        ) == {"risk": 1, "x": 2}
 
 
 def test_approval_check_reads_the_source_once(tmp_path, monkeypatch):

@@ -431,6 +431,11 @@ def load_strategy_meta_strict(
             f"cannot load strategy metadata for {path}: strategy source is "
             "unreadable or outside its allowed directory"
         )
+    return strategy_meta_from_source(source, path)
+
+
+def strategy_meta_from_source(source: str | bytes, path: Path) -> dict[str, Any]:
+    """The strict metadata rules on source already read; ``path`` names it in errors."""
     try:
         tree = ast.parse(source)
     except SyntaxError as exc:

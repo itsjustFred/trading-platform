@@ -8,7 +8,11 @@ from typing import Any
 
 import pandas as pd
 
-from runner.approval_gate import execute_strategy_module, require_generated_strategy_approval
+from runner.approval_gate import (
+    execute_strategy_module,
+    require_generated_strategy_approval,
+    strategy_source_bytes,
+)
 from runner.engine import TradeEngine
 from runner.engines import contract
 from runner.engines._drawings import _normalize_drawings
@@ -242,7 +246,11 @@ class NativeAdapter(EngineAdapter):
             raise ValueError(f"Strategy {strategy_path} must define generate_signals")
 
         data_root = Path(config.data_dir) if config.data_dir else DATA_DIR
-        resolved_parameters = resolve_strategy_parameters(strategy_path, config.parameters)
+        resolved_parameters = resolve_strategy_parameters(
+            strategy_path,
+            config.parameters,
+            source_bytes=strategy_source_bytes(strategy_module),
+        )
         effective_parameters = dict(resolved_parameters)
         if NATIVE_TRAILING_SL_PARAM not in effective_parameters:
             signature_default = _signature_parameter_default(

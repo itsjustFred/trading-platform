@@ -25,7 +25,6 @@ import pandas as pd
 
 from runner.agent_process import build_backtest_child_env
 from runner.approval_gate import (
-    decode_strategy_source,
     read_strategy_bytes,
     require_generated_strategy_approval,
 )
@@ -624,9 +623,7 @@ def _pyne_meta(
 def _load_strategy_artifacts(path: str, fallback_name: str) -> tuple[str, Any, Any]:
     source_path = Path(path).resolve()
     source_bytes = read_strategy_bytes(source_path)
-    tree = ast.parse(
-        decode_strategy_source(source_bytes, source_path), filename=str(source_path)
-    )
+    tree = ast.parse(source_bytes, filename=str(source_path))
 
     strategy_name = fallback_name
 
@@ -656,16 +653,14 @@ def _load_strategy_helper_namespace(
         namespace.update(
             _compile_helper_namespace(
                 helper_path,
-                decode_strategy_source(helper_bytes, helper_path),
-                source_bytes=helper_bytes,
+                helper_bytes,
                 strict_structure=True,
             )
         )
 
     source_namespace = _compile_helper_namespace(
         strategy_path,
-        decode_strategy_source(source_bytes, strategy_path),
-        source_bytes=source_bytes,
+        source_bytes,
         function_names={"build_trade_context", "build_drawings"},
         # The main strategy file is a PyneCore script executed out-of-process
         # by the ``pyne`` CLI; its ``pynecore`` imports are the engine contract
@@ -785,14 +780,15 @@ def _helper_screen_nodes(nodes: list[ast.stmt], source_path: Path) -> None:
 
 def _compile_helper_namespace(
     source_path: Path,
-    source: str,
+    source: str | bytes,
     *,
     function_names: set[str] | None = None,
     strict_structure: bool = False,
     ignored_roots: frozenset[str] | None = None,
-    source_bytes: bytes | None = None,
 ) -> dict[str, Any]:
-    require_generated_strategy_approval(source_path, source_bytes=source_bytes)
+    require_generated_strategy_approval(
+        source_path, source_bytes=source if isinstance(source, bytes) else None
+    )
     tree = ast.parse(source, filename=str(source_path))
     helper_nodes: list[ast.stmt] = []
     allowed_names = function_names or {"build_trade_context", "build_drawings"}

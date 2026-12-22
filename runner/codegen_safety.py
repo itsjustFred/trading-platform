@@ -130,8 +130,13 @@ _BANNED_ANY_ROOT_ATTRIBUTES = frozenset(
 )
 
 
-def screen_strategy_source(source: str) -> ScreeningResult:
-    """Parse ``source`` and flag constructs generated code must not use."""
+def screen_strategy_source(source: str | bytes) -> ScreeningResult:
+    """Parse ``source`` and flag constructs generated code must not use.
+
+    Pass a file's raw bytes: the parser then applies the compiler's own rules
+    for the BOM, the coding line and line ends. Text decoded beforehand can
+    differ from what ``compile`` executes.
+    """
     try:
         tree = ast.parse(source)
     except SyntaxError as exc:

@@ -177,7 +177,7 @@ def test_helper_rejects_non_string_top_level_expression():
 
 def test_helper_approval_is_bound_to_the_screened_snapshot(tmp_path):
     """Survivor #8: the helper-namespace approval must bind to the screened
-    snapshot (``source_bytes``), not re-read the file from disk. A generated
+    snapshot, not re-read the file from disk. A generated
     helper whose disk content differs from the snapshot must be refused,
     because the disk re-read would hide the change from the gate.
     """
@@ -190,8 +190,7 @@ def test_helper_approval_is_bound_to_the_screened_snapshot(tmp_path):
     with pytest.raises(StrategyNotApprovedError):
         _compile_helper_namespace(
             helper,
-            snapshot.decode("utf-8"),
-            source_bytes=snapshot,
+            snapshot,
             strict_structure=True,
         )
 
@@ -207,7 +206,7 @@ def test_helper_exec_does_not_inherit_future_annotation_flags():
         "    return {'x': x}\n"
     )
     namespace = _compile_helper_namespace(
-        Path("demo_context.py"), source, source_bytes=source.encode(), strict_structure=True
+        Path("demo_context.py"), source.encode(), strict_structure=True
     )
     builder = namespace["build_trade_context"]
     assert builder.__annotations__["x"] is int
