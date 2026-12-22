@@ -729,7 +729,9 @@ Implementation:
   that one entry is refused and the run continues; every other sizing
   error still fails the run. The guard covers MARKET and pending
   (stop/limit) order creation and the fill-time re-size; the shared-equity
-  replay never sizes through the risk engine. Each refusal is recorded on
+  replay never sizes through the risk engine. With fixed risk, an explicit
+  positive `stop_distance` sizes the entry instead, so it is not refused.
+  Each refusal is recorded on
   `result.stats["rejected_signals"]` as
   `{"count": N, "entries": [{"time", "symbol", "reason":
   "stop_equals_entry"}]}` — published only when `N > 0`, so runs without

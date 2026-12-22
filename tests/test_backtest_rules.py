@@ -2449,3 +2449,9 @@ def test_adapter_sums_rejected_signal_counts_and_caps_merged_entries(
     warnings = [record for record in caplog.records if record.levelno == logging.WARNING]
     assert len(warnings) == 1
     assert "1800" in warnings[0].getMessage()
+
+    # A stat the adapter cannot read fails the run instead of losing refusals.
+    for malformed in ([], {"count": -1, "entries": []}, {"count": 1}):
+        stats_by_symbol["BBB"] = {contract.REJECTED_SIGNALS_KEY: malformed}
+        with pytest.raises(RuntimeError, match="BBB's rejected_signals stat"):
+            native_adapter.NativeAdapter().run(config, str(strategy_path))
