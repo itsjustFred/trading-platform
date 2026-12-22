@@ -193,6 +193,11 @@ class _Outage:
         return self.permanent or self.next_probe_at is None or moment < self.next_probe_at
 
 
+#: Resizes of an oversized stop for one unchanged position quantity before the
+#: trail pauses and reports instead (#258).
+_MAX_RESIZES_PER_QTY = 3
+
+
 class _ClosedBars(NamedTuple):
     """``_new_closed_bars`` result: usable ``(open_time, close)`` bars plus
     the ``(open_time, raw_close)`` pairs skipped as unusable (#601)."""
@@ -211,6 +216,10 @@ class _Trail:
     #: Whether the pause on a stop covering more than the position holds was
     #: reported and still lasts (#258). Losing it costs one repeated report at most.
     stop_qty_oversized: bool = False
+    #: Position quantity the last resizes were for and how many ran in a row
+    #: without the broker then reporting a matching stop.
+    resized_for_qty: float | None = None
+    resizes_in_a_row: int = 0
     #: Open times of unusable-close bars already reported, so a bad bar that
     #: stays the newest closed bar does not warn on every pass (#601).
     #: Bounded: a stuck trail must not grow it without limit.
@@ -734,7 +743,16 @@ class LiveTrailingStopManager:
             # failure after the resize is measured against a first failure
             # from hours earlier and gives the position up on the spot (and a
             # given-up outage would stay given up through a pause).
-            resized = await self._resize_stop(adapter, current)
+            held = abs(_position_qty(position))
+            if trail.resized_for_qty != held:
+                trail.resized_for_qty = held
+                trail.resizes_in_a_row = 0
+            # Every resize is a cancel and a moment without a stop. One that
+            # keeps "succeeding" while the broker still reports the stop as
+            # oversized must end in the reported pause, not in a loop.
+            resized: bool | None = False
+            if trail.resizes_in_a_row < _MAX_RESIZES_PER_QTY:
+                resized = await self._resize_stop(adapter, current)
             if resized is None:
                 # Shutting down: the resize was refused before it started.
                 logger.warning(
@@ -755,6 +773,7 @@ class LiveTrailingStopManager:
                         }
                     },
                 )
+                trail.resizes_in_a_row += 1
                 trail.stop_qty_oversized = False
                 self._resume(trail.outage, context)
                 return True
@@ -762,6 +781,7 @@ class LiveTrailingStopManager:
             self._resume(trail.outage, context)
             return False
         trail.stop_qty_oversized = False
+        trail.resized_for_qty = None
 
         get_market_data = self._market_data_source(adapter, timeframe)
         frame = await get_market_data(symbol, timeframe=timeframe, limit=TRAILING_BAR_LOOKBACK)

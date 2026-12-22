@@ -8874,7 +8874,8 @@ class AlpacaLiveAdapter(BaseLiveAdapter):
         still-working stops inside the replace lead window; ``canceled``
         every other canceled stop (alert-only, never healed); ``skipped``
         expired stops that failed a readability proof, so a silent skip can
-        never hide a naked position again.
+        never hide a naked position again; ``done_for_day`` stops that resume
+        with the next session (#763).
         """
         if "stop" not in _order_type(item):
             return
@@ -8893,7 +8894,14 @@ class AlpacaLiveAdapter(BaseLiveAdapter):
             return
         status = _order_status(item)
         buckets = scan.setdefault(
-            symbol, {"lost": [], "expiring": [], "canceled": [], "skipped": []}
+            symbol,
+            {
+                "lost": [],
+                "expiring": [],
+                "canceled": [],
+                "skipped": [],
+                "done_for_day": [],
+            },
         )
         if parent is not None and not parent_filled:
             if status == "expired":
@@ -8920,6 +8928,8 @@ class AlpacaLiveAdapter(BaseLiveAdapter):
             buckets["lost"].append((parent, item))
         elif status == "canceled":
             buckets["canceled"].append((parent, item))
+        elif status == "done_for_day":
+            buckets["done_for_day"].append((parent, item))
         elif status not in _TERMINAL_ORDER_STATUSES and _protective_order_needs_replace(
             item, now
         ):
@@ -9224,7 +9234,20 @@ class AlpacaLiveAdapter(BaseLiveAdapter):
                 },
             )
         lost = parts.get("lost", [])
-        if lost:
+        if lost and any(
+            self._working_stop_protection_kind(item, symbol, position[0]) is not None
+            for _parent, item in parts.get("done_for_day", [])
+        ):
+            # #763: such a stop resumes with the next session and still
+            # reserves the shares, but no open listing has to show it. A
+            # second stop beside it would cover the position twice.
+            logger.info(
+                "Alpaca protective-stop maintenance: the stop on %s is done for "
+                "the day and resumes with the next session; no second one is placed",
+                symbol,
+                extra={"data": {"account_id": self.account_id, "symbol": symbol}},
+            )
+        elif lost:
             await self._heal_lost_stop(client, symbol, position, lost)
         expiring = parts.get("expiring", [])
         if expiring:
@@ -9470,6 +9493,7 @@ class AlpacaLiveAdapter(BaseLiveAdapter):
         ]
         try:
             working = await self._working_book_on_symbol(client, symbol)
+            oco_legs = await self._resting_oco_legs(client, symbol)
         except Exception as exc:  # except-kind: money-decision
             await self._expired_stop_heal_alert(
                 symbol,
@@ -9478,7 +9502,7 @@ class AlpacaLiveAdapter(BaseLiveAdapter):
             )
             return "blocked", None
         working_stop = self._find_working_stop_order(
-            working, symbol, side, ignore_ids=ignore_working_ids
+            [*working, *oco_legs], symbol, side, ignore_ids=ignore_working_ids
         )
         if working_stop is not None:
             protection = self._working_stop_protection_kind(
@@ -10336,9 +10360,12 @@ class AlpacaLiveAdapter(BaseLiveAdapter):
         qty, side = position
         try:
             working = await self._working_book_on_symbol(client, symbol)
+            oco_legs = await self._resting_oco_legs(client, symbol)
         except Exception:  # except-kind: money-decision
             return False
-        working_stop = self._find_working_stop_order(working, symbol, side)
+        working_stop = self._find_working_stop_order(
+            [*working, *oco_legs], symbol, side
+        )
         if working_stop is None:
             return False
         return (
@@ -10447,6 +10474,16 @@ class AlpacaLiveAdapter(BaseLiveAdapter):
             stop_price,
             outcome="stop_replaced",
         )
+        for take_profit_price in self._canceled_take_profit_prices(parent, leg, side):
+            await self._expired_stop_heal_alert(
+                symbol,
+                "take_profit_dropped",
+                {
+                    "leg_order_ids": leg_ids,
+                    "entry_signal_id": entry_signal_id,
+                    "take_profit_price": take_profit_price,
+                },
+            )
 
     @staticmethod
     def _protection_group_members(parent: Any, order: Any) -> list[Any]:
@@ -10500,6 +10537,24 @@ class AlpacaLiveAdapter(BaseLiveAdapter):
                 prices.add(price)
         return sorted(prices)
 
+    async def _resting_oco_legs(self, client: Any, symbol: str) -> list[Any]:
+        """The legs of every listed ``oco`` on ``symbol`` that can still fill.
+
+        ``_working_book_on_symbol`` cannot show them (see ``_oco_leg_rests``),
+        so a heal that read only that book would call a position whose stop is
+        an ``oco`` leg unprotected and place a second stop over it.
+        """
+        orders = await self._list_open_orders(client, nested=True)
+        wanted_key = crypto_pair_key(symbol)
+        return [
+            leg
+            for order in orders
+            if _order_class_text(order) == "oco"
+            for leg in _order_legs(order)
+            if crypto_pair_key(_order_symbol(leg) or _order_symbol(order)) == wanted_key
+            and _order_status(leg) not in _SWEEP_GONE_LEG_STATUSES
+        ]
+
     async def _oco_leg_rests(
         self, client: Any, symbol: str, parent: Any, order_id: str
     ) -> bool:
@@ -10519,6 +10574,32 @@ class AlpacaLiveAdapter(BaseLiveAdapter):
             and _control_order_id(_order_attr(item, "id")) == order_id
             for order, item in self._iter_working_items(orders, symbol)
         )
+
+    @classmethod
+    def _canceled_take_profit_prices(cls, parent: Any, leg: Any, side: str) -> list[float]:
+        """Take-profits that went with ``leg`` when this adapter canceled it.
+
+        Only for a leg canceled for a replacement that never got placed (a
+        crash, or a cancel that outlasted the wait): the heal re-places the
+        stop alone, so the position keeps running without its exit target.
+        """
+        if _order_status(leg) != "canceled" or _is_aged_policy_cancel(leg):
+            return []
+        prices: set[float] = set()
+        for member in cls._protection_group_members(parent, leg):
+            if (
+                "stop" in _order_type(member)
+                or _order_side(member) != side
+                or _order_status(member) != "canceled"
+            ):
+                continue
+            try:
+                price = parse_optional(_order_attr(member, "limit_price", None))
+            except MoneyParseError:
+                continue
+            if price is not None:
+                prices.add(price)
+        return sorted(prices)
 
     async def _replace_expiring_stop(
         self,
@@ -10794,7 +10875,10 @@ class AlpacaLiveAdapter(BaseLiveAdapter):
         # sibling stop leg must read as our replace cancel on the next scan,
         # never as an unproven operator cancel.
         self._heal_replaced_order_ids.update(group_ids)
-        for _attempt in range(3):
+        # The exit path's budget: giving up here leaves the position without its
+        # stop until the next maintenance pass, which cannot bring the
+        # take-profit back.
+        for _attempt in range(_CANCEL_CONFIRM_ATTEMPTS):
             try:
                 remaining = await self._working_book_on_symbol(client, symbol)
                 leg_rests = await self._oco_leg_rests(
@@ -10820,7 +10904,7 @@ class AlpacaLiveAdapter(BaseLiveAdapter):
             } & group_ids
             if not still_grouped and not leg_rests:
                 break
-            await asyncio.sleep(0.5)
+            await asyncio.sleep(_CANCEL_CONFIRM_INTERVAL_SECONDS)
         else:
             await self._expired_stop_heal_alert(
                 symbol,
@@ -11495,6 +11579,24 @@ class AlpacaLiveAdapter(BaseLiveAdapter):
                     return False
                 position = (qty, "sell" if qty > 0 else "buy")
                 if position[1] != stop.side:
+                    return False
+                if not math.isclose(_floor_to_whole_shares(abs(qty)), abs(qty)):
+                    # The replacement is a GTC or OCO order, which Alpaca
+                    # refuses for a fraction: after the cancel neither it nor
+                    # the restore could be placed.
+                    logger.warning(
+                        "Alpaca protective-stop resize of %s on %s skipped: the "
+                        "position is fractional and no replacement could cover it",
+                        stop.order_id,
+                        symbol,
+                        extra={
+                            "data": {
+                                "account_id": self.account_id,
+                                "symbol": symbol,
+                                "order_id": stop.order_id,
+                            }
+                        },
+                    )
                     return False
                 found = self._resize_candidate(
                     await self._listed_working_orders(client, {symbol}),

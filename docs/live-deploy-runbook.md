@@ -384,9 +384,14 @@ opt-in is refused the same way. There is no path where the mode is silently igno
   is waited out of the book, the position is re-read and one GTC replacement is placed over the
   quantity held - an `oco` with the recorded stop and take-profit when a take-profit still rested,
   otherwise a plain stop. A crash after the cancel leaves a cancel the next maintenance pass reads
-  as its own and heals; a failed placement - refused by the broker, answered with a terminal
+  as its own and heals, and so does a cancel that has not settled after 10 s (reason
+  `replace_cancel_pending`). That heal re-places the **stop only**: the take-profit is gone and is
+  reported with reason `take_profit_dropped`, so set the exit target again by hand if it is wanted.
+  Until that pass the position has no stop. A failed placement - refused by the broker, answered with a terminal
   order, or a replacement that cannot be built - puts a stop back at the recorded level.
-  `done_for_day` on arrival counts as placed: the order resumes with the next session. A successful
+  `done_for_day` on arrival counts as placed: the order resumes with the next session, and the
+  maintenance pass places no second stop beside it. Until then the trail finds no stop to amend.
+  A successful
   resize is logged at INFO (`Resized an oversized live protective stop to the quantity held`) and
   audited (`alpaca_expired_entry_stop_heal`, outcome `oco_resized_to_position` or
   `stop_resized_to_position`) without the `data.alert` marker, so it does not page; the pass
@@ -408,6 +413,9 @@ opt-in is refused the same way. There is no path where the mode is silently igno
   and clears a give-up: the pass that finds the oversized stop did reach the broker, so it counts
   as a success like any other pass. A resize that raises is a failed pass like any other (reported,
   retried with backoff, and - like any repeated failure - given up on after 40 minutes).
+  If the broker still reports the stop as oversized after three resizes for the same position
+  quantity, the trail stops resizing and reports the pause instead. A fractional position is never
+  resized, because Alpaca refuses the GTC/OCO replacement for a fraction.
   Crypto positions are never resized automatically: the quote feed the safety checks need is
   stock-only, so the resize defers for good (one WARNING per stop,
   `Alpaca protective-stop resize of <order> on <symbol> deferred ... structurally unavailable`)

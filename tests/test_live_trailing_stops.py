@@ -2417,6 +2417,53 @@ def test_a_second_oversized_stop_after_a_resize_is_reported_again(
     assert surfaced[1][1]["position_qty"] == 3.0
 
 
+def test_resizes_that_change_nothing_end_in_the_reported_pause(
+    live: _Live, surfaced, monkeypatch
+) -> None:
+    """A broker that keeps reporting the stop as oversized must not cost one
+    cancel per bar for as long as the position lives."""
+    calls: list[ProtectiveStop] = []
+
+    async def _resize(stop: ProtectiveStop) -> bool:
+        calls.append(stop)
+        return True
+
+    monkeypatch.setattr(live.adapter, "resize_protective_stop", _resize)
+    live.client.positions = [_FakePosition("AAPL", 6)]
+    manager = LiveTrailingStopManager()
+
+    for close in (100.0, 101.0, 102.0):
+        live.feed(manager, [close])
+    assert len(calls) == 3
+    assert surfaced == []
+
+    for close in (103.0, 104.0):
+        live.feed(manager, [close])
+    assert len(calls) == 3
+    assert [message for message, _ in surfaced] == [_OVERSIZED_STOP_REPORT]
+
+    # A further partial fill is a new quantity: the resize is tried again.
+    live.client.positions = [_FakePosition("AAPL", 3)]
+    live.feed(manager, [105.0])
+    assert len(calls) == 4
+
+
+def test_a_matching_stop_resets_the_resize_count(live: _Live, surfaced, monkeypatch) -> None:
+    resized = _stub_resize(live, monkeypatch, True)
+    live.client.positions = [_FakePosition("AAPL", 6)]
+    manager = LiveTrailingStopManager()
+
+    for number in range(5):
+        live.client.orders = [
+            _FakeOrder("stop-1", "AAPL", "sell", order_type="stop", qty=10, stop_price=99.0)
+        ]
+        live.feed(manager, [100.0 + number])
+        live.feed(manager, [100.5 + number])
+
+    assert len(resized) == 5
+    assert surfaced == []
+
+
 def test_a_resize_that_raises_is_a_trailing_failure(
     live: _Live, surfaced, monkeypatch
 ) -> None:

@@ -749,3 +749,173 @@ def test_alpaca_declares_the_resize_the_trailing_loop_asks_for():
     """Without the claim the loop only reports an oversized stop."""
     adapter = object.__new__(alpaca_module.AlpacaLiveAdapter)
     assert adapter.supports_protective_stop_resize is True
+
+
+# -- What the maintenance pass sees after a resize -----------------------------
+
+
+def _maintain(adapter) -> None:
+    asyncio.run(adapter.maintain_protective_stops(force=True))
+
+
+@pytest.mark.parametrize("restarted", [False, True])
+def test_the_maintenance_pass_sees_the_oco_a_resize_placed(monkeypatch, restarted) -> None:
+    """The resize's own cancel reads as a lost stop on the next pass.
+
+    The replacement's stop leg is ``held`` under its take-profit parent and
+    missing from the flat listing. Overlooking it submits a second stop over
+    the full position.
+    """
+    client, adapter, audits, _entry_id, stop = _oversized_bracket(monkeypatch)
+    client.faithful_leg_nesting = True
+    assert _resize(adapter, stop) is True
+    if restarted:
+        adapter._heal_replaced_order_ids.clear()
+
+        async def _persisted():
+            return frozenset({"bracket-stop-1"})
+
+        monkeypatch.setattr(adapter, "_persisted_replace_cancel_ids", _persisted)
+
+    for _ in range(3):
+        _maintain(adapter)
+
+    assert len(client.submitted) == 1
+    assert _alert_reasons(audits) == [""]
+
+
+def test_a_lost_stop_is_still_healed_once_the_oco_is_gone(monkeypatch) -> None:
+    """Counter-check: a dead leg under a dead OCO protects nothing."""
+    client, adapter, _audits, _entry_id, stop = _oversized_bracket(monkeypatch)
+    client.faithful_leg_nesting = True
+    assert _resize(adapter, stop) is True
+    client.orders = [order for order in client.orders if order.order_class != "oco"]
+
+    _maintain(adapter)
+
+    assert len(client.submitted) == 2
+    assert float(client.submitted[1].stop_price) == pytest.approx(141.0)
+
+
+def test_an_unreadable_nested_listing_heals_nothing(monkeypatch) -> None:
+    client, adapter, audits, _entry_id, stop = _oversized_bracket(monkeypatch)
+    assert _resize(adapter, stop) is True
+    real_list = adapter._list_open_orders
+
+    async def _list(client_arg, *, nested=False):
+        if nested:
+            raise RuntimeError("503")
+        return await real_list(client_arg, nested=nested)
+
+    monkeypatch.setattr(adapter, "_list_open_orders", _list)
+
+    _maintain(adapter)
+
+    assert len(client.submitted) == 1
+    assert "working_book_unreadable" in _alert_reasons(audits)
+
+
+def test_a_done_for_day_replacement_gets_no_second_stop(monkeypatch) -> None:
+    """#763: it resumes with the next session and still reserves the shares."""
+    client, adapter, _audits, _entry_id, stop = _oversized_bracket(monkeypatch)
+    client.faithful_leg_nesting = True
+    assert _resize(adapter, stop) is True
+    replacement = client.orders[-1]
+    replacement.status = "done_for_day"
+    replacement.legs[0].status = "done_for_day"
+
+    _maintain(adapter)
+    assert len(client.submitted) == 1
+
+    # Once the broker ends it, nothing protects the position any more.
+    replacement.status = "expired"
+    replacement.legs[0].status = "canceled"
+    _maintain(adapter)
+    assert len(client.submitted) == 2
+
+
+def test_a_done_for_day_stop_that_covers_too_little_does_not_block_the_heal(
+    monkeypatch,
+) -> None:
+    client, adapter, _audits, _entry_id, stop = _oversized_bracket(monkeypatch)
+    client.orders = [
+        _FakeOrder(
+            "small-stop",
+            _SYMBOL,
+            "sell",
+            order_type="stop",
+            qty=10.0,
+            stop_price=120.0,
+            status="done_for_day",
+        )
+    ]
+    client.parents[0].legs[0].status = "canceled"
+    client.parents[0].legs[1].status = "canceled"
+    adapter._heal_replaced_order_ids.add(stop.order_id)
+
+    _maintain(adapter)
+
+    assert len(client.submitted) == 1
+
+
+def test_the_resize_outlasts_a_cancel_that_settles_slowly(monkeypatch) -> None:
+    """Giving up early leaves the position without stop and take-profit."""
+    client, adapter, audits, _entry_id, stop = _oversized_bracket(
+        monkeypatch, cancel_settles=False
+    )
+    waits: list[float] = []
+
+    async def _sleep(seconds):
+        waits.append(seconds)
+        if len(waits) == 12:
+            for leg in client.parents[0].legs:
+                leg.status = "canceled"
+            client.orders = []
+
+    monkeypatch.setattr(alpaca_module.asyncio, "sleep", _sleep)
+
+    assert _resize(adapter, stop) is True
+    assert sum(waits) == pytest.approx(6.0)
+    assert _class_text(client.submitted[0]) == "oco"
+    assert "replace_cancel_pending" not in _alert_reasons(audits)
+
+
+def test_a_heal_after_an_unfinished_resize_reports_the_lost_take_profit(
+    monkeypatch,
+) -> None:
+    """The heal re-places the stop only, so the exit target is gone for good."""
+    client, adapter, audits, _entry_id, stop = _oversized_bracket(
+        monkeypatch, cancel_settles=False
+    )
+
+    async def _no_sleep(_seconds):
+        return None
+
+    monkeypatch.setattr(alpaca_module.asyncio, "sleep", _no_sleep)
+    assert _resize(adapter, stop) is False
+    for leg in client.parents[0].legs:
+        leg.status = "canceled"
+    client.orders = []
+
+    _maintain(adapter)
+
+    assert len(client.submitted) == 1
+    assert float(client.submitted[0].stop_price) == pytest.approx(141.0)
+    dropped = [
+        row["detail"]
+        for row in audits
+        if (row.get("detail") or {}).get("reason") == "take_profit_dropped"
+    ]
+    assert [detail["take_profit_price"] for detail in dropped] == [160.0]
+
+
+def test_a_fractional_position_is_not_resized(monkeypatch, caplog) -> None:
+    """GTC and OCO orders refuse fractions: a cancel would leave no stop at all."""
+    client, adapter, _audits, _entry_id, stop = _oversized_bracket(monkeypatch, held=99.5)
+
+    with caplog.at_level(logging.WARNING):
+        assert _resize(adapter, stop) is False
+
+    assert client.cancelled == []
+    assert client.submitted == []
+    assert "fractional" in caplog.text
