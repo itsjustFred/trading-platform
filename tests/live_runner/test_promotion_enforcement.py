@@ -763,16 +763,17 @@ def test_viewer_activation_of_a_tradeable_internal_deployment_still_checks_promo
     assert database_module.get_live_deployment(did).status == "PAUSED"
 
 
-def test_viewer_activation_of_an_untradeable_internal_deployment_is_refused_before_the_broker(
+def test_viewer_activation_of_an_unresolvable_strategy_is_refused_before_the_broker(
     strategies_dir: Path, isolated_db_sandbox, monkeypatch: pytest.MonkeyPatch
 ) -> None:
-    """The untradeable refusal lands before the broker round-trip, so promotion
-    and demo state are never consulted."""
+    """An opted-in row whose strategy file is gone can never trade either."""
     database_module, _engine, _data_dir = isolated_db_sandbox
-    did = _paused_internal_deployment(database_module, settings={})
+    did = _paused_internal_deployment(database_module, strategy_name="gone_strategy")
     response, broker_calls = _activate(monkeypatch, did, broker_confirms_demo=True)
     assert response.status_code == 409, response.text
-    assert "internal_runner_enabled" in response.json()["detail"]
+    detail = response.json()["detail"]
+    assert "gone_strategy" in detail
+    assert "cannot be resolved" in detail
     assert broker_calls == []
     assert database_module.get_live_deployment(did).status == "PAUSED"
 

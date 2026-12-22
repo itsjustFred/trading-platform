@@ -606,12 +606,14 @@ operator sets the flag per deployment — there is no way to distinguish a
 pre-existing ACTIVE row from a new one, so the flag gates all of them.
 
 **Pausing and resuming.** A paused internal deployment can be set back to
-`ACTIVE` through `PUT /api/live/deployments/{id}/status` when the daemon would
-really trade it (#785): the endpoint asks
+`ACTIVE` through `PUT /api/live/deployments/{id}/status` unless the daemon could
+never trade it (#785): the endpoint asks
 `live_runner/internal_strategy_runner.py::internal_runner_untradeable_reason`
 about the ACTIVE row the write would create (the opt-in and strategy
 resolution are checked) and refuses with `409` carrying that reason when it
-names a blocker. A tradeable row then passes the same gates as the
+names a blocker. This covers only permanent blockers: the runner can still
+refuse entries of a resumed deployment, for example for a timeframe the broker
+does not serve, and logs why. The row then passes the same gates as the
 create-and-arm flow: the one deployment validator
 (`live_runner/deployment_validation.py::validate_deployment`), the fresh
 broker demo re-verification

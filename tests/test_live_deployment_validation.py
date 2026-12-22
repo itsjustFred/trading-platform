@@ -730,6 +730,7 @@ def test_resuming_an_invalid_stored_deployment_is_refused(
     from fastapi.testclient import TestClient
 
     import viewer.main as viewer_main_module
+    from live_runner.control_state import list_live_control_audit
     from live_runner.deployments_store import get_live_deployment
 
     database, _engine, _data_dir = isolated_db_sandbox
@@ -746,7 +747,10 @@ def test_resuming_an_invalid_stored_deployment_is_refused(
     )
     _insert_stored(database, deployment)
 
-    async def _verified(_account_id: str) -> bool:
+    broker_calls: list[str] = []
+
+    async def _verified(account_id: str) -> bool:
+        broker_calls.append(account_id)
         return True
 
     monkeypatch.setattr(
@@ -762,5 +766,12 @@ def test_resuming_an_invalid_stored_deployment_is_refused(
 
     assert response.status_code == 400, response.text
     assert "max_entry_deviation_sl_fraction" in response.json()["detail"]
+    assert broker_calls == []
     stored = get_live_deployment(str(deployment.id))
     assert stored is not None and stored.status == "PAUSED"
+    [entry] = [
+        item
+        for item in list_live_control_audit()
+        if item.get("target_id") == str(deployment.id) and not item.get("succeeded")
+    ]
+    assert "max_entry_deviation_sl_fraction" in entry["detail"]["reason"]
