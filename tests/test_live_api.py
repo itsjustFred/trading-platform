@@ -3,6 +3,7 @@ from __future__ import annotations
 import sys
 from datetime import datetime, timedelta, timezone
 from pathlib import Path
+from types import SimpleNamespace
 from uuid import uuid4
 
 from fastapi.testclient import TestClient
@@ -1392,6 +1393,14 @@ def test_live_stats_endpoint_returns_defaults_for_missing_data(monkeypatch):
 
 def test_live_stats_endpoint_uses_realized_pnl_and_balance_drawdown(monkeypatch):
     import viewer.main as viewer_main_module
+    from live_runner import accounts_store
+
+    # An account the registry cannot name needs stored pip values (#784).
+    monkeypatch.setattr(
+        accounts_store,
+        "get_live_account",
+        lambda _account_id: SimpleNamespace(broker="alpaca"),
+    )
 
     account_id = "acc-1"
     balances = [
