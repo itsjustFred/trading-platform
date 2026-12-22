@@ -10,7 +10,12 @@ from typing import Any
 # Module-level name binding on purpose: tests monkeypatch
 # ``live_stats.load_live_account_stats_inputs``; inlining the call through
 # the ledger store would silently detach the seam.
-from live_runner.ledger.store import load_live_account_stats_inputs
+from live_runner.ledger.store import (
+    BROKER_CLOSE_SIGNAL_SOURCE,
+    _reduction_target_signal_id,  # noqa: PLC2701
+    is_exit_only_signal_metadata,
+    load_live_account_stats_inputs,
+)
 from shared.broker_facts import find_broker_facts
 from shared.logging import get_logger
 from shared.models import execution_price_is_usable, usable_pip_value
@@ -74,15 +79,107 @@ class RealizedLivePnl:
 _BookKey = tuple[str, str]
 
 
-def _position_book(row: dict[str, Any], *, per_deployment: bool) -> _BookKey:
-    """The position a fill moves: ``(deployment, symbol)``.
+def _in_execution_order(rows: list[dict[str, Any]]) -> list[dict[str, Any]]:
+    return sorted(
+        rows,
+        key=lambda row: (
+            serialize_live_timestamp(row.get("execution_timestamp"))[1],
+            # Stable tie-break matching the loader's ``ORDER BY timestamp, id``:
+            # equal timestamps keep execution-id order instead of falling back
+            # to whatever order the caller handed us.
+            str(row.get("execution_id") or ""),
+        ),
+    )
 
-    On an account that can hedge, deployments sharing a symbol hold separate
-    positions, so each has its own book. A netted account has one position per
-    symbol whoever traded it, and the deployment part stays empty (#799).
+
+def _fill_direction(row: dict[str, Any]) -> float:
+    """``+1`` for a buy, ``-1`` for a sell, ``0`` for anything else."""
+    action = str(row.get("action") or "").strip().lower()
+    return {"buy": 1.0, "sell": -1.0}.get(action, 0.0)
+
+
+def _row_metadata(row: dict[str, Any]) -> dict[str, Any]:
+    metadata = row.get("signal_metadata")
+    return metadata if isinstance(metadata, dict) else {}
+
+
+def _position_ids_by_signal(rows: list[dict[str, Any]]) -> dict[str, int]:
+    """The broker position of each signal, where the ledger names exactly one.
+
+    A close that names its entry (``exit_target_signal_id`` / ``parent_signal_id``)
+    tells the entry's position too, so a fill stored without an id still finds it.
     """
-    deployment = str(row.get("deployment_id") or "") if per_deployment else ""
-    return deployment, str(row.get("symbol") or "UNKNOWN").upper()
+    seen: dict[str, set[int]] = {}
+    for row in rows:
+        position_id = row.get("broker_position_id")
+        if position_id is None:
+            continue
+        for signal_id in (
+            str(row.get("signal_id") or ""),
+            _reduction_target_signal_id(_row_metadata(row)),
+        ):
+            if signal_id:
+                seen.setdefault(signal_id, set()).add(int(position_id))
+    return {signal: next(iter(ids)) for signal, ids in seen.items() if len(ids) == 1}
+
+
+def _position_books(
+    ordered_rows: list[dict[str, Any]], *, per_deployment: bool
+) -> list[_BookKey]:
+    """The position each of ``ordered_rows`` moves (#799).
+
+    An account that cannot hedge has one position per symbol, whoever traded it.
+    On one that can (``per_deployment``), the broker's position id of the fill
+    decides: a deployment can hold several lots of a symbol, and on a netted
+    account several deployments share one position. Fills without a known id (stored
+    before it was recorded) are netted per deployment and symbol, and an untargeted
+    close of a position the ledger saw no opening fill for reduces that remainder.
+    """
+    if not per_deployment:
+        return [("", _row_symbol(row)) for row in ordered_rows]
+    by_signal = _position_ids_by_signal(ordered_rows)
+    without_id: dict[_BookKey, float] = {}
+    book_of_position: dict[int, _BookKey] = {}
+    books: list[_BookKey] = []
+    for row in ordered_rows:
+        delta = _fill_direction(row) * abs(safe_float(row.get("filled_qty"), 0.0))
+        fallback = (f"deployment:{row.get('deployment_id') or ''}", _row_symbol(row))
+        position_id = (
+            row.get("broker_position_id")
+            or by_signal.get(str(row.get("signal_id") or ""))
+            or by_signal.get(_reduction_target_signal_id(_row_metadata(row)))
+        )
+        if position_id is None:
+            book = fallback
+        else:
+            position_id = int(position_id)
+            if position_id not in book_of_position:
+                remainder = without_id.get(fallback, 0.0)
+                reduces_remainder = (
+                    _is_close(row)
+                    and abs(remainder) >= LIVE_POSITION_FLAT_THRESHOLD
+                    and remainder * delta < 0
+                )
+                book_of_position[position_id] = (
+                    fallback
+                    if reduces_remainder
+                    else (f"position:{position_id}", _row_symbol(row))
+                )
+            book = book_of_position[position_id]
+        if book == fallback:
+            without_id[fallback] = without_id.get(fallback, 0.0) + delta
+        books.append(book)
+    return books
+
+
+def _row_symbol(row: dict[str, Any]) -> str:
+    return str(row.get("symbol") or "UNKNOWN").upper()
+
+
+def _is_close(row: dict[str, Any]) -> bool:
+    return str(
+        row.get("source") or ""
+    ) == BROKER_CLOSE_SIGNAL_SOURCE or is_exit_only_signal_metadata(_row_metadata(row))
 
 
 def _iter_live_position_fills(
@@ -94,34 +191,18 @@ def _iter_live_position_fills(
 
     The shared preamble of the realised-PnL walk and the closed-round-trip
     commission walk (#149): buy/sell rows with a usable quantity and price,
-    sorted by the serialized execution timestamp, keyed by ``_position_book``, and
+    sorted by the serialized execution timestamp, keyed by ``_position_books``, and
     direction ``+1`` for buys / ``-1`` for sells. Both walks must keep closing
     the same quantities — change them together.
     """
-    ordered_rows = sorted(
-        rows,
-        key=lambda row: (
-            serialize_live_timestamp(row.get("execution_timestamp"))[1],
-            # Stable tie-break matching the loader's ``ORDER BY timestamp, id``:
-            # equal timestamps keep execution-id order instead of falling back
-            # to whatever order the caller handed us.
-            str(row.get("execution_id") or ""),
-        ),
-    )
-    for row in ordered_rows:
-        action = str(row.get("action") or "").strip().lower()
-        if action == "buy":
-            direction = 1.0
-        elif action == "sell":
-            direction = -1.0
-        else:
-            continue
-
+    ordered_rows = _in_execution_order(rows)
+    books = _position_books(ordered_rows, per_deployment=per_deployment)
+    for row, book in zip(ordered_rows, books, strict=True):
+        direction = _fill_direction(row)
         quantity = abs(safe_float(row.get("filled_qty"), 0.0))
         price = safe_float(row.get("actual_price"), 0.0)
-        if quantity <= 0.0 or price <= 0.0:
+        if direction == 0.0 or quantity <= 0.0 or price <= 0.0:
             continue
-        book = _position_book(row, per_deployment=per_deployment)
         yield book, direction, quantity, price, row
 
 
@@ -137,15 +218,9 @@ def _unknown_after_unpriced_fills(
     """
     unknown: dict[int, FillRealizedPnl] = {}
     tainted: set[_BookKey] = set()
-    ordered = sorted(
-        rows,
-        key=lambda row: (
-            serialize_live_timestamp(row.get("execution_timestamp"))[1],
-            str(row.get("execution_id") or ""),
-        ),
-    )
-    for row in ordered:
-        book = _position_book(row, per_deployment=per_deployment)
+    ordered = _in_execution_order(rows)
+    books = _position_books(ordered, per_deployment=per_deployment)
+    for row, book in zip(ordered, books, strict=True):
         if _is_unpriced_fill(row):
             tainted.add(book)
         if book in tainted:
@@ -175,9 +250,10 @@ def calculate_realized_live_pnl(
     ``pip_value_required=False`` and keep the pre-#784 numbers, stored value
     or not.
 
-    ``per_deployment`` nets each deployment's fills on their own, for accounts
-    that can hedge (``deployment_books_for_broker``); otherwise all fills of a
-    symbol share the account's one position.
+    ``per_deployment`` is for accounts that can hedge
+    (``deployment_books_for_broker``): a fill then moves its own broker position, or
+    its deployment's when no position id is known (``_position_books``). Otherwise
+    all fills of a symbol share the account's one position.
     """
     positions: dict[_BookKey, dict[str, float]] = {}
     total_pnl = 0.0
@@ -523,7 +599,7 @@ def pip_value_required_for_broker(broker: str | None) -> bool:
 
 
 def deployment_books_for_broker(broker: str | None) -> bool:
-    """Whether ``broker``'s fills are netted per deployment (#799).
+    """Whether ``broker``'s fills are kept apart per position, else per deployment (#799).
 
     An unknown broker is treated like one that can hedge, as it is for the pip
     value: its money figures then need a stored value, too.

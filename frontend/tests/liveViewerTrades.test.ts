@@ -282,6 +282,19 @@ test("partial broker closes sharing one signal are marked per fill", () => {
   );
 });
 
+test("a partial broker close without a price keeps the shared signal marker", () => {
+  const broker = { signal_id: "close-1", signal_metadata: { broker_side_close: true } };
+  const rows = toTradeHistoryRows(
+    [
+      fill({ ...broker, execution_id: "exec-1" }),
+      fill({ ...broker, execution_id: "exec-2", actual_price: null }),
+    ],
+    false,
+  );
+  // The unpriced fill has no marker of its own and must not vanish from the chart.
+  assert.equal(brokerClosesMarkedPerFill(rows).size, 0);
+});
+
 test("partial broker closes without any price keep the signal marker", () => {
   const broker = { signal_id: "close-1", signal_metadata: { broker_side_close: true } };
   const rows = toTradeHistoryRows(

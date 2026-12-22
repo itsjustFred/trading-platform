@@ -48,7 +48,7 @@ class BrokerFacts:
     #: 1.0 price move, so realized money needs each fill's ``pip_value`` (#784).
     fills_need_pip_value: bool
     #: Whether an account can hold several positions in one symbol (hedging), so
-    #: a fill closes its own deployment's position and not the account's net (#799).
+    #: a fill moves its own position and not the account's net (#799).
     accounts_can_hedge: bool
 
 

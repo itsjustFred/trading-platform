@@ -36,6 +36,8 @@ def _row(
     slippage: float | None = None,
     deployment: str = DEPLOYMENT,
     commission: float | None = 0.0,
+    position: int | None = None,
+    metadata: dict[str, Any] | None = None,
 ) -> dict[str, Any]:
     stamp = datetime(2026, 1, 1, 10, minute, tzinfo=timezone.utc)
     return {
@@ -56,7 +58,8 @@ def _row(
         "signal_timestamp": stamp,
         "execution_timestamp": stamp,
         "broker_order_id": f"order-{execution_id}",
-        "signal_metadata": {},
+        "broker_position_id": position,
+        "signal_metadata": metadata or {},
     }
 
 
@@ -388,3 +391,140 @@ def test_the_walks_net_by_account_unless_told_otherwise():
 
     assert realized.total_pnl == pytest.approx(10.0)
     assert live_stats.closed_round_trip_commission(rows) == pytest.approx(7.0)
+
+
+EXIT_ONLY = {"exit_only": True}
+
+
+def _fx(execution_id, action, price, minute, position, **kwargs) -> dict[str, Any]:
+    qty = kwargs.pop("qty", 1.0)
+    return _row(
+        execution_id, "EURUSD", action, price, qty, minute,
+        pip_value=1.0, position=position, **kwargs,
+    )
+
+
+def _realized(monkeypatch, rows) -> dict[str, float | None]:
+    trades = _by_execution(_payload(monkeypatch, rows, broker="ctrader"))
+    return {key: trade["realized_pnl"] for key, trade in trades.items()}
+
+
+def test_lots_of_one_deployment_realize_their_own_broker_positions(monkeypatch):
+    """Two longs in one symbol: each close is measured from its own entry."""
+    rows = [
+        _fx("open-1", "buy", 100.0, 0, 11),
+        _fx("open-2", "buy", 110.0, 1, 12),
+        _fx("close-2", "sell", 105.0, 2, 12, metadata=EXIT_ONLY),
+        _fx("close-1", "sell", 120.0, 3, 11, metadata=EXIT_ONLY),
+    ]
+
+    assert _realized(monkeypatch, rows) == {
+        "open-1": None,
+        "open-2": None,
+        "close-2": pytest.approx(-5.0),
+        "close-1": pytest.approx(20.0),
+    }
+    stats = _stats(monkeypatch, rows, broker="ctrader")
+    assert stats["total_pnl"] == pytest.approx(15.0)
+    assert (stats["winning_trades"], stats["losing_trades"]) == (1, 1)
+    # While the first lot is still open, only the second one's loss is realized.
+    assert _stats(monkeypatch, rows[:3], broker="ctrader")["total_pnl"] == pytest.approx(-5.0)
+
+
+def test_an_opposite_lot_of_one_deployment_opens_its_own_position(monkeypatch):
+    rows = [
+        _fx("open-long", "buy", 100.0, 0, 11),
+        _fx("open-short", "sell", 110.0, 1, 12, commission=7.0),
+        _fx("close-long", "sell", 120.0, 2, 11, source="broker_close"),
+        _fx("close-short", "buy", 120.0, 3, 12, source="broker_close"),
+    ]
+
+    assert _realized(monkeypatch, rows) == {
+        "open-long": None,
+        "open-short": None,
+        "close-long": pytest.approx(20.0),
+        "close-short": pytest.approx(-10.0),
+    }
+    # The open short's entry fee belongs to no closed round trip yet.
+    assert _stats(monkeypatch, rows[:3], broker="ctrader")["net_pnl"] == pytest.approx(20.0)
+
+
+def test_deployments_sharing_one_netted_broker_position_share_its_round_trip(monkeypatch):
+    """The broker's position id also tells a netted cTrader account apart."""
+    rows = _two_deployments_on_one_symbol()[:2]
+    for row in rows:
+        row["broker_position_id"] = 11
+
+    assert _realized(monkeypatch, rows) == {"a-open": None, "b-open": pytest.approx(10.0)}
+
+
+def test_an_unpriced_fill_leaves_the_deployments_other_position_known(monkeypatch):
+    rows = [
+        _fx("open-1", "buy", None, 0, 11, observed="absent"),
+        _fx("open-2", "buy", 110.0, 1, 12),
+        _fx("close-2", "sell", 105.0, 2, 12, metadata=EXIT_ONLY),
+        _fx("close-1", "sell", 120.0, 3, 11, metadata=EXIT_ONLY),
+    ]
+
+    trades = _by_execution(_payload(monkeypatch, rows, broker="ctrader"))
+
+    assert trades["close-2"]["realized_pnl"] == pytest.approx(-5.0)
+    assert trades["close-1"]["realized_pnl_missing_reason"] == "price"
+
+
+@pytest.mark.parametrize("target_key", ["exit_target_signal_id", "parent_signal_id"])
+@pytest.mark.parametrize("missing_on", ["open-1", "close-1"])
+def test_a_close_that_names_its_entry_supplies_a_missing_position_id(
+    monkeypatch, target_key, missing_on
+):
+    """Fills stored before the id was recorded, or delivered without a deal."""
+    rows = [
+        _fx("open-1", "buy", 100.0, 0, 11),
+        _fx("open-2", "buy", 110.0, 1, 12),
+        _fx(
+            "close-1", "sell", 120.0, 2, 11,
+            metadata={**EXIT_ONLY, target_key: "signal-open-1"},
+        ),
+    ]
+    next(row for row in rows if row["execution_id"] == missing_on)["broker_position_id"] = None
+
+    assert _realized(monkeypatch, rows)["close-1"] == pytest.approx(20.0)
+
+
+@pytest.mark.parametrize("closing", [{"metadata": EXIT_ONLY}, {"source": "broker_close"}])
+def test_an_untargeted_close_reduces_the_position_opened_before_ids_were_stored(
+    monkeypatch, closing
+):
+    rows = [
+        _fx("open", "buy", 100.0, 0, None, qty=2.0),
+        _fx("close-half", "sell", 110.0, 1, 11, **closing),
+        _fx("close-rest", "sell", 120.0, 2, 11, **closing),
+        _fx("next-open", "sell", 130.0, 3, 12),
+        _fx("next-close", "buy", 125.0, 4, 12, **closing),
+    ]
+
+    assert _realized(monkeypatch, rows) == {
+        "open": None,
+        "close-half": pytest.approx(10.0),
+        "close-rest": pytest.approx(20.0),
+        "next-open": None,
+        "next-close": pytest.approx(5.0),
+    }
+
+
+def test_both_ledger_loaders_carry_the_broker_position_id():
+    from live_runner.ledger.store import _serialize_live_signal_execution_rows
+    from shared.db.live_models import LiveExecutionModel, LiveSignalModel
+
+    stamp = datetime(2026, 1, 1, 10, 0, tzinfo=timezone.utc)
+    signal = LiveSignalModel(
+        id="s", deployment_id="d", symbol="EURUSD", action="buy", timestamp=stamp
+    )
+    execution = LiveExecutionModel(
+        id="e", signal_id="s", broker_order_id="o", actual_price=1.1, filled_qty=1.0,
+        timestamp=stamp, broker_position_id=11,
+    )
+
+    [row] = _serialize_live_signal_execution_rows([(signal, execution)])
+
+    assert row["broker_position_id"] == 11
