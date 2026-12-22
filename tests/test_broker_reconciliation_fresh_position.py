@@ -171,6 +171,8 @@ def test_fresh_position_still_unbooked_pages_once_after_about_a_minute(
     delay = harness.run_recheck()
 
     assert 55.0 <= delay <= 62.0
+    # 59 s of the grace are left; the follow-up lands after them, not on the edge.
+    assert delay > FRESH_POSITION_GRACE_SECONDS - 1.0
     (page,) = _pages(caplog)
     assert page.levelno == logging.ERROR
     assert _paged_positions(page) == [("position_without_ledger_lot", 101)]
