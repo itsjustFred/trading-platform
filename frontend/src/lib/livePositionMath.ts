@@ -82,7 +82,7 @@ export function signalPriceIsUsable(price: unknown): boolean {
 }
 
 /** Why the server could not compute a closing fill's realized PnL (#799). */
-export type PnlUnknownReason = "price" | "pip_value";
+export type PnlUnknownReason = "price" | "pip_value" | "position";
 
 /** The server-computed realized PnL a fill closed, or the reason it is unknown. */
 export function fillRealizedPnl(fill: {
@@ -100,7 +100,12 @@ export function fillRealizedPnl(fill: {
 
 /** Human label for the reason a closing fill's realized PnL is unknown. */
 export function pnlUnknownReasonLabel(reason: PnlUnknownReason): string {
-  return reason === "price" ? "fill price" : "pip value";
+  const labels: Record<PnlUnknownReason, string> = {
+    price: "fill price",
+    pip_value: "pip value",
+    position: "position of the fill",
+  };
+  return labels[reason];
 }
 
 /**
@@ -124,9 +129,9 @@ export function fillSlippagePnl(
 }
 
 export interface RealizedTradeStats extends RealizedStats {
-  /** False when any fill has real quantity at an unknown price. */
+  /** False when any fill has an unknown price or moved an unknown position. */
   complete: boolean;
-  unpricedFills: number;
+  unknownFills: number;
   /**
    * #784: false when a closing fill on a pip-value-required account has no
    * usable stored pip_value - `totalPnl` is then unknown (NaN), while the
@@ -140,7 +145,8 @@ export interface RealizedTradeStats extends RealizedStats {
  * Reduces the server-computed per-fill realized PnL (#799) into the stats
  * card shape. A fill that closed nothing has neither PnL, outcome nor reason,
  * except after an unpriced fill: the position is unknown then, so every later
- * fill of that symbol carries the "price" reason.
+ * fill of that position carries the "price" reason. "position" marks fills the
+ * ledger cannot match to the position they moved.
  */
 export function summarizeFillRealizedPnl(
   fills: readonly {
@@ -154,15 +160,15 @@ export function summarizeFillRealizedPnl(
     winningTrades: 0,
     losingTrades: 0,
     complete: true,
-    unpricedFills: 0,
+    unknownFills: 0,
     pipComplete: true,
     pipValueMissingFills: 0,
   };
 
   for (const fill of fills) {
     const { pnl, unknownReason } = fillRealizedPnl(fill);
-    if (unknownReason === "price") {
-      stats.unpricedFills += 1;
+    if (unknownReason === "price" || unknownReason === "position") {
+      stats.unknownFills += 1;
       stats.complete = false;
       continue;
     }

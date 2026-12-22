@@ -105,7 +105,7 @@ export function normalizeLiveDetailStats(
 }
 
 export function incompleteReasonFor(realized: RealizedTradeStats): string | null {
-  if (!realized.complete) return `${realized.unpricedFills} fill(s) are affected by an unknown price`;
+  if (!realized.complete) return `${realized.unknownFills} fill(s) are affected by an unknown price or position`;
   if (realized.pipComplete) return null;
   return `${realized.pipValueMissingFills} closing fill(s) have no stored pip value`;
 }

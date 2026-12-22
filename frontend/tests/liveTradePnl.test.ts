@@ -63,6 +63,7 @@ test("a missing reason makes the realized PnL unknown, never a guessed number", 
 test("pnlUnknownReasonLabel names the missing leg", () => {
   assert.equal(pnlUnknownReasonLabel("price"), "fill price");
   assert.equal(pnlUnknownReasonLabel("pip_value"), "pip value");
+  assert.equal(pnlUnknownReasonLabel("position"), "position of the fill");
 });
 
 test("slippage is money in our favour: positive better than the signal price", () => {
@@ -129,8 +130,20 @@ test("a missing price makes the fallback win/loss counts unknown", () => {
   ]);
 
   assert.equal(summary.complete, false);
-  assert.equal(summary.unpricedFills, 1);
+  assert.equal(summary.unknownFills, 1);
   assert.ok(Number.isNaN(summary.totalPnl));
   assert.ok(Number.isNaN(summary.winningTrades));
   assert.ok(Number.isNaN(summary.losingTrades));
+});
+
+test("a fill of an unknown position makes total and counts unknown", () => {
+  const summary = summarizeFillRealizedPnl([
+    { realized_pnl: 10, realized_pnl_missing_reason: null, realized_outcome: "win" },
+    { realized_pnl: null, realized_pnl_missing_reason: "position", realized_outcome: null },
+  ]);
+
+  assert.equal(summary.complete, false);
+  assert.equal(summary.unknownFills, 1);
+  assert.ok(Number.isNaN(summary.totalPnl));
+  assert.ok(Number.isNaN(summary.winningTrades));
 });

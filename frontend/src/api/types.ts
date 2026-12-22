@@ -923,8 +923,9 @@ export interface LiveTradeSlippage {
    * measured breakeven close.
    */
   realized_pnl?: number | null;
-  /** Why `realized_pnl` is unknown: missing fill price or missing pip value. */
-  realized_pnl_missing_reason?: "price" | "pip_value" | null;
+  /** Why `realized_pnl` is unknown: missing fill price, missing pip value,
+   *  or a fill the ledger cannot match to the position it moved. */
+  realized_pnl_missing_reason?: "price" | "pip_value" | "position" | null;
   /** Sign of the closed round trip; kept when only the money scale is unknown. */
   realized_outcome?: "win" | "loss" | "breakeven" | null;
   position_size?: number | null;

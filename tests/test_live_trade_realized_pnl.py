@@ -528,3 +528,119 @@ def test_both_ledger_loaders_carry_the_broker_position_id():
     [row] = _serialize_live_signal_execution_rows([(signal, execution)])
 
     assert row["broker_position_id"] == 11
+
+
+def test_named_closes_keep_lots_apart_without_any_position_id(monkeypatch):
+    def close(name: str) -> dict[str, Any]:
+        return {"metadata": {**EXIT_ONLY, "exit_target_signal_id": f"signal-{name}"}}
+
+    rows = [
+        _fx("open-1", "buy", 100.0, 0, None),
+        _fx("open-2", "buy", 110.0, 1, None),
+        _fx("close-2", "sell", 105.0, 2, None, **close("open-2")),
+        _fx("close-1", "sell", 120.0, 3, None, **close("open-1")),
+    ]
+
+    realized = _realized(monkeypatch, rows)
+
+    assert realized["close-2"] == pytest.approx(-5.0)
+    assert realized["close-1"] == pytest.approx(20.0)
+
+
+def test_a_close_without_id_or_target_hits_the_only_open_position(monkeypatch):
+    """A fill delivered without a deal has no position id."""
+    rows = [
+        _fx("open-1", "buy", 100.0, 0, 11),
+        _fx("close-1", "sell", 120.0, 1, None, metadata=EXIT_ONLY),
+        _fx("open-2", "sell", 130.0, 2, 12),
+        _fx("close-2", "buy", 125.0, 3, None, metadata=EXIT_ONLY),
+    ]
+
+    assert _realized(monkeypatch, rows) == {
+        "open-1": None,
+        "close-1": pytest.approx(20.0),
+        "open-2": None,
+        "close-2": pytest.approx(5.0),
+    }
+
+
+def _unmatched_cases() -> dict[str, tuple[list[dict[str, Any]], str]]:
+    """Rows, and the fill from which the round trip cannot be told."""
+    named = {**EXIT_ONLY, "parent_signal_id": "signal-old"}
+    return {
+        "closes more than the known position": (
+            [
+                _fx("old", "buy", 100.0, 0, None),
+                _fx("add", "buy", 110.0, 1, 11),
+                _fx("close", "sell", 120.0, 2, 11, qty=2.0, metadata=EXIT_ONLY),
+            ],
+            "close",
+        ),
+        "closes more than the entry it names": (
+            [
+                _fx("old", "buy", 100.0, 0, None),
+                _fx("add", "buy", 110.0, 1, None),
+                _fx("close", "sell", 120.0, 2, 11, qty=2.0, metadata=named),
+            ],
+            "close",
+        ),
+        "another deployment closes a netted position": (
+            [
+                _fx("old", "buy", 100.0, 0, None, deployment="a"),
+                _fx("close", "sell", 120.0, 1, 11, deployment="b", metadata=EXIT_ONLY),
+            ],
+            "close",
+        ),
+        "an opposite entry nets or opens": (
+            [
+                _fx("old", "buy", 100.0, 0, None),
+                _fx("close", "sell", 120.0, 1, 11),
+            ],
+            "close",
+        ),
+        "an opposite entry without an id nets or opens": (
+            [
+                _fx("old", "buy", 100.0, 0, 11),
+                _fx("close", "sell", 120.0, 1, None),
+            ],
+            "close",
+        ),
+        "two positions could be meant": (
+            [
+                _fx("open-1", "buy", 100.0, 0, 11),
+                _fx("open-2", "buy", 110.0, 1, 12),
+                _fx("close", "sell", 120.0, 2, None, metadata=EXIT_ONLY),
+            ],
+            "close",
+        ),
+        "nothing was open": (
+            [_fx("close", "sell", 120.0, 0, 11, source="broker_close")],
+            "close",
+        ),
+    }
+
+
+@pytest.mark.parametrize("case", _unmatched_cases())
+def test_a_close_that_cannot_be_matched_is_unknown_and_never_an_opening(monkeypatch, case):
+    rows, unmatched = _unmatched_cases()[case]
+
+    trades = _by_execution(_payload(monkeypatch, rows, broker="ctrader"))
+    stats = _stats(monkeypatch, rows, broker="ctrader")
+
+    assert trades[unmatched]["realized_pnl"] is None
+    assert trades[unmatched]["realized_pnl_missing_reason"] == "position"
+    assert trades[unmatched]["realized_outcome"] is None
+    for key in ("total_pnl", "net_pnl", "winning_trades", "losing_trades", "win_rate"):
+        assert stats[key] is None
+        assert "cannot be matched" in stats["missing_reasons"][key]
+    assert stats["pnl_complete"] is False
+
+
+def test_an_unmatched_close_leaves_new_positions_known(monkeypatch):
+    rows = [
+        *_unmatched_cases()["closes more than the known position"][0],
+        _fx("open-new", "buy", 100.0, 10, 21),
+        _fx("close-new", "sell", 103.0, 11, 21, metadata=EXIT_ONLY),
+    ]
+
+    assert _realized(monkeypatch, rows)["close-new"] == pytest.approx(3.0)

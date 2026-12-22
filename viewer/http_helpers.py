@@ -5505,8 +5505,8 @@ async def _live_trades_payload(account_id: str) -> dict[str, Any]:
                 "pip_value": _optional_float(row.get("pip_value")),
                 # #799: realized PnL of the closed part of this fill in account
                 # currency; null for opening/adds and when unknown (the reason
-                # names the cause). The sum matches the stats endpoint's
-                # total_pnl for the same rows.
+                # names the cause). Where the stats endpoint reports a
+                # total_pnl, it is their sum rounded to two decimals.
                 "realized_pnl": fill_realized.realized_pnl,
                 "realized_pnl_missing_reason": fill_realized.missing_reason,
                 "realized_outcome": fill_realized.outcome,
