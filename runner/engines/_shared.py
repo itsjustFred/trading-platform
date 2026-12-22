@@ -487,27 +487,35 @@ def _volume_grid_from_meta(trade: Trade) -> tuple[str, float, float] | None:
     return str(mode), min_volume, volume_step
 
 
-def _lot_step_from_meta(trade: Trade) -> float | None:
-    """The strategy ``lot_step`` stamped on ``trade.meta`` (#746), validated.
-
-    ``None`` when the trade carries no stamp. A malformed stamp raises for
-    the same reason ``_volume_grid_from_meta`` does.
-    """
-    stamp = (trade.meta or {}).get("lot_step")
-    if stamp is None:
-        return None
+def _positive_meta_number(trade: Trade, key: str) -> float:
+    stamp = (trade.meta or {}).get(key)
     try:
-        lot_step = float(stamp)
+        value = float(stamp)  # type: ignore[arg-type]
     except (TypeError, ValueError) as exc:
         raise ValueError(
-            f"trade {trade.id}: meta['lot_step'] must be a number, got {stamp!r}"
+            f"trade {trade.id}: meta[{key!r}] must be a number, got {stamp!r}"
         ) from exc
-    if not math.isfinite(lot_step) or lot_step <= 0:
+    if not math.isfinite(value) or value <= 0:
         raise ValueError(
-            f"trade {trade.id}: meta['lot_step'] must be finite and positive, "
+            f"trade {trade.id}: meta[{key!r}] must be finite and positive, "
             f"got {stamp!r}"
         )
-    return lot_step
+    return value
+
+
+def _lot_step_from_meta(trade: Trade) -> tuple[float, float] | None:
+    """``(lot_step, unfloored_quantity)`` stamped on ``trade.meta`` (#746).
+
+    ``None`` when the trade carries no step. A malformed stamp, or a step
+    without the size from before the floor, raises for the same reason
+    ``_volume_grid_from_meta`` does.
+    """
+    if (trade.meta or {}).get("lot_step") is None:
+        return None
+    return (
+        _positive_meta_number(trade, "lot_step"),
+        _positive_meta_number(trade, "unfloored_quantity"),
+    )
 
 
 #: Exit reasons an engine books AFTER its end-of-bar breaker observation:
@@ -551,8 +559,9 @@ def replay_shared_equity(
     ``summary["broker_volume_dropped"]`` — a key published only when at
     least one trade carried the stamp, so rule-free replays keep the
     pre-rule key set.
-    Proportional trades carrying ``meta["lot_step"]`` (#746) are re-floored
-    onto that step the same way; one that lands below a single step is
+    Proportional trades carrying ``meta["lot_step"]`` (#746) are re-scaled
+    from ``meta["unfloored_quantity"]``, the size before the fill-time floor,
+    and floored onto that step once; one that lands below a single step is
     dropped and counted on ``summary["lot_step_dropped"]``, published only
     when at least one trade carried the stamp.
     Single-symbol runs must NOT call this (identity modulo rounding — the
@@ -669,7 +678,7 @@ def replay_shared_equity(
             if proportional and basis > 0 and orig_qty > 0
             else None
         )
-        lot_step = (
+        lot_grid = (
             _lot_step_from_meta(trade)
             if proportional and basis > 0 and orig_qty > 0
             else None
@@ -692,7 +701,9 @@ def replay_shared_equity(
                     else:
                         broker_volume_dropped += 1
                         continue
-            elif lot_step is not None:
+            elif lot_grid is not None:
+                lot_step, unfloored_qty = lot_grid
+                new_qty = unfloored_qty / basis * shared
                 if not math.isfinite(new_qty) or new_qty <= 0:
                     new_qty = 0.0
                 else:
@@ -725,7 +736,7 @@ def replay_shared_equity(
         # off the grid the replay just enforced.
         trade.quantity = (
             new_qty
-            if volume_grid is not None or lot_step is not None
+            if volume_grid is not None or lot_grid is not None
             else round(new_qty, 4)
         )
         trade.pnl = round(new_pnl, 2)

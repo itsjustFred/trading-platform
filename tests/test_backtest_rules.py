@@ -2190,7 +2190,9 @@ def test_lot_step_binds_a_percent_risk_order_at_the_fill_not_the_estimate():
     assert result.trades[0].meta["lot_step"] == 1000.0
 
 
-def _replay_lot_step_pair(first_pnl: float, *, stamp: object = 1000.0):
+def _replay_lot_step_pair(
+    first_pnl: float, *, stamp: object = 1000.0, unfloored: object = 2000.0
+):
     from runner.engines._shared import replay_shared_equity
 
     first = _replay_trade(
@@ -2201,8 +2203,9 @@ def _replay_lot_step_pair(first_pnl: float, *, stamp: object = 1000.0):
         2, "BBB", 2000.0, "2024-01-03T00:00:00+00:00",
         "2024-01-04T00:00:00+00:00", exit_price=100.25,
     )
-    for trade in (first, second):
+    for trade, size in ((first, 1000.0), (second, unfloored)):
         trade.meta["lot_step"] = stamp
+        trade.meta["unfloored_quantity"] = size
     return replay_shared_equity([first, second], 100_000.0)
 
 
@@ -2224,6 +2227,80 @@ def test_replay_drops_a_trade_rescaled_below_one_lot_step(first_pnl):
 def test_replay_refuses_a_malformed_lot_step_stamp(stamp):
     with pytest.raises(ValueError, match="lot_step"):
         _replay_lot_step_pair(0.0, stamp=stamp)
+
+
+def test_replay_floors_the_size_from_before_the_fill_time_floor():
+    # 2,900 units were floored to 2,000 at the fill. With 90 % of the equity
+    # they are 2,610, which still pays for two steps.
+    trades, _, summary = _replay_lot_step_pair(-10_000.0, unfloored=2900.0)
+    assert [t.quantity for t in trades] == [1000.0, 2000.0]
+    assert summary["lot_step_dropped"] == 0
+
+
+@pytest.mark.parametrize("unfloored", [None, "junk", 0.0, float("nan")])
+def test_replay_refuses_a_lot_step_stamp_without_the_unfloored_size(unfloored):
+    with pytest.raises(ValueError, match="unfloored_quantity"):
+        _replay_lot_step_pair(0.0, unfloored=unfloored)
+
+
+_LOSS_THEN_ENTRY_STRATEGY = """
+import pandas as pd
+
+def generate_signals(df, params):
+    first = df["close"].iloc[2] != 100.0
+    entries = pd.Series(False, index=df.index)
+    exits = pd.Series(False, index=df.index)
+    entries.iloc[1 if first else 10] = True
+    exits.iloc[4 if first else 20] = True
+    indicators = {"direction": pd.Series("LONG", index=df.index)}
+    return entries, exits, indicators, []
+"""
+
+
+@pytest.mark.parametrize(
+    ("lot_step", "loss", "expected"),
+    [(300.0, 30.0, 300.0), (200.0, 40.0, 400.0), (100.0, 50.0, 400.0)],
+)
+def test_a_small_shared_loss_does_not_cost_a_whole_lot_step(
+    tmp_path, lot_step, loss, expected
+):
+    """From the order to the replay: BBB is sized 500 units before the floor.
+
+    After AAA's loss it is 499.75 to 499.85, which still pays for ``expected``.
+    """
+    from runner.engines.contract import LOT_STEP_DROPPED_KEY
+    from runner.engines.native_adapter import NativeAdapter
+    from shared import ohlcv_store
+    from tests.builders import make_backtest_config
+
+    first_qty = {300.0: 300.0, 200.0: 400.0, 100.0: 500.0}[lot_step]
+    low = 100.0 - loss / first_qty
+    falling = [(100.0, 100.2, low, low if i == 2 else 100.0) for i in range(3)]
+    falling += [(low, low + 0.2, low - 0.2, low)] * 37
+    for symbol, bars in (("AAA", falling), ("BBB", _flat_bars(40))):
+        ohlcv_store.write_frame(
+            tmp_path, "test_source", symbol, "1h", _ohlcv_frame(bars), asset_class="forex"
+        )
+    strategy_path = tmp_path / "loss_then_entry.py"
+    strategy_path.write_text(_LOSS_THEN_ENTRY_STRATEGY)
+    config = make_backtest_config(
+        strategy_name="loss_then_entry",
+        symbols=["AAA", "BBB"],
+        timeframe="1h",
+        start_date="2024-01-01",
+        end_date="2024-01-10",
+        initial_capital=100_000.0,
+        risk_per_trade_pct=0.01,
+        parameters={"fees": "zero", "slippage": "none", "lot_step": lot_step},
+        data_dir=str(tmp_path),
+    )
+
+    result = NativeAdapter().run(config, str(strategy_path))
+
+    by_symbol = {t.symbol: t for t in result.trades}
+    assert by_symbol["AAA"].pnl == pytest.approx(-loss, abs=0.01)
+    assert by_symbol["BBB"].quantity == expected
+    assert result.stats[LOT_STEP_DROPPED_KEY] == 0
 
 
 @pytest.mark.parametrize("symbols", [("AAA",), ("AAA", "BBB")])

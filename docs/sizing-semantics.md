@@ -89,8 +89,10 @@ documented here.
   estimated when an order is created is not floored on the percent-risk
   path: the fill sets the final size, and a floored estimate could drop an
   order whose fill-time size is at least one step. On multi-symbol runs the
-  shared-equity replay floors the re-scaled quantity onto the step stamped on
-  `trade.meta["lot_step"]` as well; a trade left with less than one step is
+  shared-equity replay re-scales the size from before that floor
+  (`trade.meta["unfloored_quantity"]`) and floors the result onto
+  `trade.meta["lot_step"]` once. Flooring the filled size a second time would
+  cost a whole step for any small loss of shared equity. A trade left with less than one step is
   dropped and counted on `stats["lot_step_dropped"]` and
   `meta.data["shared_equity"]["lot_step_dropped"]`.
   Since #347 the leverage check is MT5-style: the order's margin

@@ -750,7 +750,9 @@ Implementation:
   `lot_step` absent, null or zero the native engine has no grid, so
   `max_lot` applies raw and an off-grid maximum stays off-grid. Because the
   leverage/exposure cap is a raw equity/price ratio, a size that the cap
-  reduces is re-floored to `lot_step` afterwards (Issue #151). Every grid
+  reduces is re-floored to `lot_step` afterwards (Issue #151). Percent-risk
+  sizes are floored to `lot_step` the same way at the fill (#746); see
+  `docs/sizing-semantics.md`. Every grid
   floor — `max_lot`, the uncapped size and the capped re-floor — is
   `shared.lot_grid.floor_qty_to_step` (#278), the same decimal floor the
   live exit/entry paths use, so a backtest size and the live order built
