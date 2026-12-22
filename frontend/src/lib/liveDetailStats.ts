@@ -1,6 +1,6 @@
 /**
  * Live account stats normalization: converts the `live_account_stats`
- * payload (or a client-side fallback walk over balances + trades) into the
+ * payload (or a client-side fallback over balances + trades) into the
  * `LiveDetailStats` card shape. Unknown stays unknown — every field is a
  * `MetricValue` so a stat the server cannot measure renders "—" with a
  * reason instead of a fabricated zero (G22).
@@ -16,7 +16,7 @@ import type {
   LiveTradeSlippage,
 } from "../api/types.ts";
 import {
-  calculateRealizedTradeStats,
+  summarizeFillRealizedPnl,
   type RealizedTradeStats,
 } from "./livePositionMath.ts";
 import {
@@ -46,9 +46,8 @@ export function normalizeLiveDetailStats(
   stats: LiveAccountStats,
   balances: LiveBalanceRecord[],
   trades: LiveTradeSlippage[],
-  pipValueRequired: boolean,
 ): LiveDetailStats {
-  const fallback = buildFallbackLiveDetailStats(balances, trades, pipValueRequired);
+  const fallback = buildFallbackLiveDetailStats(balances, trades);
   // #784: an unknown pip value nulls the money figures but not the win/loss
   // counts - only `pnl_complete === false` (an unpriced fill) makes them
   // incomplete, because a positive pip scale cannot flip a round trip's sign.
@@ -114,15 +113,15 @@ export function incompleteReasonFor(realized: RealizedTradeStats): string | null
 export function buildFallbackLiveDetailStats(
   balances: LiveBalanceRecord[],
   trades: LiveTradeSlippage[],
-  pipValueRequired: boolean,
 ): LiveDetailStats {
-  const realized = calculateRealizedTradeStats(trades, { pipValueRequired });
-  const totalTrades = trades.length;
+  // #799: the fallback reads the server-computed per-fill realized PnL and
+  // counts closed round trips, not fills.
+  const realized = summarizeFillRealizedPnl(trades);
+  const decided = realized.winningTrades + realized.losingTrades;
   const winRate =
-    totalTrades > 0 && Number.isFinite(realized.winningTrades)
-      ? (realized.winningTrades / totalTrades) * 100
+    realized.complete && Number.isFinite(decided) && decided > 0
+      ? (realized.winningTrades / decided) * 100
       : null;
-  // NaN winningTrades (an unpriced fill) propagates into winRate: unknown, not 0.
   const latest = balances.at(-1);
   const currentBalance = latest ? finiteOrNull(latest.balance) : null;
   const currentEquity = latest ? finiteOrNull(latest.equity) : null;
@@ -131,13 +130,20 @@ export function buildFallbackLiveDetailStats(
     realized.complete && realized.pipComplete
       ? metricValue(value)
       : missingMetric(incompleteReason);
-  const countMetric = (value: number | null): MetricValue =>
-    realized.complete ? metricValue(value, incompleteReason) : missingMetric(incompleteReason);
+  const countMetric = (value: number): MetricValue =>
+    realized.complete
+      ? metricValue(value)
+      : missingMetric(incompleteReason);
   return {
-    totalTrades: metricValue(totalTrades),
+    totalTrades: countMetric(realized.closedTrades),
     winningTrades: countMetric(realized.winningTrades),
     losingTrades: countMetric(realized.losingTrades),
-    winRate: countMetric(winRate),
+    winRate:
+      winRate !== null
+        ? metricValue(winRate)
+        : missingMetric(
+            realized.complete ? "no closed round trips" : incompleteReason,
+          ),
     totalPnl: realizedMetric(realized.totalPnl),
     // The fallback walk has no commission data at all, so net PnL is unknown
     // rather than equal to gross.

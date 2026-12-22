@@ -1,8 +1,11 @@
 import type { LivePosition, LiveTradeSlippage } from "../api/types.ts";
 import {
   fillPriceIsUsable,
-  pipValueScale,
+  fillRealizedPnl,
+  fillSlippagePnl,
+  pnlUnknownReasonLabel,
   signalPriceIsUsable,
+  type PnlUnknownReason,
 } from "./livePositionMath.ts";
 import { stringifyUnknownValue } from "./unknownValue.ts";
 
@@ -16,8 +19,14 @@ export type ViewerTrade = {
   entry: number | null;
   exit: number | null;
   pnl: number | null;
-  /** Which leg made pnl unknown, so the tooltip can name the real cause. */
-  pnlUnknownLeg: "entry" | "exit" | "size" | "pip_value" | null;
+  /** Why the server could not compute the realized PnL, if it could not. */
+  pnlUnknownReason: PnlUnknownReason | null;
+  /** Human label for `pnlUnknownReason`, for the tooltip. */
+  pnlMissingReason: string | null;
+  /** Slippage vs signal price in account currency; positive is in our favour. */
+  slippage: number | null;
+  /** A close the broker made (#144) already has a signal marker on the chart. */
+  isBrokerClose: boolean;
   exitReason: string;
   time: string;
   /** Unix seconds of the exit fill; falls back to the signal time when no execution exists. */
@@ -38,54 +47,35 @@ export function toTradeHistoryRows(
   pipValueRequired: boolean,
 ): ViewerTrade[] {
   return rows.map((row) => {
-    const entry = asFinite(row.theoretical_price, 0);
-    const exit = Number.isFinite(row.actual_price)
-      ? asFinite(row.actual_price, 0)
-      : null;
-    const side = String(row.action || "").toLowerCase() === "sell" ? "SELL" : "BUY";
-    const sideFactor = side === "BUY" ? 1 : -1;
-    // #784: filled_qty is in the broker's own units; the stored pip_value
-    // carries contract size and quote->account conversion into account
-    // currency. Missing on a pip-value-required account means unknown, not 1.0.
-    const pipScale = pipValueScale(row, pipValueRequired !== false);
-    const computedPnl =
-      exit == null
-        ? null
-        : (exit - entry) * asFinite(row.filled_qty, 0) * sideFactor * (pipScale ?? 1);
-    // A fill whose stored price is unusable (0.0, sent_bad, absent, ...) has
-    // no measurable P&L: the header must not sum a fabricated number, the
-    // same rule LiveDetail applies through resolveTradePnl (G22). The entry
-    // leg gets the same gate: broker-side closes store theoretical_price
-    // 0.0, which would price the fill from a notional-scale entry.
     const entryUsable = signalPriceIsUsable(row.theoretical_price);
     const exitUsable = fillPriceIsUsable(row);
-    // An unstated fill size is unknown too: (exit - entry) * 0 would read as
-    // a measured flat trade, not "we do not know the size" (G22).
     const sizeUsable =
       row.filled_qty !== null && Number.isFinite(row.filled_qty);
-    let pnlUnknownLeg: ViewerTrade["pnlUnknownLeg"] = null;
-    if (!entryUsable) {
-      pnlUnknownLeg = "entry";
-    } else if (!exitUsable) {
-      pnlUnknownLeg = "exit";
-    } else if (!sizeUsable) {
-      pnlUnknownLeg = "size";
-    } else if (pipScale === null) {
-      pnlUnknownLeg = "pip_value";
-    }
-    const pnl = pnlUnknownLeg === null ? computedPnl : null;
+    const side = String(row.action || "").toLowerCase() === "sell" ? "SELL" : "BUY";
+    // #799: the realized PnL of the round trip is computed once on the server
+    // and carried by the closing fill; an opening fill has none, never 0.
+    const realized = fillRealizedPnl(row);
+    const metadata = row.signal_metadata ?? {};
     return {
       id: `${row.execution_id || row.signal_id}`,
       symbol: row.symbol,
       side,
       size: sizeUsable ? asFinite(row.filled_qty, 0) : null,
-      entry: entryUsable ? entry : null,
-      exit,
-      pnl,
-      pnlUnknownLeg,
+      entry: entryUsable ? asFinite(row.theoretical_price, 0) : null,
+      exit: exitUsable ? asFinite(row.actual_price, 0) : null,
+      pnl: realized.pnl,
+      pnlUnknownReason: realized.unknownReason,
+      pnlMissingReason:
+        realized.unknownReason === null
+          ? null
+          : pnlUnknownReasonLabel(realized.unknownReason),
+      slippage: fillSlippagePnl(row, pipValueRequired),
+      isBrokerClose: metadata.broker_side_close === true,
       exitReason:
         row.exit_reason ||
-        stringifyUnknownValue(row.signal_metadata?.exit_reason),
+        stringifyUnknownValue(
+          metadata.exit_reason ?? metadata.broker_close_reason,
+        ),
       time: row.execution_timestamp || row.signal_timestamp,
       exitTimeUnix:
         asFinite(row.execution_time, 0) || asFinite(row.signal_time, 0),
@@ -110,48 +100,42 @@ export function positionPnlPercent(position: LivePosition): number | null {
   return (pnl / notional) * 100;
 }
 
-/**
- * The closed-trade P&L reduction the header performs: one unknown leg makes
- * the whole total unknown rather than a smaller, wrong-looking number
- * (#124, G22).
- */
-export type PnlUnknownLeg = "entry" | "exit" | "size" | "pip_value";
-
-/** Human label for the legs that made a P&L unknown, for tooltip text. */
-export function unknownLegLabel(legs: readonly PnlUnknownLeg[]): string {
-  const phrases: Record<PnlUnknownLeg, string> = {
-    entry: "entry price",
-    exit: "exit price",
-    size: "fill size",
-    pip_value: "pip value",
-  };
-  const named = legs.map((leg) => phrases[leg]);
-  if (named.length <= 1) return named[0] ?? "exit price";
+/** Human label for the reasons that made a realized PnL unknown, for tooltip text. */
+export function unknownReasonLabel(reasons: readonly PnlUnknownReason[]): string {
+  const named = reasons.map((reason) => pnlUnknownReasonLabel(reason));
+  if (named.length <= 1) return named[0] ?? "fill price";
   return `${named.slice(0, -1).join(", ")} or ${named.at(-1)}`;
 }
 
+/**
+ * The closed-trade P&L reduction the header performs: one unknown closing
+ * fill makes the whole total unknown rather than a smaller, wrong-looking
+ * number (#124, G22). Opening fills carry neither PnL nor an unknown reason
+ * and do not affect the total (#799).
+ */
 export function closedTradePnlSummary(
   rows: readonly {
     pnl: number | null;
-    pnlUnknownLeg?: PnlUnknownLeg | null;
+    pnlUnknownReason?: PnlUnknownReason | null;
   }[],
 ): {
   total: number | null;
   unknownCount: number;
-  unknownLegs: PnlUnknownLeg[];
+  unknownReasons: PnlUnknownReason[];
 } {
-  const unknownLegs: PnlUnknownLeg[] = [];
+  const unknownReasons: PnlUnknownReason[] = [];
   let unknownCount = 0;
   for (const row of rows) {
     if (row.pnl !== null) continue;
+    const reason = row.pnlUnknownReason ?? null;
+    if (reason === null) continue;
     unknownCount += 1;
-    const leg = row.pnlUnknownLeg ?? "exit";
-    if (!unknownLegs.includes(leg)) unknownLegs.push(leg);
+    if (!unknownReasons.includes(reason)) unknownReasons.push(reason);
   }
-  if (unknownCount > 0) return { total: null, unknownCount, unknownLegs };
+  if (unknownCount > 0) return { total: null, unknownCount, unknownReasons };
   return {
     total: rows.reduce((sum, row) => sum + asFinite(row.pnl, 0), 0),
     unknownCount,
-    unknownLegs,
+    unknownReasons,
   };
 }

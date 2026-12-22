@@ -916,6 +916,16 @@ export interface LiveTradeSlippage {
   pip_value?: number | null;
   /** null: the fee is not known yet (Alpaca posts crypto fees end of day); not a zero fee. */
   commission: number | null;
+  /**
+   * #799: realized PnL of the round trip this fill closed, computed once on
+   * the server (broker-side closes included). null on an opening fill or when
+   * the figure is unknown (see `realized_pnl_missing_reason`), never 0.
+   */
+  realized_pnl?: number | null;
+  /** Why `realized_pnl` is unknown: missing fill price or missing pip value. */
+  realized_pnl_missing_reason?: "price" | "pip_value" | null;
+  /** Sign of the closed round trip; kept when only the money scale is unknown. */
+  realized_outcome?: "win" | "loss" | "breakeven" | null;
   position_size?: number | null;
   risk_amount?: number | null;
   risk_percent?: number | null;

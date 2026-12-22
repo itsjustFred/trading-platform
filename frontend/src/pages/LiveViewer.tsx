@@ -36,7 +36,7 @@ import {
   closedTradePnlSummary,
   positionPnlPercent,
   toTradeHistoryRows,
-  unknownLegLabel,
+  unknownReasonLabel,
   type ViewerTrade,
 } from "../lib/liveViewerTrades";
 import {
@@ -107,6 +107,10 @@ function signalMarker(signal: LiveSignalLog): TradeMarker | null {
 
 /** Chart marker for one closed-trade exit. */
 function exitMarker(trade: ViewerTrade): TradeMarker | null {
+  // #799: a broker-side close is now a closing row in the trades payload,
+  // but it already has its own broker-close signal marker (#144); drawing
+  // both would mark the same close twice.
+  if (trade.isBrokerClose) return null;
   if (trade.exit === null) return null;
   const t = toChartTime(trade.exitTimeUnix);
   if (t === null) return null;
@@ -346,7 +350,9 @@ export function LiveViewerPage() {
         entryPrice: trade.entry,
         exitPrice: trade.exit,
         pnl: trade.pnl,
+        pnlMissingReason: trade.pnlMissingReason,
         pnlPct: null,
+        slippage: trade.slippage,
         exitReason: trade.exitReason,
         duration: null,
       })),
@@ -384,9 +390,9 @@ export function LiveViewerPage() {
     const unknownPnlCount = closedSummary.unknownCount;
     const missingReasons: string[] = [];
     if (unknownPnlCount > 0) {
-      const legs = closedSummary.unknownLegs;
+      const reasons = closedSummary.unknownReasons;
       missingReasons.push(
-        `${unknownPnlCount} closed trade(s) have an unknown ${unknownLegLabel(legs)}`,
+        `${unknownPnlCount} closed trade(s) have an unknown ${unknownReasonLabel(reasons)}`,
       );
     }
     if (unknownUnrealizedCount > 0) {
@@ -413,10 +419,10 @@ export function LiveViewerPage() {
         : (dailyPnl / Math.max(1, currentBalance - dailyPnl)) * 100;
     // The daily card's reason counts only the trades inside its own window;
     // reusing the all-time count would name trades the figure does not cover.
-    const dailyLegs = dailySummary.unknownLegs;
+    const dailyReasons = dailySummary.unknownReasons;
     const dailyPnlReason =
       dailySummary.unknownCount > 0
-        ? `${dailySummary.unknownCount} closed trade(s) in the last 24h have an unknown ${unknownLegLabel(dailyLegs)}`
+        ? `${dailySummary.unknownCount} closed trade(s) in the last 24h have an unknown ${unknownReasonLabel(dailyReasons)}`
         : pnlMissingReason;
 
     return {
@@ -703,7 +709,7 @@ export function LiveViewerPage() {
           {selectedTrades.length === 0 ? (
             <EmptyState label="No completed trades" />
           ) : (
-            <TradeTable trades={selectedTradeRows} />
+            <TradeTable trades={selectedTradeRows} showSlippageColumn />
           )}
         </div>
       </section>
