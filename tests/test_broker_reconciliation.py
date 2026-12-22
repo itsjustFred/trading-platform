@@ -1141,38 +1141,53 @@ def test_order_state_lookups_share_one_phase_deadline(tmp_path, monkeypatch) -> 
 
 
 def test_a_hung_order_state_lookup_ends_with_the_phase(tmp_path, monkeypatch) -> None:
-    """A lookup gets only what is left of the phase, not its own full timeout."""
+    """A lookup gets only what is left of the phase, not a full phase or its own timeout.
+
+    The first lookup uses 40 s of the 60 s phase. The second one hangs while the
+    simulated clock moves on to 80 s: the shared phase is over by then, a phase of
+    its own would last until 100 s, and the test gives up at 90 s.
+    """
     import live_runner.broker_reconciliation as recon
 
-    monkeypatch.setattr(recon, "ORDER_STATE_LOOKUP_PHASE_TIMEOUT_SECONDS", 0.07)
+    monkeypatch.setattr(recon, "ORDER_STATE_LOOKUP_PHASE_TIMEOUT_SECONDS", 60.0)
     monkeypatch.setattr(recon, "BROKER_READ_TIMEOUT_SECONDS", 3600.0)
 
     calls: list[str] = []
+    skipped_seconds = 0.0
 
     class HungLookupAdapter(FakeAdapter):
         async def get_order_state(self, order_id: str, *, client_order_id: str = ""):
+            nonlocal skipped_seconds
             calls.append(order_id)
+            skipped_seconds += 40.0
+            if order_id == "ord-0":
+                return "terminal"
             await asyncio.Event().wait()
 
     manager = BrokerReconciliationManager(report_path=tmp_path / "report.json")
 
     async def run_phase() -> list[Any]:
+        loop = asyncio.get_running_loop()
+        real_time = loop.time
+        monkeypatch.setattr(loop, "time", lambda: real_time() + skipped_seconds)
         return await asyncio.wait_for(
             manager._resolve_terminal_missing_orders(
                 ACCOUNT_ID,
                 HungLookupAdapter(),
-                _missing_order_findings(recon, 2),
+                _missing_order_findings(recon, 3),
                 {},
                 set(),
             ),
-            timeout=30.0,
+            timeout=90.0,
         )
 
     kept = asyncio.run(run_phase())
 
-    assert calls == ["ord-0"]
-    assert [finding.detail["broker_order_id"] for finding in kept] == ["ord-0", "ord-1"]
-    assert kept[0].detail["broker_order_state"] == "unknown"
+    assert calls == ["ord-0", "ord-1"]
+    assert [finding.detail for finding in kept] == [
+        {"broker_order_id": "ord-1", "broker_order_state": "unknown"},
+        {"broker_order_id": "ord-2"},
+    ]
 
 
 def test_halt_is_written_and_audited_only_on_transition(
