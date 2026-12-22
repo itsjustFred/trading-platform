@@ -644,3 +644,33 @@ def test_an_unmatched_close_leaves_new_positions_known(monkeypatch):
     ]
 
     assert _realized(monkeypatch, rows)["close-new"] == pytest.approx(3.0)
+
+
+def test_the_walk_itself_reports_no_total_for_an_unmatched_close():
+    rows, _unmatched = _unmatched_cases()["nothing was open"]
+
+    realized = live_stats.calculate_realized_live_pnl(
+        rows, pip_value_required=True, per_deployment=True
+    )
+
+    assert realized.total_pnl is None
+    assert realized.unmatched_count == 1
+
+
+def test_a_close_naming_an_entry_with_two_positions_is_not_guessed(monkeypatch):
+    """The entry filled into two positions, so its name does not tell which one closed."""
+    rows = [
+        _fx("part-1", "buy", 100.0, 0, 11),
+        _fx("part-2", "buy", 110.0, 1, 12),
+        _fx(
+            "close", "sell", 120.0, 2, None,
+            metadata={**EXIT_ONLY, "exit_target_signal_id": "entry"},
+        ),
+    ]
+    for row in rows[:2]:
+        row["signal_id"] = "entry"
+
+    trades = _by_execution(_payload(monkeypatch, rows, broker="ctrader"))
+
+    assert trades["close"]["realized_pnl"] is None
+    assert trades["close"]["realized_pnl_missing_reason"] == "position"
