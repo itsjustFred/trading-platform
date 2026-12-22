@@ -145,8 +145,9 @@ documented here.
   risk budget — pre-existing behaviour shared with the pct path. For the
   shared-equity replay, an unclamped fixed-risk
   quantity stays absolute-$ while a clamp-bound one is marked
-  equity-proportional and re-scaled; a re-scaled ruled quantity is
-  re-floored onto the grid stamped on `trade.meta["broker_volume"]` (a
+  equity-proportional and re-scaled; a ruled quantity is re-scaled from the
+  size before the fill-time floor (`trade.meta["unfloored_quantity"]`) and
+  floored once onto the grid stamped on `trade.meta["broker_volume"]` (a
   `refuse`-mode trade landing below the minimum is dropped, counted on
   `meta.data["shared_equity"]["broker_volume_dropped"]`; exit legs
   scale by the same ratio but keep the legacy 4-decimal round — they
