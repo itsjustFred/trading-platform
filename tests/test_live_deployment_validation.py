@@ -722,19 +722,74 @@ def test_resolve_signal_source_columns() -> None:
     )
 
 
+def _assert_resume_is_refused(
+    monkeypatch, database, settings: dict[str, Any], reason: str
+) -> None:
+    """Resume a stored paused deployment: 400 naming ``reason``, the broker is
+    never asked, the row stays PAUSED and the refusal is audited."""
+    from fastapi.testclient import TestClient
+
+    import viewer.main as viewer_main_module
+    from live_runner.control_state import list_live_control_audit
+    from live_runner.deployments_store import get_live_deployment
+
+    _seed_accounts(database)
+    deployment = _stored_deployment(
+        _deployment_spec(strategy_name="example_sma", status="PAUSED", settings=settings)
+    )
+    _insert_stored(database, deployment)
+    deployment_id = str(deployment.id)
+    broker_calls: list[str] = []
+
+    async def _verified(account_id: str) -> bool:
+        broker_calls.append(account_id)
+        return True
+
+    monkeypatch.setattr(
+        viewer.routers.live, "_reverify_account_against_broker", _verified
+    )
+    response = TestClient(viewer_main_module.app).put(
+        f"/api/live/deployments/{deployment_id}/status",
+        json={
+            "status": "ACTIVE",
+            "confirmation": {"confirmed_deployment_id": deployment_id},
+        },
+    )
+
+    assert response.status_code == 400, response.text
+    assert reason in response.json()["detail"]
+    assert broker_calls == []
+    stored = get_live_deployment(deployment_id)
+    assert stored is not None
+    assert stored.status == "PAUSED"
+    [entry] = [
+        item
+        for item in list_live_control_audit()
+        if item.get("target_id") == deployment_id and not item.get("succeeded")
+    ]
+    assert reason in entry["detail"]["reason"]
+
+
+def test_resuming_an_invalid_stored_deployment_is_refused(
+    monkeypatch, isolated_db_sandbox
+) -> None:
+    """Arming a stored row runs the same validator as create/re-point: a row
+    holding settings create refuses cannot be armed through resume either."""
+    _assert_resume_is_refused(
+        monkeypatch,
+        isolated_db_sandbox[0],
+        {"internal_runner_enabled": True, "max_entry_deviation_sl_fraction": 25},
+        "max_entry_deviation_sl_fraction",
+    )
+
+
 def test_resuming_reads_the_breaker_limits_of_the_accounts_env(
     monkeypatch, isolated_db_sandbox
 ) -> None:
     """Resume must hand the accounts env to the validator like every other
     entry point: a malformed breaker limit there refuses the resume."""
-    from fastapi.testclient import TestClient
-
     import live_runner.loss_breaker as loss_breaker_module
-    import viewer.main as viewer_main_module
-    from live_runner.deployments_store import get_live_deployment
 
-    database, _engine, _data_dir = isolated_db_sandbox
-    _seed_accounts(database)
     # Without the env argument the validator reads the accounts env itself; pin
     # that read to empty so a dropped argument cannot pass this test.
     monkeypatch.setattr(loss_breaker_module, "_accounts_env_values", lambda: {})
@@ -743,89 +798,9 @@ def test_resuming_reads_the_breaker_limits_of_the_accounts_env(
         "_accounts_env_values_for_validation",
         lambda: {"LOSS_BREAKER_DAILY_LOSS_FRACTION": "steep"},
     )
-    deployment = _stored_deployment(
-        _deployment_spec(
-            strategy_name="example_sma",
-            status="PAUSED",
-            settings={"internal_runner_enabled": True},
-        )
+    _assert_resume_is_refused(
+        monkeypatch,
+        isolated_db_sandbox[0],
+        {"internal_runner_enabled": True},
+        "LOSS_BREAKER_DAILY_LOSS_FRACTION",
     )
-    _insert_stored(database, deployment)
-
-    broker_calls: list[str] = []
-
-    async def _verified(account_id: str) -> bool:
-        broker_calls.append(account_id)
-        return True
-
-    monkeypatch.setattr(
-        viewer.routers.live, "_reverify_account_against_broker", _verified
-    )
-    response = TestClient(viewer_main_module.app).put(
-        f"/api/live/deployments/{deployment.id}/status",
-        json={
-            "status": "ACTIVE",
-            "confirmation": {"confirmed_deployment_id": str(deployment.id)},
-        },
-    )
-
-    assert response.status_code == 400, response.text
-    assert "LOSS_BREAKER_DAILY_LOSS_FRACTION" in response.json()["detail"]
-    assert broker_calls == []
-    stored = get_live_deployment(str(deployment.id))
-    assert stored is not None and stored.status == "PAUSED"
-
-
-def test_resuming_an_invalid_stored_deployment_is_refused(
-    monkeypatch, isolated_db_sandbox
-) -> None:
-    """Arming a stored row runs the same validator as create/re-point: a row
-    holding settings create refuses cannot be armed through resume either."""
-    from fastapi.testclient import TestClient
-
-    import viewer.main as viewer_main_module
-    from live_runner.control_state import list_live_control_audit
-    from live_runner.deployments_store import get_live_deployment
-
-    database, _engine, _data_dir = isolated_db_sandbox
-    _seed_accounts(database)
-    deployment = _stored_deployment(
-        _deployment_spec(
-            strategy_name="example_sma",
-            status="PAUSED",
-            settings={
-                "internal_runner_enabled": True,
-                "max_entry_deviation_sl_fraction": 25,
-            },
-        )
-    )
-    _insert_stored(database, deployment)
-
-    broker_calls: list[str] = []
-
-    async def _verified(account_id: str) -> bool:
-        broker_calls.append(account_id)
-        return True
-
-    monkeypatch.setattr(
-        viewer.routers.live, "_reverify_account_against_broker", _verified
-    )
-    response = TestClient(viewer_main_module.app).put(
-        f"/api/live/deployments/{deployment.id}/status",
-        json={
-            "status": "ACTIVE",
-            "confirmation": {"confirmed_deployment_id": str(deployment.id)},
-        },
-    )
-
-    assert response.status_code == 400, response.text
-    assert "max_entry_deviation_sl_fraction" in response.json()["detail"]
-    assert broker_calls == []
-    stored = get_live_deployment(str(deployment.id))
-    assert stored is not None and stored.status == "PAUSED"
-    [entry] = [
-        item
-        for item in list_live_control_audit()
-        if item.get("target_id") == str(deployment.id) and not item.get("succeeded")
-    ]
-    assert "max_entry_deviation_sl_fraction" in entry["detail"]["reason"]
