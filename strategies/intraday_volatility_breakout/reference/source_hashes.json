@@ -1,15 +1,14 @@
 {
   "strategy": "intraday_volatility_breakout",
-  "generated_from": {
-    "commit": "dc71d675c",
-    "commit_title": "test(strategies): add native run_job goldens for integrated strategies (#567)",
-    "commit_date": "2026-12-04T00:03:58+01:00",
-    "note": "The references (EURUSD_H1.htm, NAS100_M15.htm, SP500_M1.htm, native_golden.json) were last committed at dc71d675c (2026-12-04). `git log` shows mt5/IntradayVolatilityBreakout.mq5 was last changed at 0296e10d0 (2026-11-29), which is an ancestor of dc71d675c, and it has not changed since. So the references were generated from this source revision - no .mq5 drift after the reference to report."
+  "baseline": {
+    "recorded_on": "2026-12-22",
+    "broker": "Dukascopy Bank SA",
+    "note": "The hash is a baseline of the committed .mq5, not proof of the revision that produced the reports: that revision was not recorded. The MT5 exports (now original_xlsx/EURUSD_H1.xlsx, NAS100_M15.xlsx, SP500_M1.xlsx) were committed in 5237b7d45 (2026-06-24 11:47 UTC). The .mq5 was first committed later that day, in a6f3692eb (21:09 UTC), and has not changed since; 0296e10d0 only moved it. The .htm files are conversions of the exports (docs/reference-artifact-contract.md). The reports name the expert 'ZenomTrader Discord IntradayVolatilityBreakout', and their inputs match the .mq5 defaults, so it is plausibly the same EA. native_golden.json comes from the native Python strategy, not from MT5."
   },
   "sources": {
     "mt5/IntradayVolatilityBreakout.mq5": {
       "sha256": "42a4e0e09c60c765706205327efddaa644e53624b739a8e7b9d7b48f4a9d538d",
-      "mt5_build": "unknown",
+      "mt5_build": "not recorded",
       "note": "IntradayVolatilityBreakout.mq5 v1.00 by RobustifyTrading; `#include <Trade\\Trade.mqh>` resolves to MT5's standard library, not a tracked repo file, so it is not hashed here."
     }
   }

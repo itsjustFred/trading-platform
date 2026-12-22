@@ -1,15 +1,13 @@
 {
   "strategy": "donchian_breakout_atr",
-  "generated_from": {
-    "commit": "06e5a5857",
-    "commit_title": "feat(strategy): port the DonchianBreakoutATR MT5 EA (#745)",
-    "commit_date": "2026-12-20T15:59:23+01:00",
-    "note": "DonchianBreakoutATR.mq5 and the reference (native_golden.json) were committed in the same commit, so the reference was generated from this exact source revision. `git log` shows no change to mt5/DonchianBreakoutATR.mq5 after the reference was committed - no drift to report."
+  "baseline": {
+    "recorded_on": "2026-12-22",
+    "note": "The hash is a baseline of the committed .mq5. This strategy has no committed MT5 report. Its only reference, native_golden.json, is written by scripts/generate_native_goldens.py from the native Python strategy, not from the .mq5. Both were committed in 06e5a5857 (#745), and the .mq5 has not changed since."
   },
   "sources": {
     "mt5/DonchianBreakoutATR.mq5": {
       "sha256": "f81c7bed6647a59ed5015bcaeeeed9847f9ae20dc41cf1487ba923ed98cddfbb",
-      "mt5_build": "unknown",
+      "mt5_build": "no MT5 report",
       "note": "DonchianBreakoutATR.mq5 v1.01 by Minh Hung Nguyen; `#include <Trade\\Trade.mqh>` resolves to MT5's standard library, not a tracked repo file, so it is not hashed here."
     }
   }
