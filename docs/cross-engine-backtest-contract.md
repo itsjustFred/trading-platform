@@ -706,7 +706,9 @@ Implementation:
   `qty = (equity × risk_per_trade_pct) / |entry − stop|`, capped by the
   max-position notional (`equity × max_position_pct`) and the max-leverage
   notional (`equity × max_leverage`). When the risk target cannot be met
-  inside the caps, the position is filled up to the cap (never beyond) —
+  inside the caps, the position is filled up to the cap (never beyond). The
+  native engine floors the size to a declared `lot_step` at the fill (#746),
+  see `docs/sizing-semantics.md`. For a capped size,
   vectorbt records the decision in `trade.meta["risk_math"]`
   (`sizing_mode`, `risk_target_usd`, `stop_distance`, `required_notional`,
   `final_notional`, `capped_by_max_position`, `capped_by_max_leverage`).
@@ -750,9 +752,7 @@ Implementation:
   `lot_step` absent, null or zero the native engine has no grid, so
   `max_lot` applies raw and an off-grid maximum stays off-grid. Because the
   leverage/exposure cap is a raw equity/price ratio, a size that the cap
-  reduces is re-floored to `lot_step` afterwards (Issue #151). Percent-risk
-  sizes are floored to `lot_step` the same way at the fill (#746); see
-  `docs/sizing-semantics.md`. Every grid
+  reduces is re-floored to `lot_step` afterwards (Issue #151). Every grid
   floor — `max_lot`, the uncapped size and the capped re-floor — is
   `shared.lot_grid.floor_qty_to_step` (#278), the same decimal floor the
   live exit/entry paths use, so a backtest size and the live order built
