@@ -92,10 +92,10 @@ def _in_execution_order(rows: list[dict[str, Any]]) -> list[dict[str, Any]]:
     )
 
 
-def _fill_direction(row: dict[str, Any]) -> float:
+def _fill_direction(row: dict[str, Any]) -> int:
     """``+1`` for a buy, ``-1`` for a sell, ``0`` for anything else."""
     action = str(row.get("action") or "").strip().lower()
-    return {"buy": 1.0, "sell": -1.0}.get(action, 0.0)
+    return {"buy": 1, "sell": -1}.get(action, 0)
 
 
 def _row_metadata(row: dict[str, Any]) -> dict[str, Any]:
@@ -123,6 +123,15 @@ def _position_ids_by_signal(rows: list[dict[str, Any]]) -> dict[str, int]:
     return {signal: next(iter(ids)) for signal, ids in seen.items() if len(ids) == 1}
 
 
+def _known_position_id(row: dict[str, Any], by_signal: dict[str, int]) -> int | None:
+    position_id = (
+        row.get("broker_position_id")
+        or by_signal.get(str(row.get("signal_id") or ""))
+        or by_signal.get(_reduction_target_signal_id(_row_metadata(row)))
+    )
+    return None if position_id is None else int(position_id)
+
+
 def _position_books(
     ordered_rows: list[dict[str, Any]], *, per_deployment: bool
 ) -> list[_BookKey]:
@@ -144,28 +153,21 @@ def _position_books(
     for row in ordered_rows:
         delta = _fill_direction(row) * abs(safe_float(row.get("filled_qty"), 0.0))
         fallback = (f"deployment:{row.get('deployment_id') or ''}", _row_symbol(row))
-        position_id = (
-            row.get("broker_position_id")
-            or by_signal.get(str(row.get("signal_id") or ""))
-            or by_signal.get(_reduction_target_signal_id(_row_metadata(row)))
-        )
+        position_id = _known_position_id(row, by_signal)
         if position_id is None:
             book = fallback
-        else:
-            position_id = int(position_id)
-            if position_id not in book_of_position:
-                remainder = without_id.get(fallback, 0.0)
-                reduces_remainder = (
-                    _is_close(row)
-                    and abs(remainder) >= LIVE_POSITION_FLAT_THRESHOLD
-                    and remainder * delta < 0
-                )
-                book_of_position[position_id] = (
-                    fallback
-                    if reduces_remainder
-                    else (f"position:{position_id}", _row_symbol(row))
-                )
+        elif position_id in book_of_position:
             book = book_of_position[position_id]
+        else:
+            remainder = without_id.get(fallback, 0.0)
+            reduces_remainder = (
+                _is_close(row)
+                and abs(remainder) >= LIVE_POSITION_FLAT_THRESHOLD
+                and remainder * delta < 0
+            )
+            own_book = (f"position:{position_id}", _row_symbol(row))
+            book = fallback if reduces_remainder else own_book
+            book_of_position[position_id] = book
         if book == fallback:
             without_id[fallback] = without_id.get(fallback, 0.0) + delta
         books.append(book)
@@ -201,9 +203,9 @@ def _iter_live_position_fills(
         direction = _fill_direction(row)
         quantity = abs(safe_float(row.get("filled_qty"), 0.0))
         price = safe_float(row.get("actual_price"), 0.0)
-        if direction == 0.0 or quantity <= 0.0 or price <= 0.0:
+        if not direction or quantity <= 0.0 or price <= 0.0:
             continue
-        yield book, direction, quantity, price, row
+        yield book, float(direction), quantity, price, row
 
 
 def _unknown_after_unpriced_fills(
