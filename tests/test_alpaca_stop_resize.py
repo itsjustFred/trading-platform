@@ -861,14 +861,15 @@ def test_an_unreadable_nested_listing_heals_nothing(monkeypatch) -> None:
     assert "working_book_unreadable" in _alert_reasons(audits)
 
 
-def test_a_done_for_day_replacement_gets_no_second_stop(monkeypatch) -> None:
+@pytest.mark.parametrize("leg_status", ["done_for_day", "held"])
+def test_a_done_for_day_replacement_gets_no_second_stop(monkeypatch, leg_status) -> None:
     """#763: it resumes with the next session and still reserves the shares."""
     client, adapter, _audits, _entry_id, stop = _oversized_bracket(monkeypatch)
     client.faithful_leg_nesting = True
     assert _resize(adapter, stop) is True
     replacement = client.orders[-1]
     replacement.status = "done_for_day"
-    replacement.legs[0].status = "done_for_day"
+    replacement.legs[0].status = leg_status
 
     _maintain(adapter)
     assert len(client.submitted) == 1

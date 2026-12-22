@@ -8928,7 +8928,14 @@ class AlpacaLiveAdapter(BaseLiveAdapter):
             buckets["lost"].append((parent, item))
         elif status == "canceled":
             buckets["canceled"].append((parent, item))
-        elif status == "done_for_day":
+        elif status == "done_for_day" or (
+            # The leg of an ``oco`` whose parent is out for the day: no open
+            # listing shows it then, whatever its own status says.
+            parent is not None
+            and status not in _SWEEP_GONE_LEG_STATUSES
+            and _order_class_text(parent) == "oco"
+            and _order_status(parent) == "done_for_day"
+        ):
             buckets["done_for_day"].append((parent, item))
         elif status not in _TERMINAL_ORDER_STATUSES and _protective_order_needs_replace(
             item, now
