@@ -1106,65 +1106,90 @@ def test_fx_daily_dates_exclude_the_still_open_bar():
 # ── 24x5 CFD holiday closures (#751) ─────────────────────────────────────────
 
 
-def test_fx_week_closure_dates_cover_christmas_new_year_and_easter():
+def _closures(first: str, last: str, group: str) -> list[str]:
     dates = venue_calendar.fx_week_closure_dates(
-        date(2023, 12, 1), date(2024, 1, 31)
+        date.fromisoformat(first), date.fromisoformat(last), group
     )
-    # Christmas week 2023 and New Year 2024, weekdays only.
-    assert date(2023, 12, 25) in dates
-    assert date(2023, 12, 26) in dates
-    assert date(2024, 1, 1) in dates
-    # 2023-12-24 is a Sunday and 2024-01-02 a Tuesday: the Sunday needs no
-    # subtraction (already inside the weekend), Tuesday is a modeled closure.
-    assert date(2023, 12, 24) not in dates
-    assert date(2024, 1, 2) in dates
-    # Ordinary days are never closures.
-    assert date(2023, 12, 27) not in dates
-    assert date(2024, 1, 3) not in dates
+    return sorted(day.isoformat() for day in dates)
 
 
-def test_fx_week_closure_dates_compute_easter_without_a_table():
-    # Good Friday 2024-03-29 and Easter Monday 2024-04-01, computed from the
-    # same rule pandas uses for the US equity calendar.
-    dates = venue_calendar.fx_week_closure_dates(date(2024, 3, 1), date(2024, 4, 30))
-    assert date(2024, 3, 29) in dates
-    assert date(2024, 4, 1) in dates
-    # A year with no overlap returns empty.
-    assert not venue_calendar.fx_week_closure_dates(date(2024, 6, 1), date(2024, 6, 30))
+@pytest.mark.parametrize(
+    ("group", "expected"),
+    [
+        ("fx", ["2023-12-25", "2024-01-01"]),
+        ("us_holidays", ["2023-12-25", "2024-01-01", "2024-03-29"]),
+        (
+            "eu_index",
+            [
+                "2023-12-25", "2023-12-26", "2024-01-01", "2024-01-02",
+                "2024-03-29", "2024-04-01",
+            ],
+        ),
+    ],
+)
+def test_each_group_closes_only_on_the_days_it_really_closes(group, expected):
+    """24 and 31 December 2023 are Sundays, so no group lists them."""
+    assert _closures("2023-12-01", "2024-04-30", group) == expected
+    assert _closures("2024-06-01", "2024-06-30", group) == []
 
 
-def test_fx_holiday_calendar_removes_the_closure_days_open_time():
-    calendar = venue_calendar.FxHolidayCalendar()
+def test_metals_and_us_indices_close_on_the_observed_weekday():
+    # Christmas 2021 is a Saturday; Christmas 2022 and New Year 2023 are Sundays.
+    assert _closures("2021-12-01", "2022-01-31", "us_holidays") == ["2021-12-24"]
+    assert _closures("2022-12-01", "2023-01-31", "us_holidays") == [
+        "2022-12-26", "2023-01-02",
+    ]
+    assert _closures("2022-12-01", "2023-01-31", "fx") == []
+
+
+@pytest.mark.parametrize(
+    ("symbol", "classes", "group"),
+    [
+        ("EURUSD", {"forex"}, "fx"),
+        ("XAUUSD", {"metals"}, "us_holidays"),
+        ("NAS100", {"indices"}, "us_holidays"),
+        ("dax", {"index"}, "eu_index"),
+        ("DEUIDXEUR", {"indices"}, "eu_index"),
+        ("JPNIDXJPY", {"indices"}, "us_holidays"),
+        ("BRENT", {"energy"}, None),
+        ("EURUSD", {"forex", "indices"}, None),
+        ("EURUSD", set(), None),
+    ],
+)
+def test_closure_group(symbol, classes, group):
+    assert venue_calendar.closure_group(symbol, classes) == group
+
+
+@pytest.mark.parametrize(("group", "sessions"), [("fx", 1), ("eu_index", 2)])
+def test_fx_holiday_calendar_removes_the_closure_days_open_time(group, sessions):
+    calendar = venue_calendar.FxHolidayCalendar(group)
     plain = venue_calendar.FxWeekCalendar()
-    # Mon 25 and Tue 26 December, then Mon 1 and Tue 2 January: two whole
-    # sessions each, and nothing else.
     for first, last in (("2023-12-20", "2023-12-29"), ("2023-12-28", "2024-01-05")):
         start, end = pd.Timestamp(first, tz="UTC"), pd.Timestamp(last, tz="UTC")
         removed = plain.trading_minutes_between(
             start, end
         ) - calendar.trading_minutes_between(start, end)
-        assert removed == 2 * 24 * 60
+        assert removed == sessions * 24 * 60
 
 
 def test_fx_holiday_calendar_reads_naive_bounds_as_utc():
     """Like every other venue calendar."""
-    calendar = venue_calendar.FxHolidayCalendar()
+    calendar = venue_calendar.FxHolidayCalendar("fx")
     naive = pd.Timestamp("2023-12-20"), pd.Timestamp("2024-01-05")
     aware = tuple(moment.tz_localize("UTC") for moment in naive)
     assert calendar.trading_intervals(*naive) == calendar.trading_intervals(*aware)
 
 
 def test_fx_holiday_calendar_daily_dates_skip_closure_labels():
-    calendar = venue_calendar.FxHolidayCalendar()
+    calendar = venue_calendar.FxHolidayCalendar("fx")
     dates = calendar.daily_bar_dates(
         pd.Timestamp("2023-12-20T00:00:00Z"), pd.Timestamp("2024-01-10T00:00:00Z")
     )
-    # Christmas, New Year's Day and Jan 2 are modeled closures: their
-    # daily-bar labels are gone.
+    # Christmas and New Year's Day are closures: their labels are gone.
     assert date(2023, 12, 25) not in dates
-    assert date(2023, 12, 26) not in dates
     assert date(2024, 1, 1) not in dates
-    assert date(2024, 1, 2) not in dates
-    # Ordinary trading days are untouched.
+    # Trading days are untouched, the days beside the holidays included.
+    assert date(2023, 12, 26) in dates
+    assert date(2024, 1, 2) in dates
     assert date(2024, 1, 3) in dates
     assert date(2023, 12, 27) in dates

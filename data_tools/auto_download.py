@@ -834,23 +834,19 @@ def _uses_us_equity_calendar(
 #: populations; anything wider is a data hole, not a closure.
 _CFD_24X5_MAX_UNEXPLAINED_OPEN_MINUTES = 12.0 * 60.0
 
-#: Stateless calendar; one instance answers every gap.
-_CFD_24X5_HOLIDAY_CALENDAR = venue_calendar.FxHolidayCalendar()
 
-
-def _uses_24x5_cfd_calendar(
+def _closure_calendar(
     symbol: str,
     timeframe: str = "",
     data_dir: str | Path = "",
-) -> bool:
-    """Whether the segment's venue is a 24x5 CFD covered by the modeled
-    holiday closures (``shared.venue_calendar.fx_week_closure_dates``).
+) -> venue_calendar.FxHolidayCalendar | None:
+    """The holiday calendar of a 24x5 CFD segment, ``None`` for other venues.
 
-    Metadata wins: every contributing dataset's ``asset_class`` must sit in
-    ``CFD_24X5_ASSET_CLASSES`` (forex/metals/index — crypto, energy,
-    volatility and futures are deliberately excluded). With no metadata the
-    Dukascopy ``SYMBOL_CONFIG`` class answers for Dukascopy-served symbols;
-    anything else fails closed.
+    Metadata wins: every contributing dataset's ``asset_class`` has to belong
+    to one closure group (``shared.venue_calendar.closure_group``: forex,
+    metals or index; crypto, energy, volatility and futures have none). With no
+    metadata the Dukascopy ``SYMBOL_CONFIG`` class answers for
+    Dukascopy-served symbols; anything else fails closed.
 
     US-equity venues are checked first by the caller: ``indices`` sits in both
     class sets, and only the source decides which calendar speaks — a US
@@ -858,12 +854,11 @@ def _uses_24x5_cfd_calendar(
     CFD gets the 24x5 closures.
     """
     asset_classes, _sources = _segment_venue_metadata(symbol, timeframe, data_dir)
-    if asset_classes:
-        return asset_classes.issubset(venue_calendar.CFD_24X5_ASSET_CLASSES)
-    return (
-        venue_calendar.dukascopy_asset_class(str(symbol or "").strip().upper())
-        in venue_calendar.CFD_24X5_ASSET_CLASSES
-    )
+    if not asset_classes:
+        fallback = venue_calendar.dukascopy_asset_class(str(symbol or "").strip().upper())
+        asset_classes = {fallback} if fallback else set()
+    group = venue_calendar.closure_group(symbol, asset_classes)
+    return venue_calendar.FxHolidayCalendar(group) if group is not None else None
 
 
 def _resolve_segment_venue_calendar(
@@ -1427,7 +1422,7 @@ def _gap_is_market_closure(
     :func:`_gap_is_us_equity_closure` — the NYSE session shape plus the
     calendar-derived width allowance. 24x5 CFD venues (forex/metals/index
     asset classes, e.g. Dukascopy) go through :func:`_gap_is_24x5_closure`,
-    which subtracts the modeled Christmas/New-Year/Easter closures and
+    which subtracts the group's Christmas/New-Year/Easter closures and
     tolerates only a bounded stretch of still-open time (#751). ``indices``
     sits in both class sets, so the US-equity check runs first: a US index
     underlying on an equity source keeps the NYSE model, a broker index CFD
@@ -1447,9 +1442,10 @@ def _gap_is_market_closure(
     """
     if _uses_us_equity_calendar(symbol, timeframe or "", data_dir):
         return _gap_is_us_equity_closure(gap, timeframe=timeframe)
-    if _uses_24x5_cfd_calendar(symbol, timeframe or "", data_dir):
-        return _gap_is_24x5_closure(gap, timeframe=timeframe)
-    return False
+    calendar = _closure_calendar(symbol, timeframe or "", data_dir)
+    if calendar is None:
+        return False
+    return _gap_is_24x5_closure(gap, calendar, timeframe=timeframe)
 
 
 def _gap_is_us_equity_closure(
@@ -1488,14 +1484,15 @@ def _gap_is_us_equity_closure(
 
 def _gap_is_24x5_closure(
     gap: dict[str, object],
+    calendar: venue_calendar.FxHolidayCalendar,
     *,
     timeframe: str | None,
 ) -> bool:
     """Whether modeled 24x5 CFD holiday closures account for this hole (#751).
 
     The venue is a 24/5 market (FX week, Sunday 17:00 -> Friday 17:00 New
-    York) that also closes for Christmas (Dec 24-26), New Year (Dec 31-Jan 2)
-    and the Easter weekend (Good Friday/Easter Monday, computed). The
+    York) that also closes on the days
+    ``shared.venue_calendar.fx_week_closure_dates`` lists for its group. The
     question asked is not "does the hole touch a holiday" but "how much
     *open* time does it still contain": the hole is excused only when the
     modeled calendar sees at most
@@ -1510,7 +1507,7 @@ def _gap_is_24x5_closure(
     missing bar, and one is enough to fail.
     """
     if timeframe_nominal_days(timeframe) >= 1.0:
-        return _daily_gap_is_24x5_closure(gap)
+        return _daily_gap_is_24x5_closure(gap, calendar)
     raw_start_ts = gap.get("start_ts")
     raw_end_ts = gap.get("end_ts")
     if not raw_start_ts or not raw_end_ts:
@@ -1522,13 +1519,15 @@ def _gap_is_24x5_closure(
         return False
     if start_ts.tzinfo is None or end_ts.tzinfo is None:
         return False
-    unexplained_minutes = _CFD_24X5_HOLIDAY_CALENDAR.trading_minutes_between(
+    unexplained_minutes = calendar.trading_minutes_between(
         start_ts, end_ts
     )
     return unexplained_minutes <= _CFD_24X5_MAX_UNEXPLAINED_OPEN_MINUTES
 
 
-def _daily_gap_is_24x5_closure(gap: dict[str, object]) -> bool:
+def _daily_gap_is_24x5_closure(
+    gap: dict[str, object], calendar: venue_calendar.FxHolidayCalendar
+) -> bool:
     """Date-labelled counterpart of :func:`_gap_is_24x5_closure`.
 
     Daily bars carry a trading-date label, not an instant, so open minutes
@@ -1546,7 +1545,7 @@ def _daily_gap_is_24x5_closure(gap: dict[str, object]) -> bool:
         end_date = date.fromisoformat(raw_end)
     except ValueError:
         return False
-    expected_dates = _CFD_24X5_HOLIDAY_CALENDAR.daily_bar_dates(
+    expected_dates = calendar.daily_bar_dates(
         pd.Timestamp(start_date, tz="UTC"), pd.Timestamp(end_date, tz="UTC")
     )
     return not any(start_date < day < end_date for day in expected_dates)
@@ -1631,8 +1630,8 @@ def analyze_ohlcv_coverage(data_root: Path, requirement: DataRequirement) -> dic
     #
     # The calendar only speaks for venues it models, so `_gap_is_market_closure`
     # returns False for anything else: US equity sessions via the NYSE model,
-    # and 24x5 CFD venues (forex/metals/index) via the modeled Christmas /
-    # New-Year / Easter closures in `shared.venue_calendar.fx_week_closure_dates`.
+    # and 24x5 CFD venues (forex/metals/index) via the holiday closures of
+    # their group in `shared.venue_calendar.fx_week_closure_dates`.
     # Crypto, energy, volatility and futures get no holiday excuse at all.
     # Known cost, accepted deliberately: closures OUTSIDE the modeled set —
     # local bank holidays on index CFDs, one-off venue closures — still
@@ -1645,24 +1644,31 @@ def analyze_ohlcv_coverage(data_root: Path, requirement: DataRequirement) -> dic
         INTERNAL_GAP_FAIL_DAYS,
         allow_long_weekend=True,
     )
-    significant_gaps = _gaps_overlapping_window(
-        [
-            gap
-            for gap in gaps
-            if float(gap.get("gap_days", 0)) > fail_threshold
-            and not _gap_is_market_closure(
-                gap,
-                timeframe=requirement.timeframe,
-                symbol=requirement.symbol,
-                # data_root is the already-resolved root; _resolve_data_root
-                # accepts either form, so passing it here keeps the venue lookup
-                # reading the same tree the coverage check just read.
-                data_dir=data_root,
+    significant_gaps: list[dict[str, object]] = []
+    for gap in _gaps_overlapping_window(gaps, required_start, required_end):
+        if float(str(gap.get("gap_days", 0))) <= fail_threshold:
+            continue
+        if _gap_is_market_closure(
+            gap,
+            timeframe=requirement.timeframe,
+            symbol=requirement.symbol,
+            # data_root is the already-resolved root; _resolve_data_root
+            # accepts either form, so passing it here keeps the venue lookup
+            # reading the same tree the coverage check just read.
+            data_dir=data_root,
+        ):
+            # The backtest gate only acts on failures, so an excused gap of
+            # this size would otherwise leave no trace.
+            logger.warning(
+                "OHLCV gap in %s %s from %s to %s (%s days) is accepted as a market closure",
+                symbol,
+                timeframe,
+                gap.get("start_ts") or gap.get("start"),
+                gap.get("end_ts") or gap.get("end"),
+                gap.get("gap_days"),
             )
-        ],
-        required_start,
-        required_end,
-    )
+            continue
+        significant_gaps.append(gap)
 
     if error or significant_gaps:
         status = "failed"

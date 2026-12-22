@@ -2280,9 +2280,8 @@ def test_the_report_path_must_stay_inside_the_data_directory(tmp_path):
 # so every multi-year intraday run over a 24x5 CFD venue failed on ordinary
 # market closures: EURUSD 1h over New Year 2024, NAS100 4h over Christmas
 # 2020, USTEC 15m over Good Friday 2018. A gap on those venues is now excused
-# only when the open time it spans — the FX-week grid minus the modeled
-# Christmas (Dec 24-26), New Year (Dec 31-Jan 2) and Easter (Good Friday /
-# Easter Monday) closures — leaves at most a small unexplained remainder. A
+# only when the open time it spans — the FX-week grid minus the holidays its
+# group really closes on (``shared.venue_calendar.fx_week_closure_dates``) — leaves at most a small unexplained remainder. A
 # real hole that merely touches a holiday still fails, because it leaves a
 # trading day of unexplained open time behind.
 
@@ -2348,8 +2347,8 @@ def test_index_christmas_closure_gap_warns_rather_than_fails(tmp_path):
 def test_ustec_easter_closure_gap_warns_rather_than_fails(tmp_path):
     """The reported case: USTEC 15m, 2018-03-29 19:45 -> 2018-04-02 06:00.
 
-    Good Friday 2018-03-30 plus the weekend; Easter Monday is also a modeled
-    closure for the index CFD class.
+    Good Friday 2018-03-30 plus the weekend. The nine hours to Monday 06:00
+    are open time, but stay inside the budget.
     """
     stamps = [
         "2018-03-29T19:30:00Z",
@@ -2412,11 +2411,11 @@ def test_a_real_hole_next_to_a_holiday_still_fails(tmp_path):
 
 @pytest.mark.parametrize(
     ("resumes", "status"),
-    [("2024-01-03T09:00:00Z", "warning"), ("2024-01-03T10:00:00Z", "failed")],
+    [("2024-01-02T09:00:00Z", "warning"), ("2024-01-02T10:00:00Z", "failed")],
 )
 def test_twelve_open_hours_beside_the_closure_are_the_limit(tmp_path, resumes, status):
     """One open hour on Friday plus the hours after the closure ends on
-    2024-01-02 at 22:00 UTC: 12 are excused, 13 are a data hole."""
+    2024-01-01 at 22:00 UTC: 12 are excused, 13 are a data hole."""
     after = pd.date_range(resumes, periods=3, freq="h").strftime("%Y-%m-%dT%H:%M:%SZ")
     stamps = ["2023-12-29T20:00:00Z", "2023-12-29T21:00:00Z", *after]
     report = _cfd_report(
@@ -2524,14 +2523,15 @@ def test_a_24x5_gap_without_exact_instants_is_never_excused(tmp_path):
 
 
 @pytest.mark.parametrize(
-    ("symbol", "is_24x5"),
-    [("EURUSD", True), ("XAUUSD", True), ("BTCUSD", False), ("NOTASYMBOL", False)],
+    ("symbol", "group"),
+    [("EURUSD", "fx"), ("XAUUSD", "us_holidays"), ("BTCUSD", None), ("NOTASYMBOL", None)],
 )
 def test_without_metadata_the_dukascopy_class_picks_the_closure_calendar(
-    tmp_path, symbol, is_24x5
+    tmp_path, symbol, group
 ):
     """A segment without a manifest falls back to Dukascopy's SYMBOL_CONFIG."""
-    assert auto_download._uses_24x5_cfd_calendar(symbol, "1h", tmp_path) is is_24x5
+    calendar = auto_download._closure_calendar(symbol, "1h", tmp_path)
+    assert (calendar.group if calendar else None) == group
 
 
 def test_one_dataset_outside_the_24x5_classes_gets_no_holiday_excuse(tmp_path):
@@ -2540,4 +2540,67 @@ def test_one_dataset_outside_the_24x5_classes_gets_no_holiday_excuse(tmp_path):
         stamps = pd.date_range("2024-01-03", periods=3, freq="h", tz="UTC")
         _write_series(tmp_path, source, "EURUSD", "1h", stamps, asset_class=asset_class)
         expected = source == "dukascopy"
-        assert auto_download._uses_24x5_cfd_calendar("EURUSD", "1h", tmp_path) is expected
+        calendar = auto_download._closure_calendar("EURUSD", "1h", tmp_path)
+        assert (calendar is not None) is expected
+
+
+@pytest.mark.parametrize(
+    ("symbol", "asset_class", "last_bar", "next_bar"),
+    [
+        # Good Friday and Easter Monday are full FX trading days.
+        ("EURUSD", "forex", "2024-03-28T20:00:00Z", "2024-04-02T07:00:00Z"),
+        # So are 24 and 26 December ...
+        ("EURUSD", "forex", "2024-12-23T21:00:00Z", "2024-12-27T08:00:00Z"),
+        # ... and 31 December and 2 January.
+        ("EURUSD", "forex", "2024-12-30T21:00:00Z", "2025-01-03T08:00:00Z"),
+        # Metals and US indices close on Good Friday, not on Easter Monday.
+        ("XAUUSD", "metals", "2024-03-28T20:00:00Z", "2024-04-02T07:00:00Z"),
+        ("NAS100", "indices", "2024-03-28T20:00:00Z", "2024-04-02T07:00:00Z"),
+    ],
+)
+def test_a_hole_over_days_the_venue_trades_fails(
+    tmp_path, symbol, asset_class, last_bar, next_bar
+):
+    before = pd.date_range(end=last_bar, periods=3, freq="h")
+    after = pd.date_range(next_bar, periods=3, freq="h")
+    stamps = [f"{t:%Y-%m-%dT%H:%M:%SZ}" for t in before.append(after)]
+    report = _cfd_report(tmp_path, "dukascopy", symbol, "1h", stamps, asset_class)
+
+    assert report["status"] == "failed", report
+
+
+def test_a_daily_fx_hole_over_easter_fails(tmp_path):
+    stamps = [
+        "2024-03-27T00:00:00Z", "2024-03-28T00:00:00Z",
+        "2024-04-02T00:00:00Z", "2024-04-03T00:00:00Z",
+    ]
+    report = _cfd_report(tmp_path, "dukascopy", "EURUSD", "1d", stamps, "forex")
+
+    assert report["status"] == "failed", report
+
+
+def test_the_dax_closes_on_easter_monday_too(tmp_path):
+    stamps = [
+        "2024-03-28T19:00:00Z", "2024-03-28T20:00:00Z",
+        "2024-04-02T06:00:00Z", "2024-04-02T07:00:00Z",
+    ]
+    report = _cfd_report(tmp_path, "dukascopy", "DAX", "1h", stamps, "indices")
+
+    assert report["status"] == "warning", report
+
+
+def test_an_excused_gap_is_logged(tmp_path, caplog, monkeypatch):
+    """The backtest gate drops everything that is not a failure."""
+    monkeypatch.setattr(auto_download.logger, "propagate", True)
+    stamps = ["2023-12-29T20:00:00Z", "2023-12-29T21:00:00Z", "2024-01-01T22:00:00Z"]
+    root = tmp_path / "data"
+    _write_series(root, "dukascopy", "EURUSD", "1h", stamps, asset_class="forex")
+    requirement = DataRequirement(
+        symbol="EURUSD", timeframe="1h", start="2023-12-29", end="2024-01-01"
+    )
+
+    auto_download._fail_on_internal_gaps(root, [requirement])
+
+    [message] = [m for m in caplog.messages if "accepted as a market closure" in m]
+    assert "EURUSD 1h" in message
+    assert "2023-12-29" in message
