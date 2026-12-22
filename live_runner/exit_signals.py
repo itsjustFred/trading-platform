@@ -37,6 +37,7 @@ from dataclasses import dataclass
 
 from live_runner.base_adapter import EXIT_ONLY_RISK_SIZING_MODE
 from shared.logging import get_logger
+from shared.lot_grid import floor_qty_to_step
 from shared.money import is_bool_value
 
 logger = get_logger("live-runner")
@@ -125,6 +126,24 @@ class ExitBelowStepError(ValueError):
         super().__init__(message)
         self.requested_qty = float(requested_qty)
         self.qty_step = float(qty_step)
+
+
+def floor_exit_qty_to_step(symbol: str, qty: float, step: float) -> float:
+    """An exit's ``qty`` rounded DOWN to ``step``, never up (#121).
+
+    Rounding to nearest could close more than the deployment owns or was asked
+    to close. Raises :class:`ExitBelowStepError` when less than one step is left.
+    """
+    floored = floor_qty_to_step(qty, step)
+    if floored <= 0.0:
+        raise ExitBelowStepError(
+            f"Exit for {symbol} ignored: the requested {qty:g} is below the "
+            f"instrument's quantity step {step:g}; closing one step would close more "
+            "than this deployment owns or was asked to close.",
+            requested_qty=qty,
+            qty_step=step,
+        )
+    return floored
 
 
 @dataclass(frozen=True, slots=True)

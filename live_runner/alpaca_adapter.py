@@ -81,7 +81,7 @@ from live_runner.control_state import (
     list_live_control_audit,
     record_live_control_audit,
 )
-from live_runner.exit_signals import ExitBelowStepError
+from live_runner.exit_signals import floor_exit_qty_to_step
 from live_runner.ledger import writer as ledger_writer
 from live_runner.ledger.store import (
     BROKER_CLOSE_REASON_ALPACA_LEG,
@@ -3665,25 +3665,9 @@ class AlpacaLiveAdapter(BaseLiveAdapter):
                 },
             )
             qty = position_qty
-        return self._floor_exit_qty(symbol, qty)
-
-    def _floor_exit_qty(self, symbol: str, qty: float) -> float:
-        """An exit qty rounded DOWN to Alpaca's quantity step (#121 review).
-
-        A partial of a fractional position (1/3 of 0.5 = 0.1666...) has more
-        decimals than Alpaca accepts; rounding it to nearest could close more
-        than asked. Raises :class:`ExitBelowStepError` below one step.
-        """
-        step = self.exit_qty_step(symbol)
-        floored = floor_qty_to_step(qty, step)
-        if floored <= 0.0:
-            raise ExitBelowStepError(
-                f"Alpaca exit for {symbol} ignored: the requested qty {qty:g} is below "
-                f"the quantity step {step:g}.",
-                requested_qty=qty,
-                qty_step=step,
-            )
-        return floored
+        # A partial of a fractional position (1/3 of 0.5 = 0.1666...) has more
+        # decimals than Alpaca accepts.
+        return floor_exit_qty_to_step(symbol, qty, self.exit_qty_step(symbol))
 
     # ── Exit on a protected position (#145) ─────────────────────────────────
     #

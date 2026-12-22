@@ -67,7 +67,7 @@ from live_runner.deployments_store import (
     get_live_deployment,
     list_live_deployments_for_account,
 )
-from live_runner.exit_signals import ExitBelowStepError
+from live_runner.exit_signals import floor_exit_qty_to_step
 from live_runner.ledger import writer as ledger_writer
 from live_runner.ledger.store import (
     find_live_signal_id_by_broker_order_id,
@@ -3560,14 +3560,7 @@ class CTraderLiveAdapter(BaseLiveAdapter, CTraderBrokerCloseScan):
         when less than one step remains.
         """
         step_qty = float(max(int(scale.step_volume), 1)) / float(scale.volume_per_qty)
-        floored_qty = floor_qty_to_step(qty, step_qty)
-        if floored_qty <= 0.0:
-            raise ExitBelowStepError(
-                f"cTrader exit for {symbol} ignored: the requested qty {qty:g} is below "
-                f"the volume step ({step_qty:g} qty = {scale.step_volume} volume units).",
-                requested_qty=qty,
-                qty_step=step_qty,
-            )
+        floored_qty = floor_exit_qty_to_step(symbol, qty, step_qty)
         # A whole number of steps: round() on a float returns an int, and this
         # only removes float noise.
         return round(floored_qty * float(scale.volume_per_qty))
