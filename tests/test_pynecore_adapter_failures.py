@@ -209,3 +209,38 @@ def test_pyne_cli_executes_the_approval_bound_bytes(tmp_path, monkeypatch):
     # copy. Mutant #11 drops the last one (no approval of the executed copy).
     assert seen_source_bytes.count(file_bytes) == 3
     assert copied_bytes and copied_bytes[0] == file_bytes
+
+
+def test_a_run_keeps_the_code_and_defaults_it_read_first(tmp_path, monkeypatch):
+    """A file swapped during the run changes neither the parameters nor the code."""
+    source = "STRATEGY_META = {{'name': 'pyne_demo', 'parameters': {{'risk': {risk}}}}}\n"
+    strategy = _write_strategy(tmp_path)
+    strategy.write_text(source.format(risk=1), encoding="utf-8")
+    _write_ohlcv(tmp_path, "SPY")
+    _write_ohlcv(tmp_path, "QQQ")
+    monkeypatch.setattr(
+        "runner.engines.pynecore_adapter.shutil.which", lambda name: "/usr/bin/pyne"
+    )
+    executed: list[str] = []
+    fill_parameters: list[int] = []
+
+    def fake_run(cmd, *args, **kwargs):
+        executed.append(Path(cmd[cmd.index("run") + 1]).read_text(encoding="utf-8"))
+        Path(cmd[cmd.index("--trade") + 1]).write_text("", encoding="utf-8")
+        strategy.write_text(source.format(risk=99), encoding="utf-8")
+        return subprocess.CompletedProcess(cmd, returncode=0, stdout="", stderr="")
+
+    monkeypatch.setattr("runner.engines.pynecore_adapter.subprocess.run", fake_run)
+    monkeypatch.setattr(
+        "runner.engines.pynecore_adapter._parse_trade_csv", lambda *args: []
+    )
+    monkeypatch.setattr(
+        "runner.engines.pynecore_adapter._apply_fill_parity",
+        lambda trades, df, config, parameters: fill_parameters.append(parameters["risk"]),
+    )
+
+    result = PyneCoreAdapter().run(_config(tmp_path, ["SPY", "QQQ"]), str(strategy))
+
+    assert executed == [source.format(risk=1)] * 2
+    assert fill_parameters == [1, 1]
+    assert result.meta.parameters["risk"] == 1
