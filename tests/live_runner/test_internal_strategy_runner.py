@@ -1685,6 +1685,33 @@ def test_bundle_engine_config_matches_legacy_inline_and_shared_builder(
     assert bundle.engine.config.model_dump() == shared.model_dump()
 
 
+def test_bundle_parameters_come_from_the_loaded_source(tmp_path: Path) -> None:
+    """A file swapped right after the load must not change the defaults (#735)."""
+    from shared.strategy_registry import load_strategy_module
+
+    source = (
+        "STRATEGY_META = {{'parameters': {{'lookback': {lookback}}}}}\n"
+        "def generate_signals(df, params):\n"
+        "    raise RuntimeError('not evaluated here')\n"
+    )
+    path = tmp_path / "swapped.py"
+    path.write_text(source.format(lookback=1), encoding="utf-8")
+    _, submit = _collect()
+    runner = _runner(submit, path=path, module=None)
+
+    def _load_then_swap(target, strategies_dir=None):
+        module = load_strategy_module(target, tmp_path)
+        path.write_text(source.format(lookback=99), encoding="utf-8")
+        return module
+
+    runner._load_module = _load_then_swap
+
+    bundle = runner._bundle(_deployment(), "1m")
+
+    assert bundle is not None
+    assert bundle.engine.config.parameters["lookback"] == 1
+
+
 def test_bundle_engine_config_pins_first_symbol_of_multi_symbol_deployment(
     tmp_path: Path,
 ) -> None:
