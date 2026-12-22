@@ -184,8 +184,8 @@ def _platform_return_context(platform_path: Path) -> dict[str, Any]:
     curve must resolve the same trading-day calendar and annualisation
     convention (252 equities/FX/CFDs, 365 crypto — #229 maintainer decision
     2026-11-22) as the platform run. The platform artifact's own
-    ``meta.data`` carries that context (``execution_context`` first, then
-    the top-level ``data`` fields); an absent or unreadable artifact yields
+    ``meta.data`` carries that context, read by the same
+    ``runner.stats.venue_context`` its own stats use; an absent or unreadable artifact yields
     an empty context and the reference falls back to its own symbol.
     """
     try:
@@ -195,26 +195,9 @@ def _platform_return_context(platform_path: Path) -> dict[str, Any]:
     meta_data = ((payload.get("meta") or {}).get("data")) or {}
     if not isinstance(meta_data, dict):
         return {}
-    context = meta_data.get("execution_context") or {}
-    if not isinstance(context, dict):
-        context = {}
-    symbols = context.get("symbols") or meta_data.get("symbols") or []
-    data_source = context.get("data_source") or meta_data.get("source")
-    data_dir = context.get("data_dir") or meta_data.get("data_dir")
-    # The platform side recovers a book-level asset class from the OHLCV
-    # path layout when metadata does not carry one; mirror that here so the
-    # imported curve resolves the identical annualisation convention.
-    from runner.stats import book_asset_class
+    from runner.stats import venue_context
 
-    symbol_list = [str(symbol) for symbol in symbols if str(symbol or "").strip()]
-    return {
-        "symbols": symbol_list,
-        "data_source": data_source,
-        "asset_class": book_asset_class(
-            meta_data, context, symbol_list, data_source, data_dir
-        ),
-        "data_dir": data_dir,
-    }
+    return venue_context(meta_data)
 
 
 def _reference_sharpe_ratio(reference: Any, **context: Any) -> float | None:
@@ -305,6 +288,7 @@ def _realized_exit_sharpe_ratio(
         data_source=context.get("data_source"),
         asset_class=context.get("asset_class"),
         data_dir=context.get("data_dir"),
+        symbol_venues=context.get("symbol_venues"),
     )
     sharpe = _safe_float(stats.get("sharpe_ratio"))
     return sharpe

@@ -1266,6 +1266,30 @@ def test_replay_round_up_lifts_a_rescaled_sub_minimum_to_the_minimum():
     assert summary["broker_volume_dropped"] == 0
 
 
+@pytest.mark.parametrize(("first_pnl", "expected"), [(150_000.0, 1000.0), (350_000.0, 2000.0)])
+def test_replay_rescales_a_raised_trade_from_its_risk_sized_volume(first_pnl, expected):
+    # Sized at 500 units and raised to the 1000 minimum at the fill. The raise
+    # was the broker's, not the risk model's, so grown equity scales the 500:
+    # 2.5x gives 1250 -> 1000 (not 2500 -> 2000), 4.5x gives 2250 -> 2000.
+    from runner.engines._shared import replay_shared_equity
+
+    first = _replay_trade(
+        1, "AAA", 1000.0, "2024-01-01T00:00:00+00:00",
+        "2024-01-02T00:00:00+00:00",
+        exit_price=100.0 + first_pnl / 1000.0,
+    )
+    second = _replay_trade(
+        2, "BBB", 1000.0, "2024-01-03T00:00:00+00:00",
+        "2024-01-04T00:00:00+00:00", exit_price=100.25,
+        grid={"mode": "round_up", "min_volume": 1000.0, "volume_step": 1000.0},
+    )
+    second.meta["unfloored_quantity"] = 500.0
+
+    trades, _, _ = replay_shared_equity([first, second], 100_000.0)
+
+    assert trades[1].quantity == pytest.approx(expected)
+
+
 def test_ruled_trade_meta_stamps_the_applied_grid():
     # The replay can only re-floor a quantity whose grid it knows — every
     # ruled position carries the applied grid (mode/min/step, in the

@@ -6,7 +6,9 @@ the adapter between the two worlds: it expresses ONE symbol×timeframe cell
 as a single-job :class:`runner.job.JobSpec` and runs it through
 :func:`runner.job.run_job`, so a grid cell gets the same manifest pinning,
 ``fills: bid_ask`` enforcement, parameter resolution and canonical-stats
-pipeline as every other platform backtest.
+pipeline as every other platform backtest. Cells that stay on the legacy
+path get the same stats post-processing (:func:`legacy_cell_stats`), so
+every cell reports one convention (#596).
 
 A cell is only expressible as a job spec when ALL of these hold; otherwise
 ``cell_job_spec`` returns ``None`` and the caller keeps its legacy direct
@@ -38,6 +40,7 @@ from datetime import date
 from pathlib import Path
 from typing import Any
 
+from runner.daily_equity import attach_daily_equity
 from runner.engines._shared import frame_has_ask_side
 from runner.engines.contract import resolve_intrabar_timeframe
 from runner.engines.rules import BacktestRuleSet
@@ -48,9 +51,10 @@ from runner.job import (
     manifest_sha256,
     run_job,
 )
+from runner.stats import merge_canonical_stats
 from shared import ohlcv_store
 from shared.constants import DATA_DIR, normalize_timeframe
-from shared.models import STORE_TIMEFRAMES
+from shared.models import STORE_TIMEFRAMES, BacktestResult
 from shared.strategy_registry import (
     DEFAULT_STRATEGIES_DIR,
     StrategyEntry,
@@ -468,18 +472,73 @@ def probe_cell_job_spec(
         return None, "spec_invalid"
 
 
-def cell_stats(job_result: JobResult) -> dict[str, Any]:
-    """The stats dict a grid/matrix cell reports for a routed ``JobResult``.
+#: Stats keys that are not cell metrics: the per-day series (kept on the
+#: artifact), the job path's fill record, and the engine's pre-canonical
+#: ``sharpe`` spelling, which must not shadow the canonical ``sharpe_ratio``.
+_NON_CELL_STATS = frozenset({"daily_returns", "price_basis", "sharpe"})
 
-    This is the SINGLE decision point for the cell stats convention:
-    cells report the engine's own stats — identical to what the legacy
-    direct ``engine.run`` path returned — never the canonical merge
-    ``run_job`` adds on top. ``runner.backtest_grid`` does not consume
-    this (it re-persists the full artifact instead). #596 revisits the
-    convention; changing it must happen here, once — the three cell
-    runners are kept in sync by nothing else.
+
+def _cell_payload_stats(stats: dict[str, Any]) -> dict[str, Any]:
+    return {key: value for key, value in stats.items() if key not in _NON_CELL_STATS}
+
+
+def cell_stats(job_result: JobResult) -> dict[str, Any]:
+    """The stats a grid/matrix cell reports for a routed ``JobResult``."""
+    return _cell_payload_stats(job_result.stats)
+
+
+def stamp_venue_context(
+    result: BacktestResult,
+    *,
+    data_root: str | Path,
+    symbol: str,
+    timeframe: str,
+) -> None:
+    """Record on a direct ``engine.run`` result the venue inputs stats read.
+
+    ``run_job`` writes these on a routed cell; without them
+    ``runner.stats.book_asset_class`` cannot reach the manifest and the cell
+    would annualise by symbol shape. ``data_source`` is the source of the
+    dataset the unfiltered store lookup selects, i.e. the one the engine read.
     """
-    return dict(job_result.engine_stats or {})
+    root = Path(data_root) if str(data_root or "").strip() else DATA_DIR
+    entry = ohlcv_store.find_dataset(root, symbol, timeframe)
+    data = result.meta.data if isinstance(result.meta.data, dict) else {}
+    result.meta.data = {
+        **data,
+        "execution_context": {
+            **(data.get("execution_context") or {}),
+            "data_dir": str(root),
+            "data_source": str(entry.source) if entry is not None else "",
+            "symbols": [symbol],
+            "timeframe": timeframe,
+        },
+    }
+
+
+def legacy_cell_stats(
+    result: Any,
+    *,
+    data_root: str | Path,
+    symbol: str,
+    timeframe: str,
+    start: str,
+    end: str,
+) -> dict[str, Any]:
+    """The stats a cell reports for a direct ``engine.run`` result.
+
+    Same post-processing as ``run_job``, so a cell's metrics do not depend
+    on the path it took. A duck-typed result that is not a
+    ``BacktestResult`` carries nothing to compute from and keeps its own.
+    """
+    if not isinstance(result, BacktestResult):
+        return dict(result.stats or {})
+    stamp_venue_context(
+        result, data_root=data_root, symbol=symbol, timeframe=timeframe
+    )
+    attach_daily_equity(result, start=start, end=end)
+    merge_canonical_stats(result)
+    return _cell_payload_stats(result.stats)
 
 
 def run_cell_job(
@@ -498,10 +557,8 @@ def run_cell_job(
     notice. Callers with no store knob pass their runner's store
     explicitly (``DATA_DIR`` today).
 
-    Callers consume ``JobResult.engine_stats``/``trade_count`` for cell
-    payloads (``engine_stats`` is the engine's own stats dict, identical to
-    what the legacy direct ``engine.run`` path returns) and
-    ``JobResult.stats`` only where canonical metrics are wanted. The
+    Callers consume :func:`cell_stats` and ``JobResult.trade_count`` for
+    cell payloads. The
     ``JobResult`` artifact paths (``result_path``, ``stats_path``,
     ``trades_path``) point into the temporary directory, which is deleted
     before this function returns. Callers that need the persisted
