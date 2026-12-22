@@ -568,6 +568,15 @@ PENDING_ENTRY_ORDERS_KEY = "pending_entry_orders"
 PENDING_ENTRY_FILL_BAR_FALLBACK_KEY = "pending_entry_fill_bar_fallback"
 PENDING_ENTRY_STAT_KEYS = ("filled", "expired", "cancelled", "skipped")
 
+#: ``TradeEngine`` publishes the entries it refused because the sizing stop
+#: equals the entry price (#801) on ``result.stats`` as
+#: ``{"count": n, "entries": [{"time", "symbol", "reason"}, ...]}``;
+#: ``NativeAdapter`` merges the entries across symbols. Present only when
+#: at least one refusal happened, so runs without one keep byte-identical
+#: stats.
+REJECTED_SIGNALS_KEY = "rejected_signals"
+REJECTED_SIGNAL_REASON_STOP_EQUALS_ENTRY = "stop_equals_entry"
+
 #: ``TradeEngine`` publishes the number of entries the ``broker_volume``
 #: rule refused (#431, ``rules.broker_volume.mode == "refuse"``) on
 #: ``result.stats``; ``NativeAdapter`` sums it across symbols like the

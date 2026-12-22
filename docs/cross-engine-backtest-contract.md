@@ -723,6 +723,19 @@ Implementation:
   margin open positions already use — and clamps the quantity (floored to
   `lot_step` when the leverage cap binds) instead of refusing; an unknown
   broker maximum means 1x.
+- **Stop equal to entry (zero risk distance, #801):** `RiskEngine` keeps
+  raising `ValueError("entry_price and stop_loss must differ for risk
+  sizing")` for live and direct callers. In a native backtest run, only
+  that one entry is refused and the run continues; every other sizing
+  error still fails the run. The guard covers MARKET and pending
+  (stop/limit) order creation and the fill-time re-size; the shared-equity
+  replay never sizes through the risk engine. Each refusal is recorded on
+  `result.stats["rejected_signals"]` as
+  `{"count": N, "entries": [{"time", "symbol", "reason":
+  "stop_equals_entry"}]}` — published only when `N > 0`, so runs without
+  such a signal stay byte-identical — and the engine logs one WARNING per
+  run with the count (not one per signal). `NativeAdapter` merges the
+  entries across symbols and logs the same single summary warning.
 - **`entry` is the price the order actually fills at**, for every order type
   (MARKET: the next bar's open on the order's side — the ask open for a
   LONG on a two-sided frame, #472; LIMIT: its limit price;
@@ -1008,7 +1021,8 @@ parity Sharpes; the trade list remains the primary parity evidence.
 Engine-specific extras ride on top of the canonical set (never replacing
 it): native additionally publishes `stats["pending_entry_orders"]` with
 `filled` / `expired` / `cancelled` counts for pending stop/limit entries
-(§1, #525).
+(§1, #525), and `stats["rejected_signals"]` when at least one entry was
+refused because its sizing stop equalled its entry price (§4, #801).
 
 ## 7. `total_bars`
 

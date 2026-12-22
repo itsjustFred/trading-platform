@@ -8,6 +8,7 @@ import pytest
 
 from runner.engine import TradeEngine
 from runner.engine_pkg.trading_engine import _floor_to_lot_grid
+from runner.engines import contract
 from runner.engines.base import BacktestConfig
 
 # Issue #151: a (lot_step, steps) pair for which `(steps * lot_step) / lot_step`
@@ -2297,3 +2298,125 @@ def test_parked_signal_exit_on_a_zero_print_open_fails_closed():
 
     with pytest.raises(ValueError, match=r"fill price 0\.0 is not finite and > 0"):
         _fallback_engine(0.01).run(frame, strategy)
+
+
+def test_signal_with_stop_equal_to_entry_is_refused_and_run_continues(caplog):
+    # #801: one signal whose stop equals its entry price used to abort the
+    # whole run with "entry_price and stop_loss must differ for risk sizing".
+    # Only that entry is refused, it is marked in the result, and the other
+    # signals still trade.
+    timestamps = pd.date_range("2024-01-01", periods=6, freq="1min", tz="UTC")
+    frame = pd.DataFrame(
+        {
+            "timestamp": timestamps,
+            "open": [100.0] * 6,
+            "high": [100.5] * 6,
+            "low": [99.5] * 6,
+            "close": [100.0] * 6,
+            "volume": [1000.0] * 6,
+        }
+    )
+
+    def strategy(df, params):
+        signals = pd.DataFrame(index=df.index)
+        signals["entries"] = False
+        signals["exits"] = False
+        signals["direction"] = "LONG"
+        signals["sl_price"] = float("nan")
+        signals.loc[0, "entries"] = True
+        signals.loc[0, "sl_price"] = 95.0
+        signals.loc[2, "entries"] = True
+        signals.loc[2, "sl_price"] = float(df.loc[2, "close"])
+        signals.loc[4, "entries"] = True
+        signals.loc[4, "sl_price"] = 95.0
+        return signals
+
+    with caplog.at_level(logging.WARNING, logger="runner.engine_pkg.trading_engine"):
+        result = _engine().run(frame, strategy)
+
+    assert [trade.entry_time for trade in result.trades] == [
+        timestamps[1].isoformat(),
+        timestamps[5].isoformat(),
+    ]
+    assert result.stats[contract.REJECTED_SIGNALS_KEY] == {
+        "count": 1,
+        "entries": [
+            {
+                "time": timestamps[2].isoformat(),
+                "symbol": "EURUSD",
+                "reason": "stop_equals_entry",
+            }
+        ],
+    }
+    warnings = [record for record in caplog.records if record.levelno == logging.WARNING]
+    assert len(warnings) == 1
+    assert "1" in warnings[0].getMessage()
+
+
+def test_market_fill_landing_on_its_stop_is_refused_and_marked():
+    # #801: a MARKET order whose next-open fill lands exactly on its stop is
+    # refused and recorded with the fill time, not silently dropped.
+    timestamps = pd.date_range("2024-01-01", periods=3, freq="1min", tz="UTC")
+    frame = pd.DataFrame(
+        {
+            "timestamp": timestamps,
+            "open": [100.0, 99.0, 99.0],
+            "high": [100.5, 99.5, 99.5],
+            "low": [99.5, 98.5, 98.5],
+            "close": [100.0, 99.0, 99.0],
+            "volume": [1000.0, 1000.0, 1000.0],
+        }
+    )
+
+    def strategy(df, params):
+        signals = pd.DataFrame(index=df.index)
+        signals["entries"] = False
+        signals["exits"] = False
+        signals["direction"] = "LONG"
+        signals["sl_price"] = float("nan")
+        signals.loc[0, "entries"] = True
+        signals.loc[0, "sl_price"] = 99.0
+        return signals
+
+    result = _engine().run(frame, strategy)
+
+    assert result.trades == []
+    assert result.stats[contract.REJECTED_SIGNALS_KEY] == {
+        "count": 1,
+        "entries": [
+            {
+                "time": timestamps[1].isoformat(),
+                "symbol": "EURUSD",
+                "reason": "stop_equals_entry",
+            }
+        ],
+    }
+
+
+def test_flat_stop_does_not_hide_other_sizing_errors():
+    # #801: only the zero-distance case is refused; a config error in the
+    # same sizing call still fails the run.
+    frame = pd.DataFrame(
+        {
+            "timestamp": pd.date_range("2024-01-01", periods=2, freq="1min", tz="UTC"),
+            "open": [100.0, 100.0],
+            "high": [100.5, 100.5],
+            "low": [99.5, 99.5],
+            "close": [100.0, 100.0],
+            "volume": [1000.0, 1000.0],
+        }
+    )
+
+    def strategy(df, params):
+        signals = pd.DataFrame(index=df.index)
+        signals["entries"] = False
+        signals["exits"] = False
+        signals["direction"] = "LONG"
+        signals["sl_price"] = float("nan")
+        signals.loc[0, "entries"] = True
+        signals.loc[0, "sl_price"] = 100.0
+        return signals
+
+    engine = _engine({"fixed_risk_amount": 500.0, "tick_value": 0.0})
+    with pytest.raises(ValueError, match="tick_value"):
+        engine.run(frame, strategy)
