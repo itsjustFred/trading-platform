@@ -30,6 +30,7 @@ from dataclasses import dataclass
 from datetime import datetime
 from enum import StrEnum
 from typing import Any, Callable, Mapping
+from uuid import UUID
 
 from shared.fill_keys import canonical_utc_timestamp
 from shared.logging import get_logger
@@ -199,6 +200,8 @@ async def record_broker_close(
     cumulative_avg_price: float | None = None,
     order_type: str | None = None,
     requested_qty: float | None = None,
+    pip_value: float | None = None,
+    execution_id: UUID | None = None,
 ) -> float:
     """Book one broker-side close against the parent signal's ledger.
 
@@ -222,6 +225,8 @@ async def record_broker_close(
         cumulative_avg_price=cumulative_avg_price,
         order_type=order_type,
         requested_qty=requested_qty,
+        pip_value=pip_value,
+        execution_id=execution_id,
     )
 
 

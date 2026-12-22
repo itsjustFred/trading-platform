@@ -6,6 +6,7 @@ import {
   calculateRealizedTradeStats,
   fillPriceIsUsable,
   resolveTradePnl,
+  slippagePnl,
 } from "../src/lib/livePositionMath.ts";
 import type { PositionState } from "../src/lib/livePositionMath.ts";
 
@@ -122,7 +123,7 @@ test("realized stats over fully priced fills are complete", () => {
   const stats = calculateRealizedTradeStats([
     trade("buy", 100, 1, 1),
     trade("sell", 110, 1, 2, "derived"),
-  ]);
+  ], { pipValueRequired: false });
 
   assert.equal(stats.complete, true);
   assert.equal(stats.unpricedFills, 0);
@@ -137,7 +138,7 @@ for (const [label, unpriced] of [
   ["an absent verdict on a positive number", trade("sell", 105, 1, 2, "absent")],
 ] as const) {
   test(`realized PnL is unknown, not smaller, with ${label}`, () => {
-    const stats = calculateRealizedTradeStats([trade("buy", 100, 1, 1), unpriced]);
+    const stats = calculateRealizedTradeStats([trade("buy", 100, 1, 1), unpriced], { pipValueRequired: false });
 
     assert.equal(stats.complete, false);
     assert.equal(stats.unpricedFills, 1);
@@ -184,7 +185,7 @@ test("win and loss counts are unknown, not measured, once a fill is unpriced", (
     trade("sell", null, 1, 2, "sent_bad"),
     trade("buy", 100, 1, 3),
     trade("sell", 110, 1, 4),
-  ]);
+  ], { pipValueRequired: false });
 
   assert.equal(stats.complete, false);
   assert.ok(Number.isNaN(stats.totalPnl));
@@ -195,8 +196,34 @@ test("win and loss counts are unknown, not measured, once a fill is unpriced", (
 test("a fill with an unstated size fails the walk closed, not silently", () => {
   const stats = calculateRealizedTradeStats([
     { ...trade("buy", 100, 1, 1), filled_qty: null },
-  ]);
+  ], { pipValueRequired: false });
 
   assert.equal(stats.complete, false);
   assert.equal(stats.unpricedFills, 1);
+});
+
+test("slippagePnl scales the fill's slippage into account money (#784)", () => {
+  const fill = { action: "buy", slippage: 0.001, filled_qty: 2, pip_value: 1000 };
+  assert.equal(slippagePnl(fill, true), -2);
+  assert.equal(slippagePnl({ ...fill, action: "SELL" }, true), 2);
+});
+
+test("slippagePnl is unknown, not scaled by 1, without a required pip value (#784)", () => {
+  const fill = { action: "buy", slippage: 0.001, filled_qty: 2, pip_value: null };
+  assert.equal(slippagePnl(fill, true), null);
+  assert.equal(slippagePnl(fill, false), -0.002);
+  assert.equal(slippagePnl({ ...fill, slippage: null }, false), null);
+});
+
+test("the realized walk treats an unstated pip value requirement as required (#784)", () => {
+  const walk = calculateRealizedTradeStats as unknown as (
+    ...args: unknown[]
+  ) => ReturnType<typeof calculateRealizedTradeStats>;
+  const stats = walk([
+    { symbol: "US500", action: "buy", actual_price: 5000, filled_qty: 1, execution_time: 1 },
+    { symbol: "US500", action: "sell", actual_price: 5010, filled_qty: 1, execution_time: 2 },
+  ]);
+
+  assert.equal(stats.pipComplete, false);
+  assert.ok(Number.isNaN(stats.totalPnl));
 });

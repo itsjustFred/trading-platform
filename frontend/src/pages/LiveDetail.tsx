@@ -38,6 +38,7 @@ import { formatPercent, formatSignedUsd, formatUsd } from "../lib/statFormat";
 import {
   resolveTradePnl,
   signalPriceIsUsable,
+  slippagePnl,
 } from "../lib/livePositionMath";
 
 const LIVE_DETAIL_POLL_MS = 30000;
@@ -49,6 +50,7 @@ export function LiveDetailPage() {
 
   const [balances, setBalances] = useState<LiveBalanceRecord[]>([]);
   const [trades, setTrades] = useState<LiveTradeSlippage[]>([]);
+  const [pipValueRequired, setPipValueRequired] = useState(true);
   const [deploymentIds, setDeploymentIds] = useState<string[]>([]);
   const [stats, setStats] = useState<LiveDetailStats>({
     // Unknown until the payload lands: never a measured-looking 0 (G22).
@@ -88,15 +90,29 @@ export function LiveDetailPage() {
         );
         setBalances(balancesPayload.series);
         setTrades(sortedTrades);
+        setPipValueRequired(tradesPayload.pip_value_required !== false);
         setDeploymentIds(tradesPayload.deployment_ids);
 
         try {
           const statsPayload = await getLiveStats(accountId);
           if (ignore) return;
-          setStats(normalizeLiveDetailStats(statsPayload, balancesPayload.series, sortedTrades));
+          setStats(
+            normalizeLiveDetailStats(
+              statsPayload,
+              balancesPayload.series,
+              sortedTrades,
+              tradesPayload.pip_value_required !== false,
+            ),
+          );
         } catch {
           if (ignore) return;
-          setStats(buildFallbackLiveDetailStats(balancesPayload.series, sortedTrades));
+          setStats(
+            buildFallbackLiveDetailStats(
+              balancesPayload.series,
+              sortedTrades,
+              tradesPayload.pip_value_required !== false,
+            ),
+          );
         }
 
         setError("");
@@ -140,13 +156,8 @@ export function LiveDetailPage() {
     const metadataPnl = Number(metadata?.pnl ?? Number.NaN);
     const metadataPnlPct = Number(metadata?.pnl_pct ?? Number.NaN);
     const direction = String(row.action || "").toUpperCase();
-    const directionFactor = direction === "SELL" ? -1 : 1;
     // An unknown price has no slippage: its PnL is unknown, not 0 (#124).
-    const slippagePnl =
-      row.slippage === null
-        ? Number.NaN
-        : -asFiniteNumber(row.slippage, 0) * asFiniteNumber(row.filled_qty, 0) * directionFactor;
-    const fallbackPnl = Number.isFinite(slippagePnl) ? slippagePnl : null;
+    const fallbackPnl = slippagePnl(row, pipValueRequired);
     // An unpriced or mispriced fill (null price, non-positive price, or a
     // verdict like sent_bad/absent) has no measurable PnL: signal metadata
     // must not resurrect a number for it (#124, G22). The entry leg gets the

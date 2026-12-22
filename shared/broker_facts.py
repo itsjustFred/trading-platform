@@ -44,6 +44,9 @@ class BrokerFacts:
     preflight_demo_field: PreflightDemoField
     #: Whether ``live_runner.market_data_stream`` can stream quotes for it.
     supports_market_data_stream: bool
+    #: Whether a ledger ``filled_qty`` unit is NOT one account-currency unit per
+    #: 1.0 price move, so realized money needs each fill's ``pip_value`` (#784).
+    fills_need_pip_value: bool
 
 
 BROKER_FACTS: dict[str, BrokerFacts] = {
@@ -70,6 +73,8 @@ BROKER_FACTS: dict[str, BrokerFacts] = {
         ),
         preflight_demo_field="paper",
         supports_market_data_stream=True,
+        # Shares/coins in a USD account.
+        fills_need_pip_value=False,
     ),
     "ctrader": BrokerFacts(
         name="ctrader",
@@ -89,6 +94,8 @@ BROKER_FACTS: dict[str, BrokerFacts] = {
         ),
         preflight_demo_field="demo",
         supports_market_data_stream=False,
+        # 0.01-lot steps, quoted in any currency.
+        fills_need_pip_value=True,
     ),
 }
 
