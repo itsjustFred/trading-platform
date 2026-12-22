@@ -125,6 +125,39 @@ def test_unreferenced_mq5_fails(tmp_path: Path) -> None:
     assert "no entry for mt5/alpha.mq5" in text
 
 
+def test_a_recorded_source_that_is_gone_fails(tmp_path: Path) -> None:
+    """Dropping an include changes the EA although no remaining file changed."""
+    mq5 = b"// probe EA\n"
+    mt5_dir = _make_strategy(tmp_path, "alpha", mq5)
+    _write_manifest(
+        tmp_path / "strategies" / "alpha" / "reference",
+        {
+            "mt5/alpha.mq5": {"sha256": _hash(mq5)},
+            "mt5/common.mqh": {"sha256": _hash(b"// include\n")},
+        },
+    )
+    result = _run(tmp_path)
+    assert result.returncode == 1, result.stdout
+    assert "mt5/common.mqh is gone" in result.stderr
+    assert "mt5/alpha.mq5 is gone" not in result.stderr
+
+    (mt5_dir / "alpha.mq5").unlink()
+    result = _run(tmp_path)
+    assert result.returncode == 1, result.stdout
+    assert "mt5/alpha.mq5 is gone" in result.stderr
+
+
+def test_windows_line_endings_are_no_change(tmp_path: Path) -> None:
+    """Git on Windows can check the same commit out with CRLF."""
+    _make_strategy(tmp_path, "alpha", b"// probe EA\r\ninput int Period = 14;\r\n")
+    _write_manifest(
+        tmp_path / "strategies" / "alpha" / "reference",
+        {"mt5/alpha.mq5": {"sha256": _hash(b"// probe EA\ninput int Period = 14;\n")}},
+    )
+    result = _run(tmp_path)
+    assert result.returncode == 0, result.stderr
+
+
 def test_strategy_without_reference_is_skipped(tmp_path: Path) -> None:
     """strategies/<slug>/mt5/ with no sibling reference/ is not checked."""
     _make_strategy(tmp_path, "alpha", b"// probe EA\n")

@@ -14,7 +14,7 @@ references in ``reference/source_hashes.json`` together with free-text notes
 (date, commit, broker, MT5 build). This check walks every
 ``strategies/*/mt5/`` that has a sibling ``reference/`` dir, hashes the
 tracked source files, and fails loudly when the current hash is not in the
-manifest:
+manifest or a recorded source is gone:
 
     strategies/<slug>/mt5/<EA>.mq5 changed since its references were generated
        recorded: <hash>
@@ -40,9 +40,8 @@ SOURCE_GLOBS = ("*.mq5", "*.mqh")
 
 
 def _sha256(path: Path) -> str:
-    digest = hashlib.sha256()
-    digest.update(path.read_bytes())
-    return digest.hexdigest()
+    """The same hash for a checkout with Windows line endings and one without."""
+    return hashlib.sha256(path.read_bytes().replace(b"\r\n", b"\n")).hexdigest()
 
 
 def _source_files(mt5_dir: Path) -> list[Path]:
@@ -70,11 +69,16 @@ def check_strategy(strategy_dir: Path) -> list[str]:
     failures: list[str] = []
 
     sources = _source_files(mt5_dir)
-    if not sources:
-        return failures
-
     manifest = _load_manifest(manifest_path)
     entries = manifest.get("sources", {}) if isinstance(manifest, dict) else {}
+    present = {source.relative_to(strategy_dir).as_posix() for source in sources}
+    failures.extend(
+        f"strategies/{slug}: {rel} is gone, but {manifest_path} says the references "
+        "were generated from it"
+        for rel in sorted(set(entries) - present)
+    )
+    if not sources:
+        return failures
 
     missing_entry: list[str] = []
     drift: list[tuple[str, str, str]] = []
