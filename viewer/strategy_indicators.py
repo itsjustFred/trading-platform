@@ -81,6 +81,16 @@ _COLORS = {
     "supertrend": "#22c55e",
 }
 
+# For a second, third ... indicator that would repeat an earlier one's colour.
+_EXTRA_COLORS = ("#22d3ee", "#e879f9", "#facc15", "#94a3b8")
+
+
+def distinct_color(color: str, used: set[str]) -> str:
+    """``color``, or the first spare one when another indicator already has it."""
+    if color not in used:
+        return color
+    return next((extra for extra in _EXTRA_COLORS if extra not in used), color)
+
 
 def _numeric(value: Any) -> float | None:
     if isinstance(value, bool):

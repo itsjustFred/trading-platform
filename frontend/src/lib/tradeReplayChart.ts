@@ -256,14 +256,20 @@ export interface SegmentPoint {
   value: number;
 }
 
+export interface TradeLine {
+  nr: number;
+  from: SegmentPoint;
+  to: SegmentPoint;
+  color: string;
+}
+
 /**
- * Line from the entry fill to the final exit fill, on the candle times. Null
- * when the trade opens and closes on the same candle (a line needs two
- * distinct times; the markers already show it).
+ * Line from the entry fill to the final exit fill, on the candle times. A trade
+ * that opens and closes on the same candle gives a vertical line. Null while
+ * the trade is open or outside the loaded candles.
  */
-export function buildTradeSegment(trade: ChartTrade, times: readonly number[]): SegmentPoint[] | null {
-  const exits = tradeExits(trade);
-  const last = exits.at(-1);
+export function buildTradeLine(trade: ChartTrade, times: readonly number[]): TradeLine | null {
+  const last = tradeExits(trade).at(-1);
   const entryPrice = finiteNumber(trade.entry_price);
   const entryTime = finiteNumber(trade.entry_time);
   const exitPrice = finiteNumber(last?.price);
@@ -271,15 +277,19 @@ export function buildTradeSegment(trade: ChartTrade, times: readonly number[]): 
   if (entryPrice === null || entryTime === null || exitPrice === null || exitTime === null) return null;
   const from = findBarIndex(times, entryTime);
   const to = findBarIndex(times, exitTime);
-  if (from.index < 0 || to.index <= from.index) return null;
-  return [
-    { time: times[from.index], value: entryPrice },
-    { time: times[to.index], value: exitPrice },
-  ];
+  if (from.index < 0 || to.index < from.index) return null;
+  return {
+    nr: trade.nr,
+    from: { time: times[from.index], value: entryPrice },
+    to: { time: times[to.index], value: exitPrice },
+    color: outcomeColor(trade.pnl),
+  };
 }
 
-export function segmentColor(trade: ChartTrade): string {
-  return outcomeColor(trade.pnl);
+/** Same line for a chart series, which needs two distinct times. */
+export function buildTradeSegment(trade: ChartTrade, times: readonly number[]): SegmentPoint[] | null {
+  const line = buildTradeLine(trade, times);
+  return line && line.to.time > line.from.time ? [line.from, line.to] : null;
 }
 
 export interface TradeLevel {

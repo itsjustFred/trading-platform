@@ -127,6 +127,20 @@ def test_compute_builds_the_real_series_and_flags_them_auto_detected():
     assert times[9] not in upper  # warm-up never draws a line
 
 
+def test_two_emas_get_different_colours_but_a_channel_keeps_one():
+    df = _ohlcv()
+    times = [ts.timestamp() for ts in df["timestamp"]]
+    specs = strategy_indicators.detect_strategy_indicators(DONCHIAN_LIKE, {"breakout": 10, "ema_period": 5, "atr_period": 4})
+    ema = next(spec for spec in specs if spec["builder"] == "ema")
+    second = {**ema, "args": {**ema["args"], "period": 8}}
+
+    payloads = core._compute_indicators(df, [*specs, second], times)
+    colors = {payload["name"]: payload["color"] for payload in payloads}
+
+    assert colors["EMA(5)"] != colors["EMA(8)"]
+    assert colors["Donchian Upper (10)"] == colors["Donchian Lower (10)"]
+
+
 def test_replay_detection_passes_the_run_parameters(monkeypatch):
     seen: dict = {}
 

@@ -1,5 +1,5 @@
 import { useState } from "react";
-import { OctagonX } from "lucide-react";
+import { ChevronDown, OctagonX } from "lucide-react";
 
 import { haltLiveKillSwitch, resumeLiveKillSwitch } from "../api/client";
 import { describeError } from "../lib/errorMessage";
@@ -12,6 +12,7 @@ import type {
   LiveKillSwitchState,
 } from "../api/types";
 import { Modal } from "./Modal";
+import { cn } from "../ui/cn";
 import { useToast } from "./toastContext";
 
 /**
@@ -147,6 +148,13 @@ function rowStatusText(
   return `${prefix}Trading allowed`;
 }
 
+/** What the folded account rows have in common; they carry no halt of their own. */
+function foldedStatusText(state: LiveKillSwitchState, stale: boolean): string {
+  if (!state.readable) return "halt state unreadable";
+  const prefix = stale ? "last known: " : "";
+  return `${prefix}${state.global_halted ? "covered by the global halt" : "trading allowed"}`;
+}
+
 export function LiveKillSwitchPanel({
   state,
   loadError,
@@ -166,6 +174,7 @@ export function LiveKillSwitchPanel({
   const [pending, setPending] = useState<PendingKillSwitchAction | null>(null);
   const [reason, setReason] = useState("");
   const [busy, setBusy] = useState(false);
+  const [expanded, setExpanded] = useState(false);
 
   const scopes: Array<{ scope: string; label: string; isGlobal: boolean }> = state
     ? [
@@ -181,6 +190,13 @@ export function LiveKillSwitchPanel({
 
   const haltModeFor = (scope: string): string | null =>
     state?.halts.find((halt) => halt.scope === scope)?.mode ?? null;
+
+  // Accounts without a halt of their own fold into one line. The global row and
+  // every halted scope always stay visible, so folding can never hide a halt.
+  const foldable = scopes.filter(({ scope, isGlobal }) => !isGlobal && haltModeFor(scope) === null);
+  const canFold = foldable.length > 1;
+  const visibleScopes =
+    canFold && !expanded ? scopes.filter((entry) => !foldable.includes(entry)) : scopes;
 
   // Every action is confirmed first: an accidental click on an unconfirmed
   // "Halt entries" was observed to halt a whole backend. The dialog is also the
@@ -302,7 +318,7 @@ export function LiveKillSwitchPanel({
       )}
 
       {state &&
-        scopes.map(({ scope, label, isGlobal }) => {
+        visibleScopes.map(({ scope, label, isGlobal }) => {
           const ownMode = haltModeFor(scope);
           const detail = haltDetailFor(state, scope);
           const coveredByGlobal =
@@ -363,6 +379,20 @@ export function LiveKillSwitchPanel({
             </div>
           );
         })}
+
+      {state && canFold && (
+        <button
+          type="button"
+          aria-expanded={expanded}
+          onClick={() => setExpanded((value) => !value)}
+          className="flex cursor-pointer items-center gap-1.5 border-t border-border/60 pt-2 text-left text-xs text-muted-foreground hover:text-foreground"
+        >
+          <ChevronDown className={cn("h-3.5 w-3.5 transition-transform", expanded && "rotate-180")} aria-hidden="true" />
+          {expanded
+            ? "Hide accounts without a halt"
+            : `Show ${foldable.length} accounts · ${foldedStatusText(state, stale)}`}
+        </button>
+      )}
 
       <Modal
         open={pending !== null}

@@ -353,6 +353,41 @@ test("a halt on a scope missing from the account list still renders", async () =
   assert.deepEqual(buttonLabels("ghost-account"), ["Resume"]);
 });
 
+// ── folding many accounts ────────────────────────────────────────────────────
+
+const MANY = ["acc-1", "acc-2", "acc-3"].map((id) => ({ ...ACCOUNT, id }));
+const shownScopes = () =>
+  [...container.querySelectorAll("[data-kill-switch-scope]")].map((el) => el.getAttribute("data-kill-switch-scope"));
+const foldButton = () => container.querySelector<HTMLButtonElement>("button[aria-expanded]")!;
+
+test("accounts without a halt fold behind the global row and open on click", async () => {
+  await renderPanel({ accounts: MANY });
+  assert.equal(shownScopes().length, 1);
+  assert.match(foldButton().textContent ?? "", /Show 3 accounts · trading allowed/);
+
+  await act(async () => foldButton().click());
+  assert.deepEqual(shownScopes().slice(1), ["acc-1", "acc-2", "acc-3"]);
+  assert.equal(buttonLabels("acc-2").length, 3);
+});
+
+test("a halted account is never folded away", async () => {
+  await renderPanel({ state: haltedState("acc-2", "entries"), accounts: MANY });
+  assert.deepEqual(shownScopes().slice(1), ["acc-2"]);
+  assert.match(foldButton().textContent ?? "", /Show 2 accounts/);
+});
+
+test("the folded line never claims trading is allowed when that is not known", async () => {
+  await renderPanel({ state: killSwitchState({ readable: false }), accounts: MANY });
+  assert.match(foldButton().textContent ?? "", /halt state unreadable/);
+  assert.doesNotMatch(foldButton().textContent ?? "", /allowed/);
+
+  await renderPanel({ state: killSwitchState({ global_halted: true }), accounts: MANY });
+  assert.match(foldButton().textContent ?? "", /covered by the global halt/);
+
+  await renderPanel({ stale: true, accounts: MANY });
+  assert.match(foldButton().textContent ?? "", /last known: trading allowed/);
+});
+
 // ── interactions with the (mocked) API ───────────────────────────────────────
 
 test("every halt mode opens a confirm dialog and sends nothing until confirmed", async () => {

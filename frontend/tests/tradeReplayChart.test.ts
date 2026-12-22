@@ -5,6 +5,7 @@ import {
   hasRecordedExit,
   tradeExits,
   buildTradeMarkers,
+  buildTradeLine,
   buildTradeSegment,
   centeredRange,
   exitReasonLabel,
@@ -139,6 +140,13 @@ test("the trade segment runs entry fill to exit fill, and is absent for a single
   ]);
   assert.equal(buildTradeSegment(trade({ exit_time: times[10] }), times), null);
   assert.equal(buildTradeSegment(trade({ exit_time: null }), times), null);
+});
+
+test("a trade closed on its entry candle still gets a line, an open one does not", () => {
+  const line = buildTradeLine(trade({ exit_time: times[10] }), times);
+  assert.deepEqual([line?.from.time, line?.to.time], [times[10], times[10]]);
+  assert.notEqual(line?.from.value, line?.to.value);
+  assert.equal(buildTradeLine(trade({ exit_time: null }), times), null);
 });
 
 test("stop and target levels come only from what the run recorded", () => {

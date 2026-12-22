@@ -28,6 +28,7 @@ import type {
 import { cn } from "../ui/cn";
 import { CHART_COLORS, chartLocale } from "../ui/charts/chartTheme";
 import {
+  buildTradeLine,
   buildTradeMarkers,
   buildTradeSegment,
   centeredRange,
@@ -37,13 +38,13 @@ import {
   ohlcReadout,
   panelDecimals,
   panelGroupKey,
-  segmentColor,
   tradeLevels,
   tradeZoomRange,
   type ChartTrade,
   type IndicatorLegendItem,
   type LogicalRange,
 } from "../lib/tradeReplayChart";
+import { TradeLinesPrimitive } from "../lib/tradeLinesPrimitive";
 
 export type TradingViewChartBar = {
   time: number;
@@ -135,8 +136,8 @@ export function TradingViewChart({
   const candleSeriesRef = useRef<ISeriesApi<"Candlestick", Time> | null>(null);
   const volumeSeriesRef = useRef<ISeriesApi<"Histogram", Time> | null>(null);
   const markersRef = useRef<ISeriesMarkersPluginApi<Time> | null>(null);
-  const segmentSeriesRef = useRef<Map<number, ISeriesApi<"Line", Time>>>(new Map());
-  const entryLineRef = useRef<IPriceLine | null>(null);
+  const tradeLinesRef = useRef<TradeLinesPrimitive | null>(null);
+  const axisLinesRef = useRef<IPriceLine[]>([]);
   const markerDetailsRef = useRef<Map<string, string>>(new Map());
   const onSelectTradeRef = useRef(onSelectTrade);
 
@@ -239,6 +240,8 @@ export function TradingViewChart({
     candleSeriesRef.current = candleSeries;
     volumeSeriesRef.current = volumeSeries;
     markersRef.current = createSeriesMarkers(candleSeries, []);
+    tradeLinesRef.current = new TradeLinesPrimitive();
+    candleSeries.attachPrimitive(tradeLinesRef.current);
 
     const onMove = (param: MouseEventParams<Time>) => {
       if (param.time === undefined || !param.point) {
@@ -266,7 +269,6 @@ export function TradingViewChart({
     chart.subscribeCrosshairMove(onMove);
     chart.subscribeClick(onClick);
 
-    const segments = segmentSeriesRef.current;
     return () => {
       chart.unsubscribeCrosshairMove(onMove);
       chart.unsubscribeClick(onClick);
@@ -275,8 +277,8 @@ export function TradingViewChart({
       candleSeriesRef.current = null;
       volumeSeriesRef.current = null;
       markersRef.current = null;
-      entryLineRef.current = null;
-      segments.clear();
+      tradeLinesRef.current = null;
+      axisLinesRef.current = [];
     };
   }, []);
 
@@ -355,43 +357,13 @@ export function TradingViewChart({
   }, [indicators, hidden, times, priceDecimals]);
 
   // One entry-to-exit line per trade, so the whole backtest reads at a glance.
+  const tradeLines = useMemo(
+    () => trades.map((trade) => buildTradeLine(trade, times)).filter((line) => line !== null),
+    [trades, times],
+  );
   useEffect(() => {
-    const chart = chartRef.current;
-    if (!chart) return;
-    const created = segmentSeriesRef.current;
-    for (const trade of trades) {
-      const points = buildTradeSegment(trade, times);
-      if (!points) continue;
-      const series = chart.addSeries(LineSeries, {
-        color: segmentColor(trade),
-        lineWidth: 1,
-        lineStyle: LineStyle.Dashed,
-        priceLineVisible: false,
-        lastValueVisible: false,
-        crosshairMarkerVisible: false,
-      });
-      series.setData(points.map((point) => ({ time: asTime(point.time), value: point.value })));
-      created.set(trade.nr, series);
-    }
-    return () => {
-      for (const series of created.values()) removeSeriesSafely(chartRef, chart, series);
-      created.clear();
-    };
-  }, [trades, times]);
-
-  // Selected trade: highlight its segment and mark entry/exit on the price axis.
-  useEffect(() => {
-    for (const [nr, series] of segmentSeriesRef.current) {
-      const selected = nr === activeNr;
-      series.applyOptions({
-        lineWidth: selected ? 2 : 1,
-        lineStyle: selected ? LineStyle.Solid : LineStyle.Dashed,
-        lastValueVisible: selected,
-        title: selected ? "Exit" : "",
-        visible: activeNr === null || selected || trades.length <= 120,
-      });
-    }
-  }, [activeNr, trades, times]);
+    tradeLinesRef.current?.update(tradeLines, activeNr);
+  }, [tradeLines, activeNr]);
 
   // SL (and TP, when the run recorded one) of the selected trade, drawn over its holding period.
   useEffect(() => {
@@ -399,18 +371,16 @@ export function TradingViewChart({
     const candleSeries = candleSeriesRef.current;
     if (!chart || !candleSeries) return;
     const added: ISeriesApi<"Line", Time>[] = [];
-    if (entryLineRef.current) {
-      candleSeries.removePriceLine(entryLineRef.current);
-      entryLineRef.current = null;
-    }
+    for (const line of axisLinesRef.current) candleSeries.removePriceLine(line);
+    axisLinesRef.current = [];
     if (activeTrade) {
-      entryLineRef.current = candleSeries.createPriceLine({
-        price: activeTrade.entry_price,
-        color: CHART_COLORS.primary,
-        lineVisible: false,
-        axisLabelVisible: true,
-        title: "Entry",
-      });
+      const addAxisLabel = (title: string, price: number, color: string) =>
+        axisLinesRef.current.push(
+          candleSeries.createPriceLine({ price, color, lineVisible: false, axisLabelVisible: true, title }),
+        );
+      addAxisLabel("Entry", activeTrade.entry_price, CHART_COLORS.primary);
+      const line = buildTradeLine(activeTrade, times);
+      if (line) addAxisLabel("Exit", line.to.value, line.color);
       const span = buildTradeSegment(activeTrade, times);
       for (const level of tradeLevels(activeTrade)) {
         if (!span) continue;

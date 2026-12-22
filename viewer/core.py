@@ -2120,12 +2120,14 @@ def _compute_indicators(
         period = int(ind.get("period")) if ind.get("period") else None
         try:
             if kind == strategy_indicators.STRATEGY_KIND:
+                # Taken per indicator, so the two Donchian lines keep one colour.
+                used_colors = {payload["color"] for payload in results}
                 series_payloads = [
                     (
                         row.label,
                         _indicator_to_points(df, row.series, time_set, row.direction),
                         row.pane,
-                        row.color,
+                        strategy_indicators.distinct_color(row.color, used_colors),
                         row.line_style,
                     )
                     for row in strategy_indicators.compute_strategy_indicator(df, ind)
