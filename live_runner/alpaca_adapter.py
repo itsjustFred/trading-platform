@@ -10712,7 +10712,7 @@ class AlpacaLiveAdapter(BaseLiveAdapter):
 
     @staticmethod
     def _heal_quote_gap_is_structural(symbol: str) -> bool:
-        """Whether NO quote can ever feed this symbol's heal checks.
+        """Whether NO quote can ever feed this symbol's heal checks (crypto).
 
         ``get_quote`` is stock-only (IEX): a crypto symbol raises inside it
         on every call, so its unusable-quote deferral is structural - a
@@ -10724,6 +10724,20 @@ class AlpacaLiveAdapter(BaseLiveAdapter):
             return classify_symbol(symbol) == "crypto"
         except Exception:  # except-kind: money-decision
             return False
+
+    def _crypto_resize_needs_no_quote(self, symbol: str, order: Any) -> bool:
+        """Whether ``order`` may be resized although no quote is usable (#764).
+
+        Maintainer decision 2026-12-22: crypto has no quote feed here, and the
+        quote check is about price. A resize re-places the same stop price, so
+        it may go ahead when a stop-limit's limit price can be kept as well.
+        """
+        if not self._heal_quote_gap_is_structural(symbol):
+            return False
+        return (
+            _order_type(order) != "stop_limit"
+            or _positive_finite(_order_attr(order, "limit_price", None)) is not None
+        )
 
     async def _heal_price_decision(
         self,
@@ -11627,9 +11641,12 @@ class AlpacaLiveAdapter(BaseLiveAdapter):
             return False
         defer_reason: str | None = None
         bid, ask, quote_unusable = await self._heal_usable_quote(symbol)
-        if quote_unusable is not None:
+        if quote_unusable is not None and not (
+            purpose == _REPLACE_PURPOSE_RESIZE
+            and self._crypto_resize_needs_no_quote(symbol, order)
+        ):
             defer_reason = f"no usable quote ({quote_unusable})"
-        elif stop_is_through_market(position[1], stop_price, bid=bid, ask=ask):
+        elif quote_unusable is None and stop_is_through_market(position[1], stop_price, bid=bid, ask=ask):
             defer_reason = "recorded stop is through the market"
         elif self._heal_market_state(symbol) != "open":
             defer_reason = "venue session is not open"
@@ -11661,14 +11678,15 @@ class AlpacaLiveAdapter(BaseLiveAdapter):
             if purpose == _REPLACE_PURPOSE_RESIZE:
                 # The resize has no aged cancel to fall back on: the oversized
                 # stop stays in force and untrailed, and the trailing loop
-                # asks again on its next bar. A structural quote gap (crypto)
-                # means it never runs, so an operator has to resize by hand.
+                # asks again on its next bar. A crypto resize needs no quote
+                # (#764) unless the stop's limit price cannot be read; then it
+                # never runs, so an operator has to resize by hand.
                 if warn_structural:
                     self._heal_replace_quote_warned.add(warned_key)
                     logger.warning(
                         "Alpaca protective-stop resize of %s on %s deferred "
-                        "(%s); the quote feed is structurally unavailable for "
-                        "this asset class, so the resize can never run - the "
+                        "(%s); without a quote only a stop whose limit price "
+                        "can be read is resized, and this one's cannot - the "
                         "oversized stop stays in force and untrailed until it "
                         "is resized by hand (or Alpaca's ~90-day aged cancel "
                         "lets the lost-stop heal re-place it over the held "
@@ -12435,8 +12453,9 @@ class AlpacaLiveAdapter(BaseLiveAdapter):
         2026-12-14: ``42210000 qty cannot be changed for advanced orders``),
         so the resize is the maintenance pass's aged-stop replacement run on
         this one stop: every safety check of the heal (working book, exit in
-        flight, pending exit marker, ledger proof, entry attribution, quote,
-        session, through-market), a durable cancel intent, the cancel, a wait
+        flight, pending exit marker, ledger proof, entry attribution, quote -
+        waived for crypto, ``_crypto_resize_needs_no_quote`` -, session,
+        through-market), a durable cancel intent, the cancel, a wait
         for the whole protection group to leave the book, a re-read of the
         position and one replacement - an ``oco`` when a take-profit sibling
         still rests - over the quantity actually held. A crash after the
@@ -12459,10 +12478,13 @@ class AlpacaLiveAdapter(BaseLiveAdapter):
                 position = (qty, "sell" if qty > 0 else "buy")
                 if position[1] != stop.side:
                     return False
-                if abs(abs(qty) - round(abs(qty))) > self.position_qty_tolerance(symbol):
+                if not self._heal_quote_gap_is_structural(symbol) and abs(
+                    abs(qty) - round(abs(qty))
+                ) > self.position_qty_tolerance(symbol):
                     # The replacement is a GTC or OCO order, which Alpaca
-                    # refuses for a fraction: after the cancel neither it nor
-                    # the restore could be placed.
+                    # refuses for a fraction of a share: after the cancel
+                    # neither it nor the restore could be placed. Crypto takes
+                    # fractional GTC orders.
                     logger.warning(
                         "Alpaca protective-stop resize of %s on %s skipped: the "
                         "position is fractional and no replacement could cover it",
