@@ -117,6 +117,10 @@ class DaemonRuntime:
         # which the current block may be retried.
         self.ctrader_auth_failure_counts: dict[str, int] = {}
         self.ctrader_auth_retry_at: dict[str, float] = {}
+        #: Accounts whose current refusal has survived a successful token
+        #: refresh. Another one would only rotate the pair the healthy
+        #: accounts share.
+        self.ctrader_refresh_spent_accounts: set[str] = set()
         self.ctrader_account_credential_signatures: dict[str, str] = {}
         self.shutdown = (
             shutdown if shutdown is not None else ShutdownCoordinator()
@@ -172,6 +176,7 @@ class DaemonRuntime:
         self.ctrader_auth_blocked_accounts.discard(account_id)
         self.ctrader_auth_blocked_reasons.pop(account_id, None)
         self.ctrader_auth_failure_counts.pop(account_id, None)
+        self.ctrader_refresh_spent_accounts.discard(account_id)
         self.ctrader_auth_retry_at.pop(account_id, None)
 
     def release_due_ctrader_blocks(self) -> list[str]:

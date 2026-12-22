@@ -1639,10 +1639,11 @@ class CTraderLiveAdapter(BaseLiveAdapter, CTraderBrokerCloseScan):
         self._authenticated = False
         self._connect_lock = asyncio.Lock()
         self._refresh_lock = asyncio.Lock()
-        #: Whether "account not authorized" on connect is answered with a token
-        #: refresh. The daemon turns it off while it retries a refused account:
-        #: the pair is shared by all cTrader accounts, and a refusal of the
-        #: account (not of the token) has already survived one refresh.
+        #: Whether "account not authorized" is answered with a token refresh. A
+        #: new pair turns it off until a refused request or a connect succeeds:
+        #: the pair is shared by all cTrader accounts, and a refusal that
+        #: survived one refresh is about the account, not the token. The daemon
+        #: carries the "off" over to the adapter of its next retry.
         self.refresh_on_account_refusal = True
         # The access token the CURRENT session authenticated with ("" when no
         # session is authenticated). ``ProtoOAAccountsTokenInvalidatedEvent``
@@ -2444,7 +2445,7 @@ class CTraderLiveAdapter(BaseLiveAdapter, CTraderBrokerCloseScan):
                 error_code=error_code,
             )
             logger.warning(
-                "Account %s not authorized for token, skipping",
+                "Account %s not authorized for token",
                 self.ctid_trader_account_id,
                 extra={
                     "data": {
@@ -2786,6 +2787,8 @@ class CTraderLiveAdapter(BaseLiveAdapter, CTraderBrokerCloseScan):
             error_text = str(exc)
             if not _is_terminal_auth_error(error_code, error_text):
                 raise
+            if not self._may_refresh_after(error_code, error_text):
+                raise
             if not await self._rotate_token_pair_and_reauthenticate(
                 failed_access_token=access_token_before_send
             ):
@@ -2795,9 +2798,17 @@ class CTraderLiveAdapter(BaseLiveAdapter, CTraderBrokerCloseScan):
                 and self._ProtoOAAccountAuthRes is not None
             ):
                 self._authenticated = True
-            return await self._send_request_with_refresh_retry(
+            response = await self._send_request_with_refresh_retry(
                 request, timeout_seconds=timeout_seconds, _depth=_depth + 1
             )
+            if self._authenticated and not self._connect_lock.locked():
+                self.refresh_on_account_refusal = True
+            return response
+
+    def _may_refresh_after(self, error_code: str, error_text: str) -> bool:
+        return self.refresh_on_account_refusal or not _is_account_refusal(
+            error_code, error_text
+        )
 
     async def _rotate_token_pair_and_reauthenticate(
         self, *, failed_access_token: str | None = None
@@ -2831,6 +2842,7 @@ class CTraderLiveAdapter(BaseLiveAdapter, CTraderBrokerCloseScan):
             )
             if not refreshed:
                 return False
+            self.refresh_on_account_refusal = False
             if (
                 self._ProtoOAAccountAuthReq is None
                 or self._ProtoOAAccountAuthRes is None
@@ -2872,7 +2884,11 @@ class CTraderLiveAdapter(BaseLiveAdapter, CTraderBrokerCloseScan):
             return
         await self._send_application_auth()
         await self._send_account_auth_with_recovery()
-        await self._load_symbols_into_cache()
+        try:
+            await self._load_symbols_into_cache()
+        except CTraderApiError as exc:
+            self._raise_terminal_auth_from_api_error(exc)
+            raise
 
     async def _send_application_auth(self) -> None:
         app_auth_req = self._ProtoOAApplicationAuthReq()
@@ -2908,13 +2924,12 @@ class CTraderLiveAdapter(BaseLiveAdapter, CTraderBrokerCloseScan):
             return
         if not _is_terminal_auth_error(error_code, error_text):
             raise exc
-        may_refresh = True
-        if _is_account_refusal(error_code, error_text):
-            # One refresh answers the refusal. If the re-auth is refused as well,
-            # ``connect`` retries, and must not rotate the shared pair again.
-            may_refresh = self.refresh_on_account_refusal
-            self.refresh_on_account_refusal = False
-        if not may_refresh or not await self._rotate_token_pair_and_reauthenticate():
+        # One new pair answers the refusal. If the re-auth is refused as well,
+        # ``connect`` retries, and must not rotate the shared pair again.
+        if (
+            not self._may_refresh_after(error_code, error_text)
+            or not await self._rotate_token_pair_and_reauthenticate()
+        ):
             reason = exc.description or error_text or _CTRADER_AUTH_FAILURE_FALLBACK
             self._mark_terminal_auth_failure(reason, error_code=error_code)
             raise CTraderAuthTerminalError(reason, error_code=error_code) from exc
@@ -3731,6 +3746,7 @@ class CTraderLiveAdapter(BaseLiveAdapter, CTraderBrokerCloseScan):
                         },
                     )
                     await self._reconcile_after_connect()
+                    self.refresh_on_account_refusal = True
                     return
                 except asyncio.CancelledError:
                     self._teardown_client()
