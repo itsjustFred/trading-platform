@@ -209,8 +209,8 @@ list of its group explains it (`shared/venue_calendar.py::closure_group`,
 | `eu_index` | European indices | 25 December, 1 January, Good Friday |
 
 At most 12 hours of trading time may be missing beside the closure; daily bars
-may miss no trading day at all. Early closes (24 December, 31 December,
-Thanksgiving) are trading days and excuse nothing. Every other symbol, gas and
+may miss no trading day at all. Early closes (24 December unless listed above,
+31 December, Thanksgiving) are trading days and excuse nothing. Every other symbol, gas and
 diesel included, has no list and its gaps are refused. A list needs both the
 exchange's holiday rule and the published bars behind it.
 
