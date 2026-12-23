@@ -292,7 +292,9 @@ def run_auto_agent(
         python_body = _extract_python_response(python_response)
         python_code = _assemble_strategy_module(meta_source, python_body)
 
-        screening = screen_strategy_source(python_code)
+        # Screen exactly the bytes that are written below.
+        strategy_bytes = (python_code.rstrip() + "\n").encode("utf-8")
+        screening = screen_strategy_source(strategy_bytes)
         if not screening.allowed:
             for finding in screening.findings:
                 _log(
@@ -317,7 +319,7 @@ def run_auto_agent(
             approval_path_for(artifacts.strategy_path).unlink(missing_ok=True)
             mark_generated_strategy(artifacts.strategy_path, strategies_root=STRATEGIES_DIR)
             artifacts.strategy_path.parent.mkdir(parents=True, exist_ok=True)
-            artifacts.strategy_path.write_text(python_code.rstrip() + "\n", encoding="utf-8")
+            artifacts.strategy_path.write_bytes(strategy_bytes)
         except OSError:
             generated_marker_path_for(artifacts.strategy_path).unlink(missing_ok=True)
             raise

@@ -187,6 +187,7 @@ def convert(src: Path, dst: Path) -> None:
             continue
         emit_row(cells)
 
+    out.append("</table>")
     out.append("</body></html>")
     dst.write_text("\n".join(out) + "\n", encoding="utf-8")
     print(f"wrote {dst}")

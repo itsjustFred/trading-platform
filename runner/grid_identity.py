@@ -39,6 +39,7 @@ from typing import Any, Iterable, Mapping, Sequence
 
 from data_tools.file_fingerprint import file_fingerprint
 from runner.engines.rules import RuleSetInput, canonical_rule_set
+from runner.stats import STATS_CONVENTION_VERSION
 from shared import ohlcv_store
 from shared.constants import DATA_DIR
 
@@ -54,8 +55,10 @@ GRID_IDENTITY_VERSION = 1
 #:
 #: 2: net-of-fees window accounting, calendar-consistent daily returns on both
 #:    daily-equity paths, ratios undefined on an unreadable clock (#107/#113).
+#: 3: percent-risk sizes are floored to the declared ``lot_step`` (#746).
+#: 4: the shared-equity replay floors ``broker_volume`` sizes once (#806).
 #: Unversioned (pre-#113) artifacts carry no value and therefore never match.
-ACCOUNTING_VERSION = 2
+ACCOUNTING_VERSION = 4
 
 #: Where the identity lives inside a persisted ``BacktestResult``.
 GRID_IDENTITY_KEY = "grid_identity"
@@ -190,6 +193,7 @@ def cell_identity(
     """
     config = {
         "accounting_version": ACCOUNTING_VERSION,
+        "stats_convention_version": STATS_CONVENTION_VERSION,
         "engine": str(engine or "").strip().lower(),
         "strategy_slug": Path(str(strategy)).stem,
         "strategy_sha256": strategy_source_sha256(strategy),
@@ -317,6 +321,10 @@ def data_staleness_reason(identity: Any) -> str | None:
         return "artifact carries no grid identity"
     if identity.get("version") != GRID_IDENTITY_VERSION:
         return f"grid identity version {identity.get('version')!r} is not {GRID_IDENTITY_VERSION}"
+    config = identity.get("config")
+    convention = config.get("stats_convention_version") if isinstance(config, dict) else None
+    if convention != STATS_CONVENTION_VERSION:
+        return f"stats convention version {convention!r} is not {STATS_CONVENTION_VERSION}"
     data = identity.get("data")
     if not isinstance(data, dict):
         return "the recorded data half could not be established"

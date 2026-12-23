@@ -2,7 +2,7 @@
 
 ## Quelle
 - Original: Pine Script v6 (`rndm_stuff/QG-30Min_ES_Breakout_Strategy.pine`), Kommentar-Link: `https://discord.com/channels/1230977283888648315/1387506825603059762/1387506825603059762`
-- Version: 1.1.0 (Time-Exit eine Bar frueher, kein exit_price fuer den Market-Exit)
+- Version: 1.1.1 (1.1.1: ein Entry aus dem Warm-up vor dem Trading-Start oeffnet keine simulierte Position mehr, #849; 1.1.0: Time-Exit eine Bar frueher, kein exit_price fuer den Market-Exit)
 - Konvertiert: 2026-05-04, source-faithful Fix: 2026-09-09 (Fade-Semantik, Short-Level, Exit-Zeit direkt am Pine verifiziert)
 
 ## Kernlogik

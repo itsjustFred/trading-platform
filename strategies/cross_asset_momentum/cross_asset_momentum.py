@@ -34,7 +34,7 @@ The source is a MULTI-ASSET system; this adapter runs one symbol:
 
 STRATEGY_META = {
     "name": "Cross-Asset Momentum",
-    "version": "1.2.0",
+    "version": "1.2.1",
     "source_url": "https://github.com/desenyon/quantconnect-strategies/blob/main/cross_asset_momentum.py",
     "notes": (
         "Single-symbol proxy of a multi-asset system. Source-exact: "
@@ -61,6 +61,7 @@ import pandas as pd
 
 from shared.indicators import presets
 from shared.strategy_markers import entry_exit_markers
+from shared.trading_start import first_entry_bar
 
 
 def generate_signals(df: pd.DataFrame, params: dict):
@@ -100,8 +101,9 @@ def generate_signals(df: pd.DataFrame, params: dict):
     active_stop = np.nan
     warmup = max(lookbacks) + vol_window
 
+    first_entry = first_entry_bar(df)
     for i in range(warmup, len(df)):
-        if not in_trade and bool(entry_cond.iloc[i]):
+        if not in_trade and i >= first_entry and bool(entry_cond.iloc[i]):
             entries.iloc[i] = True
             in_trade = True
             if use_atr_stop:

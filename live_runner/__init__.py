@@ -2,6 +2,12 @@
 
 from typing import Any
 
+from shared import loaded_code
+
+# First thing any process that can submit orders does: record what it imports,
+# so the promotion gate can tell loaded code from the files on disk (#736).
+loaded_code.install()
+
 # The names below are provided lazily by __getattr__, so F822 (preview) cannot see them.
 __all__ = ["AlpacaLiveAdapter", "BaseLiveAdapter", "CTraderLiveAdapter"]  # noqa: F822
 

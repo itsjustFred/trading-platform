@@ -1,5 +1,6 @@
-import { memo, useMemo, useState } from "react";
+import { memo, useLayoutEffect, useMemo, useRef, useState, type ComponentProps } from "react";
 
+import { sparklineSeries } from "../lib/sparkline";
 import { formatSignedPercent } from "../lib/statFormat";
 
 /**
@@ -23,13 +24,13 @@ export const Sparkline = memo(function Sparkline({
   startDate?: string;
   endDate?: string;
 }>): React.ReactElement | null {
-  const normalized = useMemo(
-    () =>
-      Array.isArray(data)
-        ? data.filter((value) => Number.isFinite(value)).map(Number)
-        : [],
-    [data],
+  // Reduced to what the width can show; min/max come from a loop, never a
+  // spread, so a six-figure balance history cannot overflow the call stack.
+  const series = useMemo(
+    () => sparklineSeries(Array.isArray(data) ? data : [], width),
+    [data, width],
   );
+  const normalized = series.values;
   const [hoverIndex, setHoverIndex] = useState<number | null>(null);
 
   // Drawdown of each point against the running peak up to that point.
@@ -55,8 +56,7 @@ export const Sparkline = memo(function Sparkline({
 
   if (normalized.length < 2) return null;
 
-  const min = Math.min(...normalized);
-  const max = Math.max(...normalized);
+  const { min, max } = series;
   const range = max - min || 1;
   const lastValue = normalized.at(-1) ?? normalized[0];
   const profitable =
@@ -109,9 +109,11 @@ export const Sparkline = memo(function Sparkline({
     hoverDate = new Date(
       parsedStart +
         ((parsedEnd - parsedStart) * hoverIdx) / (normalized.length - 1),
-    ).toLocaleDateString("de-DE");
+    )
+      .toISOString()
+      .slice(0, 10);
   }
-  const hoverPointLabel = hoverIdx == null ? "" : `Punkt ${hoverIdx + 1}`;
+  const hoverPointLabel = hoverIdx == null ? "" : `Point ${hoverIdx + 1}`;
 
   return (
     <div style={{ position: "relative", width, height, overflow: "visible" }}>
@@ -210,3 +212,26 @@ export const Sparkline = memo(function Sparkline({
     </div>
   );
 });
+
+/** Sparkline as wide as its container, following it on resize. */
+export function FluidSparkline(props: Readonly<Omit<ComponentProps<typeof Sparkline>, "width">>) {
+  const containerRef = useRef<HTMLDivElement>(null);
+  const [width, setWidth] = useState(0);
+
+  useLayoutEffect(() => {
+    const container = containerRef.current;
+    if (!container) return;
+    const measure = () => setWidth(Math.floor(container.clientWidth));
+    measure();
+    const observer = new ResizeObserver(measure);
+    observer.observe(container);
+    return () => observer.disconnect();
+  }, []);
+
+  // min-w-0: the svg must never keep a shrinking card at its old width.
+  return (
+    <div ref={containerRef} className="w-full min-w-0" style={{ height: props.height }}>
+      {width > 0 ? <Sparkline {...props} width={width} /> : null}
+    </div>
+  );
+}
