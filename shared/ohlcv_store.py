@@ -53,6 +53,7 @@ __all__ = [
     "bound_has_time",
     "data_path",
     "dataset_bounds",
+    "declared_stat_problems",
     "default_asset_class",
     "entry_for_path",
     "find_dataset",
@@ -1453,6 +1454,41 @@ def dataset_bounds(entry: DatasetEntry) -> tuple[pd.Timestamp, pd.Timestamp] | N
     return min(lows), max(highs)
 
 
+def declared_stat_problems(path: str | Path, file_meta: Any) -> list[str]:
+    """Differences between a parquet file and its manifest ``files`` entry.
+
+    Compares ``rows``, ``first`` and ``last``; a stat the entry does not
+    declare is not checked. Timestamps are compared as instants because the
+    writers spell them differently (``str`` vs ``isoformat``). ``columns`` is
+    left out on purpose: the Dukascopy pipeline skips a rewrite when only the
+    column names differ, so the entry may legitimately name others than the
+    file. Reads the footer, plus one boundary row group where it carries no
+    timestamp statistics.
+    """
+    import pyarrow.parquet as pq
+
+    meta = file_meta if isinstance(file_meta, Mapping) else {}
+    try:
+        parquet = pq.ParquetFile(str(path))
+        actual_rows = int(parquet.metadata.num_rows)
+        # Every row group's statistics; the boundary rows only when some are missing.
+        bounds = timestamp_bounds_from_parquet(
+            parquet, stats_only=True
+        ) or timestamp_bounds_from_parquet(parquet, verify_edges=False)
+    except (OSError, ValueError) as exc:
+        return [f"unreadable ({type(exc).__name__})"]
+    problems: list[str] = []
+    expected_rows = meta.get("rows")
+    if expected_rows is not None and actual_rows != expected_rows:
+        problems.append(f"rows mismatch (manifest {expected_rows}, file {actual_rows})")
+    for name, actual in zip(("first", "last"), bounds or (), strict=False):
+        expected = meta.get(name)
+        # An unparseable stat is None here and so differs from every bar.
+        if expected and _boundary_timestamp(expected) != actual:
+            problems.append(f"{name} mismatch (manifest {expected}, file {actual})")
+    return problems
+
+
 def _parquet_row_count(path: Path) -> int | None:
     import pyarrow.parquet as pq
 
@@ -1490,34 +1526,10 @@ def _validate_symbol_meta(
         if not path.is_file():
             problems.append(f"{label}: declared file missing on disk: {filename}")
             continue
-        expected_rows, expected_first, expected_last = _file_stat(file_meta)
-        actual_rows = _parquet_row_count(path)
-        if actual_rows is not None and expected_rows and actual_rows != expected_rows:
-            problems.append(
-                f"{label}: {filename} rows mismatch "
-                f"(manifest {expected_rows}, file {actual_rows})"
-            )
-        bounds = timestamp_bounds(path)
-        if bounds is not None:
-            first, last = bounds
-            if expected_first:
-                try:
-                    if pd.Timestamp(expected_first) != first:
-                        problems.append(
-                            f"{label}: {filename} first mismatch "
-                            f"(manifest {expected_first}, file {first})"
-                        )
-                except (TypeError, ValueError):
-                    problems.append(f"{label}: {filename} has unparseable 'first'")
-            if expected_last:
-                try:
-                    if pd.Timestamp(expected_last) != last:
-                        problems.append(
-                            f"{label}: {filename} last mismatch "
-                            f"(manifest {expected_last}, file {last})"
-                        )
-                except (TypeError, ValueError):
-                    problems.append(f"{label}: {filename} has unparseable 'last'")
+        problems.extend(
+            f"{label}: {filename} {problem}"
+            for problem in declared_stat_problems(path, file_meta)
+        )
     return problems
 
 

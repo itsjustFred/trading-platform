@@ -3,7 +3,8 @@ description: >-
   Sync the requested OHLCV files from the tp-ohlcv R2 mirror into a local
   data root, and expose that root as the `data-root` output. Only the
   requested symbols/timeframes are downloaded — never the whole bucket, and
-  never re-uploaded as an artifact (the repository is public).
+  never re-uploaded as an artifact (the repository is public). Fails when
+  the files and the manifest are not from the same upload.
 
   IMPORTANT: composite actions cannot select a GitHub environment, so the
   CALLING JOB must declare `environment: cloudflare_r2` for the R2_*
