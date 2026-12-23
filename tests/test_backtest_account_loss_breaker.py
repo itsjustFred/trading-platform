@@ -953,8 +953,8 @@ def test_a_probe_that_never_gates_is_already_the_fixed_point(tmp_path, monkeypat
     assert result.meta.data["rules"]["loss_breaker"]["account"]["trips"] == 0
 
 
-# Seeded random long/short churn on three seeded hourly random walks: dozens
-# of daily account latches over a month. Each latch moves the next pass's
+# Seeded random long/short churn on three seeded hourly random walks: a tight
+# daily limit latches the account on every one of twelve days. Each latch moves the next pass's
 # trades, so the fixed point needs more passes than the old constant cap of
 # five allowed (this run raised under it); the progress rule converges.
 _STRATEGY_SEEDED_RANDOM = '''
@@ -992,7 +992,7 @@ def _random_walk_frame(seed: int, offset: int, days: int) -> pd.DataFrame:
     )
 
 
-def test_a_many_latch_month_converges_past_the_old_pass_cap(tmp_path, monkeypatch):
+def test_a_many_latch_run_converges_past_the_old_pass_cap(tmp_path, monkeypatch):
     from runner.engines import native_adapter
 
     passes: list[object] = []
@@ -1005,13 +1005,13 @@ def test_a_many_latch_month_converges_past_the_old_pass_cap(tmp_path, monkeypatc
 
     monkeypatch.setattr(native_adapter, "build_account_loss_breaker_schedule", spy)
     for offset, symbol in enumerate(("AAA", "BBB", "CCC")):
-        _write_symbol(tmp_path, symbol, _random_walk_frame(9, offset, 30))
+        _write_symbol(tmp_path, symbol, _random_walk_frame(9, offset, 12))
     result = _run_adapter(
         tmp_path,
         ["AAA", "BBB", "CCC"],
-        rules={"loss_breaker": {"daily_loss_fraction": 0.01}},
+        rules={"loss_breaker": {"daily_loss_fraction": 0.003}},
         strategy_src=_STRATEGY_SEEDED_RANDOM,
-        end_date="2024-01-30",
+        end_date="2024-01-12",
     )
     assert len(passes) > 5
     account = result.meta.data["rules"]["loss_breaker"]["account"]
@@ -1050,7 +1050,7 @@ def test_a_symbol_loss_the_account_offsets_never_gates_a_multi_symbol_run(tmp_pa
 
 @pytest.mark.parametrize(
     ("seed", "drawdown", "signal_exit_fill"),
-    [(0, 0.025, "next_open"), (1, 0.02, "close")],
+    [(27, 0.025, "next_open"), (9, 0.02, "close")],
 )
 def test_flatten_costs_do_not_feed_back_into_the_latching_observation(
     tmp_path, seed, drawdown, signal_exit_fill
@@ -1064,8 +1064,11 @@ def test_flatten_costs_do_not_feed_back_into_the_latching_observation(
     # own exits, and its legs are observed just after T. Both cases raised
     # "did not reach a fixed point" before — the guard here is that the run
     # completes; the assertions only prove the scenario really flattened.
+    # The seeds are picked, not arbitrary: on this five-day window the first
+    # case raises with NB1 reintroduced and the second with NB2, while most
+    # seeds converge either way. Recheck both when changing a seed or window.
     for offset, symbol in enumerate(("AAA", "BBB", "CCC")):
-        _write_symbol(tmp_path, symbol, _random_walk_frame(seed, offset, 30))
+        _write_symbol(tmp_path, symbol, _random_walk_frame(seed, offset, 5))
     result = _run_adapter(
         tmp_path,
         ["AAA", "BBB", "CCC"],
@@ -1077,7 +1080,7 @@ def test_flatten_costs_do_not_feed_back_into_the_latching_observation(
             }
         },
         strategy_src=_STRATEGY_SEEDED_RANDOM,
-        end_date="2024-01-30",
+        end_date="2024-01-05",
         parameters={"fee_rate": 0.0005, "slippage": "none"},
         signal_exit_fill=signal_exit_fill,
     )

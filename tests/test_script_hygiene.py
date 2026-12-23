@@ -11,7 +11,6 @@ import json
 import secrets
 import subprocess
 import sys
-import time
 from pathlib import Path
 from unittest.mock import patch
 
@@ -113,30 +112,29 @@ def test_acquire_lock_never_deletes_a_live_lock(queue_runner) -> None:
             sys.executable,
             "-c",
             (
-                "import fcntl, sys, time\n"
+                "import fcntl, sys\n"
                 "f = open(sys.argv[1], 'a+')\n"
                 "fcntl.flock(f.fileno(), fcntl.LOCK_EX)\n"
                 "f.write('held\\n'); f.flush()\n"
-                "time.sleep(15)\n"
+                "print('held', flush=True)\n"
+                "sys.stdin.read()\n"
             ),
             str(module.LOCK_PATH),
         ],
         env=sandboxed_env(),
+        stdin=subprocess.PIPE,
+        stdout=subprocess.PIPE,
+        text=True,
     )
     try:
-        deadline = time.time() + 5
-        while time.time() < deadline:
-            try:
-                if module.LOCK_PATH.read_text(encoding="utf-8") == "held\n":
-                    break
-            except FileNotFoundError:
-                pass
-            time.sleep(0.05)
+        # The holder reports once it owns the lock, then keeps it until it is killed.
+        assert holder.stdout is not None
+        assert holder.stdout.readline() == "held\n"
 
         acquired = module.acquire_lock()
     finally:
         holder.kill()
-        holder.wait()
+        holder.communicate()
 
     assert acquired is False, "a live flock must block a second acquirer"
     assert module.LOCK_PATH.exists(), "a live lock must never be deleted"

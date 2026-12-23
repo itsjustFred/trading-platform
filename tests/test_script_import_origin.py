@@ -352,6 +352,51 @@ def test_a_direct_run_is_refused_even_when_the_installed_tree_is_this_checkout(
     assert "refusing to run" not in module.stderr, module.stderr
 
 
+#: Runs every named script as ``python scripts/<name>.py --help`` would, each in its own
+#: fork of one interpreter. Starting an interpreter per script spent nearly all of its time
+#: importing the same third-party libraries again; here they are loaded once, before the
+#: first fork. ``shared`` and the guard module must not be: every script has to resolve
+#: those itself, so the runner refuses to start once one of them is loaded.
+_ROSTER_RUNNER = """
+import importlib, os, runpy, sys, traceback
+
+scripts_dir, output_dir, *names = sys.argv[1:]
+for library in ("aiohttp", "pandas", "pyarrow.parquet", "pydantic", "scipy.optimize",
+                "sqlmodel", "yaml", "yfinance"):
+    try:
+        importlib.import_module(library)
+    except ImportError:
+        pass  # only a preload: a script that needs it reports it itself
+early = sorted(m for m in sys.modules if m.split(".")[0] in {"shared", "scripts", "import_origin"})
+if early:
+    sys.exit(f"loaded before any script ran: {early}")
+sys.path[0] = scripts_dir  # what a direct run puts there; `-c` left ''
+
+for name in names:
+    pid = os.fork()
+    if pid == 0:
+        code = 1
+        try:
+            log = os.open(os.path.join(output_dir, name + ".stderr"), os.O_CREAT | os.O_WRONLY)
+            os.dup2(log, 2)
+            path = os.path.join(scripts_dir, name + ".py")
+            sys.argv = [path, "--help"]
+            try:
+                runpy.run_path(path, run_name="__main__")
+                code = 0
+            except SystemExit as exc:
+                code = exc.code if isinstance(exc.code, int) else int(exc.code is not None)
+            except BaseException:
+                traceback.print_exc()
+            sys.stderr.flush()
+        finally:
+            os._exit(code)
+    _, status = os.waitpid(pid, 0)
+    with open(os.path.join(output_dir, name + ".rc"), "w", encoding="utf-8") as result:
+        result.write(str(os.waitstatus_to_exitcode(status)))
+"""
+
+
 def test_every_guarded_script_reaches_the_shared_guard_module(tmp_path: Path) -> None:
     """The roster, executed rather than read: each script refuses a foreign `shared` itself.
 
@@ -360,22 +405,27 @@ def test_every_guarded_script_reaches_the_shared_guard_module(tmp_path: Path) ->
     dropped, the wrong helper name - fails here instead of in production.
     """
     site = _divergent_site(tmp_path)
+    names = _guarded_script_names()
+    output_dir = tmp_path / "roster"
+    output_dir.mkdir()
     # The divergent site goes first on the child's PYTHONPATH, ahead of the
     # sandbox's own entries: that is the tree the child must refuse, and it has
     # to win the resolution for the refusal to mean anything.
-    env_extra = {"PYTHONPATH": str(site)}
+    runner = subprocess.run(
+        [sys.executable, "-c", _ROSTER_RUNNER, str(SCRIPTS_DIR), str(output_dir), *names],
+        capture_output=True,
+        text=True,
+        cwd=str(tmp_path),
+        env=sandboxed_env(PYTHONPATH=str(site)),
+        timeout=600,
+    )
+    assert runner.returncode == 0, runner.stdout + runner.stderr
     offenders = []
-    for name in _guarded_script_names():
-        result = subprocess.run(
-            [sys.executable, str(SCRIPTS_DIR / f"{name}.py"), "--help"],
-            capture_output=True,
-            text=True,
-            cwd=str(tmp_path),
-            env=sandboxed_env(**env_extra),
-            timeout=600,
-        )
-        if "refusing to run" not in result.stderr or result.returncode == 0:
-            offenders.append(f"{name} (rc={result.returncode})")
+    for name in names:
+        returncode = int((output_dir / f"{name}.rc").read_text(encoding="utf-8"))
+        stderr = (output_dir / f"{name}.stderr").read_text(encoding="utf-8")
+        if "refusing to run" not in stderr or returncode == 0:
+            offenders.append(f"{name} (rc={returncode})")
     assert not offenders, (
         "these scripts import `shared` but did not refuse a foreign tree when run directly, so "
         f"their guard is not wired to scripts/import_origin.py: {offenders}"
