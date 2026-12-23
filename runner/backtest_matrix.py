@@ -544,15 +544,19 @@ def build_strategy_overview(rows: list[dict[str, Any]]) -> list[dict[str, Any]]:
 
     overview: list[dict[str, Any]] = []
     for strategy, strategy_rows in by_strategy.items():
-        ok_rows = [row for row in strategy_rows if row.get("status") == "ok"]
-        sharpe_values = [_safe_float(row.get("sharpe_ratio")) for row in ok_rows]
+        # A cell reused by a resumed run carries the same measured stats as one
+        # computed now, so both are ranked.
+        measured_rows = [
+            row for row in strategy_rows if row.get("status") in {"ok", "skipped_existing"}
+        ]
+        sharpe_values = [_safe_float(row.get("sharpe_ratio")) for row in measured_rows]
         sharpe_values = [value for value in sharpe_values if value is not None]
-        trade_values = [_safe_float(row.get("total_trades")) for row in ok_rows]
+        trade_values = [_safe_float(row.get("total_trades")) for row in measured_rows]
         trade_values = [int(value) for value in trade_values if value is not None]
-        return_values = [_safe_float(row.get("net_profit_pct")) for row in ok_rows]
+        return_values = [_safe_float(row.get("net_profit_pct")) for row in measured_rows]
         return_values = [value for value in return_values if value is not None]
         ranked_rows = [
-            row for row in ok_rows if _safe_float(row.get("sharpe_ratio")) is not None
+            row for row in measured_rows if _safe_float(row.get("sharpe_ratio")) is not None
         ]
         # Without a measured Sharpe no cell is the best one.
         best_row = max(
@@ -566,10 +570,10 @@ def build_strategy_overview(rows: list[dict[str, Any]]) -> list[dict[str, Any]]:
         overview.append(
             {
                 "strategy": strategy,
-                "strategy_name": ok_rows[0].get("strategy_name")
-                if ok_rows
+                "strategy_name": measured_rows[0].get("strategy_name")
+                if measured_rows
                 else strategy_rows[0].get("strategy_name"),
-                "ok_cells": len(ok_rows),
+                "ok_cells": sum(1 for row in strategy_rows if row.get("status") == "ok"),
                 "failed_cells": sum(1 for row in strategy_rows if row.get("status") == "failed"),
                 "skipped_existing_cells": sum(
                     1 for row in strategy_rows if row.get("status") == "skipped_existing"
