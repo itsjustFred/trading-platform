@@ -212,10 +212,6 @@ function BacktestForm({
   const strategyParameters =
     strategyDetailQuery.data?.parameters ?? activeMeta?.parameters;
   const strategyFeeDefaults = hasStrategyFeeDefaults(strategyParameters);
-  const engine =
-    (strategyDetailQuery.data?.engine ?? activeMeta?.engine) === "pynecore"
-      ? "pynecore"
-      : "native";
 
   const autoLeverage = defaultLeverageForCategory(
     categoryForSymbol(data.categories, symbols[0] ?? ""),
@@ -344,7 +340,6 @@ function BacktestForm({
     event.preventDefault();
     if (running) return;
     const result = buildBacktestPayload(effectiveForm, {
-      engine,
       strategyFeeDefaults,
     });
     if (!result.ok) {

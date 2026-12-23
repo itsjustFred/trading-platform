@@ -9,7 +9,7 @@ These tests document the agreed behavior of the viewer backend:
 - Data file deletion is contained to the resolved OHLCV data tree with a
   parquet-only extension whitelist.
 - Bulk-delete endpoints never turn a client id into an unlink path.
-- CSV signal replay and resample subprocesses only accept paths inside the
+- Resample subprocesses only accept paths inside the
   OHLCV data tree.
 """
 
@@ -19,7 +19,6 @@ import json
 import tempfile
 import uuid
 from pathlib import Path
-from types import SimpleNamespace
 
 import pandas as pd
 import pytest
@@ -800,109 +799,6 @@ def test_portfolio_rename_unsafe_id_with_db_record_returns_404(
 
 
 # ---------------------------------------------------------------------------
-# Seam 6: CSV signal replay containment
-# ---------------------------------------------------------------------------
-
-
-def test_signal_replay_rejects_csv_outside_data_dir(security_client, tmp_path):
-    outside = Path(tempfile.mkdtemp()) / "signals.csv"
-    outside.write_text("Symbol;Action\nAAPL;buy\n", encoding="utf-8")
-
-    response = security_client.post(
-        "/api/backtests/run-from-signals",
-        json={
-            "signal_source": "csv",
-            "filepath": str(outside),
-            "start_date": "2024-01-01",
-            "end_date": "2024-01-31",
-        },
-    )
-
-    assert response.status_code == 403
-
-
-def test_signal_replay_accepts_csv_inside_data_dir(
-    security_client, tmp_path, monkeypatch
-):
-
-    csv_path = tmp_path / "signals" / "signals_demo.csv"
-    csv_path.parent.mkdir(parents=True, exist_ok=True)
-    csv_path.write_text(
-        "Symbol;Signal Price;Datum;Zeit;Signal Type\n"
-        "AAPL;173,79;2026-02-23;09:32:00-05:00;BUY\n"
-        "AAPL;175,10;2026-02-23;10:07:00-05:00;SELL\n",
-        encoding="utf-8",
-    )
-
-    captured: dict[str, object] = {}
-
-    class _FakeAdapter:
-        def __init__(self, **kwargs):
-            captured["adapter_kwargs"] = kwargs
-
-        def run(self, **kwargs):
-            from shared.models import (
-                BacktestMeta,
-                BacktestResult,
-                EquityPoint,
-            )
-
-            meta = BacktestMeta(
-                id=f"replay-{uuid.uuid4().hex[:8]}",
-                created_at="2026-03-11T10:00:00Z",
-                engine="native",
-                strategies=["CSV signals"],
-                backtest_start="2024-01-01",
-                backtest_end="2024-01-31",
-                initial_capital=100000.0,
-                duration_days=30,
-                data={"symbols": ["AAPL"], "timeframes": ["1h"]},
-            )
-            result = BacktestResult(
-                meta=meta,
-                trades=[],
-                equity_curve=[EquityPoint(time="2024-01-02T00:00:00Z", equity=100000.0)],
-            )
-            captured["run_kwargs"] = kwargs
-            return result
-
-    monkeypatch.setattr(viewer.routers.backtests, "SignalReplayAdapter", _FakeAdapter)
-    monkeypatch.setattr(shared.backtest_store, "save_result_to_sqlite", lambda _r: None)
-    monkeypatch.setattr(viewer.http_helpers, "_upsert_backtest_meta_cache", lambda _i: None)
-    monkeypatch.setattr(
-        viewer.http_helpers,
-        "legacy_viewer",
-        SimpleNamespace(
-            _load_ohlcv_df=lambda symbol, timeframe, **_kwargs: pd.DataFrame(
-                {
-                    "timestamp": pd.date_range("2024-01-01T00:00:00Z", periods=4, freq="1h"),
-                    "open": [1.0] * 4,
-                    "high": [1.1] * 4,
-                    "low": [0.9] * 4,
-                    "close": [1.05] * 4,
-                    "volume": [10] * 4,
-                }
-            ),
-            BARS_BEFORE=60,
-            BARS_AFTER=25,
-        ),
-    )
-
-    response = security_client.post(
-        "/api/backtests/run-from-signals",
-        json={
-            "signal_source": "csv",
-            "filepath": str(csv_path),
-            "start_date": "2026-02-23",
-            "end_date": "2026-02-24",
-            "fees_zero": True,
-        },
-    )
-
-    assert response.status_code == 202, response.text
-
-
-# ---------------------------------------------------------------------------
 # Seam 7: resample containment
 # ---------------------------------------------------------------------------
 
@@ -1412,107 +1308,6 @@ def test_viewer_ohlcv_loader_reads_bid_ask_only_dukascopy_schema(
     core._OHLCV_DF_CACHE.clear()
 
 
-def _write_two_sided_store_ohlcv(tmp_path, *, spread: float, rows: int = 30) -> None:
-    prices = {"open": 100.0, "high": 101.0, "low": 99.0, "close": 100.0}
-    _write_store_ohlcv(
-        tmp_path,
-        "dukascopy",
-        "EURUSD",
-        "1h",
-        asset_class="forex",
-        frame=pd.DataFrame(
-            {
-                "timestamp": pd.date_range("2024-01-01", periods=rows, freq="h", tz="UTC"),
-                **{f"bid_{column}": [price] * rows for column, price in prices.items()},
-                **{f"ask_{column}": [price + spread] * rows for column, price in prices.items()},
-                "bid_volume": [1000.0] * rows,
-            }
-        ),
-    )
-
-
-def test_viewer_ohlcv_loader_keeps_the_ask_side_only_on_request(monkeypatch, tmp_path):
-    """The two views of one file must not answer for each other from the cache."""
-    from viewer import core
-
-    monkeypatch.setattr(core, "DATA_DIR", tmp_path)
-    monkeypatch.setattr(viewer.http_helpers, "DATA_DIR", core.DATA_DIR)
-    core._OHLCV_DF_CACHE.clear()
-    _write_two_sided_store_ohlcv(tmp_path, spread=0.5)
-
-    for _ in range(2):
-        chart = core._load_ohlcv_df("EURUSD", "1h")
-        replay = core._load_ohlcv_df("EURUSD", "1h", ask_side=True)
-        assert list(chart.columns) == core._OHLCV_COLUMNS
-        assert replay["close"].tolist() == [100.0] * 30
-        assert replay["ask_close"].tolist() == [100.5] * 30
-        assert "ask_volume" not in replay.columns
-    core._OHLCV_DF_CACHE.clear()
-
-
-@pytest.mark.parametrize("above_row_budget", [False, True])
-def test_signal_replay_charges_the_stored_ask_side(
-    viewer_client, monkeypatch, tmp_path, above_row_budget
-):
-    """A saved replay on bid/ask data must pay the quoted spread, not a bps guess.
-
-    #805: also from a file with more rows than the budget; only the replayed
-    days count.
-    """
-    import threading
-
-    from viewer import core
-
-    monkeypatch.setattr(core, "DATA_DIR", tmp_path)
-    monkeypatch.setattr(viewer.http_helpers, "DATA_DIR", core.DATA_DIR)
-    core._OHLCV_DF_CACHE.clear()
-    _write_two_sided_store_ohlcv(tmp_path, spread=0.5, rows=100)
-    if above_row_budget:
-        monkeypatch.setattr(core, "_OHLCV_MAX_ROWS", 60)
-    saved = []
-    real_adapter = viewer.routers.backtests.SignalReplayAdapter
-
-    class _RecordingAdapter(real_adapter):
-        def run(self, **kwargs):
-            result = super().run(**kwargs)
-            saved.append(result)
-            return result
-
-    monkeypatch.setattr(viewer.routers.backtests, "SignalReplayAdapter", _RecordingAdapter)
-
-    response = viewer_client.post(
-        "/api/backtests/run-signals",
-        json={
-            "signals": [
-                {
-                    "timestamp": "2024-01-01T12:00:00Z",
-                    "symbol": "EURUSD",
-                    "action": "buy",
-                    "entry_price": 100.0,
-                    "stop_loss": 90.0,
-                    "take_profit": 120.0,
-                    "timeframe": "1h",
-                }
-            ],
-            "start_date": "2024-01-01",
-            "end_date": "2024-01-02",
-            "timeframe": "1h",
-            "auto_download": False,
-            "fees_zero": True,
-        },
-    )
-    assert response.status_code == 202
-    thread = viewer.http_helpers.DATA_TASKS[response.json()["task_id"]]["thread"]
-    assert isinstance(thread, threading.Thread)
-    thread.join(timeout=30)
-    assert not thread.is_alive()
-
-    assert len(saved) == 1
-    assert saved[0].meta.data["slippage"]["models"]["EURUSD"]["price_basis"] == "bid_ask"
-    assert [trade.entry_price for trade in saved[0].trades] == [pytest.approx(100.5)]
-    core._OHLCV_DF_CACHE.clear()
-
-
 def test_viewer_ohlcv_loader_rejects_mixed_case_schema_missing_canonical_column(
     monkeypatch, tmp_path
 ):
@@ -1676,12 +1471,12 @@ def test_a_time_range_reads_a_file_above_the_row_budget(monkeypatch, tmp_path, f
     stamps = pd.date_range("2024-01-01T00:00:00Z", periods=40, freq="1h")
 
     loaded = core._load_ohlcv_df(
-        "EURUSD", "1h", ask_side=True, time_range=(stamps[first], stamps[last])
+        "EURUSD", "1h", time_range=(stamps[first], stamps[last])
     )
 
     assert loaded is not None
     assert list(loaded["timestamp"]) == list(stamps[first : last + 1])
-    assert set(loaded["ask_close"]) == {1.1}
+    assert set(loaded["close"]) == {1.0}
     # A partial frame must never answer a later request for the whole file.
     assert not core._OHLCV_DF_CACHE
 

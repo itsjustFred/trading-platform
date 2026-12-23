@@ -8,8 +8,8 @@ Map of the top-level packages. Detail lives in the linked docs; decisions in
 - `runner/` — backtesting. `runner/engine.py` + `runner/engine_pkg/` is the
   native event-based engine (`TradeEngine`); `runner/engines/` holds the
   engine adapters (`native_adapter.py` is the single strategy engine going
-  per the native-single-strategy-engine ADR / #318 and #484; `pynecore`, `lean` and
-  `signal_replay` adapters are frozen). Also the CLI (`cli.py`), grid/matrix
+  per the native-single-strategy-engine ADR / #318 and #484 — the only
+  engine after #318 removed every other adapter). Also the CLI (`cli.py`), grid/matrix
   runners, optimizer, walk-forward and `stats.py`. Contracts:
   `docs/cross-engine-backtest-contract.md`, `docs/sizing-semantics.md`,
   `docs/cleanup-16d1-money-path-semantics.md`.
@@ -68,17 +68,10 @@ Live signals flow the other direction: `signal_bots/`/`live_runner/signal_source
 ## Strategy layout
 
 ```text
-strategies/<slug>/<slug>.py   (+ optional README.md, helper context files)
+strategies/<slug>/<slug>.py   (+ optional README.md)
 ```
 
 The folder name is the stable slug; backtests store it in `meta.strategies`.
-Helper context files beside the main module may only import a fixed whitelist
-(`pandas`, `numpy`, `math`, `statistics`, `decimal`, `datetime`, `typing`,
-`collections`, `itertools`, `functools`, `dataclasses`, `__future__`) and
-define `build_trade_context` / `build_drawings` — they are compiled inside the
-runner process, so the whitelist in
-`runner/engines/pynecore_adapter.py` (`HELPER_ALLOWED_IMPORT_ROOTS`) is a
-security gate, not a style rule.
 LLM-generated strategy code is untrusted until a human approves it: drafts are
 statically screened (`runner/codegen_safety.py`), marked, and only runnable
 after a SHA256-bound approval (`runner/approval_gate.py`,
@@ -92,8 +85,7 @@ defaults from that snapshot too. Parameters a caller resolved earlier (CLI, job
 spec) are inputs of the run: they are recorded with it, the approval does not
 cover them.
 The module is registered in `sys.modules` under a name that is unique per file.
-(The external `lean` CLI reads the path itself and is not covered; the `pyne`
-CLI gets a copy written from the checked bytes.) Any new execution route for generated
+Any new execution route for generated
 strategy files MUST call `runner.approval_gate.require_generated_strategy_approval`
 (or `runner.auto_agent.run_validated_backtest`) before importing or executing
 the module. Engine adapters and grid entry points re-check the approval as a

@@ -17,14 +17,9 @@ export interface TradeTableRow {
   strategy?: string;
   symbol: string;
   side: string;
-  signalSource?: string | null;
-  signalTime?: string | null;
-  fillLagSec?: number | null;
   size?: number | null;
   entryPrice?: number | null;
   exitPrice?: number | null;
-  processorStopLoss?: number | null;
-  processorTakeProfit?: number | null;
   pnl?: number | null;
   pnlPct?: number | null;
   exitReason?: string | null;
@@ -34,7 +29,6 @@ export interface TradeTableRow {
 interface TradeTableProps {
   trades: TradeTableRow[];
   onTradeClick?: (trade: TradeTableRow) => void;
-  showSignalColumns?: boolean;
 }
 
 function toFiniteNumber(value: unknown): number | null {
@@ -50,15 +44,6 @@ function toFiniteNumber(value: unknown): number | null {
   return null;
 }
 
-function formatTimestamp(value: string): string {
-  if (!value) return "—";
-  const parsed = Date.parse(value);
-  if (!Number.isFinite(parsed)) {
-    return value;
-  }
-  return new Date(parsed).toISOString().slice(0, 19).replace("T", " ");
-}
-
 /** `2018-03-25 00:00`: UTC to the minute, the column header carries the "(UTC)". */
 function formatUtcMinute(value: string): string {
   if (!value) return "—";
@@ -67,19 +52,6 @@ function formatUtcMinute(value: string): string {
     return value;
   }
   return new Date(parsed).toISOString().slice(0, 16).replace("T", " ");
-}
-
-function formatLag(value: unknown): string {
-  const numeric = toFiniteNumber(value);
-  if (numeric == null || numeric < 0) return "—";
-  const seconds = Math.trunc(numeric);
-  if (seconds < 60) return `${seconds}s`;
-  const minutes = Math.trunc(seconds / 60);
-  const rest = seconds % 60;
-  if (minutes < 60) return `${minutes}m ${rest}s`;
-  const hours = Math.trunc(minutes / 60);
-  const restMinutes = minutes % 60;
-  return `${hours}h ${restMinutes}m`;
 }
 
 const pnlCellStyle = (value: unknown) => {
@@ -96,73 +68,9 @@ const pnlCellStyle = (value: unknown) => {
 export function TradeTable({
   trades,
   onTradeClick,
-  showSignalColumns = false,
 }: Readonly<TradeTableProps>) {
-  // Signal SL/TP only exist for signal-driven trades: hide the pair when no row has one.
-  const hasProtection = useMemo(
-    () =>
-      trades.some(
-        (trade) =>
-          toFiniteNumber(trade.processorStopLoss) !== null ||
-          toFiniteNumber(trade.processorTakeProfit) !== null,
-      ),
-    [trades],
-  );
   const columnDefs = useMemo<ColDef<TradeTableRow>[]>(
     () => {
-      const signalColumns: ColDef<TradeTableRow>[] = showSignalColumns
-        ? [
-            {
-              field: "signalSource",
-              headerName: "Signal Source",
-              minWidth: 150,
-              flex: 1.1,
-              valueFormatter: (params: ValueFormatterParams<TradeTableRow>) =>
-                String(params.value ?? "").trim() || "—",
-            },
-            {
-              field: "signalTime",
-              headerName: "Signal Time",
-              minWidth: 150,
-              flex: 1.05,
-              valueFormatter: (params: ValueFormatterParams<TradeTableRow>) =>
-                formatTimestamp(String(params.value ?? "")),
-            },
-            {
-              field: "fillLagSec",
-              headerName: "Fill Lag",
-              minWidth: 105,
-              flex: 0.8,
-              type: "numericColumn",
-              valueFormatter: (params: ValueFormatterParams<TradeTableRow>) =>
-                formatLag(params.value),
-            },
-          ]
-        : [];
-
-      const protectionColumns: ColDef<TradeTableRow>[] = hasProtection
-        ? [
-          {
-              field: "processorStopLoss",
-              headerName: "Signal SL",
-              minWidth: 120,
-              flex: 0.9,
-              type: "numericColumn",
-              valueFormatter: (params: ValueFormatterParams<TradeTableRow>) =>
-                formatTradePrice(params.value),
-            },
-            {
-              field: "processorTakeProfit",
-              headerName: "Signal TP",
-              minWidth: 120,
-              flex: 0.9,
-              type: "numericColumn",
-              valueFormatter: (params: ValueFormatterParams<TradeTableRow>) =>
-                formatTradePrice(params.value),
-            },
-          ]
-        : [];
-
       return [
         {
           field: "entryTime",
@@ -205,7 +113,6 @@ export function TradeTable({
           valueFormatter: (params: ValueFormatterParams<TradeTableRow>) =>
             String(params.value ?? "").toUpperCase(),
         },
-        ...signalColumns,
         {
           field: "size",
           headerName: "Size",
@@ -253,7 +160,6 @@ export function TradeTable({
             formatSignedPercent(toFiniteNumber(params.value)),
           cellStyle: (params) => pnlCellStyle(params.value),
         },
-        ...protectionColumns,
         {
           field: "exitReason",
           headerName: "Exit Reason",
@@ -264,7 +170,7 @@ export function TradeTable({
         },
       ];
     },
-    [showSignalColumns, hasProtection],
+    [],
   );
 
   return (
