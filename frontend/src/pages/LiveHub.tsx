@@ -33,13 +33,15 @@ import type {
   LiveDashboardResponse,
   LiveDeploymentConfig,
   LiveDeploymentStatus,
-  LiveTradeSlippage,
   StrategyMeta,
 } from "../api/types";
 import { useToast } from "../components/toastContext";
 import { describeError } from "../lib/errorMessage";
 import { liveAccountLabel, liveAccountOptionLabel } from "../lib/liveAccount";
-import { calculateRealizedTradeStats } from "../lib/livePositionMath";
+import {
+  buildLiveHubFallbackStats,
+  type LiveHubAccountStats,
+} from "../lib/liveHubStats";
 import { missingReasonFor } from "../lib/metricValue";
 import { stringifyUnknownValue } from "../lib/unknownValue";
 import { formatPercent, formatSignedUsd } from "../lib/statFormat";
@@ -76,17 +78,6 @@ type CreateDeploymentForm = {
   signal_processor: string;
   settings_json: string;
 };
-
-type LiveHubAccountStats = {
-  tradesCount: number;
-  winRate: number;
-  totalPnl: number;
-  sparkline: number[];
-  openPositions: number | null;
-  /** Why each NaN stat is missing, keyed by payload field name (G22). */
-  missingReasons?: Record<string, string>;
-};
-
 
 /** Symbol list for a new deployment: the explicit symbol filter, if any. */
 function resolveCreateSymbols(
@@ -347,12 +338,16 @@ export function LiveHubPage() {
               const tradesPayload = await getLiveTrades(account.id);
               return [
                 account.id,
-                buildLiveHubFallbackStats(balanceSeries, tradesPayload.trades, openPositions),
+                buildLiveHubFallbackStats(
+                  balanceSeries,
+                  tradesPayload.trades,
+                  openPositions,
+                ),
               ] as const;
             } catch {
               return [
                 account.id,
-                buildLiveHubFallbackStats(balanceSeries, [], openPositions),
+                buildLiveHubFallbackStats(balanceSeries, null, openPositions),
               ] as const;
             }
           }),
@@ -1380,19 +1375,21 @@ function normalizeLiveHubStats(
   balances: LiveBalanceRecord[],
   openPositions: number | null,
 ): LiveHubAccountStats {
-  const pnlIncomplete = !stats.pnl_complete || stats.total_pnl === null;
-  const tradesCount = pnlIncomplete
+  // #784: an unknown pip value nulls the money figures but NOT the win/loss
+  // counts - a positive scale cannot flip a round trip's sign, so the counts
+  // stay measured and only `pnl_complete === false` (an unpriced fill) makes
+  // them incomplete.
+  const countsIncomplete = stats.pnl_complete === false;
+  const pnlIncomplete = countsIncomplete || stats.total_pnl === null;
+  const tradesCount = countsIncomplete
     ? Number.NaN
     : asFiniteNumber(stats.total_trades, Number.NaN);
   // Win rate is as incomplete as the PnL it is counted from: NaN, shown as "incomplete".
-  const winRate = pnlIncomplete
+  const winRate = countsIncomplete
     ? Number.NaN
     : (liveWinRateToPoints(stats.win_rate) ?? Number.NaN);
   // An incomplete server result is unknown (NaN, shown as "incomplete"), never 0 (#124).
-  const totalPnl =
-    stats.pnl_complete === false || stats.total_pnl === null
-      ? Number.NaN
-      : asFiniteNumber(stats.total_pnl, Number.NaN);
+  const totalPnl = pnlIncomplete ? Number.NaN : asFiniteNumber(stats.total_pnl, Number.NaN);
   return {
     tradesCount,
     winRate,
@@ -1402,27 +1399,6 @@ function normalizeLiveHubStats(
     sparkline: balances
       .map((item) => asFiniteNumber(item.equity, Number.NaN))
       .filter((value) => Number.isFinite(value)),
-  };
-}
-
-function buildLiveHubFallbackStats(
-  balances: LiveBalanceRecord[],
-  trades: LiveTradeSlippage[],
-  openPositions: number | null,
-): LiveHubAccountStats {
-  const tradesCount = trades.length;
-  const realized = calculateRealizedTradeStats(trades);
-  const winRate = tradesCount > 0 ? (realized.winningTrades / tradesCount) * 100 : 0;
-  const sparklineSource = balances.map((item) =>
-    asFiniteNumber(item.equity, Number.NaN),
-  );
-
-  return {
-    tradesCount,
-    winRate,
-    totalPnl: realized.totalPnl,
-    openPositions,
-    sparkline: sparklineSource.filter((value) => Number.isFinite(value)),
   };
 }
 

@@ -481,6 +481,17 @@ def validate_commission_cost(value: float | None) -> float | None:
     return value
 
 
+def usable_pip_value(value: object) -> float | None:
+    """``value`` as a finite positive money scale, or None (#784)."""
+    if isinstance(value, bool) or not isinstance(value, (int, float)):
+        return None
+    try:
+        number = float(value)
+    except OverflowError:
+        return None
+    return number if math.isfinite(number) and number > 0 else None
+
+
 class LiveExecution(BaseModel):
     """Execution fill received from broker for a previously emitted signal."""
 
@@ -553,10 +564,32 @@ class LiveExecution(BaseModel):
     order_type: str | None = None
     requested_qty: float | None = None
 
+    # The account-currency value of ONE `filled_qty` unit per 1.0 price move
+    # (#784) - the same quantity `LivePipValue.value` carries for sizing
+    # (`live_runner/base_adapter.py::LivePipValue`). cTrader `filled_qty` is in
+    # 0.01-lot units, so `(price - avg) * qty` is not account currency until it
+    # is multiplied by this; Alpaca's is 1.0 (one share/coin, USD account).
+    #
+    # Written best-effort where the fill is booked: ``None`` means "no trusted
+    # value was available" (every row predating the column, or a failed lookup),
+    # which readers must treat as UNKNOWN money - never a wrong number and
+    # never an implied 1.0 on a broker whose unit is not one.
+    pip_value: float | None = None
+
     @field_validator("commission", mode="before")
     @classmethod
     def _commission_is_a_non_negative_cost(cls, value: float | None) -> float | None:
         return validate_commission_cost(value)
+
+    @field_validator("pip_value", mode="before")
+    @classmethod
+    def _pip_value_is_a_positive_number(cls, value: float | None) -> float | None:
+        """Same fail-closed rule as ``commission``: a scale that is not a
+        finite positive number would silently corrupt every PnL derived from
+        the row, so it is refused at construction instead of stored."""
+        if value is not None and usable_pip_value(value) is None:
+            raise ValueError(f"pip_value must be a finite positive number, got {value!r}")
+        return value
 
 
 class LiveBalanceRecord(BaseModel):

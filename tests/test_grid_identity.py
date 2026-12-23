@@ -387,7 +387,8 @@ def test_data_staleness_reason_refuses_every_unusable_identity(identity):
 #: its hashes can be pinned across releases. These are the values ``main``
 #: produced BEFORE ``rules`` joined the identity: persisted rule-free
 #: artifacts must keep matching, so they change only with ACCOUNTING_VERSION
-#: (last: 3, #746), which refuses older artifacts on purpose.
+#: (last: 4, #806) or STATS_CONVENTION_VERSION (#596), which refuse older
+#: artifacts on purpose.
 _PINNED_RULE_FREE_REQUEST = {
     "engine": "native",
     "strategy": "/nonexistent/tp431/demo.py",
@@ -401,10 +402,10 @@ _PINNED_RULE_FREE_REQUEST = {
     "data_dir": "/nonexistent/tp431/data",
 }
 _PINNED_RULE_FREE_CONFIG_FINGERPRINT = (
-    "0b56a3c01d557a8c132301f052e54e15c37db6059bcf9605ccc81f264a0e3fe0"
+    "0dc568cd83c2818ee30bff12e10f0d6fc019725befc61cbec4307be96679ea08"
 )
 _PINNED_RULE_FREE_FINGERPRINT = (
-    "e51059fedcae09ad92878991b6a11aea1ab478b07305217dd8bf89c068b41168"
+    "6dcd6937cdfea202654bdf94bde3f0a8c9658c6f0c2b8772bbc74aa02333b3bf"
 )
 
 

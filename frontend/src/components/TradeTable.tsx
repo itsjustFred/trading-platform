@@ -23,7 +23,11 @@ export interface TradeTableRow {
   processorStopLoss?: number | null;
   processorTakeProfit?: number | null;
   pnl?: number | null;
+  /** Why a null P&L is unknown (e.g. missing pip value), for the cell tooltip. */
+  pnlMissingReason?: string | null;
   pnlPct?: number | null;
+  /** Slippage vs signal price in account currency; positive is in our favour. */
+  slippage?: number | null;
   exitReason?: string | null;
   duration?: string | null;
 }
@@ -32,6 +36,7 @@ interface TradeTableProps {
   trades: TradeTableRow[];
   onTradeClick?: (trade: TradeTableRow) => void;
   showSignalColumns?: boolean;
+  showSlippageColumn?: boolean;
 }
 
 function toFiniteNumber(value: unknown): number | null {
@@ -111,9 +116,26 @@ export function TradeTable({
   trades,
   onTradeClick,
   showSignalColumns = false,
+  showSlippageColumn = false,
 }: Readonly<TradeTableProps>) {
   const columnDefs = useMemo<ColDef<TradeTableRow>[]>(
     () => {
+      const slippageColumns: ColDef<TradeTableRow>[] = showSlippageColumn
+        ? [
+            {
+              field: "slippage",
+              headerName: "Slippage",
+              headerTooltip:
+                "Slippage vs signal price in account currency; positive = better than the signal price (buy filled below / sell filled above), negative = worse; — when the signal price, slippage, fill size or money scale is unknown",
+              minWidth: 120,
+              flex: 0.95,
+              type: "numericColumn",
+              valueFormatter: (params: ValueFormatterParams<TradeTableRow>) =>
+                formatSignedUsd(toFiniteNumber(params.value)),
+              cellStyle: (params) => pnlCellStyle(params.value),
+            },
+          ]
+        : [];
       const signalColumns: ColDef<TradeTableRow>[] = showSignalColumns
         ? [
             {
@@ -213,6 +235,7 @@ export function TradeTable({
           valueFormatter: (params: ValueFormatterParams<TradeTableRow>) =>
             formatPrice(params.value),
         },
+        ...slippageColumns,
         {
           field: "processorStopLoss",
           headerName: "Signal SL",
@@ -250,12 +273,18 @@ export function TradeTable({
         {
           field: "pnl",
           headerName: "P&L",
+          // Only the live tables have per-fill round-trip figures.
+          headerTooltip: showSlippageColumn
+            ? "Realized P&L of the round trip this fill closed; — on opening fills or when the figure is unknown"
+            : undefined,
           minWidth: 120,
           flex: 0.95,
           type: "numericColumn",
           valueFormatter: (params: ValueFormatterParams<TradeTableRow>) =>
             formatSignedUsd(toFiniteNumber(params.value)),
           cellStyle: (params) => pnlCellStyle(params.value),
+          tooltipValueGetter: (params) =>
+            params.data?.pnlMissingReason ?? undefined,
         },
         {
           field: "pnlPct",
@@ -269,7 +298,7 @@ export function TradeTable({
         },
       ];
     },
-    [showSignalColumns],
+    [showSignalColumns, showSlippageColumn],
   );
 
   return (

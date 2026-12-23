@@ -34,9 +34,11 @@ import {
 import { stringifyUnknownValue } from "../lib/unknownValue";
 import {
   closedTradePnlSummary,
+  brokerClosesMarkedPerFill,
+  needsExitMarker,
   positionPnlPercent,
   toTradeHistoryRows,
-  unknownLegLabel,
+  unknownReasonLabel,
   type ViewerTrade,
 } from "../lib/liveViewerTrades";
 import {
@@ -126,12 +128,19 @@ function buildTradeMarkers(
   trades: ViewerTrade[],
 ): TradeMarker[] {
   const out: TradeMarker[] = [];
+  const markedSignalIds = new Set<string>();
+  const markedPerFill = brokerClosesMarkedPerFill(trades);
   for (const signal of signals) {
+    if (markedPerFill.has(signal.signal_id)) continue;
     const marker = signalMarker(signal);
-    if (marker) out.push(marker);
+    if (!marker) continue;
+    out.push(marker);
+    markedSignalIds.add(signal.signal_id);
   }
   for (const trade of trades) {
-    const marker = exitMarker(trade);
+    const marker = needsExitMarker(trade, markedSignalIds)
+      ? exitMarker(trade)
+      : null;
     if (marker) out.push(marker);
   }
   return out.sort((left, right) => Number(left.time) - Number(right.time));
@@ -148,6 +157,9 @@ export function LiveViewerPage() {
   const [account, setAccount] = useState<LiveAccount | null>(null);
   const [deployments, setDeployments] = useState<LiveDeploymentConfig[]>([]);
   const [fills, setFills] = useState<LiveTradeSlippage[]>([]);
+  // #784: whether this account's broker needs a stored pip_value per fill
+  // (cTrader); set with every trades payload the fills came from.
+  const [pipValueRequired, setPipValueRequired] = useState(true);
   const [selectedSymbol, setSelectedSymbol] = useState("");
   const [loadingHeader, setLoadingHeader] = useState(true);
   const [headerError, setHeaderError] = useState("");
@@ -180,6 +192,7 @@ export function LiveViewerPage() {
         setAccount(foundAccount);
         setDeployments(accountDeployments);
         setFills(sortedFills);
+        setPipValueRequired(tradesPayload.pip_value_required !== false);
         setFillsError("");
         setSelectedSymbol((current) => {
           if (current && symbols.includes(current)) return current;
@@ -223,6 +236,7 @@ export function LiveViewerPage() {
       return;
     }
     setFills(sortLiveTrades(executionsStream.data.trades));
+    setPipValueRequired(executionsStream.data.pip_value_required !== false);
     setFillsError("");
   }, [executionsStream.data]);
 
@@ -238,6 +252,7 @@ export function LiveViewerPage() {
           return;
         }
         setFills(sortLiveTrades(payload.trades));
+        setPipValueRequired(payload.pip_value_required !== false);
         setFillsError("");
       } catch (error: unknown) {
         if (cancelled) {
@@ -292,7 +307,10 @@ export function LiveViewerPage() {
   const signalsPayloadSignals = signalsPayload?.signals;
   const positions = useMemo(() => positionsPayloadPositions ?? [], [positionsPayloadPositions]);
   const signals = useMemo(() => signalsPayloadSignals ?? [], [signalsPayloadSignals]);
-  const trades = useMemo(() => toTradeHistoryRows(fills), [fills]);
+  const trades = useMemo(
+    () => toTradeHistoryRows(fills, pipValueRequired),
+    [fills, pipValueRequired],
+  );
   const symbols = useMemo(
     () => uniqueSymbols(deployments, fills, positions, signals),
     [deployments, fills, positions, signals],
@@ -337,7 +355,9 @@ export function LiveViewerPage() {
         entryPrice: trade.entry,
         exitPrice: trade.exit,
         pnl: trade.pnl,
+        pnlMissingReason: trade.pnlMissingReason,
         pnlPct: null,
+        slippage: trade.slippage,
         exitReason: trade.exitReason,
         duration: null,
       })),
@@ -375,9 +395,9 @@ export function LiveViewerPage() {
     const unknownPnlCount = closedSummary.unknownCount;
     const missingReasons: string[] = [];
     if (unknownPnlCount > 0) {
-      const legs = closedSummary.unknownLegs;
+      const reasons = closedSummary.unknownReasons;
       missingReasons.push(
-        `${unknownPnlCount} closed trade(s) have an unknown ${unknownLegLabel(legs)}`,
+        `${unknownPnlCount} closed trade(s) have an unknown ${unknownReasonLabel(reasons)}`,
       );
     }
     if (unknownUnrealizedCount > 0) {
@@ -404,10 +424,10 @@ export function LiveViewerPage() {
         : (dailyPnl / Math.max(1, currentBalance - dailyPnl)) * 100;
     // The daily card's reason counts only the trades inside its own window;
     // reusing the all-time count would name trades the figure does not cover.
-    const dailyLegs = dailySummary.unknownLegs;
+    const dailyReasons = dailySummary.unknownReasons;
     const dailyPnlReason =
       dailySummary.unknownCount > 0
-        ? `${dailySummary.unknownCount} closed trade(s) in the last 24h have an unknown ${unknownLegLabel(dailyLegs)}`
+        ? `${dailySummary.unknownCount} closed trade(s) in the last 24h have an unknown ${unknownReasonLabel(dailyReasons)}`
         : pnlMissingReason;
 
     return {
@@ -694,7 +714,7 @@ export function LiveViewerPage() {
           {selectedTrades.length === 0 ? (
             <EmptyState label="No completed trades" />
           ) : (
-            <TradeTable trades={selectedTradeRows} />
+            <TradeTable trades={selectedTradeRows} showSlippageColumn />
           )}
         </div>
       </section>

@@ -33,12 +33,8 @@ import {
   type MetricValue,
 } from "../lib/metricValue";
 import { MetricValueText } from "../components/MetricValueText";
-import { stringifyUnknownValue } from "../lib/unknownValue";
 import { formatPercent, formatSignedUsd, formatUsd } from "../lib/statFormat";
-import {
-  resolveTradePnl,
-  signalPriceIsUsable,
-} from "../lib/livePositionMath";
+import { buildLiveDetailTradeRows } from "../lib/liveTradeRows";
 
 const LIVE_DETAIL_POLL_MS = 30000;
 
@@ -49,6 +45,7 @@ export function LiveDetailPage() {
 
   const [balances, setBalances] = useState<LiveBalanceRecord[]>([]);
   const [trades, setTrades] = useState<LiveTradeSlippage[]>([]);
+  const [pipValueRequired, setPipValueRequired] = useState(true);
   const [deploymentIds, setDeploymentIds] = useState<string[]>([]);
   const [stats, setStats] = useState<LiveDetailStats>({
     // Unknown until the payload lands: never a measured-looking 0 (G22).
@@ -88,15 +85,27 @@ export function LiveDetailPage() {
         );
         setBalances(balancesPayload.series);
         setTrades(sortedTrades);
+        setPipValueRequired(tradesPayload.pip_value_required !== false);
         setDeploymentIds(tradesPayload.deployment_ids);
 
         try {
           const statsPayload = await getLiveStats(accountId);
           if (ignore) return;
-          setStats(normalizeLiveDetailStats(statsPayload, balancesPayload.series, sortedTrades));
+          setStats(
+            normalizeLiveDetailStats(
+              statsPayload,
+              balancesPayload.series,
+              sortedTrades,
+            ),
+          );
         } catch {
           if (ignore) return;
-          setStats(buildFallbackLiveDetailStats(balancesPayload.series, sortedTrades));
+          setStats(
+            buildFallbackLiveDetailStats(
+              balancesPayload.series,
+              sortedTrades,
+            ),
+          );
         }
 
         setError("");
@@ -135,55 +144,10 @@ export function LiveDetailPage() {
     [balances],
   );
 
-  const tradeRows = trades.map<TradeTableRow>((row, index) => {
-    const metadata = row.signal_metadata as Record<string, unknown>;
-    const metadataPnl = Number(metadata?.pnl ?? Number.NaN);
-    const metadataPnlPct = Number(metadata?.pnl_pct ?? Number.NaN);
-    const direction = String(row.action || "").toUpperCase();
-    const directionFactor = direction === "SELL" ? -1 : 1;
-    // An unknown price has no slippage: its PnL is unknown, not 0 (#124).
-    const slippagePnl =
-      row.slippage === null
-        ? Number.NaN
-        : -asFiniteNumber(row.slippage, 0) * asFiniteNumber(row.filled_qty, 0) * directionFactor;
-    const fallbackPnl = Number.isFinite(slippagePnl) ? slippagePnl : null;
-    // An unpriced or mispriced fill (null price, non-positive price, or a
-    // verdict like sent_bad/absent) has no measurable PnL: signal metadata
-    // must not resurrect a number for it (#124, G22). The entry leg gets the
-    // same gate LiveViewer applies — a broker-side close stores
-    // theoretical_price 0.0, which is not a price — and an unstated fill
-    // size makes the P&L unknown the same way (G22).
-    const sizeUsable =
-      row.filled_qty !== null && Number.isFinite(row.filled_qty);
-    const resolvedPnl =
-      sizeUsable && signalPriceIsUsable(row.theoretical_price)
-        ? resolveTradePnl(row, metadataPnl, fallbackPnl)
-        : null;
-
-    const durationFromMeta = stringifyUnknownMetadata(
-      metadata?.duration ?? metadata?.holding_time ?? metadata?.bars_held,
-    );
-
-    return {
-      id: row.execution_id || row.signal_id || `${row.symbol}-${row.execution_time}-${index}`,
-      time: row.execution_timestamp || row.signal_timestamp || "",
-      symbol: row.symbol,
-      side: direction || "BUY",
-      size: Number.isFinite(row.position_size) ? row.position_size : row.filled_qty,
-      entryPrice: row.theoretical_price,
-      exitPrice: row.actual_price,
-      pnl: resolvedPnl,
-      // A P&L the fill cannot measure has no measurable percent either.
-      pnlPct:
-        resolvedPnl !== null && Number.isFinite(metadataPnlPct)
-          ? metadataPnlPct
-          : null,
-      exitReason:
-        row.exit_reason ||
-        stringifyUnknownMetadata(metadata?.exit_reason ?? metadata?.reason),
-      duration: durationFromMeta || null,
-    };
-  });
+  const tradeRows = useMemo<TradeTableRow[]>(
+    () => buildLiveDetailTradeRows(trades, pipValueRequired),
+    [trades, pipValueRequired],
+  );
 
   if (loading) {
     return (
@@ -423,7 +387,7 @@ export function LiveDetailPage() {
             No fills captured yet.
           </div>
         ) : (
-          <TradeTable trades={tradeRows} />
+          <TradeTable trades={tradeRows} showSlippageColumn />
         )}
       </div>
     </div>
@@ -590,9 +554,5 @@ function finiteOrNull(value: unknown): number | null {
     return Number.isFinite(numeric) ? numeric : null;
   }
   return null;
-}
-
-function stringifyUnknownMetadata(value: unknown): string {
-  return stringifyUnknownValue(value).trim();
 }
 
