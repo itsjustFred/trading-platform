@@ -50,7 +50,7 @@ def report_fill_deviation(
     price of ours (its signal stores ``0.0``), so it never pages here.
     """
     threshold = fill_deviation_threshold_bps()
-    if threshold == 0.0 or not execution_price_is_usable(actual_price, price_verdict):
+    if threshold <= 0.0 or not execution_price_is_usable(actual_price, price_verdict):
         return
     expected = float(expected_price or 0.0)
     if not math.isfinite(expected) or expected <= 0.0:
