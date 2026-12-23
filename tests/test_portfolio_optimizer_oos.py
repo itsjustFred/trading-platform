@@ -1034,8 +1034,17 @@ def test_optimize_portfolio_job_specs_refuses_a_loss_breaker_per_job(
         po_module.optimize_portfolio_job_specs(specs, out_dir=tmp_path)
 
 
+@pytest.mark.parametrize(
+    ("updates", "copies"),
+    [
+        ({}, 1),
+        ({"symbols": ["SYM1", "OTHER"], "symbols_mode": "together"}, 1),
+        ({}, 2),
+    ],
+    ids=["one-symbol", "together-basket", "same-spec-twice"],
+)
 def test_optimize_portfolio_job_specs_runs_a_single_loss_breaker_job(
-    monkeypatch, tmp_path
+    monkeypatch, tmp_path, updates, copies
 ) -> None:
     """One job is the whole account, so its own breaker is the account's."""
     import runner.portfolio_optimizer as po_module
@@ -1049,9 +1058,9 @@ def test_optimize_portfolio_job_specs_runs_a_single_loss_breaker_job(
 
     monkeypatch.setattr(po_module, "run_jobs", _run_jobs)
     base = _job_spec(1).model_dump(exclude_unset=True)
-    spec = JobSpec.model_validate({**base, "rules": _LOSS_BREAKER})
+    spec = JobSpec.model_validate({**base, "rules": _LOSS_BREAKER, **updates})
     with pytest.raises(Ran):
-        po_module.optimize_portfolio_job_specs([spec], out_dir=tmp_path)
+        po_module.optimize_portfolio_job_specs([spec] * copies, out_dir=tmp_path)
 
 
 def test_optimize_portfolio_job_specs_propagates_run_jobs_failure(

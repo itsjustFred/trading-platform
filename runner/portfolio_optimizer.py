@@ -25,7 +25,7 @@ import optuna
 import pandas as pd
 
 from runner.engines.contract import LOSS_BREAKER_PORTFOLIO_JOB_SET_MESSAGE
-from runner.job import JobResult, JobSpec, expand_jobs, load_spec, run_jobs
+from runner.job import JobResult, JobSpec, expand_job_set, load_spec, run_jobs
 from runner.stats import return_periods_per_year
 from shared.atomic_io import write_text_atomically
 from shared.constants import OPTIMIZATIONS_DIR
@@ -1094,9 +1094,9 @@ def optimize_portfolio_job_specs(
     if not spec_list:
         raise ValueError("optimize_portfolio_job_specs requires at least one spec")
     # Each job gates only its own curve, never the combined account (#658).
-    if (
-        any(spec.rules is not None and spec.rules.loss_breaker is not None for spec in spec_list)
-        and sum(len(expand_jobs(spec)) for spec in spec_list) > 1
+    jobs = expand_job_set(spec_list)
+    if len(jobs) > 1 and any(
+        job.rules is not None and job.rules.loss_breaker is not None for job in jobs
     ):
         raise ValueError(LOSS_BREAKER_PORTFOLIO_JOB_SET_MESSAGE)
     # Refuse a bad date before the job set runs, not after every job (#650).
