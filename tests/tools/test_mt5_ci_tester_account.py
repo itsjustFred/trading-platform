@@ -21,11 +21,12 @@ def _tester_step() -> str:
     return next(s["run"] for s in steps if s.get("name") == "Run tester for each parity run")
 
 
-def test_the_tester_ini_names_no_real_server() -> None:
-    assert re.findall(r"^\s*'Server=([^']*)'", _tester_step(), flags=re.M) == ["Offline"]
-
-
-def test_the_tester_ini_still_configures_an_account() -> None:
-    body = _tester_step()
-    assert '"Login=$env:TESTER_LOGIN"' in body
-    assert "'Password=placeholder'" in body
+def test_the_tester_ini_configures_an_account_without_a_real_server() -> None:
+    block = re.search(r"\$iniLines = @\(\n(.*?)'\[Tester\]'", _tester_step(), flags=re.S)
+    assert block, "the tester ini has no [Tester] section"
+    assert [line.strip(" ,") for line in block.group(1).splitlines() if line.strip()] == [
+        "'[Common]'",
+        '"Login=$env:TESTER_LOGIN"',
+        "'Password=placeholder'",
+        "'Server=Offline'",
+    ]
