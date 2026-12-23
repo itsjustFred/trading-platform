@@ -245,6 +245,8 @@ def test_write_platform_specs_shape(tmp_path: Path) -> None:
     # to the run window (same contract as runner.cli --warmup-start).
     assert spec["warmup_start"] == "2023-12-03"
     assert spec["data"] == {"source": "dukascopy", "manifest_sha": "abc123"}
+    platform = json.loads((out / "platform_manifest.json").read_text(encoding="utf-8"))
+    assert platform["ohlcv_manifest_sha"] == "abc123"
     assert spec["fills"] == "bid_ask"
     assert spec["initial_capital"] == mt5_parity.TESTER_DEPOSIT
     assert spec["max_leverage"] == mt5_parity.TESTER_LEVERAGE
@@ -492,6 +494,7 @@ def test_collect_platform_copies_job_outputs(tmp_path: Path) -> None:
         json.dumps(
             {
                 "strategy": "demo",
+                "ohlcv_manifest_sha": "abc123",
                 "runs": [
                     {
                         "index": 0,
@@ -516,6 +519,7 @@ def test_collect_platform_copies_job_outputs(tmp_path: Path) -> None:
     assert payload["runs"][0]["trades"] == "run_000/trades.parquet"
     written = json.loads((dest / "manifest.json").read_text(encoding="utf-8"))
     assert written["runs"][0]["stats"] == "run_000/stats.json"
+    assert written["ohlcv_manifest_sha"] == "abc123"
 
 
 def test_collect_platform_refuses_mismatched_summary(tmp_path: Path) -> None:

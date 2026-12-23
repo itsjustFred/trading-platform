@@ -1258,7 +1258,7 @@ def _trades_frame(trades: list[Trade]) -> pd.DataFrame:
     return frame
 
 
-def _annotate_result(
+def annotate_job_result(
     result: BacktestResult,
     job: JobSpec,
     config: BacktestConfig,
@@ -1571,7 +1571,7 @@ def run_job(
             symbol=symbol,
             source=job.data.source,
         )
-    _annotate_result(
+    annotate_job_result(
         result, job, config, data_root, engine.name, strategy_path,
         Path(strategies_dir),
     )

@@ -560,6 +560,28 @@ def _verify_job_contents(directory: Path, entry: dict) -> None:
             f"{trade_count} but {name}/trades.parquet holds {rows} rows — "
             "refusing to keep a truncated or mismatched trades file"
         )
+    _verify_result_json(directory, stats_json, trade_count)
+
+
+def _verify_result_json(directory: Path, stats: dict, trade_count: int) -> None:
+    """``result.json`` must repeat the verified stats and number of trades.
+
+    ``runner/job_grid.py::load_collected_result`` publishes a grid cell from it.
+    """
+    name = f"{directory.name}/{_RESULT_JSON_NAME}"
+    payload = json.loads((directory / _RESULT_JSON_NAME).read_text(encoding="utf-8"))
+    # BacktestResult.to_dict leaves empty stats out.
+    if _canonical_json(payload.get("stats", {})) != _canonical_json(stats):
+        raise JobSpecError(
+            f"downloaded {name} has stats that differ from stats.json — "
+            "refusing to keep results that contradict each other"
+        )
+    trades = payload.get("trades")
+    if not isinstance(trades, list) or len(trades) != trade_count:
+        raise JobSpecError(
+            f"downloaded {name} does not hold the {trade_count} trades of "
+            "trades.parquet — refusing to keep results that contradict each other"
+        )
 
 
 def _read_summary(root: Path) -> object:

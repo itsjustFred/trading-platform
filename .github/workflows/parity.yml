@@ -12,7 +12,8 @@ name: parity
 # (`backtest-platform.yml`, `backtest-mt5.yml`) per strategy, and `compare`
 # downloads the trade artifacts, builds the best-fit report and upserts ONE
 # PR comment.  Trade *differences* never fail the run; only breakage (compile
-# error, silent tester failure, missing export, data fetch error) does.
+# error, silent tester failure, missing export, data fetch error, the two
+# sides reading different OHLCV data) does.
 
 on:
   pull_request:

@@ -253,23 +253,28 @@ jobs:
           $ErrorActionPreference = 'Stop'
           $manifest = Get-Content parity/mt5/data/symbols.json -Raw | ConvertFrom-Json
           $filesDir = Join-Path $env:MT5_HOME 'MQL5\Files\mt5_ci'
-          New-Item -ItemType Directory -Force -Path $filesDir | Out-Null
-          $statusPath = Join-Path $env:MT5_HOME 'MQL5\Files\mt5_ci_import_status.txt'
+          # Start empty: no params or status file of an earlier import may
+          # be left for the script or the check below.
+          if (Test-Path $filesDir) { Remove-Item -Path $filesDir -Recurse -Force }
+          $importsDir = Join-Path $filesDir 'imports'
+          $statusDir = Join-Path $filesDir 'status'
+          New-Item -ItemType Directory -Force -Path $importsDir, $statusDir | Out-Null
           foreach ($sym in $manifest.symbols) {
-            Write-Host "importing custom symbol $($sym.custom_symbol) from $($sym.csv)"
             Copy-Item -Path "parity/mt5/data/$($sym.csv)" -Destination (Join-Path $filesDir $sym.csv) -Force
-            Copy-Item -Path "parity/mt5/data/imports/$($sym.params)" -Destination (Join-Path $env:MT5_HOME 'MQL5\Files\mt5_ci_import.txt') -Force
-            Remove-Item -Path $statusPath -Force -ErrorAction SilentlyContinue
-            $iniPath = Join-Path $env:RUNNER_TEMP 'import.ini'
-            [System.IO.File]::WriteAllText($iniPath, "[StartUp]`r`nScript=mt5_ci\ImportCustomSymbol`r`n", [System.Text.ASCIIEncoding]::new())
-            $proc = Start-Process -FilePath (Join-Path $env:MT5_HOME 'terminal64.exe') -PassThru -ArgumentList @('/portable', "/config:`"$iniPath`"")
-            if (-not $proc.WaitForExit(300000)) { $proc.Kill(); Start-Sleep -Seconds 2; throw "import terminal timed out for $($sym.custom_symbol)" }
-            if (-not (Test-Path $statusPath)) { throw "import script wrote no status for $($sym.custom_symbol)" }
-            $status = (Get-Content -Path $statusPath -Raw).Trim()
-            Write-Host "import status: $status"
-            Copy-Item -Path $statusPath -Destination (Join-Path $env:GITHUB_WORKSPACE "mt5_ci_import_status_$($sym.custom_symbol).txt") -Force
-            if ($status -notmatch '^OK ') { throw "custom symbol import failed for $($sym.custom_symbol): $status" }
+            Copy-Item -Path "parity/mt5/data/imports/$($sym.params)" -Destination (Join-Path $importsDir $sym.params) -Force
           }
+          # One terminal launch imports every symbol (#729).
+          $iniPath = Join-Path $env:RUNNER_TEMP 'import.ini'
+          [System.IO.File]::WriteAllText($iniPath, "[StartUp]`r`nScript=mt5_ci\ImportCustomSymbol`r`n", [System.Text.ASCIIEncoding]::new())
+          $proc = Start-Process -FilePath (Join-Path $env:MT5_HOME 'terminal64.exe') -PassThru -ArgumentList @('/portable', "/config:`"$iniPath`"")
+          # 5 minutes per symbol, plus the script's final flush delay.
+          $finished = $proc.WaitForExit(300000 * @($manifest.symbols).Count + 5000)
+          if (-not $finished) { $proc.Kill(); Start-Sleep -Seconds 2 }
+          # Runs after a timeout too, to name the symbols that did not finish.
+          python -m tools.mt5_ci.check_import_status --manifest parity/mt5/data/symbols.json --status-dir $statusDir --root "$env:GITHUB_WORKSPACE" --root "$env:MT5_HOME"
+          $checkExit = $LASTEXITCODE
+          if (-not $finished) { throw 'import terminal timed out' }
+          if ($checkExit -ne 0) { throw "custom symbol import failed ($checkExit)" }
 
       - name: Optional setfile conversion
         run: |
@@ -372,7 +377,9 @@ jobs:
             if ($trace) { Copy-Item -Path $trace.FullName -Destination (Join-Path $runDir 'te_trace.csv') -Force }
             $artifactRuns += [ordered]@{ index=[int]$run.index; symbol=$run.symbol; tf=$run.tf; from=$run.from; to=$run.to; trades="run_$idx/te_trades.csv"; report="run_$idx/report.html" }
           }
-          $manifest = [ordered]@{ strategy=$env:STRATEGY; runs=$artifactRuns }
+          # The compare job refuses artifacts whose OHLCV manifest hashes differ.
+          $exported = Get-Content parity/mt5/data/symbols.json -Raw | ConvertFrom-Json
+          $manifest = [ordered]@{ strategy=$env:STRATEGY; ohlcv_manifest_sha=$exported.ohlcv_manifest_sha; runs=$artifactRuns }
           $manifest | ConvertTo-Json -Depth 6 | Set-Content -Path 'parity/mt5/artifact/manifest.json' -Encoding utf8
 
       - name: Collect MT5 tester and journal logs
