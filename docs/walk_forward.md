@@ -50,7 +50,8 @@ See `docs/backtest_job_spec.md` "Rule sets per entry point".
 - **OOS-Sharpe (`aggregate_oos_sharpe`, `avg_oos_sharpe`):** Sharpe der aneinandergehängten
   Tagesrenditen aller auswertbaren Folds, annualisiert mit demselben Faktor wie die Folds
   (365 für ein reines 24/7-Krypto-Buch, sonst 252). Weichen die Faktoren der Folds voneinander ab
-  oder fehlt einer, gilt 252. Gibt es zu wenige Tagesrenditen, steht in
+  oder fehlt einer, gilt 252. Tage ohne Kurs zählen bei Faktor 365 als Tage ohne Bewegung, wie in
+  den Folds selbst; sonst werden sie ausgelassen. Gibt es zu wenige Tagesrenditen, steht in
   `avg_oos_sharpe` der Mittelwert der Fold-Sharpes (`mean_fold_oos_sharpe`).
 - **Worst OOS-Drawdown:** Größter Drawdown im Test-Bereich
 - **Profitable Fold-Anteil:** % der Folds mit positivem Sharpe
