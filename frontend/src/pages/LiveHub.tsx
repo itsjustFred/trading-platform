@@ -17,7 +17,6 @@ import {
 import { ConfirmDialog } from "../components/ConfirmDialog";
 import { LiveKillSwitchPanel } from "../components/LiveKillSwitchPanel";
 import { FluidSparkline } from "../components/Sparkline";
-import { SignalReplayModal } from "../components/SignalReplayModal";
 import { StatCard } from "../components/StatCard";
 import { useLiveAccountsStream } from "../hooks/liveStreams";
 import { useLiveKillSwitch } from "../hooks/useLiveKillSwitch";
@@ -40,7 +39,6 @@ import {
   serializeDeploymentFilters,
   type DeploymentFilters,
 } from "../lib/liveHub";
-import { LIVE_TIMEFRAMES } from "../lib/liveDeploymentRequest";
 import {
   buildLiveHubFallbackStats,
   normalizeLiveHubStats,
@@ -105,7 +103,6 @@ export function LiveHubPage() {
   const [updatingDeploymentIds, setUpdatingDeploymentIds] = useState<Set<string>>(
     () => new Set(),
   );
-  const [replayOpenAccountId, setReplayOpenAccountId] = useState("");
   const [deleteTarget, setDeleteTarget] = useState<LiveDeploymentConfig | null>(null);
 
   const filters = useMemo(() => parseDeploymentFilters(searchParams), [searchParams]);
@@ -421,7 +418,6 @@ export function LiveHubPage() {
                   stats={statsByAccount[account.id]}
                   counts={accountDeploymentCounts[account.id] ?? { total: 0, active: 0 }}
                   onViewer={() => navigate(`/live/${encodeURIComponent(account.id)}/viewer`)}
-                  onReplay={() => setReplayOpenAccountId(account.id)}
                 />
               ))}
             </section>
@@ -446,15 +442,6 @@ export function LiveHubPage() {
           </>
         )}
       </PageBody>
-
-      <SignalReplayModal
-        open={Boolean(replayOpenAccountId)}
-        onClose={() => setReplayOpenAccountId("")}
-        accounts={accounts}
-        defaultAccountId={replayOpenAccountId}
-        timeframes={LIVE_TIMEFRAMES}
-        onStarted={() => navigate("/backtests")}
-      />
 
       <ConfirmDialog
         open={pendingControl !== null}
@@ -533,13 +520,11 @@ function AccountCard({
   stats,
   counts,
   onViewer,
-  onReplay,
 }: {
   account: LiveAccount;
   stats: LiveHubAccountStats | undefined;
   counts: { total: number; active: number };
   onViewer: () => void;
-  onReplay: () => void;
 }) {
   // Stats that have not loaded (or failed) are unknown, not zero: NaN renders
   // "incomplete" or "—", never a fabricated $0.00 (G22).
@@ -647,9 +632,6 @@ function AccountCard({
         <div className="flex items-center gap-1.5" style={controlsLayerStyle}>
           <Button variant="outline" size="sm" onClick={onViewer}>
             Viewer
-          </Button>
-          <Button variant="outline" size="sm" onClick={onReplay}>
-            Backtest signals
           </Button>
           <ButtonLink
             to={`/live/new?account=${encodeURIComponent(account.id)}`}

@@ -2,8 +2,8 @@
 Single-Leg Z-Score Mean Reversion
 
 Single-instrument mean reversion on the instrument's own cumulative log
-return (z-scored over a rolling window). Long-only for vectorbt
-compatibility.
+return (z-scored over a rolling window). Long-only (a port choice dating
+from the removed vectorbt adapter).
 
 Naming integrity (Cleanup #35 / Settlement S15): this file does NOT trade a
 pair — there is no second leg, no spread between two instruments and no

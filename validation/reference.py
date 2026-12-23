@@ -26,11 +26,22 @@ ALLOWED_FRAMEWORKS = frozenset(
         # deserialize. No importer produces it anymore; remove once stored
         # references are migrated.
         "mt5_xlsx",
+        # #318: native is the only engine that can produce a BacktestResult,
+        # and scripts/backtest_to_validation_ref.py maps
+        # source_framework=result.meta.engine — the conversion must accept
+        # the artifacts this repo actually produces.
+        "native",
+        # Deserialization-only aliases for stored artifacts (#318 removed
+        # the engines/importers that produced them). ``unknown`` is not an
+        # alias — scripts still emit it as the catch-all framework.
         "stockkit",
-        "lean",
         "vectorbt",
         "pynecore",
         "unknown",
+        # ``lean`` is not deserialization-only: the QuantConnect result
+        # importer (validation/importers/quantconnect_result.py) still emits
+        # it for imported QC backtests, alongside stored pre-#318 artifacts.
+        "lean",
     }
 )
 
@@ -53,8 +64,10 @@ PERCENT_SCALE_FRAMEWORKS = frozenset({"mt5_html", "mt5_xlsx"})
 FRACTION_SCALE_FRAMEWORKS = frozenset(
     {
         # QuantConnect/lean normalises % statistics to fractions on import;
-        # the rest are legacy deserialization-only aliases whose stored
-        # stats predate percent normalization concerns.
+        # native BacktestResult stats are fraction-scale too; the rest are
+        # legacy deserialization-only aliases whose stored stats predate
+        # percent normalization concerns.
+        "native",
         "lean",
         "stockkit",
         "vectorbt",

@@ -16,7 +16,6 @@ import type {
   BacktestsRemoveEmptyConfirmResponse,
   BacktestsRemoveEmptyDryRunResponse,
 } from "../api/types";
-import { BacktestFromSignalsModal } from "../components/BacktestFromSignalsModal";
 import { ConfirmDialog } from "../components/ConfirmDialog";
 import { DuplicateGroupsModal } from "../components/DuplicateGroupsModal";
 import { DryRunConfirmModal } from "../components/DryRunConfirmModal";
@@ -107,7 +106,6 @@ export function BacktestsPage() {
   const [loadingDuplicates, setLoadingDuplicates] = useState(false);
   const [bulkDeleteIds, setBulkDeleteIds] = useState<string[] | null>(null);
   const [bulkDeleteBusy, setBulkDeleteBusy] = useState(false);
-  const [showSignalsModal, setShowSignalsModal] = useState(false);
 
   const toggleSelected = (id: string) => {
     setSelectedIds((current) => {
@@ -316,9 +314,6 @@ export function BacktestsPage() {
               duplicatesBusy={loadingDuplicates}
               removeEmptyBusy={removeEmptyFlow.running}
             />
-            <Button variant="outline" onClick={() => setShowSignalsModal(true)}>
-              Backtest from signals
-            </Button>
             <ButtonLink to="/backtests/new" variant="primary" icon={<Plus className="h-3.5 w-3.5" />}>
               New backtest
             </ButtonLink>
@@ -428,10 +423,6 @@ export function BacktestsPage() {
           confirmLabel="Delete"
           busy={bulkDeleteBusy}
           busyLabel="Deleting..."
-        />
-        <BacktestFromSignalsModal
-          open={showSignalsModal}
-          onClose={() => setShowSignalsModal(false)}
         />
       </PageBody>
     </div>

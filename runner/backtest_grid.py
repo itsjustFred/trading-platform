@@ -62,7 +62,7 @@ from runner.run_request import (
     build_backtest_config,
     check_engine_applies_rules,
 )
-from runner.slippage import SLIPPAGE_CAPABLE_ENGINES, assert_slippage_supported
+from runner.slippage import assert_slippage_supported, engine_supports_slippage
 from runner.stats import merge_canonical_stats
 from shared import backtest_store, ohlcv_store
 from shared.constants import DATA_DIR, GRID_TIMEFRAME_ALIASES, normalize_timeframe
@@ -745,9 +745,9 @@ def _run_legacy_cell(
     )
     # Shared request->config builder (#556): identical mapping to the one
     # run_job and runner.cli run use. ``signal_exit_fill`` stays unset so the
-    # builder declares the engine's default — the legacy close fill on the
-    # frozen engines, next_open on native — keeping the persisted meta
-    # truthful exactly like the inline construction did.
+    # builder applies the engine's declared default — next_open on native,
+    # the only engine since #318 — keeping the persisted meta truthful
+    # exactly like the inline construction did.
     config = build_backtest_config(
         EngineRunRequest(
             engine_name=request.engine,
@@ -804,14 +804,14 @@ def _stamp_cell_provenance(
     # modeled" note on every cell artifact — the same record `runner.cli
     # run` writes — never silence. Slippage-capable engines (native)
     # already recorded their per-symbol models and setdefault keeps them.
-    if engine not in SLIPPAGE_CAPABLE_ENGINES:
+    if not engine_supports_slippage(engine):
         backtest_result.meta.data.setdefault(
             "slippage",
             {
                 "models": {},
                 "note": (
                     f"engine '{engine}' does not apply a slippage "
-                    "model (#130 scope: native + signal replay)"
+                    "model (#130 scope: native)"
                 ),
             },
         )

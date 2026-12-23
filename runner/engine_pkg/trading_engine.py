@@ -342,9 +342,9 @@ class TradeEngine:
         # them ever sizes while a position is open — MT5 risks a fixed cash
         # amount and reads no account value at all (the repo's MT5 sizing
         # fallback starts at the capital and is credited only when a trade
-        # closes), and no frozen engine sizes against an open mark — they
-        # credit realized PnL only at the close. Realized cash equals
-        # mark-to-market there.
+        # closes), and the removed engines (#318) never sized against an open
+        # mark — they credited realized PnL only at the close. Realized cash
+        # equals mark-to-market there.
         self._sizing_equity = float(config.initial_capital)
         self._trade_counter = 0
         self._signals_frame: pd.DataFrame | None = None
