@@ -162,3 +162,47 @@ def test_upload_refreshes_the_stale_ci_copy_and_ignores_root_leftovers(
     bucket.puts.clear()
     upload.upload_dataset(src_dir, client=bucket)
     assert bucket.puts == ["dukascopy/manifest.json"]
+
+
+def test_upload_fails_when_the_stored_bytes_differ_at_the_same_size(
+    dataset: Path,
+) -> None:
+    """The check after the PUT compares content, not only the size."""
+
+    class CorruptingBucket(FakeBucket):
+        def put_file(self, local_path: Path, key: str) -> int:
+            size = super().put_file(local_path, key)
+            self.objects[key] = b"x" * size
+            return size
+
+    bucket = CorruptingBucket()
+    with pytest.raises(RuntimeError, match="etag mismatch for dukascopy/EURUSD"):
+        upload.upload_dataset(
+            ohlcv_store.source_dir(dataset, "dukascopy"), client=bucket
+        )
+    assert "dukascopy/manifest.json" not in bucket.objects
+
+
+def test_the_fetch_reads_below_the_prefix_of_the_requested_source(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    assert ohlcv_store.mirror_prefix("Dukascopy") == "dukascopy/"
+    bucket = FakeBucket()
+    bucket.objects = {
+        "other/EURUSD/EURUSD_H1.parquet": b"other bars",
+        "other/manifest.json": b"{}",
+        "dukascopy/EURUSD/EURUSD_H1.parquet": b"dukascopy bars",
+        "dukascopy/manifest.json": b"{}",
+    }
+    monkeypatch.setattr(fetch_ohlcv, "_run_aws", bucket.run_aws)
+
+    dest = fetch_ohlcv.fetch(
+        dest=tmp_path / "ci",
+        plan=fetch_ohlcv.fetch_plan_pairs("Other", [("EURUSD", "1h")]),
+        bucket=BUCKET,
+        endpoint="https://example.invalid",
+        env={},
+    )
+
+    fetched = ohlcv_store.source_dir(dest, "other") / "EURUSD" / "EURUSD_H1.parquet"
+    assert fetched.read_bytes() == b"other bars"
