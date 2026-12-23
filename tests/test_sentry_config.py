@@ -153,7 +153,7 @@ config = sentry_module.SentryConfig.from_env(
     {"SENTRY_DSN": "https://public@example.invalid/1", "SENTRY_RELEASE": "test"}
 )
 active = sentry_module.initialize_sentry(service, integrations=integrations, config=config)
-logging.getLogger("real-sdk-test").error("boom", extra={"api_key": "hunter2"})
+logging.getLogger("real-sdk-test").error("boom", extra={"broker_login": "hunter2"})
 print(json.dumps({"active": active, "events": events}, default=str))
 """
 
@@ -181,7 +181,9 @@ def test_the_real_sdk_accepts_every_option_initialize_sentry_passes(service: str
     (event,) = report["events"]
     assert event["logentry"]["message"] == "boom"
     assert event["tags"]["service"] == service
-    assert event["extra"]["api_key"] == "[Filtered]"
+    # A key the SDK's own scrubber does not know, so only our ``before_send`` can filter it.
+    assert event["extra"]["broker_login"] == "[Filtered]"
+    assert "hunter2" not in result.stdout
 
 
 def test_initialize_sentry_initializes_the_sdk_only_once(
