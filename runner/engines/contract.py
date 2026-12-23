@@ -629,6 +629,20 @@ LOSS_BREAKER_EXPAND_MULTI_SYMBOL_MESSAGE = (
 )
 
 
+#: ``rules.loss_breaker`` in a portfolio job set of more than one job. The
+#: same #603 under-trip as above, reached with one single-symbol spec per
+#: symbol (or several strategies, timeframes or parameter sets): every job
+#: measures the breaker on its own curve against the full
+#: ``initial_capital``, and the combined curve is never gated (#658).
+LOSS_BREAKER_PORTFOLIO_JOB_SET_MESSAGE = (
+    "rules.loss_breaker is not supported in a portfolio of more than one "
+    "job: each job measures the breaker on its own curve against the full "
+    "initial_capital, so losses spread over the jobs never trip it for the "
+    "account. Drop the rule from the specs, or run the symbols of one "
+    "strategy as a single symbols_mode: together job (#658)"
+)
+
+
 #: Stats keys each configured rule MUST publish (``NativeAdapter`` refuses
 #: a run whose engine result lacks them, so a rule that publishes nothing
 #: cannot pass the declared-support gate silently). A rule added to

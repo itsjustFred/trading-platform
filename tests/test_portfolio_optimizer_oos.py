@@ -1004,6 +1004,56 @@ def test_optimize_portfolio_job_specs_rejects_empty_spec_list(
         po_module.optimize_portfolio_job_specs([], out_dir=tmp_path)
 
 
+_LOSS_BREAKER = {"loss_breaker": {"daily_loss_fraction": 0.05}}
+
+
+@pytest.mark.parametrize(
+    "spec_updates",
+    [
+        [{"rules": _LOSS_BREAKER}, {"rules": _LOSS_BREAKER, "symbols": ["OTHER"]}],
+        [{}, {"rules": _LOSS_BREAKER, "symbols": ["OTHER"]}],
+        [{"rules": _LOSS_BREAKER, "timeframes": ["1h", "4h"]}],
+        [{"rules": _LOSS_BREAKER, "params": [{"seed": 1}, {"seed": 2}]}],
+    ],
+    ids=["every-spec", "one-spec", "timeframes", "param-sets"],
+)
+def test_optimize_portfolio_job_specs_refuses_a_loss_breaker_per_job(
+    monkeypatch, tmp_path, spec_updates
+) -> None:
+    """#658: three symbols each down 2 % are a 6 % account loss no job sees."""
+    import runner.portfolio_optimizer as po_module
+    from runner.job import JobSpec
+
+    def _no_run_jobs(*_args, **_kwargs):
+        raise AssertionError("no job may run before the refusal")
+
+    monkeypatch.setattr(po_module, "run_jobs", _no_run_jobs)
+    base = _job_spec(1).model_dump(exclude_unset=True)
+    specs = [JobSpec.model_validate({**base, **updates}) for updates in spec_updates]
+    with pytest.raises(ValueError, match="portfolio of more than one job"):
+        po_module.optimize_portfolio_job_specs(specs, out_dir=tmp_path)
+
+
+def test_optimize_portfolio_job_specs_runs_a_single_loss_breaker_job(
+    monkeypatch, tmp_path
+) -> None:
+    """One job is the whole account, so its own breaker is the account's."""
+    import runner.portfolio_optimizer as po_module
+    from runner.job import JobSpec
+
+    class Ran(Exception):
+        pass
+
+    def _run_jobs(*_args, **_kwargs):
+        raise Ran
+
+    monkeypatch.setattr(po_module, "run_jobs", _run_jobs)
+    base = _job_spec(1).model_dump(exclude_unset=True)
+    spec = JobSpec.model_validate({**base, "rules": _LOSS_BREAKER})
+    with pytest.raises(Ran):
+        po_module.optimize_portfolio_job_specs([spec], out_dir=tmp_path)
+
+
 def test_optimize_portfolio_job_specs_propagates_run_jobs_failure(
     monkeypatch, tmp_path
 ) -> None:
