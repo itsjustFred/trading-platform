@@ -4,6 +4,7 @@ from __future__ import annotations
 
 import asyncio
 import signal
+from collections import Counter
 from typing import Annotated, Any
 
 from fastapi import APIRouter, HTTPException, Query
@@ -156,6 +157,10 @@ async def list_data_tasks(
 
     with _vh.DATA_TASKS_LOCK:
         snapshots = [(task_id, dict(task)) for task_id, task in _vh.DATA_TASKS.items()]
+    # Counted before the limit, so a shortened list can still show true totals.
+    status_counts = Counter(
+        _vh._task_status_or_manual(task.get("status")) for _task_id, task in snapshots
+    )
     if finished_limit is not None:
         snapshots = _within_finished_limit(snapshots, finished_limit)
     payload: list[dict[str, Any]] = []
@@ -171,7 +176,7 @@ async def list_data_tasks(
             item.get("id") or "",
         )
     )
-    return {"tasks": payload}
+    return {"tasks": payload, "status_counts": dict(status_counts)}
 
 @router.get("/api/tasks")
 async def list_tasks() -> dict[str, Any]:

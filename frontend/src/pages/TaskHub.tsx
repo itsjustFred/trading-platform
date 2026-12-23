@@ -1,5 +1,5 @@
 import { Fragment, useMemo, useState } from "react";
-import { useMutation, useQuery, useQueryClient } from "@tanstack/react-query";
+import { keepPreviousData, useMutation, useQuery, useQueryClient } from "@tanstack/react-query";
 import { useSearchParams } from "react-router-dom";
 import {
   Database,
@@ -10,7 +10,7 @@ import {
 
 import {
   cancelDataTask,
-  listTasks,
+  listDataTasks,
   pauseDataTask,
   restartDataTask,
   resumeDataTask,
@@ -35,7 +35,9 @@ import {
   taskCategory,
   taskMessage,
   taskProgressPercent,
+  taskStatusCounts,
   taskTypeLabel,
+  totalTaskCount,
 } from "../lib/taskView";
 import {
   Badge,
@@ -61,6 +63,9 @@ import {
   Td,
 } from "../ui";
 import { StatCard } from "../components/StatCard";
+
+/** Finished tasks in the polled list; older ones load on request. */
+const RECENT_FINISHED_TASKS = 50;
 
 type TaskStatusFilter = "all" | "active" | "terminal" | "failed" | "other";
 type TaskTypeFilter = "all" | ReturnType<typeof taskCategory>;
@@ -122,22 +127,36 @@ export function TaskHubPage() {
   const { showToast } = useToast();
   const queryClient = useQueryClient();
   const [searchParams, setSearchParams] = useSearchParams();
+  const [showAll, setShowAll] = useState(false);
   const [expandedId, setExpandedId] = useState<string | null>(null);
 
   const statusFilter = parseStatusFilter(searchParams.get("status"));
   const typeFilter = parseTypeFilter(searchParams.get("type"));
   const query = searchParams.get("q") ?? "";
 
+  // A search or filter that can match finished tasks has to see all of them.
+  const listsFinished = statusFilter !== "active" && statusFilter !== "other";
+  const isFiltered =
+    statusFilter !== "all" || typeFilter !== "all" || query.trim() !== "";
+  const finishedLimit =
+    showAll || (listsFinished && isFiltered) ? undefined : RECENT_FINISHED_TASKS;
+
   const tasksQuery = useQuery({
-    queryKey: ["tasks"],
-    queryFn: listTasks,
+    queryKey: ["tasks", finishedLimit ?? "all"],
+    queryFn: () => listDataTasks(finishedLimit),
+    placeholderData: keepPreviousData,
     staleTime: 0,
     refetchInterval: 3_000,
   });
+  const loadingAll = tasksQuery.isPlaceholderData && finishedLimit === undefined;
   const tasks = useMemo(
     () => tasksQuery.data?.tasks ?? [],
     [tasksQuery.data],
   );
+
+  const notLoaded = tasksQuery.data
+    ? totalTaskCount(tasksQuery.data) - tasks.length
+    : 0;
 
   const taskMutation = useMutation({
     mutationFn: async ({
@@ -177,21 +196,19 @@ export function TaskHubPage() {
     let completed = 0;
     let failed = 0;
     let attention = 0;
-    for (const task of tasks) {
-      const status = normalizeTaskStatus(task.status);
-      if (status === "queued") queued += 1;
-      else if (isActiveTaskStatus(task.status)) running += 1;
-      if (status === "completed") completed += 1;
-      if (isFailedTaskStatus(status)) failed += 1;
-      if (
-        !isActiveTaskStatus(task.status) &&
-        !isTerminalTaskStatus(task.status)
-      ) {
-        attention += 1;
+    const counts = tasksQuery.data ? taskStatusCounts(tasksQuery.data) : {};
+    for (const [rawStatus, count] of Object.entries(counts)) {
+      const status = normalizeTaskStatus(rawStatus);
+      if (status === "queued") queued += count;
+      else if (isActiveTaskStatus(status)) running += count;
+      if (status === "completed") completed += count;
+      if (isFailedTaskStatus(status)) failed += count;
+      if (!isActiveTaskStatus(status) && !isTerminalTaskStatus(status)) {
+        attention += count;
       }
     }
     return { running, queued, completed, failed, attention };
-  }, [tasks]);
+  }, [tasksQuery.data]);
 
   const filteredTasks = useMemo(() => {
     const needle = query.trim().toLowerCase();
@@ -201,7 +218,7 @@ export function TaskHubPage() {
         const statusMatches =
           statusFilter === "all" ||
           (statusFilter === "active" && isActiveTaskStatus(status)) ||
-          (statusFilter === "terminal" && isTerminalTaskStatus(status)) ||
+          (statusFilter === "terminal" && isTerminalTaskStatus(task.status)) ||
           (statusFilter === "failed" && isFailedTaskStatus(status)) ||
           (statusFilter === "other" &&
             !isActiveTaskStatus(status) &&
@@ -233,7 +250,7 @@ export function TaskHubPage() {
     <>
       <PageHeader
         title="Task Hub"
-        description="Background tasks with progress, logs and controls. The list polls /api/tasks and keeps finished tasks available for inspection."
+        description="Background tasks with progress, logs and controls. The list polls /api/data/tasks and keeps finished tasks available for inspection."
         actions={
           <Button
             variant="outline"
@@ -329,6 +346,12 @@ export function TaskHubPage() {
             title="No background tasks"
             description="Backtests, optimizations and data jobs appear here while they are queued or running."
           />
+        ) : filteredTasks.length === 0 && loadingAll ? (
+          <Card>
+            <CardBody>
+              <Spinner label="Loading all tasks…" />
+            </CardBody>
+          </Card>
         ) : filteredTasks.length === 0 ? (
           <EmptyState
             title="No tasks match these filters"
@@ -345,6 +368,23 @@ export function TaskHubPage() {
               title="Tasks"
               description={`${filteredTasks.length} of ${tasks.length} shown`}
             />
+            {listsFinished && notLoaded > 0 ? (
+              <div className="flex flex-wrap items-center justify-between gap-2 border-b border-border px-4 py-2 text-xs text-muted-foreground">
+                <span>
+                  Showing the {RECENT_FINISHED_TASKS} most recent finished tasks.{" "}
+                  {notLoaded === 1
+                    ? "1 older one is not loaded."
+                    : `${notLoaded} older ones are not loaded.`}
+                </span>
+                {loadingAll ? (
+                  <Spinner label="Loading all tasks…" />
+                ) : (
+                  <Button variant="outline" size="sm" onClick={() => setShowAll(true)}>
+                    Load all
+                  </Button>
+                )}
+              </div>
+            ) : null}
             <CardBody className="p-0">
               <Table className="[&_td]:px-2 [&_th]:px-2">
                 <THead>
