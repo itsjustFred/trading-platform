@@ -1544,7 +1544,7 @@ def run_job(
     request = job_engine_request(job, strategy_path=strategy_path, data_root=data_root)
     parameters = dict(request.parameters)
     engine, config = build_engine_run(request)
-    assert_slippage_supported(engine.name, parameters)
+    assert_slippage_supported(engine, parameters)
     errors = engine.validate_config(config)
     if errors:
         raise JobSpecError("; ".join(errors))

@@ -388,6 +388,12 @@ and filled at level + spread; it is not "unchanged" behaviour.
   no slippage model — REFUSE under the default `auto` resolution
   (fail closed like fees, #84): pass `slippage="none"` for a deliberate
   gross run or an explicit cost (`"bps"`/`"spread"`/`slippage_bps`).
+- An engine claims this capability with `supports_slippage = True` in its
+  own adapter class (`runner/engines/base.py::EngineAdapter`). The
+  declaration is not inherited. Without it, a run with declared slippage is
+  refused and any other run records `pnl_basis.slippage_embedded: false`
+  (`runner/slippage.py::engine_supports_slippage`). `tests/test_slippage.py`
+  checks every claiming engine's fills.
 - Every run records the resolved model per symbol in
   `meta.data["slippage"]["models"]` (plus the data's `price_basis`), so a
   reader never has to guess which cost model produced the numbers.

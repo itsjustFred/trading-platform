@@ -202,7 +202,7 @@ def cmd_run(args):
     }
     # #130: an engine outside the slippage scope must refuse a declared
     # model rather than run gross while the user believes it applied.
-    assert_slippage_supported(engine.name, resolved_parameters)
+    assert_slippage_supported(engine, resolved_parameters)
     if engine.name == "native":
         parameter_errors = native_strategy_parameter_errors(args.strategy, resolved_parameters)
         if parameter_errors:
@@ -332,7 +332,7 @@ def cmd_run(args):
         # #130: on slippage-capable engines the fill-price model is
         # embedded in entry/exit prices, so `pnl` is gross of fees but
         # NET of slippage; out-of-scope engines stay fully gross.
-        "slippage_embedded": engine_supports_slippage(engine.name),
+        "slippage_embedded": engine_supports_slippage(engine),
     }
     # #130: every run records the slippage model used. The native adapter
     # records its per-symbol models itself; engines outside the #130 scope
