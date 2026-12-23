@@ -4,7 +4,7 @@
 - Original: MQL5-EA `us100 intrayday scalper single-symbol mql5.txt` (+ `infos.txt`)
   aus `discord-zenomtrader-forum-strategies / US100 INTRADAY SCALPER`
   (`https://discord.com/channels/1230977283888648315/1453162378509418657/1453162378509418657`)
-- Version: 1.3.0 (native Pending-Stop-Entries, #525)
+- Version: 1.3.1 (1.3.1: ein Entry aus dem Warm-up vor dem Trading-Start oeffnet keine simulierte Position mehr, #849; 1.3.0: native Pending-Stop-Entries, #525)
 - Konvertiert: 2026-09-09
 
 ## Kernlogik
