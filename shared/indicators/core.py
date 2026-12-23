@@ -143,6 +143,11 @@ def _valid_positions(values: pd.Series) -> tuple[np.ndarray, np.ndarray]:
     return arr[positions], positions
 
 
+def _series_like(values: pd.Series, out: np.ndarray) -> pd.Series:
+    """``out`` as a float series with the index and name of ``values``."""
+    return pd.Series(out, index=values.index, name=values.name, dtype=float)
+
+
 #: Valid bars from which the smoother kernels run compiled. Their Python loop
 #: takes about 40 ms at this size, the first compiled call in a process 0.3 s
 #: (cached) to over 1 s (compile), so shorter frames would lose time.
@@ -188,17 +193,13 @@ def _rma_valid(
     valid, positions = _valid_positions(values)
     if seed == "sma":
         if len(valid) < length:
-            return pd.Series(
-                out_values, index=values.index, name=values.name, dtype=float
-            )
+            return _series_like(values, out_values)
         previous = values.iloc[positions[:length]].mean()
         out_values[positions[length - 1]] = previous
         start = length
     else:
         if len(valid) == 0:
-            return pd.Series(
-                out_values, index=values.index, name=values.name, dtype=float
-            )
+            return _series_like(values, out_values)
         previous = valid[0]
         out_values[positions[0]] = previous
         start = 1
@@ -214,9 +215,7 @@ def _rma_valid(
             float(length - 1),
             float(length),
         )
-    return pd.Series(
-        out_values, index=values.index, name=values.name, dtype=float
-    )
+    return _series_like(values, out_values)
 
 
 def _sma_valid(values: pd.Series, window: int) -> pd.Series:
@@ -225,14 +224,10 @@ def _sma_valid(values: pd.Series, window: int) -> pd.Series:
     out_values = np.full(len(values), np.nan)
     valid, positions = _valid_positions(values)
     if len(valid) < window:
-        return pd.Series(
-            out_values, index=values.index, name=values.name, dtype=float
-        )
+        return _series_like(values, out_values)
     window_means = sliding_window_view(valid, window).mean(axis=1)
     out_values[positions[window - 1 :]] = window_means
-    return pd.Series(
-        out_values, index=values.index, name=values.name, dtype=float
-    )
+    return _series_like(values, out_values)
 
 
 def _ema_valid_kernel_py(
@@ -280,18 +275,14 @@ def _ema_valid(
     out_values = np.full(len(values), np.nan)
     if seed == "sma":
         if len(valid) < max(span, need):
-            return pd.Series(
-                out_values, index=values.index, name=values.name, dtype=float
-            )
+            return _series_like(values, out_values)
         previous = valid[:span].mean()
         if span >= need:
             out_values[positions[span - 1]] = previous
         start = span
     else:
         if len(valid) == 0:
-            return pd.Series(
-                out_values, index=values.index, name=values.name, dtype=float
-            )
+            return _series_like(values, out_values)
         previous = valid[0]
         if need <= 1:
             out_values[positions[0]] = previous
@@ -315,9 +306,7 @@ def _ema_valid(
         out_values[positions[first_emitted:]] = smoothed[
             first_emitted - start :
         ]
-    return pd.Series(
-        out_values, index=values.index, name=values.name, dtype=float
-    )
+    return _series_like(values, out_values)
 
 
 def rma(

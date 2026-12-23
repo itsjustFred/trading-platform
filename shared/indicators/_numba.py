@@ -20,7 +20,7 @@ raise a per-signature ``TypingError`` that disabled the kernel for the
 whole process, and int/float32 inputs would each pay their own compile.
 
 Both the ``import numba`` (~0.5 s) and the per-signature compilation
-(0.1-0.8 s, paid once per kernel thanks to ``cache=True``) are deferred to
+(0.1 s to over 1 s, paid once per kernel thanks to ``cache=True``) are deferred to
 the first kernel call: :func:`compile_kernel` only wraps the Python
 function in a lazy thunk, so importing ``shared.indicators`` stays cheap
 for the viewer, signal bots and tests that never touch the hot loops. The
@@ -99,30 +99,34 @@ class _LazyKernel:
     ``shared.indicators`` import path; see the module docstring.
     """
 
-    __slots__ = ("_compiled", "_wrap_failed", "py_kernel")
+    __slots__ = ("_compiled", "_lock", "_wrap_failed", "py_kernel")
 
     def __init__(self, py_kernel: Callable) -> None:
         self.py_kernel = py_kernel
         self._compiled: Callable | None = None
         self._wrap_failed = False
+        self._lock = threading.Lock()
 
     def _get(self) -> Callable:
-        if self._compiled is None and not self._wrap_failed:
-            njit = _load_njit()
-            if njit is None:
-                self._wrap_failed = True
-            else:
-                try:
-                    self._compiled = njit(cache=True, fastmath=False)(
-                        self.py_kernel
-                    )
-                except Exception:
+        # One dispatcher per kernel: numba serialises compilation within a
+        # dispatcher, but two of them would each compile the same kernel.
+        with self._lock:
+            if self._compiled is None and not self._wrap_failed:
+                njit = _load_njit()
+                if njit is None:
                     self._wrap_failed = True
-                    _log.debug(
-                        "numba could not wrap %s; using the Python kernel",
-                        self.py_kernel.__name__,
-                        exc_info=True,
-                    )
+                else:
+                    try:
+                        self._compiled = njit(cache=True, fastmath=False)(
+                            self.py_kernel
+                        )
+                    except Exception:
+                        self._wrap_failed = True
+                        _log.debug(
+                            "numba could not wrap %s; using the Python kernel",
+                            self.py_kernel.__name__,
+                            exc_info=True,
+                        )
         if self._compiled is None:
             raise _NumbaUnavailable(self.py_kernel.__name__)
         return self._compiled

@@ -414,6 +414,7 @@ def compiled_calls(monkeypatch):
             calls.append(_name)
             return _real(*args)
 
+        spy.lazy_kernel = real
         monkeypatch.setattr(module, name, spy)
     return calls
 
@@ -434,7 +435,13 @@ def test_short_frames_never_touch_the_compiler(compiled_calls):
     assert compiled_calls == []
 
 
+@needs_numba
 def test_long_frames_run_compiled(compiled_calls):
+    kernels = (
+        core._rma_valid_kernel_nb,
+        core._ema_valid_kernel_nb,
+        presets._superosc_bands_kernel_nb,
+    )
     _run_all(
         core.SMOOTHER_MIN_COMPILED_BARS, presets.SUPEROSC_MIN_COMPILED_BARS
     )
@@ -443,6 +450,11 @@ def test_long_frames_run_compiled(compiled_calls):
         "_ema_valid_kernel_nb",
         "_superosc_bands_kernel_nb",
     }
+    # The spies also fire when ``_numba.call`` then falls back to Python, so
+    # check that machine code exists and nothing was marked failed.
+    for kernel in kernels:
+        assert kernel.lazy_kernel._get().signatures
+    assert not _numba._failed
 
 
 @needs_numba
@@ -481,3 +493,33 @@ def test_concurrent_first_load_is_seen_by_every_thread(monkeypatch):
     second.join(10)
     assert results["first"] is not None
     assert results["second"] is results["first"]
+
+
+def test_concurrent_first_calls_share_one_dispatcher(monkeypatch):
+    """Two dispatchers for one kernel would each compile it."""
+    both_inside = threading.Barrier(2)
+
+    def slow_njit(**_options):
+        def wrap(py_kernel):
+            try:
+                # Passes only when both threads wrap at the same time.
+                both_inside.wait(0.5)
+            except threading.BrokenBarrierError:
+                pass
+            return lambda *args: py_kernel(*args)
+
+        return wrap
+
+    monkeypatch.setattr(_numba, "_load_njit", lambda: slow_njit)
+    kernel = _numba.compile_kernel(lambda x: x)
+    got: list[object] = []
+    threads = [
+        threading.Thread(target=lambda: got.append(kernel._get()))
+        for _ in range(2)
+    ]
+    for thread in threads:
+        thread.start()
+    for thread in threads:
+        thread.join(10)
+    assert len(got) == 2
+    assert got[0] is got[1]

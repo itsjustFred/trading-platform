@@ -1947,7 +1947,7 @@ On Windows only Ctrl-C/Ctrl-Break (`SIGINT`) can be delivered; `SIGTERM` cannot,
 The shared indicator hot loops (`shared/indicators/`) run as `numba.njit`
 compiled kernels. Importing `shared.indicators` stays cheap — numba is
 imported lazily — but the **first call of each kernel in a process pays a
-one-time compile of roughly 0.1–0.8 s** (five kernels: the two Supertrend
+one-time compile of roughly 0.1 s to over 1 s** (five kernels: the two Supertrend
 recursions, the Wilder and EMA smoothers and the `superosc_luxalgo` bands).
 For a live signal bot that is the first bar it evaluates; for a backtest it
 is inside the first strategy evaluation and is amortised over the run. The
