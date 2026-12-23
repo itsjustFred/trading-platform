@@ -81,6 +81,12 @@ from live_runner.ledger.store import (
     list_live_account_open_position_lots,
     list_live_account_order_expectations,
     list_live_broker_position_attributions,
+    stamp_live_pending_entry_ended,
+)
+from live_runner.pending_entries import (
+    PENDING_ENTRY_ENDED_AT_KEY,
+    is_pending_entry_signal,
+    pending_entry_spec,
 )
 from shared import alerts as shared_alerts
 from shared import constants as shared_constants
@@ -162,8 +168,9 @@ KNOWN_NON_HEDGED_ACCOUNT_TYPES = frozenset({"netted", "spread_betting"})
 #: forever with a stale report and no alert.
 BROKER_READ_TIMEOUT_SECONDS = 60.0
 #: How far back an unfilled signal may still count as an order the ledger
-#: expects to be working. Both live order paths are short-lived - Alpaca
-#: entries are market orders that fill at the open or are rejected (submitted
+#: expects to be working. A resting pending entry (#527) is the exception, see
+#: ``_pending_entry_may_rest``. The other order paths are short-lived - Alpaca
+#: market entries fill at the open or are rejected (submitted
 #: GTC only so the protective legs outlive the session; Alpaca's aged-order
 #: policy cancels any GTC order after 90 days; protective orders inside
 #: the lead window are re-placed, and legs or top-level stops already
@@ -948,6 +955,68 @@ def _instrument_qty_step(adapter: BaseLiveAdapter, symbol: str) -> float | None:
     return step if math.isfinite(step) and step > 0 else None
 
 
+def _row_timestamp(row: Mapping[str, Any]) -> datetime | None:
+    """The row's signal time in UTC, ``None`` when it carries none."""
+    timestamp = row.get("timestamp")
+    if not isinstance(timestamp, datetime):
+        return None
+    if timestamp.tzinfo is None:
+        return timestamp.replace(tzinfo=timezone.utc)
+    return timestamp
+
+
+def _newest_pending_entries(
+    rows: Iterable[Mapping[str, Any]],
+) -> dict[tuple[str, str], datetime]:
+    """Newest submitted pending entry per ``(deployment, symbol)`` (#579)."""
+    newest: dict[tuple[str, str], datetime] = {}
+    for row in rows:
+        timestamp = _row_timestamp(row)
+        if (
+            timestamp is None
+            or not str(row.get("broker_order_id") or "").strip()
+            or not is_pending_entry_signal(row.get("metadata"))
+        ):
+            continue
+        key = _pending_entry_key(row)
+        newest[key] = max(timestamp, newest.get(key, timestamp))
+    return newest
+
+
+def _pending_entry_key(row: Mapping[str, Any]) -> tuple[str, str]:
+    return (
+        str(row.get("deployment_id") or "").strip(),
+        str(row.get("symbol") or "").strip().upper(),
+    )
+
+
+def _pending_entry_may_rest(
+    row: Mapping[str, Any],
+    timestamp: datetime,
+    *,
+    newest: Mapping[tuple[str, str], datetime],
+    now: datetime,
+) -> bool:
+    """Whether a row past ``ORDER_EXPECTATION_MAX_AGE`` may still rest (#579).
+
+    True for a pending entry until its persisted expiry, and without limit when
+    it has none or the expiry is unreadable (fail closed). Only the newest one
+    per deployment and symbol qualifies: the runner submits a new pending entry
+    only after the older ones are proven retired, so an older row is dead and
+    would otherwise use up ``MAX_ORDER_STATE_LOOKUPS`` on every pass.
+    """
+    metadata = row.get("metadata") or {}
+    if not is_pending_entry_signal(metadata):
+        return False
+    if timestamp < newest.get(_pending_entry_key(row), timestamp):
+        return False
+    try:
+        spec = pending_entry_spec(metadata)
+    except ValueError:
+        return True
+    return spec is None or spec.expiry_time is None or now < spec.expiry_time
+
+
 def _order_expectations(
     rows: Iterable[Mapping[str, Any]],
     tolerance_for: Callable[[str], float],
@@ -963,15 +1032,19 @@ def _order_expectations(
     *expected*: the deployment must be one reconciliation is watching
     (ACTIVE/PAUSED - a STOPPED or deleted deployment's leftovers were already
     enforced away) and the signal must be younger than
-    ``ORDER_EXPECTATION_MAX_AGE``. Both live order paths expire fast (Alpaca
-    DAY, cTrader IOC), so an older unfilled row is a cancelled, expired or
-    rejected historical order - expecting it forever would pause a healthy
-    account on every pass. Inside the window the broker's own order state
-    decides: a terminal order is not a mismatch.
+    ``ORDER_EXPECTATION_MAX_AGE``, or a pending entry that may still rest
+    (``_pending_entry_may_rest``) and was not yet seen to have ended. The other
+    order paths expire fast (Alpaca market entries, cTrader IOC), so an older
+    unfilled row is a cancelled, expired or rejected historical order -
+    expecting it forever would pause a healthy account on every pass. Inside
+    the window the broker's own order state decides: a terminal order is not a
+    mismatch.
     """
     expected: list[dict[str, Any]] = []
     tracked_ids: set[str] = set()
     cutoff = now - ORDER_EXPECTATION_MAX_AGE
+    rows = list(rows)
+    newest_pending = _newest_pending_entries(rows)
     for row in rows:
         signal_id = str(row.get("signal_id") or "").strip()
         broker_order_id = str(row.get("broker_order_id") or "").strip()
@@ -982,12 +1055,20 @@ def _order_expectations(
         deployment_id = str(row.get("deployment_id") or "").strip()
         if deployment_id not in expected_deployment_ids:
             continue
-        timestamp = row.get("timestamp")
-        if isinstance(timestamp, datetime):
-            if timestamp.tzinfo is None:
-                timestamp = timestamp.replace(tzinfo=timezone.utc)
-            if timestamp < cutoff:
-                continue
+        is_pending_entry = is_pending_entry_signal(row.get("metadata"))
+        if is_pending_entry and (row.get("metadata") or {}).get(
+            PENDING_ENTRY_ENDED_AT_KEY
+        ):
+            continue
+        timestamp = _row_timestamp(row)
+        if (
+            timestamp is not None
+            and timestamp < cutoff
+            and not _pending_entry_may_rest(
+                row, timestamp, newest=newest_pending, now=now
+            )
+        ):
+            continue
         if not broker_order_id:
             continue
         requested = _requested_qty(row.get("metadata") or {})
@@ -1034,9 +1115,28 @@ def _order_expectations(
                 "requested_qty": requested,
                 "filled_qty": filled,
                 "remaining_qty": remaining,
+                "pending_entry": is_pending_entry,
             }
         )
     return expected, sorted(tracked_ids)
+
+
+def open_pending_entries(
+    rows: Iterable[Mapping[str, Any]], deployment_id: str, *, now: datetime
+) -> list[dict[str, Any]]:
+    """The deployment's pending entries reconciliation still expects to rest.
+
+    A caller that moves the deployment has no adapter, so any unfilled remainder
+    above ``DEFAULT_QTY_TOLERANCE`` counts as resting.
+    """
+    expected, _tracked = _order_expectations(
+        rows,
+        lambda _symbol: DEFAULT_QTY_TOLERANCE,
+        step_for=lambda _symbol: None,
+        expected_deployment_ids={deployment_id},
+        now=now,
+    )
+    return [entry for entry in expected if entry["pending_entry"]]
 
 
 def _finding(kind: str, **detail: Any) -> ReconciliationFinding:
@@ -1373,6 +1473,29 @@ class BrokerReconciliationManager:
             else None
         )
 
+    @staticmethod
+    async def _remember_ended_pending_entry(account_id: str, signal_id: str) -> None:
+        """Persist that a pending entry's order is over; a failure only logs.
+
+        Without the stamp the next pass asks the broker again, so nothing is
+        lost but the lookup.
+        """
+        try:
+            await asyncio.to_thread(
+                stamp_live_pending_entry_ended, signal_id, _utcnow()
+            )
+        except Exception as exc:  # except-kind: loop-survival
+            logger.warning(
+                "Broker reconciliation could not record an ended pending entry",
+                extra={
+                    "data": {
+                        "account_id": account_id,
+                        "signal_id": signal_id,
+                        "error": str(exc),
+                    }
+                },
+            )
+
     async def _resolve_terminal_missing_orders(
         self,
         account_id: str,
@@ -1383,8 +1506,8 @@ class BrokerReconciliationManager:
     ) -> list[ReconciliationFinding]:
         """Drop ``missing_working_order`` findings the broker proves terminal.
 
-        A signal younger than ``ORDER_EXPECTATION_MAX_AGE`` whose order is
-        absent from the working list is *expected* to be working - but Alpaca
+        An order ``_order_expectations`` still expects but which is absent from
+        the working list should be working - but Alpaca
         DAY limits expire at the close, cTrader IOC remainders are cancelled
         within milliseconds, and operators can cancel. When the adapter can
         classify the order, a terminal state is not a mismatch (an unbooked
@@ -1392,7 +1515,8 @@ class BrokerReconciliationManager:
         unknown keeps the finding. Lookups share the pass's pending-read set:
         a still-running earlier read skips the rest, and a hung lookup leaves
         its task tracked so the next pass fails closed instead of stacking
-        threads.
+        threads. An ended pending entry is stamped in the ledger: it has no age
+        limit, and the broker may no longer know the order months later (#579).
         """
         if not any(f.kind == "missing_working_order" for f in findings):
             return findings
@@ -1401,6 +1525,11 @@ class BrokerReconciliationManager:
             return findings
         kept: list[ReconciliationFinding] = []
         terminal_ids: list[str] = []
+        pending_entry_ids = {
+            expected["signal_id"]
+            for expected in summary.get("expected_working_orders", ())
+            if expected.get("pending_entry")
+        }
         lookups = 0
         loop = asyncio.get_running_loop()
         deadline = loop.time() + ORDER_STATE_LOOKUP_PHASE_TIMEOUT_SECONDS
@@ -1430,6 +1559,8 @@ class BrokerReconciliationManager:
             detail["broker_order_state"] = state or "unknown"
             if state in (ORDER_STATE_TERMINAL, ORDER_STATE_FILLED):
                 terminal_ids.append(order_id or signal_id)
+                if signal_id in pending_entry_ids:
+                    await self._remember_ended_pending_entry(account_id, signal_id)
                 continue
             kept.append(ReconciliationFinding(kind=finding.kind, detail=detail))
         if terminal_ids:

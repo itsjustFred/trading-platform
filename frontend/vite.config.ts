@@ -25,6 +25,11 @@ try {
   gitSha = UNKNOWN_GIT_SHA
 }
 
+// Backend the dev/preview server proxies to. Defaults to the local viewer;
+// QA runs point it at a viewer on another port (TP_API_PROXY=http://localhost:5601).
+const apiTarget = process.env.TP_API_PROXY || 'http://localhost:5556'
+const wsTarget = apiTarget.replace(/^http/, 'ws')
+
 // Injected as compile-time globals so the Sentry release can follow the
 // backend convention: trading-platform-frontend@<version>+<git-sha>
 export default defineConfig({
@@ -37,11 +42,11 @@ export default defineConfig({
     port: 3000,
     proxy: {
       '/api': {
-        target: 'http://localhost:5556',
+        target: apiTarget,
         changeOrigin: true,
       },
       '/ws': {
-        target: 'ws://localhost:5556',
+        target: wsTarget,
         ws: true,
       },
     },

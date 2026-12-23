@@ -49,6 +49,39 @@ Useful options:
 
 `scripts/matrix_queue_runner.py` works through the same strategy × symbol × timeframe grid one cell at a time and writes resumable state to `data/backtests/matrix_runner_v2/` (status JSON for a status page). Its engine comes from `MATRIX_ENGINE` (default `native`). No shipped strategy is currently excluded: `entry_stop` stop-entry fills are honoured by the native engine since #525, so the dead-key set is empty; the exclusion machinery stays for future engine-unsupported signal keys. `atr*` sizing keys are not excluded: the native engine sizes risk from them exactly like the removed vectorbt adapter did.
 
+## Grid stats convention
+
+Every grid and matrix cell reports the full canonical stats
+(`runner/stats.py::compute_stats_for_result`), whether it ran through
+`run_job`, the legacy direct path or `--subprocess`. The asset class the OHLCV
+manifest declares for the symbol (`runner/stats.py::book_asset_class`) sets the
+calendar: Sharpe and Sortino annualise with 365 days for `crypto` and 252
+otherwise (a broker schedule cached for a `crypto` symbol does not change
+that), and the p-value is the one-sided t-test on the daily returns of that
+calendar (not annualised). The symbol's name shape decides only when no
+manifest class exists.
+
+A single run follows the same convention. The native and PyneCore engines
+record source and class of the dataset they read in `meta.data.datasets`
+(`runner/stats.py::datasets_meta`), so a `runner.cli run` that names no source
+reports the numbers of the matching grid cell. Optimizer trials, walk-forward
+folds and `scripts/regenerate_backtests.py` follow it too, including a broker
+schedule cached for the symbol (`runner/stats.py::record_data_dir`). In a book of several symbols each
+one keeps the calendar of its own dataset, and a day counts when any of them
+trades. Older single-run artifacts without that record keep the old lookup until
+they are run again.
+
+- `.trades.json` cells carry the stats in `stats`.
+- The single-strategy quick grids (`runner/grid_tester.py::run_strategy_grid`,
+  `runner/backtest_matrix.py::run_strategy_grid`) carry them in each cell's
+  `stats` key, next to the flat headline keys.
+
+The convention is versioned (`runner/stats.py::STATS_CONVENTION_VERSION`) and
+part of the grid identity below. Version 2 changed published Sharpe/Sortino/
+p-value in two cases: symbols whose manifest class disagrees with their name
+shape, and US equities from `shared/venue_calendar.py::US_EQUITY_SOURCES`, whose
+returns are now counted on NYSE sessions instead of Monday to Friday. Grid results SQLite rows written before it keep their old numbers.
+
 ## Grid identity: when a cached cell may be reused
 
 Every finished cell stamps its `.trades.json` with
@@ -78,7 +111,10 @@ of the request as it stands now. It refuses — and recomputes — when:
   the same request, strategy and data can publish different PnL, equity and
   ratios after an accounting change. Cells written before the field existed
   carry no version and are therefore recomputed once on the next `--resume`.
-  Bump the constant in any change that moves published numbers.
+  Bump the constant in any change that moves published numbers;
+- the cell was computed under another **stats convention**
+  (`STATS_CONVENTION_VERSION`, see above). The viewer refuses such artifacts
+  too.
 
 A cell whose identity could not be stamped is reported as **failed**, not
 `ok`: an unstamped artifact is one the next `--resume` is obliged to throw away.

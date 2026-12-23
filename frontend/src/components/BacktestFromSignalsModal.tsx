@@ -1,7 +1,9 @@
 import { useEffect, useMemo, useState } from "react";
 
 import { getSignalProcessors, runBacktestFromSignals } from "../api/client";
+import { SignalFeesFields } from "../features/signals/SignalFeesFields";
 import { describeError } from "../lib/errorMessage";
+import { buildSignalFees, EMPTY_SIGNAL_FEES, type SignalFeesForm } from "../lib/signalFees";
 import type {
   BacktestFromSignalsSource,
   SignalProcessorOption,
@@ -66,6 +68,7 @@ export function BacktestFromSignalsModal({
   const [startDate, setStartDate] = useState(range.start);
   const [endDate, setEndDate] = useState(range.end);
   const [autoDownload, setAutoDownload] = useState(true);
+  const [fees, setFees] = useState<SignalFeesForm>(EMPTY_SIGNAL_FEES);
   const [running, setRunning] = useState(false);
   const [processors, setProcessors] = useState<SignalProcessorOption[]>([]);
   const [loadingProcessors, setLoadingProcessors] = useState(false);
@@ -112,6 +115,11 @@ export function BacktestFromSignalsModal({
       showToast("Please provide a CSV file path.", "warning");
       return;
     }
+    const feeResult = buildSignalFees(fees);
+    if (!feeResult.ok) {
+      showToast(feeResult.error, "warning");
+      return;
+    }
 
     setRunning(true);
     try {
@@ -127,6 +135,7 @@ export function BacktestFromSignalsModal({
         end_date: endDate,
         timeframe: timeframe || undefined,
         auto_download: autoDownload,
+        ...feeResult.fees,
       });
       const taskId = response.task_id || response.job_id;
       onTaskStarted?.(taskId);
@@ -264,6 +273,8 @@ export function BacktestFromSignalsModal({
             />
           </div>
         </div>
+
+        <SignalFeesFields value={fees} onChange={setFees} />
 
         <label
           style={{
