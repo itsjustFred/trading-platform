@@ -1772,6 +1772,11 @@ def _requested_signal_qty(metadata: Mapping[str, Any]) -> float | None:
     Same source as the unfilled-exit listing: ``explicit_qty`` wins over the
     sizing stamp's ``qty``. Non-finite and unparseable values are ``None`` —
     callers decide whether that fails open or closed.
+
+    Both adapters overwrite the two keys with the quantity they put on the wire
+    (after the leverage clamp and the broker's quantity grid) *before* the row
+    is saved and the request sent (#578), so an ambiguous submit or a crash in
+    between leaves the right figure on a row that still has nothing filled.
     """
     try:
         requested = abs(float(metadata.get("explicit_qty", metadata.get("qty"))))
