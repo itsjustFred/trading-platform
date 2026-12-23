@@ -268,6 +268,57 @@ def test_a_one_minute_schedule_offset_does_not_keep_a_closed_day(tmp_path):
     assert _passes(tmp_path, "XAUUSD", "1d", start, end)
 
 
+@pytest.mark.parametrize("venue", ["fx-week", "broker-schedule"])
+def test_a_bar_on_a_closed_day_has_no_daily_date(tmp_path, venue):
+    """``daily_bar_date`` and ``daily_bar_dates`` name the same days."""
+    calendar: venue_calendar.VenueCalendar = venue_calendar.FxHolidayCalendar("us_holidays")
+    if venue == "broker-schedule":
+        _cache_metals_schedule(tmp_path)
+        schedule = venue_calendar.load_cached_calendar(
+            data_dir=tmp_path, source="ctrader", symbol="XAUUSD"
+        )
+        assert isinstance(schedule, venue_calendar.BrokerScheduleCalendar)
+        calendar = venue_calendar.ClosedVenueCalendar(
+            schedule, venue_calendar.FxHolidayCalendar("us_holidays")
+        )
+    assert calendar.daily_bar_date(pd.Timestamp("2024-12-25T12:00", tz="UTC")) is None
+    assert calendar.daily_bar_date(pd.Timestamp("2024-12-24T12:00", tz="UTC")) == date(2024, 12, 24)
+    noons = pd.date_range("2024-12-02T12:00", "2025-01-10T12:00", freq="1D", tz="UTC")
+    named = {day for noon in noons if (day := calendar.daily_bar_date(noon)) is not None}
+    assert named == calendar.daily_bar_dates(
+        pd.Timestamp("2024-12-02", tz="UTC"), pd.Timestamp("2025-01-11", tz="UTC")
+    )
+
+
+@pytest.mark.parametrize(
+    ("symbol", "asset_class", "group"),
+    [("EURUSD", "forex", "fx"), ("XAUUSD", "metals", "us_holidays")],
+)
+@pytest.mark.parametrize(
+    ("missing", "accepted"),
+    [
+        # Away from closures: two trading days in a row, then three.
+        (("2024-12-10", "2024-12-11"), True),
+        (("2024-12-10", "2024-12-11", "2024-12-12"), False),
+        # The same around Christmas, a Wednesday: the closure counts as neither.
+        (("2024-12-24", "2024-12-26"), True),
+        (("2024-12-24", "2024-12-26", "2024-12-27"), False),
+        (("2024-12-23", "2024-12-24", "2024-12-26"), False),
+    ],
+)
+def test_daily_limit_around_a_closure_equals_the_ordinary_one(
+    tmp_path, symbol, asset_class, group, missing, accepted
+):
+    start, end = "2024-11-01", "2025-01-31"
+    _cache_metals_schedule(tmp_path)
+    stamps = _bars(start, end, "1d", group)
+    days = {date.fromisoformat(day) for day in missing}
+    kept = stamps[[stamp.date() not in days for stamp in stamps]]
+    assert len(stamps) - len(kept) == len(missing)
+    _store(tmp_path, symbol, "1d", asset_class, kept)
+    assert _passes(tmp_path, symbol, "1d", start, end) is accepted
+
+
 # ── Symbols without a closure list ───────────────────────────────────────────
 
 

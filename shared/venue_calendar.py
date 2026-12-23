@@ -500,6 +500,10 @@ class FxHolidayCalendar(FxWeekCalendar):
     def daily_bar_dates(self, start: pd.Timestamp, end: pd.Timestamp) -> set[dt.date]:
         return super().daily_bar_dates(start, end) - self.closure_dates(start, end)
 
+    def daily_bar_date(self, ts: pd.Timestamp) -> dt.date | None:
+        day = super().daily_bar_date(ts)
+        return None if day in self.closure_dates(ts, ts) else day
+
     def closure_dates(self, start: pd.Timestamp, end: pd.Timestamp) -> frozenset[dt.date]:
         """The closure dates of the group around ``[start, end]``."""
         first = _as_utc(start).date() - dt.timedelta(days=2)
@@ -536,17 +540,23 @@ class ClosedVenueCalendar(VenueCalendar):
         )
 
     def daily_bar_dates(self, start: pd.Timestamp, end: pd.Timestamp) -> set[dt.date]:
-        # A closure runs 17:00-17:00 New York. A venue with another rollover
-        # can stay open for part of its day and then still owes the bar.
         return {
             day
             for day in self.venue.daily_bar_dates(start, end)
-            if self.trading_minutes_between(*self.venue.daily_window(day))
-            > _DAILY_WINDOW_SKEW_MINUTES
+            if self._owes_daily_bar(day)
         }
 
     def daily_bar_date(self, ts: pd.Timestamp) -> dt.date | None:
-        return self.venue.daily_bar_date(ts)
+        day = self.venue.daily_bar_date(ts)
+        return day if day is not None and self._owes_daily_bar(day) else None
+
+    def _owes_daily_bar(self, day: dt.date) -> bool:
+        # A closure runs 17:00-17:00 New York. A venue with another rollover
+        # can stay open for part of its day and then still owes the bar.
+        return (
+            self.trading_minutes_between(*self.venue.daily_window(day))
+            > _DAILY_WINDOW_SKEW_MINUTES
+        )
 
 
 class NyseCalendar(VenueCalendar):
