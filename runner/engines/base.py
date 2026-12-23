@@ -435,8 +435,8 @@ class EngineAdapter(ABC):
     #: Whether the adapter prices ``runner/slippage.py`` models into its fills
     #: (#766). Read from the concrete class's own ``__dict__`` like
     #: ``default_signal_exit_fill``: an adapter that does not declare it, or
-    #: only inherits it, refuses declared slippage and its artifacts say
-    #: ``slippage_embedded: false``.
+    #: only inherits it, refuses declared slippage, and its CLI and job
+    #: artifacts say ``slippage_embedded: false``.
     supports_slippage: bool = False
 
     @property

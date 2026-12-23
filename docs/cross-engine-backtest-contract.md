@@ -391,9 +391,12 @@ and filled at level + spread; it is not "unchanged" behaviour.
 - An engine claims this capability with `supports_slippage = True` in its
   own adapter class (`runner/engines/base.py::EngineAdapter`). The
   declaration is not inherited. Without it, a run with declared slippage is
-  refused and any other run records `pnl_basis.slippage_embedded: false`
-  (`runner/slippage.py::engine_supports_slippage`). `tests/test_slippage.py`
-  checks every claiming engine's fills.
+  refused (`runner/slippage.py::engine_supports_slippage`). Artifacts of
+  `runner.cli run` and `runner.job` record the answer in
+  `pnl_basis.slippage_embedded`. Cells that `runner.backtest_grid` runs
+  directly, without a job spec, have no `pnl_basis`; for an engine without
+  the capability they carry a "does not apply a slippage model" note in
+  `slippage`. `tests/test_slippage.py` checks every claiming engine's fills.
 - Every run records the resolved model per symbol in
   `meta.data["slippage"]["models"]` (plus the data's `price_basis`), so a
   reader never has to guess which cost model produced the numbers.
