@@ -530,9 +530,35 @@ local parquet. The composite action `.github/actions/fetch-ohlcv` syncs
 `scripts/ci/fetch_ohlcv.py` (AWS CLI, `AWS_REQUEST_CHECKSUM_CALCULATION=
 when_required` / `AWS_RESPONSE_CHECKSUM_VALIDATION=when_required` for R2).
 Every weekly upload overwrites the CI copy in place, so a job spec pinned to
-an earlier `manifest.json` is refused with `ManifestMismatchError`. A sync that overlaps an upload can combine files and
-manifest of different weeks. Neither the sync nor the manifest pin detects
-that; only the window hashes described below do, for the windows they pin.
+an earlier `manifest.json` is refused with `ManifestMismatchError`.
+
+A sync ends with files and manifest of **one upload**, or it fails
+(`scripts/ci/fetch_ohlcv.py::fetch`, #864). The upload replaces objects in
+place and always sends the manifest last, so:
+
+- The manifest is read before and after the files. If it changed (content or
+  upload time), an upload finished in between and the sync starts over, at
+  most three times.
+- Each requested file listed in the manifest must exist, match the entry's
+  `rows`, `first` and `last`
+  (`shared/ohlcv_store.py::declared_stat_problems`), and must not have been
+  uploaded more than six hours after the manifest. A difference means that an
+  upload is running or failed partway. **To fix it, wait for the upload or run
+  it again**, then repeat the job. Until then every sync of an affected file
+  fails.
+- A file without a manifest entry is named in the log and not checked. No
+  reader uses it.
+
+The manifest holds no content hash. The upload time already separates two
+uploads that agree in rows and bounds, such as the running month in `MN1`.
+Not detected: a file with equal rows and bounds that was uploaded less than
+six hours after the manifest, or replaced between the sync's listing and its
+download, by an upload that has not finished when the sync ends.
+
+The MT5 parity jobs sync separately. Each records the sha256 of its
+`manifest.json` as `ohlcv_manifest_sha` in its artifact, and
+`scripts/parity_compare.py` reports breakage instead of a comparison when the
+two differ or one is missing.
 
 Because composite actions cannot select a GitHub environment, the **calling
 job** must declare `environment: cloudflare_r2`, which holds the

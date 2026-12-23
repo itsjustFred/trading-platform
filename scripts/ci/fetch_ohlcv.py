@@ -7,7 +7,8 @@ below ``dukascopy/`` (``shared/ohlcv_store.py::mirror_prefix``): one
 ``<SYMBOL>_<TF>_YYYY_MM.parquet`` monthly segments for TICK/S1). This script
 downloads *only* the requested ``(symbol, timeframe)`` files — never the
 whole bucket — into ``<dest>/ohlcv/<source>/`` so ``TP_TEST_OHLCV_DIR`` (or an
-engine ``data_dir``) can point at ``<dest>``.
+engine ``data_dir``) can point at ``<dest>``. Files and manifest come from one
+upload, or the sync fails (see :func:`fetch`).
 
 It shells out to the AWS CLI (preinstalled on GitHub runners) with the
 R2 credentials in the environment: ``R2_ACCESS_KEY_ID``,
@@ -42,6 +43,7 @@ import sys
 # tests/test_script_import_origin.py; run as:
 #     python -m scripts.ci.fetch_ohlcv
 import sys as _sys
+import tempfile
 from dataclasses import dataclass
 from pathlib import Path
 from pathlib import Path as _path
@@ -59,6 +61,14 @@ from shared import ohlcv_store
 MANIFEST_NAME = "manifest.json"
 DEFAULT_BUCKET = "tp-ohlcv"
 DEFAULT_SOURCE = "dukascopy"
+
+#: Syncs before giving up on a manifest that changes every time.
+MAX_ATTEMPTS = 3
+#: How much later than the manifest a file may have been uploaded. The upload
+#: sends the manifest last, so 0 would do for it; the slack is for a copy that
+#: was seeded by a bulk upload without that order. Uploads run weekly, so
+#: files of the next one are far beyond it.
+MAX_FILE_LEAD_SECONDS = 6 * 3600
 
 _SYMBOL_RE = re.compile(r"^[A-Za-z0-9][A-Za-z0-9_.-]*$")
 
@@ -233,47 +243,61 @@ def _run_aws(args: list[str], *, env: dict[str, str], endpoint: str) -> None:
         )
 
 
-def _expected_files(sync: SymbolSync, local_dir: Path) -> list[Path]:
-    """Files in ``local_dir`` the sync's include patterns select."""
+def _selects(sync: SymbolSync, filename: str) -> bool:
+    """Whether the sync's include patterns select ``filename``."""
     token_prefix = f"{sync.symbol}_{sync.token}"
-    return sorted(
-        path
-        for path in local_dir.glob("*.parquet")
-        if path.name == f"{token_prefix}.parquet"
-        or (
-            path.name.startswith(f"{token_prefix}_")
-            and path.name.endswith(".parquet")
-        )
+    return filename == f"{token_prefix}.parquet" or (
+        filename.startswith(f"{token_prefix}_") and filename.endswith(".parquet")
     )
 
 
-def fetch(
-    *,
-    dest: Path,
-    plan: FetchPlan,
-    bucket: str,
-    endpoint: str,
-    env: dict[str, str],
-) -> Path:
-    """Download ``plan`` into ``<dest>/ohlcv/<source>/``; return ``dest``.
+def _expected_files(sync: SymbolSync, local_dir: Path) -> list[Path]:
+    """Files in ``local_dir`` the sync's include patterns select."""
+    return sorted(
+        path for path in local_dir.glob("*.parquet") if _selects(sync, path.name)
+    )
 
-    ``manifest.json`` lands last, matching the upload side's ordering
-    contract: a reader never sees a manifest pointing at objects that are
-    not there yet.
+
+@dataclass(frozen=True)
+class _Manifest:
+    """One download of the mirror's manifest.
+
+    ``modified`` is the object's ``LastModified``: the AWS CLI sets it as the
+    local mtime. It belongs to the identity because an upload that only
+    corrects prices sends the same manifest bytes again.
     """
-    src_dir = ohlcv_store.source_dir(dest, plan.source)
-    prefix = ohlcv_store.mirror_prefix(plan.source)
-    # `dest` is the caller's own output directory and `plan.source` passed
-    # _safe_component inside fetch_plan; symbol segments are _SYMBOL_RE
-    # validated. The operator already controls where files land.
-    src_dir.mkdir(parents=True, exist_ok=True)  # NOSONAR
 
+    path: Path
+    payload: bytes
+    modified: int
+
+
+def _download_manifest(
+    plan: FetchPlan, target: Path, *, bucket: str, endpoint: str, env: dict[str, str]
+) -> _Manifest:
+    _run_aws(
+        ["s3", "cp", f"s3://{bucket}/{plan.manifest_key}", str(target)],
+        env=env,
+        endpoint=endpoint,
+    )
+    if not target.is_file():
+        raise RuntimeError(f"manifest download missing: {plan.manifest_key}")
+    return _Manifest(target, target.read_bytes(), int(target.stat().st_mtime))
+
+
+def _sync_files(
+    plan: FetchPlan, src_dir: Path, *, bucket: str, endpoint: str, env: dict[str, str]
+) -> None:
+    prefix = ohlcv_store.mirror_prefix(plan.source)
     for sync in plan.syncs:
         local_dir = src_dir / sync.local_dir_name
-        # Same accepted sink as ``src_dir`` above: ``local_dir`` adds only a
-        # _SYMBOL_RE-validated segment under the operator-chosen ``dest``.
+        # Same accepted sink as ``src_dir`` in ``fetch``: ``local_dir`` adds
+        # only a _SYMBOL_RE-validated segment under the operator-chosen ``dest``.
         local_dir.mkdir(parents=True, exist_ok=True)  # NOSONAR
         args = ["s3", "sync", f"s3://{bucket}/{prefix}{sync.symbol}/", str(local_dir)]
+        # Without it a sync keeps an older local file of the same size, so a
+        # retry would not replace it.
+        args.append("--exact-timestamps")
         args.append("--exclude")
         args.append("*")
         for pattern in sync.includes:
@@ -286,14 +310,118 @@ def fetch(
                 f"{sync.token} under {local_dir} — check the bucket layout"
             )
 
+
+def _file_problems(path: Path, file_meta: object, manifest: _Manifest) -> list[str]:
+    if not path.is_file():
+        return ["listed in the manifest but missing from the mirror"]
+    problems = ohlcv_store.declared_stat_problems(path, file_meta)
+    lead = int(path.stat().st_mtime) - manifest.modified
+    if lead > MAX_FILE_LEAD_SECONDS:
+        problems.append(f"uploaded {lead} s after the manifest (newer than its upload)")
+    return problems
+
+
+def _mixed_upload_problems(
+    plan: FetchPlan, src_dir: Path, manifest: _Manifest
+) -> list[str]:
+    """Requested files that are not from the upload ``manifest`` belongs to.
+
+    A file without a manifest entry is only reported on stderr: no reader
+    uses it and no upload sends it.
+    """
+    try:
+        payload = json.loads(manifest.payload)
+    except ValueError as exc:
+        raise RuntimeError(f"manifest {plan.manifest_key} is not valid JSON: {exc}") from exc
+    if not isinstance(payload, dict):
+        raise RuntimeError(f"manifest {plan.manifest_key} is not a JSON object")
+    problems: list[str] = []
+    for sync in plan.syncs:
+        entry = payload.get(sync.symbol)
+        files = entry.get("files") if isinstance(entry, dict) else None
+        listed = {
+            name: meta
+            for name, meta in (files if isinstance(files, dict) else {}).items()
+            if _selects(sync, name)
+        }
+        local_dir = src_dir / sync.local_dir_name
+        for name, meta in sorted(listed.items()):
+            problems.extend(
+                f"{sync.symbol}/{name}: {problem}"
+                for problem in _file_problems(local_dir / name, meta, manifest)
+            )
+        for path in _expected_files(sync, local_dir):
+            if path.name not in listed:
+                print(
+                    f"note: {sync.symbol}/{path.name} has no manifest entry; "
+                    "not checked, and readers ignore it",
+                    file=sys.stderr,
+                )
+    return problems
+
+
+def fetch(
+    *,
+    dest: Path,
+    plan: FetchPlan,
+    bucket: str,
+    endpoint: str,
+    env: dict[str, str],
+) -> Path:
+    """Download ``plan`` into ``<dest>/ohlcv/<source>/``; return ``dest``.
+
+    The result is files and manifest of one upload, or a ``RuntimeError``
+    (#864). An upload replaces objects in place and sends ``manifest.json``
+    last, always. So the manifest is read before and after the files: if it
+    changed, an upload finished in between and the sync starts over, at most
+    :data:`MAX_ATTEMPTS` times. If it did not change, a file that differs
+    from its entry or was uploaded after the manifest belongs to an upload
+    that is still running or failed partway; retrying does not help there.
+
+    ``manifest.json`` is put in place only after the check, so a failed sync
+    leaves a store without a manifest, which reads as empty.
+    """
+    src_dir = ohlcv_store.source_dir(dest, plan.source)
+    # `dest` is the caller's own output directory and `plan.source` passed
+    # _safe_component inside fetch_plan; symbol segments are _SYMBOL_RE
+    # validated. The operator already controls where files land.
+    src_dir.mkdir(parents=True, exist_ok=True)  # NOSONAR
     manifest_local = src_dir / MANIFEST_NAME
-    _run_aws(
-        ["s3", "cp", f"s3://{bucket}/{plan.manifest_key}", str(manifest_local)],
-        env=env,
-        endpoint=endpoint,
-    )
-    if not manifest_local.is_file():
-        raise RuntimeError(f"manifest download missing: {manifest_local}")
+
+    with tempfile.TemporaryDirectory(prefix=".fetch-", dir=src_dir) as scratch:
+
+        def download_manifest(name: str) -> _Manifest:
+            return _download_manifest(
+                plan, Path(scratch) / name, bucket=bucket, endpoint=endpoint, env=env
+            )
+
+        before = download_manifest("before.json")
+        manifest_local.unlink(missing_ok=True)
+        for attempt in range(1, MAX_ATTEMPTS + 1):
+            _sync_files(plan, src_dir, bucket=bucket, endpoint=endpoint, env=env)
+            after = download_manifest(f"after_{attempt}.json")
+            if (after.payload, after.modified) == (before.payload, before.modified):
+                break
+            print(
+                f"{plan.manifest_key} changed during the sync "
+                f"(attempt {attempt} of {MAX_ATTEMPTS})",
+                file=sys.stderr,
+            )
+            before = after
+        else:
+            raise RuntimeError(
+                f"{plan.manifest_key} changed during each of {MAX_ATTEMPTS} "
+                "attempts; run the sync again when the upload is done"
+            )
+        problems = _mixed_upload_problems(plan, src_dir, after)
+        if problems:
+            raise RuntimeError(
+                "the mirror mixes two uploads: files do not match "
+                f"{plan.manifest_key}. An upload is running or failed partway; "
+                "wait for it or run it again, then repeat the sync.\n  "
+                + "\n  ".join(problems)
+            )
+        os.replace(after.path, manifest_local)
     return Path(dest).resolve()
 
 

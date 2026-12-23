@@ -14,9 +14,10 @@ import hashlib
 import json
 from pathlib import Path
 
+import pandas as pd
 import pytest
 
-from data_tools.dukascopy import upload
+from data_tools.dukascopy import convert, upload
 from scripts.ci import fetch_ohlcv
 from shared import ohlcv_store
 
@@ -72,12 +73,16 @@ def dataset(tmp_path: Path) -> Path:
     """``<data_root>`` with a small published ``dukascopy`` source."""
     data_root = tmp_path / "data"
     src_dir = ohlcv_store.source_dir(data_root, "dukascopy")
+    # Real parquet: the sync compares each file with its manifest entry (#864).
+    frame = pd.DataFrame(
+        {"timestamp": pd.date_range("2026-01-01", periods=3, freq="h", tz="UTC")}
+    )
     manifest = {}
     for symbol, names in FILES.items():
         (src_dir / symbol).mkdir(parents=True)
         for name in names:
-            (src_dir / symbol / name).write_bytes(f"bytes of {name}".encode())
-        manifest[symbol] = {"files": {name: {"rows": 1} for name in names}}
+            frame.to_parquet(src_dir / symbol / name, index=False)
+        manifest[symbol] = {"files": {n: convert.file_entry(frame) for n in names}}
     (src_dir / "manifest.json").write_text(json.dumps(manifest))
     return data_root
 
