@@ -836,7 +836,8 @@ Each directory is then cross-checked against its own `summary.json` entry
 `strategy`/`symbol`/`timeframe` must equal the directory's `job.json`, its
 `stats` must equal `stats.json` (compared as canonical JSON, so identical
 `NaN`s match) and its `trade_count` must equal the row count of the fully read
-`trades.parquet`; a missing, mistyped or differing field — or a directory
+`trades.parquet`, and `result.json` must repeat those stats and that number of
+trades; a missing, mistyped or differing field — or a directory
 listed twice — is refused, naming the directory and the field. Whole-dict
 equality on `stats` is sound because the sanitizer filters both copies
 through the same `_sanitize_stats` (keyed on the same timeframe once the
@@ -905,7 +906,10 @@ marked `collected_from_actions` too; the CSVs keep their local columns.
 
 - The artifact's `equity_curve` is the daily one, `pending_entry_orders` is
   missing from its stats, and the slippage record is empty. All stats are the
-  ones the run computed; `scripts/recalculate_backtest_stats.py` skips them.
+  ones the run computed from its bar-level curve, so they do not follow from the
+  daily one; `scripts/recalculate_backtest_stats.py` skips them.
+- `meta.data["source"]` names the job's OHLCV source; a local native run writes
+  the literal `ohlcv`.
 - The configured rules are kept as `rules_config`. The limits the engine resolved
   from them are missing.
 - `1d`/`1w` cells have no daily series, so `matrix_daily_equity.csv` leaves them

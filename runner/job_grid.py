@@ -41,7 +41,7 @@ from datetime import date, datetime, timezone
 from pathlib import Path
 from typing import Any
 
-from runner.daily_equity import attach_daily_equity
+from runner.daily_equity import DAILY_EQUITY_META_KEYS, attach_daily_equity
 from runner.engines._shared import frame_has_ask_side
 from runner.engines.contract import resolve_intrabar_timeframe
 from runner.engines.rules import BacktestRuleSet
@@ -602,11 +602,8 @@ _ALWAYS_MISSING = (
     "indicators",
     "drawings",
     "shared_equity",
-    "daily_return_count",
-    "equity_frequency",
     "equity_curve_basis",
-    "engine_curve_reconciliation",
-    "window_start_basis",
+    *DAILY_EQUITY_META_KEYS,
 )
 
 
@@ -654,7 +651,7 @@ def load_collected_result(
                 "timeframes": list(job.timeframes),
                 "symbols": list(job.symbols),
                 "universe": "",
-                "source": "ohlcv",
+                "source": job.data.source,
                 "slippage": {"models": {}, "note": "not part of the Actions artifact"},
                 COLLECTED_KEY: {**origin, "missing": missing},
                 **({"rules_config": rules} if rules else {}),

@@ -1399,7 +1399,9 @@ def run_backtest_grid(
 
     ``load_result`` makes every cell take its result from that callable
     instead of an engine run: ``scripts/dispatch_backtest_grid.py`` collects a
-    grid that ran on GitHub Actions this way (#651).
+    grid that ran on GitHub Actions this way (#651). The cell gets the identity
+    of this checkout's code and data, so the callable must return only results
+    it has verified against both.
     """
     refuse_loader_in_subprocess(load_result, use_subprocess)
     max_position_exposure_pct = resolve_legacy_max_position_kwarg(

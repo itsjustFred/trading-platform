@@ -533,6 +533,8 @@ def test_collected_cell_names_its_run_and_what_it_lacks(tmp_path, data_root, act
     hourly = _collected(out)
     assert hourly["run_id"] == 101
     assert hourly["commit"] == actions.head
+    name = "grid_example_sma_aaa_1h.trades.json"
+    assert BacktestResult.load(out / name).meta.data["source"] == "testsrc"
     assert {"bar_level_equity_curve", "stats.pending_entry_orders", "slippage"} <= set(
         hourly["missing"]
     )
