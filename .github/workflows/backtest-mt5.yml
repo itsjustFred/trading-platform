@@ -283,6 +283,11 @@ jobs:
           if ($LASTEXITCODE -ne 0) { throw "convert_setfile.py failed ($LASTEXITCODE)" }
           "SET_NAME=$setName" | Out-File -FilePath $env:GITHUB_ENV -Append -Encoding utf8
 
+      - name: Probe tester sign-in variants
+        continue-on-error: true
+        timeout-minutes: 25
+        run: ./tools/mt5_ci/probe_sign_in.ps1
+
       - name: Run tester for each parity run
         run: |
           $ErrorActionPreference = 'Stop'
