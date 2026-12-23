@@ -37,6 +37,7 @@ from runner.engines.mtm_equity import (
     describe_basis,
 )
 from runner.engines.rules import resolve_loss_breaker_rule
+from runner.stats import datasets_meta
 from shared import ohlcv_store
 from shared.constants import DATA_DIR
 from shared.loss_breaker import LossBreakerLimits
@@ -301,6 +302,7 @@ class NativeAdapter(EngineAdapter):
         symbol_inputs: dict[str, dict[str, Any]] = {}
         bar_times: dict[str, list[Any]] = {}
         used_timeframes = [config.timeframe]
+        dataset_entries: dict[str, ohlcv_store.DatasetEntry | None] = {}
         symbols_total = max(len(config.symbols), 1)
         total_loaded_bars = 0
         symbol_closes: dict[str, pd.Series] = {}
@@ -348,6 +350,12 @@ class NativeAdapter(EngineAdapter):
             broker_volume_refusals = 0
             loss_breaker_trips = 0
             loss_breaker_refused_entries = 0
+            warmup_entries_dropped = 0
+            # #801: signals refused because their sizing stop equals the
+            # entry price, merged across symbols. ``count`` sums every
+            # symbol's full count; the entries list is capped in total.
+            rejected_signals: list[dict[str, Any]] = []
+            rejected_signals_count = 0
             # #431/S-6: each engine publishes its resolved rule grids
             # under ``meta.data["rules"][<rule>][symbol]``; merge them
             # here so the adapter result carries every symbol's grid and
@@ -405,6 +413,7 @@ class NativeAdapter(EngineAdapter):
                         data_root, symbol, config.timeframe,
                         data_source=config.data_source or "",
                     )
+                    dataset_entries[symbol] = entry
                     asset_class = entry.asset_class if entry is not None else ""
                     cached = {
                         "data": data,
@@ -442,6 +451,9 @@ class NativeAdapter(EngineAdapter):
                     asset_class=asset_class,
                     account_loss_breaker=account_schedule,
                     loss_breaker_account_scope_only=account_breaker is not None,
+                    # The adapter logs ONE summary warning for the whole run
+                    # after merging all symbols (#801).
+                    warn_rejected_signals=False,
                 )
                 symbol_result = engine.run(data, strategy_module.generate_signals)
                 for rule_name, per_symbol in (
@@ -464,6 +476,37 @@ class NativeAdapter(EngineAdapter):
                 }
 
                 symbol_stats = symbol_result.stats or {}
+                raw_rejected = symbol_stats.get(contract.REJECTED_SIGNALS_KEY)
+                if raw_rejected is not None:
+                    count = (
+                        raw_rejected.get("count")
+                        if isinstance(raw_rejected, dict)
+                        else None
+                    )
+                    entries = (
+                        raw_rejected.get("entries")
+                        if isinstance(raw_rejected, dict)
+                        else None
+                    )
+                    if (
+                        isinstance(count, bool)
+                        or not isinstance(count, int)
+                        or count < 0
+                        or not isinstance(entries, list)
+                    ):
+                        raise RuntimeError(
+                            f"{symbol}'s {contract.REJECTED_SIGNALS_KEY} stat is "
+                            f"{raw_rejected!r}, not a dict with a non-negative "
+                            "int 'count' and an 'entries' list — refusing to "
+                            "drop a recorded refusal"
+                        )
+                    rejected_signals_count += count
+                    room = (
+                        contract.REJECTED_SIGNALS_MAX_ENTRIES
+                        - len(rejected_signals)
+                    )
+                    if room > 0:
+                        rejected_signals.extend(entries[:room])
                 symbol_meta = getattr(symbol_result, "meta", None)
                 symbol_rules = (
                     (getattr(symbol_meta, "data", None) or {}).get("rules") or {}
@@ -556,6 +599,10 @@ class NativeAdapter(EngineAdapter):
                         loss_breaker_trips += raw
                     else:
                         loss_breaker_refused_entries += raw
+
+                warmup_entries_dropped += symbol_stats.get(
+                    contract.WARMUP_ENTRIES_DROPPED_KEY, 0
+                )
 
                 all_trades.extend(symbol_result.trades)
                 # Normalize exactly as the vectorbt adapter does. The native engine
@@ -685,6 +732,7 @@ class NativeAdapter(EngineAdapter):
                 "symbols": config.symbols,
                 "universe": "",
                 "source": "ohlcv",
+                "datasets": datasets_meta(dataset_entries),
                 # A-M4 (D5): shared-equity replay summary for multi-symbol
                 # runs (empty for single-symbol legacy path).
                 "shared_equity": shared_summary,
@@ -751,6 +799,8 @@ class NativeAdapter(EngineAdapter):
         result.stats[contract.PENDING_ENTRY_FILL_BAR_FALLBACK_KEY] = (
             pending_entry_fill_bar_fallback
         )
+        if warmup_entries_dropped:
+            result.stats[contract.WARMUP_ENTRIES_DROPPED_KEY] = warmup_entries_dropped
         # Published only when the rule is configured — same condition the
         # per-symbol engines use — so rule-free runs keep byte-identical
         # stats (golden fixtures pin that).
@@ -785,5 +835,19 @@ class NativeAdapter(EngineAdapter):
             )
             result.stats[contract.LOSS_BREAKER_REFUSED_ENTRIES_KEY] = (
                 loss_breaker_refused_entries
+            )
+        # #801: entries refused because the sizing stop equals the entry
+        # price, merged across symbols; published only when at least one
+        # happened so runs without one keep byte-identical stats.
+        if rejected_signals_count:
+            result.stats[contract.REJECTED_SIGNALS_KEY] = {
+                "count": rejected_signals_count,
+                "entries": rejected_signals,
+            }
+            logger.warning(
+                "Refused %d entry signal(s) whose stop_loss equals the entry "
+                "price used for sizing; see result.stats[%r]",
+                rejected_signals_count,
+                contract.REJECTED_SIGNALS_KEY,
             )
         return result

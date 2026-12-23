@@ -48,7 +48,7 @@ python -m runner.job run --data-dir <ohlcv data root> --out /tmp/<name>-jobs \
 
 A strategy that trades rarely needs a longer window or a busier instrument or timeframe.
 
-**Warm-up.** The platform runs the strategy over `warmup_days` (default 30) before `from`, and the strategy is not told where trading starts (#748). A port with its own position state (one position at a time, a simulated pending fill) can then hold a phantom position at `from` that blocks the first real entry. Until #748 lands, set `warmup_days: 0` for such ports and reproduce MT5's indicator history gate instead (see "Indicator history" below); check that each run's first trade matches.
+**Warm-up.** The platform runs the strategy over `warmup_days` (default 30) before `from`; keep that default. A port with its own position state (one position at a time, a simulated pending fill) opens nothing on bars before `shared/trading_start.py::first_entry_bar`, or a phantom warm-up position blocks the first real entry (contract §2 "Trading start"). Indicators still use the warm-up bars. Pin it with a unit test that has a signal before the start, and check that each run's first trade matches: the tester can act on the last warm-up bar at its first tick, the native engine cannot.
 
 ## Tester quirks ("1 minute OHLC", `model: 1`)
 

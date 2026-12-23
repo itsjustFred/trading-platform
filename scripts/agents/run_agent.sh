@@ -263,9 +263,14 @@ echo "::notice::The ${report_noun} report is ${kept} of the agent's ${total} byt
 # all three stages share; a sign-off note the model put on its own line
 # after the verdict is tolerated there.
 if ! verdict=$(python3 "$PARSE_VERDICT" verdict --stage "$stage" "$out" 2> /dev/null); then
-  # Same zero-exit cap as above: a report that starts but never reaches
-  # a valid verdict can still be the quota signature, on either stream.
-  if has_quota_signature "$out.raw" "$out.stderr.final"; then
+  # A report that has its verdict line but goes on after it was not cut off by
+  # a cap: it is refused below for its shape. Its text and the tool log may
+  # well mention "quota", and the skip would tell the reader to re-run a
+  # review that did run.
+  # Otherwise the same zero-exit cap as above: a report that starts but never
+  # reaches a verdict can still be the quota signature, on either stream.
+  if ! grep -qE '^\**Verdict:' "$out" \
+    && has_quota_signature "$out.raw" "$out.stderr.final"; then
     echo "::group::Agent output (last 4000 bytes)"
     tail -c 4000 "$out.raw"
     echo "::endgroup::"

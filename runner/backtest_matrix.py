@@ -57,6 +57,7 @@ from runner.job import ManifestMismatchError
 from runner.job_grid import (
     ROUTING_MARKERS,
     cell_stats,
+    legacy_cell_stats,
     log_pin_fallback,
     probe_cell_job_spec,
     run_cell_job,
@@ -162,10 +163,6 @@ def run_strategy_grid(
                         job_result = None
                         pin_fallback = True
                 if job_result is not None:
-                    # ``cell_stats`` mirrors ``result.stats`` on the
-                    # legacy path below — the canonical merge must not add
-                    # metrics to routed cells that inexpressible cells
-                    # (and every pre-#556 cell) never reported.
                     stats = cell_stats(job_result)
                 else:
                     # Shared request->config builder (#556);
@@ -199,7 +196,14 @@ def run_strategy_grid(
                         engine=engine,
                     )
                     result = engine.run(config, str(entry.file_path))
-                    stats = result.stats if result.stats else {}
+                    stats = legacy_cell_stats(
+                        result,
+                        data_root=DATA_DIR,
+                        symbol=symbol,
+                        timeframe=timeframe,
+                        start=start,
+                        end=end,
+                    )
 
                 # C3: None-preserving reads — a missing metric stays None
                 # (missing data), never a fabricated 0.0 that outranks real
@@ -226,6 +230,7 @@ def run_strategy_grid(
                     "win_rate": _num_or_none("win_rate"),
                     "total_trades": _num_or_none("total_trades"),
                     "net_profit_pct": _derive_net_profit_pct(stats.get("total_return")),
+                    "stats": stats,
                 }
                 # Marks the DEGRADED case only: a spec was built and its
                 # pin failed mid-run, so this cell ran unpinned.
@@ -540,7 +545,13 @@ def build_strategy_overview(rows: list[dict[str, Any]]) -> list[dict[str, Any]]:
         trade_values = [int(value) for value in trade_values if value is not None]
         return_values = [_safe_float(row.get("net_profit_pct")) for row in ok_rows]
         return_values = [value for value in return_values if value is not None]
-        best_row = max(ok_rows, key=lambda row: _safe_float(row.get("sharpe_ratio")) or float("-inf"), default=None)
+        ranked_rows = [
+            row for row in ok_rows if _safe_float(row.get("sharpe_ratio")) is not None
+        ]
+        # Without a measured Sharpe no cell is the best one.
+        best_row = max(
+            ranked_rows, key=lambda row: float(row["sharpe_ratio"]), default=None
+        )
         # C3: no cross-capital aggregation — total_pnl summed across
         # different capitals and arithmetic avg_sharpe over incomparable
         # cells ranked overfit noise as signal. The overview reports
@@ -565,7 +576,12 @@ def build_strategy_overview(rows: list[dict[str, Any]]) -> list[dict[str, Any]]:
                 "best_run_id": best_row.get("run_id") if best_row else None,
             }
         )
-    overview.sort(key=lambda row: row.get("best_sharpe") or float("-inf"), reverse=True)
+    overview.sort(
+        key=lambda row: (
+            float("-inf") if row["best_sharpe"] is None else row["best_sharpe"]
+        ),
+        reverse=True,
+    )
     return overview
 
 

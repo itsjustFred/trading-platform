@@ -99,7 +99,9 @@ class TestEngineSelectionWarnings:
 
         class _FakeAdapter:
             def run(self, config, strategy_path):
-                return SimpleNamespace(stats={}, trades=[])
+                return SimpleNamespace(
+                    stats={}, trades=[], meta=SimpleNamespace(data={})
+                )
 
         monkeypatch.setattr(optimizer, "ensure_backtest_data", lambda **kwargs: [])
         monkeypatch.setattr(optimizer, "NativeAdapter", _FakeAdapter)

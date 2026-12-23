@@ -6,6 +6,7 @@ from datetime import datetime, timedelta, timezone
 
 import pytest
 
+from runner import stats as stats_module
 from runner.stats import (
     _daily_returns,
     _daily_returns_from_equity_curve,
@@ -19,6 +20,7 @@ from runner.stats import (
     _sortino_manual,
     compute_stats,
     compute_stats_for_result,
+    merge_canonical_stats,
 )
 from shared.models import BacktestMeta, BacktestResult, EquityPoint, Trade, TradeExit
 
@@ -1642,6 +1644,23 @@ def test_psr_helper_none_result_is_named_undefined(monkeypatch):
     assert "psr" in stats["undefined_metrics"]
 
 
+def test_merge_canonical_stats_overrides_what_the_engine_reported():
+    """A stale engine figure must never be published under a canonical name."""
+    result = BacktestResult(
+        meta=BacktestMeta(id="x", created_at="2021-02-01T00:00:00Z", engine="native"),
+        trades=[],
+        equity_curve=_equity_curve_from_returns([0.012, -0.008, 0.004, -0.011, 0.006]),
+    )
+    canonical = compute_stats_for_result(result)
+    stale = dict.fromkeys(("sharpe_ratio", "total_return", "max_drawdown_pct"), 123.45)
+    result.stats = {**stale, "engine_only": 7}
+
+    merge_canonical_stats(result)
+
+    assert {key: result.stats[key] for key in stale} == {key: canonical[key] for key in stale}
+    assert result.stats["engine_only"] == 7
+
+
 @pytest.mark.parametrize(("count", "defined"), [(9, False), (10, True)])
 def test_psr_needs_ten_returns(count, defined):
     import pandas as pd
@@ -1678,3 +1697,67 @@ def test_moments_of_a_constant_growth_curve_are_undefined():
         for day in range(1, 25)
     ]
     assert daily_returns_moments(curve) is None
+
+
+def _recorded_convention(datasets, **context):
+    """Periods and trading dates of January 2024 for a book with these datasets."""
+    meta = {
+        "symbols": list(datasets),
+        "source": "ohlcv",
+        "datasets": {
+            symbol: {"source": source, "asset_class": asset_class}
+            for symbol, (source, asset_class) in datasets.items()
+        },
+        "execution_context": context,
+    }
+    curve = [
+        EquityPoint(time=f"2024-01-{day:02d}T23:00:00+00:00", equity=10_000.0 + day)
+        for day in range(1, 32)
+    ]
+    return _resolve_return_convention(
+        equity_curve=curve, **stats_module.venue_context(meta)
+    )
+
+
+@pytest.mark.parametrize(
+    ("datasets", "context", "periods", "holiday_trades", "saturday_trades"),
+    [
+        ({"A": ("yfinance", "equity")}, {}, 252, False, False),
+        # Two US sources and classes in one book are still one US calendar.
+        ({"A": ("yfinance", "etf"), "B": ("dolthub", "equity")}, {}, 252, False, False),
+        # A venue that is not on US sessions keeps the US holiday a trading day.
+        ({"A": ("yfinance", "equity"), "B": ("dukascopy", "equity")}, {}, 252, True, False),
+        ({"A": ("dukascopy", "equity"), "B": ("other", "equity")}, {}, 252, True, False),
+        ({"A": ("s1", "crypto"), "B": ("s2", "crypto")}, {}, 365, True, True),
+        ({"A": ("s1", "crypto"), "B": ("yfinance", "equity")}, {}, 252, True, True),
+        # A source the run named explicitly wins over the record.
+        ({"A": ("yfinance", "equity")}, {"data_source": "dukascopy"}, 252, True, False),
+        # An unclassified dataset is unknown, never the placeholder "ohlcv".
+        ({"A": ("", "")}, {}, 252, True, False),
+    ],
+)
+def test_every_symbol_keeps_the_calendar_of_its_recorded_dataset(
+    datasets, context, periods, holiday_trades, saturday_trades
+):
+    resolved_periods, dates = _recorded_convention(datasets, **context)
+
+    assert resolved_periods == periods
+    assert (datetime(2024, 1, 15, tzinfo=timezone.utc).date() in dates) is holiday_trades  # MLK Day
+    assert (datetime(2024, 1, 13, tzinfo=timezone.utc).date() in dates) is saturday_trades
+
+
+@pytest.mark.parametrize("record", [None, "yfinance", ["yfinance"], 42])
+def test_an_unreadable_dataset_record_is_unknown(record):
+    meta = {"symbols": ["A"], "source": "ohlcv", "datasets": {"A": record}}
+
+    context = stats_module.venue_context(meta)
+
+    assert context["symbol_venues"] == {"A": (None, None)}
+    assert context["data_source"] is None
+
+
+def test_an_artifact_without_a_record_keeps_the_old_lookup():
+    context = stats_module.venue_context({"symbols": ["A"], "source": "yfinance"})
+
+    assert context["data_source"] == "yfinance"
+    assert context["symbol_venues"] == {}

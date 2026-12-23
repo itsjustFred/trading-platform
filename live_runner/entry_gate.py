@@ -54,6 +54,7 @@ from typing import TYPE_CHECKING, Any, ClassVar
 from live_runner import daemon
 from live_runner.deployment_validation import DeploymentValidationError
 from live_runner.pending_entries import (
+    PENDING_ENTRY_ENDED_AT_KEY,
     PENDING_ENTRY_LEVEL_KEY,
     PENDING_ENTRY_METADATA_KEYS,
     PendingEntrySpec,
@@ -299,6 +300,8 @@ class EntryGate:
             real_money=daemon.is_real_money(
                 daemon._adapter_is_demo(self.adapter)
             ),
+            # This process runs the code it is about to trade (#736).
+            check_loaded_code=True,
         )
 
     # ── broker-read steps (reads + dependent checks, original order) ────────
@@ -1012,6 +1015,9 @@ class EntryGate:
         # only on exits (#145): a payload value on an entry must never reach
         # persistence (#350 review).
         final_metadata.pop(daemon.EXIT_REPROTECTION_METADATA_KEY, None)
+        # Likewise the stamp that ends a pending entry's expectation: only the
+        # broker's proof (#579) or an operator's acknowledgement (#835) sets it.
+        final_metadata.pop(PENDING_ENTRY_ENDED_AT_KEY, None)
         substitution = self._pending_market_substitution
         if substitution is not None:
             # The order goes out as the market entry it already is: strip

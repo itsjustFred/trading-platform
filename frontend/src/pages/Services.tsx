@@ -1,473 +1,498 @@
-import { useMemo, useState, type CSSProperties } from "react";
-
-import { createService, deleteService } from "../api/client";
+import { useMemo, useState } from "react";
+import { useQuery } from "@tanstack/react-query";
+import { useSearchParams } from "react-router-dom";
 import {
-  useServiceLogs,
-  useServices,
-  useUpdateServiceStatus,
-} from "../api/queries";
+  Plus,
+  RefreshCw,
+  Terminal,
+  Trash2,
+} from "lucide-react";
+
+import { deleteService, getLiveDashboard } from "../api/client";
+import { useServices, useUpdateServiceStatus } from "../api/queries";
 import type { Service, ServiceStatus } from "../api/types";
-import { Modal } from "../components/Modal";
+import { ConfirmDialog } from "../components/ConfirmDialog";
+import { ServiceCreateDialog } from "../features/services/ServiceCreateDialog";
+import { ServiceLogsDialog } from "../features/services/ServiceLogsDialog";
+import { StatCard } from "../components/StatCard";
 import { useToast } from "../components/toastContext";
+import { countNoun } from "../lib/countNoun";
 import { describeError } from "../lib/errorMessage";
-import { stringifyUnknownValue } from "../lib/unknownValue";
+import { formatRelativeTime } from "../lib/taskView";
+import {
+  Badge,
+  Button,
+  ComingSoon,
+  Card,
+  CardBody,
+  CardHeader,
+  EmptyState,
+  ErrorState,
+  Field,
+  KeyValueList,
+  Notice,
+  PageBody,
+  PageHeader,
+  Select,
+  Skeleton,
+  Spinner,
+  Tabs,
+  StatusBadge,
+} from "../ui";
 
-function relativeTime(value?: string | null): string {
-  if (!value) return "—";
-  const date = new Date(value);
-  if (Number.isNaN(date.getTime())) return "—";
-  const deltaSeconds = Math.max(
-    0,
-    Math.floor((Date.now() - date.getTime()) / 1000),
-  );
-  if (deltaSeconds < 60) return `${deltaSeconds}s ago`;
-  if (deltaSeconds < 3600) return `${Math.floor(deltaSeconds / 60)}m ago`;
-  if (deltaSeconds < 86400) return `${Math.floor(deltaSeconds / 3600)}h ago`;
-  return `${Math.floor(deltaSeconds / 86400)}d ago`;
+const SERVICE_STATUSES: ServiceStatus[] = ["running", "paused", "failed", "stopped"];
+
+type ServiceTypeFilter = "all" | "scheduled_job" | "discord_bot";
+
+function parseServiceTypeFilter(value: string | null): ServiceTypeFilter {
+  return value === "scheduled_job" || value === "discord_bot" ? value : "all";
 }
 
-function statusDot(status: ServiceStatus) {
-  if (status === "running") return "#22c55e";
-  if (status === "paused") return "#f59e0b";
-  if (status === "failed") return "#ef4444";
-  return "#64748b";
+function serviceTypeLabel(type: Service["type"]): string {
+  return type === "discord_bot" ? "Discord bot" : "Scheduled job";
 }
 
-/** Meta line for a Discord bot service card. */
-function discordMetaLine(channelId: string, lastActivity: string): string {
-  const channel = channelId ? `#${channelId}` : "—";
-  return `Channel: ${channel} · Last Signal: ${lastActivity}`;
-}
-
-/** Meta line for a cron-scheduled service card. */
-function scheduleMetaLine(cron: string, lastActivity: string): string {
-  const schedule = cron || "—";
-  return `Schedule: ${schedule} · Next Run: cron-based · Last Run: ${lastActivity}`;
+function ageLabel(seconds?: number | null): string {
+  if (typeof seconds !== "number" || !Number.isFinite(seconds) || seconds < 0) {
+    return "—";
+  }
+  return formatRelativeTime(new Date(Date.now() - seconds * 1000).toISOString());
 }
 
 export function ServicesPage() {
   const { showToast } = useToast();
+  const [searchParams, setSearchParams] = useSearchParams();
+  const typeFilter = parseServiceTypeFilter(searchParams.get("type"));
   const servicesQuery = useServices();
   const statusMutation = useUpdateServiceStatus();
-
   const [addingOpen, setAddingOpen] = useState(false);
   const [logsService, setLogsService] = useState<Service | null>(null);
-  const [isSubmitting, setIsSubmitting] = useState(false);
-  const [newName, setNewName] = useState("");
-  const [newCron, setNewCron] = useState("0 0 * * 0");
-  const [newJobType, setNewJobType] = useState("weekly_data_refresh");
+  const [deleteTarget, setDeleteTarget] = useState<Service | null>(null);
+  const [deleting, setDeleting] = useState(false);
 
-  const logsQuery = useServiceLogs(logsService?.id ?? "", 300, {
-    enabled: Boolean(logsService?.id),
+  const liveDashboard = useQuery({
+    queryKey: ["live", "dashboard"],
+    queryFn: getLiveDashboard,
+    staleTime: 60_000,
+    refetchInterval: 60_000,
+    retry: 1,
   });
+  const liveDashboardData = liveDashboard.data;
 
   const services = useMemo(() => servicesQuery.data ?? [], [servicesQuery.data]);
-  const summary = useMemo(
+
+  const visibleServices = useMemo(() => {
+    if (typeFilter === "all") return services;
+    return services.filter((service) => service.type === typeFilter);
+  }, [services, typeFilter]);
+
+  const counts = useMemo(
     () => ({
-      running: services.filter((service) => service.status === "running")
-        .length,
+      total: services.length,
+      running: services.filter((service) => service.status === "running").length,
       paused: services.filter((service) => service.status === "paused").length,
       failed: services.filter((service) => service.status === "failed").length,
+      stale: services.filter((service) => service.is_stale).length,
+      retired: services.filter((service) => service.retired).length,
     }),
     [services],
   );
 
-  const handleStatus = async (service: Service, status: ServiceStatus) => {
-    try {
-      await statusMutation.mutateAsync({ serviceId: service.id, status });
-      showToast(`${service.name} set to ${status}.`, "success");
-    } catch (error) {
-      showToast(
-        describeError(error, "Could not update service status."),
-        "error",
-      );
-    }
-  };
-
-  const handleDelete = async (service: Service) => {
-    try {
-      await deleteService(service.id);
-      await servicesQuery.refetch();
-      showToast(`${service.name} deleted.`, "success");
-    } catch (error) {
-      showToast(
-        describeError(error, "Could not delete service."),
-        "error",
-      );
-    }
-  };
-
-  const handleCreateScheduledJob = async (
-    event: React.SubmitEvent<HTMLFormElement>,
-  ) => {
-    event.preventDefault();
-    const name = newName.trim();
-    const cron = newCron.trim();
-    if (!name || !cron) {
-      showToast("Name and cron expression are required.", "warning");
-      return;
-    }
-
-    setIsSubmitting(true);
-    try {
-      await createService({
-        name,
-        type: "scheduled_job",
-        status: "running",
-        config: {
-          cron,
-          job_type: newJobType,
-        },
+  const updateStatus = (service: Service, status: ServiceStatus) => {
+    void statusMutation
+      .mutateAsync({ serviceId: service.id, status })
+      .then(() => {
+        showToast(`${service.name} recorded as ${status}.`, "success");
+      })
+      .catch((error: unknown) => {
+        showToast(
+          describeError(error, "Could not update service status."),
+          "error",
+        );
       });
-      setAddingOpen(false);
-      setNewName("");
-      setNewCron("0 0 * * 0");
-      setNewJobType("weekly_data_refresh");
+  };
+
+  const confirmDelete = async () => {
+    if (!deleteTarget) return;
+    const target = deleteTarget;
+    setDeleting(true);
+    try {
+      await deleteService(target.id);
+      setDeleteTarget(null);
       await servicesQuery.refetch();
-      showToast(`Scheduled job ${name} added.`, "success");
+      showToast(`${target.name} deleted.`, "success");
     } catch (error) {
-      showToast(
-        describeError(error, "Could not create scheduled job."),
-        "error",
-      );
+      showToast(describeError(error, "Could not delete the service."), "error");
     } finally {
-      setIsSubmitting(false);
+      setDeleting(false);
     }
   };
 
-  // Rendered below; keep this const AFTER every state/handler it closes over.
-  // If it grows further, extract it to a component with explicit props.
-  let servicesBody: React.ReactElement;
-  if (servicesQuery.isLoading) {
-    servicesBody = <div style={emptyStyle}>Loading services...</div>;
-  } else if (servicesQuery.isError) {
-    servicesBody = <div style={emptyStyle}>Failed to load services.</div>;
-  } else if (services.length === 0) {
-    servicesBody = <div style={emptyStyle}>No services found.</div>;
-  } else {
-    servicesBody = (
-      <div style={{ display: "grid", gap: "10px" }}>
-      {services.map((service) => {
-        const isRunning = service.status === "running";
-        const cron = stringifyUnknownValue(service.config?.cron);
-        const channelId = stringifyUnknownValue(
-          service.config?.channel_id,
-        );
-        const metaLine =
-          service.type === "discord_bot"
-            ? discordMetaLine(channelId, relativeTime(service.last_activity))
-            : scheduleMetaLine(cron, relativeTime(service.last_activity));
-        return (
-          <div key={service.id} style={serviceCardStyle}>
-            <div
-              style={{
-                display: "flex",
-                justifyContent: "space-between",
-                gap: "10px",
-                flexWrap: "wrap",
-              }}
-            >
-              <div>
-                <div style={{ fontWeight: 700, fontSize: "0.92rem" }}>
-                  {service.type === "discord_bot" ? "Discord Bot (retired): " : ""}
-                  {service.name}
-                </div>
-                <div style={metaLineStyle}>{metaLine}</div>
-              </div>
-              <div
-                style={{
-                  display: "inline-flex",
-                  alignItems: "center",
-                  gap: "8px",
-                  color: "var(--color-text-muted)",
-                }}
-              >
-                <span
-                  style={{
-                    width: "10px",
-                    height: "10px",
-                    borderRadius: "50%",
-                    background: statusDot(service.status),
-                  }}
-                />
-                <span
-                  style={{ textTransform: "capitalize", fontWeight: 600 }}
-                >
-                  {service.status}
-                </span>
-              </div>
-            </div>
-            <div
-              style={{
-                display: "flex",
-                gap: "8px",
-                marginTop: "10px",
-                flexWrap: "wrap",
-              }}
-            >
-              {!service.retired && (
-                <button
-                  type="button"
-                  style={secondaryButtonStyle}
-                  onClick={() =>
-                    void handleStatus(
-                      service,
-                      isRunning ? "paused" : "running",
-                    )
-                  }
-                  disabled={statusMutation.isPending}
-                >
-                  {isRunning ? "Pause" : "Start"}
-                </button>
-              )}
-              <button
-                type="button"
-                style={secondaryButtonStyle}
-                onClick={() => setLogsService(service)}
-              >
-                Logs
-              </button>
-              <button
-                type="button"
-                style={dangerButtonStyle}
-                onClick={() => void handleDelete(service)}
-              >
-                Delete
-              </button>
-            </div>
-          </div>
-        );
-      })}
-      </div>
+  const changeFilter = (value: string) => {
+    setSearchParams(
+      (previous) => {
+        const next = new URLSearchParams(previous);
+        if (value === "all") next.delete("type");
+        else next.set("type", value);
+        return next;
+      },
+      { replace: true },
     );
-  }
+  };
 
   return (
-    <div style={{ padding: "24px", display: "grid", gap: "14px" }}>
-      <Modal
+    <>
+      <PageHeader
+        title="Services"
+        description="Scheduler and bot registry entries. Setting a status writes the registry row; it does not start or stop a process."
+        actions={
+          <>
+            <Button
+              variant="outline"
+              size="sm"
+              onClick={() => void servicesQuery.refetch()}
+              disabled={servicesQuery.isFetching}
+              icon={<RefreshCw className="h-3.5 w-3.5" />}
+            >
+              Refresh
+            </Button>
+            <Button
+              size="sm"
+              onClick={() => setAddingOpen(true)}
+              icon={<Plus className="h-3.5 w-3.5" />}
+            >
+              Add scheduled job
+            </Button>
+          </>
+        }
+      >
+        <Tabs<string>
+          value={typeFilter}
+          onChange={changeFilter}
+          items={[
+            { value: "all", label: "All", count: counts.total },
+            {
+              value: "scheduled_job",
+              label: "Scheduled jobs",
+              count: services.filter((service) => service.type === "scheduled_job").length,
+            },
+            {
+              value: "discord_bot",
+              label: "Discord bots (retired)",
+              count: services.filter((service) => service.type === "discord_bot").length,
+            },
+          ]}
+        />
+      </PageHeader>
+
+      <PageBody>
+        <Notice tone="info">
+          `/api/services` is a registry of status rows. A status change records
+          the operator intent in that row; it does not start, stop or restart a
+          process. Process control is not implemented on this backend.
+        </Notice>
+
+        <div className="grid grid-cols-2 gap-3 md:grid-cols-3 xl:grid-cols-6">
+          <StatCard label="Registered" value={counts.total} format="number" />
+          <StatCard label="Running" value={counts.running} format="number" />
+          <StatCard label="Paused" value={counts.paused} format="number" />
+          <StatCard label="Failed" value={counts.failed} format="number" />
+          <StatCard label="Stale" value={counts.stale} format="number" />
+          <StatCard label="Retired" value={counts.retired} format="number" />
+        </div>
+
+        <div className="grid gap-3 xl:grid-cols-2">
+          <Card>
+            <CardHeader
+              title="Live runner"
+              description="live dashboard"
+              actions={
+                liveDashboard.isSuccess ? (
+                  <Badge tone="success">Live runner reachable</Badge>
+                ) : liveDashboard.isError ? (
+                  <Badge tone="warning">Heartbeat unknown</Badge>
+                ) : (
+                  <Badge tone="neutral">Checking…</Badge>
+                )
+              }
+            />
+            <CardBody>
+              {liveDashboard.isLoading ? (
+                <div className="flex flex-col gap-2">
+                  <Skeleton className="h-4 w-1/3" />
+                  <Skeleton className="h-4 w-1/2" />
+                </div>
+              ) : liveDashboard.isError ? (
+                <ComingSoon
+                  title="Live daemon heartbeat"
+                  description="The live dashboard endpoint is unavailable, so daemon health cannot be confirmed."
+                  needs="A daemon heartbeat from the live runner"
+                  compact
+                />
+              ) : liveDashboardData ? (
+                <div className="flex flex-col gap-2">
+                  <div className="flex flex-wrap items-center gap-2">
+                    <Badge tone="success">Live runner reachable</Badge>
+                    <span className="text-xs text-muted-foreground">
+                      Dashboard generated {formatRelativeTime(liveDashboardData.generated_at)}
+                      {" · "}
+                      {countNoun(
+                        liveDashboardData.capital.active_account_count,
+                        "active account",
+                      )}
+                      {" · "}
+                      {countNoun(
+                        liveDashboardData.capital.active_strategy_count,
+                        "active strategy",
+                        "active strategies",
+                      )}
+                    </span>
+                  </div>
+                  <KeyValueList
+                    columns={2}
+                    items={[
+                      {
+                        label: "Generated at",
+                        value: formatRelativeTime(liveDashboardData.generated_at),
+                        title: liveDashboardData.generated_at,
+                      },
+                      {
+                        label: "Accounts in payload",
+                        value: liveDashboardData.accounts.length,
+                      },
+                      {
+                        label: "Active strategies",
+                        value: liveDashboardData.capital.active_strategy_count,
+                      },
+                      {
+                        label: "Total equity",
+                        value:
+                          liveDashboardData.capital.total_equity == null
+                            ? "—"
+                            : liveDashboardData.capital.total_equity.toLocaleString(),
+                      },
+                    ]}
+                  />
+                  <p className="text-[11px] leading-snug text-muted-foreground">
+                    This endpoint proves the live API responds. It is not a daemon
+                    heartbeat; a heartbeat endpoint is still needed for liveness.
+                  </p>
+                </div>
+              ) : (
+                <Spinner label="Checking live runner…" />
+              )}
+            </CardBody>
+          </Card>
+
+          <Card>
+            <CardHeader title="Process control" description="not implemented" />
+            <CardBody>
+              <ComingSoon
+                title="Process control (start/stop/restart), CPU/memory, uptime"
+                description="The services API is a registry of status rows; it cannot start, stop or restart a process or report resource use."
+                needs="A backend supervisor API. The services list only records status."
+              />
+            </CardBody>
+          </Card>
+        </div>
+
+        {servicesQuery.isLoading ? (
+          <div className="grid gap-3 md:grid-cols-2 xl:grid-cols-3">
+            {Array.from({ length: 3 }).map((_, index) => (
+              <Card key={index}>
+                <CardBody className="flex flex-col gap-2">
+                  <Skeleton className="h-4 w-1/3" />
+                  <Skeleton className="h-4 w-2/3" />
+                  <Skeleton className="h-4 w-1/2" />
+                </CardBody>
+              </Card>
+            ))}
+          </div>
+        ) : servicesQuery.isError ? (
+          <ErrorState
+            title="Could not load services"
+            error={describeError(
+              servicesQuery.error,
+              "The services registry endpoint rejected the request.",
+            )}
+            action={
+              <Button size="sm" onClick={() => void servicesQuery.refetch()}>
+                Try again
+              </Button>
+            }
+          />
+        ) : visibleServices.length === 0 ? (
+          <EmptyState
+            title="No services to show"
+            description="Register a scheduled job, or switch the filter to see retired Discord bot rows."
+            action={
+              <Button size="sm" onClick={() => setAddingOpen(true)} icon={<Plus className="h-3.5 w-3.5" />}>
+                Add scheduled job
+              </Button>
+            }
+          />
+        ) : (
+          <div className="grid gap-3 md:grid-cols-2 xl:grid-cols-3">
+            {visibleServices.map((service) => (
+              <ServiceCard
+                key={service.id}
+                service={service}
+                pending={statusMutation.isPending}
+                onStatus={updateStatus}
+                onLogs={() => setLogsService(service)}
+                onDelete={() => setDeleteTarget(service)}
+              />
+            ))}
+          </div>
+        )}
+      </PageBody>
+
+      <ServiceCreateDialog
         open={addingOpen}
         onClose={() => setAddingOpen(false)}
-        title="Add Scheduled Job"
-        width="520px"
-      >
-        <form
-          onSubmit={handleCreateScheduledJob}
-          style={{ display: "grid", gap: "12px" }}
-        >
-          <label style={fieldLabelStyle}>
-            Name{" "}
-            <input
-              value={newName}
-              onChange={(event) => setNewName(event.target.value)}
-              placeholder="Weekly Data Refresh"
-              style={fieldInputStyle}
-            />
-          </label>
-          <label style={fieldLabelStyle}>
-            Job Type{" "}
-            <select
-              value={newJobType}
-              onChange={(event) => setNewJobType(event.target.value)}
-              style={fieldInputStyle}
-            >
-              <option value="weekly_data_refresh">Weekly Data Refresh</option>
-              <option value="signal_bot_health_check">Signal Bot Health Check</option>
-            </select>
-          </label>
-          <label style={fieldLabelStyle}>
-            Cron{" "}
-            <input
-              value={newCron}
-              onChange={(event) => setNewCron(event.target.value)}
-              placeholder="0 0 * * 0"
-              style={fieldInputStyle}
-            />
-          </label>
-          <div
-            style={{ display: "flex", justifyContent: "flex-end", gap: "8px" }}
-          >
-            <button
-              type="button"
-              style={secondaryButtonStyle}
-              onClick={() => setAddingOpen(false)}
-            >
-              Cancel
-            </button>
-            <button
-              type="submit"
-              style={primaryButtonStyle}
-              disabled={isSubmitting}
-            >
-              {isSubmitting ? "Saving..." : "Create"}
-            </button>
-          </div>
-        </form>
-      </Modal>
-
-      <Modal
-        open={Boolean(logsService)}
-        onClose={() => setLogsService(null)}
-        title={logsService ? `${logsService.name} Logs` : "Service Logs"}
-        width="760px"
-      >
-        <div
-          style={{
-            maxHeight: "55vh",
-            overflow: "auto",
-            background: "rgba(2, 6, 23, 0.75)",
-            border: "1px solid var(--color-border)",
-            borderRadius: "10px",
-            padding: "10px",
-            fontFamily: "ui-monospace, SFMono-Regular, Menlo, monospace",
-            fontSize: "0.78rem",
-            whiteSpace: "pre-wrap",
-            color: "var(--color-text-muted)",
-          }}
-        >
-          {logsQuery.isLoading
-            ? "Loading..."
-            : (logsQuery.data?.lines ?? []).join("\n") ||
-              "No matching log lines."}
-        </div>
-      </Modal>
-
-      <div
-        style={{
-          display: "flex",
-          justifyContent: "space-between",
-          alignItems: "center",
-          gap: "12px",
-          flexWrap: "wrap",
+        onCreated={async () => {
+          await servicesQuery.refetch();
         }}
-      >
-        <div>
-          <h1 style={{ margin: 0, fontSize: "1.4rem", fontWeight: 700 }}>
-            Services
-          </h1>
-          <p
-            style={{
-              margin: "4px 0 0",
-              color: "var(--color-text-muted)",
-              fontSize: "0.85rem",
-            }}
-          >
-            Persistent bot and scheduled task services.
-          </p>
-        </div>
-        <button
-          type="button"
-          style={primaryButtonStyle}
-          onClick={() => setAddingOpen(true)}
-        >
-          + Add Scheduled Job
-        </button>
-      </div>
+      />
 
-      <div
-        style={{
-          display: "grid",
-          gridTemplateColumns: "repeat(3, minmax(0, 1fr))",
-          gap: "10px",
-        }}
-      >
-        <div style={summaryCardStyle}>
-          <div style={summaryLabelStyle}>Running</div>
-          <div style={summaryValueStyle}>{summary.running}</div>
-        </div>
-        <div style={summaryCardStyle}>
-          <div style={summaryLabelStyle}>Paused</div>
-          <div style={summaryValueStyle}>{summary.paused}</div>
-        </div>
-        <div style={summaryCardStyle}>
-          <div style={summaryLabelStyle}>Failed</div>
-          <div style={summaryValueStyle}>{summary.failed}</div>
-        </div>
-      </div>
+      {logsService ? (
+        <ServiceLogsDialog
+          service={logsService}
+          onClose={() => setLogsService(null)}
+        />
+      ) : null}
 
-      {servicesBody}
-    </div>
+      <ConfirmDialog
+        open={Boolean(deleteTarget)}
+        onClose={() => setDeleteTarget(null)}
+        onConfirm={confirmDelete}
+        title="Delete service"
+        message={`Delete the registry entry for ${deleteTarget?.name ?? "this service"}? This does not stop any process.`}
+        confirmLabel="Delete"
+        busy={deleting}
+        busyLabel="Deleting…"
+      />
+    </>
   );
 }
 
-const summaryCardStyle: CSSProperties = {
-  border: "1px solid var(--color-border)",
-  borderRadius: "10px",
-  padding: "12px",
-  background: "rgba(15, 23, 42, 0.4)",
-};
+function ServiceCard({
+  service,
+  pending,
+  onStatus,
+  onLogs,
+  onDelete,
+}: {
+  service: Service;
+  pending: boolean;
+  onStatus: (service: Service, status: ServiceStatus) => void;
+  onLogs: () => void;
+  onDelete: () => void;
+}) {
+  return (
+    <Card>
+      <CardHeader
+        title={service.name}
+        description={serviceTypeLabel(service.type)}
+        actions={
+          <div className="flex flex-wrap justify-end gap-1">
+            <StatusBadge status={service.status} />
+            {service.retired ? <Badge tone="neutral">Retired</Badge> : null}
+            {service.is_stale ? (
+              <Badge tone="warning" title="No activity for over 120 seconds">
+                Stale
+              </Badge>
+            ) : null}
+          </div>
+        }
+      />
+      <CardBody className="flex flex-col gap-3">
+        <div className="flex flex-wrap items-center gap-2">
+          <Badge>{serviceTypeLabel(service.type)}</Badge>
+          <Badge tone="neutral">{service.status}</Badge>
+          <Badge tone="neutral">{service.id.slice(0, 8)}</Badge>
+        </div>
 
-const summaryLabelStyle: CSSProperties = {
-  color: "var(--color-text-muted)",
-  fontSize: "0.76rem",
-  textTransform: "uppercase",
-  letterSpacing: "0.08em",
-};
+        <KeyValueList
+          columns={2}
+          items={[
+            {
+              label: "Last activity",
+              value: formatRelativeTime(service.last_activity),
+              title: service.last_activity ?? undefined,
+            },
+            {
+              label: "Last attempt",
+              value: formatRelativeTime(service.last_attempt_at),
+              title: service.last_attempt_at ?? undefined,
+            },
+            {
+              label: "Activity age",
+              value: ageLabel(service.last_activity_age_seconds),
+            },
+            {
+              label: "Attempt age",
+              value: ageLabel(service.last_attempt_age_seconds),
+            },
+            {
+              label: "Created",
+              value: formatRelativeTime(service.created_at),
+              title: service.created_at,
+            },
+          ]}
+        />
 
-const summaryValueStyle: CSSProperties = {
-  fontSize: "1.5rem",
-  fontWeight: 700,
-  marginTop: "4px",
-};
+        {service.is_stale ? (
+          <Notice tone="warning">
+            This registry entry has not updated in over 120 seconds. Staleness is
+            a registry signal; it is not proof that the process is stopped.
+          </Notice>
+        ) : null}
 
-const serviceCardStyle: CSSProperties = {
-  border: "1px solid var(--color-border)",
-  borderRadius: "10px",
-  padding: "12px",
-  background: "rgba(2, 6, 23, 0.45)",
-};
+        <details className="flex flex-col gap-2">
+          <summary className="cursor-pointer text-xs font-medium text-muted-foreground hover:text-foreground">
+            Config
+          </summary>
+          <pre className="max-h-48 overflow-auto rounded-md border border-border bg-muted/40 p-2 font-mono text-[11px] leading-relaxed">
+            {JSON.stringify(service.config ?? {}, null, 2)}
+          </pre>
+        </details>
 
-const metaLineStyle: CSSProperties = {
-  marginTop: "6px",
-  color: "var(--color-text-muted)",
-  fontSize: "0.8rem",
-};
+        <div className="flex flex-wrap items-center gap-2">
+          <Button variant="outline" size="sm" onClick={onLogs} icon={<Terminal className="h-3.5 w-3.5" />}>
+            Logs
+          </Button>
+          <Button
+            variant="danger"
+            size="sm"
+            onClick={onDelete}
+            disabled={pending}
+            icon={<Trash2 className="h-3.5 w-3.5" />}
+          >
+            Delete
+          </Button>
+        </div>
 
-const emptyStyle: CSSProperties = {
-  border: "1px dashed var(--color-border)",
-  borderRadius: "10px",
-  padding: "18px",
-  color: "var(--color-text-muted)",
-  textAlign: "center",
-};
-
-const fieldLabelStyle: CSSProperties = {
-  display: "grid",
-  gap: "6px",
-  fontSize: "0.83rem",
-  color: "var(--color-text-muted)",
-};
-
-const fieldInputStyle: CSSProperties = {
-  width: "100%",
-  border: "1px solid var(--color-border)",
-  borderRadius: "8px",
-  background: "var(--color-surface2)",
-  color: "var(--color-text)",
-  padding: "8px 10px",
-};
-
-const primaryButtonStyle: CSSProperties = {
-  border: "1px solid #2563eb",
-  background: "#2563eb",
-  color: "white",
-  borderRadius: "8px",
-  padding: "8px 12px",
-  fontWeight: 600,
-  cursor: "pointer",
-};
-
-const secondaryButtonStyle: CSSProperties = {
-  border: "1px solid var(--color-border)",
-  background: "transparent",
-  color: "var(--color-text)",
-  borderRadius: "8px",
-  padding: "8px 12px",
-  fontWeight: 600,
-  cursor: "pointer",
-};
-
-const dangerButtonStyle: CSSProperties = {
-  ...secondaryButtonStyle,
-  borderColor: "#ef4444",
-  color: "#ef4444",
-};
+        <Field
+          label="Set recorded status"
+          help="Changes the registry entry only; it does not start or stop the process."
+        >
+          {(id) => (
+            <Select
+              id={id}
+              value={service.status}
+              disabled={pending}
+              onChange={(event) => onStatus(service, event.target.value as ServiceStatus)}
+            >
+              {SERVICE_STATUSES.map((status) => (
+                <option key={status} value={status}>
+                  {status}
+                </option>
+              ))}
+            </Select>
+          )}
+        </Field>
+      </CardBody>
+    </Card>
+  );
+}

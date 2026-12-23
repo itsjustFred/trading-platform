@@ -226,7 +226,7 @@ export function SmartHarvestModal({
                     onChange={(event) =>
                       setSymbol(event.target.value.toUpperCase())
                     }
-                    placeholder="XAUUSD"
+                    placeholder="e.g. XAUUSD"
                     style={inputStyle}
                   />
                 </div>

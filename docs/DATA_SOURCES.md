@@ -150,7 +150,11 @@ timeframe for the requested (or all manifest) symbols.
 
 `data_tools/dukascopy/native.py` remains only as a library for auxiliary
 tooling — `download_minute_candles`/`download_bi5_files` for
-`scripts/fetch_differential_slice.py` and tick harvesting. Its
+`scripts/fetch_differential_slice.py` and tick harvesting. Both accept an
+opt-in `raw_cache_dir` for that slice fetch only: valid stored raw days are
+read before the network and successful, non-empty, parseable responses are
+written atomically; every other caller keeps the unchanged plain download
+path. Its
 `DukascopyDownloader` store-writing class is no longer called by any
 module: `data_tools/download_grid_market_data.py` routes its fetches
 through `pipeline.update_dataset` like every other Dukascopy download,

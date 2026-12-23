@@ -1157,10 +1157,12 @@ def test_a_broker_close_signal_does_not_displace_the_entry_for_trailing(database
     assert entries["AAPL"]["signal_id"] == parent
 
 
-def test_broker_close_fills_stay_out_of_the_trades_payload(database, monkeypatch) -> None:
-    """The live page must not price a broker close against a 0.0 theoretical (#144).
+def test_broker_close_fills_are_closing_rows_in_the_trades_payload(database, monkeypatch) -> None:
+    """#799: a broker close is a closing row with realized PnL, never a slippage fill.
 
-    A 10-share stop at 95 would otherwise render as a -950 loss and pollute slippage.
+    A 10-share stop at 95 must not read as slippage against the 0.0 theoretical
+    price, but its realized PnL (-50 against the 100 entry) belongs on the Live
+    pages like any other closing fill.
     """
 
     parent = _persist_entry(database)
@@ -1170,10 +1172,21 @@ def test_broker_close_fills_stay_out_of_the_trades_payload(database, monkeypatch
         "list_live_deployments_for_account",
         lambda _a: [SimpleNamespace(id=DEP_ENTRY, strategy_name="", account_id=ACCOUNT)],
     )
+    monkeypatch.setattr(
+        viewer.live_stats, "get_live_account_broker", lambda _a: "alpaca"
+    )
 
     payload = asyncio.run(viewer.http_helpers._live_trades_payload(ACCOUNT))
 
-    assert [row["signal_id"] for row in payload["trades"]] == [parent]
+    assert len(payload["trades"]) == 2
+    by_id = {row["signal_id"]: row for row in payload["trades"]}
+    assert set(by_id) == {parent, database.broker_close_signal_id(parent)}
+    assert by_id[parent]["realized_pnl"] is None
+    close = by_id[database.broker_close_signal_id(parent)]
+    assert close["realized_pnl"] == pytest.approx(-50.0)
+    assert close["realized_pnl_missing_reason"] is None
+    assert close["slippage"] is None
+    assert close["slippage_bps"] is None
     # The serializer still serves the close row (stats price it from actual prices) but
     # never a slippage against a theoretical price the close does not have.
     rows = database.list_live_signal_executions_for_deployments([DEP_ENTRY])

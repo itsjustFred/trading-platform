@@ -1190,6 +1190,24 @@ def test_gate_allows_pending_entry_when_adapter_supports(account) -> None:
     assert metadata["entry_price"] == pytest.approx(105.0)
 
 
+def test_gate_drops_a_forged_pending_entry_ended_stamp(account) -> None:
+    """Only reconciliation may write it, once the broker reports the order over
+    (#579). A payload carrying it would hide a vanished order for good."""
+    deployment = _deployment()
+    adapter = _Adapter()
+    adapter._pending_entry_order_types = frozenset({"stop", "limit"})
+    signal = _pending_entry_signal(
+        deployment, extra_metadata={"pending_entry_ended_at": "2026-01-01T00:00:00+00:00"}
+    )
+
+    decision = asyncio.run(EntryGate(adapter, deployment, signal).check())
+
+    assert isinstance(decision, Allow)
+    assert decision.prepared_signal is not None
+    assert decision.prepared_signal.metadata["pending_entry_order_type"] == "stop"
+    assert "pending_entry_ended_at" not in decision.prepared_signal.metadata
+
+
 def test_gate_rejects_pending_entry_when_adapter_lacks_capability(account) -> None:
     """An adapter that cannot carry protective SL/TP on the order type is
     refused loudly at the gate — never degraded to a market entry."""
