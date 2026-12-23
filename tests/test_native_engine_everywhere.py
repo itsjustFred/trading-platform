@@ -476,8 +476,11 @@ def test_valid_engines_is_native_only_and_registry_refuses_the_rest():
     from runner.engines.registry import get_engine
 
     for removed in ("vectorbt", "lean", "pynecore", "signal_replay"):
-        with pytest.raises(ValueError, match=removed):
+        with pytest.raises(ValueError, match=removed) as exc_info:
             get_engine(removed)
+        # The error must name the valid engines, not claim the removed one is available.
+        assert str(exc_info.value).count(removed) == 1
+        assert "Available: native" in str(exc_info.value)
 
     # #318 pre-mortem: the registry normalizes spelling itself, so a
     # mixed-case name from an edge guard, a queued child or stored JSON
