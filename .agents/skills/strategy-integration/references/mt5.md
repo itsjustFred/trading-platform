@@ -1,6 +1,6 @@
 # MT5 sources
 
-Adds to the steps in `SKILL.md` when the source is an MT5 Expert Advisor. The port is judged by **parity**: CI (`.github/workflows/parity.yml`) runs the EA in the MT5 Strategy Tester and the native port on the same data, then posts a comparison on the PR. It runs when the PR has the `strategy-integration` label and touches `strategies/*/mt5/**`. Parity is informational; the check goes red only when a run breaks, never because trades differ. You judge the differences.
+Adds to the steps in `SKILL.md` when the source is an MT5 Expert Advisor. The port is judged by **parity**: CI (`.github/workflows/parity.yml`) runs the EA in the MT5 Strategy Tester and the native port on the same data, then posts a comparison on the PR. It runs when the PR has the `strategy-integration` label and touches `strategies/*/mt5/**`. Parity is informational; the check goes red only when a run breaks, never because trades differ. You judge the differences. "Different OHLCV data" in the comment means the mirror was updated between the two jobs: re-run all jobs of the workflow, not only the failed ones.
 
 ## What the EA needs
 

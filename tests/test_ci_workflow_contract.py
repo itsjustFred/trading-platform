@@ -554,6 +554,20 @@ def test_parity_artifacts_keep_one_directory_each() -> None:
     assert job["permissions"]["actions"] == "read"
 
 
+def test_mt5_artifact_carries_the_exported_manifest_hash() -> None:
+    """`scripts/parity_compare.py` refuses an artifact without the hash, and
+    only the hash from the bar export describes the data MT5 tested (#864)."""
+    steps = _workflow("backtest-mt5.yml")["jobs"]["mt5"]["steps"]
+    (step,) = [s for s in steps if "parity/mt5/artifact/manifest.json" in s.get("run", "")]
+    script = step["run"]
+    assert (
+        "$exported = Get-Content parity/mt5/data/symbols.json -Raw | ConvertFrom-Json"
+        in script
+    )
+    (line,) = [ln for ln in script.splitlines() if "$manifest = [ordered]@{" in ln]
+    assert "ohlcv_manifest_sha=$exported.ohlcv_manifest_sha" in line
+
+
 def test_quota_probe_output_is_declared_and_consumed() -> None:
     """`needs.quota-probe.outputs.available` is the quota gate: the reusable
     workflow must map it out through `on.workflow_call.outputs` (a job-level

@@ -425,7 +425,9 @@ def test_daemon_ignores_metadata_position_count_when_broker_cannot_report():
         # contract violation that propagates instead.
         get_positions = BaseLiveAdapter.get_positions
 
-    deployment = _deployment(max_positions=1)
+    # No configured cap: a configured one refuses this adapter outright (#610).
+    # The default ``max_positions`` would still reject a forwarded 999.
+    deployment = _deployment()
     adapter = _NoPositions(quote=_at_entry())
     signal = _signal(
         deployment, {"stop_loss": 95.0, "take_profit": 110.0, "current_positions": 999}

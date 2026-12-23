@@ -93,6 +93,7 @@ from live_runner.reconciliation.ctrader_scan import (
     BROKER_CLOSE_RECONCILE_OPEN_MARGIN_MS,
     CTraderBrokerCloseScan,
 )
+from live_runner.token_refresh_budget import TokenRefreshBudget
 from risk.signal_levels import (
     SL_METADATA_KEYS,
     TP_METADATA_KEYS,
@@ -1630,6 +1631,9 @@ class CTraderLiveAdapter(BaseLiveAdapter, CTraderBrokerCloseScan):
         self._authenticated = False
         self._connect_lock = asyncio.Lock()
         self._refresh_lock = asyncio.Lock()
+        #: Checked right before a refresh is sent. The daemon replaces it with
+        #: the account's own, which outlives this adapter.
+        self.token_refresh_budget = TokenRefreshBudget()
         # The access token the CURRENT session authenticated with ("" when no
         # session is authenticated). ``ProtoOAAccountsTokenInvalidatedEvent``
         # names accounts, not tokens, so the invalidation handler compares
@@ -2183,6 +2187,15 @@ class CTraderLiveAdapter(BaseLiveAdapter, CTraderBrokerCloseScan):
             if self.refresh_token != refresh_token_before_lock and self.access_token:
                 return True
 
+            if not self.token_refresh_budget.available():
+                self.token_refresh_budget.restart_quiet_period()
+                logger.warning(
+                    "cTrader still refuses the account after a token refresh; "
+                    "not rotating the shared tokens again",
+                    extra={"data": {"account_id": self.ctid_trader_account_id}},
+                )
+                return False
+
             refresh_req = self._ProtoOARefreshTokenReq()
             refresh_req.refreshToken = self.refresh_token
             try:
@@ -2219,6 +2232,8 @@ class CTraderLiveAdapter(BaseLiveAdapter, CTraderBrokerCloseScan):
                     extra={"data": {"account_id": self.ctid_trader_account_id}},
                 )
                 return False
+            # Before the write: the broker has rotated the pair either way.
+            self.token_refresh_budget.spend(refresh_token)
             try:
                 _write_env_keys(
                     self.accounts_env_path,
@@ -2430,7 +2445,7 @@ class CTraderLiveAdapter(BaseLiveAdapter, CTraderBrokerCloseScan):
                 error_code=error_code,
             )
             logger.warning(
-                "Account %s not authorized for token, skipping",
+                "Account %s not authorized for token",
                 self.ctid_trader_account_id,
                 extra={
                     "data": {
@@ -2858,7 +2873,11 @@ class CTraderLiveAdapter(BaseLiveAdapter, CTraderBrokerCloseScan):
             return
         await self._send_application_auth()
         await self._send_account_auth_with_recovery()
-        await self._load_symbols_into_cache()
+        try:
+            await self._load_symbols_into_cache()
+        except CTraderApiError as exc:
+            self._raise_terminal_auth_from_api_error(exc)
+            raise
 
     async def _send_application_auth(self) -> None:
         app_auth_req = self._ProtoOAApplicationAuthReq()
@@ -2875,7 +2894,7 @@ class CTraderLiveAdapter(BaseLiveAdapter, CTraderBrokerCloseScan):
         try:
             account_auth_res = await self._send_account_auth_request(timeout_seconds=15)
         except CTraderApiError as exc:
-            await self._recover_account_auth_failure(exc)
+            await self._recover_account_auth_failure(exc, failed_access_token=auth_token)
         else:
             if not isinstance(account_auth_res, self._ProtoOAAccountAuthRes):
                 raise RuntimeError(
@@ -2883,7 +2902,9 @@ class CTraderLiveAdapter(BaseLiveAdapter, CTraderBrokerCloseScan):
                 )
             self._note_session_access_token(auth_token)
 
-    async def _recover_account_auth_failure(self, exc: CTraderApiError) -> None:
+    async def _recover_account_auth_failure(
+        self, exc: CTraderApiError, *, failed_access_token: str
+    ) -> None:
         error_code = _normalize_error_code(exc.error_code)
         error_text = str(exc)
         if _is_already_logged_in_error(error_code, error_text):
@@ -2894,7 +2915,11 @@ class CTraderLiveAdapter(BaseLiveAdapter, CTraderBrokerCloseScan):
             return
         if not _is_terminal_auth_error(error_code, error_text):
             raise exc
-        if not await self._rotate_token_pair_and_reauthenticate():
+        # Naming the refused token matters when another request rotated the pair
+        # meanwhile: the new pair answers this refusal without a second refresh.
+        if not await self._rotate_token_pair_and_reauthenticate(
+            failed_access_token=failed_access_token
+        ):
             reason = exc.description or error_text or _CTRADER_AUTH_FAILURE_FALLBACK
             self._mark_terminal_auth_failure(reason, error_code=error_code)
             raise CTraderAuthTerminalError(reason, error_code=error_code) from exc
@@ -3766,7 +3791,8 @@ class CTraderLiveAdapter(BaseLiveAdapter, CTraderBrokerCloseScan):
     ) -> None:
         if _NOT_AUTHORIZED_MARKER in reason.lower():
             logger.warning(
-                "Account %s not authorized for token, skipping",
+                "Account %s not authorized for token; "
+                "the account is blocked and retried with a backoff",
                 self.ctid_trader_account_id,
                 extra={
                     "data": {
@@ -3780,7 +3806,7 @@ class CTraderLiveAdapter(BaseLiveAdapter, CTraderBrokerCloseScan):
         else:
             logger.warning(
                 "cTrader auth failed for account; "
-                "skipping retries until credentials are updated",
+                "the account is blocked and retried with a backoff",
                 extra={
                     "data": {
                         "account_id": self.ctid_trader_account_id,

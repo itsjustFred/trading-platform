@@ -86,6 +86,7 @@ from live_runner.base_adapter import (
 )
 from live_runner.broker_reconciliation import run_broker_reconciliation_loop
 from live_runner.brokers import find_broker_spec
+from live_runner.brokers.ctrader import REFRESH_TOKEN_ENV
 from live_runner.brokers.ctrader import resolve_credentials as _resolve_ctrader_credentials_impl
 from live_runner.control_state import (
     clear_live_deployment_stopped_enforced,
@@ -93,7 +94,12 @@ from live_runner.control_state import (
     list_stopped_enforced_deployment_ids,
     mark_live_deployment_stopped_enforced,
 )
-from live_runner.ctrader_adapter import CTraderAuthTerminalError
+from live_runner.ctrader_adapter import (
+    CTraderApiError,
+    CTraderAuthTerminalError,
+    CTraderLiveAdapter,
+    _is_terminal_auth_error,
+)
 from live_runner.daemon_supervisor import (
     ShutdownBudgetError,
     WorkerJoinTimeout,
@@ -300,7 +306,16 @@ from shared.trailing import (
 # neither Sentry nor the filesystem.
 logger = get_logger("live-runner")
 
-_ACCOUNT_NOT_AUTHORIZED_LOG = "Account %s not authorized for token, skipping"
+_ACCOUNT_NOT_AUTHORIZED_LOG = (
+    "Account %s not authorized for token; blocked and retried with a backoff"
+)
+# Not named after cTrader: an "unauthorized" answer from Alpaca takes the same
+# block and backoff.
+_ACCOUNT_AUTH_OUTAGE_LOG = (
+    "The broker keeps refusing an account; it is neither traded nor monitored "
+    "until a retry succeeds"
+)
+_ACCOUNT_AUTH_OUTAGE_OVER_LOG = "The broker accepts the account again"
 
 BALANCE_POLL_INTERVAL_SECONDS = 60
 DEPLOYMENT_POLL_INTERVAL_SECONDS = 10
@@ -353,6 +368,10 @@ def initialize_runtime() -> None:
 
 def _is_terminal_ctrader_runtime_error(exc: BaseException | str) -> bool:
     if isinstance(exc, CTraderAuthTerminalError):
+        return True
+    if isinstance(exc, CTraderApiError) and _is_terminal_auth_error(
+        exc.error_code, str(exc)
+    ):
         return True
     message = str(exc).strip().lower()
     if not message:
@@ -552,15 +571,35 @@ def _refresh_ctrader_blocked_state_for_accounts(
         changed_account_ids.add(account_id)
         if account_id in runtime.ctrader_auth_blocked_accounts:
             logger.info(
-                "cTrader account credentials changed; clearing auth block",
+                "cTrader account credentials changed; releasing auth block",
                 extra={"data": {"account_id": account_id}},
             )
-        runtime.clear_ctrader_block(account_id)
+        # Released, not cleared: the change can be our own token refresh, made
+        # while the broker was refusing this account. A reset failure count
+        # would restart the backoff, and refresh again, on every attempt.
+        runtime.release_ctrader_block(account_id)
+        runtime.allow_refresh_for_entered_credentials(
+            account_id, str(env_values.get(REFRESH_TOKEN_ENV) or "").strip()
+        )
     return changed_account_ids
 
 
 def _clear_ctrader_blocked_state(account_id: str) -> None:
     current_runtime().clear_ctrader_block(account_id)
+
+
+def _forget_unneeded_ctrader_outages(needed_account_ids: set[str]) -> None:
+    """Drop the refusal history of accounts no deployment needs any more.
+
+    Without an adapter, ``_disconnect_inactive_adapters`` never sees them. A
+    deployment started later would inherit the old outage: a long first wait,
+    and no page because that outage already had one. ``needed_account_ids`` has
+    to include the blocked accounts that are still needed.
+    """
+    for account_id in (
+        current_runtime().ctrader_auth_failure_counts.keys() - needed_account_ids
+    ):
+        _clear_ctrader_blocked_state(account_id)
 
 
 def _block_ctrader_account(account_id: str, exc: BaseException | str) -> None:
@@ -569,7 +608,54 @@ def _block_ctrader_account(account_id: str, exc: BaseException | str) -> None:
     ):
         return
     reason = str(exc).strip() or "cTrader authorization failed"
-    current_runtime().block_ctrader_account(account_id, reason)
+    if current_runtime().block_ctrader_account(account_id, reason):
+        logger.error(
+            _ACCOUNT_AUTH_OUTAGE_LOG,
+            extra={
+                "data": {
+                    "account_id": account_id,
+                    "alert": "account_auth_outage",
+                    "error": reason,
+                }
+            },
+        )
+
+
+async def _release_due_ctrader_blocks(
+    active_tasks: dict[str, asyncio.Task[None]],
+) -> None:
+    """Let auth-blocked accounts try to connect again once their backoff is over.
+
+    A listener that is still running belongs to the adapter the block
+    discarded. It ends here: ``_start_missing_tasks`` would take it for the
+    listener of the account's next adapter and leave that one without any.
+    """
+    released = current_runtime().release_due_ctrader_blocks()
+    for account_id in released:
+        logger.info(
+            "cTrader auth block backoff elapsed; retrying the account",
+            extra={"data": {"account_id": account_id}},
+        )
+    await _cancel_listener_tasks(released, active_tasks)
+
+
+async def _cancel_listener_tasks(
+    account_ids: Iterable[str], active_tasks: dict[str, asyncio.Task[None]]
+) -> None:
+    """Cancel the accounts' execution listeners and wait until they ended.
+
+    A listener that already ended stays in the map: its exception is logged by
+    ``_cleanup_finished_listener_tasks``.
+    """
+    cancelled_tasks: list[asyncio.Task[None]] = []
+    for account_id in sorted(account_ids):
+        task = active_tasks.get(account_id)
+        if task is not None and not task.done():
+            del active_tasks[account_id]
+            task.cancel()
+            cancelled_tasks.append(task)
+    if cancelled_tasks:
+        await asyncio.gather(*cancelled_tasks, return_exceptions=True)
 
 
 def _risk_config_for_deployment(deployment: LiveDeploymentConfig) -> RiskConfig:
@@ -801,6 +887,19 @@ class PositionLimitError(ValueError):
         )
 
 
+class UnmeasurablePositionsError(ValueError):
+    """A configured position cap has no position count to check (#610)."""
+
+
+def configured_position_caps(settings: Mapping[str, Any] | None) -> list[str]:
+    """The position-cap keys the deployment's ``settings`` set explicitly.
+
+    The built-in ``max_positions`` default does not count as configured.
+    """
+    values = settings or {}
+    return [key for key in _CAP_KEYS.values() if values.get(key) is not None]
+
+
 def _check_position_caps(
     signal: LiveSignal,
     deployment: LiveDeploymentConfig,
@@ -937,7 +1036,9 @@ def size_live_signal_for_submission(
             only production caller, always passes a broker-resolved value.
         current_positions: Open-position count from the broker. ``None`` when
             the broker cannot report positions; the payload's
-            ``current_positions`` is never used in its place.
+            ``current_positions`` is never used in its place. The entry gate
+            refuses that case before sizing if a position cap is configured
+            (#610).
         deployment_positions: Open positions charged to THIS deployment
             (#422), from ``_deployment_open_positions_count`` - attributed
             plus unclassifiable on a shared hedged book. ``None`` only
@@ -2778,9 +2879,10 @@ async def _deployment_open_positions_count(
     """This deployment's open-position count and how it was measured (#422).
 
     The count is ``None`` when the account count itself is unknown (the adapter
-    cannot report positions): the caps then have nothing to check, exactly
-    as before. The basis is :data:`ACCOUNT_COUNT_BASIS` whenever the account
-    count stood in for this deployment's, and :data:`ATTRIBUTED_BASIS` once
+    cannot report positions). The entry gate has then already refused the entry
+    if a position cap is configured (#610). The basis is
+    :data:`ACCOUNT_COUNT_BASIS` whenever the account count stood in for this
+    deployment's, and :data:`ATTRIBUTED_BASIS` once
     ``resolve_owned_positions`` ran. Otherwise:
 
     * ``max_deployment_positions`` unset or >= ``max_positions``: the
@@ -4652,6 +4754,11 @@ async def _poll_adapter_balance(
 ) -> None:
     try:
         balance, equity = await adapter.get_balance()
+        if current_runtime().note_ctrader_session_ok(account_id):
+            logger.info(
+                _ACCOUNT_AUTH_OUTAGE_OVER_LOG,
+                extra={"data": {"account_id": account_id}},
+            )
         record = LiveBalanceRecord(
             account_id=account_id,
             timestamp=snapshot_time,
@@ -7163,6 +7270,9 @@ async def _ensure_adapter_for_active_account(
             return
         active_adapters[account_id] = adapter
 
+    refresh_budget = current_runtime().token_refresh_budget(account_id)
+    if isinstance(adapter, CTraderLiveAdapter):
+        adapter.token_refresh_budget = refresh_budget
     try:
         await adapter.connect()
     except Exception as exc:  # except-kind: money-decision
@@ -7198,6 +7308,7 @@ async def _ensure_adapter_for_active_account(
         )
         return
 
+    refresh_budget.restart_quiet_period()
     logger.info(
         "Adapter started for active deployment account",
         extra={"data": {"account_id": account_id, "adapter": type(adapter).__name__}},
@@ -7248,15 +7359,7 @@ async def _rotate_changed_ctrader_adapters(
     active_adapters: dict[str, BaseLiveAdapter],
     active_tasks: dict[str, asyncio.Task[None]],
 ) -> None:
-    cancelled_tasks: list[asyncio.Task[None]] = []
-    for account_id in sorted(changed_account_ids):
-        task = active_tasks.pop(account_id, None)
-        if task is not None and not task.done():
-            task.cancel()
-            cancelled_tasks.append(task)
-
-    if cancelled_tasks:
-        await asyncio.gather(*cancelled_tasks, return_exceptions=True)
+    await _cancel_listener_tasks(changed_account_ids, active_tasks)
 
     for account_id in sorted(changed_account_ids):
         adapter = active_adapters.pop(account_id, None)
@@ -7401,6 +7504,7 @@ async def sync_deployments_loop(
                 active_adapters,
                 active_tasks,
             )
+            await _release_due_ctrader_blocks(active_tasks)
             account_lookup = {account.id: account for account in accounts}
             _cleanup_finished_listener_tasks(active_tasks)
             _log_deployment_status_observations(deployments, known_deployment_statuses)
@@ -7430,10 +7534,13 @@ async def sync_deployments_loop(
             # entry, and that is checked per signal (`_deployment_can_dispatch`) rather
             # than by which tasks run, so the task sets below use runnable alone and
             # connecting for enforcement never grants permission.
-            enforcement_account_ids = _account_ids_needing_stopped_enforcement(
+            stopped_account_ids = _account_ids_needing_stopped_enforcement(
                 deployments,
                 enforced_stopped_deployments,
-            ) - runtime.ctrader_auth_blocked_accounts
+            )
+            enforcement_account_ids = (
+                stopped_account_ids - runtime.ctrader_auth_blocked_accounts
+            )
             # A halt in a mode that has to touch the broker needs an adapter for
             # the same reason (#300). Retention only: the runnable set below is
             # what may trade. The reporting set keeps the pre-block accounts:
@@ -7452,6 +7559,11 @@ async def sync_deployments_loop(
             # B2: disconnect against retained (blocked-excluded) ids — a
             # blocked account must never keep a live adapter via either path.
             await _disconnect_inactive_adapters(active_adapters, retained_account_ids)
+            _forget_unneeded_ctrader_outages(
+                set(dispatchable_account_ids)
+                | stopped_account_ids
+                | halt_reporting_account_ids
+            )
 
             await _connect_active_accounts(
                 retained_account_ids,

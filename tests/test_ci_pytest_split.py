@@ -65,7 +65,10 @@ def test_the_parts_together_collect_every_test_once(tmp_path: Path) -> None:
     (package / "__init__.py").write_text("", encoding="utf-8")
     # Marks what it collects, so a part that does not load it reports other ids.
     (package / "conftest.py").write_text(
-        "def pytest_itemcollected(item): item._nodeid += '[conftest]'\n", encoding="utf-8"
+        "def pytest_generate_tests(metafunc):\n"
+        "    metafunc.fixturenames.append('marker')\n"
+        "    metafunc.parametrize('marker', [None], ids=['conftest'])\n",
+        encoding="utf-8",
     )
     body = "def test_one(): pass\ndef test_two(): pass\n"
     for number in range(12):
