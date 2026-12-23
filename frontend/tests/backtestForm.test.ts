@@ -369,9 +369,8 @@ test("rules are built through lib/backtestRules and validation errors surface in
   assert.match(invalid.rules ?? "", /must be a positive number/);
 });
 
-test("engine defaults to native and is forwarded when the strategy needs pynecore", () => {
+test("every payload names the native engine", () => {
   assert.equal(payloadOf({}).engine, "native");
-  assert.equal(payloadOf({}, { engine: "pynecore" }).engine, "pynecore");
 });
 
 test("summary line and short capital formatting", () => {

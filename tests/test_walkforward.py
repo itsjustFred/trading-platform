@@ -411,6 +411,7 @@ def _fake_result(
 
 class _FakeEngine:
     name = "fake"
+    default_signal_exit_fill = "next_open"
 
     def __init__(self) -> None:
         self.configs: list[BacktestConfig] = []
@@ -758,6 +759,8 @@ class _FoldRecordingEngine(_FakeEngine):
     """Like _FakeEngine but returns the caller's stats and no equity curve, so
     the canonical-stats recomputation (F15) has a stale value to override."""
 
+    default_signal_exit_fill = "next_open"
+
     def __init__(self, *, stats: dict | None = None) -> None:
         super().__init__()
         self.stats = dict(stats or {})
@@ -865,6 +868,8 @@ class TestWindowBuilderGuards:
 class _SparseOosEngine(_FakeEngine):
     """Engine whose OOS runs emit only 5 daily equity observations (#133)."""
 
+    default_signal_exit_fill = "next_open"
+
     def run(
         self, config: BacktestConfig, strategy_path: str, progress_callback=None
     ) -> BacktestResult:
@@ -932,6 +937,7 @@ _WF_RULES = {"loss_breaker": {"daily_loss_fraction": 0.03}}
 class _RuledFakeEngine(_FakeEngine):
     supports_rules = True
     supported_rule_names = frozenset({"broker_volume", "loss_breaker"})
+    default_signal_exit_fill = "next_open"
 
 
 def _ruled_walkforward(tmp_path: Path, engine: Any, rules: Any) -> dict:

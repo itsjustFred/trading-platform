@@ -1,8 +1,7 @@
-import { useMemo, useState } from "react";
-import { useNavigate, useParams, useSearchParams } from "react-router-dom";
+import { useMemo } from "react";
+import { useParams, useSearchParams } from "react-router-dom";
 import { ArrowLeft, Radio } from "lucide-react";
 
-import { SignalReplayModal } from "../components/SignalReplayModal";
 import { useLivePositions } from "../api/queries";
 import { LiveTradesTable } from "../features/live/LiveTradesTable";
 import { LiveDetailDeploymentsTab } from "../features/live-detail/LiveDetailDeploymentsTab";
@@ -19,7 +18,6 @@ import { liveEquityCurves } from "../lib/liveDetailEquity";
 import { parseLiveDetailTab, type LiveDetailTab } from "../lib/liveDetailTab";
 import { toLiveFillRows } from "../lib/liveTradeRows";
 import {
-  Button,
   ButtonLink,
   Card,
   CardBody,
@@ -38,9 +36,7 @@ import {
 export function LiveDetailPage() {
   const { accountId: rawAccountId } = useParams<{ accountId: string }>();
   const accountId = decodeURIComponent(rawAccountId ?? "");
-  const navigate = useNavigate();
   const [searchParams, setSearchParams] = useSearchParams();
-  const [replayModalOpen, setReplayModalOpen] = useState(false);
   const tab = parseLiveDetailTab(searchParams.get("tab"));
 
   const detailQuery = useLiveDetailData(accountId);
@@ -83,15 +79,6 @@ export function LiveDetailPage() {
     .filter(Boolean)
     .join(" · ");
 
-  const replayModal = (
-    <SignalReplayModal
-      open={replayModalOpen}
-      onClose={() => setReplayModalOpen(false)}
-      defaultAccountId={accountId}
-      onStarted={() => navigate("/backtests")}
-    />
-  );
-
   const header = (
     <PageHeader
       title={title}
@@ -101,9 +88,6 @@ export function LiveDetailPage() {
           <ButtonLink to="/live" variant="outline" icon={<ArrowLeft className="h-3.5 w-3.5" />}>
             Back
           </ButtonLink>
-          <Button variant="outline" onClick={() => setReplayModalOpen(true)} title="Replay Discord signals as a backtest">
-            Backtest signals
-          </Button>
           <ButtonLink
             to={`/live/${encodeURIComponent(accountId)}/viewer`}
             variant="primary"
@@ -152,7 +136,6 @@ export function LiveDetailPage() {
         <PageBody>
           <Spinner label="Loading live account…" />
         </PageBody>
-        {replayModal}
       </div>
     );
   }
@@ -167,7 +150,6 @@ export function LiveDetailPage() {
             error={describeError(detailQuery.error, "Failed to load live account details")}
           />
         </PageBody>
-        {replayModal}
       </div>
     );
   }
@@ -182,7 +164,6 @@ export function LiveDetailPage() {
   return (
     <div className="flex min-h-full flex-col">
       {header}
-      {replayModal}
 
       <PageBody>
         <LiveDetailKpis

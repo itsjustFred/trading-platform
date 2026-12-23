@@ -39,21 +39,21 @@ def test_matrix_queue_runner_defaults_to_native_engine(queue_runner) -> None:
     assert queue_runner.ENGINE == "native"
 
 def test_matrix_queue_runner_honors_engine_override(monkeypatch, tmp_path: Path) -> None:
-    monkeypatch.setenv("MATRIX_ENGINE", "pynecore")
+    monkeypatch.setenv("MATRIX_ENGINE", "native")
     module = _load_script("matrix_queue_runner.py")
     monkeypatch.setattr(module, "MATRIX_DIR", tmp_path / "matrix")
-    assert module.ENGINE == "pynecore"
+    assert module.ENGINE == "native"
 
 def test_matrix_queue_runner_normalizes_engine_override(monkeypatch, tmp_path: Path) -> None:
-    monkeypatch.setenv("MATRIX_ENGINE", " PyneCore ")
+    monkeypatch.setenv("MATRIX_ENGINE", " Native ")
     module = _load_script("matrix_queue_runner.py")
     monkeypatch.setattr(module, "MATRIX_DIR", tmp_path / "matrix")
-    assert module.ENGINE == "pynecore"
+    assert module.ENGINE == "native"
 
 def test_invalid_matrix_engine_fails_fast(monkeypatch, tmp_path: Path) -> None:
-    """An unknown MATRIX_ENGINE — including the removed ``vectorbt`` — is a
+    """An unknown MATRIX_ENGINE — including the removed engines — is a
     loud startup refusal, not a mid-queue crash (#484)."""
-    monkeypatch.setenv("MATRIX_ENGINE", "vectorbt")
+    monkeypatch.setenv("MATRIX_ENGINE", "pynecore")
     module = _load_script("matrix_queue_runner.py")
     monkeypatch.setattr(module, "MATRIX_DIR", tmp_path / "matrix")
 
@@ -79,12 +79,11 @@ def test_native_engine_does_not_exclude_native_compatible_strategies(queue_runne
     assert "intraday_volatility_breakout" not in excluded
     assert "example_sma" not in excluded
 
-@pytest.mark.parametrize("engine", ["native", "lean", "pynecore"])
 def test_engine_exclusion_does_not_fire_while_dead_set_is_empty(
-    monkeypatch, tmp_path: Path, engine: str
+    monkeypatch, tmp_path: Path
 ) -> None:
     """No shipped strategy emits a dead key (#525); none may be excluded."""
-    monkeypatch.setenv("MATRIX_ENGINE", engine)
+    monkeypatch.setenv("MATRIX_ENGINE", "native")
     module = _load_script("matrix_queue_runner.py")
     monkeypatch.setattr(module, "MATRIX_DIR", tmp_path / "matrix")
 

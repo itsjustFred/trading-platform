@@ -163,7 +163,7 @@ def good_evidence(
             report_sha256=_sha256(paper_report),
         ),
         parity=ParityEvidence(
-            reference="lean",
+            reference="external_framework",
             deviations={"total_return": 0.01} if deviations is None else deviations,
             report_file=parity_report.name,
             report_path=recorded_evidence_path(parity_report),
@@ -1031,7 +1031,7 @@ def _cli_args(tmp_path: Path, **overrides: Any) -> argparse.Namespace:
         "paper_end": (now - timedelta(days=1)).isoformat(),
         "paper_trades": 35,
         "paper_report": str(paper_report),
-        "parity_reference": "lean",
+        "parity_reference": "external_framework",
         "parity_deviation": ["total_return=0.01", "sharpe=0.015"],
         "parity_report": str(parity_report),
     }
@@ -1104,7 +1104,7 @@ def test_cli_promote_command_is_registered_and_exits_non_zero_on_refusal(
             "--paper-account-id", "paper-1", "--paper-broker", "ctrader",
             "--paper-start", args.paper_start, "--paper-end", args.paper_end,
             "--paper-trades", "1", "--paper-report", args.paper_report,
-            "--parity-reference", "lean", "--parity-deviation", "total_return=0.01",
+            "--parity-reference", "external_framework", "--parity-deviation", "total_return=0.01",
             "--parity-report", args.parity_report]
     parsed = build_parser().parse_args(argv)
     with pytest.raises(SystemExit) as excinfo:
