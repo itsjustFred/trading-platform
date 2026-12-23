@@ -8,7 +8,7 @@ import {
   type StrategyBacktestSortKey,
 } from "../../lib/strategyList";
 import { formatFixed, formatPercent, formatSignedPercent } from "../../lib/statFormat";
-import { ButtonLink, EmptyState, Notice, SortTh, Table, THead, Th, Tr, Td } from "../../ui";
+import { ButtonLink, EmptyState, SortTh, Table, THead, Th, Tr, Td } from "../../ui";
 import {
   formatCount,
   formatDate,
@@ -64,10 +64,8 @@ function readSort(searchParams: URLSearchParams): {
 /** Backtests for one strategy, enriched with measured metrics, sortable and linked. */
 export function StrategyBacktestsTable({
   backtests,
-  metricsError,
 }: {
   backtests: readonly StrategyBacktestRow[];
-  metricsError?: unknown;
 }) {
   const [searchParams, setSearchParams] = useSearchParams();
   const { key, direction } = useMemo(() => readSort(searchParams), [searchParams]);
@@ -112,12 +110,6 @@ export function StrategyBacktestsTable({
 
   return (
     <div className="flex flex-col gap-2">
-      {metricsError ? (
-        <Notice tone="warning">
-          Detailed metrics for these backtests could not be loaded; unmeasured
-          cells show “—”.
-        </Notice>
-      ) : null}
       <Table>
         <THead>
           <tr>

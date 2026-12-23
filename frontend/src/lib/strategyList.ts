@@ -228,11 +228,10 @@ export type StrategyBacktestSortKey =
   | "symbol"
   | "timeframe";
 
-/** The backtest rows the detail page renders, with metrics joined by id. */
+/** The backtest rows the detail page renders. */
 export interface StrategyBacktestRow {
+  /** The run id of `/api/backtests/all`; the artifact name when that list lacks the run. */
   id: string;
-  /** Canonical id of the matched `/api/backtests/all` item, when it differs from `id`. */
-  metadataId?: string | null;
   title: string;
   notes: string;
   strategySlug: string;
@@ -250,119 +249,32 @@ export interface StrategyBacktestRow {
   maxDrawdown: number | null;
 }
 
-type StrategyBacktestSource = StrategyDetail["backtests"][number] & {
-  sharpe?: number | null;
-  psr?: number | null;
-  p_value?: number | null;
-  total_return?: number | null;
-  max_drawdown?: number | null;
-};
-
-/**
- * Joins the strategy's embedded backtest summaries with the richer metadata
- * list (`/api/backtests/all`) by id. Metrics the payload already carries win;
- * everything unmeasured stays null (never 0).
- */
-function strategyMetadataMatches(
-  detail: { slug: string; name: string },
-  backtest: StrategyBacktestSource,
-  item: BacktestMetadataItem,
-): boolean {
-  const wanted = new Set(
-    [detail.slug, detail.name, backtest.strategy_slug, backtest.title]
-      .filter((value): value is string => Boolean(value))
-      .map((value) => value.trim().toLowerCase()),
-  );
-  const actual = [item.strategy_slug, item.strategy_name]
-    .filter((value): value is string => Boolean(value))
-    .map((value) => value.trim().toLowerCase());
-  return actual.some((value) => wanted.has(value));
+function measuredOrNull(value: number | null | undefined): number | null {
+  return isMeasured(value) ? value : null;
 }
 
-/**
- * The embedded strategy payload and `/api/backtests/all` use different ids for
- * the same run (and sometimes different name spellings), so join on the stable
- * run identity first and fall back to strategy + period + symbol/timeframe +
- * trade count. A miss leaves the metrics null rather than inventing a match.
- */
-function findMetadataForBacktest(
-  detail: { slug: string; name: string },
-  backtest: StrategyBacktestSource,
-  metadata: readonly BacktestMetadataItem[],
-): BacktestMetadataItem | null {
-  const byId = metadata.find((item) => item.id === backtest.id);
-  if (byId) return byId;
-  const start = (backtest.backtest_start ?? "").slice(0, 10);
-  const end = (backtest.backtest_end ?? "").slice(0, 10);
-  const timeframe = backtest.timeframes.length === 1 ? backtest.timeframes[0] : "";
-  return (
-    metadata.find((item) => {
-      if ((item.start_date ?? "").slice(0, 10) !== start) return false;
-      if ((item.end_date ?? "").slice(0, 10) !== end) return false;
-      if (item.trade_count !== backtest.trade_count) return false;
-      if (timeframe && item.timeframe !== timeframe) return false;
-      if (backtest.symbols.length === 1 && !item.symbols.includes(backtest.symbols[0])) {
-        return false;
-      }
-      return strategyMetadataMatches(detail, backtest, item);
-    }) ?? null
-  );
-}
-
+/** Rows of the strategy's backtests; everything unmeasured stays null (never 0). */
 export function buildStrategyBacktestRows(
-  detail: Pick<StrategyDetail, "slug" | "name"> & {
-    backtests: readonly StrategyBacktestSource[];
-  },
-  metadata: readonly BacktestMetadataItem[] | null | undefined,
+  detail: Pick<StrategyDetail, "slug" | "backtests">,
 ): StrategyBacktestRow[] {
-  const metadataList = metadata ?? [];
-  return detail.backtests.map((backtest) => {
-    const item = findMetadataForBacktest(detail, backtest, metadataList);
-    const sharpe = isMeasured(backtest.sharpe)
-      ? backtest.sharpe
-      : isMeasured(item?.sharpe_ratio)
-        ? item.sharpe_ratio
-        : null;
-    const psr = isMeasured(backtest.psr)
-      ? backtest.psr
-      : isMeasured(item?.psr)
-        ? item.psr
-        : null;
-    const pValue = isMeasured(backtest.p_value)
-      ? backtest.p_value
-      : isMeasured(item?.p_value)
-        ? item.p_value
-        : null;
-    const totalReturn = isMeasured(backtest.total_return)
-      ? backtest.total_return
-      : isMeasured(item?.total_return)
-        ? item.total_return
-        : null;
-    const maxDrawdown = isMeasured(backtest.max_drawdown)
-      ? backtest.max_drawdown
-      : isMeasured(item?.max_drawdown)
-        ? item.max_drawdown
-        : null;
-    return {
-      id: backtest.id,
-      metadataId: item?.id ?? null,
-      title: backtest.title || backtest.id,
-      notes: backtest.notes ?? "",
-      strategySlug: backtest.strategy_slug || detail.slug,
-      engine: backtest.engine,
-      symbols: backtest.symbols ?? [],
-      timeframes: backtest.timeframes ?? [],
-      start: backtest.backtest_start ?? "",
-      end: backtest.backtest_end ?? "",
-      tradeCount: backtest.trade_count ?? 0,
-      createdAt: backtest.created_at ?? "",
-      sharpe,
-      psr,
-      pValue,
-      totalReturn,
-      maxDrawdown,
-    };
-  });
+  return detail.backtests.map((backtest) => ({
+    id: backtest.run_id || backtest.id,
+    title: backtest.title || backtest.id,
+    notes: backtest.notes ?? "",
+    strategySlug: backtest.strategy_slug || detail.slug,
+    engine: backtest.engine,
+    symbols: backtest.symbols ?? [],
+    timeframes: backtest.timeframes ?? [],
+    start: backtest.backtest_start ?? "",
+    end: backtest.backtest_end ?? "",
+    tradeCount: backtest.trade_count ?? 0,
+    createdAt: backtest.created_at ?? "",
+    sharpe: measuredOrNull(backtest.sharpe_ratio),
+    psr: measuredOrNull(backtest.psr),
+    pValue: measuredOrNull(backtest.p_value),
+    totalReturn: measuredOrNull(backtest.total_return),
+    maxDrawdown: measuredOrNull(backtest.max_drawdown),
+  }));
 }
 
 export function sortStrategyBacktests(
@@ -490,14 +402,4 @@ export function filterOptimizationsForStrategy(
 ): OptimizationSummary[] {
   const ids = new Set(backtestIds);
   return optimizations.filter((optimization) => ids.has(optimization.base_backtest_id));
-}
-
-/**
- * Every id a strategy's backtest answers to: the embedded (legacy) id and the
- * canonical metadata id. Optimizations reference the canonical `native-...` id.
- */
-export function strategyBacktestIds(
-  rows: readonly Pick<StrategyBacktestRow, "id" | "metadataId">[],
-): string[] {
-  return rows.flatMap((row) => (row.metadataId ? [row.id, row.metadataId] : [row.id]));
 }
