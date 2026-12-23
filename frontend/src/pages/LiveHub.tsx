@@ -342,13 +342,12 @@ export function LiveHubPage() {
                   balanceSeries,
                   tradesPayload.trades,
                   openPositions,
-                  tradesPayload.pip_value_required !== false,
                 ),
               ] as const;
             } catch {
               return [
                 account.id,
-                buildLiveHubFallbackStats(balanceSeries, null, openPositions, true),
+                buildLiveHubFallbackStats(balanceSeries, null, openPositions),
               ] as const;
             }
           }),
