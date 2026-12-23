@@ -32,6 +32,7 @@ from typing import Callable
 import numpy as np
 import pandas as pd
 
+from . import _numba
 from .core import (
     SupertrendResult,
     TrFirstBar,
@@ -359,6 +360,56 @@ def supertrend_pine_dema(
     return supertrend_pine_ta(high, low, close, period, multiplier)
 
 
+#: Bars from which the :func:`superosc_luxalgo` bands run compiled. The loop
+#: body is far heavier than a smoother step, so compiling pays off earlier.
+SUPEROSC_MIN_COMPILED_BARS = 50_000
+
+
+def _superosc_bands_kernel_py(
+    src: np.ndarray,
+    close: np.ndarray,
+    atr_values: np.ndarray,
+    multiplier: float,
+) -> tuple[np.ndarray, np.ndarray, np.ndarray]:
+    """``(upper, lower, trend)`` recursion of :func:`superosc_luxalgo`.
+
+    Reference kernel. Every ``<``/``>`` against NaN is False, so a NaN raw
+    band, previous band or close falls through to the raw band and to the
+    previous trend without a guard of its own. A tie keeps the raw band, as
+    ``min``/``max`` do in CPython, so signed zeros agree too.
+    """
+    n = len(close)
+    upper = np.full(n, np.nan)
+    lower = np.full(n, np.nan)
+    trend = np.full(n, np.nan)
+    prev_close = np.nan
+    prev_upper = np.nan
+    prev_lower = np.nan
+    prev_trend = np.nan
+    for i in range(n):
+        raw_up = np.nan
+        raw_lo = np.nan
+        if not (np.isnan(src[i]) or np.isnan(atr_values[i])):
+            raw_up = src[i] + multiplier * atr_values[i]
+            raw_lo = src[i] - multiplier * atr_values[i]
+        keep_upper = prev_close < prev_upper and prev_upper < raw_up
+        keep_lower = prev_close > prev_lower and prev_lower > raw_lo
+        upper[i] = prev_upper if keep_upper else raw_up
+        lower[i] = prev_lower if keep_lower else raw_lo
+        if close[i] > prev_upper:
+            prev_trend = 1.0
+        elif close[i] < prev_lower:
+            prev_trend = 0.0
+        trend[i] = prev_trend
+        prev_close = close[i]
+        prev_upper = upper[i]
+        prev_lower = lower[i]
+    return upper, lower, trend
+
+
+_superosc_bands_kernel_nb = _numba.compile_kernel(_superosc_bands_kernel_py)
+
+
 def superosc_luxalgo(
     high: pd.Series,
     low: pd.Series,
@@ -386,63 +437,19 @@ def superosc_luxalgo(
     atr_v = atr_pine_ta(high, low, close, period).to_numpy(dtype=float)
     hl2_v = ((high + low) / 2.0).to_numpy(dtype=float)
     close_v = close.to_numpy(dtype=float)
-    n = len(close_v)
-    upper = np.full(n, np.nan)
-    lower = np.full(n, np.nan)
-    trend = np.full(n, np.nan)
-    prev_upper = np.nan
-    prev_lower = np.nan
-    prev_trend = np.nan
-    for i in range(n):
-        a = atr_v[i]
-        src_i = hl2_v[i]
-        close_i = close_v[i]
-        close_prev = close_v[i - 1] if i > 0 else np.nan
-        raw_up = (
-            src_i + multiplier * a
-            if not (np.isnan(src_i) or np.isnan(a))
-            else np.nan
-        )
-        raw_lo = (
-            src_i - multiplier * a
-            if not (np.isnan(src_i) or np.isnan(a))
-            else np.nan
-        )
-        if (
-            not np.isnan(raw_up)
-            and not np.isnan(prev_upper)
-            and not np.isnan(close_prev)
-            and close_prev < prev_upper
-        ):
-            upper[i] = min(raw_up, prev_upper)
-        else:
-            upper[i] = raw_up
-        if (
-            not np.isnan(raw_lo)
-            and not np.isnan(prev_lower)
-            and not np.isnan(close_prev)
-            and close_prev > prev_lower
-        ):
-            lower[i] = max(raw_lo, prev_lower)
-        else:
-            lower[i] = raw_lo
-        if (
-            not np.isnan(close_i)
-            and not np.isnan(prev_upper)
-            and close_i > prev_upper
-        ):
-            trend[i] = 1.0
-        elif (
-            not np.isnan(close_i)
-            and not np.isnan(prev_lower)
-            and close_i < prev_lower
-        ):
-            trend[i] = 0.0
-        else:
-            trend[i] = prev_trend
-        prev_upper = upper[i]
-        prev_lower = lower[i]
-        prev_trend = trend[i]
+    if min(len(hl2_v), len(atr_v)) < len(close_v):
+        # Compiled code does not bounds-check, so refuse here.
+        raise IndexError("high/low must cover every close bar")
+    upper, lower, trend = _numba.call_for_length(
+        len(close_v),
+        SUPEROSC_MIN_COMPILED_BARS,
+        _superosc_bands_kernel_py,
+        _superosc_bands_kernel_nb,
+        hl2_v,
+        close_v,
+        atr_v,
+        float(multiplier),
+    )
     spt = trend * lower + (1.0 - trend) * upper
     width = upper - lower
     with np.errstate(divide="ignore", invalid="ignore"):
