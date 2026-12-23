@@ -142,6 +142,21 @@ Outputs are written to `data/backtests/matrix_runner/` by default:
 - `matrix_daily_equity.csv` — daily `equity` and `daily_return` for every successful cell, including cells a resumed run reused, intended for downstream portfolio allocation / BayesOpt.
 - `*/grid_summary.json` and `*/grid_<strategy>_<symbol>_<timeframe>.trades.json` — per-strategy grid outputs in the same format as `runner.cli grid`.
 
+A cell that `--resume` reuses has the status `skipped_existing`. Its stats enter
+the bests and the trade total of the per-strategy overview like those of a new
+cell (`runner/backtest_matrix.py::build_strategy_overview`); `ok_cells` and
+`skipped_existing_cells` stay separate counts.
+
+The Matrix page reads `frontend/public/matrix-grid-overview.json`. Build it from
+a matrix output directory; without a `matrix_run_report.json` in it, every
+strategy directory with a `grid_summary.json` counts as finished:
+
+```bash
+python scripts/generate_matrix_grid_overview.py --base <output dir> --out <file>
+```
+
+Without `--out` it writes into the checkout the script lives in.
+
 ## Normal single backtests
 
 `runner.cli run` and `runner.cli grid` now attach daily equity points and daily returns to every saved backtest JSON before computing stats. This means the same files can be consumed by the portfolio optimizer or external allocation code without reconstructing a daily series from sparse trade timestamps.
