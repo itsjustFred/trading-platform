@@ -52,6 +52,7 @@ from runner.job import JobSpec, JobSpecError, ManifestMismatchError, run_job
 from runner.job_grid import (
     COLLECTED_KEY,
     ROUTING_MARKERS,
+    collected_columns,
     log_pin_fallback,
     probe_cell_job_spec,
     stamp_venue_context,
@@ -1270,6 +1271,7 @@ def write_matrix_csv(output_dir: Path, rows: list[dict[str, Any]]) -> Path:
         *ROUTING_MARKERS,
         "output",
         "error",
+        *collected_columns(rows),
     ]
     with path.open("w", encoding="utf-8", newline="") as f:
         writer = csv.DictWriter(f, fieldnames=fieldnames)

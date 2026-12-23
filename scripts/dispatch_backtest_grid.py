@@ -213,9 +213,21 @@ class Batch:
         return {_job_key(job) for job in expand_jobs(self.spec)}
 
 
+#: ``gh api`` fills these placeholders in from the checkout.
+_THIS_REPO = "{owner}/{repo}"
+
+
 def _run_info(run_id: int, repo: str) -> dict[str, str]:
     args = ["run", "view", str(run_id), "--json", "status,conclusion,headSha"]
     return json.loads(dispatch._gh([*args, *dispatch._repo_args(repo)]))
+
+
+def _artifact_expired(run_id: int, repo: str) -> bool:
+    path = f"repos/{repo or _THIS_REPO}/actions/runs/{run_id}/artifacts"
+    return any(
+        artifact["name"] == dispatch.ARTIFACT_NAME and artifact["expired"]
+        for artifact in json.loads(dispatch._gh(["api", path]))["artifacts"]
+    )
 
 
 @dataclass
@@ -345,11 +357,13 @@ class Dispatch:
         except JobSpecError:
             self._drop(batch)
             raise
-        except subprocess.CalledProcessError:
-            # A successful run has an artifact, so that download can be retried.
+        except subprocess.CalledProcessError as exc:
             if info["conclusion"] != "success":
                 self._drop(batch)
-            raise
+            elif _artifact_expired(batch.run_id, batch.repo):
+                self._drop(batch)
+                raise JobSpecError("the artifact has expired, its cells must run again") from exc
+            raise  # a successful run has an artifact, so the download can be retried
         return tree
 
     def _index(self, tree: Path, batch: Batch) -> None:
@@ -419,8 +433,7 @@ def _require_same_code(sha: str, specs: list[JobSpec]) -> None:
 
 
 def _ref_sha(ref: str, repo: str) -> str:
-    slug = repo or "{owner}/{repo}"  # gh fills the placeholders in
-    return dispatch._gh(["api", f"repos/{slug}/commits/{ref}", "--jq", ".sha"]).strip()
+    return dispatch._gh(["api", f"repos/{repo or _THIS_REPO}/commits/{ref}", "--jq", ".sha"]).strip()
 
 
 # ─── CLI ─────────────────────────────────────────────────────────────────────

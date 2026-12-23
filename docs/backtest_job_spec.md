@@ -887,8 +887,8 @@ python -m scripts.dispatch_backtest_grid matrix --strategy example_sma --end 202
 for runs that are still going and dispatches only the cells left over. State and
 verified trees are in `<output-dir>/actions_dispatch/`. A job that raises stops
 the rest of its run; `--resume --batch-size 1` isolates it. Artifacts expire
-after 14 days; a run that was never downloaded by then stays pending, so start again
-in a new `--output-dir`.
+after 14 days. If a run was not downloaded by then, `--resume` dispatches its cells
+again.
 
 **Same code.** The engine (`runner/`, `shared/`, `risk/`, `data_tools/`, `uv.lock`),
 the strategy's folder and the workflow code that fetches the data and rewrites the
@@ -902,7 +902,8 @@ written. Jobs of other code are not used; their cells are dispatched again.
 Every collected result says so itself: `meta.data["collected_from_actions"]`
 holds the `run_id`, the `commit` and a `missing` list
 (`runner/job_grid.py::load_collected_result`). Its row in the summary JSON is
-marked `collected_from_actions` too; the CSVs keep their local columns.
+marked `collected_from_actions` too, and `grid_matrix.csv` or `matrix_matrix.csv`
+gets a column of that name. Local runs do not have the column.
 
 - The artifact's `equity_curve` is the daily one, `pending_entry_orders` is
   missing from its stats, and the slippage record is empty. All stats are the

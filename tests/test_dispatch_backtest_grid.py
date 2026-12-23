@@ -48,8 +48,9 @@ class FakeActions:
         self.tamper = None
         self.download_errors = 0
         self.no_artifact = False
+        self.expired: set[int] = set()
         self.lose_run_list = False
-        self.status = "completed"
+        self.running: set[int] = set()
         self.head = "c" * 40
         self.calls: list[list[str]] = []
 
@@ -75,18 +76,23 @@ class FakeActions:
         if head == ["run", "view"]:
             return json.dumps(
                 {
-                    "status": self.status,
+                    "status": "in_progress" if int(args[2]) in self.running else "completed",
                     "conclusion": self.conclusions[int(args[2])],
                     "headSha": self.head,
                 }
             )
         if head == ["run", "download"]:
-            if self.download_errors or self.no_artifact:
+            if self.download_errors or self.no_artifact or int(args[2]) in self.expired:
                 self.download_errors = max(0, self.download_errors - 1)
                 raise subprocess.CalledProcessError(1, ["gh", *args])
             source = self.base / args[2]
             shutil.copytree(source, args[args.index("--dir") + 1], dirs_exist_ok=True)
             return ""
+        if args[0] == "api" and args[1].endswith("/artifacts"):
+            run_id = int(args[1].split("/")[-2])
+            return json.dumps(
+                {"artifacts": [{"name": dj.ARTIFACT_NAME, "expired": run_id in self.expired}]}
+            )
         if args[0] == "api":
             return self.head + "\n"
         raise AssertionError(f"unexpected gh call: {args}")
@@ -184,6 +190,13 @@ def _csv_rows(path: Path) -> list[dict]:
     return rows
 
 
+def _assert_same_csv(remote: Path, local: Path) -> None:
+    """Equal but for the column that marks collected cells, which only they have."""
+    rows = _csv_rows(remote)
+    assert {row.pop("collected_from_actions") for row in rows} == {"True"}
+    assert rows == _csv_rows(local)
+
+
 _VOLATILE = {"output", "started_at", "finished_at", "collected_from_actions"}
 
 
@@ -205,7 +218,7 @@ def test_grid_matches_the_local_run(tmp_path, data_root, actions) -> None:
     assert all(row["collected_from_actions"] for row in remote["runs"])
     assert any(row["total_trades"] for row in local["runs"])
     assert _comparable(remote["runs"]) == _comparable(local["runs"])
-    assert _csv_rows(out / "grid_matrix.csv") == _csv_rows(tmp_path / "local/grid_matrix.csv")
+    _assert_same_csv(out / "grid_matrix.csv", tmp_path / "local/grid_matrix.csv")
     for row in local["runs"]:
         name = Path(row["output"]).name
         want = BacktestResult.load(tmp_path / "local" / name)
@@ -220,6 +233,21 @@ def test_grid_matches_the_local_run(tmp_path, data_root, actions) -> None:
             assert getattr(got.meta, field) == getattr(want.meta, field), field
 
 
+def test_intrabar_resolution_reaches_the_dispatched_job(tmp_path, data_root, actions) -> None:
+    extra = ("--timeframes", "1d", "--intrabar-resolution", "1h", *_LONG)
+    local = _local(
+        backtest_grid, _flags(data_root, tmp_path / "local", *extra, symbols="AAA")
+    )
+    out = tmp_path / "out"
+    assert dg.main(["grid", *_flags(data_root, out, *extra, symbols="AAA")]) == 0
+    assert [spec.modeling_resolution for spec in actions.specs] == ["1h"]
+    name = Path(local["runs"][0]["output"]).name
+    want = BacktestResult.load(tmp_path / "local" / name)
+    got = BacktestResult.load(out / name)
+    assert got.meta.modeling_resolution == want.meta.modeling_resolution == "1h"
+    assert [t.to_dict() for t in got.trades] == [t.to_dict() for t in want.trades]
+
+
 def test_matrix_matches_the_local_run(tmp_path, data_root, actions) -> None:
     local = _local(
         backtest_matrix,
@@ -232,7 +260,7 @@ def test_matrix_matches_the_local_run(tmp_path, data_root, actions) -> None:
     remote = json.loads((out / "matrix_summary.json").read_text())
     assert local["ok_cells"] == remote["ok_cells"] == 3
     assert _comparable(remote["runs"]) == _comparable(local["runs"])
-    assert _csv_rows(out / "matrix_matrix.csv") == _csv_rows(tmp_path / "local/matrix_matrix.csv")
+    _assert_same_csv(out / "matrix_matrix.csv", tmp_path / "local/matrix_matrix.csv")
     daily = (out / "matrix_daily_equity.csv").read_text()
     assert daily == (tmp_path / "local/matrix_daily_equity.csv").read_text()
     assert len(daily.splitlines()) > 100
@@ -387,17 +415,34 @@ def test_download_error_is_retried_without_a_new_run(tmp_path, data_root, action
     assert len(actions.specs) == 1
 
 
-def test_resume_waits_for_a_running_run_instead_of_repeating_it(
-    tmp_path, data_root, actions
-) -> None:
-    actions.status = "in_progress"
+def test_expired_artifact_is_dispatched_again(tmp_path, data_root, actions, capsys) -> None:
+    actions.expired = {101}
     out = tmp_path / "out"
     flags = _flags(data_root, out, symbols="AAA")
     assert dg.main(["grid", *flags]) == 1
-    assert dg.main(["grid", *flags, "--resume"]) == 1
-    actions.status = "completed"
+    assert "the artifact has expired" in capsys.readouterr().err
     assert dg.main(["grid", *flags, "--resume"]) == 0
-    assert len(actions.specs) == 1
+    assert len(actions.specs) == 2
+    assert _collected(out)["run_id"] == 102
+
+
+def test_resume_waits_for_a_running_run_instead_of_repeating_it(
+    tmp_path, data_root, actions
+) -> None:
+    actions.running = {101}
+    out = tmp_path / "out"
+    flags = _flags(data_root, out, "--batch-size", "1", symbols="AAA,BBB")
+    for extra in ([], ["--resume"]):
+        assert dg.main(["grid", *flags, *extra]) == 1
+        # The run that is still going neither stops the other one nor is lost.
+        assert _statuses(out) == {"AAA": "failed", "BBB": "ok"}
+        state = json.loads(next(out.rglob("state.json")).read_text())
+        assert [run["run_id"] for run in state["runs"]] == [101, 102]
+        assert len(actions.specs) == 2
+    actions.running = set()
+    assert dg.main(["grid", *flags, "--resume"]) == 0
+    assert _statuses(out) == {"AAA": "ok", "BBB": "ok"}
+    assert len(actions.specs) == 2
 
 
 def test_run_on_a_commit_not_fetched_yet_is_kept(tmp_path, data_root, actions, monkeypatch) -> None:
@@ -577,7 +622,7 @@ def test_collected_cell_keeps_the_configured_rules(tmp_path, data_root, actions)
 
 
 def test_stats_recalculation_leaves_a_collected_cell_alone(
-    tmp_path, data_root, actions, monkeypatch
+    tmp_path, data_root, actions, monkeypatch, capsys
 ) -> None:
     out = tmp_path / "out"
     assert dg.main(["grid", *_flags(data_root, out, *_LONG, symbols="AAA")]) == 0
@@ -586,6 +631,8 @@ def test_stats_recalculation_leaves_a_collected_cell_alone(
     monkeypatch.setattr(recalc, "compute_stats_for_result", lambda result: {"cagr": 1.0})
     assert recalc._recalculate_json_backtests(out, dry_run=False) == (1, 0, 0)
     assert path.read_bytes() == before
+    message = "collected from GitHub Actions without its bar-level equity curve"
+    assert f"skipped {path}: {message}" in capsys.readouterr().out
 
     saved: list = []
     monkeypatch.setattr(recalc, "list_backtest_ids", lambda: ["x"])
@@ -593,6 +640,7 @@ def test_stats_recalculation_leaves_a_collected_cell_alone(
     monkeypatch.setattr(recalc, "save_result_to_sqlite", saved.append)
     assert recalc._recalculate_sqlite_backtests(dry_run=False) == (1, 0, 0)
     assert saved == []
+    assert f"skipped x: {message}" in capsys.readouterr().out
 
 
 @pytest.mark.parametrize("keep", [False, True])

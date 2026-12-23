@@ -592,6 +592,13 @@ def run_cell_job(
 #: the run, its commit and, as ``missing``, what a local result has and this one
 #: does not. Its stats must never be recomputed from its equity curve.
 COLLECTED_KEY = "collected_from_actions"
+
+
+def collected_columns(rows: list[dict[str, Any]]) -> list[str]:
+    """The extra CSV column of a grid with collected cells; none for a local one."""
+    return [COLLECTED_KEY] if any(row.get(COLLECTED_KEY) for row in rows) else []
+
+
 #: Plain names are ``meta.data`` keys unless they name another result field.
 _ALWAYS_MISSING = (
     "bar_level_equity_curve",

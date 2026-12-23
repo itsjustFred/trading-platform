@@ -59,6 +59,7 @@ from runner.job import ManifestMismatchError
 from runner.job_grid import (
     ROUTING_MARKERS,
     cell_stats,
+    collected_columns,
     legacy_cell_stats,
     log_pin_fallback,
     probe_cell_job_spec,
@@ -506,6 +507,7 @@ def write_matrix_csv(output_dir: Path, rows: list[dict[str, Any]]) -> Path:
         # ``_reuse_existing_cell_result``) instead of being dropped
         # silently.
         *ROUTING_MARKERS,
+        *collected_columns(rows),
     ]
     with path.open("w", encoding="utf-8", newline="") as f:
         writer = csv.DictWriter(f, fieldnames=fieldnames)
