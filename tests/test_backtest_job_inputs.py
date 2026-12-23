@@ -315,7 +315,10 @@ def test_only_known_strategies_read_more_than_their_bars() -> None:
     assert refused == {"post_vix_dip_buy"}
 
 
-def test_the_runner_refuses_such_a_strategy_before_it_fetches_data(capsys) -> None:
+def test_the_runner_refuses_such_a_strategy_before_it_fetches_data(
+    tmp_path, monkeypatch, capsys
+) -> None:
+    monkeypatch.chdir(tmp_path)  # the resolved spec is written to the working directory
     spec = json.dumps({**_VALID_SPEC, "strategy": "post_vix_dip_buy"})
     assert bj.main(["plan", "--input", spec]) == 1
     assert "data_requirements" in capsys.readouterr().err
