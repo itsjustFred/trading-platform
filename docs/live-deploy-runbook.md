@@ -2354,7 +2354,8 @@ Every attempt, refused ones included, is attributed in `live_control_audit`
   transition; the kill switch is an account- or platform-level halt that stays in force until it
   is lifted.
 - It is not a guarantee about the broker. An account whose halt cannot be enforced (no adapter
-  can be connected - including a cTrader account in a terminal auth block - the broker refuses
+  can be connected - including a cTrader account in an auth block, which is retried after 60 s and then at
+  doubling intervals of at most 15 minutes - the broker refuses
   a cancel, or a cancel is still settling in `pending_cancel` - such an order can still fill in
   a cancel/fill race) is reported as `unmet` or `without_adapter` in an ERROR every tick, and
   its entries are still refused. A halt that could not be enforced says so rather than looking
@@ -2430,6 +2431,25 @@ there is deliberately no `runner.cli` subcommand for it.
 ## Commission sign migration (cTrader, #205)
 
 `live_executions.commission` is a positive cost for every broker. The first `init_db` of a build with this change converts existing cTrader rows once (`abs` of the stored value, recorded in `schema_data_migrations`). Stop the daemon (and any process on the same SQLite file) before starting the new build: an old build that still writes cTrader fills after the marker is recorded stores a raw negative charge, which is indistinguishable from a new-convention rebate and is never converted. Roll out as stop, deploy, start; do not run old and new builds side by side.
+
+## Account refused by the broker (#768, #795)
+
+When cTrader refuses an account ("Trading account is not authorized"), the daemon drops its
+adapter and retries after 60 s, then at doubling intervals of at most 15 minutes. Changed
+cTrader credentials are tried at the next sync tick instead. An "unauthorized" answer from
+Alpaca is handled the same way. Until a retry succeeds the account is neither traded nor
+monitored; stops already resting at the broker stay there.
+
+- The first refusal is a `WARNING` only, because a broker outage can cause it and clear by itself.
+- `ERROR` with `alert=account_auth_outage`, once per outage and daemon process: the account is refused again at
+  least 60 s after the first refusal. The quick retry after our own token refresh does not count.
+- `INFO` `The broker accepts the account again` ends an outage that had paged. It comes with
+  the first balance poll after 15 minutes without a refusal, not with the reconnect: the
+  broker can accept a connect and refuse the next request. A refusal within these 15
+  minutes belongs to the same outage and does not page again.
+
+If the alert comes, check the account's authorization at the broker and what the account
+holds.
 
 ## Conflicting broker order id on a duplicate signal (#126)
 
