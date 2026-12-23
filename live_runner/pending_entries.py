@@ -73,9 +73,10 @@ PENDING_ENTRY_MAX_EXPIRY_BARS = 10_000
 PENDING_ENTRY_SUPERSEDES_KEY = "pending_entry_supersedes"
 
 #: ISO-8601 instant at which reconciliation first saw the broker report this
-#: pending entry as over (cancelled, expired, rejected or filled). Written by
-#: ``live_runner/ledger/store.py::stamp_live_pending_entry_ended``; such a row
-#: is never expected to be working again (#579).
+#: pending entry as over (cancelled, expired, rejected or filled), written by
+#: ``live_runner/ledger/store.py::stamp_live_pending_entry_ended``. A move to
+#: another account that the operator acknowledged writes it too (#835). Such a
+#: row is never expected to be working again (#579).
 PENDING_ENTRY_ENDED_AT_KEY = "pending_entry_ended_at"
 
 #: Every metadata key the pending-entry contract owns. The entry gate pops
