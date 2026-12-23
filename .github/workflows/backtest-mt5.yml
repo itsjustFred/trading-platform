@@ -301,23 +301,22 @@ jobs:
             $to = $run.to -replace '-', '.'
             $reportName = "mt5_ci_${env:STRATEGY}_${idx}_$($custom.ToLower())"
             $expert = "$env:STRATEGY\$env:EA_NAME.ex5"
-            # The tester refuses a bare [Tester] ini: "tester not started
-            # because the account is not specified". Recent MT5 builds
-            # require a *configured* account before the tester starts, and
-            # the only way to configure one from an ini is [Common]
-            # Login/Password/Server — which makes the terminal attempt a
-            # real sign-in on every run. The placeholder credentials can
-            # never authorise, so the journal gains an "Invalid account"
-            # line and the run makes one network call it does not need;
-            # the tester then proceeds on the emulated
-            # Deposit/Currency/Leverage account and local symbol history
-            # regardless (#760 — verified on build 6416: a [Common] Login
-            # alone still fails with "account is not specified").
+            # The tester only starts with a configured account: without
+            # Login, Password and Server in [Common] it stops with "tester
+            # not started because the account is not specified". None of the
+            # three has to be real. The server name is unknown to the
+            # terminal on purpose, so it has nowhere to sign in; a real name
+            # makes it try the placeholder login there on every run. The
+            # journal line "terminal is not synchronized with the trade
+            # server" is expected, and the terminal still waits about 45
+            # seconds before the test starts. The test uses the Deposit,
+            # Currency and Leverage below and the local custom symbols
+            # (#760, checked on build 6416).
             $iniLines = @(
               '[Common]',
               "Login=$env:TESTER_LOGIN",
               'Password=placeholder',
-              'Server=MetaQuotes-Demo',
+              'Server=Offline',
               '[Tester]',
               "Expert=$expert",
               "Symbol=$custom",
