@@ -41,7 +41,7 @@ export function resolveExitChartTime(
 }
 
 /**
- * Stable per-parameter element id prefix for OptimizeModal rows so labels
+ * Stable per-parameter element id prefix for optimization form rows so labels
  * never collide across parameters (a11y: htmlFor → id must be unique).
  */
 export function parameterFieldId(name: string): string {

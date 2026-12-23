@@ -1186,6 +1186,7 @@ def _replay_trade(
     }
     if grid is not None:
         meta["broker_volume"] = grid
+        meta["unfloored_quantity"] = quantity
     return Trade(
         id=trade_id,
         symbol=symbol,
@@ -1263,6 +1264,30 @@ def test_replay_round_up_lifts_a_rescaled_sub_minimum_to_the_minimum():
     assert len(trades) == 2
     assert trades[1].quantity == pytest.approx(1000.0)
     assert summary["broker_volume_dropped"] == 0
+
+
+@pytest.mark.parametrize(("first_pnl", "expected"), [(150_000.0, 1000.0), (350_000.0, 2000.0)])
+def test_replay_rescales_a_raised_trade_from_its_risk_sized_volume(first_pnl, expected):
+    # Sized at 500 units and raised to the 1000 minimum at the fill. The raise
+    # was the broker's, not the risk model's, so grown equity scales the 500:
+    # 2.5x gives 1250 -> 1000 (not 2500 -> 2000), 4.5x gives 2250 -> 2000.
+    from runner.engines._shared import replay_shared_equity
+
+    first = _replay_trade(
+        1, "AAA", 1000.0, "2024-01-01T00:00:00+00:00",
+        "2024-01-02T00:00:00+00:00",
+        exit_price=100.0 + first_pnl / 1000.0,
+    )
+    second = _replay_trade(
+        2, "BBB", 1000.0, "2024-01-03T00:00:00+00:00",
+        "2024-01-04T00:00:00+00:00", exit_price=100.25,
+        grid={"mode": "round_up", "min_volume": 1000.0, "volume_step": 1000.0},
+    )
+    second.meta["unfloored_quantity"] = 500.0
+
+    trades, _, _ = replay_shared_equity([first, second], 100_000.0)
+
+    assert trades[1].quantity == pytest.approx(expected)
 
 
 def test_ruled_trade_meta_stamps_the_applied_grid():
@@ -1384,6 +1409,40 @@ def test_replay_malformed_volume_stamp_raises_instead_of_nooping():
     )
     with pytest.raises(ValueError, match="broker_volume"):
         replay_shared_equity([trade], 100_000.0)
+
+
+def test_replay_refuses_a_volume_grid_without_the_unfloored_size():
+    """#806: re-scaling the floored fill would silently cost a step."""
+    from runner.engines._shared import replay_shared_equity
+
+    trade = _replay_trade(
+        1, "AAA", 2000.0, "2024-01-01T00:00:00+00:00", "2024-01-02T00:00:00+00:00",
+        exit_price=100.25,
+        grid={"mode": "refuse", "min_volume": 1000.0, "volume_step": 1000.0},
+    )
+    del trade.meta["unfloored_quantity"]
+    with pytest.raises(ValueError, match="unfloored_quantity"):
+        replay_shared_equity([trade], 100_000.0)
+
+
+def test_replay_refuse_still_drops_a_size_below_the_minimum_before_the_floor():
+    """#806: 1,100 units filled 1,000. At 90 % equity they are 990, below it."""
+    from runner.engines._shared import replay_shared_equity
+
+    first = _replay_trade(
+        1, "AAA", 1000.0, "2024-01-01T00:00:00+00:00", "2024-01-02T00:00:00+00:00",
+        exit_price=90.0,
+    )
+    second = _replay_trade(
+        2, "BBB", 1000.0, "2024-01-03T00:00:00+00:00", "2024-01-04T00:00:00+00:00",
+        exit_price=100.25,
+        grid={"mode": "refuse", "min_volume": 1000.0, "volume_step": 1000.0},
+    )
+    second.meta["unfloored_quantity"] = 1100.0
+    trades, _, summary = replay_shared_equity([first, second], 100_000.0)
+
+    assert [t.id for t in trades] == [1]
+    assert summary["broker_volume_dropped"] == 1
 
 
 def test_replay_drops_a_ruled_trade_on_negative_shared_equity():
@@ -2192,6 +2251,28 @@ def test_a_fixed_risk_order_records_its_size_from_before_the_floor():
     assert result.trades[0].meta["unfloored_quantity"] == pytest.approx(2900.0)
 
 
+def test_a_round_up_order_records_its_size_from_before_the_minimum():
+    # 500 / 1.0 = 500 units, raised to the broker minimum of 1000. The replay
+    # applies the minimum itself, so it needs the 500.
+    result = _run_entries(
+        _ohlcv_frame(_flat_bars(8)),
+        {0: {"stop_distance": 1.0}},
+        parameters={
+            "fees": "zero",
+            "slippage": "none",
+            "fixed_risk_amount": 500.0,
+            "cap_fixed_risk_by_leverage": False,
+        },
+        rules={
+            "broker_volume": {
+                "mode": "round_up", "min_volume": 1000.0, "volume_step": 1000.0,
+            }
+        },
+    )
+    assert [t.quantity for t in result.trades] == [pytest.approx(1000.0)]
+    assert result.trades[0].meta["unfloored_quantity"] == pytest.approx(500.0)
+
+
 def test_lot_step_binds_a_percent_risk_order_at_the_fill_not_the_estimate():
     # The signal bar closes at 100.1 (1% / 1.1 = 909 units, below one step);
     # the next open is 99.9 (1111 units), so the broker takes 1000.
@@ -2256,7 +2337,7 @@ def test_replay_floors_the_size_from_before_the_fill_time_floor():
     assert summary["lot_step_dropped"] == 0
 
 
-@pytest.mark.parametrize("unfloored", [None, "junk", 0.0, float("nan")])
+@pytest.mark.parametrize("unfloored", [None, "junk", 0.0, float("nan"), True])
 def test_replay_refuses_a_lot_step_stamp_without_the_unfloored_size(unfloored):
     with pytest.raises(ValueError, match="unfloored_quantity"):
         _replay_lot_step_pair(0.0, unfloored=unfloored)
@@ -2322,6 +2403,55 @@ def test_a_small_shared_loss_does_not_cost_a_whole_lot_step(
     assert result.stats[LOT_STEP_DROPPED_KEY] == 0
 
 
+@pytest.mark.parametrize(
+    ("mode", "step", "filled"),
+    [("refuse", 300.0, 300.0), ("refuse", 200.0, 400.0), ("round_up", 200.0, 400.0)],
+)
+@pytest.mark.parametrize(
+    "sizing", [{}, {"fixed_risk_amount": 1000.0, "cap_fixed_risk_by_leverage": True}]
+)
+def test_a_small_shared_loss_does_not_cost_a_whole_broker_volume_step(
+    tmp_path, mode, step, filled, sizing
+):
+    """#806: like the ``lot_step`` case above, for the ``broker_volume`` rule.
+
+    BBB is sized 500 units before the floor. After AAA's loss of 30 or 40 it is
+    499.8 units, which still pays for what it filled.
+    """
+    from runner.engines.native_adapter import NativeAdapter
+    from shared import ohlcv_store
+    from tests.builders import make_backtest_config
+
+    falling = [(100.0, 100.2, 99.9, 99.9 if i == 2 else 100.0) for i in range(3)]
+    falling += [(99.9, 100.1, 99.7, 99.9)] * 37
+    for symbol, bars in (("AAA", falling), ("BBB", _flat_bars(40))):
+        ohlcv_store.write_frame(
+            tmp_path, "test_source", symbol, "1h", _ohlcv_frame(bars), asset_class="forex"
+        )
+    strategy_path = tmp_path / "loss_then_entry.py"
+    strategy_path.write_text(_LOSS_THEN_ENTRY_STRATEGY)
+    config = make_backtest_config(
+        strategy_name="loss_then_entry",
+        symbols=["AAA", "BBB"],
+        timeframe="1h",
+        start_date="2024-01-01",
+        end_date="2024-01-10",
+        initial_capital=100_000.0,
+        risk_per_trade_pct=0.01,
+        parameters={"fees": "zero", "slippage": "none", **sizing},
+        data_dir=str(tmp_path),
+        rules={"broker_volume": {"mode": mode, "min_volume": step, "volume_step": step}},
+    )
+
+    result = NativeAdapter().run(config, str(strategy_path))
+
+    by_symbol = {t.symbol: t for t in result.trades}
+    assert by_symbol["AAA"].pnl == pytest.approx(-0.1 * filled, abs=0.01)
+    assert by_symbol["BBB"].quantity == filled
+    assert by_symbol["BBB"].meta["unfloored_quantity"] == pytest.approx(500.0)
+    assert result.stats["broker_volume_dropped"] == 0
+
+
 @pytest.mark.parametrize("symbols", [("AAA",), ("AAA", "BBB")])
 def test_a_stopless_market_order_is_floored_and_the_drop_count_published(
     tmp_path, symbols
@@ -2359,3 +2489,106 @@ def test_a_stopless_market_order_is_floored_and_the_drop_count_published(
         assert result.stats[LOT_STEP_DROPPED_KEY] == 0
     else:
         assert LOT_STEP_DROPPED_KEY not in result.stats
+
+
+def test_adapter_sums_rejected_signal_counts_and_caps_merged_entries(
+    tmp_path, monkeypatch, caplog
+):
+    # #801: merging symbols must sum each engine's full count (not
+    # len(entries)) and keep at most 1000 entries in total.
+    import logging
+    from types import SimpleNamespace
+
+    import runner.engines.native_adapter as native_adapter
+    from runner.engines import contract
+    from shared import ohlcv_store
+    from tests.builders import make_backtest_config
+
+    frame = _ohlcv_frame(_flat_bars(40))
+    for symbol in ("AAA", "BBB"):
+        ohlcv_store.write_frame(
+            tmp_path, "test_source", symbol, "1h", frame, asset_class="forex"
+        )
+    strategy_path = tmp_path / "two_symbol_entry.py"
+    strategy_path.write_text(_TWO_SYMBOL_STRATEGY)
+
+    def rejected_entries(symbol: str, count: int) -> list[dict[str, str]]:
+        return [
+            {
+                "time": f"2024-01-01T00:{index // 60:02d}:{index % 60:02d}+00:00",
+                "symbol": symbol,
+                "reason": contract.REJECTED_SIGNAL_REASON_STOP_EQUALS_ENTRY,
+            }
+            for index in range(count)
+        ]
+
+    entries_by_symbol = {
+        "AAA": rejected_entries("AAA", 600),
+        "BBB": rejected_entries("BBB", 600),
+    }
+    stats_by_symbol = {
+        "AAA": {
+            contract.REJECTED_SIGNALS_KEY: {
+                "count": 600,
+                "entries": entries_by_symbol["AAA"],
+            }
+        },
+        "BBB": {
+            contract.REJECTED_SIGNALS_KEY: {
+                "count": 1200,
+                "entries": entries_by_symbol["BBB"],
+            }
+        },
+    }
+
+    class _StubEngine:
+        def __init__(self, *args, symbol=None, **kwargs):
+            self.symbol = symbol
+            self.slippage_model = SimpleNamespace(describe=lambda: {})
+
+        def run(self, data, strategy_fn):
+            return SimpleNamespace(
+                stats=stats_by_symbol[self.symbol],
+                meta=SimpleNamespace(data={}),
+                trades=[],
+                drawings=[],
+            )
+
+    monkeypatch.setattr(native_adapter, "TradeEngine", _StubEngine)
+    config = make_backtest_config(
+        strategy_name="two_symbol_entry",
+        symbols=["AAA", "BBB"],
+        timeframe="1h",
+        start_date="2024-01-01",
+        end_date="2024-01-10",
+        initial_capital=100_000.0,
+        risk_per_trade_pct=0.01,
+        parameters={"fees": "zero", "slippage": "none"},
+        data_dir=str(tmp_path),
+    )
+    with caplog.at_level(logging.WARNING, logger="runner.engines.native_adapter"):
+        result = native_adapter.NativeAdapter().run(config, str(strategy_path))
+
+    rejected = result.stats[contract.REJECTED_SIGNALS_KEY]
+    assert rejected["count"] == 1800
+    assert len(rejected["entries"]) == contract.REJECTED_SIGNALS_MAX_ENTRIES == 1000
+    assert rejected["entries"][0] == entries_by_symbol["AAA"][0]
+    assert rejected["entries"][599] == entries_by_symbol["AAA"][599]
+    assert rejected["entries"][600] == entries_by_symbol["BBB"][0]
+    assert rejected["entries"][-1] == entries_by_symbol["BBB"][399]
+    warnings = [record for record in caplog.records if record.levelno == logging.WARNING]
+    assert len(warnings) == 1
+    assert "1800" in warnings[0].getMessage()
+
+    # A run without a refusal keeps the stats it had before #801.
+    with_refusals = dict(stats_by_symbol)
+    stats_by_symbol.update({"AAA": {}, "BBB": {}})
+    clean = native_adapter.NativeAdapter().run(config, str(strategy_path))
+    assert contract.REJECTED_SIGNALS_KEY not in clean.stats
+    stats_by_symbol.update(with_refusals)
+
+    # A stat the adapter cannot read fails the run instead of losing refusals.
+    for malformed in ([], {"count": -1, "entries": []}, {"count": 1}):
+        stats_by_symbol["BBB"] = {contract.REJECTED_SIGNALS_KEY: malformed}
+        with pytest.raises(RuntimeError, match="BBB's rejected_signals stat"):
+            native_adapter.NativeAdapter().run(config, str(strategy_path))

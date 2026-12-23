@@ -5,12 +5,15 @@ from types import SimpleNamespace
 import pandas as pd
 import pytest
 
+from runner.stats import venue_context
 from scripts.regenerate_mt5_parity_artifacts import COMPARISON_CASES
 from scripts.regenerate_qc_risk_parity_artifact import DEFAULT_OUTPUT as QC_RISK_PARITY_OUTPUT
 from shared.models import BacktestMeta, BacktestResult, EquityPoint, Trade, TradeExit
 from validation.importers.mt5_html import MT5HTMLImporter
 from validation.statistics.cross_platform import (
     _platform_realized_sharpe_ratio,
+    _platform_return_context,
+    _realized_exit_sharpe_ratio,
     _reference_sharpe_ratio,
     build_comparison_matrix,
 )
@@ -775,3 +778,28 @@ def test_normalize_reference_stats_prefers_net_profit_key() -> None:
         {"net_profit": 100.0, "total_pnl": 200.0}
     )
     assert normalized["net_profit"] == pytest.approx(100.0)
+
+
+def test_platform_context_is_the_one_the_artifacts_own_stats_use(tmp_path):
+    """A second copy of the lookup missed the recorded datasets and put the
+    realized Sharpe on another calendar than the mark-to-market one (#596)."""
+    data = {
+        "symbols": ["AAPL"],
+        "source": "ohlcv",
+        "datasets": {"AAPL": {"source": "yfinance", "asset_class": "equity"}},
+    }
+    path = tmp_path / "platform.json"
+    path.write_text(json.dumps({"meta": {"data": data}}), encoding="utf-8")
+
+    context = _platform_return_context(path)
+
+    assert context == venue_context(data)
+    trades = [
+        _mt5_trade(f"2024-01-{day}", pnl)
+        for day, pnl in [("08", 250.0), ("10", -90.0), ("17", 300.0), ("22", 80.0)]
+    ]
+    sharpe = _realized_exit_sharpe_ratio(trades, initial_capital=100_000.0, **context)
+    without_record = _realized_exit_sharpe_ratio(
+        trades, initial_capital=100_000.0, **{**context, "symbol_venues": None}
+    )
+    assert sharpe != without_record

@@ -310,7 +310,10 @@ def test_run_strategy_grid_passes_strategy_path_and_reports_errors(monkeypatch, 
     assert cells["4h"]["status"] == "error"
     assert "engine blew up" in cells["4h"]["error"]
     # Canonical stats keys are used (F40): no fabricated zeros for missing metrics
-    assert "sharpe_ratio" not in cells["1h"]
+    # #596: the flat no-trade window is measured by the canonical stats, the
+    # same numbers a single backtest of it publishes.
+    assert cells["1h"]["sharpe_ratio"] == cells["1h"]["stats"]["sharpe_ratio"]
+    assert cells["1h"]["stats"]["total_return"] == 0.0
     assert "net_profit_pct" not in cells["1h"]
 
 
@@ -320,7 +323,7 @@ def test_trading_run_without_trade_count_reports_presence_not_zero(monkeypatch, 
     REAL number of trades on the result, never a fabricated zero, minimum (1)
     or loss of magnitude (a 50-trade cell must not persist as 1)."""
     import runner.grid_tester as grid_tester_module
-    from shared.models import BacktestMeta, BacktestResult
+    from shared.models import BacktestMeta, BacktestResult, Trade, TradeExit
 
     class TradingEngineNoCount:
         name = "fake"
@@ -339,7 +342,26 @@ def test_trading_run_without_trade_count_reports_presence_not_zero(monkeypatch, 
                     parameters={},
                 ),
                 # 50 observed trades; stats deliberately lack total_trades.
-                trades=[object() for _ in range(50)],
+                trades=[
+                    Trade(
+                        id=str(number),
+                        symbol="AAPL",
+                        direction="LONG",
+                        entry_time="2024-01-02T00:00:00+00:00",
+                        entry_price=100.0,
+                        quantity=1.0,
+                        exits=[
+                            TradeExit(
+                                time="2024-01-03T00:00:00+00:00",
+                                price=101.0,
+                                quantity=1.0,
+                                reason="signal",
+                            )
+                        ],
+                        pnl=1.0,
+                    )
+                    for number in range(50)
+                ],
                 equity_curve=[],
                 stats={"sharpe": 1.1},
             )
@@ -371,7 +393,8 @@ def test_trading_run_without_trade_count_reports_presence_not_zero(monkeypatch, 
     assert cell["status"] == "success"
     # The 50 observed trades, not a fabricated presence-marker of 1.
     assert cell["total_trades"] == 50
-    assert cell["sharpe_ratio"] == 1.1
+    # #596: canonical stats win over what the engine reported.
+    assert cell["sharpe_ratio"] == cell["stats"]["sharpe_ratio"] != 1.1
 
 
 def test_total_trades_fallback_sources() -> None:
