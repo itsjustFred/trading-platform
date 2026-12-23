@@ -270,6 +270,32 @@ def test_subprocess_cell_reports_a_missing_sqlite_row_without_failing(monkeypatc
     assert row["status"] == "skipped_existing"
 
 
+def test_resume_reuses_a_cell_whose_strategy_has_a_display_name(tmp_path):
+    """The result names the strategy as its META does, not by its folder."""
+    symbol = "CVNAMED"
+    _write_store(symbol)
+    strategy = str(rjob.resolve_strategy_path("channel_breakout"))
+
+    def run_cell() -> tuple[dict, BacktestResult]:
+        row = backtest_grid.run_backtest_grid(
+            strategy=strategy,
+            symbols=[symbol],
+            timeframes=["1h"],
+            output_dir=tmp_path,
+            save_sqlite=False,
+            skip_existing=True,
+            **WINDOW,
+        )["runs"][0]
+        return row, BacktestResult.load(Path(row["output"]))
+
+    first, artifact = run_cell()
+    second, resumed = run_cell()
+
+    assert artifact.meta.strategies == ["Intraday Channel Breakout"]
+    assert (first["status"], second["status"]) == ("ok", "skipped_existing")
+    assert resumed.meta.created_at == artifact.meta.created_at
+
+
 def test_a_subprocess_cell_that_cannot_be_stamped_fails(monkeypatch, tmp_path):
     """``--resume`` has to refuse such an artifact, so the cell is not ok."""
 

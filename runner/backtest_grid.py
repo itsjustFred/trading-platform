@@ -582,18 +582,16 @@ def _existing_cell_matches_request(
     """Whether a persisted cell artifact's own metadata matches the request (C3).
 
     This is the *artifact schema* half of the staleness decision: engine,
-    strategy, symbol, timeframe, resolved window, capital and strategy
-    parameters must all agree. The grid identity
+    symbol, timeframe, resolved window, capital and strategy parameters must
+    all agree. The grid identity
     (:func:`runner.grid_identity.cell_identity`) is the other half and covers
-    what the schema cannot: the strategy source bytes, the risk/modelling
+    what the schema cannot: the strategy (``meta.strategies`` holds display
+    names, the identity its folder name and source bytes), the risk/modelling
     knobs and the data the run actually read. Both must pass.
     """
     meta = backtest_result.meta
     try:
         if str(meta.engine or "").strip().lower() != str(request.engine or "").strip().lower():
-            return False
-        strategies = [str(name) for name in (meta.strategies or [])]
-        if request.strategy not in strategies and Path(request.strategy).stem not in strategies:
             return False
         data = meta.data if isinstance(meta.data, dict) else {}
         symbols = [str(symbol).upper() for symbol in (data.get("symbols") or [])]
