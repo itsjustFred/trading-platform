@@ -37,12 +37,13 @@ from numpy.lib.stride_tricks import sliding_window_view
 from shared.bar_timing import clock_exit_signal_mask, modal_bar_minutes
 from shared.broker_clock import resolve_broker_clock
 from shared.strategy_markers import entry_exit_markers
+from shared.trading_start import first_entry_bar
 
 logger = logging.getLogger(__name__)
 
 STRATEGY_META = {
     "name": "intraday_volatility_breakout",
-    "version": "1.2.0",
+    "version": "1.2.1",
     "engine": "native",
     "parameters": {
         "atr_period": 5,
@@ -606,6 +607,16 @@ def generate_signals(df: pd.DataFrame, params: dict):
         short_candidates = pd.Series(False, index=idx)
     elif trade_direction == "short_only":
         long_candidates = pd.Series(False, index=idx)
+
+    # --- Trading start (#849) ------------------------------------------------
+    # A warm-up candidate must not use up the day's one trade. A candle-close
+    # entry is signalled one bar earlier (below), and the signal bar counts.
+    first_entry = first_entry_bar(df)
+    if first_entry > 0:
+        first_candidate = first_entry + int(use_candle_close)
+        in_window = pd.Series(np.arange(len(idx)) >= first_candidate, index=idx)
+        long_candidates = long_candidates & in_window
+        short_candidates = short_candidates & in_window
 
     # --- One trade per day ---------------------------------------------------
     any_candidate = long_candidates | short_candidates
