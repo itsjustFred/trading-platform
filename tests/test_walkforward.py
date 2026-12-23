@@ -727,6 +727,7 @@ class _CurveEngine:
     """Replays the points of a fixed daily curve that fall into the requested window."""
 
     name = "fake"
+    default_signal_exit_fill = "next_open"
 
     def __init__(self, points: list[tuple[pd.Timestamp, float]]) -> None:
         self._points = points
