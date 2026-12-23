@@ -1055,7 +1055,6 @@ def test_alpaca_stopped_never_leaves_a_naked_position_when_the_flatten_fails(
     adapter._trading_client = client
     # The refused flatten leaves the position open, so the adapter spends every bounded
     # re-read. The number of reads is unchanged, only the pause between them.
-    monkeypatch.setattr(alpaca_module, "_CANCEL_CONFIRM_INTERVAL_SECONDS", 0.001)
     monkeypatch.setattr(alpaca_module, "_CANCEL_VERIFY_INTERVAL_SECONDS", 0.001)
 
     ledger = _enforce(database, adapter)
