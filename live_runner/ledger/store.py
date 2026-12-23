@@ -37,6 +37,12 @@ from sqlalchemy import (
     func,
     or_,
 )
+from sqlalchemy import (
+    select as sa_select,
+)
+from sqlalchemy.engine import (
+    Row,
+)
 from sqlalchemy.exc import (
     IntegrityError,
 )
@@ -86,7 +92,6 @@ from shared.logging import get_logger
 from shared.models import (
     PRICE_DERIVED,
     PRICE_DERIVED_UNAVAILABLE,
-    LiveBalanceRecord,
     LiveExecution,
     LiveSignal,
     execution_price_is_usable,
@@ -4400,16 +4405,21 @@ def _serialize_live_signal_execution_rows(rows: Iterable[Any]) -> list[dict[str,
 
 def load_live_account_stats_inputs(
     account_id: str,
-) -> tuple[list[LiveBalanceRecord], list[dict[str, Any]]]:
+) -> tuple[Sequence[Row[tuple[float, float]]], list[dict[str, Any]]]:
+    """``(balance, equity)`` rows oldest first, plus the account's executions.
+
+    The stats walk reads only those two columns, over a history of well over
+    100k rows per account (#786).
+    """
     normalized_account_id = str(account_id or "").strip()
     if not normalized_account_id:
         return [], []
 
     init_db()
     with get_session() as session:
-        balance_rows = session.exec(
-            select(LiveBalanceModel)
-            .where(LiveBalanceModel.account_id == normalized_account_id)
+        balance_rows = session.connection().execute(
+            sa_select(col(LiveBalanceModel.balance), col(LiveBalanceModel.equity))
+            .where(col(LiveBalanceModel.account_id) == normalized_account_id)
             .order_by(col(LiveBalanceModel.timestamp).asc(), col(LiveBalanceModel.id).asc())
         ).all()
 
@@ -4444,7 +4454,7 @@ def load_live_account_stats_inputs(
             ).all()
 
     return (
-        [row.to_live_balance() for row in balance_rows],
+        balance_rows,
         _serialize_live_signal_execution_rows(execution_rows),
     )
 
