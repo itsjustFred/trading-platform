@@ -1947,10 +1947,15 @@ On Windows only Ctrl-C/Ctrl-Break (`SIGINT`) can be delivered; `SIGTERM` cannot,
 The shared indicator hot loops (`shared/indicators/`) run as `numba.njit`
 compiled kernels. Importing `shared.indicators` stays cheap — numba is
 imported lazily — but the **first call of each kernel in a process pays a
-one-time compile of roughly 0.1–0.8 s** (four kernels: the two Supertrend
-recursions and the two `custom_swings` ATR loops). For a live signal bot
-that is the first bar it evaluates; for a backtest it is inside the first
-strategy evaluation and is amortised over the run. Compiled kernels are
+one-time compile of roughly 0.1–0.8 s** (five kernels: the two Supertrend
+recursions, the Wilder and EMA smoothers and the `superosc_luxalgo` bands).
+For a live signal bot that is the first bar it evaluates; for a backtest it
+is inside the first strategy evaluation and is amortised over the run. The
+smoothers stay on the Python path below
+`shared/indicators/core.py::SMOOTHER_MIN_COMPILED_BARS` bars and the
+`superosc_luxalgo` bands below
+`shared/indicators/presets.py::SUPEROSC_MIN_COMPILED_BARS` bars, so on the
+short windows of a live bot only the Supertrend kernels compile. Compiled kernels are
 cached in the `__pycache__` directory next to `shared/indicators/` (or
 under `NUMBA_CACHE_DIR` when set), so a warm checkout does not recompile
 after the first process. Set `TP_DISABLE_NUMBA=1` to force the pure

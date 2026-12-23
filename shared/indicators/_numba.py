@@ -29,19 +29,26 @@ processes — pays the one-time compile cost; numba's cache lives in the
 ``__pycache__`` directory next to the kernel's source file (or under
 ``NUMBA_CACHE_DIR`` when that is set), so a warm checkout does not recompile.
 
+The smoother and oscillator kernels go through :func:`call_for_length`,
+which keeps frames below a per-kernel ``min_bars`` on the Python kernel:
+there the loop costs less than importing numba and loading the kernel, so
+the short windows of a live bot never pay for a compiler they do not need.
+
 A numba failure that the Python kernel reproduces is an input error, not
 a numba defect: it is re-raised without disabling the kernel. Only
 ``NumbaError`` subclasses mark a kernel failed, so one bad call can never
 silently downgrade every later call to the ~100-600x slower Python path.
 
 Parity between the two paths is pinned bit-for-bit by
-``tests/indicators/test_numba_parity.py``.
+``tests/indicators/test_numba_parity.py`` and
+``tests/indicators/test_smoother_bit_identity.py``.
 """
 
 from __future__ import annotations
 
 import logging
 import os
+import threading
 from typing import Any, Callable
 
 import numpy as np
@@ -50,6 +57,7 @@ _log = logging.getLogger(__name__)
 
 _DISABLE_ENV = "TP_DISABLE_NUMBA"
 
+_load_lock = threading.Lock()
 _checked = False
 _njit: Callable[..., Any] | None = None
 _numba_errors: tuple[type[BaseException], ...] = ()
@@ -59,21 +67,25 @@ _failed: set[str] = set()
 def _load_njit() -> Callable[..., Any] | None:
     """Import numba once and return ``numba.njit``; None when unavailable."""
     global _checked, _njit, _numba_errors
-    if _checked:
+    # Under the lock until the import finished: a second thread that saw a
+    # half-done load would take numba for missing and pin its kernel to the
+    # Python path for the rest of the process.
+    with _load_lock:
+        if _checked:
+            return _njit
+        try:
+            import numba
+            import numba.core.errors
+        except Exception:
+            _log.debug(
+                "numba is not importable; indicator kernels use the Python path",
+                exc_info=True,
+            )
+        else:
+            _numba_errors = (numba.core.errors.NumbaError,)
+            _njit = numba.njit
+        _checked = True
         return _njit
-    _checked = True
-    try:
-        import numba
-        import numba.core.errors
-    except Exception:
-        _log.debug(
-            "numba is not importable; indicator kernels use the Python path",
-            exc_info=True,
-        )
-        return None
-    _njit = numba.njit
-    _numba_errors = (numba.core.errors.NumbaError,)
-    return _njit
 
 
 class _NumbaUnavailable(Exception):
@@ -194,3 +206,19 @@ def call(
                 exc_info=True,
             )
         return result
+
+
+def call_for_length(
+    bars: int,
+    min_bars: int,
+    py_kernel: Callable,
+    nb_kernel: Callable | None,
+    *args: Any,
+) -> Any:
+    """:func:`call`, but below ``min_bars`` bars run ``py_kernel``.
+
+    Both kernels give the same bits, so the switch only affects speed.
+    """
+    if bars < min_bars:
+        return py_kernel(*args)
+    return call(py_kernel, nb_kernel, *args)
