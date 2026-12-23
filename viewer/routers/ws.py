@@ -144,8 +144,7 @@ async def _stream_live_payload(
 def _live_accounts_stream_payload() -> dict[str, Any]:
     accounts = _vh._cached_live_accounts_payload(force_refresh=True)
     enriched_accounts: list[dict[str, Any]] = []
-    # One batched query for all accounts instead of get_latest_live_balance
-    # per account (N+1) on every stream tick.
+    # One session and one index seek per account on every stream tick.
     balances_by_account = get_latest_live_balances(
         [str(item.get("id") or "").strip() for item in accounts]
     )
