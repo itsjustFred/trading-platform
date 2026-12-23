@@ -1088,9 +1088,17 @@ the next pass, so this cannot hide a live divergence. To make the halt
 permanent, leave the flag - or `PAUSED`/`STOPPED` the deployment.
 
 Only signals younger than 7 days and belonging to ACTIVE/PAUSED deployments
-count as orders the ledger still expects to be working: both live order paths
-expire fast (cTrader `IMMEDIATE_OR_CANCEL`, and Alpaca entries are market
-orders - they fill at the open or are rejected, never rest unfilled; the
+count as orders the ledger still expects to be working, with one exception:
+the newest resting pending entry (`pending_entry_order_type`) of a deployment
+and symbol stays expected until its `pending_entry_expiry_time`, or without a
+time limit when it has none, so one that vanishes at the broker after weeks
+still raises `missing_working_order`. The expiry only extends the 7 days, it
+never shortens them
+(`live_runner/broker_reconciliation.py::_pending_entry_may_rest`). Once the
+broker reports it cancelled, expired, rejected or filled, the signal metadata
+is stamped `pending_entry_ended_at` and it is never expected again. The other
+order paths expire fast (cTrader `IMMEDIATE_OR_CANCEL`, and Alpaca market
+entries fill at the open or are rejected, they never rest unfilled; the
 adapter submits them `GTC` since 2026-11-25 only so the bracket/OTO SL/TP
 legs survive the session close, and Alpaca's aged-order policy cancels any
 GTC order after 90 days regardless - protective orders inside the lead
@@ -1371,6 +1379,35 @@ only in force where the ledger is. It follows `runner/approval_gate.py` and
 reuses its hashing and atomic-write helpers. A missing, unreadable or malformed
 ledger, a missing strategy file or unreadable `STRATEGY_META`, an unknown
 processor: all mean `experimental`, and the deployment is refused on real money.
+
+### Restart the daemon after changing promoted code (#736)
+
+The ledger describes files on disk; the daemon runs what it loaded. It records
+the hash of every repository module as it imports it
+(`shared/loaded_code.py::install`), and refuses an **entry** whose promoted
+files it is running as other bytes, with:
+
+```text
+Promotion gate refused ...: this process loaded a different version of
+processor.py than the promoted file on disk; restart the daemon to trade the
+promoted code.
+```
+
+- Restart the daemon (`sudo systemctl restart trading-daemon.service`). The
+  daemon never re-imports a repository module by itself; only strategy files are
+  re-read, see below.
+- Exits are never refused.
+- A module the daemon has not imported yet is no conflict: it is read from disk
+  when first needed.
+- A strategy file is different: the internal runner re-reads it when its mtime
+  changes, so a changed and re-promoted strategy is traded without a restart
+  once the reload succeeded. A failed reload refuses entries until one succeeds.
+  A change that keeps the mtime refuses until the file is loaded again, by a
+  restart or for another deployment of the same strategy. Modules a strategy
+  imports are not part of its promotion and are not checked; restart after
+  changing them.
+- The viewer and preflight judge the files on disk only. A passing viewer
+  check does not say the running daemon has loaded that code.
 
 ### The evidence files are re-hashed on every check (#260)
 
