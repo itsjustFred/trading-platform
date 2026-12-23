@@ -5,7 +5,8 @@ Reads the two artifact manifests produced by ``backtest-platform.yml`` and
 ``backtest-mt5.yml`` (``manifest.json`` + ``run_NNN/`` directories), runs the
 shared ``scripts.compare_trade_exports`` comparison for every run and emits a
 Markdown section plus a JSON result.  The check never fails on trade
-*differences* — only on unreadable/missing artefacts, which are real breakage.
+*differences* — only on real breakage: unreadable/missing artefacts, or two
+sides that did not read the same OHLCV data.
 
 Run as::
 
@@ -117,6 +118,34 @@ def _read_manifest(root: Path, *, side: str) -> dict[str, Any]:
     return payload
 
 
+def _require_same_ohlcv_data(
+    native_manifest: dict[str, Any], mt5_manifest: dict[str, Any]
+) -> None:
+    """Refuse to compare trades of two OHLCV data states (#864).
+
+    The two jobs sync the mirror separately, so an upload in between gives
+    them different bars, and the differences would look like the port's.
+    """
+    shas = {
+        "native": native_manifest.get("ohlcv_manifest_sha"),
+        "mt5": mt5_manifest.get("ohlcv_manifest_sha"),
+    }
+    rerun = "Re-run all jobs of the workflow, not only the failed ones."
+    missing = [side for side, sha in shas.items() if not sha]
+    if missing:
+        raise ParityCompareError(
+            f"no ohlcv_manifest_sha in the {', '.join(missing)} artifact, so it is "
+            "unknown whether both sides read the same OHLCV data (the artifact "
+            f"predates the check, or its job is broken). {rerun}"
+        )
+    if shas["native"] != shas["mt5"]:
+        raise ParityCompareError(
+            "native and MT5 read different OHLCV data: manifest sha256 "
+            f"native={shas['native']} mt5={shas['mt5']}. The mirror was updated "
+            f"between the two syncs. {rerun}"
+        )
+
+
 def _resolve(root: Path, rel: Any, *, what: str) -> Path:
     path = root / str(rel)
     # Confinement: a manifest path must stay inside the artifact root.
@@ -160,6 +189,7 @@ def build_section(
     mt5 = Path(mt5_root)
     native_manifest = _read_manifest(native, side="native")
     mt5_manifest = _read_manifest(mt5, side="mt5")
+    _require_same_ohlcv_data(native_manifest, mt5_manifest)
     native_runs = {int(run["index"]): run for run in native_manifest["runs"]}
     mt5_runs = {int(run["index"]): run for run in mt5_manifest["runs"]}
     if set(native_runs) != set(mt5_runs):

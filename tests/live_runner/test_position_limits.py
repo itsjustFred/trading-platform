@@ -1487,3 +1487,78 @@ def test_the_deployment_cap_has_one_enforcement_site() -> None:
         "the engine sizes the order before the caps are checked, so a cap "
         "refusal cannot stop it"
     )
+
+
+# ── #610: an adapter that cannot report positions ────────────────────────────
+
+
+class _NoPositionsAdapter(_Adapter):
+    """Keeps the base ``get_positions``: the broker cannot report positions."""
+
+    get_positions = BaseLiveAdapter.get_positions
+
+
+@pytest.mark.parametrize(
+    "settings",
+    [
+        {"max_positions": 5},
+        {"max_deployment_positions": 1},
+        {"max_positions": 5, "max_deployment_positions": 1},
+    ],
+)
+def test_entry_refused_when_a_configured_cap_cannot_be_measured(
+    settings: dict[str, int], caplog: pytest.LogCaptureFixture
+) -> None:
+    deployment = _deployment(**settings)
+    adapter = _NoPositionsAdapter()
+
+    with caplog.at_level(logging.ERROR):
+        with pytest.raises(daemon.UnmeasurablePositionsError) as excinfo:
+            asyncio.run(
+                daemon.submit_order_with_risk(adapter, deployment, _signal(deployment))
+            )
+
+    for key in settings:
+        assert key in str(excinfo.value)
+    assert adapter.submitted == []
+    assert "entry_refused_positions_unmeasurable" in [
+        getattr(record, "data", {}).get("alert") for record in caplog.records
+    ]
+
+
+@pytest.mark.parametrize("settings", [{}, {"max_deployment_positions": None}])
+def test_entry_without_a_configured_cap_still_needs_no_position_read(
+    settings: dict[str, Any],
+) -> None:
+    """The built-in ``max_positions`` default is not a configured cap."""
+    deployment = _deployment(**settings)
+
+    prepared, qty = _prepare(_NoPositionsAdapter(), deployment)
+
+    assert qty > 0
+    assert "current_positions" not in prepared.metadata
+
+
+def test_a_failing_position_read_refuses_the_entry_without_a_configured_cap() -> None:
+    """A read that fails is not "cannot report": it never reads as flat."""
+
+    class _BrokenRead(_Adapter):
+        async def get_positions(self) -> list[dict[str, Any]]:
+            raise NotImplementedError("super()-delegating override")
+
+    with pytest.raises(NotImplementedError):
+        _prepare(_BrokenRead(), _deployment())
+
+
+def test_exit_never_meets_the_unmeasurable_positions_refusal() -> None:
+    """Exits branch off before the entry gate. This adapter still cannot exit,
+    for the older reason that exit sizing reads the position itself."""
+    deployment = _deployment(max_positions=5)
+    exit_signal = _signal(deployment).model_copy(
+        update={"action": "sell", "metadata": {"signal_intent": "exit", "exit_fraction": 1.0}}
+    )
+
+    with pytest.raises(ValueError, match="requires a broker adapter with get_positions"):
+        asyncio.run(
+            daemon.prepare_order_with_risk(_NoPositionsAdapter(), deployment, exit_signal)
+        )

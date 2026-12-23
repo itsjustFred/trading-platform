@@ -3369,11 +3369,15 @@ class AlpacaLiveAdapter(BaseLiveAdapter):
         Runs before the signal row is persisted (B-8), so a refusal here never
         leaves a persisted signal without a broker order. The persisted
         metadata carries exactly the qty and SL/TP that are submitted.
-        Exit-only orders are simple orders and pass through unchanged.
+        Exit-only orders are simple orders: only their qty is stamped, because
+        ``_require_exit_position`` may have capped or floored it and a row
+        asking for more than was sent reads as unfilled forever (#578).
         """
         metadata = dict(signal.metadata or {})
         if str(metadata.get("risk_sizing_mode") or "") == EXIT_ONLY_RISK_SIZING_MODE:
-            return signal, qty
+            metadata["qty"] = qty
+            metadata["explicit_qty"] = qty
+            return signal.model_copy(update={"metadata": metadata}), qty
         kind = classify_alpaca_symbol(signal.symbol)
         if kind == "crypto":
             raise ValueError(
@@ -5637,11 +5641,6 @@ class AlpacaLiveAdapter(BaseLiveAdapter):
                         "protection",
                     )
                 }
-                # The persisted qty is the one submitted (the plan may have
-                # floored it to whole shares), same invariant bracket entries
-                # keep through _normalize_bracket_entry.
-                metadata["qty"] = float(qty)
-                metadata["explicit_qty"] = float(qty)
                 signal = signal.model_copy(update={"metadata": metadata})
 
             order_side, time_in_force, market_request_cls = (

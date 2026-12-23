@@ -81,7 +81,22 @@ def _mt5_csv(*rows: str, **overrides: object) -> str:
     return MT5_HEADER + "\n" + "\n".join(body) + "\n"
 
 
-def _write_native(root: Path, rows_by_run: dict[int, list[dict[str, object]]]) -> None:
+SHA = "a" * 64
+
+
+def _write_manifest(root: Path, runs: list[dict[str, object]], sha: str | None) -> None:
+    payload: dict[str, object] = {"strategy": "demo", "runs": runs}
+    if sha is not None:
+        payload["ohlcv_manifest_sha"] = sha
+    (root / "manifest.json").write_text(json.dumps(payload), encoding="utf-8")
+
+
+def _write_native(
+    root: Path,
+    rows_by_run: dict[int, list[dict[str, object]]],
+    *,
+    sha: str | None = SHA,
+) -> None:
     runs = []
     for index, rows in rows_by_run.items():
         run_dir = root / f"run_{index:03d}"
@@ -100,12 +115,12 @@ def _write_native(root: Path, rows_by_run: dict[int, list[dict[str, object]]]) -
                 "stats": f"run_{index:03d}/stats.json",
             }
         )
-    (root / "manifest.json").write_text(
-        json.dumps({"strategy": "demo", "runs": runs}), encoding="utf-8"
-    )
+    _write_manifest(root, runs, sha)
 
 
-def _write_mt5(root: Path, csv_by_run: dict[int, str]) -> None:
+def _write_mt5(
+    root: Path, csv_by_run: dict[int, str], *, sha: str | None = SHA
+) -> None:
     runs = []
     for index, csv in csv_by_run.items():
         run_dir = root / f"run_{index:03d}"
@@ -122,9 +137,7 @@ def _write_mt5(root: Path, csv_by_run: dict[int, str]) -> None:
                 "report": f"run_{index:03d}/report.html",
             }
         )
-    (root / "manifest.json").write_text(
-        json.dumps({"strategy": "demo", "runs": runs}), encoding="utf-8"
-    )
+    _write_manifest(root, runs, sha)
 
 
 def _artifacts(tmp_path: Path) -> Path:
@@ -240,6 +253,7 @@ def test_empty_mt5_export_is_breakage_not_a_crash(tmp_path: Path) -> None:
         json.dumps(
             {
                 "strategy": "demo",
+                "ohlcv_manifest_sha": SHA,
                 "runs": [
                     {
                         "index": 0,
@@ -268,3 +282,37 @@ def test_match_tolerance_rejects_unknown_timeframe() -> None:
         parity_compare.ParityCompareError, match="unknown run timeframe"
     ):
         parity_compare._match_tolerance("BOGUS")
+
+
+def test_different_ohlcv_data_is_breakage(tmp_path: Path) -> None:
+    """The two jobs sync separately; trades of two data states must not be
+    presented as a comparison of the port (#864)."""
+    root = tmp_path / "artifacts"
+    rows, csv = [_native_row()] * 3, _mt5_csv(*[_mt5_row()] * 3)
+    _write_native(root / "parity-platform-demo", {0: rows}, sha="a" * 64)
+    _write_mt5(root / "parity-mt5-demo", {0: csv}, sha="b" * 64)
+    out = tmp_path / "comment.md"
+    rc = parity_compare.main(
+        ["--artifacts-root", str(root), "--strategies", "demo", "--comment-out", str(out)]
+    )
+    assert rc == 2
+    comment = out.read_text(encoding="utf-8")
+    assert "different OHLCV data" in comment
+    assert "a" * 64 in comment
+    assert "b" * 64 in comment
+    assert "#### Run 0" not in comment
+
+
+@pytest.mark.parametrize(
+    ("native_sha", "mt5_sha", "named"),
+    [(None, SHA, "native"), (SHA, None, "mt5"), (None, None, "native, mt5"), (SHA, "", "mt5")],
+)
+def test_artifact_without_ohlcv_hash_is_breakage(
+    tmp_path: Path, native_sha: str | None, mt5_sha: str | None, named: str
+) -> None:
+    root = tmp_path / "artifacts"
+    _write_native(root / "parity-platform-demo", {0: [_native_row()]}, sha=native_sha)
+    _write_mt5(root / "parity-mt5-demo", {0: _mt5_csv()}, sha=mt5_sha)
+    _, payload = parity_compare.build_comment(artifacts_root=root, strategies=["demo"])
+    (item,) = payload["breakage"]
+    assert f"no ohlcv_manifest_sha in the {named} artifact" in item["error"]

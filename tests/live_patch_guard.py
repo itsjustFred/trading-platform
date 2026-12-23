@@ -53,8 +53,9 @@ guard's scope. Dunder targets (``__path__``,
 ``__file__``, ...) are skipped: the import machinery and runtime read them in
 ways no static scan can see, so they can never be proven dead.
 
-The repo-wide read set is computed once per process: CI never edits sources
-mid-session, and re-scanning ~700 files per test would cost minutes per run.
+The repo-wide read set is computed at most once per process, and only for a
+patched name its own module does not read: CI never edits sources mid-session,
+and re-scanning the repo per test would cost minutes per run.
 The accepted assumption is that a source file rewritten mid-session keeps the
 old read set until the process restarts - ``TP_LIVE_PATCH_GUARD_RESCAN=1``
 forces a re-scan for interactive use.
@@ -710,19 +711,15 @@ def patch_target_is_live(
     name: str,
     reads: tuple[frozenset[str], frozenset[str], frozenset[str]] | None = None,
 ) -> bool:
-    """True unless the patch on ``module.name`` is provably never read."""
+    """True unless the patch on ``module.name`` is provably never read.
+
+    Any one reader is enough, so the order of the checks cannot change the
+    answer. The module's own source is asked first because it is one parse,
+    while ``_repo_reads`` parses the whole repo: a process whose patches are all
+    read by their own module (the autouse fixtures' are) never pays for the scan.
+    """
     module_name = getattr(module, "__name__", "") or ""
     if not _is_guarded_module(module_name):
-        return True
-    attribute_reads, nested_from_reads, opaque = reads or _repo_reads()
-    if _OPAQUE_ALL in opaque:
-        return True
-    key = f"{module_name}.{name}"
-    if key in attribute_reads or key in nested_from_reads:
-        return True
-    if module_name in opaque or any(
-        module_name.startswith(op + ".") for op in opaque
-    ):
         return True
     path = _module_file(module)
     if path is None:
@@ -735,9 +732,15 @@ def patch_target_is_live(
     if own is None:
         return True
     loaded, dynamic, fully_dynamic = own
-    if fully_dynamic:
+    if fully_dynamic or name in loaded or name in dynamic:
         return True
-    return name in loaded or name in dynamic
+    attribute_reads, nested_from_reads, opaque = reads or _repo_reads()
+    if _OPAQUE_ALL in opaque:
+        return True
+    key = f"{module_name}.{name}"
+    if key in attribute_reads or key in nested_from_reads:
+        return True
+    return module_name in opaque or any(module_name.startswith(op + ".") for op in opaque)
 
 
 def _recorded_patch(target: Any, name: Any, value: Any) -> tuple[str, str] | None:
@@ -915,9 +918,6 @@ class LiveRunnerPatchGuard:
         dead: list[str] = []
         uninspectable: list[str] = []
         seen: set[tuple[str, str]] = set()
-        # The repo scan runs once per process and only when something was
-        # recorded.
-        reads = _repo_reads() if records else None
         for module_path, name in records:
             if name.startswith("__") and name.endswith("__"):
                 # Dunders (``__path__``, ``__file__``, ...) are read by the
@@ -938,7 +938,7 @@ class LiveRunnerPatchGuard:
                 except Exception as exc:
                     uninspectable.append(f"{module_path} ({exc})")
                     continue
-            if not patch_target_is_live(module, name, reads):
+            if not patch_target_is_live(module, name):
                 dead.append(f"{module_path}.{name}")
         problems: list[str] = []
         if dead:
