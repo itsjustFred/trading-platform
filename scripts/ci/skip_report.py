@@ -452,6 +452,28 @@ def parse_junit(path: Path) -> list[SkippedTest]:
     return skipped
 
 
+def fakes_modules_not_run(paths: list[Path]) -> list[str]:
+    """The ``FAKES_TEST_MODULES`` without a testcase that ran in any report.
+
+    The skip gate sees only tests pytest collected. When a run is split over
+    several jobs, this shows that the split left no contract module out.
+    """
+    ran: set[str] = set()
+    for path in paths:
+        if not path.is_file():
+            continue
+        for case in ET.parse(path).getroot().iter():
+            if _local_name(case.tag) != "testcase":
+                continue
+            if any(_local_name(child.tag) == "skipped" for child in case):
+                continue
+            parts = _module_from_case((case.get("classname") or "").strip(), "").split(".")
+            # Under a ``fakes`` package, or package-less with the module first; the
+            # same name in another package proves nothing.
+            ran.update(parts if "fakes" in parts else parts[:1])
+    return sorted(FAKES_TEST_MODULES - ran)
+
+
 def collect_skips(paths: list[Path]) -> tuple[list[SkippedTest], list[str]]:
     """Parse every existing XML file; report the ones that are absent."""
     skipped: list[SkippedTest] = []
@@ -632,6 +654,12 @@ def main(argv: list[str] | None = None) -> int:
         "invocation only — e.g. a dataset-gated module that must never "
         "skip in the job that syncs its data",
     )
+    parser.add_argument(
+        "--require-broker-contracts",
+        action="store_true",
+        help="also fail when a tests/fakes contract module ran in none of the "
+        "reports; for a suite that is split over several jobs",
+    )
     args = parser.parse_args(argv)
     extra_patterns: ExtraPatterns = tuple(
         re.compile(pattern) for pattern in args.also_money_path
@@ -654,6 +682,14 @@ def main(argv: list[str] | None = None) -> int:
 
     if missing:
         return 2
+    if args.require_broker_contracts:
+        not_run = fakes_modules_not_run(args.junit_xml)
+        if not_run:
+            print(
+                f"error: tests/fakes modules that ran in no report: {', '.join(not_run)}",
+                file=sys.stderr,
+            )
+            return 1
     bad = violations(skipped, extra_patterns)
     if bad:
         print(
