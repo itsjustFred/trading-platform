@@ -81,7 +81,7 @@ from live_runner.control_state import (
     list_live_control_audit,
     record_live_control_audit,
 )
-from live_runner.exit_signals import ExitBelowStepError
+from live_runner.exit_signals import floor_exit_qty_to_step
 from live_runner.ledger import writer as ledger_writer
 from live_runner.ledger.store import (
     BROKER_CLOSE_REASON_ALPACA_LEG,
@@ -3376,11 +3376,15 @@ class AlpacaLiveAdapter(BaseLiveAdapter):
         Runs before the signal row is persisted (B-8), so a refusal here never
         leaves a persisted signal without a broker order. The persisted
         metadata carries exactly the qty and SL/TP that are submitted.
-        Exit-only orders are simple orders and pass through unchanged.
+        Exit-only orders are simple orders: only their qty is stamped, because
+        ``_require_exit_position`` may have capped or floored it and a row
+        asking for more than was sent reads as unfilled forever (#578).
         """
         metadata = dict(signal.metadata or {})
         if str(metadata.get("risk_sizing_mode") or "") == EXIT_ONLY_RISK_SIZING_MODE:
-            return signal, qty
+            metadata["qty"] = qty
+            metadata["explicit_qty"] = qty
+            return signal.model_copy(update={"metadata": metadata}), qty
         kind = classify_alpaca_symbol(signal.symbol)
         if kind == "crypto":
             raise ValueError(
@@ -3672,25 +3676,9 @@ class AlpacaLiveAdapter(BaseLiveAdapter):
                 },
             )
             qty = position_qty
-        return self._floor_exit_qty(symbol, qty)
-
-    def _floor_exit_qty(self, symbol: str, qty: float) -> float:
-        """An exit qty rounded DOWN to Alpaca's quantity step (#121 review).
-
-        A partial of a fractional position (1/3 of 0.5 = 0.1666...) has more
-        decimals than Alpaca accepts; rounding it to nearest could close more
-        than asked. Raises :class:`ExitBelowStepError` below one step.
-        """
-        step = self.exit_qty_step(symbol)
-        floored = floor_qty_to_step(qty, step)
-        if floored <= 0.0:
-            raise ExitBelowStepError(
-                f"Alpaca exit for {symbol} ignored: the requested qty {qty:g} is below "
-                f"the quantity step {step:g}.",
-                requested_qty=qty,
-                qty_step=step,
-            )
-        return floored
+        # A partial of a fractional position (1/3 of 0.5 = 0.1666...) has more
+        # decimals than Alpaca accepts.
+        return floor_exit_qty_to_step(symbol, qty=qty, step=self.exit_qty_step(symbol))
 
     # ── Exit on a protected position (#145) ─────────────────────────────────
     #
@@ -5660,11 +5648,6 @@ class AlpacaLiveAdapter(BaseLiveAdapter):
                         "protection",
                     )
                 }
-                # The persisted qty is the one submitted (the plan may have
-                # floored it to whole shares), same invariant bracket entries
-                # keep through _normalize_bracket_entry.
-                metadata["qty"] = float(qty)
-                metadata["explicit_qty"] = float(qty)
                 signal = signal.model_copy(update={"metadata": metadata})
 
             order_side, time_in_force, market_request_cls = (

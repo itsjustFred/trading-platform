@@ -100,8 +100,8 @@ live daemon installs the sink today; other entry points are unaffected.
 ### Failed services, missed heartbeats and fail-closed refusals (#304)
 
 The log-record sink above cannot see a daemon that is dead, hung or crash-looping, and it only pages
-on `ERROR` and on explicit markers. Three more mechanisms close that gap. They are handled locally
-with systemd - no external dead-man-switch service - and all three page through the same webhook
+on `ERROR` and on explicit markers. The mechanisms below close that gap. The first two are handled locally
+with systemd - no external dead-man-switch service - and all of them page through the same webhook
 (`OPS_ALERT_WEBHOOK_URL`, read from the `.env` / `.accounts.env` the units already load).
 
 **1. A unit that ends up `failed` pages (`OnFailure=`).** `scripts/setup_services.sh` generates every
@@ -190,6 +190,23 @@ generic "signal refused before submission" catch-all in
 logged at its origin - a cap refusal at `ERROR` - so a marker there would page twice for one event);
 the pre-submit-caps refusals (already `ERROR` with `alert=pre_submit_cap_refusal`); and refusals
 that already log once at `ERROR` per episode (the STOPPED shared-account refusals).
+
+**4. A fill far from its expected price pages.** After a fill is stored,
+`live_runner/fill_deviation.py::report_fill_deviation` compares it with the expected price:
+the signal bar's close for a market order, the submitted level for a resting entry. At
+`OPS_ALERT_FILL_DEVIATION_BPS` basis points or more in either direction (default `100`, i.e. 1 %;
+`0` turns it off; an unusable value logs a warning and falls back to the default) it logs a `WARNING` with
+`alert=fill_price_deviation`. A large gap in our favour pages too, because it can mean a wrong symbol
+or price scale. The check cannot change or lose the booking. Not covered: closes the broker makes
+itself (a stop or target hit has no price of ours on its ledger row), fills without a usable price,
+and a later growth of an already stored fill.
+
+**5. A reconciliation pass that crashes as a whole pages.** While every pass crashes, drift between
+ledger and broker is not looked for at all. `live_runner/broker_reconciliation.py::run_broker_reconciliation_loop`
+marks that `WARNING` with `alert=broker_reconciliation_iteration_failed`, at most once per
+`live_runner/broker_reconciliation.py::ITERATION_FAILED_PAGE_GAP_SECONDS` while the daemon runs (a
+restart starts the count again). Drift the passes do find
+already pages (see the broker reconciliation section).
 
 **Operator steps.** Set `OPS_ALERT_WEBHOOK_URL`, then install and arm the units - this script
 writes `/etc/systemd/system` and is never run by tests or CI:
@@ -289,10 +306,10 @@ opt-in is refused the same way. There is no path where the mode is silently igno
 
 **How `percent` is executed (Alpaca)**
 
-- Arithmetic: `RiskEngine.apply_trailing_stop`, the same call the replay backtest makes, applied
-  once per closed bar to the bar close. A stop only ever moves in the favourable direction. The
-  broker stop is the computed stop rounded to Alpaca's price tick away from the market (down for
-  a long, up for a short), so it is at most one tick looser than the replay stop.
+- Arithmetic: `RiskEngine.apply_trailing_stop`, applied once per closed bar to the bar close. A
+  stop only ever moves in the favourable direction. The broker stop is the computed stop rounded
+  to Alpaca's price tick away from the market (down for a long, up for a short), so it is at most one tick
+  looser than the computed stop.
 - Trigger: each closed bar of the deployment's signal timeframe (`signal_config.timeframe`, else
   the deployment timeframe). The loop wakes every 15 s but only compares timestamps; it reads
   positions, orders and bars (`AlpacaLiveAdapter.get_market_data`) when a bar boundary has passed
@@ -304,7 +321,7 @@ opt-in is refused the same way. There is no path where the mode is silently igno
   `trailing_timeframes`). Their bars are stamped on UTC-aligned boundaries, which is what the
   manager's wake-up slots and the "closed at open + length" rule assume. `1d` is NOT trailable
   yet: Alpaca stamps equity daily bars at New-York midnight (05:00Z/04:00Z), so the trail would run
-  a session late versus replay. `4h`/`1w` are not served by the adapter at all. Per #150 such an
+  a session late. `4h`/`1w` are not served by the adapter at all. Per #150 such an
   entry is refused, not traded untrailed: a `percent` entry on an untrailable timeframe is rejected
   at signal time (processor gate and order-preparation gate), and a deployment that sets
   `trailing_mode: percent` in `signal_processor_config` is rejected at API create and YAML parse, and
@@ -350,8 +367,7 @@ opt-in is refused the same way. There is no path where the mode is silently igno
   counting again). The broker-side stop stays at its last level while given up.
   A trailed stop the market has already fallen through since the bar closed is not amended at
   all (see "Wrong side of the market" above): no replace is sent, the bars stay unprocessed and
-  the old stop keeps protecting the position, while the replay backtest would have exited on
-  that bar instead.
+  the old stop keeps protecting the position.
 - Restart: nothing needs to be restored. The current stop is read from the broker on every pass
   and the trailing config from the persisted entry signal (`live_signals.metadata`,
   `trailing_sl_config`). After a restart the trail continues from the broker's stop, catches up on
@@ -604,6 +620,38 @@ the daemon warns once per row at startup and never dispatches them.
 `yes`, `on`). Deployments that predate the runner stay inert until an
 operator sets the flag per deployment — there is no way to distinguish a
 pre-existing ACTIVE row from a new one, so the flag gates all of them.
+
+**Pausing and resuming.** A paused internal deployment can be set back to
+`ACTIVE` through `PUT /api/live/deployments/{id}/status` unless the daemon could
+never trade it (#785): the endpoint asks
+`live_runner/internal_strategy_runner.py::internal_runner_untradeable_reason`
+about the ACTIVE row the write would create (the opt-in and strategy
+resolution are checked) and refuses with `409` carrying that reason when it
+names a blocker. This covers only permanent blockers: the runner can still
+refuse entries of a resumed deployment, for example for a timeframe the broker
+does not serve, and logs why. The row then passes the same gates as the
+create-and-arm flow: the one deployment validator
+(`live_runner/deployment_validation.py::validate_deployment`), the fresh
+broker demo re-verification
+(`viewer/live_control.py::reverify_account_against_broker`) and the
+promotion/real-money gate
+(`viewer/live_control.py::promotion_gate_refusal`), on top of the confirmation
+and unresolved broker-order-id conflict checks (#126).
+
+Only a `PAUSED` deployment resumes; a `STOPPED` one is refused with `409`,
+because the daemon may still be cancelling its orders and flattening. The checks
+wait for the broker, so the row is compared once more in the transaction that
+writes `ACTIVE`
+(`live_runner/deployments_store.py::update_live_deployment_status`, `expected`):
+a stop, pause, re-point or entry halt that landed in the meantime stays in force
+and the resume gets a `409`. So does an edit of its account, or a broker order id
+conflict recorded meanwhile.
+
+Deleting an `ACTIVE` deployment pauses it first and puts `ACTIVE` back if the
+delete is refused because signals or executions still reference it. The same
+comparison guards that rollback: if a stop, pause or halt landed during the
+delete, the deployment stays as it is now, and the `409` says so
+(`status_restored: null`, `current_status`).
 
 **Risk policy (maintainer decision 2026-11-22).**
 
@@ -1063,9 +1111,28 @@ the next pass, so this cannot hide a live divergence. To make the halt
 permanent, leave the flag - or `PAUSED`/`STOPPED` the deployment.
 
 Only signals younger than 7 days and belonging to ACTIVE/PAUSED deployments
-count as orders the ledger still expects to be working: both live order paths
-expire fast (cTrader `IMMEDIATE_OR_CANCEL`, and Alpaca entries are market
-orders - they fill at the open or are rejected, never rest unfilled; the
+count as orders the ledger still expects to be working, with one exception:
+the newest resting pending entry (`pending_entry_order_type`) of a deployment
+and symbol stays expected until its `pending_entry_expiry_time`, or without a
+time limit when it has none, so one that vanishes at the broker after weeks
+still raises `missing_working_order`. The expiry only extends the 7 days, it
+never shortens them
+(`live_runner/broker_reconciliation.py::_pending_entry_may_rest`). Once the
+broker reports it cancelled, expired, rejected or filled, the signal metadata
+is stamped `pending_entry_ended_at` and it is never expected again. Moving a
+deployment to another account is refused while it has such an entry, because
+the new broker never had the order and the missing order would halt entries
+there. Cancel the order at the old broker, close the position if it already
+filled, then wait for the next pass, or move with
+`acknowledge_unreconciled_submissions=true`. A STOPPED deployment is not
+reconciled, so waiting does not help there and only the acknowledgement does. The acknowledgement cancels
+nothing: it only records the entry as ended, so an order left at the old broker
+could still fill there without the platform noticing. The control audit lists
+the order ids. A deployment that was moved before this rule
+existed and is halted for that reason: check the old broker, then stop it and
+create a new one. The other
+order paths expire fast (cTrader `IMMEDIATE_OR_CANCEL`, and Alpaca market
+entries fill at the open or are rejected, they never rest unfilled; the
 adapter submits them `GTC` since 2026-11-25 only so the bracket/OTO SL/TP
 legs survive the session close, and Alpaca's aged-order policy cancels any
 GTC order after 90 days regardless - protective orders inside the lead
@@ -1126,6 +1193,37 @@ dust amount on a partial fill, the configured tolerance, and `budget_cause`
 pass still in flight - tripped first is a per-pass accident): every one of them
 stays in the finding detail the report serves, but none of them may move the
 digest, or an unchanged set reads as changed and pages at every interval.
+
+**A seconds-old position is re-checked before it pages** (#662). A pass can
+see a new broker position before its fill is booked. A
+`position_without_ledger_lot` whose broker open time (the finding's `open_ms`)
+is younger than
+`live_runner/broker_reconciliation.py::FRESH_POSITION_GRACE_SECONDS` (60 s) is
+logged at INFO without an alert marker, and one follow-up check of that account
+runs when the grace ends. If the position is still unclaimed, or the follow-up
+cannot verify the book, it pages at ERROR as usual - about a minute after the
+position opened (up to about two when another per-position page has just gone
+out, because of the page bound below). The grace counts from the broker's open
+time, so later passes and daemon restarts do not restart it. A missing or
+unusable open time, one further in the future than
+`live_runner/broker_reconciliation.py::FRESH_POSITION_CLOCK_SKEW_SECONDS`, or a
+row without a position id is not held. Neither is any other finding of the same
+pass: they page right away, subject only to the page bound below. The served
+report lists the held finding from the first pass until the next regular pass
+replaces it.
+
+Two limits. A follow-up page opens the account's page window like any other, so a
+different finding first seen inside that window owes its page to the next regular
+pass; with the default interval of 300 s that needs several follow-ups in a row.
+And if no active or paused deployment is left on the account when the follow-up is
+due, the held position is dropped without a page, because the account is no longer
+reconciled.
+
+Only this page waits. The follow-up runs the per-position check alone and never
+moves `consecutive_mismatches`, the entry halt or its release. The net-per-symbol
+floor can lose the same race: it then counts a `position_qty_mismatch` toward the
+streak and logs the below-threshold warning with
+`alert=broker_reconciliation_mismatch` at once.
 
 Pages are bounded per ACCOUNT, independent of the digest: at most one page
 per account per
@@ -1305,22 +1403,33 @@ bot's logic.
 ### What a promotion is bound to
 
 A promotion is bound to the SHA256 of one file **and** the SHA256 of a
-canonical parameter set (JSON, sorted keys, `10` and `10.0` equal). Change one
-byte or one parameter and the code is `experimental` again.
+canonical parameter set (JSON, sorted keys, `10` and `10.0` equal), and to the
+SHA256 of every repository module the file imports. Change one byte of the file or
+of an imported module, or one parameter, and the code is `experimental` again.
 
-| Deployment | Hashed file | Bound parameters |
+| Deployment | Hashed file | Bound with it |
 |---|---|---|
-| Internal strategy (no `signal_processor`) | `strategies/<strategy_name>/<strategy_name>.py` | `STRATEGY_META["parameters"]` defaults |
+| Internal strategy (no `signal_processor`) | `strategies/<strategy_name>/<strategy_name>.py` | `STRATEGY_META["parameters"]` defaults, SHA256 of every repository module the strategy imports |
 | Signal bot (`signal_config.signal_processor` set) | `signal_bots/<bot>/processor.py` | processor id, `signal_config.signal_processor_config`, SHA256 of the bot's `config.yaml`, SHA256 of every repository module the processor imports |
 
-A signal bot's import closure is the set of repository modules Python executes to
-load its processor: the modules it imports, the packages those modules live in
-(their `__init__.py` runs on import, and `signal_bots/__init__.py` imports every
-bot), transitively. Standard-library and third-party modules are not bound. A
-change to any bound module makes that bot `experimental` again, including a
-change to another bot's processor or to a shared model. Imports that are not
-static (`importlib`, `__import__`) are not visible to the gate and are a
-reviewer responsibility.
+The import closure of a strategy or a processor is the set of repository modules
+reached from its `import` statements, transitively, those inside functions
+included, plus the packages they live in (their `__init__.py` runs on import, and
+`signal_bots/__init__.py` imports every bot). `from package import *` binds every
+direct submodule of a package whose `__init__.py` mentions `__all__`. Standard-library and third-party
+modules are not bound, nor are files the code reads or loads by path (config,
+data, templates). Imports that are not static (`importlib`, `__import__`) are not
+visible to the gate and are a reviewer responsibility. A module that resolves
+outside the repository (e.g. a symlink) is refused.
+
+A strategy imports a helper in its own folder by the full name
+(`from strategies.<name> import helper`). A bare `import helper` would only work
+with the folder on `sys.path` and could not be bound, so it is refused.
+
+`POST /api/live/deployments` refuses a `settings` key that no live reader knows
+(`live_runner/deployment_settings.py::KNOWN_DEPLOYMENT_SETTINGS_KEYS`) and names
+a similar known key when there is one, so a mistyped risk limit cannot be stored
+as if it applied (#755). Rows already stored are not re-checked.
 
 No live code path applies per-deployment strategy parameters, so a strategy is
 promoted with its `STRATEGY_META` defaults: write optimised parameters into the
@@ -1335,10 +1444,40 @@ The gate sits in the daemon, the preflight and the viewer. The operator tools
 `live_runner/test_signal_trigger.py --live` and `scripts/live_smoke.py` do not
 go through it: they are explicit, human-driven commands and bypass the gate.
 
-A signal bot's binding covers every repository module its processor imports, which includes
-the adapters, `risk/` and `shared/`. Any change to those files invalidates every signal-bot
-promotion, so re-promote after such a change before trading real money. A module that resolves
-outside the repository (e.g. a symlink) is refused.
+**Changes to shared code demote promotions.** Each promotion covers
+exactly the modules its own file imports, directly or through others. For a signal
+bot that is mostly `shared/` and, depending on the processor, `risk/` or the
+adapters. Strategies mostly share `shared/strategy_markers.py`,
+`shared/indicators/`, `shared/bar_timing.py` and the `__init__.py` of `shared/`
+and `strategies/`; a change to one of these invalidates every strategy promotion
+that imports it. Record those promotions again before trading real money. The
+refusal names the modules:
+
+```text
+Promotion gate refused ...: alpha.py is experimental, not promoted to production:
+modules the strategy imports differ from the promoted ones:
+shared/indicators/core.py (changed); record the promotion again.
+```
+
+A signal bot's refusal for a changed module reads "the parameter set differs",
+because its import map is part of its bound parameters. A strategy's is stored
+beside them, in the record's `imported_modules_sha256`: parameter names are the
+strategy's own, and the optimization result must match the parameters alone.
+
+#### Once after upgrading to bound strategy imports (#790)
+
+A strategy promotion recorded before #790 has no `imported_modules_sha256` and is
+refused on real money ("the record does not bind the modules the strategy
+imports"). Signal-bot promotions are unchanged.
+
+1. Before upgrading, list the ledgers (`find strategies -name "*.promoted.json"`)
+   and check that the evidence files each one names still exist.
+2. Update the checkout, then record every strategy promotion again with the same
+   command and evidence, in the checkout and at the commit the daemon will run.
+3. Commit the ledgers and restart the daemon.
+
+A daemon that was not restarted yet ignores the new field, so recording before
+the restart does not interrupt it.
 
 The ledger is `<file>.promoted.json` next to the hashed file (for example
 `strategies/foo/foo.py.promoted.json`) and must be committed: the promotion is
@@ -1346,6 +1485,38 @@ only in force where the ledger is. It follows `runner/approval_gate.py` and
 reuses its hashing and atomic-write helpers. A missing, unreadable or malformed
 ledger, a missing strategy file or unreadable `STRATEGY_META`, an unknown
 processor: all mean `experimental`, and the deployment is refused on real money.
+
+### Restart the daemon after changing promoted code (#736)
+
+The ledger describes files on disk; the daemon runs what it loaded. It records
+the hash of every repository module as it imports it
+(`shared/loaded_code.py::install`), and refuses an **entry** whose promoted
+files it is running as other bytes, with:
+
+```text
+Promotion gate refused ...: this process loaded a different version of
+processor.py than the promoted file on disk; restart the daemon to trade the
+promoted code.
+```
+
+- Restart the daemon (`sudo systemctl restart trading-daemon.service`). The
+  daemon never re-imports a repository module by itself; only strategy files are
+  re-read, see below.
+- Exits are never refused.
+- A module the daemon has not imported yet is no conflict: it is read from disk
+  when first needed.
+- A strategy file is different: the internal runner re-reads it when its mtime
+  changes, so a changed and re-promoted strategy is traded without a restart
+  once the reload succeeded. A failed reload refuses entries until one succeeds.
+  A change that keeps the mtime refuses until the file is loaded again, by a
+  restart or for another deployment of the same strategy.
+- Modules a strategy imports are never re-read. After changing one, record the
+  promotion again **and** restart the daemon. This includes a strategy file that
+  another strategy or a bot imports: the re-read file does not replace the
+  imported module, so entries of every deployment that binds the file are refused
+  until the restart.
+- The viewer and preflight judge the files on disk only. A passing viewer
+  check does not say the running daemon has loaded that code.
 
 ### The evidence files are re-hashed on every check (#260)
 
@@ -1549,6 +1720,15 @@ What counts as "this deployment's" depends on the book:
   which the pre-submit caps and the leverage read also use); the account's
   own order-placement section has its own, longer, 120 s wait bound
   (`live_runner/account_order_lock.py::ACCOUNT_ORDER_LOCK_TIMEOUT_SECONDS`).
+
+An adapter that cannot report positions (no `get_positions` override) gives
+neither cap a count to check. If the deployment's `settings` set
+`max_positions` or `max_deployment_positions`, every entry is refused with
+`UnmeasurablePositionsError` and an ERROR alert
+(`alert=entry_refused_positions_unmeasurable`) (#610). The built-in
+`max_positions` default does not count as configured, so a deployment that
+sets neither key is not refused. This refusal does not apply to exits. Alpaca
+and cTrader both report positions.
 
 Working pending entries count against BOTH caps (#562): a resting
 stop/limit entry is committed-but-unfilled exposure no position row shows,
@@ -1797,10 +1977,15 @@ On Windows only Ctrl-C/Ctrl-Break (`SIGINT`) can be delivered; `SIGTERM` cannot,
 The shared indicator hot loops (`shared/indicators/`) run as `numba.njit`
 compiled kernels. Importing `shared.indicators` stays cheap — numba is
 imported lazily — but the **first call of each kernel in a process pays a
-one-time compile of roughly 0.1–0.8 s** (four kernels: the two Supertrend
-recursions and the two `custom_swings` ATR loops). For a live signal bot
-that is the first bar it evaluates; for a backtest it is inside the first
-strategy evaluation and is amortised over the run. Compiled kernels are
+one-time compile of roughly 0.1 s to over 1 s** (five kernels: the two Supertrend
+recursions, the Wilder and EMA smoothers and the `superosc_luxalgo` bands).
+For a live signal bot that is the first bar it evaluates; for a backtest it
+is inside the first strategy evaluation and is amortised over the run. The
+smoothers stay on the Python path below
+`shared/indicators/core.py::SMOOTHER_MIN_COMPILED_BARS` bars and the
+`superosc_luxalgo` bands below
+`shared/indicators/presets.py::SUPEROSC_MIN_COMPILED_BARS` bars, so on the
+short windows of a live bot only the Supertrend kernels compile. Compiled kernels are
 cached in the `__pycache__` directory next to `shared/indicators/` (or
 under `NUMBA_CACHE_DIR` when set), so a warm checkout does not recompile
 after the first process. Set `TP_DISABLE_NUMBA=1` to force the pure
@@ -1969,19 +2154,25 @@ ERROR with `data.alert = "loss_breaker_pnl_unmeasurable"` and a `reason`:
   resolution for the same `account:SYMBOL`; a NEW flag after a resolution
   blocks again. Until every flag on the account is resolved, deployment
   scopes stay refused (the account scope keeps working).
-- `missing_pip_value` / `unusable_quote` — the broker could not supply a pip
-  value or a two-sided quote for a symbol with an open ledger position.
-  Usually transient (market closed, symbol halted); if it persists, check the
-  symbol's market-data classification and the adapter's quote/pip path.
-  On the daemon's balance poll (no entry is refused there), `unusable_quote`
-  pages only once the account's gap has lasted
-  `live_runner/loss_breaker.py::UNUSABLE_QUOTE_PAGE_GRACE_SECONDS` (45 s, i.e.
-  it survived the next minute poll), so a cTrader quote timeout at a busy bar
-  boundary (the US cash open) that recovers by the next poll does not page
-  (#663). The gap is per account: the alert carries `account_gap_seconds`
-  and the `first_failed_symbol` that opened it next to the current `symbol`.
-  A measurement on the entry path refuses an entry and pages at once, and
-  every failure still logs a WARNING.
+- `missing_pip_value` / `pip_value_transient` / `unusable_quote` — the broker
+  could not supply a pip value or a two-sided quote for a symbol with an open
+  ledger position. `missing_pip_value` means the pip-value lookup ANSWERED
+  but the value is unusable (non-finite, non-positive) or failed permanently
+  (e.g. no broker `lotSize`); it pages on the first miss. `pip_value_transient`
+  means the lookup never answered - a timeout or the adapter not yet connected
+  right after a restart (#744); `unusable_quote` is the same shape for the
+  quote lookup (#663). These two usually clear by themselves (market closed,
+  symbol halted); if they persist, or on any `missing_pip_value`, check the symbol's market-data classification and
+  the adapter's quote/pip path.
+  On the daemon's balance poll (no entry is refused there), the two transient
+  reasons page only once the account's gap has lasted
+  `live_runner/loss_breaker.py::PNL_UNMEASURABLE_PAGE_GRACE_SECONDS` (45 s,
+  i.e. it survived the next minute poll), so a cTrader quote or pip-value
+  timeout at a busy bar boundary (the US cash open) that recovers by the next
+  poll does not page. The gap is per account and reason: the alert carries
+  `account_gap_seconds` and the `first_failed_symbol` that opened it next to
+  the current `symbol`. A measurement on the entry path refuses an entry and
+  pages at once, and every failure still logs a WARNING.
 - `flows_unreadable` — the ledger query itself raised; check the database.
 
 Pip values are cached per account+symbol per UTC day (a pip value is in the
@@ -2162,7 +2353,8 @@ Every attempt, refused ones included, is attributed in `live_control_audit`
   transition; the kill switch is an account- or platform-level halt that stays in force until it
   is lifted.
 - It is not a guarantee about the broker. An account whose halt cannot be enforced (no adapter
-  can be connected - including a cTrader account in a terminal auth block - the broker refuses
+  can be connected - including a cTrader account in an auth block, which is retried after 60 s and then at
+  doubling intervals of at most 15 minutes - the broker refuses
   a cancel, or a cancel is still settling in `pending_cancel` - such an order can still fill in
   a cancel/fill race) is reported as `unmet` or `without_adapter` in an ERROR every tick, and
   its entries are still refused. A halt that could not be enforced says so rather than looking
@@ -2205,7 +2397,16 @@ Bars are keyed by canonical pair (`BTC/USD`) in every spelling (`BTCUSD`, `btc-u
 - A reconciled fill whose order has no usable `filled_avg_price` is not stored; the next reconciliation pass (adapter connect) retries it. Otherwise the missing QUANTITY is always stored. Its price is `(avg*broker_qty - sum(local price*qty)) / missing_qty`, labelled `derived`, when every local leg has a usable price and the result lies within 10% of the order's average (`REMAINDER_PRICE_MAX_REL_DEVIATION`); otherwise it is stored at `0.0` with `derived_unavailable`, so exit sizing and duplicate-order protection still see the quantity.
 - `live_executions.timestamp` drives PnL ordering and is never invented (#135). A fill takes the stream event's own timestamp, then the order's `filled_at`, then its `updated_at`; a stamp that carries no time of day (a bare date such as `2026-11-03`) is refused rather than read as midnight. When none parses, no row is stored: the stream path logs the quantity it dropped (`filled_qty`, `broker_cumulative_filled_qty`) and the reconciled path logs `missing_filled_qty`, and both say the retry is the next adapter connect, because Alpaca reconciliation runs on `connect()` only - there is no periodic pass. Until then the local filled quantity understates the broker's, so exit sizing and duplicate-order protection size against a flat position.
 - Every PnL reader treats a `sent_bad`/`absent`/`derived_unavailable` (or non-positive) price as unknown: API rows carry `actual_price: null` and `slippage: null`, and live stats report `total_pnl: null`, `pnl_complete: false` and `price_unknown_count`; the frontend shows "incomplete" instead of a number.
+- `live_executions.pip_value` (nullable) is the account-currency value of one `filled_qty` unit per 1.0 price move, taken where a cTrader fill is booked (Alpaca leaves it `NULL`: shares in a USD account are 1.0) (`live_runner/base_adapter.py::BaseLiveAdapter._ledger_pip_value_for_fill`). The viewer multiplies each closing fill's price move by it. Booking never waits for the broker: it takes the adapter's last value (looked up again in the background once it is older than five minutes, so for a symbol quoted in another currency the stored rate can lag by the time since the last lookup), and stores `NULL` if there is none yet, for example for the first fill after a daemon restart. The process remembers the rows it inserted that way and writes the value into them once a lookup for the symbol succeeds, so for a deal recovered after downtime the rate can be hours younger than the fill (longer if lookups keep failing); that is accepted. At most 1000 rows per symbol are remembered; the oldest are dropped beyond that (logged as `Too many unvalued fills`) and stay `NULL`. The memory is the adapter's: a daemon restart, or the daemon replacing the adapter (changed credentials, no deployment left to dispatch, a terminal auth failure), before the write leaves those rows `NULL` for good. Older `NULL` rows are never filled. When such a row closes a position, the account's Total PnL and net PnL show as unknown ("incomplete" on the Live Hub) with the reason "closing fill(s) have no stored pip value"; trade counts and win rate stay. On every broker except Alpaca a closing fill with `NULL` makes `total_pnl` and `net_pnl` null with `pip_value_complete: false`; win/loss counts stay. An account the registry cannot name is treated the same way. Rows booked before the column existed are not backfilled, so a cTrader account with older closes shows unknown money. The column is additive: an older daemon keeps writing and leaves it `NULL`.
 - The same rule now covers every numeric field the viewer publishes (G22, #626): positions carry `qty`/`entry_price`/`current_price: null` and trades carry `theoretical_price`/`filled_qty: null` when the stored value is missing, non-finite or unusable — a `NaN` can no longer reach `JSONResponse` as a 500. Live stats publish `win_rate`, `current_balance`, `current_equity`, `max_drawdown` and `max_drawdown_pct` as `null` (with a `missing_reasons` entry) when there are zero closed round trips or no balance snapshots yet, instead of a measured-looking `0`. Consumers must treat these fields as nullable; a `null` renders "—", never `$0.00` or `0.0%`.
+
+## Per-trade realized PnL and slippage on the Live pages (#799)
+
+The Live Detail and Live Viewer **Realized P&L** column shows the **realized PnL of the round trip** a fill closed, not a per-fill price difference. It is computed once on the server by the same average-cost walk as the stats endpoint (`viewer/live_stats.py::calculate_realized_live_pnl`) and attached per row by `viewer/http_helpers.py::_live_trades_payload` as `realized_pnl`, `realized_pnl_missing_reason` (`price`, `pip_value` or `position`) and `realized_outcome` (`win`, `loss` or `breakeven`). Whenever the stats endpoint reports a `total_pnl`, the per-trade `realized_pnl` values sum to it for the same rows (the endpoint rounds its total to two decimals). From a fill with an unknown price or unreadable size onwards, every fill of that position shows the `price` reason, because what it closes is unknown. On a broker whose accounts can hedge (cTrader, `shared/broker_facts.py::BrokerFacts` `accounts_can_hedge`) a fill belongs to the broker position it moved (`live_executions.broker_position_id`), in the stats endpoint too: several lots of one deployment keep separate round trips, and deployments sharing one position on a netted account share its round trip. Where a fill has no stored id, `viewer/live_position_books.py::assign_position_books` finds the position from the entry a close names or from the deployment's only open position; older entries nothing names are read at average cost per deployment and symbol. There, a close that still matches no open quantity is never read as an opening: it and the later fills of that position show the `position` reason (`price` where the price is unknown too), and the account's realized totals and win/loss counts are unknown. On a netted broker (Alpaca) all fills of a symbol share the account's one position, and a close without a known opening still counts as one. Partial closes, adds and reversals realize only the closed quantity proportionally. Broker-side closes (stop/target/manual at the broker) are closing rows in the trades payload and carry their realized PnL; their `theoretical_price` stays unusable (0.0), so they show no signal entry price and no slippage.
+
+- Opening and adding fills closed nothing: their P&L cell is an em dash, never `$0.00`. When the figure cannot be computed (missing fill price or missing required pip value) the cell is an em dash with the reason in the tooltip; `frontend/src/lib/livePositionMath.ts::fillRealizedPnl` maps the server fields and never guesses. `signal_metadata.pnl` has an unknown unit and is no longer shown as PnL.
+- Slippage has its own **Slippage P&L** column (`frontend/src/lib/livePositionMath.ts::fillSlippagePnl`, carried by `frontend/src/lib/liveTradeRows.ts::toLiveFillRows` for the fills table on Live Detail and Live Viewer). It is money in the account currency in our favour: positive means the fill was **better** than the signal price (buy filled below / sell filled above), negative means worse. It is an em dash when the signal price or the required pip value is missing.
+- The fallback stats when the stats endpoint is unavailable (`frontend/src/lib/livePositionMath.ts::summarizeFillRealizedPnl`, used by Live Hub and Live Detail fallbacks) count **closed round trips** as the stats endpoint does (closing fills that won or lost), not fills: trade count is wins + losses and win rate is wins / (wins + losses), unknown ("no closed round trips") when there are none.
 
 ## Signal Bot Health Check (#158)
 
@@ -2229,6 +2430,25 @@ there is deliberately no `runner.cli` subcommand for it.
 ## Commission sign migration (cTrader, #205)
 
 `live_executions.commission` is a positive cost for every broker. The first `init_db` of a build with this change converts existing cTrader rows once (`abs` of the stored value, recorded in `schema_data_migrations`). Stop the daemon (and any process on the same SQLite file) before starting the new build: an old build that still writes cTrader fills after the marker is recorded stores a raw negative charge, which is indistinguishable from a new-convention rebate and is never converted. Roll out as stop, deploy, start; do not run old and new builds side by side.
+
+## Account refused by the broker (#768, #795)
+
+When cTrader refuses an account ("Trading account is not authorized"), the daemon drops its
+adapter and retries after 60 s, then at doubling intervals of at most 15 minutes. Changed
+cTrader credentials are tried at the next sync tick instead. An "unauthorized" answer from
+Alpaca is handled the same way. Until a retry succeeds the account is neither traded nor
+monitored; stops already resting at the broker stay there.
+
+- The first refusal is a `WARNING` only, because a broker outage can cause it and clear by itself.
+- `ERROR` with `alert=account_auth_outage`, once per outage and daemon process: the account is refused again at
+  least 60 s after the first refusal. The quick retry after our own token refresh does not count.
+- `INFO` `The broker accepts the account again` ends an outage that had paged. It comes with
+  the first balance poll after 15 minutes without a refusal, not with the reconnect: the
+  broker can accept a connect and refuse the next request. A refusal within these 15
+  minutes belongs to the same outage and does not page again.
+
+If the alert comes, check the account's authorization at the broker and what the account
+holds.
 
 ## Conflicting broker order id on a duplicate signal (#126)
 

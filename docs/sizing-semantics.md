@@ -14,8 +14,7 @@ exception is the #347 free-margin leverage check, which reads
 mark-to-market equity and used margin by design (MT5-style margin) — it is
 a clamp on the sized quantity, not a sizing basis (decision record
 D2 in `docs/cleanup-16d1-money-path-semantics.md`, which also records why MT5
-is *consistent* with this basis without being able to decide it). `signal replay` is the documented exception: it marks open
-positions to market for sizing (decision record D9).
+is *consistent* with this basis without being able to decide it).
 
 ## The three knobs — one documented meaning each
 
@@ -28,14 +27,12 @@ per path by the broker maximum for the account and asset (#240, maintainer
 decisions on #240/#329): the effective ceiling is
 `min(configured, broker_max_leverage)`, and an undeterminable broker maximum
 fails closed to 1x (`risk.config.effective_max_notional_per_trade`; the live
-daemon resolves it through the adapter's `get_max_leverage`, signal replay
-takes a declared `max_leverage`, the native engine uses `max_leverage`).
+daemon resolves it through the adapter's `get_max_leverage`, the native
+engine uses `max_leverage`).
 `max_leverage` is a separate multiple of equity and is not a
 fraction-valued exposure field: it is the broker maximum leverage for the
 account/asset. An unset value means an unknown maximum, and the fallback is
-per engine: native clamps to 1x (#347), while the pynecore
-adapter resolves it through `runner.engines._shared.resolve_max_leverage`
-to 2.0x for the aggregate — and, since #387, both refuse a
+per engine: native clamps to 1x (#347) and refuses a
 `max_position_exposure_pct` above 1 rather than honouring per-position
 leverage the aggregate rule cannot see.
 
@@ -43,7 +40,7 @@ leverage the aggregate rule cannot see.
 |---|---|---|
 | `max_position_exposure_pct` | `BacktestConfig` field, CLI `--max-position-exposure-pct` | **Position-size semantics**: the maximum notional of ONE position as a fraction of equity (e.g. `0.2` = a single position may reach 20% of equity). Not an aggregate-portfolio limit and not a loss budget. |
 | `risk_per_trade_pct` | `BacktestConfig` field, CLI `--risk-pct` | **Maximum loss per trade**: the maximum fraction of equity a single trade may lose if its stop is hit. Sizing derives quantity from the actual stop distance: `qty = (equity × risk_per_trade_pct) / |entry − stop|`. |
-| `max_total_exposure` | `risk.RiskConfig` field (live + signal-replay + native risk engine) | **Aggregate exposure limit**: the maximum total open exposure as a fraction of equity. |
+| `max_total_exposure` | `risk.RiskConfig` field (live + native risk engine) | **Aggregate exposure limit**: the maximum total open exposure as a fraction of equity. |
 
 ## Deprecated alias
 
@@ -62,14 +59,9 @@ documented here.
 
 ## Engine mapping
 
-- **pynecore**: `max_position_exposure_pct` caps the per-position
-  notional (`equity × max_position_exposure_pct`); when unset a single 100%
-  default applies on every asset class — `DEFAULT_MAX_NOTIONAL_PER_TRADE`,
-  the same constant the live path resolves `RiskConfig.max_notional_per_trade`
-  to (improvement-run N01, maintainer decision 2026-11-29; the
-  earlier equities-100%/other-20% asset-class split is gone).
-  `risk_per_trade_pct` sizes from the stop distance; the position is filled
-  up to the cap, never beyond.
+*Post-#318 the native engine is the only backtest engine; "live" below is
+the live-trading path, not a selectable backtest engine.*
+
 - **native (`TradeEngine`)**: the flag caps one position's notional at
   realized cash `× max_position_exposure_pct`; **unset means "bounded by
   `max_leverage`"** — the maintainer-decided semantics (improvement-run N01
@@ -78,6 +70,23 @@ documented here.
   An explicit value always wins. The aggregate `RiskConfig.max_total_exposure`
   remains the risk engine default (`0.05`). `max_leverage` is an independent
   ceiling.
+  Both sizing branches floor the sized quantity onto the declared
+  `lot_step` grid (`runner/engine_pkg/trading_engine.py::_floor_to_lot_grid`,
+  the same shared floor the leverage clamp uses): the fixed-risk branch always did, and #746
+  extended it to the percent-risk path so MT5-parity percent sizing
+  produces broker-grid sizes like `MathFloor(lot/step)*step`. With
+  neither a `lot_step` nor a `rules.broker_volume` rule configured the size
+  is untouched; the rule brings its own grid and replaces `lot_step`.
+  A size reduced by one of the notional caps is floored again. The size
+  estimated when an order is created is not floored on the percent-risk
+  path: the fill sets the final size, and a floored estimate could drop an
+  order whose fill-time size is at least one step. On multi-symbol runs the
+  shared-equity replay re-scales the size from before that floor
+  (`trade.meta["unfloored_quantity"]`) and floors the result onto
+  `trade.meta["lot_step"]` once. Flooring the filled size a second time would
+  cost a whole step for any small loss of shared equity. A trade left with less than one step is
+  dropped and counted on `stats["lot_step_dropped"]` and
+  `meta.data["shared_equity"]["lot_step_dropped"]`.
   Since #347 the leverage check is MT5-style: the order's margin
   (notional / `max_leverage`) must fit **free margin** — mark-to-market
   equity minus the margin already used by open positions — and an order that
@@ -128,9 +137,12 @@ documented here.
   risk budget — pre-existing behaviour shared with the pct path. For the
   shared-equity replay, an unclamped fixed-risk
   quantity stays absolute-$ while a clamp-bound one is marked
-  equity-proportional and re-scaled; a re-scaled ruled quantity is
-  re-floored onto the grid stamped on `trade.meta["broker_volume"]` (a
-  `refuse`-mode trade landing below the minimum is dropped, counted on
+  equity-proportional and re-scaled; an equity-proportional ruled quantity
+  is re-scaled from the
+  size before the fill-time floor (`trade.meta["unfloored_quantity"]`) and
+  floored once onto the grid stamped on `trade.meta["broker_volume"]` (a
+  trade without that size raises; a `refuse`-mode trade landing below the
+  minimum, or any trade without a positive finite size, is dropped, counted on
   `meta.data["shared_equity"]["broker_volume_dropped"]`; exit legs
   scale by the same ratio but keep the legacy 4-decimal round — they
   are bookkeeping that must sum back to the position quantity, not
@@ -156,29 +168,17 @@ documented here.
   `round_up` raises a sub-minimum pct-sized volume pre-cap too —
   `round_up` means "raise to the minimum", not a bit-exact replay of
   either legacy path.
-- **signal replay / live**: `risk_per_trade_pct` maps to
+- **live**: `risk_per_trade_pct` maps to
   `RiskConfig.max_risk_per_trade`; the exposure request maps to
   `RiskConfig.max_total_exposure`. `RiskConfig.max_notional_per_trade`
-  stays `None` when unset and each path resolves it: live deployments take
+  stays `None` when unset and the live path resolves it to
   `DEFAULT_MAX_NOTIONAL_PER_TRADE` (1.0) clamped by the broker maximum via
-  `effective_max_notional_per_trade`; signal replay takes the declared
-  `max_leverage` bound (`effective_max_leverage`, fail-closed 1x) — the
-  same "bounded by leverage" rule the native engine applies.
+  `effective_max_notional_per_trade` — fail-closed 1x.
   **Direct `RiskEngine` callers** (signal bots, external integrations) that
   pass no `max_notional_per_trade` caller ceiling and leave the config unset
   resolve to `DEFAULT_MAX_NOTIONAL_PER_TRADE` (1.0) — the fail-closed
   fallback inside `calculate_position_size`; callers wanting the leverage
   bound must pass `math.inf` or the resolved leverage explicitly.
-  Signal replay additionally applies the same aggregate free-margin rule
-  as the native engine (#240/#347): total open notional — each position
-  marked at its symbol's latest close — may not exceed
-  `equity × max_leverage`, where `L` is the operator-declared
-  `max_leverage`. **When `max_leverage` is unset the aggregate bound
-  fails closed to 1× equity**: a multi-position replay with default
-  settings (`max_notional_per_trade` ≤ 1, `max_positions` > 1) can
-  therefore refuse or clamp later entries that earlier versions would
-  have taken — there was no aggregate bound in replay before #387.
-  This matches the native engine's unset-`max_leverage` → 1× behaviour.
 
 **ATR sizing distance (native, backtests only).** When an entry bar carries
 no finite stop level — no `stop_loss`/`sl_price`/sizing-only stop and no
@@ -213,8 +213,7 @@ close" rules in any older text:
 - a signal exit fills at the **next bar's open**, like an entry; a signal on the
   last bar is closed by the end-of-data close and flagged.
 
-Details and per-engine mapping: `docs/cross-engine-backtest-contract.md` §1,
-§3 and §5.
+Details: `docs/cross-engine-backtest-contract.md` §1, §3 and §5.
 
 ## Sizing equity vs reporting equity
 

@@ -87,3 +87,42 @@ test("deleting a live deployment asks the operator first", async () => {
     "the ConfirmDialog must run performDeleteDeployment on confirm",
   );
 });
+
+test("new deployment on a real-money account asks for confirmation before creating it", async () => {
+  const source = await read("../src/features/live/NewDeploymentForm.tsx");
+  const submitStart = source.indexOf("const handleSubmit");
+  const submitEnd = source.indexOf("const submitRequest");
+  assert.ok(submitStart >= 0 && submitEnd > submitStart, "submit handler and request helper exist");
+  const handler = source.slice(submitStart, submitEnd);
+  // The real-money branch must return before anything is sent.
+  const guard = handler.indexOf("if (realMoney)");
+  assert.ok(guard >= 0, "submit handler checks for a real-money account");
+  assert.ok(
+    handler.indexOf("setPendingRealMoney(built.request)", guard) > guard,
+    "real-money submit parks the request for confirmation",
+  );
+  assert.equal(handler.includes("createLiveDeployment("), false, "submit handler never creates directly");
+  assert.match(source, /<ConfirmDialog[\s\S]*open=\{pendingRealMoney !== null\}/);
+});
+
+test("stopping (cancel + flatten) and resuming a deployment ask the operator first; pausing does not", async () => {
+  const source = await read("../src/pages/LiveHub.tsx");
+  // The handler body runs from its declaration up to the next `}, [` deps list.
+  const handler = (name: string) => {
+    const start = source.indexOf(`const ${name} = useCallback(`);
+    assert.notEqual(start, -1, `${name} is missing`);
+    return source.slice(start, source.indexOf("}, [", start));
+  };
+  const stop = handler("handleStopControl");
+  const play = handler("handlePlayControl");
+  const pause = handler("handlePauseControl");
+  // Stop flattens every open position of the deployment and Resume re-arms
+  // entries: both go through a dialog instead of acting on the click.
+  assert.match(stop, /setPendingControl\(\{\s*action: "stop"/);
+  assert.equal(stop.includes("handleControl("), false, "stop must not act directly");
+  assert.match(play, /setPendingControl\(\{\s*action: "play"/);
+  assert.equal(play.includes("handleControl("), false, "resume must not act directly");
+  // Pause only blocks new entries, so it stays one click.
+  assert.match(pause, /handleControl\("pause"/);
+  assert.match(source, /<ConfirmDialog[\s\S]*open=\{pendingControl !== null\}/);
+});

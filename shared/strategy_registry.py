@@ -41,9 +41,7 @@ class StrategyEntry:
     @property
     def engine(self) -> str:
         configured = str(self.meta.get("engine") or "").strip().lower()
-        if configured:
-            return configured
-        return "pynecore" if self.file_path.stem.startswith("pynecore_") else "native"
+        return configured or "native"
 
     @property
     def created_at(self) -> str:
@@ -419,6 +417,11 @@ def load_strategy_meta_strict(
             f"cannot load strategy metadata for {path}: strategy source is "
             "unreadable or outside its allowed directory"
         )
+    return strategy_meta_from_source(source, path)
+
+
+def strategy_meta_from_source(source: str | bytes, path: Path) -> dict[str, Any]:
+    """The strict metadata rules on source already read; ``path`` names it in errors."""
     try:
         tree = ast.parse(source)
     except SyntaxError as exc:

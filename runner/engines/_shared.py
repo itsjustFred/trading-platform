@@ -7,7 +7,6 @@ from typing import Any
 
 import pandas as pd
 
-from risk.config import DEFAULT_MAX_NOTIONAL_PER_TRADE
 from shared.lot_grid import floor_qty_to_step
 from shared.models import EquityPoint, Trade
 from shared.money import MoneyParseError, is_bool_value, parse_money
@@ -52,37 +51,10 @@ def serialize_meta_value(value: Any) -> Any | None:
     return str(value)
 
 
-def resolve_max_position_exposure_pct(explicit: float | None, asset_class: str) -> float:
-    """Cap on notional as a fraction of equity; default 100% on every asset class.
-
-    Frozen-engine rule (vectorbt/pynecore, removed by #490): unset defaults
-    to ``DEFAULT_MAX_NOTIONAL_PER_TRADE`` (1.0) regardless of asset class —
-    the old equities-100%/other-20% differentiation is gone. The native
-    engine and signal replay resolve unset to the ``max_leverage`` bound
-    instead, and live deployments resolve it to 1.0 via
-    ``effective_max_notional_per_trade``. An explicit positive value passes
-    through unchanged. Values above 1 are leverage: the frozen adapters
-    still reject per-position caps above 1 (pre-existing).
-    ``asset_class`` is retained for call-site compatibility; the default no
-    longer differentiates by class.
-    """
-    if explicit is not None and explicit > 0:
-        return float(explicit)
-    return DEFAULT_MAX_NOTIONAL_PER_TRADE
-
-
-def resolve_max_leverage(explicit: float | None) -> float:
-    """Leverage ceiling applied to risk-sized notional; default 2.0x."""
-    if explicit is not None and explicit > 0:
-        return float(explicit)
-    return 2.0
-
-
 def resolve_bar_spread(row: pd.Series, raw_col: Any) -> float:
     """Per-bar spread surcharge in price units (shared D3 helper).
 
-    Byte-identical consolidation of ``TradeEngine._bar_spread``,
-    ``_vbt_bar_spread`` and ``_pyne_bar_spread``: opt-in via a strategy
+    Shared implementation of ``TradeEngine._bar_spread``: opt-in via a strategy
     parameter naming a data column with the spread in PRICE units. Default
     off (0.0). The configured name is normalized (strip + lowercase) the
     same way data columns are lowercased on load, so an uppercase config
@@ -283,9 +255,9 @@ def frame_has_ask_side(data: pd.DataFrame) -> bool:
     four quote columns must be present AND hold a non-NaN value — an
     all-NaN ask column or an ``ask_volume``-only frame prices exactly like
     a one-sided feed. This is the single predicate the native engine's
-    slippage re-resolution, the native adapter's ``price_basis`` and
-    signal replay share, so the three can never disagree about whether a
-    frame is two-sided.
+    slippage re-resolution and the native adapter's ``price_basis``
+    share, so the two can never disagree about whether a frame is
+    two-sided.
 
     Presence probe only: a boolean ``ask_*`` cell still counts as present
     here, so the frame stays "two-sided" and the per-row :func:`_row_value`
@@ -366,16 +338,15 @@ def bar_spread_units(row: Any) -> float | None:
 def resolve_ask_high_low(row: pd.Series, spread: float) -> tuple[float | None, float | None]:
     """Per-bar ask-side high/low in price units (shared D3 helper).
 
-    Byte-identical consolidation of ``TradeEngine._ask_bar`` and
-    ``_vbt_ask_bar``: reads explicit ``ask_high``/``ask_low`` data columns
-    when present, otherwise falls back to bid high/low plus ``spread``.
-    ``(None, None)`` means the row carries no ask information at all (no
-    ask columns and no configured spread) — NOT that a present bid cell
-    was unreadable: the fallback goes through :func:`bar_price`, which
-    refuses a corrupt or absent bid cell instead of degrading to
-    "unavailable" (#615). Callers supply the spread they price with
-    (native ``_bar_spread`` / ``_vbt_bar_spread``), so this helper stays
-    free of engine-specific config plumbing.
+    Shared implementation of ``TradeEngine._ask_bar``: reads explicit
+    ``ask_high``/``ask_low`` data columns when present, otherwise falls back
+    to bid high/low plus ``spread``. ``(None, None)`` means the row carries
+    no ask information at all (no ask columns and no configured spread) —
+    NOT that a present bid cell was unreadable: the fallback goes through
+    :func:`bar_price`, which refuses a corrupt or absent bid cell instead of
+    degrading to "unavailable" (#615). Callers supply the spread they price
+    with (``resolve_bar_spread``), so this helper stays free of
+    engine-specific config plumbing.
     """
     ask_high = _row_value(row, "ask_high")
     ask_low = _row_value(row, "ask_low")
@@ -446,14 +417,15 @@ def _trade_stop_distance(trade: Trade) -> float | None:
     return None
 
 
-def _volume_grid_from_meta(trade: Trade) -> tuple[str, float, float] | None:
+def _volume_grid_from_meta(trade: Trade) -> tuple[str, float, float, float] | None:
     """The ``broker_volume`` grid stamped on ``trade.meta`` (#431), validated.
 
-    Returns ``(mode, min_volume, volume_step)`` or ``None`` when the trade
-    carries no stamp. A stamp that exists but is malformed — a renamed key,
-    a missing ``volume_step``, a non-positive step — raises instead of
-    silently disabling the re-floor: a ``refuse`` run that cannot name its
-    grid must fail loudly, not publish off-grid volumes.
+    Returns ``(mode, min_volume, volume_step, unfloored_quantity)`` or
+    ``None`` when the trade carries no stamp. A stamp that exists but is
+    malformed — a renamed key, a missing ``volume_step``, a non-positive step,
+    no size from before the floor (#806) — raises instead of silently
+    disabling the re-floor: a ``refuse`` run that cannot name its grid must
+    fail loudly, not publish off-grid volumes.
     """
     meta = trade.meta or {}
     stamp = meta.get("broker_volume")
@@ -484,7 +456,45 @@ def _volume_grid_from_meta(trade: Trade) -> tuple[str, float, float] | None:
             f"{stamp!r} — expected mode in {{'refuse','round_up'}} and "
             "volume_step > 0"
         )
-    return str(mode), min_volume, volume_step
+    return (
+        str(mode),
+        min_volume,
+        volume_step,
+        _positive_meta_number(trade, "unfloored_quantity"),
+    )
+
+
+def _positive_meta_number(trade: Trade, key: str) -> float:
+    stamp = (trade.meta or {}).get(key)
+    try:
+        if is_bool_value(stamp):
+            raise TypeError("a boolean is not a number")
+        value = float(stamp)  # type: ignore[arg-type]
+    except (TypeError, ValueError) as exc:
+        raise ValueError(
+            f"trade {trade.id}: meta[{key!r}] must be a number, got {stamp!r}"
+        ) from exc
+    if not math.isfinite(value) or value <= 0:
+        raise ValueError(
+            f"trade {trade.id}: meta[{key!r}] must be finite and positive, "
+            f"got {stamp!r}"
+        )
+    return value
+
+
+def _lot_step_from_meta(trade: Trade) -> tuple[float, float] | None:
+    """``(lot_step, unfloored_quantity)`` stamped on ``trade.meta`` (#746).
+
+    ``None`` when the trade carries no step. A malformed stamp, or a step
+    without the size from before the floor, raises for the same reason
+    ``_volume_grid_from_meta`` does.
+    """
+    if (trade.meta or {}).get("lot_step") is None:
+        return None
+    return (
+        _positive_meta_number(trade, "lot_step"),
+        _positive_meta_number(trade, "unfloored_quantity"),
+    )
 
 
 #: Exit reasons an engine books AFTER its end-of-bar breaker observation:
@@ -523,11 +533,16 @@ def replay_shared_equity(
     fixed-amount sizing is absolute-$) keep their quantity — exposure is
     still summed and PnL still credited, only the re-scale is skipped.
     Proportional trades carrying ``meta["broker_volume"]`` (#431) are
-    re-floored onto that grid after the re-scale; a ``refuse``-mode trade
+    re-scaled from ``meta["unfloored_quantity"]``, the size before the
+    fill-time floor, and floored onto that grid once (#806); a ``refuse``-mode trade
     that lands below the minimum is dropped and counted on
     ``summary["broker_volume_dropped"]`` — a key published only when at
     least one trade carried the stamp, so rule-free replays keep the
     pre-rule key set.
+    Proportional trades carrying ``meta["lot_step"]`` (#746) are re-scaled
+    and floored the same way; one that lands below a single step is
+    dropped and counted on ``summary["lot_step_dropped"]``, published only
+    when at least one trade carried the stamp.
     Single-symbol runs must NOT call this (identity modulo rounding — the
     adapters skip the replay when ``len(symbols) == 1``).
     """
@@ -576,6 +591,10 @@ def replay_shared_equity(
     ruled = any(
         (trade.meta or {}).get("broker_volume") is not None for trade in trades
     )
+    # #746: the strategy's own ``lot_step`` grid, stamped when no
+    # ``broker_volume`` rule replaces it.
+    lot_step_dropped = 0
+    lot_stepped = any((trade.meta or {}).get("lot_step") is not None for trade in trades)
     kept: list[Trade] = []
 
     # #659: a same-stamp round trip (entry and last exit at one stamp, e.g.
@@ -638,11 +657,17 @@ def replay_shared_equity(
             if proportional and basis > 0 and orig_qty > 0
             else None
         )
+        lot_grid = (
+            _lot_step_from_meta(trade)
+            if proportional and basis > 0 and orig_qty > 0
+            else None
+        )
         if proportional and basis > 0:
             unit_coeff = orig_qty / basis
             new_qty = unit_coeff * shared
             if volume_grid is not None:
-                grid_mode, grid_min, grid_step = volume_grid
+                grid_mode, grid_min, grid_step, unfloored_qty = volume_grid
+                new_qty = unfloored_qty / basis * shared
                 if not math.isfinite(new_qty) or new_qty <= 0:
                     # A NaN shared equity propagates a NaN re-scale —
                     # drop like a non-positive volume instead of crashing
@@ -656,6 +681,16 @@ def replay_shared_equity(
                     else:
                         broker_volume_dropped += 1
                         continue
+            elif lot_grid is not None:
+                lot_step, unfloored_qty = lot_grid
+                new_qty = unfloored_qty / basis * shared
+                if not math.isfinite(new_qty) or new_qty <= 0:
+                    new_qty = 0.0
+                else:
+                    new_qty = floor_qty_to_step(new_qty, lot_step)
+                if new_qty <= 0:
+                    lot_step_dropped += 1
+                    continue
         else:
             new_qty = orig_qty
         kept.append(trade)
@@ -680,7 +715,9 @@ def replay_shared_equity(
         # step — ``round(..., 4)`` would push a step finer than 1e-4 back
         # off the grid the replay just enforced.
         trade.quantity = (
-            new_qty if volume_grid is not None else round(new_qty, 4)
+            new_qty
+            if volume_grid is not None or lot_grid is not None
+            else round(new_qty, 4)
         )
         trade.pnl = round(new_pnl, 2)
         if trade.fees is not None:
@@ -737,6 +774,8 @@ def replay_shared_equity(
         }
         if ruled:
             summary["broker_volume_dropped"] = broker_volume_dropped
+        if lot_stepped:
+            summary["lot_step_dropped"] = lot_step_dropped
         return [], [], summary
     first_time = start_time or str(kept[0].entry_time)
     equity_curve: list[EquityPoint] = [
@@ -771,4 +810,6 @@ def replay_shared_equity(
         # reported here since ``broker_volume_refusals`` only counts
         # sizing-time refusals.
         summary["broker_volume_dropped"] = broker_volume_dropped
+    if lot_stepped:
+        summary["lot_step_dropped"] = lot_step_dropped
     return kept, equity_curve, summary

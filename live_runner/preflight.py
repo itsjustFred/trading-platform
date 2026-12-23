@@ -458,6 +458,8 @@ def _promotion_gate_errors(
                 deployment,
                 real_money=_account_result_is_real_money(account_result),
                 strategies_dir=strategies_dir,
+                # Preflight judges the files; it does not run them (#736).
+                check_loaded_code=False,
             )
         except StrategyNotPromotedError as exc:
             errors.append(f"{deployment.strategy_name} ({deployment.account_id}): {exc}")

@@ -279,6 +279,8 @@ def test_in_process_reports_missing_sqlite_row_without_failing(monkeypatch, tmp_
     monkeypatch.setattr(bg, "merge_canonical_stats", lambda r: None)
 
     class FakeEngine:
+        default_signal_exit_fill = "next_open"
+
         def validate_config(self, config):
             return []
 
@@ -361,6 +363,8 @@ def test_in_process_uses_resolved_dates_for_daily_equity(monkeypatch, tmp_path):
     monkeypatch.setattr(bg, "attach_daily_equity", fake_attach)
 
     class FakeEngine:
+        default_signal_exit_fill = "next_open"
+
         def validate_config(self, config):
             return []
 
@@ -866,6 +870,33 @@ def test_resume_recomputes_when_a_risk_knob_changed(tmp_path):
     assert _cell_record(replace(request, max_leverage=3.0))["status"] == "pending"
 
 
+def test_resume_refuses_the_artifact_of_another_strategy_with_the_same_source(tmp_path):
+    """The folder name in the identity decides, not the name in the result."""
+    from dataclasses import replace
+
+    request, artifact, _parquet = _identity_fixture(tmp_path)
+    copy = tmp_path / "copy.py"
+    copy.write_bytes(bg.Path(request.strategy).read_bytes())
+    artifact.rename(artifact.with_name(f"{bg.build_run_id(str(copy), 'AAPL', '1d')}.trades.json"))
+
+    assert _cell_record(replace(request, strategy=str(copy)))["status"] == "pending"
+
+
+def test_resume_refuses_a_cell_whose_strategy_source_was_not_identified(tmp_path):
+    """A bare strategy name gives no source hash: unknown is not unchanged."""
+    from dataclasses import replace
+
+    request, artifact, _parquet = _identity_fixture(tmp_path)
+    by_name = replace(request, strategy="demo")
+    result = bg.BacktestResult.load(artifact)
+    identity = bg._cell_identity(by_name, "2024-01-01", "2024-01-05")
+    result.meta.data = {**result.meta.data, "grid_identity": identity}
+    result.save(artifact)
+
+    assert identity["config"]["strategy_sha256"] is None
+    assert _cell_record(by_name)["status"] == "pending"
+
+
 def test_resume_refuses_an_artifact_that_never_carried_an_identity(tmp_path):
     """A legacy artifact promises nothing about what it was computed from.
 
@@ -1024,11 +1055,18 @@ def test_subprocess_cell_is_marked_unpinned(monkeypatch, tmp_path):
     assert persisted.meta.data["grid_identity"]
 
 
-def test_in_process_cell_stamps_its_identity(monkeypatch, tmp_path):
-    """A finished cell must be resumable: no stamp, no reuse next time."""
+def _run_in_process_with_fake_engine(monkeypatch, tmp_path, *, requested: str, reported: str):
+    """Run one in-process cell against a fake engine that returns an empty result.
+
+    ``requested`` is the engine spelling on the request, ``reported`` the engine
+    the result names. Returns ``(request, artifact, result)``.
+    """
+    from dataclasses import replace
+
     from shared.models import BacktestMeta, BacktestResult
 
     request, artifact, _parquet = _identity_fixture(tmp_path, stamp=False)
+    request = replace(request, engine=requested)
     artifact.unlink()
     monkeypatch.setattr(bg, "require_generated_strategy_approval", lambda strategy: None)
     monkeypatch.setattr(bg, "detect_strategy_type", lambda path: bg.StrategyType.MARKET_DATA)
@@ -1040,6 +1078,8 @@ def test_in_process_cell_stamps_its_identity(monkeypatch, tmp_path):
     monkeypatch.setattr(bg, "merge_canonical_stats", lambda result: None)
 
     class FakeEngine:
+        default_signal_exit_fill = "next_open"
+
         def validate_config(self, config):
             return []
 
@@ -1048,7 +1088,7 @@ def test_in_process_cell_stamps_its_identity(monkeypatch, tmp_path):
                 meta=BacktestMeta(
                     id=bg.build_run_id(strategy, "AAPL", "1d"),
                     created_at="2024-01-06T00:00:00+00:00",
-                    engine="native",
+                    engine=reported,
                     strategies=["demo"],
                     backtest_start="2024-01-01",
                     backtest_end="2024-01-05",
@@ -1061,8 +1101,14 @@ def test_in_process_cell_stamps_its_identity(monkeypatch, tmp_path):
             )
 
     monkeypatch.setattr(bg, "get_engine", lambda engine: FakeEngine())
+    return request, artifact, bg.run_one_backtest_in_process(request)
 
-    result = bg.run_one_backtest_in_process(request)
+
+def test_in_process_cell_stamps_its_identity(monkeypatch, tmp_path):
+    """A finished cell must be resumable: no stamp, no reuse next time."""
+    request, artifact, result = _run_in_process_with_fake_engine(
+        monkeypatch, tmp_path, requested="native", reported="native"
+    )
 
     assert result["status"] == "ok"
     stamped = json.loads(artifact.read_text(encoding="utf-8"))["meta"]["data"]["grid_identity"]
@@ -1072,59 +1118,32 @@ def test_in_process_cell_stamps_its_identity(monkeypatch, tmp_path):
     assert _cell_record(request)["status"] == "skipped_existing"
 
 
-def test_in_process_out_of_scope_engine_stamps_not_modeled_slippage(
-    monkeypatch, tmp_path
-):
+def test_in_process_out_of_scope_engine_stamps_not_modeled_slippage(monkeypatch, tmp_path):
     """#130: an in-process out-of-scope-engine cell must record the explicit 'not
     modeled' slippage note on its artifact — never silence. Guards the
     ``meta.data['slippage']`` setdefault in ``_run_backtest_in_process_body``."""
-    from dataclasses import replace
-
-    from shared.models import BacktestMeta, BacktestResult
-
-    request, artifact, _parquet = _identity_fixture(tmp_path, stamp=False)
-    request = replace(request, engine="pynecore")
-    artifact.unlink()
-    monkeypatch.setattr(bg, "require_generated_strategy_approval", lambda strategy: None)
-    monkeypatch.setattr(bg, "detect_strategy_type", lambda path: bg.StrategyType.MARKET_DATA)
-    monkeypatch.setattr(
-        bg, "resolve_strategy_parameters", lambda strategy, params: dict(params or {})
+    _request, artifact, result = _run_in_process_with_fake_engine(
+        monkeypatch, tmp_path, requested="stub_engine", reported="stub_engine"
     )
-    monkeypatch.setattr(bg, "ensure_backtest_data", lambda **kwargs: [])
-    monkeypatch.setattr(bg, "attach_daily_equity", lambda result, **kwargs: result)
-    monkeypatch.setattr(bg, "merge_canonical_stats", lambda result: None)
-
-    class FakeEngine:
-        def validate_config(self, config):
-            return []
-
-        def run(self, config, strategy):
-            return BacktestResult(
-                meta=BacktestMeta(
-                    id=bg.build_run_id(strategy, "AAPL", "1d"),
-                    created_at="2024-01-06T00:00:00+00:00",
-                    engine="pynecore",
-                    strategies=["demo"],
-                    backtest_start="2024-01-01",
-                    backtest_end="2024-01-05",
-                    initial_capital=10_000.0,
-                    data={"symbols": ["AAPL"], "timeframes": ["1d"]},
-                ),
-                trades=[],
-                equity_curve=[],
-                stats={},
-            )
-
-    monkeypatch.setattr(bg, "get_engine", lambda engine: FakeEngine())
-
-    result = bg.run_one_backtest_in_process(request)
 
     assert result["status"] == "ok"
-    slippage = json.loads(artifact.read_text(encoding="utf-8"))["meta"]["data"][
-        "slippage"
-    ]
+    slippage = json.loads(artifact.read_text(encoding="utf-8"))["meta"]["data"]["slippage"]
     assert slippage["models"] == {}
     assert "does not apply a slippage model" in slippage["note"]
+
+
+def test_in_process_mixed_case_native_engine_is_slippage_capable(monkeypatch, tmp_path):
+    """#318: ``get_engine`` resolves ``NATIVE`` to the native adapter, so the
+    cell's slippage bookkeeping must resolve the same engine — a mixed-case
+    spelling is not an out-of-scope engine and must not stamp the
+    'not modeled' note."""
+    _request, artifact, result = _run_in_process_with_fake_engine(
+        monkeypatch, tmp_path, requested="NATIVE", reported="native"
+    )
+
+    assert result["status"] == "ok"
+    meta_data = json.loads(artifact.read_text(encoding="utf-8"))["meta"]["data"]
+    assert "does not apply a slippage model" not in json.dumps(meta_data)
 
 
 def test_subprocess_cell_stamps_its_identity(monkeypatch, tmp_path):
@@ -1426,6 +1445,7 @@ def test_a_ruled_cell_applies_and_stamps_its_rules_on_every_route(
 
         class RuledEngine:
             name = "native"
+            default_signal_exit_fill = "next_open"
             supports_rules = True
             supported_rule_names = frozenset({"broker_volume", "loss_breaker"})
 
@@ -1458,7 +1478,7 @@ def test_grid_refuses_rules_its_engine_cannot_apply_before_running_cells(
     strategy.write_text("STRATEGY_META = {'name': 'trend_following'}\n", encoding="utf-8")
 
     class RuleFreeEngine:
-        name = "pynecore"
+        name = "rule_free_engine"
 
     def fail_if_cell_runs(**kwargs):
         raise AssertionError("grid cells must not run for a refused rule set")
@@ -1473,7 +1493,7 @@ def test_grid_refuses_rules_its_engine_cannot_apply_before_running_cells(
             timeframes=["1d"],
             start="2024-01-01",
             end="2024-01-31",
-            engine="pynecore",
+            engine="rule_free_engine",
             output_dir=tmp_path / "out",
             save_sqlite=False,
             rules=_GRID_RULES,

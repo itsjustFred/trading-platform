@@ -1,7 +1,7 @@
 [project]
 name = "trading-platform"
 version = "0.1.0"
-description = "Universal backtesting framework with multi-engine support and trade viewer"
+description = "Universal backtesting framework with a native engine and trade viewer"
 # Capped below 3.13 (decision on #298): 3.12 is the only tested interpreter -
 # the CI matrix, mypy python_version and ruff target all say 3.12, and
 # viewer/main.py's ThreadPoolExecutor mirror validates sys.version_info ==
@@ -34,6 +34,9 @@ dependencies = [
     "python-multipart>=0.0.9,<1",
     "websockets>=16.0,<18",
     "sqlmodel>=0.0.22,<1",
+    # Held below 3 on purpose (#709), do not raise it with a routine update: 3.x rejects
+    # options shared/sentry.py passes (the process does not start), and its replacement for
+    # send_default_pii=False collects more data by default. See docs/dependency-security.md.
     "sentry-sdk[fastapi]>=2.35.0,<3",
     "apscheduler>=3.10,<4",
     "discord.py>=2.4,<3",
@@ -56,8 +59,6 @@ dependencies = [
 ]
 
 [project.optional-dependencies]
-lean = ["lean>=1.0,<2"]
-pynecore = ["pynesys-pynecore[cli]>=0.1.0,<7"]
 ctrader = [
     "ctrader-open-api>=0.9.2,<1",
     "twisted>=24.3.0,<25",
@@ -65,7 +66,9 @@ ctrader = [
     "protobuf>=3.20,<7",
 ]
 dev = [
-    "pytest>=8.0,<10",
+    # 9.1.0 and 9.1.1 drop the fixtures of a subdirectory conftest.py for some
+    # path orders (pytest #14635), so the tests/strategies data gate did not run.
+    "pytest>=9.2.0,<10",
     "pytest-playwright>=0.7.0,<1",
     "pytest-xdist>=3.6.0,<4",
     "pytest-json-report>=1.5.0,<2",
@@ -78,7 +81,7 @@ dev = [
     # the gate (or start passing locally) without a deliberate bump.
     "mypy==2.4.1",
 ]
-all = ["trading-platform[lean,pynecore,ctrader,dev]"]
+all = ["trading-platform[ctrader,dev]"]
 
 [build-system]
 requires = ["hatchling"]
@@ -222,7 +225,7 @@ explicit-preview-rules = true
 #
 #   strategies/*   STRATEGY_META is parsed from source with `ast` WITHOUT
 #                  executing the module (shared/strategy_registry.py), so the
-#                  metadata literal has to sit above the numpy/pynecore imports.
+#                  metadata literal has to sit above the numpy/pandas imports.
 #                  Importing those first would make a metadata read cost a full
 #                  dependency load, and would break the deliberate
 #                  "parse without importing" property the registry depends on.
@@ -241,10 +244,6 @@ explicit-preview-rules = true
 "scripts/*" = ["E402"]
 "signal_bots/registry.py" = ["E402"]
 "viewer/main.py" = ["E402"]
-# pynecore strategies declare inputs as `src = input.source(...)` default
-# arguments; that call IS the framework's declaration API and must run at
-# definition time, so B008 is a false positive there.
-"strategies/pynecore_*/*" = ["B008"]
 # Test doubles: class-level mutable attributes are per-test fixtures that are
 # never shared across instances in a way that matters, test subprocesses
 # are asserted on via returncode/output rather than check=True, and tests

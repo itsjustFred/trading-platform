@@ -3,6 +3,7 @@
 ## Quelle
 - Original: NT8 `optimized_version_vola_breackout nt8.txt` (VolaBreakout: Tages-ATR-Breakout um den RTH-Open)
 - Discord: `https://discord.com/channels/1230977283888648315/1342609786633584670/1433816630118449322`
+- Version: 1.2.1 (ein Entry aus dem Warm-up vor dem Trading-Start oeffnet keine simulierte Position mehr, #849)
 - Konvertiert: 2026-03-08, source-faithful Rewrite: 2026-09-09 (inventierter ATR-Regime-Filter und MT5-Clock entfernt); Version 1.2.0: Exit-Signale eine Bar frueher fuer Next-Open-Fills
 
 ## Kernlogik

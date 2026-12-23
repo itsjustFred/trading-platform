@@ -351,7 +351,9 @@ vs. signal price), `execution_slippage_bps` (fill vs. the same quote) and `sprea
 `NULL` when their inputs are missing. Only `signal_delay_bps + execution_slippage_bps`
 gives the total cost - the spread sits in both terms and would be counted twice. A fill
 without a usable quote snapshot sets `quote_snapshot_missing=true` - missing data is
-marked, never read as 0.
+marked, never read as 0. The Live pages' **Slippage** money column uses the opposite
+sign convention to these adverse-positive bps: positive means in our favour (better than
+the signal price), negative means worse (#799).
 
 ## Pre-Submit Hard Caps (#302)
 
@@ -532,7 +534,9 @@ Alpaca accepts bracket/OTO entries only in whole shares and with SL/TP on the pr
 (0.01 from 1 USD, 0.0001 below that). `AlpacaLiveAdapter` normalizes every entry before it
 is persisted: the risk-sized `qty` is rounded **down** to whole shares (below 1 share → refused),
 and SL and TP are rounded **toward the entry**. The actual risk therefore never exceeds the
-sized budget. Exit-only orders themselves stay simple market/limit close orders; a
+sized budget. An exit-only order capped to the broker position or floored to the quantity
+step persists that submitted qty too, so a full fill of it does not read as partly unfilled
+(#578). Exit-only orders themselves stay simple market/limit close orders; a
 **partial** exit-only order first releases the position's reserved bracket/OCO
 protection and places a new OCO for the remaining quantity at the original SL/TP
 (or the current trailing level) (#145/#350) - a persisted `exit_reprotection`
@@ -617,7 +621,7 @@ The three cases this file used to list as a wish list are pinned on main as foll
 | Case (former wish list) | Pinned by |
 |---|---|
 | Identical inputs → identical output between `RiskEngine.calculate_position_size` and the live path `size_live_signal_for_submission` | `tests/test_risk_consistency.py::test_risk_engine_and_live_size_match_for_valid_signals` (parametrized buy/sell) |
-| Both paths use the same `RiskConfig` dataclass defaults | Structural, not a test: there is one `risk/config.py::RiskConfig`, and `RiskEngine()` falls back to `RiskConfig()` itself, so the two paths cannot hold different defaults |
+| Both paths use the same `RiskConfig` dataclass defaults | Structural, not a test: there is one `risk/config.py::RiskConfig`, and `RiskEngine()` falls back to `RiskConfig()` itself, so the two paths cannot hold different *raw* defaults. Effective notional-cap resolution still differs by path: live resolves an unset `max_notional_per_trade` to `1.0` while the native engine/signal replay resolve it to the `max_leverage` bound — see `risk/config.py::effective_max_notional_per_trade`. |
 | Strict stop-direction check enforced in the live path | `tests/test_risk_consistency.py::test_live_size_rejects_wrong_stop_direction`; the backtest side of the same divergence: `tests/test_risk_consistency.py::test_backtest_engine_allows_wrong_stop_direction` |
 | Fallback stop used for sizing (percent fallback, no ATR in metadata) | `tests/test_live_sizing_single_resolver.py::test_daemon_fallback_stop_is_submitted_and_used_for_sizing` and `tests/test_live_sizing_single_resolver.py::test_gate_measures_against_the_fallback_stop_sizing_used` |
 

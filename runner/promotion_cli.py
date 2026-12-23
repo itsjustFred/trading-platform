@@ -18,7 +18,11 @@ import json
 import sys
 from typing import Any
 
-from runner.promotion_enforcement import PromotionTargetError, signal_bot_target, strategy_target
+from runner.promotion_enforcement import (
+    PromotionTargetError,
+    signal_bot_target,
+    strategy_promotion_target,
+)
 from runner.promotion_gate import (
     InvalidPromotionError,
     PaperTradingEvidence,
@@ -38,8 +42,8 @@ def add_promote_parser(subparsers: Any) -> argparse.ArgumentParser:
         help="Promote a strategy or signal bot to production (real-money accounts)",
         description=(
             "Record a promotion in the ledger next to the promoted file. The "
-            "promotion is bound to the file's SHA256 and to the parameter set; "
-            "all three pieces of evidence are required."
+            "promotion is bound to the file's SHA256, to the parameter set and to the "
+            "repository modules the file imports; all three pieces of evidence are required."
         ),
     )
     target = parser.add_mutually_exclusive_group(required=True)
@@ -158,7 +162,7 @@ def record_promotion(args: argparse.Namespace) -> dict[str, Any]:
                     "--params applies to --signal-processor only; a strategy is "
                     "promoted with its STRATEGY_META defaults"
                 )
-            target = strategy_target(args.strategy)
+            target = strategy_promotion_target(args.strategy)
     except PromotionTargetError as exc:
         raise InvalidPromotionError(str(exc)) from exc
 
@@ -198,6 +202,7 @@ def record_promotion(args: argparse.Namespace) -> dict[str, Any]:
         parameters=target.parameters,
         evidence=evidence,
         promoted_by=args.promoted_by,
+        imported_modules_sha256=target.imported_modules_sha256,
         root=target.root,
         thresholds=load_promotion_thresholds(),
     )

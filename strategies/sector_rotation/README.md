@@ -2,6 +2,7 @@
 
 ## Quelle
 - Original: `desenyon/quantconnect-strategies` — `sector_rotation_strategy.py` (11-Sektoren-Portfolio mit Regime-Tabellen)
+- Version: 1.2.1 (ein Entry aus dem Warm-up vor dem Trading-Start oeffnet keine simulierte Position mehr, #849)
 - Konvertiert: 2026-03-08, korrigiert: 2026-09-09 (erfundener ATR-Stop sowie Mom63/10d-Exits default-OFF, ATR auf Wilder)
 
 ## Kernlogik

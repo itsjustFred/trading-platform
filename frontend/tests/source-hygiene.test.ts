@@ -22,13 +22,17 @@ test("live deployment controls sit above the card overlay link and offer resume"
 
   // A resume (play) control must exist for PAUSED deployments.
   assert.match(liveHub, /onPlay/);
-  assert.match(liveHub, /handleControl\("play"/);
+  // Resume confirms first (PR #750, pinned in liveControlConfirmation.test.ts):
+  // the play action is queued for the confirm dialog, then sent.
+  assert.match(liveHub, /setPendingControl\(\{ action: "play"/);
+  assert.match(liveHub, /handleControl\(action, card\)/);
   assert.match(liveHub, /Play/);
 });
 
 test("live hub surfaces a broker-reconciliation entry halt", async () => {
+  // The halt badge moved with the deployments table (features/live/); only the path changed.
   const types = stripComments(await read("../src/api/types.ts"));
-  const liveHub = await read("../src/pages/LiveHub.tsx");
+  const liveHub = await read("../src/features/live/DeploymentsTable.tsx");
 
   for (const field of [
     "entries_halted",
@@ -70,19 +74,6 @@ test("live hub does not refetch on every websocket message", async () => {
   assert.doesNotMatch(streamEffect[0], /refreshDeployments\(/);
 });
 
-test("live detail replay modal fetches signal processors once per open", async () => {
-  const liveDetail = await read("../src/pages/LiveDetail.tsx");
-
-  // The old loop guarded on and depended on its own loading flag.
-  assert.doesNotMatch(liveDetail, /replayModalOpen, signalProcessorsLoading\]/);
-  assert.doesNotMatch(
-    liveDetail,
-    /if \(!replayModalOpen \|\| signalProcessorsLoading\)/,
-  );
-  // Fetching must still happen when the modal opens.
-  assert.match(liveDetail, /getSignalProcessors/);
-});
-
 test("live streams keep the last payload across non-data envelopes", async () => {
   const liveStreams = await read("../src/hooks/liveStreams.ts");
 
@@ -103,7 +94,7 @@ test("live terminal delegates to the reconnecting websocket hook", async () => {
 test("request storms are debounced", async () => {
   const loggingPage = await read("../src/pages/LoggingPage.tsx");
   const downloadModal = await read("../src/components/DownloadModal.tsx");
-  const createBacktestModal = await read("../src/components/CreateBacktestModal.tsx");
+  const createBacktestModal = await read("../src/features/backtests/useBacktestData.ts");
 
   // LoggingPage: search must be debounced before it drives the fetch effect.
   assert.match(loggingPage, /useDebouncedValue\(search/);
@@ -283,4 +274,12 @@ test("an absent portfolio metric is never coerced to a numeric zero", async () =
 
   // The contribution table cell must use the same marker as its neighbours.
   assert.match(page, /row\.sharpe_ratio != null[\s\S]{0,120}UNAVAILABLE_STAT_TEXT/);
+});
+
+test("trade viewer reloads a new backtest at the trade number in its URL", async () => {
+  const page = await read("../src/pages/TradeChartPage.tsx");
+  // A ref initialised once from the first URL would reopen the next backtest
+  // at the previous backtest's trade number.
+  assert.doesNotMatch(page, /initialNrRef/);
+  assert.match(page, /urlNrRef\.current = nr;/);
 });

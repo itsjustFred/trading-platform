@@ -1,15 +1,18 @@
+"""Build the overview artifact of the Matrix page from a matrix output directory."""
+
 from __future__ import annotations
 
+import argparse
 import json
 import math
 from datetime import datetime, timezone
 from pathlib import Path
 from statistics import mean, pstdev
+from typing import Any
 
-BASE = Path('/mnt/block-volume-data/backtests/matrix_runner_v2')
+DEFAULT_BASE = Path('/mnt/block-volume-data/backtests/matrix_runner_v2')
+DEFAULT_OUT = Path(__file__).resolve().parents[1] / 'frontend' / 'public' / 'matrix-grid-overview.json'
 _TRADES_SUFFIX = '.trades.json'
-REPORT_PATH = BASE / 'matrix_run_report.json'
-OUT_PATH = Path('/home/ubuntu/Desktop/trading-platform/frontend/public/matrix-grid-overview.json')
 
 TF_ORDER = {'1m': 1, '5m': 2, '15m': 3, '1h': 4, '4h': 5, '1d': 6}
 
@@ -52,7 +55,21 @@ def compute_psr_from_trades(output_path: str, capital: float | None) -> float | 
             payload = json.load(fh)
     except Exception:
         return None
-    trades = payload.get('trades') if isinstance(payload, dict) else None
+    if not isinstance(payload, dict):
+        return None
+    # The run's own PSR (computed by the engine stats from the equity curve)
+    # is the number the backtest page shows; the per-trade estimate below
+    # annualises trade returns with a daily sqrt(252) and saturates near 1.0,
+    # so it is only a fallback for artifacts written without a PSR.
+    stats = payload.get('stats')
+    if isinstance(stats, dict):
+        undefined = stats.get('undefined_metrics')
+        if 'psr' in stats or (isinstance(undefined, list) and 'psr' in undefined):
+            # The engine either measured PSR or declared it undefined; an
+            # estimate must not replace a declared "unknown".
+            own_psr = as_float(stats.get('psr'), None)
+            return own_psr if own_psr is not None and 0.0 <= own_psr <= 1.0 else None
+    trades = payload.get('trades')
     if not isinstance(trades, list):
         return None
     meta_value = payload.get('meta')
@@ -81,6 +98,27 @@ def compute_psr_from_trades(output_path: str, capital: float | None) -> float | 
         return None
     psr = normal_cdf(sharpe / math.sqrt(variance))
     return psr if math.isfinite(psr) else None
+
+
+def rejected_signal_count(output_path: str) -> int | None:
+    """Entries the run refused because their stop equalled the entry price (#801).
+
+    The engine writes ``stats.rejected_signals`` only when it refused one, so a
+    readable artifact without it means 0; an unreadable one means unknown.
+    """
+    try:
+        with Path(output_path).open('r', encoding='utf-8') as fh:
+            payload = json.load(fh)
+    except (OSError, json.JSONDecodeError):
+        return None
+    stats = payload.get('stats') if isinstance(payload, dict) else None
+    if not isinstance(stats, dict):
+        return None
+    rejected = stats.get('rejected_signals')
+    if rejected is None:
+        return 0
+    count = rejected.get('count') if isinstance(rejected, dict) else None
+    return count if isinstance(count, int) and not isinstance(count, bool) and count >= 0 else None
 
 
 def load_backtest_id(output_path: str, fallback: str | None = None) -> str:
@@ -171,139 +209,198 @@ def build_summary(rows):
     }
 
 
-with REPORT_PATH.open('r', encoding='utf-8') as fh:
-    report = json.load(fh)
+def load_report(base: Path) -> dict[str, Any]:
+    """The run report of ``base``, or one derived from its strategy directories.
 
-symbols_seen: set[str] = set()
-strategy_summaries = {}
-rows = []
-blocked = []
+    ``runner.cli matrix`` writes no ``matrix_run_report.json``; each strategy
+    directory with a ``grid_summary.json`` is then a finished strategy, and the
+    strategies ``matrix_summary.json`` names as skipped are listed as blocked.
+    """
+    path = base / 'matrix_run_report.json'
+    if path.exists():
+        with path.open('r', encoding='utf-8') as fh:
+            return json.load(fh)
+    items: list[dict[str, Any]] = []
+    started: list[str] = []
+    for summary_path in sorted(base.glob('*/grid_summary.json')):
+        with summary_path.open('r', encoding='utf-8') as fh:
+            runs = [run for run in json.load(fh).get('runs', []) if isinstance(run, dict)]
+        good = sum(run.get('status') in {'ok', 'skipped_existing'} for run in runs)
+        started.extend(run['started_at'] for run in runs if run.get('started_at'))
+        finished = max((run.get('finished_at') or '' for run in runs), default='') or None
+        items.append({
+            'strategy': summary_path.parent.name,
+            'status': 'done',
+            'ok': good,
+            'failed': len(runs) - good,
+            'skipped_existing': sum(run.get('status') == 'skipped_existing' for run in runs),
+            'requested': len(runs),
+            'trades': len(list(summary_path.parent.glob(f'*{_TRADES_SUFFIX}'))),
+            'completed_at': finished,
+            'updated_at': finished,
+        })
+    if not items:
+        raise SystemExit(f'{base} holds neither a matrix_run_report.json nor a */grid_summary.json')
+    matrix_summary = base / 'matrix_summary.json'
+    if matrix_summary.exists():
+        with matrix_summary.open('r', encoding='utf-8') as fh:
+            skipped = json.load(fh).get('skipped_strategies') or []
+        items.extend(
+            {'strategy': entry.get('strategy'), 'status': entry.get('status'), 'blocked_reason': entry.get('error')}
+            for entry in skipped
+        )
+    updated_at = max((item.get('updated_at') or '' for item in items), default='') or None
+    return {'strategies': items, 'started_at': min(started, default=None), 'updated_at': updated_at}
 
-for item in report.get('strategies', []):
-    strategy = item.get('strategy')
-    if not strategy:
-        continue
-    status = item.get('status')
-    if status != 'done':
-        blocked.append({
-            'strategy': strategy,
-            'status': status,
-            'ok': item.get('ok'),
-            'failed': item.get('failed'),
-            'requested': item.get('requested'),
-            'trades': item.get('trades'),
-            'blocked_reason': item.get('blocked_reason'),
-            'updated_at': item.get('updated_at'),
-        })
-        continue
-    summary_path = BASE / strategy / 'grid_summary.json'
-    if not summary_path.exists():
-        blocked.append({
-            'strategy': strategy,
-            'status': 'missing_grid_summary',
-            'ok': item.get('ok'),
-            'failed': item.get('failed'),
-            'requested': item.get('requested'),
-            'trades': item.get('trades'),
-            'blocked_reason': f'{summary_path} not found',
-            'updated_at': item.get('updated_at'),
-        })
-        continue
-    with summary_path.open('r', encoding='utf-8') as fh:
-        grid = json.load(fh)
-    capital = as_float(grid.get('capital'), 100000.0)
-    strategy_rows = []
-    for run in grid.get('runs', []):
-        if not isinstance(run, dict):
+
+def build_overview(base: Path) -> dict[str, Any]:
+    """The overview payload for the matrix output directory ``base``."""
+    report = load_report(base)
+
+    symbols_seen: set[str] = set()
+    strategy_summaries = {}
+    rows = []
+    blocked = []
+
+    for item in report.get('strategies', []):
+        strategy = item.get('strategy')
+        if not strategy:
             continue
-        symbol = run.get('symbol') or ''
-        tf = run.get('timeframe') or ''
-        symbols_seen.add(symbol)
-        duration = parse_minutes(run.get('started_at'), run.get('finished_at'))
-        psr = compute_psr_from_trades(run.get('output') or '', capital)
-        # grid_summary.json rows carry the canonical ``sharpe_ratio`` spelling
-        # (runner/backtest_grid.py::read_backtest_stats); ``sharpe`` is only a
-        # legacy fallback for artifacts written before the rename.
-        sharpe = run.get('sharpe_ratio')
-        if sharpe is None:
-            sharpe = run.get('sharpe')
-        backtest_id = str(run.get('backtest_id') or '').strip() or load_backtest_id(run.get('output') or '', run.get('run_id'))
-        row = {
-            'strategy': strategy,
-            'status': run.get('status'),
-            'symbol': symbol,
-            'timeframe': tf,
-            'run_id': run.get('run_id'),
-            'backtest_id': backtest_id,
-            'output': run.get('output'),
-            'trade_data_available': bool(run.get('trade_data_available', True) and run.get('output')),
-            'started_at': run.get('started_at'),
-            'finished_at': run.get('finished_at'),
-            'duration_minutes': round(duration, 2) if duration is not None else None,
-            'total_trades': (
-                int(run['total_trades'])
-                if isinstance(run.get('total_trades'), (int, float))
-                and not isinstance(run.get('total_trades'), bool)
-                and math.isfinite(run['total_trades'])
-                else None
-            ),
-            'total_pnl': safe_round(as_float(run.get('total_pnl'), None), 2),
-            # None, not 0: a failed cell never measured these, and a stored 0
-            # would print "+0.00%" beside the cell's other em-dashes (G22).
-            'net_profit_pct': safe_round(as_float(run.get('net_profit_pct'), None), 4),
-            'sharpe': safe_round(as_float(sharpe, None), 4),
-            'cagr': safe_round(as_float(run.get('cagr'), None), 4),
-            'max_drawdown_pct': safe_round(as_float(run.get('max_drawdown_pct'), None), 4),
-            'win_rate': safe_round(as_float(run.get('win_rate'), None), 4),
-            'psr': safe_round(psr, 4),
-            'daily_return_count': run.get('daily_return_count'),
-            'returncode': run.get('returncode'),
-            'matrix_csv': grid.get('matrix_csv'),
-        }
-        rows.append(row)
-        strategy_rows.append(row)
-    summary = build_summary(strategy_rows)
-    if summary:
-        summary.update({
-            'strategy': strategy,
-            'status': status,
-            'ok': item.get('ok'),
-            'failed': item.get('failed'),
-            'skipped_existing': item.get('skipped_existing'),
-            'requested': item.get('requested'),
-            'trades': item.get('trades'),
-            'completed_at': item.get('completed_at'),
-            'updated_at': item.get('updated_at'),
-            'matrix_csv': strategy_rows[0].get('matrix_csv') if strategy_rows else None,
-        })
-    strategy_summaries[strategy] = summary
+        status = item.get('status')
+        if status != 'done':
+            blocked.append({
+                'strategy': strategy,
+                'status': status,
+                'ok': item.get('ok'),
+                'failed': item.get('failed'),
+                'requested': item.get('requested'),
+                'trades': item.get('trades'),
+                'blocked_reason': item.get('blocked_reason'),
+                'updated_at': item.get('updated_at'),
+            })
+            continue
+        summary_path = base / strategy / 'grid_summary.json'
+        if not summary_path.exists():
+            blocked.append({
+                'strategy': strategy,
+                'status': 'missing_grid_summary',
+                'ok': item.get('ok'),
+                'failed': item.get('failed'),
+                'requested': item.get('requested'),
+                'trades': item.get('trades'),
+                'blocked_reason': f'{summary_path} not found',
+                'updated_at': item.get('updated_at'),
+            })
+            continue
+        with summary_path.open('r', encoding='utf-8') as fh:
+            grid = json.load(fh)
+        capital = as_float(grid.get('capital'), 100000.0)
+        strategy_rows = []
+        for run in grid.get('runs', []):
+            if not isinstance(run, dict):
+                continue
+            symbol = run.get('symbol') or ''
+            tf = run.get('timeframe') or ''
+            symbols_seen.add(symbol)
+            duration = parse_minutes(run.get('started_at'), run.get('finished_at'))
+            psr = compute_psr_from_trades(run.get('output') or '', capital)
+            # grid_summary.json rows carry the canonical ``sharpe_ratio`` spelling
+            # (runner/backtest_grid.py::read_backtest_stats); ``sharpe`` is only a
+            # legacy fallback for artifacts written before the rename.
+            sharpe = run.get('sharpe_ratio')
+            if sharpe is None:
+                sharpe = run.get('sharpe')
+            backtest_id = str(run.get('backtest_id') or '').strip() or load_backtest_id(run.get('output') or '', run.get('run_id'))
+            row = {
+                'strategy': strategy,
+                'status': run.get('status'),
+                'symbol': symbol,
+                'timeframe': tf,
+                'run_id': run.get('run_id'),
+                'backtest_id': backtest_id,
+                'output': run.get('output'),
+                'trade_data_available': bool(run.get('trade_data_available', True) and run.get('output')),
+                'started_at': run.get('started_at'),
+                'finished_at': run.get('finished_at'),
+                'duration_minutes': round(duration, 2) if duration is not None else None,
+                'total_trades': (
+                    int(run['total_trades'])
+                    if isinstance(run.get('total_trades'), (int, float))
+                    and not isinstance(run.get('total_trades'), bool)
+                    and math.isfinite(run['total_trades'])
+                    else None
+                ),
+                'rejected_signals': rejected_signal_count(run.get('output') or ''),
+                'total_pnl': safe_round(as_float(run.get('total_pnl'), None), 2),
+                # None, not 0: a failed cell never measured these, and a stored 0
+                # would print "+0.00%" beside the cell's other em-dashes (G22).
+                'net_profit_pct': safe_round(as_float(run.get('net_profit_pct'), None), 4),
+                'sharpe': safe_round(as_float(sharpe, None), 4),
+                'cagr': safe_round(as_float(run.get('cagr'), None), 4),
+                'max_drawdown_pct': safe_round(as_float(run.get('max_drawdown_pct'), None), 4),
+                'win_rate': safe_round(as_float(run.get('win_rate'), None), 4),
+                'psr': safe_round(psr, 4),
+                'daily_return_count': run.get('daily_return_count'),
+                'returncode': run.get('returncode'),
+                'matrix_csv': grid.get('matrix_csv'),
+            }
+            rows.append(row)
+            strategy_rows.append(row)
+        summary = build_summary(strategy_rows)
+        if summary:
+            summary.update({
+                'strategy': strategy,
+                'status': status,
+                'ok': item.get('ok'),
+                'failed': item.get('failed'),
+                'skipped_existing': item.get('skipped_existing'),
+                'requested': item.get('requested'),
+                'trades': item.get('trades'),
+                'completed_at': item.get('completed_at'),
+                'updated_at': item.get('updated_at'),
+                'matrix_csv': strategy_rows[0].get('matrix_csv') if strategy_rows else None,
+            })
+        strategy_summaries[strategy] = summary
 
-symbol_order = {symbol: idx for idx, symbol in enumerate(sorted(symbols_seen))}
-strategy_order = [s['strategy'] for s in strategy_summaries.values()]
-rows.sort(key=lambda r: (strategy_order.index(r['strategy']), symbol_order.get(r['symbol'], 999), TF_ORDER.get(r['timeframe'], 99), r['symbol'], r['timeframe']))
-summaries = [strategy_summaries[k] for k in sorted(strategy_summaries, key=lambda s: strategy_order.index(s))]
+    symbol_order = {symbol: idx for idx, symbol in enumerate(sorted(symbols_seen))}
+    strategy_order = [s['strategy'] for s in strategy_summaries.values()]
+    rows.sort(key=lambda r: (strategy_order.index(r['strategy']), symbol_order.get(r['symbol'], 999), TF_ORDER.get(r['timeframe'], 99), r['symbol'], r['timeframe']))
+    summaries = [strategy_summaries[k] for k in sorted(strategy_summaries, key=lambda s: strategy_order.index(s))]
 
-overview = {
-    'generated_at': datetime.now(timezone.utc).replace(microsecond=0, tzinfo=None).isoformat() + 'Z',
-    'source': str(BASE),
-    'report_started_at': report.get('started_at'),
-    'report_updated_at': report.get('updated_at'),
-    'counts': {
-        'strategies_done': len(summaries),
-        'strategies_blocked': len(blocked),
-        'rows': len(rows),
-        'ok_rows': sum(1 for r in rows if r.get('status') == 'ok'),
-        'failed_rows': sum(1 for r in rows if r.get('status') == 'failed'),
-        'symbols': sorted(symbols_seen),
-    },
-    'strategy_summaries': summaries,
-    'blocked_strategies': blocked,
-    'rows': rows,
-}
+    return {
+        'generated_at': datetime.now(timezone.utc).replace(microsecond=0, tzinfo=None).isoformat() + 'Z',
+        'source': str(base),
+        'report_started_at': report.get('started_at'),
+        'report_updated_at': report.get('updated_at'),
+        'counts': {
+            'strategies_done': len(summaries),
+            'strategies_blocked': len(blocked),
+            'rows': len(rows),
+            # A cell reused by a resumed run is a good result too.
+            'ok_rows': sum(1 for r in rows if r.get('status') in {'ok', 'skipped_existing'}),
+            'failed_rows': sum(1 for r in rows if r.get('status') == 'failed'),
+            'symbols': sorted(symbols_seen),
+        },
+        'strategy_summaries': summaries,
+        'blocked_strategies': blocked,
+        'rows': rows,
+    }
 
-OUT_PATH.parent.mkdir(parents=True, exist_ok=True)
-with OUT_PATH.open('w', encoding='utf-8') as fh:
-    json.dump(overview, fh, indent=2, ensure_ascii=False)
 
-top = sorted(rows, key=lambda r: r['sharpe'] if r['sharpe'] is not None else -1e99, reverse=True)[:5]
-print(json.dumps({'out': str(OUT_PATH), 'counts': overview['counts'], 'top_by_sharpe': top, 'blocked': blocked}, indent=2, ensure_ascii=False))
+def main(argv: list[str] | None = None) -> None:
+    parser = argparse.ArgumentParser(description=__doc__)
+    parser.add_argument('--base', type=Path, default=DEFAULT_BASE, help='matrix output directory (default: %(default)s)')
+    parser.add_argument('--out', type=Path, default=DEFAULT_OUT, help='overview file to write (default: %(default)s)')
+    args = parser.parse_args(argv)
+
+    overview = build_overview(args.base)
+    args.out.parent.mkdir(parents=True, exist_ok=True)
+    with args.out.open('w', encoding='utf-8') as fh:
+        json.dump(overview, fh, indent=2, ensure_ascii=False)
+
+    top = sorted(overview['rows'], key=lambda r: r['sharpe'] if r['sharpe'] is not None else -1e99, reverse=True)[:5]
+    print(json.dumps({'out': str(args.out), 'counts': overview['counts'], 'top_by_sharpe': top, 'blocked': overview['blocked_strategies']}, indent=2, ensure_ascii=False))
+
+
+if __name__ == '__main__':
+    main()

@@ -7,7 +7,6 @@ import errno
 import json
 import math
 import os
-import re
 import stat
 import subprocess
 import sys
@@ -17,7 +16,6 @@ import traceback
 import uuid
 from collections.abc import Iterator
 from dataclasses import dataclass
-from datetime import datetime
 from pathlib import Path
 from typing import (
     Any,
@@ -36,19 +34,12 @@ from fastapi.responses import StreamingResponse
 from pydantic import Field as PydanticField
 from sqlmodel import SQLModel
 
-from data_tools.signal_import import load_signals_from_csv
-from live_runner.ledger.store import list_live_signals_for_replay
-from risk.config import RiskConfig
 from runner.agent_process import build_backtest_child_env
 from runner.capm import (
     align_return_series,
     calculate_capm,
 )
 from runner.engines.base import native_strategy_parameter_errors
-from runner.engines.signal_replay_adapter import (
-    ReplaySignal,
-    SignalReplayAdapter,
-)
 from runner.grid_identity import (
     data_staleness_reason,
     read_identity,
@@ -94,75 +85,13 @@ class CapmRegressionLine(SQLModel):
     intercept: float
 
 class CapmResponse(SQLModel):
-    alpha: float
-    beta: float
-    r_squared: float
-    p_value: float
+    alpha: float | None
+    beta: float | None
+    r_squared: float | None
+    p_value: float | None
     scatter_data: list[CapmScatterPoint]
-    regression_line: CapmRegressionLine
+    regression_line: CapmRegressionLine | None
     benchmark_symbol: str
-
-class SignalReplayInput(SQLModel):
-    timestamp: str
-    symbol: str
-    action: str
-    entry_price: float
-    stop_loss: float | None = None
-    take_profit: float | None = None
-    timeframe: str | None = None
-    source: str | None = None
-    signal_metadata: dict[str, Any] = PydanticField(default_factory=dict, alias="metadata")
-
-class BacktestRunSignalsRequest(SQLModel):
-    signals: list[SignalReplayInput] = []
-    signal_source: str | None = None
-    signal_processor: str | None = None
-    account_id: str | None = None
-    start_date: str
-    end_date: str
-    timeframe: str = "1h"
-    capital: float = 100000.0
-    risk_per_trade_pct: float | None = None
-    max_position_pct: float | None = None
-    max_positions: int | None = None
-    # #240: per-position notional ceiling as a fraction of equity; values
-    # above 1 are leverage bounded by max_leverage (1x when unset).
-    max_notional_per_trade: float | None = None
-    max_leverage: float | None = None
-    auto_download: bool = True
-    # #130: optional fill-price slippage declaration (same spellings as the
-    # CLI); absent means the per-asset-class auto model.
-    slippage: str | None = None
-    slippage_bps: float | None = None
-    slippage_default_bps: float | None = None
-    # #361/#84: the replay adapter fails closed without an explicit fee
-    # declaration; the viewer requires the caller to declare costs up front —
-    # fees_zero for a conscious no-cost run, or fee_rate/fee_flat_per_trade.
-    fee_rate: float | bool | None = None
-    fee_flat_per_trade: float | bool | None = None
-    fees_zero: bool = False
-
-class BacktestRunFromSignalsRequest(SQLModel):
-    signal_source: str = "csv"
-    filepath: str = ""
-    signal_processor: str | None = None
-    account_id: str | None = None
-    start_date: str
-    end_date: str
-    timeframe: str = ""
-    capital: float = 100000.0
-    risk_per_trade_pct: float | None = None
-    max_position_pct: float | None = None
-    max_positions: int | None = None
-    max_notional_per_trade: float | None = None
-    max_leverage: float | None = None
-    auto_download: bool = True
-    slippage: str | None = None
-    slippage_bps: float | None = None
-    slippage_default_bps: float | None = None
-    fee_rate: float | bool | None = None
-    fee_flat_per_trade: float | bool | None = None
-    fees_zero: bool = False
 
 class BacktestsListResponse(SQLModel):
     items: list[dict[str, Any]]
@@ -774,89 +703,6 @@ def _delete_backtest_with_artifacts(backtest_id: str) -> dict[str, Any]:
         _remove_backtest_meta_cache(normalized_id)
     return result
 
-def _parse_request_date(value: str, *, field_name: str, end_of_day: bool = False) -> datetime:
-    text = str(value or "").strip()
-    if not text:
-        raise HTTPException(status_code=400, detail=f"{field_name} is required")
-    parsed = pd.to_datetime(text, utc=True, errors="coerce")
-    if pd.isna(parsed):
-        raise HTTPException(status_code=400, detail=f"Invalid {field_name}: {value}")
-    timestamp = pd.Timestamp(parsed)
-    if end_of_day and re.fullmatch(r"\d{4}-\d{2}-\d{2}", text):
-        timestamp = timestamp + pd.Timedelta(days=1) - pd.Timedelta(microseconds=1)
-    return timestamp.to_pydatetime()
-
-def _normalize_replay_signal_payload(
-    payload: SignalReplayInput,
-    *,
-    default_timeframe: str,
-) -> dict[str, Any]:
-    signal_time = _parse_request_date(payload.timestamp, field_name="signals.timestamp")
-    symbol = str(payload.symbol or "").strip().upper()
-    if not symbol:
-        raise HTTPException(status_code=400, detail="signals.symbol is required")
-    action = str(payload.action or "").strip().lower()
-    if action not in {"buy", "sell", "long", "short"}:
-        raise HTTPException(status_code=400, detail=f"Unsupported signal action '{payload.action}'")
-    entry_price = _vh._safe_float(payload.entry_price, 0.0)
-    if entry_price <= 0:
-        raise HTTPException(status_code=400, detail="signals.entry_price must be > 0")
-    metadata = (
-        payload.signal_metadata
-        if isinstance(payload.signal_metadata, dict)
-        else {}
-    )
-    return {
-        "timestamp": signal_time,
-        "symbol": symbol,
-        "action": "buy" if action in {"buy", "long"} else "sell",
-        "entry_price": entry_price,
-        "stop_loss": payload.stop_loss,
-        "take_profit": payload.take_profit,
-        "timeframe": _vh.normalize_timeframe(str(payload.timeframe or metadata.get("timeframe") or default_timeframe))
-        or default_timeframe,
-        "source": str(payload.source or metadata.get("source") or "manual").lower(),
-        "metadata": dict(metadata),
-    }
-
-def _signal_has_intraday_timestamp(payload: dict[str, Any]) -> bool:
-    raw_timestamp = payload.get("timestamp")
-    parsed = pd.to_datetime(raw_timestamp, utc=True, errors="coerce")
-    if pd.isna(parsed):
-        return False
-    ts = pd.Timestamp(parsed)
-    return bool(ts.hour or ts.minute or ts.second)
-
-def _resolve_signal_replay_timeframe(
-    *,
-    requested_timeframe: str | None,
-    normalized_signals: list[dict[str, Any]],
-    fallback: str = "1h",
-) -> str:
-    requested = _vh.normalize_timeframe(str(requested_timeframe or "").strip())
-    if requested:
-        return requested
-
-    intraday_timeframes = {"1m", "5m", "15m", "30m", "1h", "4h"}
-    has_intraday = False
-    for candidate in normalized_signals:
-        signal_timeframe = _vh.normalize_timeframe(str(candidate.get("timeframe") or "").strip())
-        if signal_timeframe in intraday_timeframes:
-            has_intraday = True
-            break
-        if _signal_has_intraday_timestamp(candidate):
-            has_intraday = True
-            break
-
-    if has_intraday:
-        return "1m"
-    if normalized_signals:
-        return "1d"
-    return _vh.normalize_timeframe(fallback) or fallback
-
-def _signal_replay_task_name(source_label: str) -> str:
-    return f"Signal replay ({source_label})"
-
 def _returns_from_equity_curve(equity_curve: list[_vh.EquityPoint]) -> pd.Series:
     if len(equity_curve) < 2:
         raise ValueError("Backtest has insufficient equity history for CAPM")
@@ -1063,6 +909,34 @@ def _matrix_result_response(filename: str, *, not_found_detail: str) -> _MatrixC
         },
     )
 
+_ARTIFACT_IDENTITY_CACHE: dict[str, tuple[tuple[int, int], dict[str, Any] | None]] = {}
+_ARTIFACT_IDENTITY_CACHE_LOCK = threading.Lock()
+
+
+def _artifact_identity(artifact: Path) -> dict[str, Any] | None:
+    """``read_identity`` for a grid artifact, re-read only when the file changes.
+
+    Artifacts can hold tens of thousands of trades, so parsing all of them on
+    every overview request took most of a minute. The identity lives inside
+    the file, so (mtime, size) is a sound key; the data fingerprints it names
+    are still re-checked by ``data_staleness_reason`` on every call.
+    """
+    key = str(artifact)
+    try:
+        stat = artifact.stat()
+    except OSError:
+        return read_identity(artifact)
+    signature = (int(stat.st_mtime_ns), int(stat.st_size))
+    with _ARTIFACT_IDENTITY_CACHE_LOCK:
+        cached = _ARTIFACT_IDENTITY_CACHE.get(key)
+    if cached is not None and cached[0] == signature:
+        return cached[1]
+    identity = read_identity(artifact)
+    with _ARTIFACT_IDENTITY_CACHE_LOCK:
+        _ARTIFACT_IDENTITY_CACHE[key] = (signature, identity)
+    return identity
+
+
 def _stale_grid_findings(
     rows: list[dict[str, Any]], *, source: str
 ) -> list[dict[str, Any]]:
@@ -1099,7 +973,7 @@ def _stale_grid_findings(
                 {"row": label or output, "output": output, "reason": "artifact is gone"}
             )
             continue
-        reason = data_staleness_reason(read_identity(output))
+        reason = data_staleness_reason(_artifact_identity(artifact))
         if reason:
             findings.append(
                 {"row": label or output, "output": output, "reason": reason}
@@ -1222,7 +1096,7 @@ def _matrix_grid_row_with_trades(row: dict[str, Any], *, trades_limit: int) -> d
 
 @router.get("/api/backtests/matrix/summary")
 async def get_backtest_matrix_summary() -> dict[str, Any]:
-    return _matrix_summary_payload()
+    return await asyncio.to_thread(_matrix_summary_payload)
 
 @router.get("/api/backtests/matrix/matrix.csv", response_class=_MatrixCsvResponse)
 async def get_backtest_matrix_csv() -> _MatrixCsvResponse:
@@ -1239,6 +1113,12 @@ async def get_grid_strategy_detail(
     strategy_id: str,
     trades_limit: int = Query(default=3, ge=0, le=20),
 ) -> dict[str, Any]:
+    # The staleness check reads every grid artifact; on the event loop it
+    # froze every other request for as long as that took.
+    return await asyncio.to_thread(_grid_strategy_payload, strategy_id, trades_limit)
+
+
+def _grid_strategy_payload(strategy_id: str, trades_limit: int) -> dict[str, Any]:
     payload = _load_matrix_grid_overview_payload()
     normalized_strategy = str(strategy_id or "").strip()
     include_all = normalized_strategy.lower() in {"", "all", "*"}
@@ -1271,7 +1151,12 @@ async def get_grid_strategy_detail(
     payload["counts"] = {
         **dict(payload.get("counts") or {}),
         "rows": len(payload["rows"]),
-        "ok_rows": sum(1 for row in payload["rows"] if row.get("status") == "ok"),
+        # A cell reused by a resumed run is a good result too.
+        "ok_rows": sum(
+            1
+            for row in payload["rows"]
+            if str(row.get("status") or "") in {"ok", "skipped_existing"}
+        ),
         "failed_rows": sum(1 for row in payload["rows"] if row.get("status") == "failed"),
         "symbols": sorted({str(row.get("symbol") or "") for row in payload["rows"] if row.get("symbol")}),
     }
@@ -1924,18 +1809,23 @@ async def get_backtest_capm(
         for row in aligned.itertuples(index=False)
     ]
 
-    beta = _vh._safe_float(capm.get("beta"), 0.0)
-    alpha_annualized = _vh._safe_float(capm.get("alpha"), 0.0)
+    beta = _vh._optional_float(capm.get("beta"))
+    alpha_annualized = _vh._optional_float(capm.get("alpha"))
+    regression_line = (
+        CapmRegressionLine(
+            slope=beta,
+            intercept=alpha_annualized / 252.0,
+        )
+        if beta is not None and alpha_annualized is not None
+        else None
+    )
     return CapmResponse(
         alpha=alpha_annualized,
         beta=beta,
-        r_squared=_vh._safe_float(capm.get("r_squared"), 0.0),
-        p_value=_vh._safe_float(capm.get("p_value"), 1.0),
+        r_squared=_vh._optional_float(capm.get("r_squared")),
+        p_value=_vh._optional_float(capm.get("p_value")),
         scatter_data=scatter,
-        regression_line=CapmRegressionLine(
-            slope=beta,
-            intercept=alpha_annualized / 252.0,
-        ),
+        regression_line=regression_line,
         benchmark_symbol=benchmark_symbol,
     )
 
@@ -2137,11 +2027,35 @@ def _replay_timeframe(result: _vh.BacktestResult) -> str:
     raw = configured[0] if configured else "1h"
     return _vh.normalize_timeframe(str(raw or "1h"))
 
+#: Bars kept around the backtest window, for the chart and indicator warm-up.
+_BACKTEST_RANGE_PAD = pd.Timedelta(days=7)
+
+def _load_backtest_ohlcv_df(
+    symbol: str, timeframe: str, result: _vh.BacktestResult
+) -> pd.DataFrame | None:
+    """The whole series, or the backtest window when the series is too large (#805)."""
+    df = _vh.legacy_viewer._load_ohlcv_df(symbol, timeframe)
+    if df is not None:
+        return df
+    bounds = pd.to_datetime(
+        pd.Series([str(result.meta.backtest_start or ""), str(result.meta.backtest_end or "")]),
+        utc=True,
+        errors="coerce",
+        format="ISO8601",
+    )
+    if bounds.isna().any():
+        return None
+    return _vh.legacy_viewer._load_ohlcv_df(
+        symbol,
+        timeframe,
+        time_range=(bounds[0] - _BACKTEST_RANGE_PAD, bounds[1] + _BACKTEST_RANGE_PAD),
+    )
+
 def _load_symbol_ohlcv_with_details(
     symbol: str, timeframe: str, result: _vh.BacktestResult
 ) -> tuple[pd.DataFrame | None, dict[str, Any] | None]:
     """Load a symbol frame, or the user-facing missing-data details for it."""
-    df = _vh.legacy_viewer._load_ohlcv_df(symbol, timeframe)
+    df = _load_backtest_ohlcv_df(symbol, timeframe, result)
     if df is None or len(df) == 0:
         return None, _vh.legacy_viewer._missing_ohlcv_details(
             symbol,
@@ -2151,10 +2065,11 @@ def _load_symbol_ohlcv_with_details(
         )
     return df, None
 
-def _detect_indicators_for_result(result: _vh.BacktestResult) -> dict[str, Any]:
-    """Indicator specs detected from the result's first strategy, if any."""
+def _detect_indicators_for_result(result: _vh.BacktestResult) -> list[dict[str, Any]]:
+    """Indicator specs detected from the result's first strategy, resolved with the run's parameters."""
     strategy_identifier = result.meta.strategies[0] if result.meta.strategies else ""
-    return _vh.legacy_viewer._detect_indicators(strategy_identifier)
+    params = result.meta.parameters if isinstance(result.meta.parameters, dict) else {}
+    return _vh.legacy_viewer._detect_indicators(strategy_identifier, params)
 
 def _slice_replay_ohlcv(df: pd.DataFrame, trade_payloads: list[dict[str, Any]]) -> pd.DataFrame:
     if df is None or len(df) == 0:
@@ -2324,7 +2239,6 @@ def _replay_ohlcv_by_symbol(
 def _replay_indicators(
     result: _vh.BacktestResult,
     timeframe: str,
-    trades: list[dict[str, Any]],
     ohlcv_by_symbol: dict[str, list[dict[str, Any]]],
     primary_symbol: str,
 ) -> list[dict[str, Any]]:
@@ -2337,16 +2251,14 @@ def _replay_indicators(
     if not detected:
         return indicators
 
-    df = _vh.legacy_viewer._load_ohlcv_df(primary_symbol, timeframe)
+    df = _load_backtest_ohlcv_df(primary_symbol, timeframe, result)
     if df is None or len(df) == 0:
         return indicators
 
-    primary_trades = [
-        trade for trade in trades if str(trade.get("symbol") or "").upper() == primary_symbol.upper()
-    ]
-    replay_df = _slice_replay_ohlcv(df, primary_trades)
+    # On all bars, as the strategy did: a long replay only shows windows around the
+    # trades, and an EMA or Supertrend run over those joined pieces is a different line.
     ohlcv_times = [row["time"] for row in ohlcv_by_symbol[primary_symbol]]
-    return _vh.legacy_viewer._compute_indicators(replay_df, detected, ohlcv_times)
+    return _vh.legacy_viewer._compute_indicators(df, detected, ohlcv_times)
 
 def _replay_payload(backtest_id: str) -> dict[str, Any]:
     result = _vh._load_result(backtest_id)
@@ -2365,7 +2277,7 @@ def _replay_payload(backtest_id: str) -> dict[str, Any]:
             raise HTTPException(status_code=404, detail=detail)
 
         primary_symbol = next(iter(ohlcv_by_symbol))
-        indicators = _replay_indicators(result, timeframe, trades, ohlcv_by_symbol, primary_symbol)
+        indicators = _replay_indicators(result, timeframe, ohlcv_by_symbol, primary_symbol)
 
         if indicators and ohlcv_by_symbol.get(primary_symbol):
             symbol_ohlcv = ohlcv_by_symbol[primary_symbol]
@@ -2410,7 +2322,7 @@ def _backtest_ohlcv_payload(backtest_id: str) -> dict[str, Any]:
 
     ohlcv_data: dict[str, Any] = {}
     for symbol in symbols[:10]:
-        df = _vh.legacy_viewer._load_ohlcv_df(symbol, timeframe)
+        df = _load_backtest_ohlcv_df(symbol, timeframe, result)
         if df is not None:
             ohlcv_data[symbol] = _vh.legacy_viewer._df_to_ohlcv_records(df)
     return ohlcv_data
@@ -2447,6 +2359,7 @@ def _compare_backtests_payload(ids: str) -> dict[str, Any]:
                     ),
                     "equity_curve": eq_pairs,
                     "drawdown_curve": dd_pairs,
+                    "symbols": list((result.meta.data or {}).get("symbols") or []),
                     "stats": stats,
                     "trades": {
                         "total_trades": len(result.trades),
@@ -2582,16 +2495,29 @@ async def run_backtest(payload: _vh.BacktestRunRequest) -> dict[str, Any]:
     if strategy_path is None:
         raise HTTPException(status_code=404, detail=f"Strategy '{strategy}' not found")
 
-    engine = str(payload.engine or "native").strip() or "native"
-    if engine.casefold() == "native":
-        try:
-            parameter_errors = native_strategy_parameter_errors(strategy_path, params)
-        except ValueError as exc:
-            # Unreadable/non-literal STRATEGY_META is a client-fixable refusal,
-            # not a server fault.
-            raise HTTPException(status_code=400, detail=str(exc)) from exc
-        if parameter_errors:
-            raise HTTPException(status_code=400, detail="; ".join(parameter_errors))
+    # Normalize once: the guard below and the child's ``get_engine`` must
+    # see the same spelling — a mixed-case "NATIVE" would pass a casefold
+    # check here and then fail engine lookup in the queued child (#318).
+    engine = str(payload.engine or "native").strip().lower() or "native"
+    if engine != "native":
+        # #318: native is the only backtest engine — refuse anything else at
+        # the API edge instead of queueing a 202 task whose child process
+        # can only fail.
+        raise HTTPException(
+            status_code=400,
+            detail=(
+                f"engine {engine!r} is not available: 'native' is the only "
+                "backtest engine"
+            ),
+        )
+    try:
+        parameter_errors = native_strategy_parameter_errors(strategy_path, params)
+    except ValueError as exc:
+        # Unreadable/non-literal STRATEGY_META is a client-fixable refusal,
+        # not a server fault.
+        raise HTTPException(status_code=400, detail=str(exc)) from exc
+    if parameter_errors:
+        raise HTTPException(status_code=400, detail="; ".join(parameter_errors))
     timeframe = _vh.normalize_timeframe(str(payload.timeframe or "1d"))
     data_source = str(payload.data_source or "").strip()
     if data_source:
@@ -3027,782 +2953,6 @@ async def run_backtest(payload: _vh.BacktestRunRequest) -> dict[str, Any]:
     _vh._update_task_fields(task_id, thread=thread)
     thread.start()
     return {"task_id": task_id, "job_id": task_id, "status": "queued"}
-
-def _validate_signal_processor_name(signal_processor: Any) -> str:
-    """Normalize the requested signal processor; raises 400 when unknown."""
-    signal_processor_name = str(signal_processor or "").strip().lower()
-    if signal_processor_name:
-        try:
-            _vh.get_signal_processor(signal_processor_name, {})
-        except ValueError as exc:
-            raise HTTPException(status_code=400, detail=_vh._public_value_error_detail(exc)) from exc
-    return signal_processor_name
-
-def _validate_positive_payload_float(value: Any, *, default: float, field: str) -> float:
-    """Normalize an optional positive float payload field; raises 400 when invalid."""
-    normalized = float(value) if value is not None else default
-    if normalized <= 0:
-        raise HTTPException(status_code=400, detail=f"{field} must be > 0")
-    return normalized
-
-def _validate_optional_positive_payload_float(value: Any, *, field: str) -> float | None:
-    """Like :func:`_validate_positive_payload_float` but preserves ``None``."""
-    if value is None:
-        return None
-    normalized = float(value)
-    if not math.isfinite(normalized) or normalized <= 0:
-        raise HTTPException(status_code=400, detail=f"{field} must be a finite number > 0")
-    return normalized
-
-async def _collect_source_signals(
-    *,
-    normalized_source: str,
-    account_id: str,
-    start_dt: datetime,
-    end_dt: datetime,
-    default_timeframe: str,
-) -> tuple[list[dict[str, Any]], str]:
-    """Load replay signals from a live signal source (discord/internal)."""
-    if normalized_source not in {"discord", "internal"}:
-        raise HTTPException(
-            status_code=400,
-            detail="signal_source must be 'discord' or 'internal' when signals are omitted",
-        )
-    deployments = await asyncio.to_thread(_vh.list_live_deployments)
-    candidate_deployment_ids = [
-        str(deployment.id)
-        for deployment in deployments
-        if str(deployment.signal_source or "internal").lower() == normalized_source
-        and (not account_id or str(deployment.account_id) == account_id)
-    ]
-    if not candidate_deployment_ids:
-        raise HTTPException(
-            status_code=404,
-            detail="No deployments found for requested signal_source/account_id",
-        )
-    db_signals = await asyncio.to_thread(
-        list_live_signals_for_replay,
-        deployment_ids=candidate_deployment_ids,
-        source=normalized_source,
-        start=start_dt,
-        end=end_dt,
-        limit=20000,
-    )
-    normalized_signals = []
-    for row in db_signals:
-        signal_time = row.get("timestamp")
-        if not isinstance(signal_time, datetime):
-            continue
-        if signal_time < start_dt or signal_time > end_dt:
-            continue
-        normalized_signals.append(
-            {
-                "timestamp": signal_time,
-                "symbol": str(row.get("symbol") or "").strip().upper(),
-                "action": str(row.get("action") or "").strip().lower(),
-                "entry_price": _vh._safe_float(row.get("entry_price"), 0.0),
-                "stop_loss": row.get("stop_loss"),
-                "take_profit": row.get("take_profit"),
-                "timeframe": _vh.normalize_timeframe(str(row.get("timeframe") or default_timeframe))
-                or default_timeframe,
-                "source": str(row.get("source") or normalized_source or "internal").lower(),
-                "metadata": (
-                    dict(row.get("metadata")) if isinstance(row.get("metadata"), dict) else {}
-                ),
-            }
-        )
-    return normalized_signals, normalized_source
-
-def _validated_signal_replay_request(
-    payload: BacktestRunSignalsRequest,
-) -> tuple[
-    list[dict[str, Any]],
-    str,
-    str,
-    str,
-    str,
-    float,
-    float,
-    int,
-    float | None,
-    float | None,
-]:
-    """Validate a run-signals request; returns the normalized request fields."""
-    direct_signals_payload = list(payload.signals or [])
-    source_name = str(payload.signal_source or "").strip().lower()
-    valid_sources = {"discord", "internal", "csv", "discord-history", "manual"}
-    if source_name and source_name not in valid_sources:
-        raise HTTPException(
-            status_code=400,
-            detail="signal_source must be one of: discord, internal, csv, discord-history, manual",
-        )
-    normalized_source = source_name if source_name in {"discord", "internal"} else ""
-    account_id = str(payload.account_id or "").strip()
-    signal_processor_name = _validate_signal_processor_name(payload.signal_processor)
-    if not direct_signals_payload and not normalized_source:
-        raise HTTPException(
-            status_code=400,
-            detail="Provide either 'signals' or 'signal_source'",
-        )
-
-    risk_per_trade_pct = _validate_positive_payload_float(
-        payload.risk_per_trade_pct, default=0.01, field="risk_per_trade_pct"
-    )
-    max_position_pct = _validate_positive_payload_float(
-        payload.max_position_pct, default=0.05, field="max_position_pct"
-    )
-    max_positions = int(payload.max_positions or 5)
-    if max_positions <= 0:
-        raise HTTPException(status_code=400, detail="max_positions must be > 0")
-    # #240: optional leverage declarations — the notional ceiling and the
-    # broker maximum it is bounded by. Both fail closed downstream when unset.
-    max_notional_per_trade = _validate_optional_positive_payload_float(
-        payload.max_notional_per_trade, field="max_notional_per_trade"
-    )
-    max_leverage = _validate_optional_positive_payload_float(
-        payload.max_leverage, field="max_leverage"
-    )
-    return (
-        direct_signals_payload,
-        source_name,
-        normalized_source,
-        account_id,
-        signal_processor_name,
-        risk_per_trade_pct,
-        max_position_pct,
-        max_positions,
-        max_notional_per_trade,
-        max_leverage,
-    )
-
-def _validated_signal_replay_fee_params(payload: BacktestRunSignalsRequest) -> dict[str, Any]:
-    """Resolve the replay fee declaration (#361), failing closed like #84.
-
-    ``SignalReplayAdapter.run`` refuses to run without an explicit fee model
-    (``resolve_fee_model`` raises on missing config), so the viewer requires
-    the caller to declare costs in the request — ``fees_zero`` for a conscious
-    no-cost run, or ``fee_rate``/``fee_flat_per_trade`` mirroring the CLI
-    flags — instead of letting every replay task die inside the worker with a
-    config error. The flags conflict exactly like ``--fees-zero`` does on the
-    CLI.
-    """
-    fee_rate = payload.fee_rate
-    fee_flat_per_trade = payload.fee_flat_per_trade
-    # #361: reject bool/negative/NaN/inf declarations here — this boundary
-    # mirrors ``NotionalFeeModel``/``resolve_fee_model`` validation so a bad
-    # request is a 400 instead of a silent zero-cost run or non-finite fees.
-    for field_name, value in (
-        ("fee_rate", fee_rate),
-        ("fee_flat_per_trade", fee_flat_per_trade),
-    ):
-        if value is not None and (
-            isinstance(value, bool)
-            or not math.isfinite(float(value))
-            or float(value) < 0.0
-        ):
-            raise HTTPException(
-                status_code=400,
-                detail=f"{field_name} must be a finite, non-negative number",
-            )
-    if payload.fees_zero:
-        if fee_rate is not None or fee_flat_per_trade is not None:
-            raise HTTPException(
-                status_code=400,
-                detail="fees_zero conflicts with fee_rate/fee_flat_per_trade",
-            )
-        return {"fees": "zero"}
-    fee_params: dict[str, Any] = {}
-    if fee_rate is not None:
-        fee_params["fee_rate"] = float(fee_rate)
-    if fee_flat_per_trade is not None:
-        fee_params["fee_flat_per_trade"] = float(fee_flat_per_trade)
-    if not fee_params:
-        raise HTTPException(
-            status_code=400,
-            detail=(
-                "fee configuration required: pass fee_rate/fee_flat_per_trade "
-                "or fees_zero=true (#84 fail-closed)"
-            ),
-        )
-    return fee_params
-
-@dataclass(frozen=True)
-class _SignalReplayTaskSpec:
-    """Validated replay request fields bundled for task registration (S107)."""
-
-    symbols: list[str]
-    normalized_signals: list[dict[str, Any]]
-    replay_source_label: str
-    account_id: str
-    signal_processor_name: str
-    risk_per_trade_pct: float
-    max_position_pct: float
-    max_positions: int
-    max_notional_per_trade: float | None
-    max_leverage: float | None
-    timeframe: str
-    start_dt: datetime
-    end_dt: datetime
-    fee_params: dict[str, Any]
-
-def _register_signal_replay_task(
-    *,
-    payload: BacktestRunSignalsRequest,
-    spec: _SignalReplayTaskSpec,
-) -> tuple[str, Any, int]:
-    """Create the replay task record, restart config and job placeholder."""
-    task_id = str(uuid.uuid4())[:8]
-    _vh.TASK_LOGS_DIR.mkdir(parents=True, exist_ok=True)
-    log_file = _vh._task_log_path(task_id)
-    stage_total = 5
-    record = _vh._create_task_record(
-        task_id,
-        name=_signal_replay_task_name(spec.replay_source_label),
-        description=(
-            f"Replay {len(spec.normalized_signals)} signals "
-            f"for {', '.join(spec.symbols)} ({spec.timeframe})."
-        ),
-        kind="backtest",
-        source="signal-replay",
-        total_items=stage_total,
-        log_file=log_file,
-        control_mode="thread",
-        supports_control=False,
-    )
-    with _vh.DATA_TASKS_LOCK:
-        _vh.DATA_TASKS[task_id] = record
-    _vh._set_task_status(task_id, "queued")
-    _vh._update_task_fields(
-        task_id,
-        restart_config={
-            "signal_source": spec.replay_source_label,
-            "account_id": spec.account_id,
-            "start_date": spec.start_dt.date().isoformat(),
-            "end_date": spec.end_dt.date().isoformat(),
-            "timeframe": spec.timeframe,
-            "capital": float(payload.capital or 100000.0),
-            "risk_per_trade_pct": spec.risk_per_trade_pct,
-            "max_position_pct": spec.max_position_pct,
-            "max_positions": spec.max_positions,
-            "max_notional_per_trade": spec.max_notional_per_trade,
-            "max_leverage": spec.max_leverage,
-            "signal_processor": spec.signal_processor_name or None,
-            "signal_count": len(spec.normalized_signals),
-            "fee_params": dict(spec.fee_params),
-        },
-    )
-    _vh._running_jobs[task_id] = {
-        "status": "queued",
-        "result": None,
-        "error": None,
-        "task_id": task_id,
-        "job_id": task_id,
-    }
-    return task_id, log_file, stage_total
-
-async def _gather_replay_signals(
-    *,
-    payload_signals: list[dict[str, Any]],
-    source_name: str,
-    normalized_source: str,
-    account_id: str,
-    start_dt: datetime,
-    end_dt: datetime,
-    default_timeframe: str,
-) -> tuple[list[dict[str, Any]], str]:
-    """Collect, normalize and validate the signals to replay; returns (signals, source)."""
-    if payload_signals:
-        normalized_signals: list[dict[str, Any]] = [
-            _normalize_replay_signal_payload(item, default_timeframe=default_timeframe)
-            for item in payload_signals
-        ]
-        replay_source_label = source_name or str(
-            normalized_signals[0].get("source") if normalized_signals else "manual"
-        )
-        replay_source_label = replay_source_label.strip().lower() or "manual"
-    else:
-        normalized_signals, replay_source_label = await _collect_source_signals(
-            normalized_source=normalized_source,
-            account_id=account_id,
-            start_dt=start_dt,
-            end_dt=end_dt,
-            default_timeframe=default_timeframe,
-        )
-        replay_source_label = replay_source_label or normalized_source
-
-    normalized_signals = [
-        item
-        for item in normalized_signals
-        if str(item.get("symbol") or "").strip()
-        and str(item.get("action") or "") in {"buy", "sell"}
-        and _vh._safe_float(item.get("entry_price"), 0.0) > 0
-    ]
-    if not normalized_signals:
-        raise HTTPException(status_code=400, detail="No valid signals to replay")
-    return normalized_signals, replay_source_label
-
-@router.post("/api/backtests/run-signals", status_code=202)
-async def run_backtest_signals(payload: BacktestRunSignalsRequest) -> dict[str, Any]:
-    requested_timeframe = _vh.normalize_timeframe(str(payload.timeframe or "").strip()) or ""
-    start_dt = _parse_request_date(payload.start_date, field_name="start_date")
-    end_dt = _parse_request_date(payload.end_date, field_name="end_date", end_of_day=True)
-    if start_dt > end_dt:
-        raise HTTPException(status_code=400, detail="start_date must be <= end_date")
-
-    (
-        direct_signals_payload,
-        source_name,
-        normalized_source,
-        account_id,
-        signal_processor_name,
-        risk_per_trade_pct,
-        max_position_pct,
-        max_positions,
-        max_notional_per_trade,
-        max_leverage,
-    ) = _validated_signal_replay_request(payload)
-    # #361: resolve the fee declaration BEFORE registering the task — a
-    # missing/conflicting declaration is a 400, not a task that dies in the
-    # worker on the adapter's fail-closed fee check.
-    fee_params = _validated_signal_replay_fee_params(payload)
-
-    default_timeframe = requested_timeframe or "1h"
-    normalized_signals, replay_source_label = await _gather_replay_signals(
-        payload_signals=direct_signals_payload,
-        source_name=source_name,
-        normalized_source=normalized_source,
-        account_id=account_id,
-        start_dt=start_dt,
-        end_dt=end_dt,
-        default_timeframe=default_timeframe,
-    )
-    timeframe = _resolve_signal_replay_timeframe(
-        requested_timeframe=requested_timeframe,
-        normalized_signals=normalized_signals,
-        fallback=default_timeframe,
-    )
-
-    symbols = sorted({str(item["symbol"]).strip().upper() for item in normalized_signals})
-    start_str = start_dt.date().isoformat()
-    end_str = end_dt.date().isoformat()
-    task_id, log_file, stage_total = _register_signal_replay_task(
-        payload=payload,
-        spec=_SignalReplayTaskSpec(
-            symbols=symbols,
-            normalized_signals=normalized_signals,
-            replay_source_label=replay_source_label,
-            account_id=account_id,
-            signal_processor_name=signal_processor_name,
-            risk_per_trade_pct=risk_per_trade_pct,
-            max_position_pct=max_position_pct,
-            max_positions=max_positions,
-            max_notional_per_trade=max_notional_per_trade,
-            max_leverage=max_leverage,
-            timeframe=timeframe,
-            start_dt=start_dt,
-            end_dt=end_dt,
-            fee_params=fee_params,
-        ),
-    )
-    _vh._set_task_status(task_id, "queued")
-    _vh._register_job(
-        task_id,
-        {
-            "status": "queued",
-            "result": None,
-            "error": None,
-            "task_id": task_id,
-            "job_id": task_id,
-        },
-    )
-
-    def _run_signal_replay() -> None:
-        stage_progress = 0.0
-
-        def report_stage(
-            handle: Any,
-            *,
-            percent: float,
-            message: str,
-            write_log_line: bool = True,
-        ) -> None:
-            nonlocal stage_progress
-            if percent <= stage_progress:
-                return
-            stage_progress = percent
-            _vh._update_task_progress(
-                task_id,
-                percent=percent,
-                current=message,
-                total=stage_total,
-            )
-            if write_log_line:
-                _vh._write_task_log_line(
-                    handle,
-                    task_id,
-                    f"[{_vh._task_timestamp()}] {message}",
-                    stream="task",
-                    source="backtest",
-                    ingest_task_progress=False,
-                )
-
-        with log_file.open("a", encoding="utf-8", buffering=1) as handle:
-            try:
-                _vh._set_task_status(task_id, "running")
-                _vh._set_job_status(task_id, "running")
-                report_stage(handle, percent=10.0, message="Preparing signal replay...")
-
-                if bool(payload.auto_download):
-                    _vh._ensure_backtest_data_availability(
-                        symbols=symbols,
-                        timeframe=timeframe,
-                        start=start_str,
-                        end=end_str,
-                        progress_callback=lambda p, m: report_stage(
-                            handle, percent=min(45.0, max(12.0, p)), message=m
-                        ),
-                        log_callback=lambda message: _vh._write_task_log_line(
-                            handle,
-                            task_id,
-                            f"[{_vh._task_timestamp()}] {message}",
-                            stream="task",
-                            source="backtest",
-                            ingest_task_progress=False,
-                        ),
-                    )
-                report_stage(handle, percent=45.0, message="Loading OHLCV data...")
-
-                ohlcv_by_symbol: dict[str, pd.DataFrame] = {}
-                missing_symbols: list[str] = []
-                for symbol in symbols:
-                    frame = _vh.legacy_viewer._load_ohlcv_df(symbol, timeframe)
-                    if frame is None or frame.empty:
-                        missing_symbols.append(symbol)
-                        continue
-                    frame.columns = [str(col).lower() for col in frame.columns]
-                    if "timestamp" not in frame.columns:
-                        missing_symbols.append(symbol)
-                        continue
-                    frame["timestamp"] = pd.to_datetime(frame["timestamp"], utc=True, errors="coerce")
-                    frame = frame.dropna(subset=["timestamp"])
-                    frame = frame[
-                        (frame["timestamp"] >= pd.Timestamp(start_dt))
-                        & (frame["timestamp"] <= pd.Timestamp(end_dt))
-                    ]
-                    if frame.empty:
-                        missing_symbols.append(symbol)
-                        continue
-                    ohlcv_by_symbol[symbol] = frame.reset_index(drop=True)
-
-                if missing_symbols:
-                    raise RuntimeError(
-                        f"Missing OHLCV data for replay symbols: {', '.join(sorted(missing_symbols))}"
-                    )
-
-                replay_signals = [
-                    ReplaySignal.from_payload(item, default_timeframe=timeframe)
-                    for item in normalized_signals
-                ]
-                report_stage(handle, percent=60.0, message="Replaying signals...")
-
-                # #130: classify each replayed symbol from its OHLCV path
-                # (same convention as the native adapter) and forward any
-                # declared slippage params, so viewer replays price fills
-                # with the same model a CLI run would.
-                asset_class_by_symbol = {
-                    symbol: _vh.legacy_viewer.ohlcv_asset_class(symbol, timeframe)
-                    for symbol in symbols
-                }
-                slippage_params: dict[str, Any] = {}
-                if payload.slippage is not None:
-                    slippage_params["slippage"] = str(payload.slippage)
-                if payload.slippage_bps is not None:
-                    slippage_params["slippage_bps"] = float(payload.slippage_bps)
-                if payload.slippage_default_bps is not None:
-                    slippage_params["slippage_default_bps"] = float(
-                        payload.slippage_default_bps
-                    )
-                risk_config_kwargs: dict[str, Any] = {
-                    "max_risk_per_trade": risk_per_trade_pct,
-                    "max_total_exposure": max_position_pct,
-                    "max_positions": max_positions,
-                    "default_sl_atr_multiplier": 2.0,
-                }
-                if max_notional_per_trade is not None:
-                    # #240/N01: unset stays None on the RiskConfig — replay
-                    # resolves it to the declared-leverage bound.
-                    risk_config_kwargs["max_notional_per_trade"] = max_notional_per_trade
-                adapter = SignalReplayAdapter(
-                    risk_config=RiskConfig(**risk_config_kwargs),
-                    max_leverage=max_leverage,
-                    initial_capital=float(payload.capital or 100000.0),
-                    default_timeframe=timeframe,
-                    signal_processor_name=signal_processor_name or None,
-                    slippage_params=slippage_params,
-                    asset_class_by_symbol=asset_class_by_symbol,
-                    fee_params=fee_params,
-                )
-                result = adapter.run(
-                    signals=replay_signals,
-                    ohlcv_by_symbol=ohlcv_by_symbol,
-                    timeframe=timeframe,
-                    backtest_start=start_str,
-                    backtest_end=end_str,
-                    metadata={
-                        "signal_source": replay_source_label,
-                        "signal_processor": signal_processor_name or None,
-                        "account_id": account_id or None,
-                        "signal_count": len(replay_signals),
-                        # The adapter merges metadata into BacktestMeta.parameters,
-                        # so the saved result records which cost model produced it.
-                        "fee_params": dict(fee_params),
-                    },
-                    progress_callback=lambda percent, _message: report_stage(
-                        handle,
-                        percent=min(92.0, 60.0 + (percent * 0.32)),
-                        message="Replaying signals...",
-                        write_log_line=False,
-                    ),
-                )
-                result.meta.tags = sorted(
-                    {
-                        *(result.meta.tags or []),
-                        "signal-replay",
-                        "signal_replay",
-                    }
-                )
-                if replay_source_label:
-                    result.meta.tags.append(f"source:{replay_source_label}")
-                if account_id:
-                    result.meta.tags.append(f"account:{account_id}")
-                result.meta.tags = sorted({str(tag).strip() for tag in result.meta.tags if str(tag).strip()})
-
-                report_stage(handle, percent=96.0, message=_vh.SAVING_RESULTS_MESSAGE)
-                _vh.BACKTESTS_DIR.mkdir(parents=True, exist_ok=True)
-                output_path = backtest_store.artifact_path(
-                    result.meta.id, backtests_dir=_vh.BACKTESTS_DIR
-                )
-                if output_path is None:
-                    # Containment refused the path (e.g. a symlink at that
-                    # name): re-joining it by hand would write exactly where
-                    # the check said not to (#656).
-                    raise RuntimeError(
-                        f"Refusing to save signal replay {result.meta.id}: "
-                        "no contained artifact path (unsafe id or a symlink at that name)"
-                    )
-                try:
-                    backtest_store.save(result, path=output_path)
-                except backtest_store.BacktestSqlitePersistError as exc:
-                    # The artifact landed; only the row is missing. Same rule as
-                    # the CLI and grid paths: a transient SQLite lock must not
-                    # fail a replay that succeeded — the store is JSON-only
-                    # until the next import, and the viewer's read path serves
-                    # the artifact.
-                    logger.warning(
-                        "Signal replay %s persisted to JSON but not SQLite: %s",
-                        result.meta.id,
-                        exc,
-                        exc_info=True,
-                    )
-                    # Best-effort back-fill, exactly like the run task's finish
-                    # path, so the replay is not absent from the list and the
-                    # equity preview until the next restart (#656).
-                    _vh._import_artifact_row(result)
-                _vh._upsert_backtest_meta_cache(result.meta.id)
-                compact_result = {
-                    "output_path": str(output_path),
-                    "backtest_id": result.meta.id,
-                    "trade_count": len(result.trades),
-                }
-                _vh._update_task_fields(task_id, result=compact_result, backtest_id=result.meta.id)
-                report_stage(
-                    handle,
-                    percent=100.0,
-                    message=f"Completed - {len(result.trades)} trades found",
-                )
-                _vh._mark_task_finished(task_id, status="completed", returncode=0)
-                _vh._finish_job(task_id, status="completed", result=compact_result, error=None)
-            except Exception as exc:
-                _vh._write_task_log_line(
-                    handle,
-                    task_id,
-                    f"[{_vh._task_timestamp()}] Signal replay failed: {exc}",
-                    stream="stderr",
-                    log_level="error",
-                    source="backtest",
-                    ingest_task_progress=False,
-                )
-                _vh._write_task_traceback(handle, task_id, traceback.format_exc(), source="backtest")
-                _vh._mark_task_finished(task_id, status="failed", returncode=1, error=str(exc))
-                _vh._finish_job(task_id, status="failed", result=None, error=str(exc))
-
-    thread = threading.Thread(target=_run_signal_replay, daemon=True)
-    _vh._update_task_fields(task_id, thread=thread)
-    thread.start()
-    return {"task_id": task_id, "job_id": task_id, "status": "queued"}
-
-def _replay_signal_payload(
-    signal: dict[str, Any], signal_time: pd.Timestamp, source_label: str, file_path: str
-) -> dict[str, Any]:
-    """Normalise one raw CSV signal row into the replay payload shape."""
-    action = str(signal.get("action") or "").strip().lower()
-    entry_price = _vh._safe_float(signal.get("entry_price"), 0.0)
-    metadata = dict(signal.get("metadata") or {})
-    metadata["signal_source_label"] = f"CSV: {Path(file_path).name}"
-    metadata["signal_filepath"] = str(Path(file_path).expanduser())
-    return {
-        "timestamp": pd.Timestamp(signal_time).isoformat(),
-        "symbol": str(signal.get("symbol") or "").strip().upper(),
-        "action": action,
-        "entry_price": entry_price,
-        "stop_loss": signal.get("stop_loss"),
-        "take_profit": signal.get("take_profit"),
-        "timeframe": _vh.normalize_timeframe(str(signal.get("timeframe") or "")) or "",
-        "source": source_label,
-        "metadata": metadata,
-    }
-
-async def _load_and_filter_csv_signals(
-    file_path: str, start_dt: datetime, end_dt: datetime
-) -> tuple[list[dict[str, Any]], list[SignalReplayInput]]:
-    """Load a contained signal CSV and keep only replayable rows in range."""
-    try:
-        loaded_signals = await asyncio.to_thread(load_signals_from_csv, file_path)
-    except FileNotFoundError as exc:
-        raise HTTPException(status_code=404, detail="Signal CSV not found") from exc
-    except ValueError as exc:
-        raise HTTPException(status_code=400, detail=_vh._public_value_error_detail(exc)) from exc
-
-    if not loaded_signals:
-        raise HTTPException(status_code=400, detail="CSV file contains no replayable signals")
-
-    source_label = f"csv:{Path(file_path).name}"
-    filtered_signals: list[dict[str, Any]] = []
-    signal_inputs: list[SignalReplayInput] = []
-    for row in loaded_signals:
-        signal_time = pd.to_datetime(row.get("timestamp"), utc=True, errors="coerce")
-        if pd.isna(signal_time):
-            continue
-        signal_dt = pd.Timestamp(signal_time).to_pydatetime()
-        if signal_dt < start_dt or signal_dt > end_dt:
-            continue
-
-        action = str(row.get("action") or "").strip().lower()
-        if action not in {"buy", "sell", "long", "short"}:
-            continue
-        if _vh._safe_float(row.get("entry_price"), 0.0) <= 0:
-            continue
-
-        signal_payload = _replay_signal_payload(row, signal_time, source_label, file_path)
-        filtered_signals.append(signal_payload)
-        signal_inputs.append(
-            SignalReplayInput(
-                timestamp=str(signal_payload["timestamp"]),
-                symbol=str(signal_payload["symbol"]),
-                action=str(signal_payload["action"]),
-                entry_price=float(signal_payload["entry_price"]),
-                stop_loss=signal_payload.get("stop_loss"),
-                take_profit=signal_payload.get("take_profit"),
-                timeframe=str(signal_payload["timeframe"] or ""),
-                source=str(signal_payload["source"]),
-                metadata=dict(signal_payload["metadata"]),
-            )
-        )
-    return filtered_signals, signal_inputs
-
-@router.post(
-    "/api/backtests/run-from-signals",
-    status_code=202,
-    responses={
-        400: {
-            "description": (
-                "Invalid signal_source, filepath, date range, missing/conflicting "
-                "fee declaration, or no replayable signals"
-            )
-        },
-        403: {"description": "Signal CSV is outside the OHLCV data directory"},
-    },
-)
-async def run_backtest_from_signals(payload: BacktestRunFromSignalsRequest) -> dict[str, Any]:
-    source = str(payload.signal_source or "csv").strip().lower()
-    if source in {"discord-history", "discord"}:
-        replay_payload = BacktestRunSignalsRequest(
-            signal_source="discord",
-            signal_processor=payload.signal_processor,
-            account_id=payload.account_id,
-            start_date=payload.start_date,
-            end_date=payload.end_date,
-            timeframe=_vh.normalize_timeframe(str(payload.timeframe or "1m")) or "1m",
-            capital=float(payload.capital or 100000.0),
-            risk_per_trade_pct=payload.risk_per_trade_pct,
-            max_position_pct=payload.max_position_pct,
-            max_positions=payload.max_positions,
-            max_notional_per_trade=payload.max_notional_per_trade,
-            max_leverage=payload.max_leverage,
-            auto_download=payload.auto_download,
-            slippage=payload.slippage,
-            slippage_bps=payload.slippage_bps,
-            slippage_default_bps=payload.slippage_default_bps,
-            fee_rate=payload.fee_rate,
-            fee_flat_per_trade=payload.fee_flat_per_trade,
-            fees_zero=payload.fees_zero,
-        )
-        return await run_backtest_signals(replay_payload)
-
-    if source != "csv":
-        raise HTTPException(status_code=400, detail="signal_source must be 'csv' or 'discord-history'")
-
-    file_path = str(payload.filepath or "").strip()
-    if not file_path:
-        raise HTTPException(status_code=400, detail="filepath is required for csv signal_source")
-
-    csv_path = _vh._contained_client_data_file(file_path, allowed_suffix=".csv")
-    if csv_path is None:
-        raise HTTPException(
-            status_code=403,
-            detail="Signal CSV must be inside the OHLCV data directory",
-        )
-    file_path = str(csv_path)
-
-    start_dt = _parse_request_date(payload.start_date, field_name="start_date")
-    end_dt = _parse_request_date(payload.end_date, field_name="end_date", end_of_day=True)
-    if start_dt > end_dt:
-        raise HTTPException(status_code=400, detail="start_date must be <= end_date")
-
-    filtered_signals, signal_inputs = await _load_and_filter_csv_signals(
-        file_path, start_dt, end_dt
-    )
-    if not signal_inputs:
-        raise HTTPException(status_code=400, detail="No replayable CSV signals in selected date range")
-
-    timeframe = _resolve_signal_replay_timeframe(
-        requested_timeframe=payload.timeframe,
-        normalized_signals=filtered_signals,
-        fallback="1h",
-    )
-    replay_payload = BacktestRunSignalsRequest(
-        signals=signal_inputs,
-        signal_source=None,
-        signal_processor=payload.signal_processor,
-        account_id=payload.account_id,
-        start_date=payload.start_date,
-        end_date=payload.end_date,
-        timeframe=timeframe,
-        capital=float(payload.capital or 100000.0),
-        risk_per_trade_pct=payload.risk_per_trade_pct,
-        max_position_pct=payload.max_position_pct,
-        max_positions=payload.max_positions,
-        max_notional_per_trade=payload.max_notional_per_trade,
-        max_leverage=payload.max_leverage,
-        auto_download=payload.auto_download,
-        slippage=payload.slippage,
-        slippage_bps=payload.slippage_bps,
-        slippage_default_bps=payload.slippage_default_bps,
-        fee_rate=payload.fee_rate,
-        fee_flat_per_trade=payload.fee_flat_per_trade,
-        fees_zero=payload.fees_zero,
-    )
-    return await run_backtest_signals(replay_payload)
 
 @router.get("/api/backtests/run/{job_id}/status")
 async def get_backtest_run_status(job_id: str) -> dict[str, Any]:

@@ -79,8 +79,8 @@ from runner.fees import (
 )
 from runner.run_request import EngineRunRequest, build_engine_run
 from runner.slippage import (
-    SLIPPAGE_CAPABLE_ENGINES,
     assert_slippage_supported,
+    engine_supports_slippage,
     resolve_slippage_model,
 )
 from runner.stats import merge_canonical_stats
@@ -500,7 +500,7 @@ class JobSpec(BaseModel):
     modeling_resolution: str = "open_close"
     #: Signal-exit fill convention (#153/#208). ``None`` leaves the choice to
     #: the shared builder, which declares the engine's default (``next_open``
-    #: on native, the legacy ``close`` on the frozen engines); an explicit
+    #: on native, the only engine since #318); an explicit
     #: value passes through to ``BacktestConfig`` like every other engine knob.
     signal_exit_fill: Literal["next_open", "close"] | None = None
     #: Risk/exit guards the shared engine request carries. ``None`` leaves the
@@ -986,11 +986,6 @@ class JobResult:
     result_path: Path
     spec_path: Path
     stats: dict[str, Any]
-    #: The engine's own ``result.stats`` captured BEFORE the canonical
-    #: merge — exactly what a direct ``engine.run`` caller would have
-    #: seen. Grid/matrix cell runners consume this so a routed cell
-    #: reports the same stats dict the legacy path produced.
-    engine_stats: dict[str, Any]
     trade_count: int
 
 
@@ -1263,7 +1258,7 @@ def _trades_frame(trades: list[Trade]) -> pd.DataFrame:
     return frame
 
 
-def _annotate_result(
+def annotate_job_result(
     result: BacktestResult,
     job: JobSpec,
     config: BacktestConfig,
@@ -1282,7 +1277,7 @@ def _annotate_result(
     result.meta.data["pnl_basis"] = {
         "pnl": "gross",
         "net_pnl": "net_after_fees",
-        "slippage_embedded": engine_name in SLIPPAGE_CAPABLE_ENGINES,
+        "slippage_embedded": engine_supports_slippage(engine_name),
     }
     result.meta.data.setdefault(
         "slippage",
@@ -1290,7 +1285,7 @@ def _annotate_result(
             "models": {},
             "note": (
                 f"engine '{engine_name}' does not apply a slippage model "
-                "(#130 scope: native + signal replay)"
+                "(#130 scope: native)"
             ),
         },
     )
@@ -1576,12 +1571,7 @@ def run_job(
             symbol=symbol,
             source=job.data.source,
         )
-    # Snapshot the engine's own stats BEFORE the canonical merge below —
-    # grid/matrix cell runners consume ``engine_stats`` so routed cells
-    # report exactly what the legacy direct ``engine.run`` path returned.
-    # Never rebind this to ``result.stats`` after ``merge_canonical_stats``.
-    engine_stats = dict(result.stats or {})
-    _annotate_result(
+    annotate_job_result(
         result, job, config, data_root, engine.name, strategy_path,
         Path(strategies_dir),
     )
@@ -1626,7 +1616,6 @@ def run_job(
         result_path=result_path,
         spec_path=spec_path,
         stats=dict(result.stats),
-        engine_stats=engine_stats,
         trade_count=len(result.trades),
     )
 

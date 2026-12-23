@@ -3,7 +3,6 @@
 from __future__ import annotations
 
 import tempfile
-import time
 from pathlib import Path
 
 import pandas as pd
@@ -413,10 +412,9 @@ def test_ensure_alias_copy_refreshes_when_canonical_is_newer(tmp_path):
     first = ensure_alias_copy(canonical, "SP500", "1m", "indices", tmp_path)
     assert first.exists()
 
-    # Touch the alias so it is newer than the canonical file, then update the
+    # Age the alias so the rewritten canonical file is the newer one, and update the
     # canonical file with the SAME size to prove size equality is not used.
     os.utime(first, ns=(0, 0))
-    time.sleep(0.01)
     pd.DataFrame({"timestamp": [1, 2], "close": [1.0, 2.0]}).to_parquet(canonical, index=False)
     # Force equal sizes: pad the alias content check by rewriting canonical to
     # match its previous byte size is not needed — mtime alone must trigger.
@@ -433,10 +431,11 @@ def test_ensure_alias_copy_skips_copy_when_alias_up_to_date(tmp_path):
     pd.DataFrame({"timestamp": [1], "close": [1.0]}).to_parquet(canonical, index=False)
 
     first = ensure_alias_copy(canonical, "SP500", "1m", "indices", tmp_path)
-    before = first.stat().st_mtime_ns
-    time.sleep(0.01)
-    # Rewriting canonical with identical content but older mtime must not re-copy.
+    # Identical content under a different canonical mtime must not re-copy. The alias
+    # gets an mtime no copy could give it: neither the canonical file's nor the clock's.
     import os
+    before = 1_000_000_000_000_000_000
+    os.utime(first, ns=(before, before))
     os.utime(canonical, ns=(0, 0))
 
     second = ensure_alias_copy(canonical, "SP500", "1m", "indices", tmp_path)

@@ -24,15 +24,15 @@ window. SPX daily values (close/prev/SMA200/prior low) are derived from the
 strategy frame itself (the source runs on the SPX/SPY chart, so the frame
 symbol proxies SPX) by UTC-date resampling.
 
-vectorbt notes:
+Engine notes:
 - Next-open execution: signals fire on bar close, fills on next open (entries AND
   signal exits). The clock exits (14:00 power hour, 15:50 EOD) are therefore raised
   on the first bar whose END reaches that time (the bar before), with the bar
   spacing taken inside each NY day; they carry no explicit exit_price (market
   exits). A position still open on a later NY day (missing bars) is flattened on
   that day's first bar.
-- The 50% power-hour scale has no partial-fill representation in vectorbt;
-  it is modeled as a FULL exit with reason ``scale_50pct_power_hour``
+- The 50% power-hour scale is not expressed as a partial exit (a port
+  choice dating from the removed vectorbt adapter); it is modeled as a FULL exit with reason ``scale_50pct_power_hour``
   (documented approximation).
 - Daily regime dates use UTC calendar dates (matching the VIX loader's UTC
   mapping; RTH bars map identically in NY). Intraday session windows use
@@ -43,7 +43,7 @@ vectorbt notes:
 
 STRATEGY_META = {
     "name": "Post VIX Dip Buy",
-    "version": "1.2.0",
+    "version": "1.2.1",
     "source_url": "https://discord.com/channels/1230977283888648315/1458625986039119982/1458626059988762696",
     "notes": (
         "- Source: post vix dip buy pine.txt (VIX chg%>=10 & VIX>=19 & SPX chg%<=-1%, "
@@ -53,7 +53,7 @@ STRATEGY_META = {
         "- VIX missing -> FAIL-CLOSED (no entries), as before.\n"
         "- 1.2.0: 14:00 / 15:50 clock exits raised on the bar before (next_open fills at "
         "that time's open); no market-close exit_price.\n"
-        "- 50% power-hour scale modeled as full exit (no partials in vectorbt).\n"
+        "- 50% power-hour scale modeled as full exit (no partial exit in this port).\n"
         "- RSI is Wilder (RMA) per ta.rsi; VWAP is daily-reset hlc3 (volume-weighted "
         "when volume exists, else cumulative mean).\n"
         "- Removed invented RSI35/SMA20/ATR-stop/max-hold logic."
@@ -79,6 +79,7 @@ import pandas as pd
 
 from shared.bar_timing import modal_bar_minutes_by_group
 from shared.strategy_markers import entry_exit_markers
+from shared.trading_start import first_entry_bar
 
 
 def _load_vix_data(start: str | None = None, end: str | None = None) -> pd.Series | None:
@@ -349,6 +350,7 @@ def generate_signals(df: pd.DataFrame, params: dict | None = None):
     take_profit = np.nan
     stop_loss = np.nan
 
+    first_entry = first_entry_bar(df)
     for i in range(n):
         if in_trade:
             bars_held = i - entry_idx
@@ -392,7 +394,7 @@ def generate_signals(df: pd.DataFrame, params: dict | None = None):
             continue
 
         # Flat: evaluate entries.
-        if not bool(active.iloc[i]):
+        if i < first_entry or not bool(active.iloc[i]):
             continue
         rsi_v = rsi.iloc[i]
         if pd.isna(rsi_v):

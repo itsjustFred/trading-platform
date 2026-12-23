@@ -9,15 +9,17 @@ import pandas as pd
 
 from shared.bar_timing import clock_exit_signal_mask, modal_bar_minutes
 from shared.strategy_markers import signal_markers
+from shared.trading_start import first_entry_bar
 
 STRATEGY_META = {
     "name": "QG-30Min ES Breakout Strategy",
-    "version": "1.1.0",
+    "version": "1.1.1",
     "source_url": "https://discord.com/channels/1230977283888648315/1387506825603059762/1387506825603059762",
     "notes": (
         "- Original nutzt Stop-Orders (`strategy.entry(..., stop=...)`).\n"
-        "- Der vectorbt-Adapter arbeitet signalbasiert mit Next-Open-Ausfuehrung; "
-        "die Konvertierung bildet daher die Signal-Logik nach, aber keine intrabar Stop-Order-Fills.\n"
+        "- Diese Portierung arbeitet signalbasiert mit Next-Open-Ausfuehrung und bildet "
+        "die Signal-Logik nach, nicht die Stop-Orders (die native Engine koennte sie "
+        "seit #525 ueber `entry_stop` abbilden).\n"
         "- Fade-Semantik direkt aus dem Pine verifiziert: Long bei ADX < 30 und "
         "close < breakout_long, Short bei ADX > 30 und close < breakout_short; "
         "beide Level nutzen |open - low| "
@@ -154,6 +156,7 @@ def generate_signals(df: pd.DataFrame, params: dict):
     current_day = None
     trades_today = 0
 
+    first_entry = first_entry_bar(df)
     for i in range(len(df)):
         day = timestamps_ny.iloc[i].date()
         if current_day != day:
@@ -180,7 +183,7 @@ def generate_signals(df: pd.DataFrame, params: dict):
                 active_sl = np.nan
             continue
 
-        can_trade = bool(in_time.iloc[i]) and trades_today == 0
+        can_trade = i >= first_entry and bool(in_time.iloc[i]) and trades_today == 0
         if not can_trade:
             continue
 

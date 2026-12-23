@@ -532,6 +532,7 @@ os.environ["OPS_ALERT_WEBHOOK_URL"] = ""
 os.environ["OPS_ALERT_MIN_LEVEL"] = ""
 os.environ["OPS_ALERT_EVENTS"] = ""
 os.environ["OPS_ALERT_IGNORE"] = ""
+os.environ["OPS_ALERT_FILL_DEVIATION_BPS"] = ""
 if _CHILD_PROCESS:
     os.environ.setdefault("LOG_DIR", str(TEST_LOG_DIR))
 else:
@@ -590,6 +591,7 @@ _SANDBOX_ENV_ALLOWLIST = frozenset(
         "LOG_DIR",
         "NoDefaultCurrentDirectoryInExePath",
         "OPS_ALERT_EVENTS",
+        "OPS_ALERT_FILL_DEVIATION_BPS",
         "OPS_ALERT_IGNORE",
         "OPS_ALERT_MIN_LEVEL",
         "OPS_ALERT_WEBHOOK_URL",
@@ -794,6 +796,7 @@ def sandboxed_env(
     env["OPS_ALERT_MIN_LEVEL"] = ""
     env["OPS_ALERT_EVENTS"] = ""
     env["OPS_ALERT_IGNORE"] = ""
+    env["OPS_ALERT_FILL_DEVIATION_BPS"] = ""
     env.pop(ACCOUNTS_ENV_ENV_VAR, None)
     env["HOME"] = str(SANDBOX_HOME)
     if os.name == "nt":
@@ -2372,7 +2375,7 @@ def _isolate_loss_breaker_state():
     # change a later test's behaviour.
     loss_breaker._PNL_UNMEASURABLE_ALERTED.clear()
     loss_breaker._PIP_VALUE_CACHE.clear()
-    loss_breaker._UNUSABLE_QUOTE_SINCE.clear()
+    loss_breaker._PNL_UNMEASURABLE_PAGE_GAP.clear()
     yield
 
 

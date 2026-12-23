@@ -37,7 +37,11 @@ from runner.portfolio_optimizer import (
 )
 from runner.risk_parity_optimizer import select_best_risk_parity_universe
 from runner.run_request import EngineRunRequest
-from runner.stats import compute_stats_for_result, daily_returns_moments_for_result
+from runner.stats import (
+    compute_stats_for_result,
+    daily_returns_moments_for_result,
+    record_data_dir,
+)
 from runner.universe_provenance import (
     UNIVERSE_PROVENANCE_KEY,
     observe_symbol_coverage,
@@ -2365,6 +2369,15 @@ def _configured_rules_from_base_result(
     return _configured_rules_from_legacy_meta(data.get("rules"))
 
 
+def configured_rules_from_base_result(result: BacktestResult) -> dict[str, Any] | None:
+    """Public entry for :func:`_configured_rules_from_base_result`.
+
+    The viewer's "Re-run" prefill rebuilds a run's rule set the same way the
+    optimizer does for its base run, so both read rules identically.
+    """
+    return _configured_rules_from_base_result(result)
+
+
 def _configured_rules_from_legacy_meta(published: object) -> dict[str, Any] | None:
     """Re-read a pre-``rules_config`` artifact's resolved ``meta.data["rules"]``.
 
@@ -2440,6 +2453,7 @@ def _run_native_backtest(config: BacktestConfig, strategy_path: Path) -> Backtes
         log_callback=lambda message: None,
     )
     result = NativeAdapter().run(config, str(strategy_path))
+    record_data_dir(result, config.data_dir)
     result.stats = {**result.stats, **compute_stats_for_result(result)}
     return result
 

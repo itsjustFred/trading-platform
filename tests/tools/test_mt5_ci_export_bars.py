@@ -14,6 +14,7 @@ from pathlib import Path
 import pandas as pd
 import pytest
 
+from runner.job import manifest_sha256
 from shared import ohlcv_store
 from tools.mt5_ci import export_mt5_bars
 from tools.mt5_ci.contract_specs import contract_spec, known_symbols
@@ -163,3 +164,14 @@ def test_export_plan_refuses_missing_dataset(tmp_path: Path) -> None:
         export_mt5_bars.export_plan(
             plan, data_root=tmp_path, source="dukascopy", out_dir=tmp_path / "out"
         )
+
+
+def test_export_records_the_manifest_hash_the_platform_side_pins(tmp_path: Path) -> None:
+    """Both sides' hashes are compared, so they must be the same digest (#864)."""
+    data_root = _store(tmp_path)
+    out = tmp_path / "mt5_data"
+    export_mt5_bars.export_plan(
+        _plan(), data_root=data_root, source="Dukascopy", out_dir=out
+    )
+    written = json.loads((out / "symbols.json").read_text(encoding="utf-8"))
+    assert written["ohlcv_manifest_sha"] == manifest_sha256(data_root, "dukascopy")

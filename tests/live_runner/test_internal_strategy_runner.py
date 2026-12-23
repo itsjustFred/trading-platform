@@ -1685,6 +1685,33 @@ def test_bundle_engine_config_matches_legacy_inline_and_shared_builder(
     assert bundle.engine.config.model_dump() == shared.model_dump()
 
 
+def test_bundle_parameters_come_from_the_loaded_source(tmp_path: Path) -> None:
+    """A file swapped right after the load must not change the defaults (#735)."""
+    from runner.approval_gate import load_strategy_module
+
+    source = (
+        "STRATEGY_META = {{'parameters': {{'lookback': {lookback}}}}}\n"
+        "def generate_signals(df, params):\n"
+        "    raise RuntimeError('not evaluated here')\n"
+    )
+    path = tmp_path / "swapped.py"
+    path.write_text(source.format(lookback=1), encoding="utf-8")
+    _, submit = _collect()
+    runner = _runner(submit, path=path, module=None)
+
+    def _load_then_swap(target, strategies_dir=None):
+        module = load_strategy_module(target, tmp_path)
+        path.write_text(source.format(lookback=99), encoding="utf-8")
+        return module
+
+    runner._load_module = _load_then_swap
+
+    bundle = runner._bundle(_deployment(), "1m")
+
+    assert bundle is not None
+    assert bundle.engine.config.parameters["lookback"] == 1
+
+
 def test_bundle_engine_config_pins_first_symbol_of_multi_symbol_deployment(
     tmp_path: Path,
 ) -> None:
@@ -7486,3 +7513,20 @@ def test_the_three_supersede_call_sites_retire_the_same_pendings(
     fill_less = {sid for sid in expected if sid.endswith("-unfilled")}
     assert counted == fill_less
     assert missing == fill_less
+
+
+def test_an_adapter_that_does_not_declare_its_timeframes_is_refused_not_polled() -> None:
+    """#765: overriding ``get_market_data`` alone does not claim any timeframe."""
+    from live_runner.base_adapter import BaseLiveAdapter
+    from live_runner.internal_strategy_runner import _adapter_serves_bars
+    from tests.helpers.adapter import FakeLiveAdapter
+
+    class _UndeclaredFeed(FakeLiveAdapter):
+        async def get_market_data(self, symbol: str, timeframe: str, limit: int) -> pd.DataFrame:
+            raise AssertionError("an undeclared timeframe must never be polled")
+
+    adapter = _UndeclaredFeed()
+    assert type(adapter).supports_market_data_timeframe is (
+        BaseLiveAdapter.supports_market_data_timeframe
+    )
+    assert _adapter_serves_bars(adapter, "1h") is False

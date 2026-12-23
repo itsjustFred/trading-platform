@@ -32,8 +32,8 @@ REPO_ROOT = Path(__file__).resolve().parents[1]
 #   risk         risk engine and models, built on shared
 #   data_tools   market-data download/catalog/resample, built on shared
 #   signal_bots  signal ingestion producing risk.models.TradeSignal; consumed
-#                by runner (signal replay), scheduler (health checks) and
-#                live_runner (daemon registry). Scheduled for removal.
+#                by scheduler (health checks) and live_runner (daemon
+#                registry). Scheduled for removal.
 #   runner       backtest engines and execution on risk + data_tools;
 #                live_runner reuses the engine for internal strategies
 #   validation   post-hoc comparison/validation statistics on runner.stats;
