@@ -463,7 +463,7 @@ CONNECT_REQUESTS = [
 def _block_after_a_refresh() -> None:
     """The account is blocked and its refusal has already survived a refresh."""
     current_runtime().block_ctrader_account(ACCOUNT, "Trading account is not authorized")
-    current_runtime().token_refresh_budget(ACCOUNT).spend()
+    current_runtime().token_refresh_budget(ACCOUNT).spend("refresh-0")
 
 
 @pytest.mark.parametrize("refuse_at", CONNECT_REQUESTS)
@@ -946,7 +946,7 @@ def test_a_spent_refresh_still_adopts_the_pair_a_sibling_wrote(
             "CTRADER_REFRESH_TOKEN": "refresh-0",
         },
     )
-    adapter.token_refresh_budget.spend()
+    adapter.token_refresh_budget.spend("refresh-0")
     text = shared_token.env_path.read_text(encoding="utf-8")
     shared_token.env_path.write_text(
         text.replace("access-0", "access-9").replace("refresh-0", "refresh-9"),
@@ -973,7 +973,7 @@ def test_a_withheld_refresh_counts_as_a_refusal(clock, isolated_db_sandbox, shar
         },
     )
     budget = adapter.token_refresh_budget
-    budget.spend()
+    budget.spend("refresh-0")
     clock.value += token_refresh_budget.AUTH_SETTLE_SECONDS - 1
 
     async def _refresh():
@@ -989,7 +989,7 @@ def test_a_withheld_refresh_counts_as_a_refusal(clock, isolated_db_sandbox, shar
 def test_an_account_that_stays_refused_may_refresh_again_after_a_day(clock):
     """Its token can expire meanwhile, and nothing else would replace it."""
     budget = token_refresh_budget.TokenRefreshBudget()
-    budget.spend()
+    budget.spend("refresh-0")
 
     clock.value += token_refresh_budget.REFRESH_REOPEN_SECONDS - 1
     assert not budget.available()
@@ -998,7 +998,7 @@ def test_an_account_that_stays_refused_may_refresh_again_after_a_day(clock):
 
 
 def test_two_accounts_have_their_own_refresh(clock):
-    current_runtime().token_refresh_budget(ACCOUNT).spend()
+    current_runtime().token_refresh_budget(ACCOUNT).spend("refresh-0")
 
     assert not current_runtime().token_refresh_budget(ACCOUNT).available()
     assert current_runtime().token_refresh_budget(HEALTHY).available()
@@ -1040,3 +1040,68 @@ def test_a_refused_account_auth_uses_the_pair_another_request_just_got(
 
     assert shared_token.refreshes == 1
     assert adapter._session_access_token == "access-1"
+
+
+@pytest.mark.parametrize("released_by", ["backoff", "credentials"])
+def test_the_time_spent_blocked_does_not_count_as_quiet(clock, released_by):
+    """A balance poll can succeed while the connect after a long wait still runs."""
+    runtime = current_runtime()
+    for _ in range(5):
+        runtime.block_ctrader_account(ACCOUNT, "Trading account is not authorized")
+        clock.value = runtime.ctrader_auth_retry_at[ACCOUNT]
+        if released_by == "backoff":
+            assert runtime.release_due_ctrader_blocks() == [ACCOUNT]
+        else:
+            runtime.release_ctrader_block(ACCOUNT)
+
+    runtime.note_ctrader_session_ok(ACCOUNT)
+
+    assert runtime.ctrader_auth_failure_counts == {ACCOUNT: 5}
+
+
+@pytest.mark.parametrize(
+    ("entered", "refreshes"),
+    [
+        ("access-0", 1),  # still the expired one, only the refresh token is new
+        ("access-9", 0),  # works right away
+    ],
+)
+def test_entered_credentials_give_the_account_its_refresh_back(
+    isolated_db_sandbox, clock, shared_token, monkeypatch, entered, refreshes
+):
+    _block_after_a_refresh()
+    shared_token.only_first_token = True
+    text = shared_token.env_path.read_text(encoding="utf-8")
+
+    async def _enter(number, _adapters):
+        if number == 2:
+            shared_token.env_path.write_text(
+                text.replace("access-0", entered).replace("refresh-0", "refresh-new"),
+                encoding="utf-8",
+            )
+
+    _run_loop(
+        monkeypatch,
+        clock,
+        shared_token.env_path,
+        account_ids=[ACCOUNT],
+        ticks=5,
+        tick_seconds=10,
+        on_tick=_enter,
+    )
+
+    assert shared_token.refreshes == refreshes
+    assert current_runtime().ctrader_auth_blocked_accounts == set()
+
+
+def test_the_pair_of_a_siblings_refresh_does_not_give_a_refresh_back(clock):
+    runtime = current_runtime()
+    runtime.token_refresh_budget(ACCOUNT).spend("refresh-1")
+    runtime.token_refresh_budget(HEALTHY).spend("refresh-2")
+
+    runtime.allow_refresh_for_entered_credentials(ACCOUNT, "refresh-2")
+    assert not runtime.token_refresh_budget(ACCOUNT).available()
+
+    runtime.allow_refresh_for_entered_credentials(ACCOUNT, "refresh-new")
+    assert runtime.token_refresh_budget(ACCOUNT).available()
+    assert not runtime.token_refresh_budget(HEALTHY).available()
