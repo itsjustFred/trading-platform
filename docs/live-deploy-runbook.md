@@ -100,8 +100,8 @@ live daemon installs the sink today; other entry points are unaffected.
 ### Failed services, missed heartbeats and fail-closed refusals (#304)
 
 The log-record sink above cannot see a daemon that is dead, hung or crash-looping, and it only pages
-on `ERROR` and on explicit markers. Three more mechanisms close that gap. They are handled locally
-with systemd - no external dead-man-switch service - and all three page through the same webhook
+on `ERROR` and on explicit markers. The mechanisms below close that gap. The first two are handled locally
+with systemd - no external dead-man-switch service - and all of them page through the same webhook
 (`OPS_ALERT_WEBHOOK_URL`, read from the `.env` / `.accounts.env` the units already load).
 
 **1. A unit that ends up `failed` pages (`OnFailure=`).** `scripts/setup_services.sh` generates every
@@ -190,6 +190,23 @@ generic "signal refused before submission" catch-all in
 logged at its origin - a cap refusal at `ERROR` - so a marker there would page twice for one event);
 the pre-submit-caps refusals (already `ERROR` with `alert=pre_submit_cap_refusal`); and refusals
 that already log once at `ERROR` per episode (the STOPPED shared-account refusals).
+
+**4. A fill far from its expected price pages.** After a fill is stored,
+`live_runner/fill_deviation.py::report_fill_deviation` compares it with the expected price:
+the signal bar's close for a market order, the submitted level for a resting entry. At
+`OPS_ALERT_FILL_DEVIATION_BPS` basis points or more in either direction (default `100`, i.e. 1 %;
+`0` turns it off; an unusable value logs a warning and falls back to the default) it logs a `WARNING` with
+`alert=fill_price_deviation`. A large gap in our favour pages too, because it can mean a wrong symbol
+or price scale. The check cannot change or lose the booking. Not covered: closes the broker makes
+itself (a stop or target hit has no price of ours on its ledger row), fills without a usable price,
+and a later growth of an already stored fill.
+
+**5. A reconciliation pass that crashes as a whole pages.** While every pass crashes, drift between
+ledger and broker is not looked for at all. `live_runner/broker_reconciliation.py::run_broker_reconciliation_loop`
+marks that `WARNING` with `alert=broker_reconciliation_iteration_failed`, at most once per
+`live_runner/broker_reconciliation.py::ITERATION_FAILED_PAGE_GAP_SECONDS` while the daemon runs (a
+restart starts the count again). Drift the passes do find
+already pages (see the broker reconciliation section).
 
 **Operator steps.** Set `OPS_ALERT_WEBHOOK_URL`, then install and arm the units - this script
 writes `/etc/systemd/system` and is never run by tests or CI:
