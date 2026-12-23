@@ -244,12 +244,11 @@ def load_report(base: Path) -> dict[str, Any]:
     matrix_summary = base / 'matrix_summary.json'
     if matrix_summary.exists():
         with matrix_summary.open('r', encoding='utf-8') as fh:
-            for skipped in json.load(fh).get('skipped_strategies') or []:
-                items.append({
-                    'strategy': skipped.get('strategy'),
-                    'status': skipped.get('status'),
-                    'blocked_reason': skipped.get('error'),
-                })
+            skipped = json.load(fh).get('skipped_strategies') or []
+        items.extend(
+            {'strategy': entry.get('strategy'), 'status': entry.get('status'), 'blocked_reason': entry.get('error')}
+            for entry in skipped
+        )
     updated_at = max((item.get('updated_at') or '' for item in items), default='') or None
     return {'strategies': items, 'started_at': min(started, default=None), 'updated_at': updated_at}
 
