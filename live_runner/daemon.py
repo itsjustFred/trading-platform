@@ -144,6 +144,7 @@ from live_runner.exit_signals import (
     ensure_ledgers_match_broker,
     exit_instruction_from_metadata,
     exit_intent_metadata,
+    floor_exit_qty_to_step,
     is_exit_intent,
     is_exit_order,
     resolve_exit_order,
@@ -271,7 +272,6 @@ from shared.db.core import DatabaseFileUnresolvableError
 from shared.fill_keys import canonical_utc_timestamp
 from shared.heartbeat import run_heartbeat_loop, stop_heartbeat
 from shared.logging import ensure_log_dir, get_logger
-from shared.lot_grid import floor_qty_to_step
 from shared.models import (
     LiveAccountConfig,
     LiveBalanceRecord,
@@ -887,6 +887,19 @@ class PositionLimitError(ValueError):
         )
 
 
+class UnmeasurablePositionsError(ValueError):
+    """A configured position cap has no position count to check (#610)."""
+
+
+def configured_position_caps(settings: Mapping[str, Any] | None) -> list[str]:
+    """The position-cap keys the deployment's ``settings`` set explicitly.
+
+    The built-in ``max_positions`` default does not count as configured.
+    """
+    values = settings or {}
+    return [key for key in _CAP_KEYS.values() if values.get(key) is not None]
+
+
 def _check_position_caps(
     signal: LiveSignal,
     deployment: LiveDeploymentConfig,
@@ -1023,7 +1036,9 @@ def size_live_signal_for_submission(
             only production caller, always passes a broker-resolved value.
         current_positions: Open-position count from the broker. ``None`` when
             the broker cannot report positions; the payload's
-            ``current_positions`` is never used in its place.
+            ``current_positions`` is never used in its place. The entry gate
+            refuses that case before sizing if a position cap is configured
+            (#610).
         deployment_positions: Open positions charged to THIS deployment
             (#422), from ``_deployment_open_positions_count`` - attributed
             plus unclassifiable on a shared hedged book. ``None`` only
@@ -1705,17 +1720,7 @@ def _round_exit_qty_to_adapter_step(
         raise ValueError(
             f"exit quantity step for {symbol} must be a number, got {step_raw!r}"
         )
-    step = float(step_raw)
-    rounded = floor_qty_to_step(qty, step)
-    if rounded <= 0.0:
-        raise ExitBelowStepError(
-            f"Exit for {symbol} ignored: the requested {qty:g} is below the "
-            f"instrument's quantity step {step:g}; closing one step would close more "
-            "than this deployment owns or was asked to close.",
-            requested_qty=qty,
-            qty_step=step,
-        )
-    return rounded
+    return floor_exit_qty_to_step(symbol, qty=qty, step=float(step_raw))
 
 
 def _log_exit_below_step(
@@ -2874,9 +2879,10 @@ async def _deployment_open_positions_count(
     """This deployment's open-position count and how it was measured (#422).
 
     The count is ``None`` when the account count itself is unknown (the adapter
-    cannot report positions): the caps then have nothing to check, exactly
-    as before. The basis is :data:`ACCOUNT_COUNT_BASIS` whenever the account
-    count stood in for this deployment's, and :data:`ATTRIBUTED_BASIS` once
+    cannot report positions). The entry gate has then already refused the entry
+    if a position cap is configured (#610). The basis is
+    :data:`ACCOUNT_COUNT_BASIS` whenever the account count stood in for this
+    deployment's, and :data:`ATTRIBUTED_BASIS` once
     ``resolve_owned_positions`` ran. Otherwise:
 
     * ``max_deployment_positions`` unset or >= ``max_positions``: the

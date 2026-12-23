@@ -39,7 +39,7 @@ adapter runs one symbol, long-only:
 
 STRATEGY_META = {
     "name": "Short Term Reversal",
-    "version": "1.2.0",
+    "version": "1.2.1",
     "source_url": "https://github.com/desenyon/quantconnect-strategies/blob/main/short_term_reversal_strategy.py",
     "notes": (
         "Single-symbol long-only proxy of a cross-sectional long/short "
@@ -64,6 +64,7 @@ import numpy as np
 import pandas as pd
 
 from shared.strategy_markers import entry_exit_markers
+from shared.trading_start import first_entry_bar
 
 
 def generate_signals(df: pd.DataFrame, params: dict):
@@ -93,8 +94,9 @@ def generate_signals(df: pd.DataFrame, params: dict):
     exit_price = pd.Series(np.nan, index=df.index)
     exit_reason = pd.Series(index=df.index, dtype="object")
 
+    first_entry = first_entry_bar(df)
     for i in range(len(df)):
-        if not in_trade and bool(raw_entries.iloc[i]):
+        if not in_trade and i >= first_entry and bool(raw_entries.iloc[i]):
             in_trade = True
             bars_held = 0
             entry_price = float(close.iloc[i])

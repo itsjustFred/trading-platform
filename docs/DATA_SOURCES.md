@@ -150,7 +150,11 @@ timeframe for the requested (or all manifest) symbols.
 
 `data_tools/dukascopy/native.py` remains only as a library for auxiliary
 tooling — `download_minute_candles`/`download_bi5_files` for
-`scripts/fetch_differential_slice.py` and tick harvesting. Its
+`scripts/fetch_differential_slice.py` and tick harvesting. Both accept an
+opt-in `raw_cache_dir` for that slice fetch only: valid stored raw days are
+read before the network and successful, non-empty, parseable responses are
+written atomically; every other caller keeps the unchanged plain download
+path. Its
 `DukascopyDownloader` store-writing class is no longer called by any
 module: `data_tools/download_grid_market_data.py` routes its fetches
 through `pipeline.update_dataset` like every other Dukascopy download,
@@ -335,8 +339,16 @@ backwards compatibility but are ignored when building the pipeline command.
 ### Example
 
 ```bash
-python -m data_tools.migrate_csv --execute
+python -m data_tools.migrate_csv --execute \
+  --lean-data /path/to/custom_lean_integration/data \
+  --stockkit-data /path/to/stockkit_ai_bot/data \
+  --lean-universe /path/to/universe_sp500.txt
 ```
+
+Without a flag the importer looks under `~/Desktop/`, warns when that source is
+missing or holds no importable file, and skips it. A path given on the command
+line must exist: the first two are folders with at least one importable CSV, the
+third is a single file. A run without any source is refused.
 
 ## Dukascopy dataset pipeline (R2 mirror)
 
@@ -399,7 +411,8 @@ Each symbol entry in `manifest.json` records `asset_class`, `region`,
 - `data_tools/dukascopy/upload.py` — SigV4-signed S3 client for R2;
   manifest-driven and idempotent: every listed object is HEAD-compared by
   size and single-part ETag (MD5), missing/drifted objects are PUT and
-  re-verified, and `manifest.json` is always uploaded last.
+  re-verified, and `manifest.json` is always uploaded last. Keys start with
+  `dukascopy/` (see [Bucket layout](#bucket-layout)).
 
 ### CLI and scheduling
 
@@ -469,7 +482,44 @@ for a deliberate full download; it is not part of the cron line.
 
 `R2_ENDPOINT`, `R2_ACCESS_KEY_ID`, `R2_SECRET_ACCESS_KEY`, `R2_BUCKET`
 (`tp-ohlcv`), optional `R2_REGION` (default `auto`). Upload is only attempted
-with `--upload`.
+with `--upload`. `R2_BUCKET` is the bare bucket name: the upload adds the
+`dukascopy/` prefix itself.
+
+### Bucket layout
+
+The bucket mirrors `<data_root>/ohlcv/`, so each file keeps its path below
+that directory:
+
+```
+s3://tp-ohlcv/dukascopy/manifest.json
+s3://tp-ohlcv/dukascopy/<SYM>/<SYM>_<TF>.parquet
+```
+
+`shared/ohlcv_store.py::mirror_prefix` is the one definition of the
+`dukascopy/` prefix. The upload
+(`data_tools/dukascopy/upload.py::upload_dataset`) and the CI sync
+(`scripts/ci/fetch_ohlcv.py::fetch_plan`) both use it, and
+`tests/test_ohlcv_mirror_roundtrip.py` runs one against the other.
+
+**One-time maintainer step after #861.** Before that fix the weekly job wrote
+to the bucket root, so the copy below `dukascopy/` was never refreshed.
+
+1. Before the upload, check the pinned windows against the dataset that is
+   about to be uploaded. This only reads the store:
+
+   ```bash
+   TP_TEST_OHLCV_DIR=$DATA_DIR/ohlcv FAIL_ON_MISSING_DATA=1 python -m pytest \
+     tests/strategies/test_ohlcv_slice_pins.py tests/strategies/test_native_goldens.py
+   ```
+
+   A failure here is what `ohlcv-data-tests` would report on every PR after
+   the upload.
+2. Update the production checkout and run one upload: the weekly command with
+   `--upload`, or wait for the next cron run. The first run sends every file
+   that differs from the old copy, so it takes longer than usual.
+3. The objects at the bucket root (`manifest.json` and `<SYM>/`, without
+   `dukascopy/`) are leftovers that nothing reads or writes. They may be
+   deleted once step 2 has succeeded.
 
 ### R2 sync in CI (#474)
 
@@ -479,6 +529,40 @@ local parquet. The composite action `.github/actions/fetch-ohlcv` syncs
 `s3://tp-ohlcv/dukascopy/` into `<dest>/ohlcv/dukascopy/` via
 `scripts/ci/fetch_ohlcv.py` (AWS CLI, `AWS_REQUEST_CHECKSUM_CALCULATION=
 when_required` / `AWS_RESPONSE_CHECKSUM_VALIDATION=when_required` for R2).
+Every weekly upload overwrites the CI copy in place, so a job spec pinned to
+an earlier `manifest.json` is refused with `ManifestMismatchError`.
+
+A sync ends with files and manifest of **one upload**, or it fails
+(`scripts/ci/fetch_ohlcv.py::fetch`, #864). The upload replaces objects in
+place and always sends the manifest last, so:
+
+- The manifest is read before and after the files. If it changed (content or
+  upload time), an upload finished in between and the sync starts over, at
+  most three times.
+- Each requested file listed in the manifest must exist, match the entry's
+  `rows`, `first` and `last`
+  (`shared/ohlcv_store.py::declared_stat_problems`), and must not have been
+  uploaded more than six hours after the manifest. A difference means that an
+  upload is running or failed partway. **To fix it, wait for the upload or run
+  it again**, then repeat the job. Until then every sync of an affected file
+  fails.
+- A file without a manifest entry is named in the log and not checked. No
+  reader uses it.
+
+The manifest holds no content hash. The upload time already separates two
+uploads that agree in rows and bounds, such as the running month in `MN1`.
+Not detected: a file with equal rows and bounds that was uploaded less than
+six hours after the manifest, or replaced between the sync's listing and its
+download, by an upload that has not finished when the sync ends.
+
+The MT5 parity jobs sync separately. Each records the sha256 of its
+`manifest.json` as `ohlcv_manifest_sha` in its artifact, and
+`scripts/parity_compare.py` reports breakage instead of a comparison when the
+two differ or one is missing.
+Not detected: an upload between the two syncs that only corrects prices and
+leaves rows and bounds of every file as they were, because the manifest is then
+the same. The weekly upload extends the bounds and is detected.
+
 Because composite actions cannot select a GitHub environment, the **calling
 job** must declare `environment: cloudflare_r2`, which holds the
 `R2_ACCESS_KEY_ID` / `R2_SECRET_ACCESS_KEY` / `R2_ENDPOINT` secrets; the

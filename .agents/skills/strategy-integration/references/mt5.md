@@ -1,6 +1,6 @@
 # MT5 sources
 
-Adds to the steps in `SKILL.md` when the source is an MT5 Expert Advisor. The port is judged by **parity**: CI (`.github/workflows/parity.yml`) runs the EA in the MT5 Strategy Tester and the native port on the same data, then posts a comparison on the PR. It runs when the PR has the `strategy-integration` label and touches `strategies/*/mt5/**`. Parity is informational; the check goes red only when a run breaks, never because trades differ. You judge the differences.
+Adds to the steps in `SKILL.md` when the source is an MT5 Expert Advisor. The port is judged by **parity**: CI (`.github/workflows/parity.yml`) runs the EA in the MT5 Strategy Tester and the native port on the same data, then posts a comparison on the PR. It runs when the PR has the `strategy-integration` label and touches `strategies/*/mt5/**`. Parity is informational; the check goes red only when a run breaks, never because trades differ. You judge the differences. "Different OHLCV data" in the comment means the mirror was updated between the two jobs: re-run all jobs of the workflow, not only the failed ones.
 
 ## What the EA needs
 
@@ -48,7 +48,7 @@ python -m runner.job run --data-dir <ohlcv data root> --out /tmp/<name>-jobs \
 
 A strategy that trades rarely needs a longer window or a busier instrument or timeframe.
 
-**Warm-up.** The platform runs the strategy over `warmup_days` (default 30) before `from`, and the strategy is not told where trading starts (#748). A port with its own position state (one position at a time, a simulated pending fill) can then hold a phantom position at `from` that blocks the first real entry. Until #748 lands, set `warmup_days: 0` for such ports and reproduce MT5's indicator history gate instead (see "Indicator history" below); check that each run's first trade matches.
+**Warm-up.** The platform runs the strategy over `warmup_days` (default 30) before `from`; keep that default. A port with its own position state (one position at a time, a simulated pending fill) opens nothing on bars before `shared/trading_start.py::first_entry_bar`, or a phantom warm-up position blocks the first real entry (contract §2 "Trading start"). Indicators still use the warm-up bars. Pin it with a unit test that has a signal before the start, and check that each run's first trade matches: the tester can act on the last warm-up bar at its first tick, the native engine cannot.
 
 ## Tester quirks ("1 minute OHLC", `model: 1`)
 
@@ -61,7 +61,7 @@ The MT5 tester builds a custom symbol from our Dukascopy M1 bid bars plus a per-
 - **Indicator shift.** `iATR(…, 1)`, `CopyBuffer(…, 1, …)` read the last *closed* bar; index 0 is the forming bar. Array direction depends on `ArraySetAsSeries`. Get this right first: it causes most one-bar offsets.
 - **Indicator history.** An MT5 indicator has no value until it has its full period of bars: `iMA(…, 200, …)` returns nothing for the first 200 bars, so `CopyBuffer` fails and a typical EA returns early and does not trade. Presets that seed from bar 0 (e.g. `ema_first_seed`) emit values from the start, so gate the port's entries on the same history (`i >= period - 1`) and pin the exact first eligible bar in a unit test. The first trade of each run is the check.
 - **New-bar logic.** EAs usually act in `OnTick` behind a "new bar" check. The first tick of bar N+1 is where the EA acts on bar N's close, which is exactly the native next-open fill. An EA acting on every tick (`SYMBOL_LAST`, `SymbolInfoDouble(SYMBOL_BID)`) inside a bar has no exact bar-level equivalent; port it as a pending order (stop/limit at the level) and record the deviation.
-- **Known harness gaps** (accept with the issue number until fixed): the custom symbol has no sessions, so the tester skips Sunday-open bars the native side trades (#747); native percent-risk sizes are not floored to the volume step, so matched trades differ by under one lot step and balance-based sizing compounds it into the P&L (#746).
+- **Known harness gaps** (accept with the issue number until fixed): native percent-risk sizes are not floored to the volume step, so matched trades differ by under one lot step and balance-based sizing compounds it into the P&L (#746).
 - **Broker constraints.** `SYMBOL_TRADE_STOPS_LEVEL`, volume steps and `NormalizeDouble` rounding come from the custom symbol's spec, which CI sets; differences in the last digit of a price are not deviations.
 
 ## Judging the parity comment

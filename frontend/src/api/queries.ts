@@ -6,9 +6,11 @@ import {
 } from "@tanstack/react-query";
 
 import {
+  getBacktestsAll,
   getLivePositions,
   getLiveQuote,
   getLiveSignalLog,
+  getOptimizations,
   getServiceLogs,
   getServices,
   getStrategies,
@@ -16,11 +18,14 @@ import {
   getSymbols,
   updateServiceStatus,
 } from "./client";
+import { BACKTEST_METADATA_QUERY_KEY } from "./queryKeys";
 import type {
+  BacktestMetadataItem,
   LivePositionsResponse,
   LiveQuoteResponse,
   LiveSignalLogResponse,
   LogContent,
+  OptimizationSummary,
   Service,
   ServiceStatus,
   ServiceType,
@@ -146,5 +151,27 @@ export function useUpdateServiceStatus() {
     onSuccess: () => {
       void queryClient.invalidateQueries({ queryKey: ["services"] });
     },
+  });
+}
+
+/** Unpaged backtest metadata with measured metrics; the strategy detail enriches from it. */
+export function useBacktestsAll(
+  options?: Omit<UseQueryOptions<BacktestMetadataItem[], Error>, "queryKey" | "queryFn">,
+) {
+  return useQuery({
+    queryKey: BACKTEST_METADATA_QUERY_KEY,
+    queryFn: () => getBacktestsAll(),
+    ...options,
+  });
+}
+
+export function useOptimizations(
+  options?: Omit<UseQueryOptions<OptimizationSummary[], Error>, "queryKey" | "queryFn">,
+) {
+  return useQuery({
+    queryKey: ["optimizations"],
+    queryFn: getOptimizations,
+    staleTime: 300_000,
+    ...options,
   });
 }

@@ -514,20 +514,58 @@ def test_agent_workflow_status_context_is_stable() -> None:
     )
 
 
-def test_agent_workflow_actions_are_sha_pinned() -> None:
+def test_every_action_is_sha_pinned() -> None:
     """Sonar S7637 and the drift the consolidation removed both say the same
     thing: a `uses:` that names a tag can be re-pointed upstream without a
-    diff here. Every third-party action in the agent workflows - including
-    the shared quota probe - must be a full commit SHA with the tag kept as
-    a comment; local `./` reusable calls are exempt."""
-    for name in (*AGENT_WORKFLOWS, "agent-quota-probe.yml"):
-        for used in _uses_steps(_workflow(name)):
+    diff here. Every third-party action in every workflow and composite action
+    must be a full commit SHA with the tag kept as a comment (dependabot reads
+    it); local `./` calls are exempt (#725)."""
+    github = ROOT / ".github"
+    files = [
+        path
+        for folder in ("workflows", "actions")
+        for path in sorted((github / folder).rglob("*.y*ml"))
+    ]
+    assert {path.name for path in files} >= {"ci.yml", "agent-quota-probe.yml", "action.yml"}
+    unpinned: list[str] = []
+    for path in files:
+        for number, line in enumerate(path.read_text(encoding="utf-8").splitlines(), 1):
+            entry = line.strip().removeprefix("- ").strip()
+            if not entry.startswith("uses:"):
+                continue
+            used = entry.removeprefix("uses:").strip()
             if used.startswith("./"):
                 continue
-            ref = used.split("@", 1)[1]
-            assert re.fullmatch(r"[0-9a-f]{40}", ref), (
-                f"{name}: {used} is not pinned to a full commit SHA"
-            )
+            if not re.fullmatch(r"[^@\s]+@[0-9a-f]{40} # v[0-9.]+", used):
+                unpinned.append(f"{path.relative_to(ROOT)}:{number}: {used}")
+    assert unpinned == [], "not pinned to a commit SHA with its tag as a comment"
+
+
+def test_parity_artifacts_keep_one_directory_each() -> None:
+    """`scripts/parity_compare.py::_artifact_roots` reads one directory per
+    artifact, but download-artifact v5+ drops the directory when a pattern
+    matches a single artifact - a failed MT5 side was reported as the native
+    one. `gh run download --pattern` always keeps it."""
+    job = _workflow("parity.yml")["jobs"]["compare"]
+    assert not [s for s in job["steps"] if "download-artifact" in s.get("uses", "")]
+    (step,) = [s for s in job["steps"] if "gh run download" in s.get("run", "")]
+    assert "--pattern 'parity-*' --dir artifacts" in step["run"]
+    assert "||" not in step["run"], "a failed download must fail the step"
+    assert job["permissions"]["actions"] == "read"
+
+
+def test_mt5_artifact_carries_the_exported_manifest_hash() -> None:
+    """`scripts/parity_compare.py` refuses an artifact without the hash, and
+    only the hash from the bar export describes the data MT5 tested (#864)."""
+    steps = _workflow("backtest-mt5.yml")["jobs"]["mt5"]["steps"]
+    (step,) = [s for s in steps if "parity/mt5/artifact/manifest.json" in s.get("run", "")]
+    script = step["run"]
+    assert (
+        "$exported = Get-Content parity/mt5/data/symbols.json -Raw | ConvertFrom-Json"
+        in script
+    )
+    (line,) = [ln for ln in script.splitlines() if "$manifest = [ordered]@{" in ln]
+    assert "ohlcv_manifest_sha=$exported.ohlcv_manifest_sha" in line
 
 
 def test_quota_probe_output_is_declared_and_consumed() -> None:

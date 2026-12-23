@@ -866,6 +866,33 @@ def test_resume_recomputes_when_a_risk_knob_changed(tmp_path):
     assert _cell_record(replace(request, max_leverage=3.0))["status"] == "pending"
 
 
+def test_resume_refuses_the_artifact_of_another_strategy_with_the_same_source(tmp_path):
+    """The folder name in the identity decides, not the name in the result."""
+    from dataclasses import replace
+
+    request, artifact, _parquet = _identity_fixture(tmp_path)
+    copy = tmp_path / "copy.py"
+    copy.write_bytes(bg.Path(request.strategy).read_bytes())
+    artifact.rename(artifact.with_name(f"{bg.build_run_id(str(copy), 'AAPL', '1d')}.trades.json"))
+
+    assert _cell_record(replace(request, strategy=str(copy)))["status"] == "pending"
+
+
+def test_resume_refuses_a_cell_whose_strategy_source_was_not_identified(tmp_path):
+    """A bare strategy name gives no source hash: unknown is not unchanged."""
+    from dataclasses import replace
+
+    request, artifact, _parquet = _identity_fixture(tmp_path)
+    by_name = replace(request, strategy="demo")
+    result = bg.BacktestResult.load(artifact)
+    identity = bg._cell_identity(by_name, "2024-01-01", "2024-01-05")
+    result.meta.data = {**result.meta.data, "grid_identity": identity}
+    result.save(artifact)
+
+    assert identity["config"]["strategy_sha256"] is None
+    assert _cell_record(by_name)["status"] == "pending"
+
+
 def test_resume_refuses_an_artifact_that_never_carried_an_identity(tmp_path):
     """A legacy artifact promises nothing about what it was computed from.
 

@@ -49,6 +49,14 @@ FLOAT64_ACCUMULATION_SAFETY = 8.0
 #: ``meta.data`` key under which the accepted engine-curve drift is published.
 ENGINE_CURVE_RECONCILIATION_KEY = "engine_curve_reconciliation"
 
+#: ``meta.data`` keys :func:`attach_daily_equity` writes besides the curve.
+DAILY_EQUITY_META_KEYS = (
+    "equity_frequency",
+    "daily_return_count",
+    "window_start_basis",
+    ENGINE_CURVE_RECONCILIATION_KEY,
+)
+
 WindowStartBasis = Literal["engine", "net_ledger", "ledger_only", "initial_capital"]
 
 

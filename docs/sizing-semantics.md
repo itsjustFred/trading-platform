@@ -78,6 +78,23 @@ documented here.
   An explicit value always wins. The aggregate `RiskConfig.max_total_exposure`
   remains the risk engine default (`0.05`). `max_leverage` is an independent
   ceiling.
+  Both sizing branches floor the sized quantity onto the declared
+  `lot_step` grid (`runner/engine_pkg/trading_engine.py::_floor_to_lot_grid`,
+  the same shared floor the leverage clamp uses): the fixed-risk branch always did, and #746
+  extended it to the percent-risk path so MT5-parity percent sizing
+  produces broker-grid sizes like `MathFloor(lot/step)*step`. With
+  neither a `lot_step` nor a `rules.broker_volume` rule configured the size
+  is untouched; the rule brings its own grid and replaces `lot_step`.
+  A size reduced by one of the notional caps is floored again. The size
+  estimated when an order is created is not floored on the percent-risk
+  path: the fill sets the final size, and a floored estimate could drop an
+  order whose fill-time size is at least one step. On multi-symbol runs the
+  shared-equity replay re-scales the size from before that floor
+  (`trade.meta["unfloored_quantity"]`) and floors the result onto
+  `trade.meta["lot_step"]` once. Flooring the filled size a second time would
+  cost a whole step for any small loss of shared equity. A trade left with less than one step is
+  dropped and counted on `stats["lot_step_dropped"]` and
+  `meta.data["shared_equity"]["lot_step_dropped"]`.
   Since #347 the leverage check is MT5-style: the order's margin
   (notional / `max_leverage`) must fit **free margin** — mark-to-market
   equity minus the margin already used by open positions — and an order that
@@ -128,9 +145,12 @@ documented here.
   risk budget — pre-existing behaviour shared with the pct path. For the
   shared-equity replay, an unclamped fixed-risk
   quantity stays absolute-$ while a clamp-bound one is marked
-  equity-proportional and re-scaled; a re-scaled ruled quantity is
-  re-floored onto the grid stamped on `trade.meta["broker_volume"]` (a
-  `refuse`-mode trade landing below the minimum is dropped, counted on
+  equity-proportional and re-scaled; an equity-proportional ruled quantity
+  is re-scaled from the
+  size before the fill-time floor (`trade.meta["unfloored_quantity"]`) and
+  floored once onto the grid stamped on `trade.meta["broker_volume"]` (a
+  trade without that size raises; a `refuse`-mode trade landing below the
+  minimum, or any trade without a positive finite size, is dropped, counted on
   `meta.data["shared_equity"]["broker_volume_dropped"]`; exit legs
   scale by the same ratio but keep the legacy 4-decimal round — they
   are bookkeeping that must sum back to the position quantity, not

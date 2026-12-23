@@ -281,7 +281,7 @@ def test_base_default_sync_capability_raises_not_implemented(call: Any) -> None:
 def test_base_default_queries_return_cannot_say_values() -> None:
     adapter = FakeLiveAdapter()
 
-    assert adapter.supports_market_data_timeframe("1m") is True
+    assert adapter.supports_market_data_timeframe("1m") is False
     assert adapter.supports_stop_amendment is False
     assert asyncio.run(adapter.account_type()) is None
     assert asyncio.run(adapter.resolve_exit_position_target("AAPL", "sig-1")) is None

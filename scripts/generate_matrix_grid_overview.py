@@ -52,7 +52,21 @@ def compute_psr_from_trades(output_path: str, capital: float | None) -> float | 
             payload = json.load(fh)
     except Exception:
         return None
-    trades = payload.get('trades') if isinstance(payload, dict) else None
+    if not isinstance(payload, dict):
+        return None
+    # The run's own PSR (computed by the engine stats from the equity curve)
+    # is the number the backtest page shows; the per-trade estimate below
+    # annualises trade returns with a daily sqrt(252) and saturates near 1.0,
+    # so it is only a fallback for artifacts written without a PSR.
+    stats = payload.get('stats')
+    if isinstance(stats, dict):
+        undefined = stats.get('undefined_metrics')
+        if 'psr' in stats or (isinstance(undefined, list) and 'psr' in undefined):
+            # The engine either measured PSR or declared it undefined; an
+            # estimate must not replace a declared "unknown".
+            own_psr = as_float(stats.get('psr'), None)
+            return own_psr if own_psr is not None and 0.0 <= own_psr <= 1.0 else None
+    trades = payload.get('trades')
     if not isinstance(trades, list):
         return None
     meta_value = payload.get('meta')
@@ -81,6 +95,27 @@ def compute_psr_from_trades(output_path: str, capital: float | None) -> float | 
         return None
     psr = normal_cdf(sharpe / math.sqrt(variance))
     return psr if math.isfinite(psr) else None
+
+
+def rejected_signal_count(output_path: str) -> int | None:
+    """Entries the run refused because their stop equalled the entry price (#801).
+
+    The engine writes ``stats.rejected_signals`` only when it refused one, so a
+    readable artifact without it means 0; an unreadable one means unknown.
+    """
+    try:
+        with Path(output_path).open('r', encoding='utf-8') as fh:
+            payload = json.load(fh)
+    except (OSError, json.JSONDecodeError):
+        return None
+    stats = payload.get('stats') if isinstance(payload, dict) else None
+    if not isinstance(stats, dict):
+        return None
+    rejected = stats.get('rejected_signals')
+    if rejected is None:
+        return 0
+    count = rejected.get('count') if isinstance(rejected, dict) else None
+    return count if isinstance(count, int) and not isinstance(count, bool) and count >= 0 else None
 
 
 def load_backtest_id(output_path: str, fallback: str | None = None) -> str:
@@ -247,6 +282,7 @@ for item in report.get('strategies', []):
                 and math.isfinite(run['total_trades'])
                 else None
             ),
+            'rejected_signals': rejected_signal_count(run.get('output') or ''),
             'total_pnl': safe_round(as_float(run.get('total_pnl'), None), 2),
             # None, not 0: a failed cell never measured these, and a stored 0
             # would print "+0.00%" beside the cell's other em-dashes (G22).

@@ -3,6 +3,7 @@
 from __future__ import annotations
 
 import asyncio
+import math
 from datetime import (
     datetime,
     timezone,
@@ -33,14 +34,20 @@ from live_runner.control_state import (
     set_live_kill_switch,
 )
 from live_runner.ctrader_deployment import build_ctrader_deployment_plan
+from live_runner.deployment_settings import refuse_unknown_deployment_settings
 from live_runner.deployment_validation import validate_deployment
 from live_runner.deployments_store import (
+    LiveDeploymentChangedError,
     LiveDeploymentInUseError,
+    LiveDeploymentSnapshot,
     LiveDeploymentSubmissionClaim,
+    UnresolvedOldAccountOrdersError,
     create_live_deployment,
     delete_live_deployment,
     get_live_deployment,
+    get_live_deployment_snapshot,
     list_live_deployment_submission_claims,
+    pause_active_live_deployment,
     update_live_deployment_account,
     update_live_deployment_status,
 )
@@ -50,6 +57,7 @@ from live_runner.kill_switch import (
 )
 from live_runner.ledger.store import deployments_with_broker_order_conflicts
 from shared.broker_facts import KNOWN_BROKER_NAMES
+from shared.logging import redact_text
 from shared.models import (
     LiveAccountConfig,
     LiveControlConfirmation,
@@ -547,6 +555,9 @@ async def create_live_deployment_endpoint(
             account_config,
             accounts_env_values=_accounts_env_values_for_validation(),
         )
+        # #755: a mistyped limit must not be stored as if it applied. Last, so a
+        # rule that refuses a key for its own reason reports that reason.
+        refuse_unknown_deployment_settings(deployment.settings)
     except ValueError as exc:
         raise HTTPException(status_code=400, detail=_vh._public_value_error_detail(exc)) from exc
     # Promotion gate (#165). A deployment is created ACTIVE, so this is a
@@ -563,12 +574,19 @@ async def create_live_deployment_endpoint(
 @router.put(
     "/api/live/deployments/{deployment_id}/status",
     responses={
+        400: {
+            "description": (
+                "Activation is refused because the stored deployment failed "
+                "validation"
+            )
+        },
         409: {
             "description": (
-                "Activation is refused by the promotion gate (#165) or by an "
-                "unresolved broker order id conflict (#126)"
+                "Activation is refused because the deployment is STOPPED, cannot "
+                "trade or was changed during the checks, by the promotion gate "
+                "(#165) or by an unresolved broker order id conflict (#126)"
             )
-        }
+        },
     },
 )
 async def update_live_deployment_status_endpoint(
@@ -583,6 +601,7 @@ async def update_live_deployment_status_endpoint(
     )
     requested_status = str(payload.status or "").strip().upper()
     pending_claims: list[LiveDeploymentSubmissionClaim] = []
+    checked: LiveDeploymentSnapshot | None = None
 
     await _require_live_control_confirmation(
         action="deployment.status",
@@ -592,9 +611,31 @@ async def update_live_deployment_status_endpoint(
     )
 
     if requested_status == "ACTIVE":
-        deployment = await asyncio.to_thread(get_live_deployment, deployment_id)
-        if deployment is None:
+        checked = await asyncio.to_thread(get_live_deployment_snapshot, deployment_id)
+        if checked is None:
             raise HTTPException(status_code=404, detail="Live deployment not found")
+        deployment = checked.deployment
+
+        # Only a paused deployment resumes. A stop cancels orders and flattens in the
+        # daemon's next passes, and re-arming would call that off half-way.
+        if deployment.status == "STOPPED":
+            stopped_reason = (
+                "This deployment is STOPPED and cannot be resumed; only a PAUSED "
+                "deployment can. Create a new deployment to trade it again."
+            )
+            await _audit_live_control(
+                action="deployment.status",
+                target_type="live_deployment",
+                target_id=deployment_id,
+                request=request,
+                succeeded=False,
+                detail={
+                    "requested_status": requested_status,
+                    "reason": stopped_reason,
+                    "account_id": str(deployment.account_id or ""),
+                },
+            )
+            raise HTTPException(status_code=409, detail=stopped_reason)
 
         # Fail closed (#126): a deployment that still carries a broker order id conflict is
         # halted, and this endpoint is the documented way back - so it must not be the way
@@ -640,32 +681,37 @@ async def update_live_deployment_status_endpoint(
             )
 
         # Check what can actually trade before spending a broker round-trip on
-        # it. An internal-source deployment has no viewer arm path, so no
-        # account verification can make it capable of trading, and a 409 naming
-        # that reason is far more actionable than a broker error.
-        source_type = str(deployment.signal_source_type or "").strip().lower()
-        if source_type == "internal":
-            await _audit_live_control(
-                action="deployment.status",
-                target_type="live_deployment",
-                target_id=deployment_id,
-                request=request,
-                succeeded=False,
-                detail={
-                    "requested_status": requested_status,
-                    "reason": "internal signal source has no live evaluator",
-                    "account_id": str(deployment.account_id or ""),
-                },
+        # it. An internal-source deployment is traded by the internal strategy
+        # runner only when it opted in and its strategy resolves; ask the
+        # runner's own predicate against the ACTIVE row this write would create
+        # (#785). A 409 naming that reason is far more actionable than a broker
+        # error, and the account/promotion gates below still apply to the rows
+        # the runner can trade.
+        if "internal" in (deployment.signal_source_type, deployment.signal_source):
+            from live_runner.internal_strategy_runner import (
+                internal_runner_untradeable_reason,
             )
-            raise HTTPException(
-                status_code=409,
-                detail=(
-                    "This deployment uses the 'internal' signal source, which has "
-                    "no live evaluator on this path, so it can never produce a "
-                    "signal. Arming it would report it as trading while it never "
-                    "can."
-                ),
+
+            internal_reason = internal_runner_untradeable_reason(
+                deployment.model_copy(update={"status": "ACTIVE"})
             )
+            if internal_reason is not None:
+                await _audit_live_control(
+                    action="deployment.status",
+                    target_type="live_deployment",
+                    target_id=deployment_id,
+                    request=request,
+                    succeeded=False,
+                    detail={
+                        "requested_status": requested_status,
+                        "reason": internal_reason,
+                        "account_id": str(deployment.account_id or ""),
+                    },
+                )
+                raise HTTPException(
+                    status_code=409,
+                    detail=internal_reason,
+                )
 
         # A retired source (discord) can never produce a signal either; refuse
         # it with the policy's own reason instead of spending broker
@@ -702,6 +748,35 @@ async def update_live_deployment_status_endpoint(
                     "while it never can."
                 ),
             )
+
+        # G05: resuming is a deployment activation like create, so the stored
+        # row re-runs the one deployment validator against its current account
+        # before any broker round-trip. A row create would refuse cannot be
+        # armed through resume either.
+        account_config = await asyncio.to_thread(
+            _vh.get_live_account, deployment.account_id
+        )
+        try:
+            validate_deployment(
+                deployment,
+                account_config,
+                accounts_env_values=_accounts_env_values_for_validation(),
+            )
+        except ValueError as exc:
+            reason = _vh._public_value_error_detail(exc)
+            await _audit_live_control(
+                action="deployment.status",
+                target_type="live_deployment",
+                target_id=deployment_id,
+                request=request,
+                succeeded=False,
+                detail={
+                    "requested_status": requested_status,
+                    "reason": reason,
+                    "account_id": str(deployment.account_id or ""),
+                },
+            )
+            raise HTTPException(status_code=400, detail=reason) from exc
 
         # Re-verify the account against the broker immediately before arming so
         # a stale identity can never be reused to arm a deployment.
@@ -764,8 +839,27 @@ async def update_live_deployment_status_endpoint(
 
     try:
         updated = await asyncio.to_thread(
-            update_live_deployment_status, deployment_id, payload.status
+            update_live_deployment_status,
+            deployment_id,
+            payload.status,
+            expected=checked,
         )
+    except LiveDeploymentChangedError as exc:
+        # The checks above waited for the broker and describe the row as it was
+        # read. Whatever was confirmed to an operator meanwhile stays in force.
+        await _audit_live_control(
+            action="deployment.status",
+            target_type="live_deployment",
+            target_id=deployment_id,
+            request=request,
+            succeeded=False,
+            detail={
+                "requested_status": requested_status,
+                "reason": str(exc),
+                "account_id": str(exc.current.account_id or ""),
+            },
+        )
+        raise HTTPException(status_code=409, detail=str(exc)) from exc
     except ValueError as exc:
         raise HTTPException(status_code=400, detail=_vh._public_value_error_detail(exc)) from exc
     if updated is None:
@@ -1204,9 +1298,9 @@ async def update_live_deployment_account_endpoint(
     """Re-point a deployment at a different broker account.
 
     Guarded on the DB side: the target must be a known account, the deployment
-    must not be ACTIVE, and no submission lease may leave an order in flight or
-    an outcome unknown. The target is re-verified against the broker here, the
-    same check arming performs.
+    must not be ACTIVE, no submission lease may leave an order in flight or an
+    outcome unknown, and no pending entry may still rest at the old account. The
+    target is re-verified against the broker here, the same check arming performs.
     """
     _log_live_endpoint_request(
         "/api/live/deployments/{deployment_id}/account",
@@ -1316,6 +1410,7 @@ async def update_live_deployment_account_endpoint(
     # a live lease would have refused the re-point, so counting every claim
     # overstates the accepted risk in the audit.
     acknowledged_leases = sum(1 for lease in pending_leases if lease.expired)
+    ended_pending_orders: list[str] = []
 
     try:
         updated = await asyncio.to_thread(
@@ -1325,8 +1420,14 @@ async def update_live_deployment_account_endpoint(
             acknowledge_unreconciled=bool(
                 payload.acknowledge_unreconciled_submissions
             ),
+            ended_pending_orders=ended_pending_orders,
         )
     except ValueError as exc:
+        reason = (
+            redact_text(str(exc))
+            if isinstance(exc, UnresolvedOldAccountOrdersError)
+            else _vh._public_value_error_detail(exc)
+        )
         # A refused re-point is a live control that did not happen, and the audit
         # contract covers refusals too: without this entry the only trace of an
         # attempt to move a deployment to another account is the 400 the caller
@@ -1337,9 +1438,9 @@ async def update_live_deployment_account_endpoint(
             target_id=deployment_id,
             request=request,
             succeeded=False,
-            detail={"reason": _vh._public_value_error_detail(exc)},
+            detail={"reason": reason},
         )
-        raise HTTPException(status_code=400, detail=_vh._public_value_error_detail(exc)) from exc
+        raise HTTPException(status_code=400, detail=reason) from exc
     if updated is None:
         raise HTTPException(status_code=404, detail="Live deployment not found")
     await _audit_live_control(
@@ -1350,6 +1451,7 @@ async def update_live_deployment_account_endpoint(
         detail={
             "account_id": str(updated.account_id or ""),
             "unreconciled_submissions_acknowledged": acknowledged_leases,
+            "pending_orders_recorded_as_ended": ended_pending_orders,
         },
     )
     return _serialize_live_deployment_payload(updated)
@@ -1425,22 +1527,12 @@ async def delete_live_deployment_endpoint(
     # request may still fail to delete: a STOPPED deployment carries the P3
     # `stopped_enforced_at` stamp, and moving it to PAUSED clears that stamp, so a
     # refused delete would silently turn a proven stop back into an unproven one.
-    gated = existing
-    status_gated = original_status == "ACTIVE"
-    if status_gated:
-        try:
-            gated = await asyncio.to_thread(
-                update_live_deployment_status,
-                deployment_id,
-                "PAUSED",
-                release_entries_halt=False,
-            )
-        except ValueError as exc:
-            raise HTTPException(
-                status_code=400, detail=_vh._public_value_error_detail(exc)
-            ) from exc
-        if gated is None:
-            raise HTTPException(status_code=404, detail="Live deployment not found")
+    #
+    # The write itself checks for ACTIVE again, so a stop that landed since the read
+    # above is left alone.
+    gate: LiveDeploymentSnapshot | None = None
+    if original_status == "ACTIVE":
+        gate = await asyncio.to_thread(pause_active_live_deployment, deployment_id)
 
     drain = await _drain_live_deployment_submissions(
         deployment_id, initial_claims=pending_claims
@@ -1457,12 +1549,16 @@ async def delete_live_deployment_endpoint(
         # answer with the counts that explain it, and the status is put back so a
         # failed delete has no side effects at all.
         #
-        # Only a gate write is undone. Restoring a status that was never changed
-        # would itself be a write: for a STOPPED row it re-runs the transition
-        # that clears `stopped_enforced_at`, so the "restore" would erase the
-        # stamp the refused delete was supposed to leave alone.
+        # Only a gate write is undone, and only while it is still the last word: a
+        # stop or pause an operator sent during the drain was confirmed to them, so
+        # arming the row again would silently call it off (#833). Restoring a
+        # status that was never changed would itself be a write: for a STOPPED row
+        # it re-runs the transition that clears `stopped_enforced_at`, so the
+        # "restore" would erase the stamp the refused delete was supposed to leave
+        # alone.
         restored_to: str | None = None
-        if status_gated:
+        message = str(exc)
+        if gate is not None:
             try:
                 # release_entries_halt=False: this write only restores the
                 # status the refused delete borrowed. It is not an operator
@@ -1474,8 +1570,16 @@ async def delete_live_deployment_endpoint(
                     deployment_id,
                     original_status,
                     release_entries_halt=False,
+                    expected=gate,
                 )
                 restored_to = original_status
+            except LiveDeploymentChangedError as changed:
+                message += (
+                    " The deployment, its account or its broker order conflicts "
+                    "changed during the delete, so its previous status "
+                    f"{original_status} was not restored; it is now "
+                    f"{changed.current.status}."
+                )
             except Exception as restore_exc:  # pragma: no cover - defensive
                 logger.error(
                     "Delete was refused and the previous status could not be restored",
@@ -1487,6 +1591,8 @@ async def delete_live_deployment_endpoint(
                         }
                     },
                 )
+        current = await asyncio.to_thread(get_live_deployment, deployment_id)
+        current_status = None if current is None else str(current.status or "")
         await _audit_live_control(
             action="deployment.delete",
             target_type="live_deployment",
@@ -1498,6 +1604,7 @@ async def delete_live_deployment_endpoint(
                 "signal_count": exc.signal_count,
                 "execution_count": exc.execution_count,
                 "status_restored": restored_to,
+                "current_status": current_status,
                 "submission_drain_outcome": drain.outcome.value,
             },
         )
@@ -1505,11 +1612,12 @@ async def delete_live_deployment_endpoint(
             status_code=409,
             detail={
                 "error": "deployment_in_use",
-                "message": str(exc),
+                "message": message,
                 "deployment_id": deployment_id,
                 "signal_count": exc.signal_count,
                 "execution_count": exc.execution_count,
                 "status_restored": restored_to,
+                "current_status": current_status,
             },
         ) from exc
     if not deleted:
@@ -1574,13 +1682,55 @@ async def get_live_control_audit(
         list_live_control_audit, limit=limit, target_id=target_id
     )
 
+def _min_max_bucket_indices(values: list[float], max_points: int) -> list[int]:
+    """Indices of a min/max reduction of ``values`` to at most ``max_points``.
+
+    The first and last row are kept on their own; every bucket in between
+    contributes its lowest and highest value in time order, so the curve's
+    start, end and extremes survive.
+    """
+    last = len(values) - 1
+    if len(values) <= max_points:
+        return list(range(len(values)))
+    bucket_count = (max_points - 2) // 2
+    if bucket_count == 0:
+        return [0, last]
+    step = (len(values) - 2) / bucket_count
+    kept = [0]
+    for bucket in range(bucket_count):
+        start = 1 + int(bucket * step)
+        end = last if bucket == bucket_count - 1 else 1 + int((bucket + 1) * step)
+        if start >= end:
+            continue
+        window = range(start, end)
+        low = min(window, key=values.__getitem__)
+        high = max(window, key=values.__getitem__)
+        kept.extend(sorted({low, high}))
+    kept.append(last)
+    return kept
+
+
 @router.get("/api/live/balances/{account_id}")
-async def get_live_balances(account_id: str) -> dict[str, Any]:
+async def get_live_balances(
+    account_id: str,
+    max_points: int | None = Query(
+        None,
+        ge=2,
+        le=20_000,
+        description=(
+            "Reduce the history to at most this many rows (per-bucket min/max "
+            "equity plus the first and last row). Omit for every row."
+        ),
+    ),
+) -> dict[str, Any]:
     _log_live_endpoint_request(
         "/api/live/balances/{account_id}",
         account_id=account_id,
     )
     records = await asyncio.to_thread(list_live_balances, account_id)
+    if max_points is not None and len(records) > max_points:
+        equities = [float(record.equity) for record in records]
+        records = [records[index] for index in _min_max_bucket_indices(equities, max_points)]
     series: list[dict[str, Any]] = []
     for record in records:
         iso_ts, unix_ts = _vh._serialize_live_timestamp(record.timestamp)
@@ -1640,15 +1790,19 @@ def _fallback_live_quote_payload(symbol: str, *, limit: int = 500) -> dict[str, 
                 timestamp = pd.to_datetime(getattr(row, "timestamp", None), utc=True, errors="coerce")
                 if pd.isna(timestamp):
                     continue
+                prices = {
+                    field: _vh._safe_float(getattr(row, field, None), math.nan)
+                    for field in ("open", "high", "low", "close")
+                }
+                if any(math.isnan(price) for price in prices.values()):
+                    # A gap in the stored series is not a quote of 0.0.
+                    continue
                 bars.append(
                     {
                         "symbol": candidate_symbol,
                         "timestamp": pd.Timestamp(timestamp).isoformat(),
                         "time": float(pd.Timestamp(timestamp).timestamp()),
-                        "open": _vh._safe_float(getattr(row, "open", None), 0.0),
-                        "high": _vh._safe_float(getattr(row, "high", None), 0.0),
-                        "low": _vh._safe_float(getattr(row, "low", None), 0.0),
-                        "close": _vh._safe_float(getattr(row, "close", None), 0.0),
+                        **prices,
                         "volume": _vh._safe_float(getattr(row, "volume", None), 0.0),
                     }
                 )

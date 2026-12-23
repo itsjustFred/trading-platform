@@ -4,7 +4,6 @@ from __future__ import annotations
 
 import json
 import threading
-import time
 from pathlib import Path
 
 import pytest
@@ -121,24 +120,40 @@ def test_invalidate_helpers_evict_matching_entries(monkeypatch, tmp_path):
 
 
 def test_get_catalog_thread_safe_single_build_under_concurrency(monkeypatch, tmp_path):
+    workers = 8
     build_count = 0
     build_count_lock = threading.Lock()
+    lookups = 0
+    lookups_lock = threading.Lock()
+    every_worker_is_looking = threading.Event()
+    real_lookup = cache_manager._fresh_cached_catalog
+
+    def counted_lookup(*args, **kwargs):
+        nonlocal lookups
+        with lookups_lock:
+            lookups += 1
+            if lookups >= workers:
+                every_worker_is_looking.set()
+        return real_lookup(*args, **kwargs)
 
     def fake_build_catalog(data_dir: Path, include_validation: bool = False) -> dict:
         nonlocal build_count
         with build_count_lock:
             build_count += 1
             serial = build_count
-        time.sleep(0.05)
+        # The first build stays open until every worker has asked for the catalog, so
+        # without the cache lock the others would find it missing and build it again.
+        assert every_worker_is_looking.wait(timeout=30)
         payload = _catalog_payload(Path(data_dir), include_validation)
         payload["build_serial"] = serial
         return payload
 
     monkeypatch.setattr(cache_manager, "build_catalog", fake_build_catalog)
+    monkeypatch.setattr(cache_manager, "_fresh_cached_catalog", counted_lookup)
 
     errors: list[Exception] = []
     results: list[dict] = []
-    start_barrier = threading.Barrier(8)
+    start_barrier = threading.Barrier(workers)
 
     def worker() -> None:
         try:
@@ -147,14 +162,14 @@ def test_get_catalog_thread_safe_single_build_under_concurrency(monkeypatch, tmp
         except Exception as exc:  # pragma: no cover - defensive for thread diagnostics
             errors.append(exc)
 
-    threads = [threading.Thread(target=worker) for _ in range(8)]
+    threads = [threading.Thread(target=worker) for _ in range(workers)]
     for thread in threads:
         thread.start()
     for thread in threads:
         thread.join()
 
     assert not errors
-    assert len(results) == 8
+    assert len(results) == workers
     assert build_count == 1
     assert {result["build_serial"] for result in results} == {1}
 
