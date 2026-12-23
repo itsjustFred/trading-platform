@@ -706,7 +706,10 @@ Implementation:
   `qty = (equity × risk_per_trade_pct) / |entry − stop|`, capped by the
   max-position notional (`equity × max_position_pct`) and the max-leverage
   notional (`equity × max_leverage`). When the risk target cannot be met
-  inside the caps, the position is filled up to the cap (never beyond) —
+  inside the caps, the position is filled up to the cap (never beyond). The
+  native engine floors the size at the fill (#746), to the `volume_step` of a
+  `rules.broker_volume` rule or else to a declared `lot_step`; see
+  `docs/sizing-semantics.md`.
   vectorbt records the decision in `trade.meta["risk_math"]`
   (`sizing_mode`, `risk_target_usd`, `stop_distance`, `required_notional`,
   `final_notional`, `capped_by_max_position`, `capped_by_max_leverage`).
@@ -720,6 +723,25 @@ Implementation:
   margin open positions already use — and clamps the quantity (floored to
   `lot_step` when the leverage cap binds) instead of refusing; an unknown
   broker maximum means 1x.
+- **Stop equal to entry (zero risk distance, #801):** `RiskEngine` keeps
+  raising `ValueError("entry_price and stop_loss must differ for risk
+  sizing")` for live and direct callers. In a native backtest run, only
+  that one entry is refused and the run continues; every other sizing
+  error still fails the run. The guard covers MARKET and pending
+  (stop/limit) order creation and the fill-time re-size; the shared-equity
+  replay never sizes through the risk engine. With fixed risk, an explicit
+  positive `stop_distance` sizes the entry instead, so it is not refused.
+  Each refusal is recorded on
+  `result.stats["rejected_signals"]` as
+  `{"count": N, "entries": [{"time", "symbol", "reason":
+  "stop_equals_entry"}]}` — published only when `N > 0`, so runs without
+  such a signal stay byte-identical — and the engine logs one WARNING per
+  run with the count (not one per signal). `count` is always the full
+  number of refusals; `entries` stores at most the first 1000 entries per
+  run (also after `NativeAdapter` merges symbols, which sums the counts
+  and keeps at most 1000 entries in total) so a long 1m run cannot bloat
+  the stored stats. The backtest detail page shows one notice when
+  `count > 0`, with the first 10 entries expandable.
 - **`entry` is the price the order actually fills at**, for every order type
   (MARKET: the next bar's open on the order's side — the ask open for a
   LONG on a two-sided frame, #472; LIMIT: its limit price;
@@ -1005,7 +1027,8 @@ parity Sharpes; the trade list remains the primary parity evidence.
 Engine-specific extras ride on top of the canonical set (never replacing
 it): native additionally publishes `stats["pending_entry_orders"]` with
 `filled` / `expired` / `cancelled` counts for pending stop/limit entries
-(§1, #525).
+(§1, #525), and `stats["rejected_signals"]` when at least one entry was
+refused because its sizing stop equalled its entry price (§4, #801).
 
 ## 7. `total_bars`
 

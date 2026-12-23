@@ -13,6 +13,7 @@ from __future__ import annotations
 import datetime as dt
 import logging
 import math
+from collections.abc import Mapping, Sequence
 from functools import lru_cache
 from pathlib import Path
 from typing import Any
@@ -23,6 +24,7 @@ from scipy.stats import ttest_1samp
 
 from shared import venue_calendar
 from shared.models import BacktestResult, BacktestStats, EquityPoint, Trade
+from shared.ohlcv_store import DatasetEntry
 
 logger = logging.getLogger(__name__)
 
@@ -39,6 +41,15 @@ DAILY_RETURN_PERIODS_PER_YEAR = 252.0
 #: convention used for equities/FX/CFDs (maintainer decision 2026-11-22).
 CRYPTO_RETURN_PERIODS_PER_YEAR = 365.0
 DEFAULT_RISK_FREE_RATE = 0.0
+
+#: Version of the stats convention behind published grid/matrix numbers: which
+#: function computes them and which asset class it annualises with. It is part
+#: of the grid identity (``runner.grid_identity``), so an artifact computed
+#: under another convention is never reused or ranked against a current one.
+#:
+#: 1 (implicit): in-process grid cells annualised by symbol shape.
+#: 2: every cell uses the canonical stats with the manifest asset class (#596).
+STATS_CONVENTION_VERSION = 2
 
 #: Reported in ``extras.equity_return_frequency`` when the equity curve's
 #: timestamps cannot be resolved, i.e. when the return series has no known
@@ -57,6 +68,10 @@ except ImportError:
     logger.warning("quantstats not installed — falling back to manual calculations")
 
 
+#: ``(source, asset class)`` of the dataset behind one symbol.
+SymbolVenue = tuple[str | None, str | None]
+
+
 def compute_stats(
     trades: list[Trade],
     initial_capital: float = 100_000.0,
@@ -69,6 +84,7 @@ def compute_stats(
     data_source: str | None = None,
     asset_class: str | None = None,
     data_dir: str | Path | None = None,
+    symbol_venues: Mapping[str, SymbolVenue] | None = None,
 ) -> dict[str, Any]:
     """Compute comprehensive performance metrics from a list of trades.
 
@@ -85,6 +101,8 @@ def compute_stats(
         asset_class: Book-level asset class, forwarded to venue-calendar
             resolution.
         data_dir: Data root for cached broker venue calendars.
+        symbol_venues: Source and class per symbol; they win over the
+            book-level ``data_source`` and ``asset_class``.
 
     Returns:
         Dictionary of metric name → value.
@@ -175,6 +193,7 @@ def compute_stats(
             data_source=data_source,
             asset_class=asset_class,
             data_dir=data_dir,
+            symbol_venues=symbol_venues,
         )
         daily_returns = _daily_returns_from_equity_curve(
             equity_curve, trading_dates=trading_dates
@@ -255,6 +274,10 @@ def compute_stats(
                     rf=risk_free_rate,
                     periods=annualization_periods,
                 )
+                if float(returns_series.std()) <= _CONSTANT_RETURNS_STD:
+                    # quantstats divides by the rounding residue and returns ~1e14.
+                    sharpe_ratio = None
+                    undefined_metrics.add("sharpe_ratio")
                 sortino_ratio = _safe_qs(
                     qs.stats.sortino,
                     returns_series,
@@ -279,7 +302,7 @@ def compute_stats(
                 sortino_ratio = _sortino_manual(
                     daily_returns, risk_free_rate, periods_per_year=annualization_periods
                 )
-                psr = _probabilistic_sharpe_manual(daily_returns)
+                psr = _probabilistic_sharpe(pd.Series(daily_returns, dtype=float))
                 if psr is None:
                     undefined_metrics.add("psr")
             elif return_frequency == UNKNOWN_RETURN_FREQUENCY:
@@ -503,51 +526,90 @@ def _ohlcv_asset_class_for(
     return entry.asset_class
 
 
-#: ``execution_context`` keys that feed venue/asset-class resolution in
-#: ``_result_venue_context``/``book_asset_class``. This is the READ-side
-#: contract: guard tests pin that stats.py reads no key outside this set
-#: plus ``symbols``. The WRITE-side strip is the separate allowlist
-#: ``EXECUTION_CONTEXT_CELL_KEPT_KEYS`` — a new venue input added below
-#: must land in neither kept set nor survive the cell strip.
-VENUE_CONTEXT_KEYS = frozenset({"asset_class", "data_dir", "data_source"})
+def datasets_meta(
+    entries: Mapping[str, DatasetEntry | None],
+) -> dict[str, dict[str, str]]:
+    """``meta.data["datasets"]``: source and class of the dataset read per symbol.
 
-#: ``execution_context`` keys a routed grid cell may keep after the
-#: venue-context strip. The strip is an ALLOWLIST: any key not listed
-#: here is dropped, so a future venue input that ``_result_venue_context``
-#: starts reading cannot leak into cell stats by evading the
-#: ``VENUE_CONTEXT_KEYS`` read-guard (which only sees the literal
-#: ``execution_context.get("…")`` spellings it scans for).
-EXECUTION_CONTEXT_CELL_KEPT_KEYS = frozenset(
-    {"engine", "symbols", "timeframe", "initial_capital", "risk_config"}
-)
-
-
-def _result_venue_context(result: BacktestResult) -> dict[str, Any]:
-    """Venue/asset-class context a persisted result carries for stats (#229).
-
-    ``execution_context`` is written by the CLI at run time; top-level
-    ``meta.data`` fields are the fallback for artifacts that predate it.
+    The engine records it, because only the engine knows which dataset an
+    unfiltered lookup selected. Without it a run that names no source (the CLI,
+    the optimizer) annualises by symbol shape while a grid cell of the same
+    data uses the manifest class (#596).
     """
-    meta_data = result.meta.data or {}
-    execution_context = meta_data.get("execution_context") or {}
+    return {
+        symbol: {
+            "source": str(entry.source or "") if entry is not None else "",
+            "asset_class": str(entry.asset_class or "") if entry is not None else "",
+        }
+        for symbol, entry in entries.items()
+    }
+
+
+def _recorded_symbol_venues(
+    meta_data: Mapping[str, Any],
+    data_source: str | None,
+    asset_class: str | None,
+) -> dict[str, SymbolVenue]:
+    """Source and class per symbol from ``datasets_meta``; empty without a record.
+
+    A source the run named and an explicit book class win over the record.
+    """
+    datasets = meta_data.get("datasets")
+    if not isinstance(datasets, dict):
+        return {}
+    venues: dict[str, SymbolVenue] = {}
+    for symbol, record in datasets.items():
+        fields = record if isinstance(record, dict) else {}
+        venues[str(symbol).strip().upper()] = (
+            data_source or str(fields.get("source") or "") or None,
+            asset_class or str(fields.get("asset_class") or "") or None,
+        )
+    return venues
+
+
+def venue_context(
+    meta_data: Mapping[str, Any], trade_symbols: Sequence[str] = ()
+) -> dict[str, Any]:
+    """The venue arguments ``compute_stats`` takes, from an artifact's ``meta.data``.
+
+    ``execution_context`` is written at run time and wins; the datasets the
+    engine recorded come next, one venue per symbol, so a book that mixes
+    sources or classes keeps every symbol's own calendar. ``source`` is the
+    fallback for older artifacts only: the engines write a constant there.
+    """
+    execution_context = meta_data.get("execution_context")
+    if not isinstance(execution_context, dict):
+        execution_context = {}
     symbols = (
-        execution_context.get("symbols")
-        or meta_data.get("symbols")
-        or [trade.symbol for trade in result.trades if getattr(trade, "symbol", "")]
+        execution_context.get("symbols") or meta_data.get("symbols") or trade_symbols
     )
-    symbol_list = [str(symbol) for symbol in (symbols or []) if str(symbol or "").strip()]
-    data_source = (
-        execution_context.get("data_source") or meta_data.get("source") or None
+    symbol_list = [str(symbol) for symbol in symbols if str(symbol or "").strip()]
+    named_source = execution_context.get("data_source") or None
+    explicit_class = (
+        meta_data.get("asset_class") or execution_context.get("asset_class") or None
     )
+    symbol_venues = _recorded_symbol_venues(meta_data, named_source, explicit_class)
+    data_source = named_source
+    if data_source is None and not symbol_venues:
+        data_source = meta_data.get("source") or None
     data_dir = execution_context.get("data_dir") or meta_data.get("data_dir")
     return {
         "symbols": symbol_list or None,
         "data_source": data_source,
         "asset_class": book_asset_class(
-            meta_data, execution_context, symbol_list, data_source, data_dir
+            dict(meta_data), execution_context, symbol_list, data_source, data_dir
         ),
         "data_dir": data_dir,
+        "symbol_venues": symbol_venues,
     }
+
+
+def _result_venue_context(result: BacktestResult) -> dict[str, Any]:
+    """``venue_context`` of a result, naming its trades' symbols if no other are."""
+    return venue_context(
+        result.meta.data or {},
+        [trade.symbol for trade in result.trades if getattr(trade, "symbol", "")],
+    )
 
 
 def compute_stats_for_result(
@@ -846,6 +908,7 @@ def _resolve_return_convention(
     data_source: str | None,
     asset_class: str | None,
     data_dir: str | Path | None,
+    symbol_venues: Mapping[str, SymbolVenue] | None = None,
 ) -> tuple[float, set[dt.date] | None]:
     """Sharpe/Sortino annualisation convention for this equity curve (#229).
 
@@ -882,13 +945,25 @@ def _resolve_return_convention(
     normalized_symbols = list(dict.fromkeys(normalized_symbols))
 
     calendars: list[venue_calendar.VenueCalendar | None] = []
+    # The declared class decides, also against a broker schedule cached for the
+    # symbol: otherwise the same dataset would annualise at 365 or 252 days
+    # depending on whether someone fetched that schedule (#596).
     for symbol in normalized_symbols:
+        symbol_source, symbol_class = (symbol_venues or {}).get(
+            symbol, (data_source, asset_class)
+        )
+        if (
+            str(symbol_class or "").strip().lower()
+            in venue_calendar.CRYPTO_ASSET_CLASSES
+        ):
+            calendars.append(venue_calendar.ContinuousCalendar())
+            continue
         try:
             calendars.append(
                 venue_calendar.resolve_venue_calendar(
                     symbol=symbol,
-                    asset_class=asset_class,
-                    source=data_source,
+                    asset_class=symbol_class,
+                    source=symbol_source,
                     data_dir=str(data_dir) if data_dir else "",
                 )
             )
@@ -1352,8 +1427,8 @@ def _sharpe_manual(
     mean_excess = sum(excess) / len(excess)
     variance = sum((value - mean_excess) ** 2 for value in excess) / (len(excess) - 1)
     std = math.sqrt(variance) if variance > 0 else 0
-    if std == 0:
-        return 0.0
+    if std <= _CONSTANT_RETURNS_STD:
+        return math.nan  # no dispersion: undefined, as on the quantstats path
     return (mean_excess / std) * math.sqrt(periods_per_year)
 
 
@@ -1385,14 +1460,20 @@ def _sortino_manual(
     downside_variance = sum(min(value, 0.0) ** 2 for value in excess) / len(excess)
     downside_std = math.sqrt(downside_variance) if downside_variance > 0 else 0
     if downside_std == 0:
-        return 0.0
+        return math.nan  # no losing day: undefined, as on the quantstats path
     return (mean_excess / downside_std) * math.sqrt(periods_per_year)
+
+
+#: Standard deviation of daily returns at or below which the series counts as constant.
+#: Float rounding leaves a constant series around 1e-16 instead of exactly 0; a series with
+#: real dispersion is many orders of magnitude above this.
+_CONSTANT_RETURNS_STD = 1e-12
 
 
 def _probabilistic_sharpe(
     returns_series: pd.Series, sr_benchmark: float = 0.0
 ) -> float | None:
-    """Probabilistic Sharpe Ratio using returns series (QuantStats path).
+    """Probabilistic Sharpe Ratio of a returns series, with or without quantstats.
     PSR = Φ((SR - SR*) × √(n-1) / √(1 - skew×SR + ((kurt-1)/4)×SR²))
     Uses per-observation (non-annualized) SR for correct PSR calculation.
     """
@@ -1402,7 +1483,7 @@ def _probabilistic_sharpe(
             return None
         mean_r = float(returns_series.mean())
         std_r = float(returns_series.std())
-        if std_r == 0:
+        if std_r <= _CONSTANT_RETURNS_STD:
             return None
         sr_obs = mean_r / std_r  # per-observation Sharpe (NOT annualized)
         skew = float(returns_series.skew())
@@ -1411,26 +1492,6 @@ def _probabilistic_sharpe(
     except Exception:  # except-kind: best-effort - PSR failure degrades to undefined (None)
         logger.debug("Probabilistic Sharpe computation failed", exc_info=True)
         return None
-
-
-def _probabilistic_sharpe_manual(
-    returns: list[float], sr_benchmark: float = 0.0
-) -> float | None:
-    """PSR from raw returns list (manual fallback). Uses per-observation SR."""
-    n = len(returns)
-    if n < 10:
-        return None
-    mean = sum(returns) / n
-    m2 = sum((r - mean) ** 2 for r in returns) / n
-    std = math.sqrt(m2) if m2 > 0 else 0
-    if std == 0:
-        return None
-    sr_obs = mean / std
-    m3 = sum((r - mean) ** 3 for r in returns) / n
-    m4 = sum((r - mean) ** 4 for r in returns) / n
-    skew = m3 / (std**3)
-    kurt = m4 / (std**4)  # raw kurtosis
-    return _psr_formula(sr_obs, sr_benchmark, n, skew, kurt)
 
 
 def _psr_formula(sr: float, sr_bench: float, n: int, skew: float, kurt: float) -> float | None:
@@ -1464,8 +1525,8 @@ def daily_returns_moments(
     DSR moments on the identical observation set.
 
     Returns ``None`` when the moments are undefined: fewer than four daily
-    returns (sample kurtosis needs four), or a standard deviation that is zero
-    or undefined. Keys:
+    returns (sample kurtosis needs four), or a standard deviation that is
+    undefined or zero up to float rounding. Keys:
 
     - ``count``: number of daily return observations
     - ``sharpe_per_obs``: per-observation Sharpe, NOT annualised
@@ -1478,8 +1539,7 @@ def daily_returns_moments(
     if returns is None or len(returns) < 2:
         return None
     std_r = float(returns.std())
-    # A standard deviation is never negative, so "<= 0" is exactly "is zero".
-    if not math.isfinite(std_r) or std_r <= 0.0:
+    if not math.isfinite(std_r) or std_r <= _CONSTANT_RETURNS_STD:
         return None
     skew = float(returns.skew())
     kurtosis = float(returns.kurtosis()) + 3.0

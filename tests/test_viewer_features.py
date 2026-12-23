@@ -5131,7 +5131,7 @@ def test_backtest_run_signals_registers_task_manager_progress(viewer_client, mon
     monkeypatch.setattr(
         viewer.core,
         "_load_ohlcv_df",
-        lambda symbol, timeframe: _tiny_replay_ohlcv_df(),
+        lambda symbol, timeframe, **_kwargs: _tiny_replay_ohlcv_df(),
     )
 
     class _FakeSignalReplayAdapter:
@@ -7242,6 +7242,104 @@ def test_create_portfolio_applies_component_weight_to_trade_fields(viewer_client
     assert trade["net_pnl"] == pytest.approx(22.5, abs=1e-6)
     assert trade["pnl"] == pytest.approx(22.5, abs=1e-6)
     assert trade["fees"] == pytest.approx(2.5, abs=1e-6)
+
+
+@pytest.mark.parametrize(
+    ("trade_pnls", "expected_win_rate", "expected_profit_factor"),
+    [
+        pytest.param((50.0, -20.0), 0.5, 2.5, id="one-win-one-loss"),
+        # All-losing trades report a measured 0.0, not the persisted 0.9.
+        pytest.param((-50.0, -20.0), 0.0, 0.0, id="all-losing"),
+        # No losing trade: the ratio is undefined, never a made-up number.
+        pytest.param((50.0, 20.0), 1.0, None, id="all-winning"),
+    ],
+)
+def test_create_portfolio_win_rate_comes_from_the_combined_trades(
+    viewer_client, tmp_path, trade_pnls, expected_win_rate, expected_profit_factor
+):
+    backtests_dir = tmp_path / "backtests"
+    backtests_dir.mkdir(parents=True, exist_ok=True)
+
+    def _trade(trade_id: int, entry: str, exit_time: str, pnl: float) -> Trade:
+        exit_price = 100.0 + pnl / 10.0
+        return Trade(
+            id=trade_id,
+            symbol="AAPL",
+            direction="LONG",
+            entry_time=entry,
+            entry_price=100.0,
+            quantity=10.0,
+            exits=[TradeExit(time=exit_time, price=exit_price, quantity=10.0, pnl=pnl)],
+            pnl=pnl,
+            fees=0.0,
+        )
+
+    result = BacktestResult(
+        meta=BacktestMeta(
+            id="portfolio-win-rate-source",
+            created_at="2026-03-10T12:00:00Z",
+            engine="vectorbt",
+            strategies=["Win Rate Strategy"],
+            backtest_start="2024-01-01",
+            backtest_end="2024-01-31",
+            initial_capital=100000.0,
+            data={"symbols": ["AAPL"], "timeframes": ["1d"], "source": "test_source"},
+        ),
+        trades=[
+            _trade(1, "2024-01-02T00:00:00+00:00", "2024-01-03T00:00:00+00:00", trade_pnls[0]),
+            _trade(2, "2024-01-04T00:00:00+00:00", "2024-01-05T00:00:00+00:00", trade_pnls[1]),
+        ],
+        # Persisted stats disagree on purpose: the portfolio must not copy them.
+        stats={"win_rate": 0.9},
+        equity_curve=_equity_curve_from_returns([0.010, -0.004, 0.009, 0.014]),
+    )
+    result.save(backtests_dir / "portfolio-win-rate-source.trades.json")
+
+    response = viewer_client.post(
+        "/api/portfolios",
+        json={
+            "name": "Win Rate Basket",
+            "account_capital": 100000,
+            "components": [
+                {
+                    "strategy_name": "Win Rate Strategy",
+                    "symbol": "AAPL",
+                    "timeframe": "1d",
+                    "weight": 1.0,
+                    "risk_config": {},
+                    "settings": {},
+                    "backtest_id": "portfolio-win-rate-source",
+                }
+            ],
+        },
+    )
+
+    assert response.status_code == 201
+    created = response.json()
+    assert created["combined_stats"]["win_rate"] == pytest.approx(expected_win_rate)
+    # Profit factor comes from the same combined trades (the equity-only stats
+    # reported 0.0 for every portfolio).
+    if expected_profit_factor is None:
+        assert created["combined_stats"]["profit_factor"] is None
+    else:
+        assert created["combined_stats"]["profit_factor"] == pytest.approx(expected_profit_factor)
+    # A lone component is the whole portfolio: correlation 1, stored and re-read.
+    assert created["components"][0]["correlation_to_portfolio"] == pytest.approx(1.0)
+    detail = viewer_client.get(f"/api/portfolios/{created['id']}")
+    assert detail.status_code == 200
+    assert detail.json()["components"][0]["correlation_to_portfolio"] == pytest.approx(1.0)
+    # A rename re-saves the DB record from the JSON file; the computed
+    # correlation must survive into the record, which is read back alone once
+    # the JSON file is gone.
+    renamed = viewer_client.patch(f"/api/portfolios/{created['id']}", json={"name": "Renamed Basket"})
+    assert renamed.status_code == 200
+    json_path = tmp_path / "portfolios" / f"{created['id']}.json"
+    assert json_path.exists()
+    json_path.unlink()
+    after_rename = viewer_client.get(f"/api/portfolios/{created['id']}")
+    assert after_rename.status_code == 200
+    assert after_rename.json()["name"] == "Renamed Basket"
+    assert after_rename.json()["components"][0]["correlation_to_portfolio"] == pytest.approx(1.0)
 
 
 def test_portfolio_trade_pnl_survives_payload_normalization(viewer_client, monkeypatch):
@@ -10702,7 +10800,7 @@ def _stub_signal_replay_pipeline(viewer_app_module, monkeypatch, adapter_init_kw
     monkeypatch.setattr(
         viewer.core,
         "_load_ohlcv_df",
-        lambda symbol, timeframe: _tiny_replay_ohlcv_df(),
+        lambda symbol, timeframe, **_kwargs: _tiny_replay_ohlcv_df(),
     )
 
     class _FakeSignalReplayAdapter:
@@ -11261,3 +11359,59 @@ class TestViewerSummaryIOPattern:
         assert summary["rows"] == 2
         assert summary["start"] is None
         assert summary["end"] is None
+
+
+def test_grid_endpoints_build_their_payload_off_the_event_loop(viewer_client, monkeypatch):
+    """The overview check reads every grid artifact (tens of seconds on a real
+    matrix); run on the event loop it froze every other API request."""
+    import asyncio
+
+    seen: list[bool] = []
+
+    def _in_loop() -> bool:
+        try:
+            asyncio.get_running_loop()
+        except RuntimeError:
+            return False
+        return True
+
+    def fake_overview() -> dict:
+        seen.append(_in_loop())
+        return {"rows": [], "strategy_summaries": [], "blocked_strategies": [], "counts": {}}
+
+    def fake_summary() -> dict:
+        seen.append(_in_loop())
+        return {"runs": []}
+
+    monkeypatch.setattr(viewer.routers.backtests, "_load_matrix_grid_overview_payload", fake_overview)
+    monkeypatch.setattr(viewer.routers.backtests, "_matrix_summary_payload", fake_summary)
+
+    assert viewer_client.get("/api/grid/all").status_code == 200
+    assert viewer_client.get("/api/backtests/matrix/summary").status_code == 200
+    assert seen == [False, False]
+
+
+def test_stale_grid_findings_reread_an_artifact_only_when_it_changes(monkeypatch, tmp_path):
+    artifact = tmp_path / "grid_example_sma_spy_1d.trades.json"
+    artifact.write_text('{"meta": {"data": {}}}', encoding="utf-8")
+    calls: list[str] = []
+    real_read_identity = viewer.routers.backtests.read_identity
+
+    def counting_read_identity(path):
+        calls.append(str(path))
+        return real_read_identity(path)
+
+    monkeypatch.setattr(viewer.routers.backtests, "read_identity", counting_read_identity)
+    rows = [{"strategy": "example_sma", "symbol": "SPY", "timeframe": "1d", "status": "ok", "output": str(artifact)}]
+
+    first = viewer.routers.backtests._stale_grid_findings(rows, source="test")
+    second = viewer.routers.backtests._stale_grid_findings(rows, source="test")
+
+    assert first == second
+    assert first[0]["reason"] == "artifact carries no grid identity"
+    assert len(calls) == 1
+
+    artifact.write_text('{"meta": {"data": {"changed": true}}}', encoding="utf-8")
+    viewer.routers.backtests._stale_grid_findings(rows, source="test")
+
+    assert len(calls) == 2

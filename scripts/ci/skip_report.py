@@ -121,6 +121,8 @@ MUST_NOT_SKIP_PATTERNS: tuple[re.Pattern[str], ...] = tuple(
         r"^tests\.test_preflight",
         r"^tests\.test_loss_breaker",
         r"^tests\.test_account_",
+        # Approval gate and the strategy loaders of both engines.
+        r"^tests\.test_approval_gate",
         r"^tests\.test_promotion",
         r"^tests\.test_deployment_policy",
         # The .accounts.env resolution/loading/redaction module every live
@@ -224,6 +226,9 @@ MUST_NOT_SKIP_PATTERNS: tuple[re.Pattern[str], ...] = tuple(
         # silent skip would let --resume serve a result computed under other
         # rules.
         r"^tests\.test_grid_identity",
+        # test_grid_canonical_stats pins the one stats convention every
+        # grid/matrix cell publishes (#596).
+        r"^tests\.test_grid_canonical_stats",
         r"^tests\.test_backtest",
         r"^tests\.test_walkforward",
         r"^tests\.test_portfolio",

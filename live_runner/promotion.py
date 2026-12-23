@@ -89,13 +89,16 @@ def deployment_signal_processor_name(deployment: LiveDeploymentConfig) -> str:
 
 
 def _module_file(name: str, repo_root: Path) -> Path | None:
-    """The repository file that defines dotted module ``name``, if there is one."""
+    """The repository file that defines dotted module ``name``, if there is one.
+
+    A regular package wins over a module of the same name, as in the import system.
+    """
     parts = name.split(".")
     if not all(parts):
         return None
     for candidate in (
-        repo_root.joinpath(*parts).with_suffix(".py"),
         repo_root.joinpath(*parts, "__init__.py"),
+        repo_root.joinpath(*parts).with_suffix(".py"),
     ):
         if candidate.is_file():
             return candidate
