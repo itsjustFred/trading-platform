@@ -377,7 +377,9 @@ jobs:
             if ($trace) { Copy-Item -Path $trace.FullName -Destination (Join-Path $runDir 'te_trace.csv') -Force }
             $artifactRuns += [ordered]@{ index=[int]$run.index; symbol=$run.symbol; tf=$run.tf; from=$run.from; to=$run.to; trades="run_$idx/te_trades.csv"; report="run_$idx/report.html" }
           }
-          $manifest = [ordered]@{ strategy=$env:STRATEGY; runs=$artifactRuns }
+          # The compare job refuses artifacts whose OHLCV manifest hashes differ.
+          $exported = Get-Content parity/mt5/data/symbols.json -Raw | ConvertFrom-Json
+          $manifest = [ordered]@{ strategy=$env:STRATEGY; ohlcv_manifest_sha=$exported.ohlcv_manifest_sha; runs=$artifactRuns }
           $manifest | ConvertTo-Json -Depth 6 | Set-Content -Path 'parity/mt5/artifact/manifest.json' -Encoding utf8
 
       - name: Collect MT5 tester and journal logs
