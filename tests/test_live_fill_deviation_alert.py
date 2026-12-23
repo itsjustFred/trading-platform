@@ -18,6 +18,7 @@ from live_runner.fill_deviation import (
     DEFAULT_FILL_DEVIATION_BPS,
     FILL_DEVIATION_ALERT,
     FILL_DEVIATION_BPS_ENV,
+    _parse_threshold,
     fill_deviation_threshold_bps,
 )
 from shared.db.live_models import (
@@ -188,10 +189,26 @@ def test_a_tiny_threshold_does_not_page_an_exact_fill(engine, records, monkeypat
     assert _alerts(records) == []
 
 
-@pytest.mark.parametrize("raw", ["", "abc", "-5", "nan", "inf"])
-def test_an_unusable_threshold_falls_back_to_the_default(monkeypatch, raw):
+@pytest.mark.parametrize("raw", ["50,0", "abc", "-5", "nan", "inf"])
+def test_an_unusable_threshold_falls_back_to_the_default_and_says_so_once(
+    monkeypatch, records, raw
+):
+    _parse_threshold.cache_clear()
     monkeypatch.setenv(FILL_DEVIATION_BPS_ENV, raw)
+
     assert fill_deviation_threshold_bps() == DEFAULT_FILL_DEVIATION_BPS
+    assert fill_deviation_threshold_bps() == DEFAULT_FILL_DEVIATION_BPS
+
+    [record] = [r for r in records.records if FILL_DEVIATION_BPS_ENV in r.getMessage()]
+    assert record.levelno == logging.WARNING
+
+
+def test_an_unset_threshold_is_the_default_without_a_warning(monkeypatch, records):
+    _parse_threshold.cache_clear()
+    monkeypatch.setenv(FILL_DEVIATION_BPS_ENV, "")
+
+    assert fill_deviation_threshold_bps() == DEFAULT_FILL_DEVIATION_BPS
+    assert records.records == []
 
 
 def test_a_failing_check_never_loses_the_booking(engine, records, monkeypatch):
@@ -203,6 +220,9 @@ def test_a_failing_check_never_loses_the_booking(engine, records, monkeypatch):
 
     assert store.save_live_execution(_fill(signal_id, 2100.0)) is True
     assert len(_stored(engine)) == 1
+    # ERROR, so that a check that stopped working pages by default.
+    [failed] = [r for r in records.records if "check failed" in r.getMessage()]
+    assert failed.levelno == logging.ERROR
 
 
 def test_a_failing_read_leaves_the_booking_session_alone(engine, records, monkeypatch):

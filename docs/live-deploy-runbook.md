@@ -195,7 +195,7 @@ that already log once at `ERROR` per episode (the STOPPED shared-account refusal
 `live_runner/fill_deviation.py::report_fill_deviation` compares it with the expected price:
 the signal bar's close for a market order, the submitted level for a resting entry. At
 `OPS_ALERT_FILL_DEVIATION_BPS` basis points or more in either direction (default `100`, i.e. 1 %;
-`0` turns it off; an unusable value falls back to the default) it logs a `WARNING` with
+`0` turns it off; an unusable value logs a warning and falls back to the default) it logs a `WARNING` with
 `alert=fill_price_deviation`. A large gap in our favour pages too, because it can mean a wrong symbol
 or price scale. The check cannot change or lose the booking. Not covered: closes the broker makes
 itself (a stop or target hit has no price of ours on its ledger row), fills without a usable price,

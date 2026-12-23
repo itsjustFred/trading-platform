@@ -8,6 +8,7 @@ from __future__ import annotations
 
 import math
 import os
+from functools import lru_cache
 from typing import Any
 
 from shared.logging import get_logger
@@ -23,13 +24,29 @@ DEFAULT_FILL_DEVIATION_BPS = 100.0
 FILL_DEVIATION_ALERT = "fill_price_deviation"
 
 
+@lru_cache(maxsize=8)
+def _parse_threshold(raw: str) -> float:
+    """Parse one setting; cached, so an unusable value is reported once, not per fill."""
+    if not raw:
+        return DEFAULT_FILL_DEVIATION_BPS
+    try:
+        value = float(raw)
+    except ValueError:
+        value = math.nan
+    if math.isfinite(value) and value >= 0.0:
+        return value
+    logger.warning(
+        "%s=%r is not a number of 0 or more; using the default of %s",
+        FILL_DEVIATION_BPS_ENV,
+        raw,
+        DEFAULT_FILL_DEVIATION_BPS,
+    )
+    return DEFAULT_FILL_DEVIATION_BPS
+
+
 def fill_deviation_threshold_bps() -> float:
     """The configured threshold; an unusable value falls back to the default."""
-    try:
-        value = float(os.environ.get(FILL_DEVIATION_BPS_ENV, "").strip())
-    except ValueError:
-        return DEFAULT_FILL_DEVIATION_BPS
-    return value if math.isfinite(value) and value >= 0.0 else DEFAULT_FILL_DEVIATION_BPS
+    return _parse_threshold(os.environ.get(FILL_DEVIATION_BPS_ENV, "").strip())
 
 
 def report_fill_deviation(
