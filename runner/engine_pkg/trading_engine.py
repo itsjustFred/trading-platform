@@ -2626,11 +2626,14 @@ class TradeEngine:
         self,
         price: float,
         side: str,
-        bar: pd.Series | None = None,
+        bar: pd.Series | None,
         *,
         fill_side: str | None = None,
     ) -> float:
         """Adverse slippage adjustment on one fill price (#130).
+
+        ``bar`` is the bar the fill is priced on. It has no default: without
+        it a spread model silently charges its fallback bps (#884).
 
         ``side`` is the trader's side of the fill: entries buy on LONG /
         sell on SHORT; exits are the mirror. Applied to every fill the
@@ -3428,7 +3431,7 @@ class TradeEngine:
         qty: float,
         time_iso: str,
         reason: str,
-        bar: pd.Series | None = None,
+        bar: pd.Series | None,
         *,
         fill_side: str | None = None,
     ) -> None:

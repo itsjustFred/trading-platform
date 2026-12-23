@@ -26,6 +26,7 @@ constant 0.5 spread; nothing depends on a generated golden.
 
 from __future__ import annotations
 
+import inspect
 from typing import Any
 
 import pandas as pd
@@ -507,6 +508,12 @@ def test_every_fill_hands_its_own_bar_to_the_slippage_model(
     assert [(bar["timestamp"], bar["open"], bar["ask_open"]) for bar in model.bars] == [
         tuple(frame.loc[i, ["timestamp", "open", "ask_open"]]) for i in (1, exit_bar)
     ]
+
+
+@pytest.mark.parametrize("method", [TradeEngine._slip, TradeEngine._close_partial])
+def test_a_fill_cannot_forget_its_bar(method):
+    # A default would let a new call site pay the fallback bps silently (#884).
+    assert inspect.signature(method).parameters["bar"].default is inspect.Parameter.empty
 
 
 # ─── no-ask fallback is explicit ────────────────────────────────────────────

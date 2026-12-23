@@ -1318,7 +1318,10 @@ class TestSizingEquityBasis:
         )
         engine._open_position(order, 100.0, "2024-01-01T01:00:00+00:00", 1)
         position = engine.positions[0]
-        engine._close_partial(position, 110.0, 50.0, "2024-01-01T02:00:00+00:00", "tp1")
+        # No bar: the position is opened by hand, there is no frame to price on.
+        engine._close_partial(
+            position, 110.0, 50.0, "2024-01-01T02:00:00+00:00", "tp1", bar=None
+        )
 
         gross = 50.0 * 10.0
         # Owed = the entry leg on the full position plus the exit fee of the
