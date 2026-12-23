@@ -24,13 +24,16 @@ Contract (pinned by ``tests/indicators/``):
   ``skipna`` ATR variants skip NaN true-range positions entirely (the
   ``_valid_values`` behaviour of ``intraday_volatility_breakout``).
 
-Performance (issue #378): the sequential recursions behind
-:func:`supertrend` (``rule="pine"`` and ``"ta"``) run as pure-NumPy kernels
-(``*_kernel_py``) that are also
-compiled with ``numba.njit(cache=True, fastmath=False)`` when numba is
-importable — see :mod:`shared.indicators._numba` for the dispatch and
-fallback rules (``TP_DISABLE_NUMBA=1`` forces the Python path). The two
-paths are pinned bit-identical by ``tests/indicators/test_numba_parity.py``;
+Performance (issues #378, #842): the sequential recursions behind
+:func:`supertrend` (``rule="pine"`` and ``"ta"``) and the valid-position
+Wilder/EMA smoothers (:func:`rma`, :func:`ema`, :func:`atr`) run as
+pure-NumPy kernels (``*_kernel_py``) that are also compiled with
+``numba.njit(cache=True, fastmath=False)`` when numba is importable — see
+:mod:`shared.indicators._numba` for the dispatch and fallback rules
+(``TP_DISABLE_NUMBA=1`` forces the Python path; the smoothers also stay on it
+below ``SMOOTHER_MIN_COMPILED_BARS`` bars). The two paths are pinned
+bit-identical by ``tests/indicators/test_numba_parity.py`` and
+``tests/indicators/test_smoother_bit_identity.py``;
 all NaN, dtype and index-alignment semantics live in the Python wrappers
 and are unchanged.
 """
@@ -140,6 +143,40 @@ def _valid_positions(values: pd.Series) -> tuple[np.ndarray, np.ndarray]:
     return arr[positions], positions
 
 
+def _series_like(values: pd.Series, out: np.ndarray) -> pd.Series:
+    """``out`` as a float series with the index and name of ``values``."""
+    return pd.Series(out, index=values.index, name=values.name, dtype=float)
+
+
+#: Valid bars from which the smoother kernels run compiled. Their Python loop
+#: takes about 40 ms at this size, the first compiled call in a process 0.3 s
+#: (cached) to over 1 s (compile), so shorter frames would lose time.
+SMOOTHER_MIN_COMPILED_BARS = 100_000
+
+
+def _rma_valid_kernel_py(
+    valid: np.ndarray,
+    start: int,
+    previous: float,
+    decay: float,
+    length: float,
+) -> np.ndarray:
+    """Wilder recursion over ``valid[start:]`` (reference kernel).
+
+    ``decay`` is ``length - 1``; both are floats so the kernel compiles one
+    signature. The operation order ``(previous * decay + x) / length`` is
+    part of the contract: an algebraically equal form changes the last bits.
+    """
+    out = np.empty(len(valid) - start, dtype=np.float64)
+    for k in range(start, len(valid)):
+        previous = (previous * decay + valid[k]) / length
+        out[k - start] = previous
+    return out
+
+
+_rma_valid_kernel_nb = _numba.compile_kernel(_rma_valid_kernel_py)
+
+
 def _rma_valid(
     values: pd.Series, length: int, *, seed: Seed
 ) -> pd.Series:
@@ -156,29 +193,29 @@ def _rma_valid(
     valid, positions = _valid_positions(values)
     if seed == "sma":
         if len(valid) < length:
-            return pd.Series(
-                out_values, index=values.index, name=values.name, dtype=float
-            )
+            return _series_like(values, out_values)
         previous = values.iloc[positions[:length]].mean()
         out_values[positions[length - 1]] = previous
         start = length
     else:
         if len(valid) == 0:
-            return pd.Series(
-                out_values, index=values.index, name=values.name, dtype=float
-            )
+            return _series_like(values, out_values)
         previous = valid[0]
         out_values[positions[0]] = previous
         start = 1
-    for k in range(start, len(valid)):
-        position = positions[k]
-        previous = (
-            (previous * (length - 1)) + values.iloc[position]
-        ) / length
-        out_values[position] = previous
-    return pd.Series(
-        out_values, index=values.index, name=values.name, dtype=float
-    )
+    if start < len(valid):
+        out_values[positions[start:]] = _numba.call_for_length(
+            len(valid),
+            SMOOTHER_MIN_COMPILED_BARS,
+            _rma_valid_kernel_py,
+            _rma_valid_kernel_nb,
+            valid,
+            start,
+            previous,
+            float(length - 1),
+            float(length),
+        )
+    return _series_like(values, out_values)
 
 
 def _sma_valid(values: pd.Series, window: int) -> pd.Series:
@@ -187,14 +224,39 @@ def _sma_valid(values: pd.Series, window: int) -> pd.Series:
     out_values = np.full(len(values), np.nan)
     valid, positions = _valid_positions(values)
     if len(valid) < window:
-        return pd.Series(
-            out_values, index=values.index, name=values.name, dtype=float
-        )
+        return _series_like(values, out_values)
     window_means = sliding_window_view(valid, window).mean(axis=1)
     out_values[positions[window - 1 :]] = window_means
-    return pd.Series(
-        out_values, index=values.index, name=values.name, dtype=float
-    )
+    return _series_like(values, out_values)
+
+
+def _ema_valid_kernel_py(
+    valid: np.ndarray,
+    start: int,
+    previous: float,
+    alpha: float,
+    pine_step: bool,
+) -> np.ndarray:
+    """EMA recursion over ``valid[start:]`` (reference kernel).
+
+    ``pine_step`` selects the Pine ``ta.ema`` measured law
+    ``prev + alpha * (x - prev)``. The algebraically equal
+    ``alpha * x + (1 - alpha) * prev`` drifts from TradingView on more than
+    half of the bars (PyneCore probe m558), and the reverse holds for the
+    callers that need the historical form, so the two are not
+    interchangeable.
+    """
+    out = np.empty(len(valid) - start, dtype=np.float64)
+    for k in range(start, len(valid)):
+        if pine_step:
+            previous = previous + alpha * (valid[k] - previous)
+        else:
+            previous = alpha * valid[k] + (1.0 - alpha) * previous
+        out[k - start] = previous
+    return out
+
+
+_ema_valid_kernel_nb = _numba.compile_kernel(_ema_valid_kernel_py)
 
 
 def _ema_valid(
@@ -213,39 +275,38 @@ def _ema_valid(
     out_values = np.full(len(values), np.nan)
     if seed == "sma":
         if len(valid) < max(span, need):
-            return pd.Series(
-                out_values, index=values.index, name=values.name, dtype=float
-            )
+            return _series_like(values, out_values)
         previous = valid[:span].mean()
         if span >= need:
             out_values[positions[span - 1]] = previous
         start = span
     else:
         if len(valid) == 0:
-            return pd.Series(
-                out_values, index=values.index, name=values.name, dtype=float
-            )
+            return _series_like(values, out_values)
         previous = valid[0]
         if need <= 1:
             out_values[positions[0]] = previous
         start = 1
-    for k in range(start, len(valid)):
-        # Pine ``ta.ema`` measured law: ``prev + alpha * (x - prev)``. The
-        # algebraically equal ``alpha * x + (1 - alpha) * prev`` drifts from
-        # TradingView on more than half of the bars (PyneCore probe m558).
-        # Scoped to ``seed="sma"`` — the only seed the ``pine_*`` presets
-        # use; ``seed="first"`` keeps the historical
-        # ``alpha * x + (1 - alpha) * prev`` form so the skipna path stays
-        # bit-identical to the pre-P3 library.
-        if seed == "sma":
-            previous = previous + alpha * (valid[k] - previous)
-        else:
-            previous = alpha * valid[k] + (1.0 - alpha) * previous
-        if k + 1 >= need:
-            out_values[positions[k]] = previous
-    return pd.Series(
-        out_values, index=values.index, name=values.name, dtype=float
-    )
+    if start < len(valid):
+        # The Pine step is scoped to ``seed="sma"``, the only seed the
+        # ``pine_*`` presets use; ``seed="first"`` keeps the historical form
+        # so the skipna path stays bit-identical to the pre-P3 library.
+        smoothed = _numba.call_for_length(
+            len(valid),
+            SMOOTHER_MIN_COMPILED_BARS,
+            _ema_valid_kernel_py,
+            _ema_valid_kernel_nb,
+            valid,
+            start,
+            previous,
+            alpha,
+            seed == "sma",
+        )
+        first_emitted = max(start, need - 1)
+        out_values[positions[first_emitted:]] = smoothed[
+            first_emitted - start :
+        ]
+    return _series_like(values, out_values)
 
 
 def rma(
