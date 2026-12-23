@@ -919,6 +919,46 @@ gets a column of that name. Local runs do not have the column.
 - A local `--resume` recomputes a collected cell, because its stats cannot be
   recomputed from the daily curve.
 
-Optimizer, walk-forward and portfolio job sets cannot be dispatched yet.
+### Job sets: optimization grids and portfolio runs (#651)
+
+The `jobs` kind of the same script runs whole job specs. An optimization grid is
+one spec whose `params` is a list. The component runs of a portfolio are several
+specs. It takes `--spec` (repeatable) and `--out` like `runner.job run`:
+
+```bash
+python -m scripts.dispatch_backtest_grid jobs --spec specs/my_optimization.yaml \
+    --out data/job_runs/my_optimization --dry-run
+python -m scripts.dispatch_backtest_grid jobs --spec specs/a.yaml --spec specs/b.yaml \
+    --out data/job_runs/my_portfolio --batch-size 5
+```
+
+Batches, `--resume`, the verification of every download and the "same code" rule
+are those of the grids above. Jobs that differ only in `params`, symbol or
+timeframe share a run. `scripts/dispatch_backtest_job.py` sends a spec as one run
+instead, without `--resume`.
+
+**Refused before the dispatch:** `engine: mt5`, a strategy outside the registry, a
+`data.root` (a directory of this machine), and `params` values that change on the
+way to the runner, such as an unquoted YAML date. `--out` must be empty, or hold an
+earlier dispatch that `--resume` continues. The spec's `manifest_sha` is checked on
+the runner against the data in R2, so this machine does not need the data.
+
+**Output.** The job directories have the names and the files of a local
+`runner.job run` after `scripts/ci/sanitize_backtest_results.py`, byte for byte
+(`tests/test_dispatch_job_sets.py` compares them). So `trades.parquet` and
+`job.json` equal the local files, while `result.json` has no `meta` and no
+bar-level curve. `summary.json` lists the jobs in the local order, with two
+differences: `collected_from_actions` names the run and commit of each directory,
+and `failed_jobs` lists every job without a result, not only the first. The exit
+code is 1 while a job is missing.
+
+**Still local.** These read the bar-level equity curve, which the public artifact
+does not contain, or depend on an unseeded search:
+
+- `runner/optimizer.py::run_optimization` picks each trial from the results of the
+  earlier ones.
+- `runner/walkforward.py::run_walkforward` computes its fold statistics itself.
+- `runner/portfolio_optimizer.py::optimize_portfolio_job_specs` runs its specs
+  locally. It cannot search weights on collected directories.
 
 The R2 sync in CI is described in `docs/DATA_SOURCES.md` "R2 sync in CI".

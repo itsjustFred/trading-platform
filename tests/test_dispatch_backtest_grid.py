@@ -116,7 +116,7 @@ class FakeActions:
             patch.setattr(rjob, "run_job", run_job)
             try:
                 run_jobs(spec, out, data_dir=self.data_root)
-            except RuntimeError:  # fail-fast: the jobs after it never ran
+            except (RuntimeError, ValueError):  # fail-fast: the jobs after it never ran
                 self.conclusions[run_id] = "failure"
         sanitize_tree(out)
         if self.tamper is not None:

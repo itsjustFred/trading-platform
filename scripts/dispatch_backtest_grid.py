@@ -1,5 +1,5 @@
 #!/usr/bin/env python3
-"""Run a backtest grid or the strategy matrix on GitHub Actions (#651).
+"""Run a backtest grid, the strategy matrix or a job-spec set on GitHub Actions (#651).
 
 The cells become job specs for the ``backtest-job`` workflow, several cells per
 run. Every downloaded job is verified like a single dispatch
@@ -8,13 +8,19 @@ grid or matrix runner writes its usual files, taking each cell's result from the
 verified jobs instead of the engine. A cell without a verified job becomes a
 ``failed`` row and the exit code is 1; ``--resume`` runs only those cells again.
 
-Takes the flags of ``runner.backtest_grid`` / ``runner.backtest_matrix``. Run
-from the repository root::
+``jobs`` does the same for job-spec files: an optimization grid (a spec with a
+list of ``params``) or the component runs of a portfolio (several specs). It
+writes the layout of ``runner.job run``.
+
+Takes the flags of ``runner.backtest_grid`` / ``runner.backtest_matrix``, or
+``--spec`` and ``--out`` of ``runner.job run``. Run from the repository root::
 
     python -m scripts.dispatch_backtest_grid grid --strategy strategies/a/a.py \\
         --symbols XAUUSD,EURUSD --timeframes 1h,4h --start 2020-01-01 --end 2024-12-31
     python -m scripts.dispatch_backtest_grid matrix --strategy a --strategy b \\
         --end 2024-12-31 --batch-size 5 --runner self-hosted-linux
+    python -m scripts.dispatch_backtest_grid jobs --spec specs/optimization.yaml \\
+        --out data/job_runs/optimization
 """
 
 from __future__ import annotations
@@ -37,6 +43,7 @@ import sys as _sys
 import tempfile
 from collections.abc import Callable, Iterator
 from dataclasses import dataclass, field
+from datetime import datetime, timezone
 from pathlib import Path
 from pathlib import Path as _path
 from typing import Any
@@ -55,11 +62,15 @@ from runner import backtest_grid, backtest_matrix  # noqa: E402
 from runner.job import (  # noqa: E402
     JobSpec,
     JobSpecError,
+    expand_job_set,
     expand_jobs,
+    failed_job_entry,
+    load_spec,
     resolve_strategy_path,
 )
-from runner.job_grid import load_collected_result  # noqa: E402
+from runner.job_grid import COLLECTED_KEY, load_collected_result  # noqa: E402
 from scripts import dispatch_backtest_job as dispatch  # noqa: E402
+from scripts.ci.backtest_job_inputs import fetch_plan  # noqa: E402
 from shared.atomic_io import write_text_atomically  # noqa: E402
 from shared.logging import ensure_log_dir  # noqa: E402
 from shared.models import BacktestResult  # noqa: E402
@@ -87,6 +98,8 @@ _CODE_PATHS = (
 )
 _PLANNED = "planned for GitHub Actions"
 
+#: The kind that takes job specs; the other kinds are the runners below.
+_JOB_SET = "jobs"
 _RUNNERS: dict[str, tuple[Any, Callable[..., dict[str, Any]]]] = {
     "grid": (backtest_grid, backtest_grid.run_backtest_grid),
     "matrix": (backtest_matrix, backtest_matrix.run_backtest_matrix),
@@ -104,6 +117,36 @@ def _without_root(spec: JobSpec) -> JobSpec:
 def _job_key(job: JobSpec) -> str:
     """The form ``_verify_downloaded_jobs`` compares jobs in."""
     return _without_root(job).model_dump_json(by_alias=True)
+
+
+def _spec_text(spec: JobSpec) -> str:
+    """The workflow's ``spec`` input.
+
+    YAML, not JSON: the workflow parses YAML, which reads the JSON number 1e-05
+    as text.
+    """
+    return yaml.safe_dump(spec.model_dump(mode="json", by_alias=True), sort_keys=False)
+
+
+def _load_dispatchable_spec(path: str) -> JobSpec:
+    """A spec file, refused when the runner could not repeat the local run."""
+    spec = load_spec(path)
+    if spec.engine != "platform":
+        raise JobSpecError(f"{path}: engine {spec.engine!r} cannot run on this workflow")
+    if spec.data.root:
+        raise JobSpecError(
+            f"{path}: data.root is a directory of this machine; remove it, "
+            "data.manifest_sha pins the data"
+        )
+    resolve_strategy_path(spec.strategy)
+    fetch_plan(spec, Path(path))
+    sent = JobSpec.model_validate(yaml.safe_load(_spec_text(spec)))
+    if sent.model_dump() != spec.model_dump():
+        raise JobSpecError(
+            f"{path}: a value in params would reach the runner changed; use only "
+            "text, finite numbers, true/false, lists and mappings, and quote dates"
+        )
+    return spec
 
 
 def plan_cells(run: Callable[..., dict[str, Any]], options: dict[str, Any]) -> list[JobSpec]:
@@ -154,16 +197,37 @@ def _rectangles(
                 yield group, timeframes
 
 
+def _join_param_sets(specs: list[JobSpec], batch_size: int) -> list[JobSpec]:
+    """Join specs that differ only in ``params``, up to ``batch_size`` jobs."""
+    joined: list[JobSpec] = []
+    open_spec: dict[str, int] = {}
+    for spec in specs:
+        rest = spec.model_dump_json(by_alias=True, exclude={"params"})
+        index = open_spec.get(rest)
+        if index is not None:
+            together = joined[index].model_copy(
+                update={"params": [*joined[index].param_sets, *spec.param_sets]}
+            )
+            if len(expand_jobs(together)) <= batch_size:
+                joined[index] = together
+                continue
+        open_spec[rest] = len(joined)
+        joined.append(spec)
+    return joined
+
+
 def plan_batches(cells: list[JobSpec], batch_size: int) -> list[JobSpec]:
     """Join cells into specs of at most ``batch_size`` jobs.
 
-    A spec is a full symbols x timeframes product with everything else shared,
-    so only symbols that need the same timeframes are joined.
+    A spec is a full params x symbols x timeframes product with everything else
+    shared, so only symbols that need the same timeframes are joined. The basket
+    of a ``symbols_mode: together`` job stays one unit.
     """
     timeframes_of: dict[str, dict[str, list[str]]] = {}
     template: dict[str, JobSpec] = {}
     for cell in cells:
-        shared_part = cell.model_dump_json(by_alias=True, exclude={"symbols", "timeframes"})
+        own = {"symbols", "timeframes"} if cell.symbols_expand else {"timeframes"}
+        shared_part = cell.model_dump_json(by_alias=True, exclude=own)
         template[shared_part] = cell
         by_symbol = timeframes_of.setdefault(shared_part, {})
         by_symbol.setdefault(cell.symbols[0], []).extend(cell.timeframes)
@@ -176,9 +240,11 @@ def plan_batches(cells: list[JobSpec], batch_size: int) -> list[JobSpec]:
         for symbols, timeframes in _rectangles(
             by_symbol, batch_size, single_symbol=single_symbol
         ):
-            update = {"symbols": symbols, "timeframes": timeframes}
+            update: dict[str, Any] = {"timeframes": timeframes}
+            if template[shared_part].symbols_expand:
+                update["symbols"] = symbols
             batches.append(template[shared_part].model_copy(update=update))
-    return batches
+    return _join_param_sets(batches, batch_size)
 
 
 # ─── Dispatched runs ─────────────────────────────────────────────────────────
@@ -241,8 +307,8 @@ class Dispatch:
     batches: list[Batch] = field(default_factory=list)
     #: ``_job_key`` -> verified job directory and the run it came from.
     jobs: dict[str, tuple[Path, Batch]] = field(default_factory=dict)
-    #: (strategy, symbol, timeframe) -> error the run reported.
-    errors: dict[tuple[str, str, str], str] = field(default_factory=dict)
+    #: ``_job_key`` -> error the run reported.
+    errors: dict[str, str] = field(default_factory=dict)
 
     @property
     def state_path(self) -> Path:
@@ -293,9 +359,7 @@ class Dispatch:
         self.save()
         try:
             dispatch._dispatch(
-                # YAML, not JSON: the workflow parses YAML, which reads the
-                # JSON number 1e-05 as text.
-                yaml.safe_dump(spec.model_dump(mode="json", by_alias=True), sort_keys=False),
+                _spec_text(spec),
                 ref=self.ref,
                 repo=self.repo,
                 correlation_id=batch.correlation_id,
@@ -306,7 +370,7 @@ class Dispatch:
             raise
         batch.run_id = dispatch._wait_for_run(batch.correlation_id, self.ref, self.repo)
         self.save()
-        print(f"run {batch.run_id}: {len(expand_jobs(spec))} cells")
+        print(f"run {batch.run_id}: {len(expand_jobs(spec))} jobs")
 
     def collect(self, cells: list[JobSpec]) -> None:
         """Wait for, download and verify every run that still owes a cell."""
@@ -372,25 +436,83 @@ class Dispatch:
             self.jobs[_job_key(job)] = (job_json.parent, batch)
         summary = json.loads((tree / dispatch.SUMMARY_JSON).read_text(encoding="utf-8"))
         for entry in summary.get("failed_jobs") or []:
-            key = (entry["strategy"], entry["symbol"], entry["timeframe"])
-            self.errors[key] = str(entry["error"])
+            for job in expand_jobs(batch.spec):
+                # Jobs of an optimization grid differ only in their params.
+                if failed_job_entry(job, entry["error"]) == entry:
+                    self.errors[_job_key(job)] = str(entry["error"])
 
-    def load_result(self, data_dir: str, spec: JobSpec) -> BacktestResult:
+    def verified_job(self, spec: JobSpec) -> tuple[Path, dict[str, Any]]:
+        """The verified directory of one job and the run and commit behind it."""
         found = self.jobs.get(_job_key(spec))
         if found is None:
-            key = (spec.strategy, spec.symbols[0], spec.timeframes[0])
             raise JobSpecError(
                 "no verified Actions job for this cell: "
-                + self.errors.get(key, "its run did not finish it")
+                + self.errors.get(_job_key(spec), "its run did not finish it")
             )
         job_dir, batch = found
         # Again, because the runs can take hours and the files may have changed.
         _require_same_code(str(batch.commit), [spec])
-        return load_collected_result(
-            job_dir,
-            data_root=data_dir,
-            origin={"run_id": batch.run_id, "commit": batch.commit},
-        )
+        return job_dir, {"run_id": batch.run_id, "commit": batch.commit}
+
+    def load_result(self, data_dir: str, spec: JobSpec) -> BacktestResult:
+        job_dir, origin = self.verified_job(spec)
+        return load_collected_result(job_dir, data_root=data_dir, origin=origin)
+
+
+# ─── Job sets ────────────────────────────────────────────────────────────────
+
+
+def _listed_directories(out_dir: Path) -> set[str]:
+    """The job directories an earlier collection wrote into ``out_dir``."""
+    if not (out_dir / dispatch.SUMMARY_JSON).is_file():
+        return set()
+    names = dispatch._summary_job_dirs(dispatch._read_summary(out_dir))
+    if any(name in {".", ".."} or Path(name).name != name for name in names):
+        raise JobSpecError(f"{out_dir / dispatch.SUMMARY_JSON} names a path, not a directory")
+    return names
+
+
+def write_job_set(state: Dispatch, jobs: list[JobSpec], out_dir: Path) -> int:
+    """Write the verified jobs in the layout of ``runner.job run``.
+
+    The files are the downloaded ones, unchanged. ``summary.json`` lists the jobs
+    in the order of a local run and, unlike one, every job without a result.
+    ``collected_from_actions`` names the run and commit of each directory.
+    """
+    collected: list[Path] = []
+    origins: dict[str, dict[str, Any]] = {}
+    failed: list[dict[str, Any]] = []
+    for job in jobs:
+        try:
+            job_dir, origin = state.verified_job(job)
+        except JobSpecError as exc:
+            failed.append(failed_job_entry(job, str(exc)))
+            continue
+        collected.append(job_dir)
+        origins[job_dir.name] = origin
+    entries = {
+        tree: dispatch._summary_entries_by_directory(dispatch._read_summary(tree))
+        for tree in {job_dir.parent for job_dir in collected}
+    }
+    summary: dict[str, Any] = {
+        "generated_at": datetime.now(timezone.utc).isoformat(),
+        "run_status": "failed" if failed else "completed",
+        "jobs": [entries[job_dir.parent][job_dir.name] for job_dir in collected],
+        COLLECTED_KEY: origins,
+    }
+    if failed:
+        summary["failed_jobs"] = failed
+
+    # A result from before that no longer counts must not stay behind.
+    for name in _listed_directories(out_dir) | set(origins):
+        if (out_dir / name).exists():
+            shutil.rmtree(out_dir / name)
+    for job_dir in collected:
+        shutil.copytree(job_dir, out_dir / job_dir.name)
+    write_text_atomically(
+        out_dir / dispatch.SUMMARY_JSON, json.dumps(summary, indent=2, sort_keys=True) + "\n"
+    )
+    return _report(failed, len(jobs), out_dir)
 
 
 # ─── Same code on the ref ────────────────────────────────────────────────────
@@ -442,11 +564,11 @@ def _ref_sha(ref: str, repo: str) -> str:
 def _parse_args(argv: list[str]) -> tuple[argparse.Namespace, dict[str, Any]]:
     parser = argparse.ArgumentParser(
         prog="python -m scripts.dispatch_backtest_grid",
-        description="Run a backtest grid or matrix on GitHub Actions (#651). "
-        "All flags of the local runner apply too; --resume runs only the "
-        "cells that have no verified job yet.",
+        description="Run a backtest grid, the matrix or a set of job specs on "
+        "GitHub Actions (#651). All flags of the local runner apply too; "
+        "--resume runs only the cells that have no verified job yet.",
     )
-    parser.add_argument("kind", choices=sorted(_RUNNERS))
+    parser.add_argument("kind", choices=sorted([*_RUNNERS, _JOB_SET]))
     parser.add_argument("--batch-size", type=int, default=DEFAULT_BATCH_SIZE,
                         help="Most cells per workflow run (default: %(default)s)")
     parser.add_argument("--ref", default=dispatch.DEFAULT_REF, help="Git ref to run on")
@@ -454,6 +576,17 @@ def _parse_args(argv: list[str]) -> tuple[argparse.Namespace, dict[str, Any]]:
     parser.add_argument("--runner", default=None, help="Runner label for these runs")
     parser.add_argument("--dry-run", action="store_true", help="Only print the batches")
     own, rest = parser.parse_known_args(argv)
+    if own.kind == _JOB_SET:
+        jobs = argparse.ArgumentParser(prog=f"{parser.prog} {_JOB_SET}")
+        jobs.add_argument("--spec", "-s", action="append", required=True,
+                          help="Job spec YAML/JSON path; repeat for several specs")
+        jobs.add_argument("--out", "-o", type=Path, required=True,
+                          help="Output directory, empty or absent without --resume")
+        jobs.add_argument("--resume", action="store_true",
+                          help="Continue an earlier dispatch in --out")
+        flags = jobs.parse_args(rest)
+        own.resume = flags.resume
+        return own, {"specs": flags.spec, "output_dir": flags.out}
     module, _run = _RUNNERS[own.kind]
     options = module.run_options(module.build_parser().parse_args(rest))
     own.resume = options.pop("skip_existing")
@@ -465,32 +598,59 @@ def _run_dispatch(args: argparse.Namespace, options: dict[str, Any]) -> int:
         raise JobSpecError("--batch-size must be at least 1")
     if args.runner is not None:
         dispatch._check_runner_label(args.runner)
-    if options["use_subprocess"]:
+    if options.get("use_subprocess"):
         raise JobSpecError("--subprocess is a local mode")
-    _module, run = _RUNNERS[args.kind]
-    state = Dispatch(options["output_dir"] / STATE_DIR, args.ref, args.repo, args.runner)
+    out_dir: Path = options["output_dir"]
+    state = Dispatch(out_dir / STATE_DIR, args.ref, args.repo, args.runner)
     if state.state_path.exists() and not args.resume and not args.dry_run:
         raise JobSpecError(
             f"{state.directory} holds an earlier dispatch; continue it with --resume "
-            "or choose another --output-dir"
+            "or choose another output directory"
         )
 
+    if args.kind == _JOB_SET:
+        if not state.state_path.exists() and out_dir.exists() and any(out_dir.iterdir()):
+            raise JobSpecError(f"{out_dir} is not empty and holds no earlier dispatch")
+        jobs = expand_job_set([_load_dispatchable_spec(path) for path in options["specs"]])
+        if args.dry_run:
+            return _print_plan(jobs, args.batch_size, "jobs")
+        _dispatch_and_collect(state, jobs, args.batch_size)
+        return write_job_set(state, jobs, out_dir)
+
+    _module, run = _RUNNERS[args.kind]
     cells = plan_cells(run, options)
     if args.dry_run:
-        batches = plan_batches(cells, args.batch_size)
-        print(f"{len(cells)} cells in {len(batches)} runs")
-        for spec in batches:
-            print(f"  {spec.strategy}: {','.join(spec.symbols)} x {','.join(spec.timeframes)}")
-        return 0
+        return _print_plan(cells, args.batch_size, "cells")
+    _dispatch_and_collect(state, cells, args.batch_size)
+    rows = run(
+        **options, load_result=lambda spec: state.load_result(options["data_dir"], spec)
+    )["runs"]
+    _warn_withheld(rows)
+    return _report([row for row in rows if row.get("status") != "ok"], len(rows), out_dir)
 
+
+def _print_plan(cells: list[JobSpec], batch_size: int, noun: str) -> int:
+    batches = plan_batches(cells, batch_size)
+    print(f"{len(cells)} {noun} in {len(batches)} runs")
+    for spec in batches:
+        params = f" x {len(spec.param_sets)} param sets" if len(spec.param_sets) > 1 else ""
+        print(
+            f"  {spec.strategy}: {','.join(spec.symbols)} x "
+            f"{','.join(spec.timeframes)}{params}"
+        )
+    return 0
+
+
+def _dispatch_and_collect(state: Dispatch, cells: list[JobSpec], batch_size: int) -> None:
+    """Collect the earlier runs, then run the cells that still have no job."""
     if state.state_path.exists():
         state.load()
         state.collect(cells)
     todo = state.undispatched(cells)
-    batches = plan_batches(todo, args.batch_size)
+    batches = plan_batches(todo, batch_size)
     if batches:
-        _require_same_code(_ref_sha(args.ref, args.repo), batches)
-        print(f"dispatching {len(todo)} of {len(cells)} cells in {len(batches)} runs")
+        _require_same_code(_ref_sha(state.ref, state.repo), batches)
+        print(f"dispatching {len(todo)} of {len(cells)} jobs in {len(batches)} runs")
         for spec in batches:
             try:
                 state.start(spec)
@@ -500,28 +660,28 @@ def _run_dispatch(args: argparse.Namespace, options: dict[str, Any]) -> int:
                 break
         state.collect(cells)
 
-    summary = run(
-        **options, load_result=lambda spec: state.load_result(options["data_dir"], spec)
-    )
-    return _report(summary["runs"], options["output_dir"])
+
+def _names(rows: list[dict[str, Any]]) -> str:
+    return ", ".join(f"{row.get('symbol')}/{row.get('timeframe')}" for row in rows)
 
 
-def _report(rows: list[dict[str, Any]], output_dir: Path) -> int:
-    def names(selected: list[dict[str, Any]]) -> str:
-        return ", ".join(f"{row.get('symbol')}/{row.get('timeframe')}" for row in selected)
-
+def _warn_withheld(rows: list[dict[str, Any]]) -> None:
     withheld = [row for row in rows if row.get("daily_returns_withheld")]
     if withheld:
         print(
             "warning: the public artifact has no daily series for 1d/1w cells, so "
-            f"daily outputs leave them out: {names(withheld)}",
+            f"daily outputs leave them out: {_names(withheld)}",
             file=sys.stderr,
         )
-    failed = [row for row in rows if row.get("status") != "ok"]
+
+
+def _report(failed: list[dict[str, Any]], total: int, output_dir: Path) -> int:
     for row in failed:
-        print(f"failed: {names([row])}: {str(row.get('error')).splitlines()[0]}",
+        # Only a job set has them: its jobs may differ in nothing else.
+        params = f" {json.dumps(row['params'])}" if row.get("params") else ""
+        print(f"failed: {_names([row])}{params}: {str(row.get('error')).splitlines()[0]}",
               file=sys.stderr)
-    print(f"{len(rows) - len(failed)} of {len(rows)} cells collected in {output_dir}")
+    print(f"{total - len(failed)} of {total} jobs collected in {output_dir}")
     if failed:
         print(
             "error: incomplete. Run the same command with --resume; a job that "
