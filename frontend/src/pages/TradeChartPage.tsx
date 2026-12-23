@@ -17,6 +17,7 @@ import type {
 } from "../api/types";
 import { TradingViewChart, type TradingViewChartIndicator } from "../components/TradingViewChart";
 import { describeError } from "../lib/errorMessage";
+import { indicatorFitsSymbol } from "../lib/indicatorLine";
 import {
   buildRiskMathNarrative,
   flattenTradeMeta,
@@ -184,6 +185,7 @@ export function TradeChartPage() {
     () =>
       (replay?.indicators || [])
         .filter((indicator) => Array.isArray(indicator.data))
+        .filter((indicator) => indicatorFitsSymbol(indicator, currentSymbol, replay?.primary_symbol))
         .map((indicator) => ({
           name: indicator.name,
           color: indicator.style?.color || indicator.color || "#79c0ff",
@@ -193,7 +195,7 @@ export function TradeChartPage() {
           data: sanitizeIndicatorPoints(indicator.data, symbolTimeSet),
         }))
         .filter((indicator) => indicator.data.length > 0),
-    [replay, symbolTimeSet],
+    [replay, symbolTimeSet, currentSymbol],
   );
 
   const panelCount = useMemo(

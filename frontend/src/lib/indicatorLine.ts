@@ -41,3 +41,16 @@ export function styledLineData(points: readonly IndicatorLinePoint[]): StyledLin
     };
   });
 }
+
+/**
+ * Auto-detected series are computed on the replay's primary symbol only. On
+ * another symbol's candles they would be another instrument's prices.
+ */
+export function indicatorFitsSymbol(
+  indicator: { auto_detected?: boolean },
+  symbol: string,
+  primarySymbol: string | undefined,
+): boolean {
+  if (indicator.auto_detected !== true || !primarySymbol) return true;
+  return symbol.toUpperCase() === primarySymbol.toUpperCase();
+}

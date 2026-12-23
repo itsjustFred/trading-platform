@@ -293,7 +293,14 @@ export function LiveViewerPage() {
   const realizedPnl = realizedPnlMetric(statsQuery.data, statsQuery.isError);
 
   const barsWindow = useMemo(() => liveBarsWindow(chartBars, Date.now() / 1000), [chartBars]);
-  const allMarkers = useMemo(() => liveChartMarkers(selectedSignals, fills), [selectedSignals, fills]);
+  const allMarkers = useMemo(
+    () =>
+      liveChartMarkers(
+        selectedSignals,
+        fills.filter((fill) => fill.symbol.toUpperCase() === effectiveSymbol.toUpperCase()),
+      ),
+    [selectedSignals, fills, effectiveSymbol],
+  );
   // Declared before the early returns: hooks must not be conditional.
   const markers = useMemo(
     () => markersInWindow(allMarkers, barsWindow).map(toTradeMarker),
@@ -431,7 +438,7 @@ export function LiveViewerPage() {
                   Last bar {formatLiveTime(new Date(barsWindow.lastTime * 1000).toISOString())} UTC
                   {barsWindow.stale ? " · stored bars, not live prices" : ""}
                   {hiddenMarkers > 0
-                    ? ` · ${countNoun(hiddenMarkers, "signal")} outside these bars, see the signal log`
+                    ? ` · ${countNoun(hiddenMarkers, "signal or fill", "signals or fills")} outside these bars, see the tables below`
                     : ""}
                 </p>
               ) : null}

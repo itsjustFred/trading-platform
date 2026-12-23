@@ -266,7 +266,7 @@ export interface TradeLine {
 /**
  * Line from the entry fill to the final exit fill, on the candle times. A trade
  * that opens and closes on the same candle gives a vertical line. Null while
- * the trade is open or outside the loaded candles.
+ * the trade is open or when it closed before the first candle.
  */
 export function buildTradeLine(trade: ChartTrade, times: readonly number[]): TradeLine | null {
   const last = tradeExits(trade).at(-1);
@@ -275,6 +275,7 @@ export function buildTradeLine(trade: ChartTrade, times: readonly number[]): Tra
   const exitPrice = finiteNumber(last?.price);
   const exitTime = finiteNumber(last?.time);
   if (entryPrice === null || entryTime === null || exitPrice === null || exitTime === null) return null;
+  if (times.length === 0 || exitTime < times[0]) return null;
   const from = findBarIndex(times, entryTime);
   const to = findBarIndex(times, exitTime);
   if (from.index < 0 || to.index < from.index) return null;

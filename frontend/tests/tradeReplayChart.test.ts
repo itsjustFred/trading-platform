@@ -147,6 +147,8 @@ test("a trade closed on its entry candle still gets a line, an open one does not
   assert.deepEqual([line?.from.time, line?.to.time], [times[10], times[10]]);
   assert.notEqual(line?.from.value, line?.to.value);
   assert.equal(buildTradeLine(trade({ exit_time: null }), times), null);
+  // Closed before the candles start: no line pinned to the first one.
+  assert.equal(buildTradeLine(trade({ entry_time: T0 - 5 * DAY, exit_time: T0 - DAY }), times), null);
 });
 
 test("stop and target levels come only from what the run recorded", () => {

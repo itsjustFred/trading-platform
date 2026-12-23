@@ -99,6 +99,26 @@ test("a broker close filled in parts gets one marker per part (#799)", () => {
   );
 });
 
+test("a fill whose signal is not loaded still gets its marker (#799)", () => {
+  // The page keeps the newest signals only; a broker close further back vanished.
+  const older = {
+    signal_id: "older-close",
+    execution_id: "older-exec",
+    action: "sell",
+    signal_time: 900,
+    execution_time: 905,
+    actual_price: 1.069,
+    filled_qty: 10,
+    signal_metadata: { broker_side_close: true },
+  } as unknown as LiveTradeSlippage;
+
+  assert.deepEqual(liveChartMarkers([signal()], [older]).map(({ id, side, price }) => [id, side, price]), [
+    ["older-exec", "SELL", 1.069],
+    ["entry", "BUY", 1.07025],
+  ]);
+  assert.equal(liveChartMarkers([], [{ ...older, actual_price: null }]).length, 0);
+});
+
 test("a signal without a priced fill stays at its signal time and price", () => {
   const [marker] = liveChartMarkers([
     signal({ actual_price: null, filled_qty: null, execution_time: 0 }),

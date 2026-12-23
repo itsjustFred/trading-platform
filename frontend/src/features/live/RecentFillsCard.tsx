@@ -1,5 +1,6 @@
 import type { LiveTradeSlippage } from "../../api/types";
 import { Card, CardHeader, EmptyState, Spinner, Table, Td, Th, THead, Tr } from "../../ui";
+import { toLiveFillRows } from "../../lib/liveTradeRows";
 import { formatLivePrice } from "./liveFormat";
 
 const MAX_ROWS = 10;
@@ -12,7 +13,8 @@ export function RecentFillsCard({
   fills: LiveTradeSlippage[] | undefined;
   status: "loading" | "ready" | "unavailable";
 }) {
-  const rows = (fills ?? []).slice(0, MAX_ROWS);
+  // Basis points need no pip value, so the account's requirement does not matter here.
+  const rows = toLiveFillRows((fills ?? []).slice(0, MAX_ROWS), true);
   return (
     <Card>
       <CardHeader title="Recent fills" description={`last ${MAX_ROWS} across accounts`} />
@@ -29,23 +31,23 @@ export function RecentFillsCard({
               <Th>Symbol</Th>
               <Th>Action</Th>
               <Th align="right">Fill price</Th>
-              <Th align="right">Slippage</Th>
+              <Th align="right">Slippage (bps, + = worse)</Th>
               <Th align="right">Filled qty</Th>
             </Tr>
           </THead>
           <tbody>
             {rows.map((fill) => (
-              <Tr key={fill.execution_id}>
+              <Tr key={fill.id}>
                 <Td className="font-medium">{fill.symbol}</Td>
-                <Td className="uppercase text-muted-foreground">{fill.action}</Td>
+                <Td className="uppercase text-muted-foreground">{fill.side}</Td>
                 <Td align="right" mono>
-                  {formatLivePrice(fill.actual_price)}
+                  {formatLivePrice(fill.fillPrice)}
                 </Td>
                 <Td align="right" mono>
-                  {fill.slippage_bps == null ? "—" : `${fill.slippage_bps.toFixed(1)} bps`}
+                  {fill.slippageBps === null ? "—" : fill.slippageBps.toFixed(1)}
                 </Td>
                 <Td align="right" mono>
-                  {fill.filled_qty == null ? "—" : fill.filled_qty.toLocaleString("en-US")}
+                  {fill.size === null ? "—" : fill.size.toLocaleString("en-US")}
                 </Td>
               </Tr>
             ))}

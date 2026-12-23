@@ -9,11 +9,14 @@ so on a non-contiguous slice indicator values land on the wrong timestamps.
 from __future__ import annotations
 
 import math
+from types import SimpleNamespace
 
 import numpy as np
 import pandas as pd
+import pytest
 
 import viewer.routers.backtests
+from viewer import strategy_indicators
 
 
 def _frame() -> pd.DataFrame:
@@ -217,3 +220,33 @@ def test_compute_supertrend_series_uses_active_band_and_ready_mask():
     assert points_by_time[df["timestamp"].iloc[down_index].timestamp()] == round(
         float(result.upper_band.iloc[down_index]), 6
     )
+
+
+def test_replay_indicators_are_computed_on_all_bars_not_on_the_trade_windows(monkeypatch):
+    """A long replay only shows bars around the trades; the line must still be the strategy's."""
+    from shared.indicators import presets
+
+    backtests = viewer.routers.backtests
+    df = _ohlcv_frame(400).reset_index(drop=True)
+    df["close"] = 100.0 + np.arange(400.0)
+    monkeypatch.setattr(backtests, "REPLAY_MAX_BARS_WITHOUT_TRADES", 80)
+    shown = backtests._slice_replay_ohlcv(df, [])
+    assert len(shown) == 80
+    spec = {
+        "kind": strategy_indicators.STRATEGY_KIND,
+        "builder": "ema",
+        "preset": "ema_first_seed",
+        "args": {"period": 50},
+    }
+    monkeypatch.setattr(backtests, "_normalize_indicator_payloads", lambda _items: [])
+    monkeypatch.setattr(backtests, "_detect_indicators_for_result", lambda _result: [spec])
+    monkeypatch.setattr(backtests, "_load_backtest_ohlcv_df", lambda *_args: df)
+    times = [ts.timestamp() for ts in shown["timestamp"]]
+
+    [ema] = backtests._replay_indicators(
+        SimpleNamespace(indicators=[]), "1h", {"XAUUSD": [{"time": t} for t in times]}, "XAUUSD"
+    )
+
+    expected = presets.ema_first_seed(df["close"], 50)
+    assert [point["time"] for point in ema["data"]] == times
+    assert ema["data"][0]["value"] == pytest.approx(expected.iloc[320], abs=1e-5)

@@ -2383,7 +2383,6 @@ def _replay_ohlcv_by_symbol(
 def _replay_indicators(
     result: _vh.BacktestResult,
     timeframe: str,
-    trades: list[dict[str, Any]],
     ohlcv_by_symbol: dict[str, list[dict[str, Any]]],
     primary_symbol: str,
 ) -> list[dict[str, Any]]:
@@ -2400,12 +2399,10 @@ def _replay_indicators(
     if df is None or len(df) == 0:
         return indicators
 
-    primary_trades = [
-        trade for trade in trades if str(trade.get("symbol") or "").upper() == primary_symbol.upper()
-    ]
-    replay_df = _slice_replay_ohlcv(df, primary_trades)
+    # On all bars, as the strategy did: a long replay only shows windows around the
+    # trades, and an EMA or Supertrend run over those joined pieces is a different line.
     ohlcv_times = [row["time"] for row in ohlcv_by_symbol[primary_symbol]]
-    return _vh.legacy_viewer._compute_indicators(replay_df, detected, ohlcv_times)
+    return _vh.legacy_viewer._compute_indicators(df, detected, ohlcv_times)
 
 def _replay_payload(backtest_id: str) -> dict[str, Any]:
     result = _vh._load_result(backtest_id)
@@ -2424,7 +2421,7 @@ def _replay_payload(backtest_id: str) -> dict[str, Any]:
             raise HTTPException(status_code=404, detail=detail)
 
         primary_symbol = next(iter(ohlcv_by_symbol))
-        indicators = _replay_indicators(result, timeframe, trades, ohlcv_by_symbol, primary_symbol)
+        indicators = _replay_indicators(result, timeframe, ohlcv_by_symbol, primary_symbol)
 
         if indicators and ohlcv_by_symbol.get(primary_symbol):
             symbol_ohlcv = ohlcv_by_symbol[primary_symbol]

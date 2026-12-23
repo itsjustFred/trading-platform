@@ -1,7 +1,7 @@
 import assert from "node:assert/strict";
 import test from "node:test";
 
-import { isDirectional, styledLineData } from "../src/lib/indicatorLine.ts";
+import { isDirectional, styledLineData, indicatorFitsSymbol } from "../src/lib/indicatorLine.ts";
 import { sanitizeIndicatorPoints } from "../src/lib/tradeReplay.ts";
 import { CHART_COLORS } from "../src/ui/charts/chartTheme.ts";
 
@@ -56,4 +56,12 @@ test("the direction survives the payload clean-up; an unknown one is dropped", (
   assert.equal("direction" in points[1], false);
   assert.equal(isDirectional(points), true);
   assert.equal(isDirectional([{ time: 1, value: 1 }]), false);
+});
+
+test("auto-detected lines are drawn on the symbol they were computed for only", () => {
+  const detected = { auto_detected: true };
+  assert.equal(indicatorFitsSymbol(detected, "xauusd", "XAUUSD"), true);
+  assert.equal(indicatorFitsSymbol(detected, "EURUSD", "XAUUSD"), false);
+  // Series the run recorded itself are not judged here.
+  assert.equal(indicatorFitsSymbol({}, "EURUSD", "XAUUSD"), true);
 });

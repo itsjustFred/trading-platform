@@ -41,25 +41,33 @@ function partialBrokerCloses(
   );
 }
 
+function fillMarker(fill: LiveTradeSlippage): LiveChartMarker {
+  return {
+    id: fill.execution_id || `${fill.signal_id}-${fill.execution_time}`,
+    time: resolveExitChartTime(fill.execution_time, fill.signal_time) ?? fill.signal_time,
+    side: String(fill.action || "").toLowerCase() === "sell" ? "SELL" : "BUY",
+    filled: true,
+    qty: fill.filled_qty,
+    price: fill.actual_price,
+  };
+}
+
+/**
+ * One marker per signal, plus one per priced fill whose signal is not in the
+ * list: the page only holds the newest signals, but older fills can still sit
+ * on the visible bars (#799). `fills` must be of the same symbol.
+ */
 export function liveChartMarkers(
   signals: readonly LiveSignalLog[],
   fills: readonly LiveTradeSlippage[] = [],
 ): LiveChartMarker[] {
   const markers: LiveChartMarker[] = [];
   const partialCloses = partialBrokerCloses(fills);
+  const signalIds = new Set(signals.map((signal) => signal.signal_id));
   for (const signal of signals) {
     const parts = partialCloses.get(signal.signal_id);
     if (parts) {
-      for (const [index, part] of parts.entries()) {
-        markers.push({
-          id: part.execution_id || `${signal.signal_id}-${index}`,
-          time: resolveExitChartTime(part.execution_time, part.signal_time) ?? signal.signal_time,
-          side: String(part.action || "").toLowerCase() === "sell" ? "SELL" : "BUY",
-          filled: true,
-          qty: part.filled_qty,
-          price: part.actual_price,
-        });
-      }
+      markers.push(...parts.map(fillMarker));
       continue;
     }
     const filled = fillPriceIsUsable(signal);
@@ -77,6 +85,9 @@ export function liveChartMarkers(
       qty: typeof rawQty === "number" && Number.isFinite(rawQty) ? rawQty : null,
       price: filled ? signal.actual_price : signalPrice,
     });
+  }
+  for (const fill of fills) {
+    if (!signalIds.has(fill.signal_id) && fillPriceIsUsable(fill)) markers.push(fillMarker(fill));
   }
   return markers.sort((left, right) => left.time - right.time);
 }

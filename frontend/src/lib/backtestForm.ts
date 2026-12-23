@@ -389,6 +389,14 @@ export function initialParameterInputs(
 /** Plain decimal only: `Number.parseFloat` alone would read "5abc" as 5. */
 const DECIMAL = /^\+?(?:\d+(?:\.\d*)?|\.\d+)(?:e[+-]?\d+)?$/i;
 
+/** Strategy parameters may be negative (`entry_threshold: -0.05`), money and risk fields may not. */
+function parseSignedDecimal(text: string): number | null {
+  const trimmed = text.trim();
+  if (!trimmed.startsWith("-")) return parseDecimal(trimmed);
+  const magnitude = /^-[\d.]/.test(trimmed) ? parseDecimal(trimmed.slice(1)) : null;
+  return magnitude === null ? null : -magnitude;
+}
+
 function parseDecimal(text: string): number | null {
   const trimmed = text.trim();
   if (trimmed === "" || !DECIMAL.test(trimmed)) return null;
@@ -453,7 +461,7 @@ function buildParameters(
     }
     const text = typeof input.value === "string" ? input.value : String(input.value);
     if (input.kind === "number") {
-      const parsed = parseDecimal(text);
+      const parsed = parseSignedDecimal(text);
       if (parsed === null) {
         errors[key] = `Parameter '${key}' must be a valid number`;
       } else {

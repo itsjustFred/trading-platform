@@ -308,6 +308,19 @@ test("data coverage lookup finds the symbol and timeframe range", () => {
   assert.equal(findSymbolCoverage(entries, "", "1h"), null);
 });
 
+test("a negative strategy parameter is sent, a negative capital is not", () => {
+  // short_term_reversal ships entry_threshold -0.05; the untouched form refused it.
+  const parameter = (value: string) => ({
+    parameters: { entry_threshold: { kind: "number" as const, value } },
+  });
+  assert.equal(payloadOf(parameter("-0.05")).parameters?.entry_threshold, -0.05);
+  assert.equal(payloadOf(parameter(" -.5e-1 ")).parameters?.entry_threshold, -0.05);
+  for (const text of ["-", "--1", "-+1", "-5abc"]) {
+    assert.match(errorsOf(parameter(text)).parameters?.entry_threshold ?? "", /valid number/, text);
+  }
+  assert.ok(errorsOf({ capital: "-1000" }).capital);
+});
+
 test("strategy parameters: defaults, bools, numbers and resets", () => {
   const defaults = {
     period: 20,
