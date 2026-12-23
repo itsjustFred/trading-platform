@@ -21,6 +21,7 @@ Run from the repository root::
 from __future__ import annotations
 
 import argparse
+import ast
 import json
 import sys
 
@@ -53,8 +54,10 @@ from runner.job import (  # noqa: E402
     JobSpecError,
     expand_jobs,
     load_spec,
+    resolve_strategy_path,
 )
 from shared import ohlcv_store  # noqa: E402
+from shared.strategy_registry import load_strategy_meta_strict  # noqa: E402
 
 #: Suffixes ``load_spec`` accepts; a dispatch input naming one of these and
 #: an existing file is treated as a committed spec path, anything else is
@@ -172,6 +175,89 @@ def materialize_spec_input(text: str, spec_out: Path) -> tuple[JobSpec, Path]:
     return spec, spec_out
 
 
+#: What a strategy may import and still get everything it uses from its bars.
+#: None of these reads market data. A new helper is refused until it is added.
+_BARS_ONLY_IMPORTS = frozenset(
+    {
+        "__future__", "bisect", "collections", "dataclasses", "datetime", "decimal",
+        "enum", "functools", "itertools", "logging", "math", "numpy", "operator",
+        "pandas", "re", "statistics", "typing", "warnings", "zoneinfo",
+        "shared.bar_timing", "shared.broker_clock", "shared.indicators",
+        "shared.strategy_markers", "shared.trading_start",
+    }
+)  # fmt: skip
+#: File readers of the allowed libraries, besides ``pandas.read_*``.
+_READER_NAMES = frozenset(
+    {"load", "loadtxt", "genfromtxt", "fromfile", "fromregex", "memmap", "open_memmap",
+     "DataSource", "ExcelFile", "HDFStore"}
+)  # fmt: skip
+_READER_BUILTINS = frozenset({"open", "exec", "eval", "compile", "__import__"})
+
+
+def _is_reader(name: str) -> bool:
+    return name.startswith("read_") or name in _READER_NAMES
+
+
+def _imported_names(node: ast.Import | ast.ImportFrom) -> list[str]:
+    """Dotted names an import binds; a relative import keeps its dots."""
+    if isinstance(node, ast.Import):
+        return [alias.name for alias in node.names]
+    base = "." * node.level + (node.module or "")
+    return [f"{base}.{alias.name}" for alias in node.names]
+
+
+def _bars_only_import(name: str) -> bool:
+    parts = name.split(".")
+    prefixes = {".".join(parts[:end]) for end in range(1, len(parts) + 1)}
+    return bool(prefixes & _BARS_ONLY_IMPORTS) and not _is_reader(parts[-1])
+
+
+def _outside_read(tree: ast.Module) -> str | None:
+    """What in the source can read more than the bars, or ``None``."""
+    for node in ast.walk(tree):
+        if isinstance(node, (ast.Import, ast.ImportFrom)):
+            for name in _imported_names(node):
+                if not _bars_only_import(name):
+                    return f"line {node.lineno} imports {name}"
+        elif isinstance(node, ast.Attribute) and _is_reader(node.attr):
+            return f"line {node.lineno} uses {node.attr}"
+        elif (
+            isinstance(node, ast.Call)
+            and isinstance(node.func, ast.Name)
+            and node.func.id in _READER_BUILTINS
+        ):
+            return f"line {node.lineno} calls {node.func.id}"
+    return None
+
+
+def require_only_bars(strategy_path: Path) -> None:
+    """Refuse a strategy that uses more than the bars the engine hands it.
+
+    The runner has the synced bars of the spec, in a directory that is not
+    ``DATA_DIR``. A strategy that reads anything else finds nothing there and can
+    report success with other trades (#879). Every ``data_requirements`` entry of
+    ``STRATEGY_META`` is such a read, even for a symbol the spec names. The source
+    is checked too, without running it, so a read nobody declared is refused.
+    """
+    try:
+        requirements = load_strategy_meta_strict(
+            strategy_path, strategy_path.parent
+        ).get("data_requirements")
+        tree = ast.parse(strategy_path.read_text(encoding="utf-8"))
+    except (ValueError, OSError, SyntaxError) as exc:
+        raise JobSpecError(f"{strategy_path}: cannot check what it reads: {exc}") from exc
+    reason = (
+        f"STRATEGY_META declares data_requirements {requirements!r}"
+        if requirements
+        else _outside_read(tree)
+    )
+    if reason is not None:
+        raise JobSpecError(
+            f"{strategy_path} cannot run on GitHub Actions, run it locally: {reason}, "
+            "and the runner has only the bars of the spec"
+        )
+
+
 def fetch_plan(spec: JobSpec, spec_path: Path) -> dict[str, Any]:
     """The OHLCV slices and metadata a spec run needs, as plain data.
 
@@ -188,7 +274,11 @@ def fetch_plan(spec: JobSpec, spec_path: Path) -> dict[str, Any]:
     valid source name (shell metacharacters, whitespace, newlines) fails
     here, before it can reach ``$GITHUB_OUTPUT`` and the fetch step that
     holds the R2 credentials.
+
+    Runs on the runner too, so a strategy that needs more than these slices is
+    refused there before any data is fetched (:func:`require_only_bars`).
     """
+    require_only_bars(resolve_strategy_path(spec.strategy))
     try:
         source = ohlcv_store.source_name(spec.data.source)
     except ValueError as exc:
