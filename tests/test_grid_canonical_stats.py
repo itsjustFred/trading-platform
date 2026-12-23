@@ -19,10 +19,11 @@ import runner.backtest_grid as backtest_grid
 import runner.backtest_matrix as backtest_matrix
 import runner.grid_tester as grid_tester
 import runner.job as rjob
-from runner import cli, grid_identity
+from runner import cli, grid_identity, optimizer, walkforward
 from runner.engine_pkg import trading_engine
 from runner.engines.registry import get_engine
 from runner.fees import ZeroFeeModel
+from runner.run_request import EngineRunRequest
 from runner.stats import STATS_CONVENTION_VERSION, compute_stats_for_result
 from shared import ohlcv_store
 from shared.constants import DATA_DIR
@@ -317,6 +318,75 @@ def test_a_cached_broker_schedule_does_not_change_the_crypto_convention(tmp_path
     assert after.stats["equity_return_periods_per_year"] == 365.0
     assert after.stats["sharpe_ratio"] == before.stats["sharpe_ratio"]
     assert after.stats["p_value"] == before.stats["p_value"]
+
+
+def _optimizer_trial_stats(symbol: str) -> dict:
+    strategy = rjob.resolve_strategy_path("example_sma")
+    config = optimizer._window_config(
+        EngineRunRequest(
+            engine_name="native",
+            strategy_name="example_sma",
+            symbols=(symbol,),
+            timeframe="1h",
+            start_date=WINDOW["start"],
+            end_date=WINDOW["end"],
+            initial_capital=100_000.0,
+            risk_per_trade_pct=0.01,
+            modeling_resolution="open_close",
+            parameters={},
+        ),
+        strategy,
+    )
+    return optimizer._canonical_stats(optimizer._run_native_backtest(config, strategy))
+
+
+def _walkforward_fold_stats(symbol: str) -> dict:
+    return walkforward._run_fold_backtest(
+        engine=get_engine("native"),
+        strategy=str(rjob.resolve_strategy_path("example_sma")),
+        strategy_name="example_sma",
+        symbols=[symbol],
+        timeframe="1h",
+        start=WINDOW["start"],
+        end=WINDOW["end"],
+        capital=100_000.0,
+        risk_pct=0.01,
+        max_position_exposure_pct=None,
+        max_leverage=None,
+        modeling_resolution="open_close",
+        data_dir="",
+        parameters={},
+    )
+
+
+@pytest.mark.parametrize(
+    ("symbol", "run"),
+    [("CVOPT", _optimizer_trial_stats), ("CVWALK", _walkforward_fold_stats)],
+)
+def test_optimizer_and_walkforward_use_the_cached_broker_schedule(
+    symbol, run, monkeypatch, tmp_path
+):
+    """Every path counts the trading days the broker schedule names (#834)."""
+    _write_store(symbol, asset_class="forex", source="ctrader")
+    weekday_grid = run(symbol)["sharpe_ratio"]
+    save_cached_calendar(
+        data_dir=DATA_DIR,
+        source="ctrader",
+        symbol=symbol,
+        payload={
+            **CTRADER_WEEKDAY_SCHEDULE,
+            "name": f"ctrader-{symbol}",
+            "symbol": symbol,
+            "schedule": [{"start_second": 86_400, "end_second": 4 * 86_400}],
+        },
+    )
+
+    cli = _cli_artifact(symbol, tmp_path / "cli.json", monkeypatch).stats
+    stats = run(symbol)
+
+    assert cli["sharpe_ratio"] != weekday_grid
+    assert stats["sharpe_ratio"] == cli["sharpe_ratio"]
+    assert stats["p_value"] == cli["p_value"]
 
 
 def test_identity_carries_stats_convention_version(tmp_path, monkeypatch):

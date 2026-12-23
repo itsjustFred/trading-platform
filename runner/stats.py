@@ -23,6 +23,7 @@ from scipy.stats import norm as _norm_dist
 from scipy.stats import ttest_1samp
 
 from shared import venue_calendar
+from shared.constants import DATA_DIR
 from shared.models import BacktestResult, BacktestStats, EquityPoint, Trade
 from shared.ohlcv_store import DatasetEntry
 
@@ -610,6 +611,17 @@ def _result_venue_context(result: BacktestResult) -> dict[str, Any]:
         result.meta.data or {},
         [trade.symbol for trade in result.trades if getattr(trade, "symbol", "")],
     )
+
+
+def record_data_dir(result: BacktestResult, data_dir: str | Path) -> None:
+    """Record the store a direct ``engine.run`` read, for the stats of its result.
+
+    The engine names the dataset but not the store, and the broker schedule cached
+    for a symbol lives there. A caller that computes stats without this counts
+    Monday to Friday where the CLI and the grid count the schedule's days (#834).
+    Empty means the default store, as in ``BacktestConfig.data_dir``.
+    """
+    result.meta.data = {**(result.meta.data or {}), "data_dir": str(data_dir or DATA_DIR)}
 
 
 def compute_stats_for_result(
