@@ -621,7 +621,7 @@ def record_data_dir(result: BacktestResult, data_dir: str | Path) -> None:
     Monday to Friday where the CLI and the grid count the schedule's days (#834).
     Empty means the default store, as in ``BacktestConfig.data_dir``.
     """
-    result.meta.data = {**(result.meta.data or {}), "data_dir": str(data_dir or DATA_DIR)}
+    result.meta.data["data_dir"] = str(data_dir or DATA_DIR)
 
 
 def compute_stats_for_result(
