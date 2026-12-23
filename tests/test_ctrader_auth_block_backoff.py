@@ -10,6 +10,7 @@ from __future__ import annotations
 
 import asyncio
 import contextlib
+import logging
 import os
 import types
 from datetime import UTC, datetime, timedelta
@@ -149,6 +150,65 @@ def test_a_second_report_of_the_same_refusal_neither_extends_nor_escalates(clock
     assert runtime.ctrader_auth_blocked_reasons[ACCOUNT] == "second"
 
 
+def _errors(caplog) -> list[str]:
+    return [r.getMessage() for r in caplog.records if r.levelno >= logging.ERROR]
+
+
+def _refused_again(clock) -> None:
+    """Let the running backoff end and connect once more."""
+    clock.value = current_runtime().ctrader_auth_retry_at[ACCOUNT]
+    asyncio.run(daemon._release_due_ctrader_blocks({}))
+    _ensure({})
+
+
+def test_one_refusal_that_clears_on_the_retry_does_not_page(clock, broker, caplog):
+    caplog.set_level(logging.INFO, logger=daemon.logger.name)
+    _ensure({})
+    broker.refuse = False
+    _refused_again(clock)
+
+    assert broker.attempts == 2
+    assert _errors(caplog) == []
+    assert daemon._ACCOUNT_AUTH_OUTAGE_OVER_LOG not in caplog.messages
+
+
+def test_an_account_refused_again_after_the_backoff_pages_once_per_outage(
+    clock, broker, caplog
+):
+    caplog.set_level(logging.INFO, logger=daemon.logger.name)
+    _ensure({})
+    assert _errors(caplog) == []
+
+    _refused_again(clock)
+    assert _errors(caplog) == [daemon._ACCOUNT_AUTH_OUTAGE_LOG]
+    [page] = [r for r in caplog.records if r.levelno >= logging.ERROR]
+    # The marker routes the record to the ops webhook (``shared/alerts.py``).
+    assert page.data["alert"] == "account_auth_outage"
+    assert page.data["account_id"] == ACCOUNT
+
+    for _ in range(3):
+        _refused_again(clock)
+    assert _errors(caplog) == [daemon._ACCOUNT_AUTH_OUTAGE_LOG]
+
+    # A connect that does not hold is still the same outage.
+    broker.refuse = False
+    _refused_again(clock)
+    broker.refuse = True
+    _ensure({})
+    assert _errors(caplog) == [daemon._ACCOUNT_AUTH_OUTAGE_LOG]
+
+    broker.refuse = False
+    _refused_again(clock)
+    clock.value += token_refresh_budget.AUTH_SETTLE_SECONDS
+    assert current_runtime().note_ctrader_session_ok(ACCOUNT) is True
+    assert current_runtime().note_ctrader_session_ok(ACCOUNT) is False
+
+    broker.refuse = True
+    _ensure({})
+    _refused_again(clock)
+    assert _errors(caplog) == [daemon._ACCOUNT_AUTH_OUTAGE_LOG] * 2
+
+
 def test_the_sync_loop_releases_a_due_block_before_it_connects(
     isolated_db_sandbox, clock, broker, monkeypatch
 ):
@@ -228,6 +288,7 @@ class _Listening(_Adapter):
 def _run_loop(monkeypatch, clock, env_path, *, account_ids, ticks, tick_seconds, on_tick=None):
     """Run ``ticks`` real sync ticks ``tick_seconds`` apart; return the live adapters."""
     accounts = [LiveAccountConfig(id=i, broker="ctrader", name=i) for i in account_ids]
+    # ``account_ids`` is read again on every tick, so a test can change it.
     real_sleep = asyncio.sleep
     done = 0
 
@@ -449,6 +510,61 @@ def test_a_first_refusal_refreshes_once_and_then_backs_off(
     assert shared_token.refreshes == 1
 
 
+def test_the_quick_retry_after_a_token_refresh_is_too_early_to_page(
+    isolated_db_sandbox, clock, shared_token, monkeypatch, caplog
+):
+    """The refresh gives a second refusal after 10 s. The broker may still be
+    recovering then; the retry after the backoff is the one that counts."""
+    paged_at = []
+
+    async def _on_tick(_done, _adapters):
+        if not paged_at and _errors(caplog):
+            paged_at.append(clock.value - start)
+
+    start = clock.value
+    _run_loop(
+        monkeypatch,
+        clock,
+        shared_token.env_path,
+        account_ids=[ACCOUNT],
+        ticks=20,
+        tick_seconds=10,
+        on_tick=_on_tick,
+    )
+
+    assert [at - start for at in shared_token.attempts] == [0.0, 10.0, 130.0]
+    assert paged_at == [130.0]
+    assert _errors(caplog) == [daemon._ACCOUNT_AUTH_OUTAGE_LOG]
+
+
+def test_an_outage_is_forgotten_once_no_deployment_needs_the_account(
+    isolated_db_sandbox, clock, shared_token, monkeypatch, caplog
+):
+    """Otherwise a deployment started again days later would never page."""
+    wanted = {ACCOUNT}
+
+    async def _on_tick(done, _adapters):
+        if done == 20:
+            assert _errors(caplog) == [daemon._ACCOUNT_AUTH_OUTAGE_LOG]
+            wanted.clear()
+
+    _run_loop(
+        monkeypatch,
+        clock,
+        shared_token.env_path,
+        account_ids=wanted,
+        ticks=22,  # the running backoff would last until second 370
+        tick_seconds=10,
+        on_tick=_on_tick,
+    )
+
+    runtime = current_runtime()
+    assert ACCOUNT not in runtime.ctrader_auth_blocked_accounts
+    assert ACCOUNT not in runtime.ctrader_auth_failure_counts
+    assert ACCOUNT not in runtime.ctrader_auth_outage_since
+    assert ACCOUNT not in runtime.ctrader_auth_outage_paged
+
+
 def test_a_retry_still_refreshes_an_invalid_token(
     isolated_db_sandbox, clock, shared_token, monkeypatch
 ):
@@ -571,19 +687,24 @@ def test_a_refusal_in_the_balance_poll_waits_longer_each_time(
 
 
 def test_a_successful_balance_poll_ends_the_outage_of_a_session_that_held(
-    isolated_db_sandbox, clock, shared_token, monkeypatch
+    isolated_db_sandbox, clock, shared_token, monkeypatch, caplog
 ):
     """The wiring: the poll is the periodic proof that the broker answers."""
     _block_after_a_refresh()
     current_runtime().release_ctrader_block(ACCOUNT)
+    current_runtime().ctrader_auth_outage_paged.add(ACCOUNT)
+    caplog.set_level(logging.INFO, logger=daemon.logger.name)
     shared_token.refuse_at = ()
     failures = {}
+    over_at = []
 
     async def _poll(_number, adapters):
         await daemon._poll_adapter_balance(
             adapters, ACCOUNT, adapters[ACCOUNT], datetime.now(UTC)
         )
         failures[clock.value - 1_000.0] = dict(current_runtime().ctrader_auth_failure_counts)
+        if daemon._ACCOUNT_AUTH_OUTAGE_OVER_LOG in caplog.messages:
+            over_at.append(clock.value - 1_000.0)
 
     _run_loop(
         monkeypatch,
@@ -595,6 +716,7 @@ def test_a_successful_balance_poll_ends_the_outage_of_a_session_that_held(
         on_tick=_poll,
     )
 
+    assert over_at == [900.0]
     assert failures == {0.0: {ACCOUNT: 1}, 300.0: {ACCOUNT: 1}, 600.0: {ACCOUNT: 1}, 900.0: {}}
     assert current_runtime().token_refresh_budget(ACCOUNT).available()
 
