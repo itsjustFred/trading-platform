@@ -196,7 +196,7 @@ case "$stage" in
     prompt="Review PR #${PR_NUMBER}. Diff base ${diff_base}, head ${HEAD_SHA}. PR metadata: $RUNNER_TEMP/review/meta.json. Base-branch AGENTS.md: ${base_rules}. Review rules loaded from: ${SKILL_SOURCE}."
     ;;
   mutation)
-    prompt="Mutation-test PR #${PR_NUMBER}. Diff base ${diff_base}, head ${HEAD_SHA}. PR metadata: $RUNNER_TEMP/mutation/meta.json. Scope file: $RUNNER_TEMP/mutation/scope.txt. Rules loaded from: ${SKILL_SOURCE}."
+    prompt="Mutation-test PR #${PR_NUMBER}. Diff base ${diff_base}, head ${HEAD_SHA}. PR metadata: $RUNNER_TEMP/mutation/meta.json. Scope file: $RUNNER_TEMP/mutation/scope.txt. Base-branch AGENTS.md: ${base_rules}. Rules loaded from: ${SKILL_SOURCE}."
     ;;
   premortem)
     prompt="Pre-mortem PR #${PR_NUMBER}. Diff base ${diff_base}, head ${HEAD_SHA}. PR metadata: $RUNNER_TEMP/premortem/meta.json. Base-branch AGENTS.md: ${base_rules}. Rules loaded from: ${SKILL_SOURCE}."

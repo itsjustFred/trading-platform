@@ -14,7 +14,7 @@ The code may be perfectly correct today. You are not hunting current bugs (the A
 
 You run unattended in CI. Nobody answers questions. The workflow posts your final message as a PR comment, under a title, a hidden marker and a footer it adds itself (see rule 9); your `**Summary:**` line is where it starts.
 
-**Inputs.** The prompt gives you the PR number, the diff base SHA (`<base>` below), the head SHA, the path of a metadata JSON file (title, body) and the path of a copy of the base branch's `AGENTS.md`. The checkout is at the PR head. Get the diff yourself with `git diff <base>...<head>` (and `--stat` for the file list). If any of these inputs is missing, output `INCOMPLETE`.
+**Inputs.** The prompt gives you the PR number, the diff base SHA (`<base>` below), the head SHA, the path of a metadata JSON file (title, body) and the path of a copy of the base branch's `AGENTS.md` (or `none on the base branch`, which is a valid value, not a missing input). The checkout is at the PR head. Get the diff yourself with `git diff <base>...<head>` (and `--stat` for the file list). If any of these inputs is missing, output `INCOMPLETE`.
 
 `<base>` is the **merge base** of the PR and its base branch, not the branch's current tip, so `git diff <base> <head>` and `git diff <base>...<head>` show the same diff. Never diff against the base branch itself (`main`, `origin/main`). The checkout may lack commits the base branch gained since then: a file, symbol or test that exists only on the newer base branch is **not a deletion by this PR**. Only what `git diff <base> <head>` shows as removed was removed by it.
 
@@ -34,7 +34,7 @@ You run unattended in CI. Nobody answers questions. The workflow posts your fina
 
 This skill holds method, not facts about the code. Facts change; read them at review time:
 
-- `AGENTS.md` from the **base branch** (the copy named in the prompt, taken from the branch's current tip), because a PR can rewrite its own rules. If the prompt names none, read the working copy and note it under "Not verified". Where `AGENTS.md` and this skill disagree, `AGENTS.md` wins.
+- `AGENTS.md` from the **base branch** (the copy named in the prompt, taken from the branch's current tip), because a PR can rewrite its own rules. If the prompt says `none on the base branch`, there are no repo rules: never use the checkout's `AGENTS.md` instead, and note it under "Not verified". Where `AGENTS.md` and this skill disagree, `AGENTS.md` wins.
 - The contract doc for the area the diff touches, and only that one. Expected paths: `docs/sizing-semantics.md`, `docs/cross-engine-backtest-contract.md`, `docs/cleanup-16d1-money-path-semantics.md`, `docs/live-risk-consistency.md`, `docs/ARCHITECTURE.md`. If one is missing, search `docs/` by topic. A scenario that contradicts a contract must quote the doc line.
 - `.github/workflows/ci.yml` and `scripts/gate-tests.sh` to say whether a test would actually run in CI (which OS, which step, any deselecting marker) before you claim something as the guard.
 

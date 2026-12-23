@@ -26,6 +26,8 @@ from tests.conftest import sandboxed_env
 REPO_ROOT = Path(__file__).resolve().parents[2]
 RUN_AGENT = REPO_ROOT / "scripts" / "agents" / "run_agent.sh"
 STAGES = ("review", "mutation", "premortem")
+# What the prompt says in place of a path when the base branch has no AGENTS.md.
+NO_BASE_RULES = "none on the base branch"
 
 # Records what the agent is given, then writes a report every stage accepts.
 _STUB_OPENCODE = """#!/usr/bin/env bash
@@ -168,7 +170,7 @@ def test_the_agent_finds_no_other_base_in_its_inputs(
     }
 
 
-@pytest.mark.parametrize("stage", ["review", "premortem"])
+@pytest.mark.parametrize("stage", STAGES)
 def test_rules_and_footer_stay_on_the_base_tip(stage: str, moved: Moved, tmp_path: Path) -> None:
     run = _run(tmp_path, stage, repo=moved.repo, base=moved.tip, head=moved.head)
     assert run.result.returncode == 0, run.result.stdout + run.result.stderr
@@ -176,8 +178,32 @@ def test_rules_and_footer_stay_on_the_base_tip(stage: str, moved: Moved, tmp_pat
     rules = re.search(r"Base-branch AGENTS\.md: (\S+)\. ", run.prompt)
     assert rules, f"the prompt does not name the base branch's rules: {run.prompt!r}"
     assert Path(rules.group(1)).read_text(encoding="utf-8") == "current rules\n"
+    if stage == "mutation":
+        return  # its footer is written by the workflow's Finish comment step
     footer = f"_Analysed base `{moved.tip[:8]}` ... head `{moved.head[:8]}`._"
     assert footer in (run.out / "comment.md").read_text(encoding="utf-8")
+
+
+@pytest.mark.parametrize("stage", STAGES)
+def test_a_base_without_rules_is_named_as_such(stage: str, moved: Moved, tmp_path: Path) -> None:
+    """The PR's own AGENTS.md must not stand in for rules the base does not have."""
+    _git(moved.repo, "checkout", "-q", "main")
+    _git(moved.repo, "rm", "-q", "AGENTS.md")
+    tip = _commit(moved.repo, "main drops its rules", guard="newer\n")
+    _git(moved.repo, "checkout", "-q", "--detach", moved.head)
+    run = _run(tmp_path, stage, repo=moved.repo, base=tip, head=moved.head)
+    assert run.result.returncode == 0, run.result.stdout + run.result.stderr
+    assert f"Base-branch AGENTS.md: {NO_BASE_RULES}. " in run.prompt
+    assert not (run.out / "base-AGENTS.md").exists()
+
+
+@pytest.mark.parametrize("skill", ["code-review", "mutation-testing", "pre-mortem"])
+def test_the_skill_accepts_a_base_without_rules_and_never_the_prs_copy(skill: str) -> None:
+    text = (REPO_ROOT / f".agents/skills/actions-{skill}/SKILL.md").read_text(encoding="utf-8")
+    inputs = next(line for line in text.splitlines() if line.startswith("**Inputs.**"))
+    assert f"`{NO_BASE_RULES}`" in inputs, "the runner's no-rules value is not a known input"
+    assert "never use the checkout's `AGENTS.md`" in text
+    assert "read the working copy" not in text
 
 
 def test_a_branch_that_merged_main_is_compared_with_the_merged_commit(
@@ -194,7 +220,8 @@ def test_a_branch_that_merged_main_is_compared_with_the_merged_commit(
 
 def _assert_refused(run: Run, reason: str) -> None:
     assert run.result.returncode == 1, run.result.stdout + run.result.stderr
-    assert "::error::" in run.result.stdout and reason in run.result.stdout
+    assert "::error::" in run.result.stdout
+    assert reason in run.result.stdout
     assert not (run.seen / "prompt").exists(), "the agent ran without a trustworthy diff base"
     assert not (run.out / "comment.md").exists()
 
