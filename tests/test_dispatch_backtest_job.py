@@ -1056,3 +1056,20 @@ def test_job_spec_error_from_dispatch_exits_cleanly(tmp_path, monkeypatch, capsy
     rc = dj.main(["--spec", _spec_json(), "--out", str(tmp_path / "out")])
     assert rc == 1
     assert "invalid --runner" in capsys.readouterr().err
+
+
+def test_a_strategy_with_its_own_data_never_calls_gh(tmp_path, fake_gh, capsys) -> None:
+    fake = fake_gh()
+    spec = json.dumps({**json.loads(_spec_json()), "strategy": "post_vix_dip_buy"})
+    assert dj.main(["--spec", spec, "--out", str(tmp_path / "out")]) == 1
+    assert fake.calls == []
+    assert "data_requirements" in capsys.readouterr().err
+
+
+def test_a_strategy_only_the_ref_has_is_left_to_the_runner(tmp_path, fake_gh, capsys) -> None:
+    # The workflow makes the same check on the code of --ref.
+    fake = fake_gh()
+    spec = json.dumps({**json.loads(_spec_json()), "strategy": "only_on_the_ref"})
+    dj.main(["--spec", spec, "--ref", "my-branch", "--out", str(tmp_path / "out")])
+    assert len(fake.calls_matching("workflow", "run")) == 1
+    assert "only_on_the_ref" in capsys.readouterr().err
