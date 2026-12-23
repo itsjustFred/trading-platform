@@ -224,6 +224,7 @@ def test_a_failing_check_never_loses_the_booking(engine, records, monkeypatch):
     # ERROR, so that a check that stopped working pages by default.
     [failed] = [r for r in records.records if "check failed" in r.getMessage()]
     assert failed.levelno == logging.ERROR
+    assert failed.exc_info, "the traceback is the only hint at where the check broke"
 
 
 def test_a_failing_read_leaves_the_booking_session_alone(engine, records, monkeypatch):

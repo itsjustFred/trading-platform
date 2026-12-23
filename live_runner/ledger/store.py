@@ -511,7 +511,9 @@ def _report_booked_fill_deviation(
             price_verdict=price_verdict,
         )
     except Exception as exc:  # except-kind: loop-survival - fill is stored, only the alert is lost
-        logger.error("Fill deviation check failed for signal %s: %s", signal_id, exc)
+        logger.error(
+            "Fill deviation check failed for signal %s: %s", signal_id, exc, exc_info=True
+        )
 
 
 def _insert_live_execution_locked(session: Session, record: LiveExecutionModel) -> bool:
