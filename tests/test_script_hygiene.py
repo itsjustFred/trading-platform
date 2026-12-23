@@ -18,6 +18,7 @@ import filelock as filelock_module
 import pytest
 
 from tests.conftest import sandboxed_env
+from tests.helpers.lock_holder import await_held
 
 
 def _load_script(name: str):
@@ -124,12 +125,12 @@ def test_acquire_lock_never_deletes_a_live_lock(queue_runner) -> None:
         env=sandboxed_env(),
         stdin=subprocess.PIPE,
         stdout=subprocess.PIPE,
+        stderr=subprocess.PIPE,
         text=True,
     )
     try:
         # The holder reports once it owns the lock, then keeps it until it is killed.
-        assert holder.stdout is not None
-        assert holder.stdout.readline() == "held\n"
+        await_held(holder)
 
         acquired = module.acquire_lock()
     finally:
