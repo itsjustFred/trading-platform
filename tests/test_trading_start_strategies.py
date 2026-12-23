@@ -27,8 +27,8 @@ class Case:
     params: dict[str, Any] = field(default_factory=dict)
 
 
-#: Every native strategy whose own position (or "traded today" flag) can block
-#: a later entry, with a random walk on which it trades. Not listed:
+#: Every native strategy whose own position, "traded today" flag or entry
+#: spacing can block a later entry, with a random walk on which it trades. Not listed:
 #: ``trend_following`` and ``pine_supertrend_dema`` hold a position too, but a new
 #: entry signal needs a counter signal first, and that ends the old position.
 CASES = {
@@ -64,6 +64,8 @@ CASES = {
         },
     ),
     "qg_30min_es_breakout_strategy": Case("30min", 900, 0.003),
+    "ref_bracket_long": Case("1h", 700, 0.004),
+    "ref_bracket_short": Case("1h", 700, 0.004),
     "risk_parity": Case("1D", 700, 0.012, seed=2),
     "sector_rotation": Case("1D", 700, 0.012, seed=2),
     "short_term_reversal": Case("1D", 700, 0.025),

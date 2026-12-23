@@ -39,6 +39,8 @@ from __future__ import annotations
 import numpy as np
 import pandas as pd
 
+from shared.trading_start import first_entry_bar
+
 STRATEGY_META = {
     "name": "ref_bracket_short",
     "version": "1.0",
@@ -95,7 +97,9 @@ def generate_signals(df, params):
     atr = _true_range(df).rolling(atr_length).mean()
 
     crossed_down = (slow.shift(1) < fast.shift(1)) & (slow > fast)
-    entries = _spaced_entries(crossed_down.fillna(False), min_spacing)
+    # A dropped warm-up entry must not start the spacing.
+    in_window = np.arange(len(df)) >= first_entry_bar(df)
+    entries = _spaced_entries(crossed_down.fillna(False) & in_window, min_spacing)
     exits = pd.Series(False, index=df.index)
 
     stop_loss = close + stop_atr * atr
