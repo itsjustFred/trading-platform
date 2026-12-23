@@ -16,10 +16,11 @@ import pandas as pd
 
 from shared.indicators import presets
 from shared.strategy_markers import entry_exit_markers
+from shared.trading_start import first_entry_bar
 
 STRATEGY_META = {
     "name": "Single-Leg Z-Score Mean Reversion",
-    "version": "1.3.0",
+    "version": "1.3.1",
     "source_url": "https://github.com/desenyon/quantconnect-strategies/blob/main/statistical_arbitrage_pairs.py",
     "notes": (
         "- KEIN Pairs-Trading: der Z-Score wird auf den kumulierten Log-"
@@ -85,6 +86,7 @@ def generate_signals(df: pd.DataFrame, params: dict | None = None):
     in_long = False
     active_stop = np.nan
 
+    first_entry = first_entry_bar(df)
     for i in range(lookback, len(df)):
         z_value = zscore.iloc[i]
         if pd.isna(z_value):
@@ -113,7 +115,7 @@ def generate_signals(df: pd.DataFrame, params: dict | None = None):
                     exit_reason.iloc[i] = "zscore_stop"
                 in_long = False
                 active_stop = np.nan
-        elif z_value <= -entry_zscore:
+        elif i >= first_entry and z_value <= -entry_zscore:
             entries.iloc[i] = True
             in_long = True
             if use_atr_stop and atr is not None:
