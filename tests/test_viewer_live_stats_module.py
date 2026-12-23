@@ -605,6 +605,12 @@ def test_known_brokers_pip_value_requirement():
     assert live_stats.pip_value_required_for_broker("ctrader") is True
 
 
+def test_known_brokers_position_books():
+    assert live_stats.deployment_books_for_broker("alpaca") is False
+    assert live_stats.deployment_books_for_broker("ctrader") is True
+    assert live_stats.deployment_books_for_broker(None) is True
+
+
 @pytest.mark.parametrize("failure", ["raises", "missing"])
 def test_failed_account_lookup_leaves_money_unknown(monkeypatch, failure):
     """A registry read that errors or finds no account must not show cTrader
