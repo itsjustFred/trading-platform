@@ -1,9 +1,17 @@
 from __future__ import annotations
 
+import json
+import subprocess
+import sys
+from pathlib import Path
+
 import pytest
 
 from shared import sentry as sentry_module
 from shared.sentry import SentryConfig, SentryConfigError
+from tests.conftest import sandboxed_env
+
+REPO_ROOT = Path(__file__).resolve().parents[1]
 
 
 def test_sentry_config_disables_without_dsn() -> None:
@@ -107,6 +115,73 @@ def test_initialize_sentry_passes_validated_options(monkeypatch: pytest.MonkeyPa
     assert calls["send_default_pii"] is False
     assert calls["traces_sample_rate"] == 0.1
     assert callable(calls["before_send"])
+
+
+# Runs in a child process: a real init installs process-wide hooks (logging, excepthook,
+# threading, stdlib) that nothing undoes, so it must not happen in the pytest process.
+_REAL_SDK_INIT = """
+import functools
+import json
+import logging
+import sys
+
+import sentry_sdk
+from sentry_sdk.integrations.fastapi import FastApiIntegration
+from sentry_sdk.integrations.starlette import StarletteIntegration
+
+from shared import sentry as sentry_module
+
+events = []
+
+
+class RecordingTransport(sentry_sdk.transport.Transport):
+    def capture_envelope(self, envelope):
+        event = envelope.get_event()
+        if event is not None:
+            events.append(event)
+
+
+# The only change to the SDK: where envelopes go. Every option still reaches the real init.
+sentry_sdk.init = functools.partial(sentry_sdk.init, transport=RecordingTransport)
+
+service = sys.argv[1]
+integrations = {
+    "live-runner": None,
+    "viewer": [StarletteIntegration(), FastApiIntegration()],
+}[service]
+config = sentry_module.SentryConfig.from_env(
+    {"SENTRY_DSN": "https://public@example.invalid/1", "SENTRY_RELEASE": "test"}
+)
+active = sentry_module.initialize_sentry(service, integrations=integrations, config=config)
+logging.getLogger("real-sdk-test").error("boom", extra={"api_key": "hunter2"})
+print(json.dumps({"active": active, "events": events}, default=str))
+"""
+
+
+@pytest.mark.parametrize("service", ["live-runner", "viewer"])
+def test_the_real_sdk_accepts_every_option_initialize_sentry_passes(service: str) -> None:
+    """The SDK raises ``TypeError: Unknown option`` for an option it does not know.
+
+    That stops the process that is starting, and a test with a stand-in for
+    ``sentry_sdk.init`` cannot see it: sentry-sdk 3 removed three of the options (#709).
+    The logged error proves that the resulting client is live, tagged and redacting.
+    """
+    result = subprocess.run(
+        [sys.executable, "-c", _REAL_SDK_INIT, service],
+        cwd=REPO_ROOT,
+        env=sandboxed_env(),
+        capture_output=True,
+        text=True,
+        timeout=120,
+    )
+
+    assert result.returncode == 0, result.stderr[-3000:]
+    report = json.loads(result.stdout.splitlines()[-1])
+    assert report["active"] is True
+    (event,) = report["events"]
+    assert event["logentry"]["message"] == "boom"
+    assert event["tags"]["service"] == service
+    assert event["extra"]["api_key"] == "[Filtered]"
 
 
 def test_initialize_sentry_initializes_the_sdk_only_once(
