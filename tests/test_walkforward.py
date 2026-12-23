@@ -454,6 +454,27 @@ class _FakeEngine:
         )
 
 
+def test_walkforward_refuses_declared_slippage_on_a_gross_engine(tmp_path: Path) -> None:
+    """``_FakeEngine`` declares no slippage support: no fold may run gross
+    under a declared model."""
+    engine = _FakeEngine()
+    with pytest.raises(ValueError, match="does not model slippage"):
+        wf_module.run_walkforward(
+            strategy="strategies/example.py",
+            engine=engine,
+            symbols=["SPY"],
+            timeframe="1d",
+            start="2020-01-01",
+            end="2021-10-01",
+            train_months=12,
+            test_months=3,
+            step_months=3,
+            output_dir=tmp_path / "walkforward_results",
+            params={"slippage_bps": 5.0},
+        )
+    assert engine.configs == []
+
+
 def test_walkforward_anchors_embargo_to_unpurged_training_end() -> None:
     windows = wf_module._build_windows(
         start="2024-01-01",

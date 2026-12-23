@@ -1277,6 +1277,7 @@ def annotate_job_result(
     result.meta.data["pnl_basis"] = {
         "pnl": "gross",
         "net_pnl": "net_after_fees",
+        # The engine's capability, not what was applied: see meta.data["slippage"].
         "slippage_embedded": engine_supports_slippage(engine_name),
     }
     result.meta.data.setdefault(

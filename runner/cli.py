@@ -332,6 +332,7 @@ def cmd_run(args):
         # #130: on slippage-capable engines the fill-price model is
         # embedded in entry/exit prices, so `pnl` is gross of fees but
         # NET of slippage; out-of-scope engines stay fully gross.
+        # The engine's capability, not what was applied: see meta.data["slippage"].
         "slippage_embedded": engine_supports_slippage(engine),
     }
     # #130: every run records the slippage model used. The native adapter
