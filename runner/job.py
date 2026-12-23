@@ -775,6 +775,19 @@ def expand_jobs(spec: JobSpec) -> list[JobSpec]:
     return jobs
 
 
+def expand_job_set(specs: Iterable[JobSpec]) -> list[JobSpec]:
+    """The single jobs of several specs, each distinct job once, in run order.
+
+    The first of two identical jobs wins: they would write the same
+    content-hashed output directory.
+    """
+    jobs: dict[str, JobSpec] = {}
+    for spec in specs:
+        for job in expand_jobs(spec):
+            jobs.setdefault(_canonical_job_payload(job), job)
+    return list(jobs.values())
+
+
 # ─── Strategy resolution ─────────────────────────────────────────────────────
 
 
@@ -1621,6 +1634,21 @@ def run_job(
     )
 
 
+def failed_job_entry(job: JobSpec, error: str) -> dict[str, Any]:
+    """One ``failed_jobs`` entry of ``summary.json``."""
+    return {
+        "status": "failed",
+        "strategy": job.strategy,
+        "symbol": job.symbols[0],
+        "symbols": list(job.symbols),
+        "timeframe": job.timeframes[0],
+        "engine": job.engine,
+        "fills": job.fills,
+        "params": job.params,
+        "error": error,
+    }
+
+
 def _summary_payload(
     results: list[JobResult], *, failure: dict[str, Any] | None = None
 ) -> dict[str, Any]:
@@ -1644,20 +1672,9 @@ def _summary_payload(
         ],
     }
     if failure is not None:
-        job = failure["job"]
         error = failure["error"]
         payload["failed_jobs"] = [
-            {
-                "status": "failed",
-                "strategy": job.strategy,
-                "symbol": job.symbols[0],
-                "symbols": list(job.symbols),
-                "timeframe": job.timeframes[0],
-                "engine": job.engine,
-                "fills": job.fills,
-                "params": job.params,
-                "error": f"{type(error).__name__}: {error}",
-            }
+            failed_job_entry(failure["job"], f"{type(error).__name__}: {error}")
         ]
     return payload
 
@@ -1686,15 +1703,7 @@ def run_jobs(
     spec_list = [specs] if isinstance(specs, JobSpec) else list(specs)
     if not spec_list:
         raise JobSpecError("run_jobs requires at least one spec")
-    jobs: list[JobSpec] = []
-    seen_payloads: set[str] = set()
-    for spec in spec_list:
-        for job in expand_jobs(spec):
-            payload_key = _canonical_job_payload(job)
-            if payload_key in seen_payloads:
-                continue
-            seen_payloads.add(payload_key)
-            jobs.append(job)
+    jobs = expand_job_set(spec_list)
     results: list[JobResult] = []
     failure: dict[str, Any] | None = None
     try:

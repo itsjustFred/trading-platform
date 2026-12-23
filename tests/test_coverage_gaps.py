@@ -2688,3 +2688,104 @@ def test_a_real_energy_hole_beside_a_holiday_still_fails(
     tmp_path, symbol, timeframe, last_bar, next_bar
 ):
     assert _energy_status(tmp_path, symbol, timeframe, last_bar, next_bar) == "failed"
+
+
+# ── European indices: closures per exchange and year (#877) ──────────────────
+
+
+def _index_status(tmp_path, symbol, timeframe, last_bar, next_bar):
+    freq = {"15m": "15min", "1h": "h", "4h": "4h", "1d": "D"}[timeframe]
+    before = pd.date_range(end=last_bar, periods=2, freq=freq)
+    after = pd.date_range(next_bar, periods=2, freq=freq)
+    stamps = [f"{t:%Y-%m-%dT%H:%M:%SZ}" for t in before.append(after)]
+    report = _cfd_report(tmp_path, "dukascopy", symbol, timeframe, stamps, "indices")
+    assert max(gap["gap_days"] for gap in report["gaps"]) > 3.0
+    return report["status"]
+
+
+@pytest.mark.parametrize(
+    ("symbol", "timeframe", "last_bar", "next_bar"),
+    [
+        # Published gaps of the Dukascopy series.
+        ("DAX", "1h", "2016-09-30T20:00:00Z", "2016-10-04T06:00:00Z"),
+        ("DAX", "1h", "2017-06-02T19:00:00Z", "2017-06-06T06:00:00Z"),
+        ("DAX", "1h", "2018-12-21T21:00:00Z", "2018-12-27T07:00:00Z"),
+        ("DAX", "1h", "2023-12-22T20:00:00Z", "2023-12-26T23:00:00Z"),
+        ("FTSE100", "1h", "2017-08-25T20:00:00Z", "2017-08-29T06:00:00Z"),
+        ("FTSE100", "1h", "2023-05-05T19:00:00Z", "2023-05-08T22:00:00Z"),
+        ("FTSE100", "1d", "2016-12-23T00:00:00Z", "2016-12-28T00:00:00Z"),
+        ("EURO50", "1h", "2015-12-23T20:00:00Z", "2015-12-28T07:00:00Z"),
+        ("EURO50", "4h", "2026-04-30T16:00:00Z", "2026-05-04T04:00:00Z"),
+        ("EURO50", "1d", "2025-12-23T00:00:00Z", "2025-12-29T00:00:00Z"),
+    ],
+)
+def test_european_index_closures_warn_rather_than_fail(
+    tmp_path, symbol, timeframe, last_bar, next_bar
+):
+    assert _index_status(tmp_path, symbol, timeframe, last_bar, next_bar) == "warning"
+
+
+@pytest.mark.parametrize(
+    ("symbol", "timeframe", "last_bar", "next_bar"),
+    [
+        # No bars, but the exchange was open.
+        ("EURO50", "1h", "2024-07-18T19:00:00Z", "2024-07-22T06:00:00Z"),
+        ("EURO50", "1d", "2024-07-18T00:00:00Z", "2024-07-22T00:00:00Z"),
+        ("FTSE100", "1h", "2024-12-31T20:00:00Z", "2025-01-03T21:00:00Z"),
+        # A holiday of the exchange on which the CFD traded.
+        ("DAX", "1h", "2024-03-28T20:00:00Z", "2024-04-01T22:00:00Z"),
+        ("EURO50", "1h", "2018-12-21T21:00:00Z", "2018-12-27T07:00:00Z"),
+        # Closed on another exchange only.
+        ("DAX", "1h", "2017-08-25T20:00:00Z", "2017-08-29T06:00:00Z"),
+        ("FTSE100", "1h", "2017-04-28T19:00:00Z", "2017-05-02T06:00:00Z"),
+        # A year without evidence.
+        ("EURO50", "1h", "2027-03-25T19:00:00Z", "2027-03-30T06:00:00Z"),
+        # An early close leaves more than the 12 open hours.
+        ("FTSE100", "1h", "2020-12-24T12:00:00Z", "2020-12-29T01:00:00Z"),
+    ],
+)
+def test_a_european_index_gap_only_one_side_supports_fails(
+    tmp_path, symbol, timeframe, last_bar, next_bar
+):
+    assert _index_status(tmp_path, symbol, timeframe, last_bar, next_bar) == "failed"
+
+
+# These spellings carry an asset class without any stored metadata.
+@pytest.mark.parametrize("symbol", ["DEUIDXEUR", "GBRIDXGBP", "EUSIDXEUR"])
+@pytest.mark.parametrize(
+    ("timeframe", "hours"),
+    [("1h", 23), ("1h", 14), ("1d", 23)],
+)
+def test_a_trading_day_lost_near_a_closure_is_never_excused(symbol, timeframe, hours):
+    """Remove every trading day near a closure, one at a time.
+
+    ``hours`` is the length of the feed's day: around the clock (17:00 to
+    16:00 New York) or the 14-hour session before the night session existed.
+    """
+    from data_tools.auto_download import _gap_is_market_closure
+    from shared.venue_calendar import closure_group, fx_week_closure_dates
+
+    group = closure_group(symbol, {"indices"})
+    closed = fx_week_closure_dates(date(2015, 1, 2), date(2026, 12, 18), group)
+    weekdays = [d.date() for d in pd.bdate_range("2014-12-15", "2027-01-15")]
+    trading = [day for day in weekdays if day not in closed]
+
+    def excused(before: date, after: date) -> bool:
+        gap: dict[str, object] = {"start": str(before), "end": str(after)}
+        if timeframe == "1h":
+            # First bar of a 23-hour day: 17:00 New York on the evening before.
+            shift = -7 if hours == 23 else 2
+            first = pd.Timestamp(after) + pd.Timedelta(hours=shift)
+            last = pd.Timestamp(before) + pd.Timedelta(hours=shift + hours - 1)
+            gap["start_ts"] = last.tz_localize("America/New_York").isoformat()
+            gap["end_ts"] = first.tz_localize("America/New_York").isoformat()
+        return _gap_is_market_closure(gap, timeframe=timeframe, symbol=symbol)
+
+    removed = 0
+    for day in sorted(closed):
+        after = next(i for i, d in enumerate(trading) if d > day)
+        assert excused(trading[after - 1], trading[after]), day
+        for i in range(after - 3, after + 3):
+            assert not excused(trading[i - 1], trading[i + 1]), (day, trading[i])
+            removed += 1
+    assert removed == 6 * len(closed) > 200
