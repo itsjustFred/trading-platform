@@ -26,6 +26,8 @@ import {
 import { formatPValue, pValueColor } from "../../utils/stats";
 
 function finiteOrNull(value: unknown): number | null {
+  // Number(null) is 0: an unmeasured metric must not read as a measured zero.
+  if (value == null) return null;
   const numeric = typeof value === "number" ? value : Number(value);
   return Number.isFinite(numeric) ? numeric : null;
 }
