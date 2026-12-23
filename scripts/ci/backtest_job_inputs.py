@@ -47,6 +47,7 @@ import yaml  # noqa: E402
 from pydantic import ValidationError  # noqa: E402
 
 import shared  # noqa: F401,E402
+from runner.engines.contract import resolve_intrabar_timeframe  # noqa: E402
 from runner.job import (  # noqa: E402
     JobSpec,
     JobSpecError,
@@ -179,6 +180,9 @@ def fetch_plan(spec: JobSpec, spec_path: Path) -> dict[str, Any]:
     what ``expand_jobs`` would fetch per job anyway. ``timeframes`` stay in
     platform spelling, which ``fetch-ohlcv`` accepts directly.
 
+    The intrabar timeframe ``modeling_resolution`` selects is synced too: the
+    engine reports success without it, only with other fills (#651).
+
     ``source`` is normalized through ``ohlcv_store.source_name`` — the same
     component rule every store path applies — so a spec value that is not a
     valid source name (shell metacharacters, whitespace, newlines) fails
@@ -192,10 +196,14 @@ def fetch_plan(spec: JobSpec, spec_path: Path) -> dict[str, Any]:
             f"data.source {spec.data.source!r} is not a valid OHLCV source "
             f"name: {exc}"
         ) from exc
+    intrabar = [
+        resolve_intrabar_timeframe(timeframe, spec.modeling_resolution)
+        for timeframe in spec.timeframes
+    ]
     return {
         "spec": str(spec_path),
         "symbols": list(spec.symbols),
-        "timeframes": list(spec.timeframes),
+        "timeframes": list(dict.fromkeys([*spec.timeframes, *filter(None, intrabar)])),
         "source": source,
         "jobs": len(expand_jobs(spec)),
     }
