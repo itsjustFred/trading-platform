@@ -996,6 +996,8 @@ _AUDITED_UNGUARDED_OPT_INS = frozenset(
             "tests/test_agent_sibling_hardening.py",
             "test_the_mid_run_quota_skip_reports_instead_of_failing",
         ),
+        # run_agent.sh with a stub opencode; its only Python child is parse_verdict.py.
+        ("tests/agents/test_run_agent_diff_base.py", "_run"),
         # Tests of the opt-in mechanism itself.
         (_THIS_FILE, "test_a_failed_guard_leaves_no_half_loaded_conftest_behind"),
         (_THIS_FILE, "test_an_opted_in_child_gets_an_unreachable_github_api_by_default"),
