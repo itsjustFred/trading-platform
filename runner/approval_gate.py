@@ -28,6 +28,7 @@ from types import ModuleType
 from typing import Any
 
 from runner.codegen_safety import screen_strategy_source
+from shared import loaded_code
 
 LEDGER_SUFFIX = ".approved.json"
 GENERATED_MARKER_SUFFIX = ".generated.json"
@@ -273,6 +274,8 @@ def execute_strategy_module(
             else:
                 sys.modules[module_name] = previous
             raise
+        # What the promotion gate compares with the file on disk (#736).
+        loaded_code.record_executed(resolved, source_bytes)
     # Set last, so strategy code cannot leave another value here.
     setattr(module, _SOURCE_BYTES_ATTRIBUTE, source_bytes)
     return module

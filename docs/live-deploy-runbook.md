@@ -1372,6 +1372,35 @@ reuses its hashing and atomic-write helpers. A missing, unreadable or malformed
 ledger, a missing strategy file or unreadable `STRATEGY_META`, an unknown
 processor: all mean `experimental`, and the deployment is refused on real money.
 
+### Restart the daemon after changing promoted code (#736)
+
+The ledger describes files on disk; the daemon runs what it loaded. It records
+the hash of every repository module as it imports it
+(`shared/loaded_code.py::install`), and refuses an **entry** whose promoted
+files it is running as other bytes, with:
+
+```text
+Promotion gate refused ...: this process loaded a different version of
+processor.py than the promoted file on disk; restart the daemon to trade the
+promoted code.
+```
+
+- Restart the daemon (`sudo systemctl restart trading-daemon.service`). The
+  daemon never re-imports a repository module by itself; only strategy files are
+  re-read, see below.
+- Exits are never refused.
+- A module the daemon has not imported yet is no conflict: it is read from disk
+  when first needed.
+- A strategy file is different: the internal runner re-reads it when its mtime
+  changes, so a changed and re-promoted strategy is traded without a restart
+  once the reload succeeded. A failed reload refuses entries until one succeeds.
+  A change that keeps the mtime refuses until the file is loaded again, by a
+  restart or for another deployment of the same strategy. Modules a strategy
+  imports are not part of its promotion and are not checked; restart after
+  changing them.
+- The viewer and preflight judge the files on disk only. A passing viewer
+  check does not say the running daemon has loaded that code.
+
 ### The evidence files are re-hashed on every check (#260)
 
 A promotion also records the **path and SHA256 of each of the three evidence
