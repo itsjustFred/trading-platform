@@ -40,6 +40,7 @@ from live_runner.deployments_store import (
     LiveDeploymentInUseError,
     LiveDeploymentSnapshot,
     LiveDeploymentSubmissionClaim,
+    UnresolvedOldAccountOrdersError,
     create_live_deployment,
     delete_live_deployment,
     get_live_deployment,
@@ -54,6 +55,7 @@ from live_runner.kill_switch import (
 )
 from live_runner.ledger.store import deployments_with_broker_order_conflicts
 from shared.broker_facts import KNOWN_BROKER_NAMES
+from shared.logging import redact_text
 from shared.models import (
     LiveAccountConfig,
     LiveControlConfirmation,
@@ -1291,9 +1293,9 @@ async def update_live_deployment_account_endpoint(
     """Re-point a deployment at a different broker account.
 
     Guarded on the DB side: the target must be a known account, the deployment
-    must not be ACTIVE, and no submission lease may leave an order in flight or
-    an outcome unknown. The target is re-verified against the broker here, the
-    same check arming performs.
+    must not be ACTIVE, no submission lease may leave an order in flight or an
+    outcome unknown, and no pending entry may still rest at the old account. The
+    target is re-verified against the broker here, the same check arming performs.
     """
     _log_live_endpoint_request(
         "/api/live/deployments/{deployment_id}/account",
@@ -1403,6 +1405,7 @@ async def update_live_deployment_account_endpoint(
     # a live lease would have refused the re-point, so counting every claim
     # overstates the accepted risk in the audit.
     acknowledged_leases = sum(1 for lease in pending_leases if lease.expired)
+    ended_pending_orders: list[str] = []
 
     try:
         updated = await asyncio.to_thread(
@@ -1412,8 +1415,14 @@ async def update_live_deployment_account_endpoint(
             acknowledge_unreconciled=bool(
                 payload.acknowledge_unreconciled_submissions
             ),
+            ended_pending_orders=ended_pending_orders,
         )
     except ValueError as exc:
+        reason = (
+            redact_text(str(exc))
+            if isinstance(exc, UnresolvedOldAccountOrdersError)
+            else _vh._public_value_error_detail(exc)
+        )
         # A refused re-point is a live control that did not happen, and the audit
         # contract covers refusals too: without this entry the only trace of an
         # attempt to move a deployment to another account is the 400 the caller
@@ -1424,9 +1433,9 @@ async def update_live_deployment_account_endpoint(
             target_id=deployment_id,
             request=request,
             succeeded=False,
-            detail={"reason": _vh._public_value_error_detail(exc)},
+            detail={"reason": reason},
         )
-        raise HTTPException(status_code=400, detail=_vh._public_value_error_detail(exc)) from exc
+        raise HTTPException(status_code=400, detail=reason) from exc
     if updated is None:
         raise HTTPException(status_code=404, detail="Live deployment not found")
     await _audit_live_control(
@@ -1437,6 +1446,7 @@ async def update_live_deployment_account_endpoint(
         detail={
             "account_id": str(updated.account_id or ""),
             "unreconciled_submissions_acknowledged": acknowledged_leases,
+            "pending_orders_recorded_as_ended": ended_pending_orders,
         },
     )
     return _serialize_live_deployment_payload(updated)
