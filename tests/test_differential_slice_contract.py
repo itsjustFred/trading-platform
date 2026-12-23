@@ -592,6 +592,23 @@ def test_a_short_answer_on_the_last_attempt_is_not_left_in_the_cache(tmp_path, m
     }
 
 
+def test_a_short_day_that_cannot_be_removed_stays_a_download_error(tmp_path, monkeypatch):
+    """Like every other cache fault: logged, and the bounded retry goes on (#838)."""
+    cache = tmp_path / "raw"
+    short = next(iter(_prestore_trading_days(cache)))
+    _raw_day_path(cache, short).write_bytes(_day_without_its_last_hour(short))
+    _install_slice_network(monkeypatch, lambda _day: None)
+
+    def _read_only(self, missing_ok=False):
+        del missing_ok
+        raise PermissionError(13, "read-only cache", str(self))
+
+    monkeypatch.setattr(Path, "unlink", _read_only)
+
+    with pytest.raises(SliceDownloadError, match="596 rows"):
+        _run_slice_fetch(cache, attempts=2)
+
+
 def test_raw_cache_paths_keep_the_instrument_of_other_urls(tmp_path):
     """Tick files of two symbols for the same hour must not share a stored file."""
     hour = datetime(2026, 2, 20, 13, tzinfo=timezone.utc)

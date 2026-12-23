@@ -730,12 +730,15 @@ def _store_cached_bi5(path: Path, data: bytes, record_size: int) -> None:
 def discard_cached_minute_day(
     raw_cache_dir: Path, instrument: str, day: datetime, *, side: str
 ) -> bool:
-    """Delete the stored minute candles of one day; whether there was such a file."""
+    """Delete the stored minute candles of one day; whether a file was removed."""
     [(stamp, url)] = generate_minute_urls(instrument, day, day, side)
     path = _raw_cache_path(Path(raw_cache_dir).expanduser(), url, stamp)
     try:
         path.unlink()
     except FileNotFoundError:
+        return False
+    except OSError as exc:
+        logger.warning("could not remove cached raw day %s: %s", path, exc)
         return False
     return True
 
