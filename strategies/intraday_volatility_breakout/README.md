@@ -2,7 +2,7 @@
 
 ## Quelle
 - Original: MQL5 (MetaTrader 5), `strategies/intraday_volatility_breakout/mt5/IntradayVolatilityBreakout.mq5`
-- Version: 1.2.0 (1.2.0: Time-Exit-Signal eine Bar vor dem Exit-Open für `signal_exit_fill="next_open"`; Stale-Exit am ersten Bar des Tages statt Last-Bar-Look-ahead)
+- Version: 1.2.1 (1.2.1: ein Entry aus dem Warm-up vor dem Trading-Start oeffnet keine simulierte Position mehr, #849; 1.2.0: Time-Exit-Signal eine Bar vor dem Exit-Open für `signal_exit_fill="next_open"`; Stale-Exit am ersten Bar des Tages statt Last-Bar-Look-ahead)
 - Konvertiert: 2026-06-24
 
 ## Ziel

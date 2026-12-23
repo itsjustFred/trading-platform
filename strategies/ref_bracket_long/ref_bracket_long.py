@@ -42,6 +42,11 @@ Execution semantics
   the stop order ahead of the target in its queue; the platform's contract
   declares stop-first).
 * Zero commission, so quantities, PnL and final equity are compared exactly.
+
+Version
+-------
+1.0.1: a warm-up entry before the trading start no longer starts the entry
+spacing (#849). Runs without a warm-up are unchanged.
 """
 
 from __future__ import annotations
@@ -49,9 +54,11 @@ from __future__ import annotations
 import numpy as np
 import pandas as pd
 
+from shared.trading_start import first_entry_bar
+
 STRATEGY_META = {
     "name": "ref_bracket_long",
-    "version": "1.0",
+    "version": "1.0.1",
     "parameters": {
         "n1": 10,
         "n2": 20,
@@ -110,7 +117,9 @@ def generate_signals(df, params):
     atr = _true_range(df).rolling(atr_length).mean()
 
     crossed_up = (fast.shift(1) < slow.shift(1)) & (fast > slow)
-    entries = _spaced_entries(crossed_up.fillna(False), min_spacing)
+    # A dropped warm-up entry must not start the spacing.
+    in_window = np.arange(len(df)) >= first_entry_bar(df)
+    entries = _spaced_entries(crossed_up.fillna(False) & in_window, min_spacing)
     exits = pd.Series(False, index=df.index)
 
     stop_loss = close - stop_atr * atr
