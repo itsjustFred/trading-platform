@@ -343,11 +343,31 @@ def test_duplicate_summary_entry_for_one_directory_is_refused(artifact) -> None:
         dj._verify_downloaded_jobs(root, spec)
 
 
+@pytest.mark.parametrize(
+    ("mutate", "field"),
+    [
+        (lambda p: p["stats"].update(total_pnl=1.0), "stats"),
+        (lambda p: p.pop("stats"), "stats"),
+        (lambda p: p["trades"].pop(), "trades"),
+        (lambda p: p.pop("trades"), "trades"),
+    ],
+)
+def test_result_json_contradicting_the_verified_files_is_refused(
+    artifact, mutate, field
+) -> None:
+    # The grid collection publishes the stats and trades of this file (#651).
+    root, spec = artifact
+    _rewrite_json(_job_dir(root) / "result.json", mutate)
+    with pytest.raises(JobSpecError, match=rf"result\.json.*{field}"):
+        dj._verify_downloaded_jobs(root, spec)
+
+
 def test_non_finite_stats_compare_equal_when_identical(artifact) -> None:
     # NaN != NaN under ==; the comparison must still accept two copies that
     # both carry the same non-finite value (json.dumps writes NaN as-is).
     root, spec = artifact
     directory = _job_dir(root)
     _rewrite_json(directory / "stats.json", lambda p: p.update(sharpe=float("nan")))
+    _rewrite_json(directory / "result.json", lambda p: p["stats"].update(sharpe=float("nan")))
     _rewrite_summary_job(root, lambda job: job["stats"].update(sharpe=float("nan")))
     dj._verify_downloaded_jobs(root, spec)
