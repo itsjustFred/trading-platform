@@ -1471,7 +1471,10 @@ def declared_stat_problems(path: str | Path, file_meta: Any) -> list[str]:
     try:
         parquet = pq.ParquetFile(str(path))
         actual_rows = int(parquet.metadata.num_rows)
-        bounds = timestamp_bounds_from_parquet(parquet, verify_edges=False)
+        # Every row group's statistics; the boundary rows only when some are missing.
+        bounds = timestamp_bounds_from_parquet(
+            parquet, stats_only=True
+        ) or timestamp_bounds_from_parquet(parquet, verify_edges=False)
     except (OSError, ValueError) as exc:
         return [f"unreadable ({type(exc).__name__})"]
     problems: list[str] = []

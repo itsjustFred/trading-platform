@@ -395,8 +395,8 @@ def fetch(
                 plan, Path(scratch) / name, bucket=bucket, endpoint=endpoint, env=env
             )
 
-        before = download_manifest("before.json")
         manifest_local.unlink(missing_ok=True)
+        before = download_manifest("before.json")
         for attempt in range(1, MAX_ATTEMPTS + 1):
             _sync_files(plan, src_dir, bucket=bucket, endpoint=endpoint, env=env)
             after = download_manifest(f"after_{attempt}.json")

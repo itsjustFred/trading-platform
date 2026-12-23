@@ -329,3 +329,37 @@ def test_file_slightly_newer_than_the_manifest_passes(bucket, tmp_path) -> None:
     bucket.objects[key] = (bucket.objects[key][0], manifest_time + limit + 1)
     with pytest.raises(RuntimeError, match="newer than"):
         _fetch(tmp_path / "ci2", ("EURUSD", "1h"))
+
+
+def test_a_store_from_an_earlier_sync_does_not_survive_a_failed_one(
+    store, bucket, tmp_path
+) -> None:
+    """Also when the very first download, the manifest's, fails."""
+    fetched = _fetch(tmp_path / "ci", ("EURUSD", "1h"))
+    assert (fetched / "manifest.json").is_file()
+
+    def connection_lost() -> None:
+        raise RuntimeError("connection lost")
+
+    bucket.before_command = [connection_lost]
+    with pytest.raises(RuntimeError, match="connection lost"):
+        _fetch(tmp_path / "ci", ("EURUSD", "1h"))
+    assert not (fetched / "manifest.json").exists()
+
+
+def test_declared_bounds_are_compared_with_every_row_group(tmp_path) -> None:
+    """A bar outside the declared bounds counts in the middle of a file too."""
+    frame = _bars(6, "h")
+    frame.loc[2, "timestamp"] = pd.Timestamp("2027-01-01", tz="UTC")
+    path = tmp_path / "EURUSD_H1.parquet"
+    frame.to_parquet(path, index=False, row_group_size=2)
+    declared = {
+        "rows": 6,
+        "first": str(frame["timestamp"].iloc[0]),
+        "last": str(frame["timestamp"].iloc[-1]),
+    }
+
+    problems = ohlcv_store.declared_stat_problems(path, declared)
+
+    assert len(problems) == 1
+    assert problems[0].startswith("last mismatch")
