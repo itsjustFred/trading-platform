@@ -1,0 +1,53 @@
+"""A reconciliation pass that crashes as a whole must page (#304).
+
+While every pass crashes, drift between ledger and broker is not looked for at
+all, so silence would read as "no drift".
+"""
+
+from __future__ import annotations
+
+import asyncio
+import logging
+
+import pytest
+
+from live_runner.broker_reconciliation import (
+    ITERATION_FAILED_PAGE_GAP_SECONDS,
+    BrokerReconciliationManager,
+    run_broker_reconciliation_loop,
+)
+
+MARKER = "broker_reconciliation_iteration_failed"
+
+
+def test_a_crashing_pass_pages_once_per_gap_and_keeps_looping(
+    caplog, monkeypatch, tmp_path
+):
+    caplog.set_level(logging.WARNING)
+    clock = [0.0]
+    manager = BrokerReconciliationManager(
+        report_path=tmp_path / "report.json", monotonic=lambda: clock[0]
+    )
+    waits: list[float] = []
+
+    async def wait(interval, *_):
+        waits.append(interval)
+        if len(waits) == 1:
+            clock[0] = ITERATION_FAILED_PAGE_GAP_SECONDS - 1
+        elif len(waits) == 2:
+            clock[0] = ITERATION_FAILED_PAGE_GAP_SECONDS
+        else:
+            raise asyncio.CancelledError
+
+    monkeypatch.setattr(manager, "wait_for_next_pass", wait)
+
+    def broken():
+        raise RuntimeError("store unreadable")
+
+    with pytest.raises(asyncio.CancelledError):
+        asyncio.run(run_broker_reconciliation_loop({}, broken, manager=manager))
+
+    failed = [r for r in caplog.records if "iteration failed" in r.getMessage()]
+    assert [r.data.get("alert") for r in failed] == [MARKER, None, MARKER]
+    assert {r.levelno for r in failed} == {logging.WARNING}
+    assert failed[0].data["error"] == "store unreadable"
