@@ -3,23 +3,25 @@ import { Link } from "react-router-dom";
 import { Activity } from "lucide-react";
 
 import { listDataTasks } from "../api/client";
-import type { DataTaskStatusResponse } from "../api/types";
+import type { DataTaskListResponse } from "../api/types";
 import { startPolling } from "../lib/poll";
 import { isActiveTaskStatus } from "../lib/taskStatus";
+import { totalTaskCount } from "../lib/taskView";
 
 export function TaskManager({ collapsed = false }: { collapsed?: boolean } = {}) {
-  const [tasks, setTasks] = useState<DataTaskStatusResponse[] | null>(null);
+  const [payload, setPayload] = useState<DataTaskListResponse | null>(null);
 
   useEffect(() => {
     let active = true;
 
     const poll = async () => {
       try {
-        const payload = await listDataTasks();
+        // Only open tasks are listed here; the total comes from the counts.
+        const next = await listDataTasks(0);
         if (!active) {
           return;
         }
-        setTasks(payload.tasks || []);
+        setPayload(next);
       } catch {
         if (!active) {
           return;
@@ -36,8 +38,8 @@ export function TaskManager({ collapsed = false }: { collapsed?: boolean } = {})
   }, []);
 
   const activeTasks = useMemo(
-    () => (tasks ?? []).filter((task) => isActiveTaskStatus(task.status)),
-    [tasks],
+    () => (payload?.tasks ?? []).filter((task) => isActiveTaskStatus(task.status)),
+    [payload],
   );
   const runningCount = useMemo(
     () =>
@@ -48,7 +50,8 @@ export function TaskManager({ collapsed = false }: { collapsed?: boolean } = {})
       ).length,
     [activeTasks],
   );
-  const summaryLabel = tasks === null ? "—" : `${runningCount} running · ${tasks.length} total`;
+  const summaryLabel =
+    payload === null ? "—" : `${runningCount} running · ${totalTaskCount(payload)} total`;
 
   return (
     <Link
