@@ -802,6 +802,12 @@ def _segment_venue_metadata(
     return asset_classes, sources
 
 
+def _is_us_equity_metadata(asset_classes: set[str], sources: set[str]) -> bool:
+    return asset_classes.issubset(US_EQUITY_ASSET_CLASSES) and sources.issubset(
+        US_EQUITY_CALENDAR_SOURCES
+    )
+
+
 def _uses_us_equity_calendar(
     symbol: str,
     timeframe: str = "",
@@ -809,9 +815,7 @@ def _uses_us_equity_calendar(
 ) -> bool:
     asset_classes, sources = _segment_venue_metadata(symbol, timeframe, data_dir)
     if asset_classes and sources:
-        return asset_classes.issubset(US_EQUITY_ASSET_CLASSES) and sources.issubset(
-            US_EQUITY_CALENDAR_SOURCES
-        )
+        return _is_us_equity_metadata(asset_classes, sources)
     if asset_classes:
         return False
     normalized = str(symbol or "").strip().upper()
@@ -859,6 +863,58 @@ def _closure_calendar(
         asset_classes = {fallback} if fallback else set()
     group = venue_calendar.closure_group(symbol, asset_classes)
     return venue_calendar.FxHolidayCalendar(group) if group is not None else None
+
+
+def cfd_closure_calendar(
+    symbol: str,
+    timeframe: str = "",
+    data_dir: str | Path = "",
+) -> venue_calendar.FxHolidayCalendar | None:
+    """:func:`_closure_calendar`, but ``None`` for a US-equity venue.
+
+    The one answer every data check asks for, so that none counts an exchange
+    closure as missing bars while another accepts it (#878).
+    """
+    if _uses_us_equity_calendar(symbol, timeframe, data_dir):
+        return None
+    return _closure_calendar(symbol, timeframe, data_dir)
+
+
+def entry_closure_calendar(
+    entry: DatasetEntry,
+) -> venue_calendar.FxHolidayCalendar | None:
+    """:func:`cfd_closure_calendar` for one dataset, from its own metadata.
+
+    Listing the store per symbol costs seconds, so a caller that walks every
+    file must not ask by symbol.
+    """
+    asset_class = entry.asset_class.lower()
+    if _is_us_equity_metadata({asset_class}, {entry.source.lower()}):
+        return None
+    group = venue_calendar.closure_group(entry.symbol, {asset_class})
+    return venue_calendar.FxHolidayCalendar(group) if group is not None else None
+
+
+def _closed_session_dates(
+    closures: venue_calendar.FxHolidayCalendar,
+    session_window: tuple[int, int],
+    start_ts: pd.Timestamp,
+    end_ts: pd.Timestamp,
+) -> frozenset[date]:
+    """Closure dates on which the whole session window lies in the closure.
+
+    A closure ends at 17:00 New York, so a window reaching past that still has
+    open time on the date and keeps owing its bars.
+    """
+    closed: set[date] = set()
+    for day in closures.closure_dates(start_ts, end_ts):
+        midnight = pd.Timestamp(day, tz="UTC")
+        window_open, window_close = (
+            midnight + pd.Timedelta(minutes=minutes) for minutes in session_window
+        )
+        if closures.trading_minutes_between(window_open, window_close) <= 0:
+            closed.add(day)
+    return frozenset(closed)
 
 
 def _resolve_segment_venue_calendar(
@@ -973,6 +1029,11 @@ def has_sufficient_segment_coverage(
     ``max_gap_multiplier`` x the step in TRADING minutes. A segment whose
     venue cannot be resolved fails closed — it is never assumed 24/7.
 
+    A holiday closure of a 24x5 CFD owes no bars; the closure days are those
+    of the coverage gate (:func:`cfd_closure_calendar`). Only the closure
+    itself is taken out: both limits stay as they are for the time around it,
+    so the 12 open hours :func:`analyze_ohlcv_coverage` grants do not apply.
+
     An explicit ``session``/``session_start``/``session_end`` window keeps the
     legacy intraday contract for callers that pass one.
     """
@@ -1030,6 +1091,11 @@ def has_sufficient_segment_coverage(
         holidays = _expected_us_equity_holidays(
             symbol, normalized_timeframe, data_dir, start_ts, end_ts
         )
+        closures = cfd_closure_calendar(symbol, normalized_timeframe, data_dir)
+        if closures is not None:
+            holidays |= _closed_session_dates(
+                closures, session_window, start_ts, end_ts
+            )
         try:
             expected = max(
                 _expected_trading_bars(
@@ -1127,7 +1193,46 @@ def has_sufficient_segment_coverage(
             symbol, normalized_timeframe, start, end,
         )
         return True
-    return False
+
+    # Neither pass above knows when a 24x5 CFD closes for a holiday: the FX
+    # week has no holidays, and the tolerance blocks a whole local day while
+    # the closure runs from 17:00 to 17:00 New York. Retry with the closures of
+    # the coverage gate, so both gates accept the same days (#878).
+    closures = cfd_closure_calendar(symbol, normalized_timeframe, data_dir)
+    if closures is None:
+        return False
+    closed: venue_calendar.VenueCalendar
+    if isinstance(calendar, venue_calendar.FxWeekCalendar):
+        closed = closures
+    elif isinstance(calendar, venue_calendar.BrokerScheduleCalendar):
+        closed = venue_calendar.ClosedVenueCalendar(
+            venue_calendar.us_holiday_tolerant_calendar(
+                calendar,
+                start_ts,
+                end_ts,
+                # Otherwise the whole local day would also hide the hours
+                # after the reopening.
+                exclude=closures.closure_dates(start_ts, end_ts),
+            ),
+            closures,
+        )
+    else:
+        return False
+    if not _calendar_segment_coverage_passes(
+        closed,
+        start_ts=start_ts,
+        end_ts=end_ts,
+        stamps=stamps,
+        step_minutes=step_minutes,
+        min_density=min_density,
+        max_gap_multiplier=max_gap_multiplier,
+    ):
+        return False
+    logger.info(
+        "Coverage for %s %s %s -> %s passes with the holiday closures of %s",
+        symbol, normalized_timeframe, start, end, closures.name,
+    )
+    return True
 
 
 def _vacuous_window_is_plausible(
@@ -1504,7 +1609,7 @@ def _gap_is_24x5_closure(
     missing bar, and one is enough to fail.
     """
     if timeframe_nominal_days(timeframe) >= 1.0:
-        return _daily_gap_is_24x5_closure(gap, calendar)
+        return daily_gap_is_24x5_closure(gap, calendar)
     raw_start_ts = gap.get("start_ts")
     raw_end_ts = gap.get("end_ts")
     if not raw_start_ts or not raw_end_ts:
@@ -1522,7 +1627,7 @@ def _gap_is_24x5_closure(
     return unexplained_minutes <= _CFD_24X5_MAX_UNEXPLAINED_OPEN_MINUTES
 
 
-def _daily_gap_is_24x5_closure(
+def daily_gap_is_24x5_closure(
     gap: dict[str, object], calendar: venue_calendar.FxHolidayCalendar
 ) -> bool:
     """Date-labelled counterpart of :func:`_gap_is_24x5_closure`.

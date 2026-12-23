@@ -122,6 +122,26 @@ point-in-time — `read_universe_provenance` returns the explicit "not recorded"
 shape and the optimizer's `survivorship` view reports `bias_direction:
 "unknown"`.
 
+## Holiday closures in the data checks
+
+A CFD that trades around the clock on weekdays has no bars while its exchange
+is closed for a holiday. Three checks leave these closures out, and all three
+take them from the same list (`shared/venue_calendar.py::closure_group`,
+`shared/venue_calendar.py::fx_week_closure_dates`):
+
+| Check | Beside the closure it still allows |
+|---|---|
+| Coverage gate before a backtest (`data_tools/auto_download.py::analyze_ohlcv_coverage`) | 12 open hours; no missing day on daily bars |
+| Optimizer, per train/validation/test segment (`data_tools/auto_download.py::has_sufficient_segment_coverage`) | nothing extra: 95% of the bars and no gap over 3 bars, as on any other day |
+| File report (`data_tools/validate.py::validate_parquet`) | the gap length it leaves unreported on any other day |
+
+The optimizer is stricter on purpose, so it can refuse a range the coverage gate
+accepts. The usual case is an early close on 24 December: that is a trading day,
+and its missing hours count. A symbol without a closure list gets no exception,
+and an index or metal without a cached broker schedule is refused by the
+optimizer because its trading hours are unknown, unless the base backtest has an
+explicit session window.
+
 ## Source overview
 
 | Source | Primary entrypoint | Current role | Typical asset classes |
