@@ -36,19 +36,23 @@ def _step(job: str, name: str) -> dict:
 # --- the split -------------------------------------------------------------
 
 
-def _collect(root: Path, *args: str) -> list[str]:
-    result = subprocess.run(
+def _run(root: Path, *args: str) -> subprocess.CompletedProcess[str]:
+    return subprocess.run(
         [
             sys.executable, "-m", "pytest", "--collect-only", "-q",
             "-p", "no:cacheprovider", "-p", "scripts.ci.pytest_split", *args,
         ],
         cwd=root,
-        env=sandboxed_env(allow_unguarded_child=True, PYTHONPATH=str(ROOT)),
+        env=sandboxed_env(PYTHONPATH=str(ROOT)),
         capture_output=True,
         text=True,
         timeout=120,
         check=False,
     )
+
+
+def _collect(root: Path, *args: str) -> list[str]:
+    result = _run(root, *args)
     # 5: this part got no file, which a split of a few files can produce.
     assert result.returncode in (0, 5), result.stdout + result.stderr
     return [line for line in result.stdout.splitlines() if "::" in line]
@@ -59,6 +63,10 @@ def test_the_parts_together_collect_every_test_once(tmp_path: Path) -> None:
     package = tmp_path / "tests" / "package"
     package.mkdir(parents=True)
     (package / "__init__.py").write_text("", encoding="utf-8")
+    # Marks what it collects, so a part that does not load it reports other ids.
+    (package / "conftest.py").write_text(
+        "def pytest_itemcollected(item): item._nodeid += '[conftest]'\n", encoding="utf-8"
+    )
     body = "def test_one(): pass\ndef test_two(): pass\n"
     for number in range(12):
         folder = package if number % 3 == 0 else tmp_path / "tests"
@@ -69,13 +77,7 @@ def test_the_parts_together_collect_every_test_once(tmp_path: Path) -> None:
     assert sum(1 for part in parts if part) > 1, "nothing was split"
     assert sorted(test for part in parts for test in part) == sorted(_collect(tmp_path))
     assert len([test for part in parts for test in part]) == 24
-
-
-def test_every_test_file_belongs_to_one_existing_part() -> None:
-    files = [p.relative_to(ROOT).as_posix() for p in (ROOT / "tests").rglob("test_*.py")]
-    assert files
-    for total in (1, 2, 5):
-        assert {pytest_split.part_for(path, total) for path in files} <= set(range(1, total + 1))
+    assert sum(test.endswith("[conftest]") for part in parts for test in part) == 8
 
 
 def test_slow_files_are_spread_by_their_duration(monkeypatch: pytest.MonkeyPatch) -> None:
@@ -103,6 +105,22 @@ def test_a_malformed_split_is_refused(value: str) -> None:
         pytest_split.parse_split(value)
 
 
+def test_a_malformed_split_stops_the_run(tmp_path: Path) -> None:
+    """Ignoring it would make every part run the whole suite, or nothing."""
+    (tmp_path / "test_file.py").write_text("def test_one(): pass\n", encoding="utf-8")
+
+    result = _run(tmp_path, "--ci-split", "4/3")
+
+    assert result.returncode == pytest.ExitCode.USAGE_ERROR, result.stdout + result.stderr
+    assert "part 4 does not exist" in result.stderr
+
+
+def test_the_real_slice_tests_run_where_the_slice_is() -> None:
+    for total in (1, 2, 5, 8):
+        path = "tests/test_differential_reference_strategies.py"
+        assert pytest_split.part_for(path, total) == pytest_split.SLICE_PART
+
+
 # --- ci.yml ----------------------------------------------------------------
 
 
@@ -116,7 +134,9 @@ def test_the_matrix_runs_every_part() -> None:
 
 
 def test_the_skip_report_reads_every_part() -> None:
-    named = re.findall(r"junit/(\S+\.xml)", _step("python", "Skip report")["run"])
+    command = _step("python", "Skip report")["run"]
+    assert "--require-broker-contracts" in command, "nothing else notices broker-fake tests that never ran"
+    named = re.findall(r"junit/(\S+\.xml)", command)
     parts = _jobs()["tests"]["strategy"]["matrix"]["part"]
     assert sorted(named) == sorted([*(f"pytest-junit-{n}.xml" for n in parts), "strategy-junit.xml"])
 
@@ -164,7 +184,7 @@ def test_the_required_check_fails_unless_every_job_succeeded(
     completed = subprocess.run(
         # The shell GitHub uses for a `run:` step without an explicit shell.
         ["bash", "-e", "-c", script],
-        env=sandboxed_env(allow_unguarded_child=True, RESULTS=json.dumps(needs)),
+        env=sandboxed_env(RESULTS=json.dumps(needs)),
         capture_output=True,
         text=True,
         timeout=30,

@@ -273,8 +273,9 @@ jobs:
         # summary, and a failure when a money-path test skips for a reason that
         # is not an allowed dataset gate (#289 tracks closing those gates).
         # Every report is named, so a part without one fails this step.
+        # --require-broker-contracts: the broker contract tests ran in one of them.
         run: >-
-          python scripts/ci/skip_report.py
+          python scripts/ci/skip_report.py --require-broker-contracts
           junit/pytest-junit-1.xml junit/pytest-junit-2.xml junit/pytest-junit-3.xml
           junit/pytest-junit-4.xml junit/pytest-junit-5.xml junit/strategy-junit.xml
 

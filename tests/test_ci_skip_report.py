@@ -17,6 +17,7 @@ from scripts.ci.skip_report import (
     MUST_NOT_SKIP_PATTERNS,
     build_report,
     collect_skips,
+    fakes_modules_not_run,
     is_allowed_skip,
     is_money_path,
     main,
@@ -758,6 +759,11 @@ def test_is_money_path_covers_live_runner_and_engine_tests() -> None:
         check=True,
     ).stdout
     self_path = Path(__file__).resolve()
+    # The split plugin has to use a collection hook. It cannot drop the fakes
+    # unnoticed: CI's skip report fails unless every contract module ran in one
+    # of the parts (``--require-broker-contracts``, pinned in test_ci_pytest_split.py).
+    split_plugin = "scripts/ci/pytest_split.py"
+    assert (repo_root / split_plugin).is_file()
     for rel in listing.split("\0"):
         if not rel:
             continue
@@ -766,7 +772,7 @@ def test_is_money_path_covers_live_runner_and_engine_tests() -> None:
             continue  # this file names every token; gitlinks are dirs
         raw = source_path.read_text(encoding="utf-8", errors="ignore")
         collapsed = re.sub(r"\s+", " ", raw)
-        if "fakes" in collapsed:
+        if "fakes" in collapsed and rel != split_plugin:
             assert not any(
                 p.search(collapsed) for p in fakes_gate_patterns
             ), f"{rel} may deselect tests/fakes"
@@ -1110,6 +1116,26 @@ def test_main_xfail_on_also_money_path_module_is_a_violation(
     assert main([str(path)]) == 0
     # With it, the xfail is a violation.
     assert main(["--also-money-path", pattern, str(path)]) == 1
+
+
+def test_main_require_broker_contracts_needs_every_contract_module_to_have_run(tmp_path: Path) -> None:
+    modules = sorted(FAKES_TEST_MODULES)
+    ran = [(f"tests.fakes.{module}", "test_x", None) for module in modules]
+    first = _write(tmp_path, "first.xml", ran[:1])
+    rest = _write(tmp_path, "rest.xml", ran[1:])
+    empty = _write(tmp_path, "empty.xml", [])
+
+    # Together the parts are complete; either one alone is not.
+    assert main(["--require-broker-contracts", str(first), str(rest)]) == 0
+    assert main(["--require-broker-contracts", str(rest), str(empty)]) == 1
+    assert main([str(rest), str(empty)]) == 0
+
+
+def test_fakes_modules_not_run_does_not_count_a_skip_as_run(tmp_path: Path) -> None:
+    module = sorted(FAKES_TEST_MODULES)[0]
+    path = _write(tmp_path, "junit.xml", [(f"tests.fakes.{module}", "test_x", "no broker")])
+
+    assert module in fakes_modules_not_run([path])
 
 
 def test_main_fails_loudly_when_a_junit_input_is_missing(tmp_path: Path) -> None:

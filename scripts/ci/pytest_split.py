@@ -29,7 +29,16 @@ SLICE_FILES = frozenset({"tests/test_differential_reference_strategies.py"})
 
 #: Approximate CI seconds of the slowest files. They only balance the parts: a
 #: wrong or missing entry makes one part slower, it never drops a test.
-SLOW_FILES: Mapping[str, float] = {}
+SLOW_FILES: Mapping[str, float] = {
+    "tests/test_gate_tests_harness.py": 510.0,  # runs scripts/gate-tests.sh as a whole
+    "tests/test_suite_isolation.py": 430.0,
+    "tests/test_alpaca_adapter.py": 70.0,
+    "tests/test_backtest_account_loss_breaker.py": 26.0,
+    "tests/test_script_import_origin.py": 23.0,
+    "tests/agents/test_guard_shell.py": 15.0,
+    "tests/test_live_daemon_shutdown.py": 14.0,
+    "tests/test_dukascopy_pipeline.py": 13.0,
+}
 
 _SPLIT = re.compile(r"([1-9][0-9]*)/([1-9][0-9]*)")
 
@@ -91,8 +100,8 @@ def pytest_ignore_collect(collection_path: Path, config: pytest.Config) -> bool 
     value = config.getoption("--ci-split")
     if value is None or collection_path.suffix != ".py" or not collection_path.is_file():
         return None
-    if collection_path.name == "__init__.py":
-        return None  # belongs to its package, not to one part
+    if collection_path.name in ("__init__.py", "conftest.py"):
+        return None  # shared by every part
     part, total = parse_split(value)
     path = collection_path.relative_to(config.rootpath).as_posix()
     # None, not False: other hooks (--ignore, the virtualenv check) still decide.
