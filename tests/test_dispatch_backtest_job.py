@@ -73,13 +73,16 @@ def _summary(*directories: str, status: str = "completed") -> str:
     ) + "\n"
 
 
+#: ``run_job`` always writes the trades list, also when it is empty.
+_EMPTY_RESULT_JSON = '{"trades": []}\n'
+
 _ARTIFACT_DIR = "gold_momentum__EURUSD__H1__abcdef"
 
 _ARTIFACT_FILES = {
     "summary.json": _summary(_ARTIFACT_DIR),
     f"{_ARTIFACT_DIR}/stats.json": "{}\n",
     f"{_ARTIFACT_DIR}/trades.parquet": _EMPTY_TRADES_PARQUET,
-    f"{_ARTIFACT_DIR}/result.json": "{}\n",
+    f"{_ARTIFACT_DIR}/result.json": _EMPTY_RESULT_JSON,
     f"{_ARTIFACT_DIR}/job.json": _job_json_payload(),
 }
 
@@ -515,7 +518,7 @@ def test_downloaded_job_json_must_match_dispatched_spec(tmp_path, fake_gh, capsy
         artifact_files={
             "summary.json": _summary("other_strategy__EURUSD__H1__abcdef"),
             "other_strategy__EURUSD__H1__abcdef/job.json": foreign_job_json,
-            "other_strategy__EURUSD__H1__abcdef/result.json": "{}\n",
+            "other_strategy__EURUSD__H1__abcdef/result.json": _EMPTY_RESULT_JSON,
             "other_strategy__EURUSD__H1__abcdef/stats.json": "{}\n",
             "other_strategy__EURUSD__H1__abcdef/trades.parquet": _EMPTY_TRADES_PARQUET,
         }
@@ -546,7 +549,7 @@ def test_failed_run_rejects_mismatched_jobs(tmp_path, fake_gh, capsys) -> None:
             )
             + "\n",
             "other_strategy__EURUSD__H1__abcdef/job.json": foreign_job_json,
-            "other_strategy__EURUSD__H1__abcdef/result.json": "{}\n",
+            "other_strategy__EURUSD__H1__abcdef/result.json": _EMPTY_RESULT_JSON,
             "other_strategy__EURUSD__H1__abcdef/stats.json": "{}\n",
             "other_strategy__EURUSD__H1__abcdef/trades.parquet": _EMPTY_TRADES_PARQUET,
         },
@@ -563,7 +566,7 @@ def test_result_dir_without_job_json_is_refused(tmp_path, fake_gh, capsys) -> No
     fake_gh(
         artifact_files={
             "summary.json": '{"run_status": "failed"}\n',
-            "gold_momentum__EURUSD__H1__abcdef/result.json": "{}",
+            "gold_momentum__EURUSD__H1__abcdef/result.json": _EMPTY_RESULT_JSON,
         }
     )
     out = tmp_path / "out"
@@ -615,7 +618,7 @@ def test_result_dir_with_only_markers_is_refused(tmp_path, fake_gh, capsys) -> N
         artifact_files={
             "summary.json": _summary(_ARTIFACT_DIR, status="failed"),
             f"{_ARTIFACT_DIR}/job.json": _job_json_payload(),
-            f"{_ARTIFACT_DIR}/result.json": "{}",
+            f"{_ARTIFACT_DIR}/result.json": _EMPTY_RESULT_JSON,
         }
     )
     out = tmp_path / "out"
@@ -638,7 +641,7 @@ def test_missing_job_dir_is_refused(tmp_path, fake_gh, capsys) -> None:
         artifact_files={
             "summary.json": _summary(dir_a, dir_b),
             f"{dir_a}/job.json": jobs[0].model_dump_json(by_alias=True),
-            f"{dir_a}/result.json": "{}",
+            f"{dir_a}/result.json": _EMPTY_RESULT_JSON,
             f"{dir_a}/stats.json": "{}",
             f"{dir_a}/trades.parquet": _EMPTY_TRADES_PARQUET,
             # dir_b never arrived.
@@ -660,7 +663,7 @@ def _subset_artifact(status: str) -> tuple[dict, dict[str, str]]:
     files = {
         "summary.json": _summary("job__a", status=status),
         "job__a/job.json": jobs[0].model_dump_json(by_alias=True),
-        "job__a/result.json": "{}",
+        "job__a/result.json": _EMPTY_RESULT_JSON,
         "job__a/stats.json": "{}",
         "job__a/trades.parquet": _EMPTY_TRADES_PARQUET,
     }
@@ -706,7 +709,7 @@ def test_unexpected_dir_not_in_summary_is_refused(tmp_path, fake_gh, capsys) -> 
         artifact_files={
             "summary.json": _summary(),
             f"{_ARTIFACT_DIR}/job.json": _job_json_payload(),
-            f"{_ARTIFACT_DIR}/result.json": "{}",
+            f"{_ARTIFACT_DIR}/result.json": _EMPTY_RESULT_JSON,
             f"{_ARTIFACT_DIR}/stats.json": "{}",
             f"{_ARTIFACT_DIR}/trades.parquet": _EMPTY_TRADES_PARQUET,
         }
@@ -728,7 +731,7 @@ def test_result_dir_without_trades_parquet_is_refused(
         artifact_files={
             "summary.json": _summary(_ARTIFACT_DIR, status="failed"),
             f"{_ARTIFACT_DIR}/job.json": _job_json_payload(),
-            f"{_ARTIFACT_DIR}/result.json": "{}",
+            f"{_ARTIFACT_DIR}/result.json": _EMPTY_RESULT_JSON,
             f"{_ARTIFACT_DIR}/stats.json": "{}",
         }
     )
@@ -746,7 +749,7 @@ def test_summary_without_jobs_list_is_refused(tmp_path, fake_gh, capsys) -> None
         artifact_files={
             "summary.json": '{"run_status": "completed"}\n',
             f"{_ARTIFACT_DIR}/job.json": _job_json_payload(),
-            f"{_ARTIFACT_DIR}/result.json": "{}",
+            f"{_ARTIFACT_DIR}/result.json": _EMPTY_RESULT_JSON,
             f"{_ARTIFACT_DIR}/stats.json": "{}",
             f"{_ARTIFACT_DIR}/trades.parquet": _EMPTY_TRADES_PARQUET,
         }
@@ -771,7 +774,7 @@ def test_summary_malformed_jobs_entry_is_refused(tmp_path, fake_gh, capsys) -> N
             )
             + "\n",
             f"{_ARTIFACT_DIR}/job.json": _job_json_payload(),
-            f"{_ARTIFACT_DIR}/result.json": "{}",
+            f"{_ARTIFACT_DIR}/result.json": _EMPTY_RESULT_JSON,
             f"{_ARTIFACT_DIR}/stats.json": "{}",
             f"{_ARTIFACT_DIR}/trades.parquet": _EMPTY_TRADES_PARQUET,
         }
@@ -793,7 +796,7 @@ def test_job_json_formatting_is_accepted(tmp_path, fake_gh) -> None:
         artifact_files={
             "summary.json": _summary(_ARTIFACT_DIR),
             f"{_ARTIFACT_DIR}/job.json": reformatted,
-            f"{_ARTIFACT_DIR}/result.json": "{}",
+            f"{_ARTIFACT_DIR}/result.json": _EMPTY_RESULT_JSON,
             f"{_ARTIFACT_DIR}/stats.json": "{}",
             f"{_ARTIFACT_DIR}/trades.parquet": _EMPTY_TRADES_PARQUET,
         }
@@ -853,7 +856,7 @@ def test_artifact_with_top_level_dir_still_resolves(tmp_path, fake_gh) -> None:
             "backtest-results/summary.json": _summary("job"),
             "backtest-results/job/stats.json": "{}",
             "backtest-results/job/trades.parquet": _EMPTY_TRADES_PARQUET,
-            "backtest-results/job/result.json": "{}",
+            "backtest-results/job/result.json": _EMPTY_RESULT_JSON,
             "backtest-results/job/job.json": _job_json_payload(),
         }
     )

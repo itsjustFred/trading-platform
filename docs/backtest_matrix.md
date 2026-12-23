@@ -45,6 +45,9 @@ Useful options:
 - `--rules JSON` applies a #431 rule set (the job spec's `rules` mapping) to every strategy's cells; a strategy whose engine cannot apply it refuses the matrix before any cell runs. See `docs/backtest_job_spec.md` "Rule sets per entry point".
 - `--skip-sqlite` is recommended for large matrices to avoid SQLite write contention.
 
+To run the matrix on GitHub Actions, see `docs/backtest_job_spec.md` "Grids and
+the strategy matrix".
+
 ## Queue runner
 
 `scripts/matrix_queue_runner.py` works through the same strategy × symbol × timeframe grid one cell at a time and writes resumable state to `data/backtests/matrix_runner_v2/` (status JSON for a status page). Its engine comes from `MATRIX_ENGINE` (default `native`). No shipped strategy is currently excluded: `entry_stop` stop-entry fills are honoured by the native engine since #525, so the dead-key set is empty; the exclusion machinery stays for future engine-unsupported signal keys. `atr*` sizing keys are not excluded: the native engine sizes risk from them exactly like the removed vectorbt adapter did.
