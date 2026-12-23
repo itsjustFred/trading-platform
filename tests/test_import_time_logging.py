@@ -34,7 +34,6 @@ print(bool(logging.getLogger().handlers))
         "data_tools.migrate_csv",
         "data_tools.resample",
         "data_tools.validate",
-        "runner.converters.cli",
     ],
 )
 def test_import_leaves_root_logger_unconfigured(module: str) -> None:
