@@ -1631,9 +1631,10 @@ def analyze_ohlcv_coverage(data_root: Path, requirement: DataRequirement) -> dic
     # closures of their group in `shared.venue_calendar.fx_week_closure_dates`.
     # Crypto, other energy, volatility and futures get no holiday excuse at all.
     # Known cost, accepted deliberately: closures OUTSIDE the modeled set —
-    # local bank holidays on index CFDs, one-off venue closures — still
-    # hard-fail rather than being excused, because guessing closure dates for
-    # a market we do not model is the exact failure this check prevents.
+    # one-off venue closures, local holidays of an index without a list per
+    # exchange and year — still hard-fail rather than being excused, because
+    # guessing closure dates for a market we do not model is the exact failure
+    # this check prevents.
     # Ordinary weekends on 24x5 venues are unaffected -- they pass on the
     # threshold above, not on the calendar.
     fail_threshold = scaled_gap_threshold_days(

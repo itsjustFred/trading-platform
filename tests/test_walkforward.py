@@ -4,6 +4,7 @@ from __future__ import annotations
 import inspect
 import json
 import math
+import statistics
 from datetime import datetime
 from pathlib import Path
 from typing import Any
@@ -702,26 +703,156 @@ def test_strategy_walkforward_annualises_the_aggregate_by_asset_class(
 
     folds = result["folds"]
     assert {fold["oos_stats"]["equity_return_periods_per_year"] for fold in folds} == {periods}
-    # The engine double has a point every few days. A 365-day book counts the days
-    # between them as flat, so they are written out for the comparison.
-    curves = [
-        {
-            "oos_equity_curve": [
-                {"time": day.isoformat(), "equity": equity}
-                for day, equity in (
-                    wf_module._daily_close_series(fold["oos_equity_curve"]).asfreq("D").ffill()
-                    if periods == 365.0
-                    else wf_module._daily_close_series(fold["oos_equity_curve"])
-                ).items()
-            ]
-        }
-        for fold in folds
-    ]
-    at_252, _ = wf_module._aggregate_oos_metrics(curves)
-    assert at_252
+    # The engine double has a point every few days. A 365-day book counts every
+    # calendar day between them, a 252-day book only its trading days.
+    pooled = []
+    for fold in folds:
+        observed = wf_module._daily_close_series(fold["oos_equity_curve"]).index
+        calendar_days = pd.date_range(observed[0], observed[-1], freq="D")
+        days = [pd.Timestamp(point["time"]) for point in fold["oos_daily_returns"]]
+        if periods == 365.0:
+            assert len(days) == len(calendar_days) - 1  # the first point has no return
+        else:
+            # The last observed day always counts, also on a weekend.
+            assert all(day.weekday() < 5 for day in days[:-1])
+            weekdays = sum(day.weekday() < 5 for day in calendar_days)
+            assert len(observed) < weekdays - 5 <= len(days) <= weekdays + 1
+        pooled.extend(point["return"] for point in fold["oos_daily_returns"])
     assert result["summary"]["aggregate_oos_sharpe"] == pytest.approx(
-        at_252 * math.sqrt(periods / 252.0), abs=1e-5
+        statistics.mean(pooled) / statistics.stdev(pooled) * math.sqrt(periods), abs=1e-5
     )
+
+
+class _CurveEngine:
+    """Replays the points of a fixed daily curve that fall into the requested window."""
+
+    name = "fake"
+    default_signal_exit_fill = "next_open"
+
+    def __init__(self, points: list[tuple[pd.Timestamp, float]]) -> None:
+        self._points = points
+
+    def validate_config(self, config: BacktestConfig) -> list[str]:
+        return []
+
+    def run(
+        self, config: BacktestConfig, strategy_path: str, progress_callback=None
+    ) -> BacktestResult:
+        start, end = pd.Timestamp(config.start_date), pd.Timestamp(config.end_date)
+        curve = [
+            EquityPoint(time=time.isoformat(), equity=equity)
+            for time, equity in self._points
+            if start <= time <= end
+        ]
+        return _fake_result(config, strategy_path, 1, curve, {})
+
+
+def _curve_walkforward(
+    tmp_path: Path, symbol: str, *, weekdays: set[int], missing_every: int, end: str
+) -> dict[str, Any]:
+    """Two train months, then two-month folds, over closes at 23:00 on ``weekdays``.
+
+    Every ``missing_every``-th of those days has no point.
+    """
+    moves = (0.011, -0.006, 0.004, -0.009, 0.013, 0.002, -0.003)
+    equity = 100_000.0
+    points = []
+    days = pd.date_range("2024-01-01T23:00:00", end, freq="D", tz="UTC")
+    for index, day in enumerate(day for day in days if day.weekday() in weekdays):
+        equity *= 1.0 + moves[index % len(moves)]
+        if index % missing_every:
+            points.append((day, equity))
+    return wf_module.run_walkforward(
+        strategy="strategies/example.py",
+        engine=_CurveEngine(points),
+        symbols=[symbol],
+        timeframe="1d",
+        start="2024-01-01",
+        end=end,
+        train_months=2,
+        test_months=2,
+        step_months=2,
+        output_dir=tmp_path / "walkforward_results",
+    )
+
+
+_CURVE_BOOKS = pytest.mark.parametrize(
+    ("symbol", "weekdays"),
+    [
+        ("SPY", {0, 1, 2, 3, 4}),
+        # An FX week opens on Sunday evening: that point belongs to Monday's return.
+        ("EURUSD", {0, 1, 2, 3, 4, 6}),
+        ("BTCUSD", {0, 1, 2, 3, 4, 5, 6}),
+    ],
+)
+
+
+@_CURVE_BOOKS
+def test_the_aggregate_of_one_fold_is_the_sharpe_of_that_fold(
+    tmp_path: Path, symbol: str, weekdays: set[int]
+) -> None:
+    """One fold leaves nothing to aggregate, whatever days its data misses (#282)."""
+    result = _curve_walkforward(
+        tmp_path, symbol, weekdays=weekdays, missing_every=6, end="2024-04-30"
+    )
+
+    (fold,) = result["folds"]
+    assert fold["oos_sharpe"]
+    assert result["summary"]["aggregate_oos_sharpe"] == pytest.approx(
+        fold["oos_sharpe"], abs=1e-4
+    )
+
+
+@_CURVE_BOOKS
+def test_the_aggregate_pools_the_daily_returns_the_folds_were_measured_on(
+    tmp_path: Path, symbol: str, weekdays: set[int]
+) -> None:
+    result = _curve_walkforward(
+        tmp_path, symbol, weekdays=weekdays, missing_every=6, end="2024-08-31"
+    )
+
+    folds = result["folds"]
+    assert len(folds) == 3
+    pooled = []
+    for fold in folds:
+        returns = [point["return"] for point in fold["oos_daily_returns"]]
+        periods = fold["oos_stats"]["equity_return_periods_per_year"]
+        # Each fold's list reproduces the Sharpe published for that fold.
+        assert statistics.mean(returns) / statistics.stdev(returns) * math.sqrt(
+            periods
+        ) == pytest.approx(fold["oos_sharpe"], abs=1e-4)
+        pooled.extend(returns)
+    assert result["summary"]["aggregate_oos_sharpe"] == pytest.approx(
+        statistics.mean(pooled) / statistics.stdev(pooled) * math.sqrt(periods), abs=1e-5
+    )
+
+
+def test_a_missing_weekday_keeps_its_move_in_the_aggregate(tmp_path: Path) -> None:
+    """The fall over a day without a bar used to vanish from Sharpe and drawdown."""
+    days = pd.bdate_range("2024-01-01T23:00:00", "2024-04-30", tz="UTC", normalize=False)
+    gap = pd.Timestamp("2024-04-10T23:00:00", tz="UTC")
+    points = [
+        # Up a little every other day, and a tenth lower from the missing day on.
+        (day, (90_000.0 if day > gap else 100_000.0) * (1.001 if index % 2 else 1.0))
+        for index, day in enumerate(days)
+        if day != gap
+    ]
+    result = wf_module.run_walkforward(
+        strategy="strategies/example.py",
+        engine=_CurveEngine(points),
+        symbols=["SPY"],
+        timeframe="1d",
+        start="2024-01-01",
+        end="2024-04-30",
+        train_months=2,
+        test_months=2,
+        step_months=2,
+        output_dir=tmp_path / "walkforward_results",
+    )
+
+    summary = result["summary"]
+    assert summary["aggregate_oos_max_drawdown"] == pytest.approx(0.1, abs=0.002)
+    assert summary["aggregate_oos_sharpe"] < 0
 
 
 def test_strategy_walkforward_builds_rolling_folds_and_summary(tmp_path: Path) -> None:

@@ -116,7 +116,7 @@ class FakeActions:
             patch.setattr(rjob, "run_job", run_job)
             try:
                 run_jobs(spec, out, data_dir=self.data_root)
-            except RuntimeError:  # fail-fast: the jobs after it never ran
+            except (RuntimeError, ValueError):  # fail-fast: the jobs after it never ran
                 self.conclusions[run_id] = "failure"
         sanitize_tree(out)
         if self.tamper is not None:
@@ -737,3 +737,17 @@ def test_code_diff_status_sees_a_changed_tracked_file(tmp_path, monkeypatch) -> 
     assert dg._code_diff_status(sha, ["runner"]) == 0
     (tmp_path / "runner" / "new.py").write_text("3\n")
     assert dg._code_diff_status(sha, ["runner"]) == 1
+
+
+@pytest.mark.parametrize("kind", ["grid", "matrix"])
+def test_a_strategy_with_its_own_data_is_never_dispatched(
+    tmp_path, data_root, actions, capsys, kind
+) -> None:
+    # It reads VIX itself. The runner has only the bars of the spec, so the job
+    # would report success without a single trade.
+    name = "post_vix_dip_buy"
+    strategy = str(resolve_strategy_path(name)) if kind == "grid" else name
+    out = tmp_path / "out"
+    assert dg.main([kind, *_flags(data_root, out, symbols="AAA", strategy=strategy)]) == 1
+    assert actions.specs == []
+    assert "data_requirements" in capsys.readouterr().err
