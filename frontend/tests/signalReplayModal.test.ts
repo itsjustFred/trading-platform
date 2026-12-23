@@ -171,6 +171,36 @@ async function chooseAccount(accountId: string) {
   });
 }
 
+async function typeInto(label: string, value: string) {
+  const input = Array.from(container.querySelectorAll<HTMLInputElement>("input")).find(
+    (el) => el.getAttribute("aria-label") === label,
+  );
+  assert.ok(input, `expected an input labelled '${label}'`);
+  const setter = Object.getOwnPropertyDescriptor(
+    window.HTMLInputElement.prototype,
+    "value",
+  )!.set!;
+  await act(async () => {
+    setter.call(input, value);
+    input.dispatchEvent(new window.Event("input", { bubbles: true }));
+    await Promise.resolve();
+  });
+}
+
+async function chooseFeesMode(mode: string) {
+  const select = container.querySelector<HTMLSelectElement>('select[aria-label="Trading costs"]');
+  assert.ok(select, "expected the trading-costs select");
+  const setter = Object.getOwnPropertyDescriptor(
+    window.HTMLSelectElement.prototype,
+    "value",
+  )!.set!;
+  await act(async () => {
+    setter.call(select, mode);
+    select.dispatchEvent(new window.Event("change", { bubbles: true }));
+    await Promise.resolve();
+  });
+}
+
 beforeEach(cleanup);
 after(cleanup);
 
@@ -214,9 +244,44 @@ test("submitting without an account warns and never calls the API", async () => 
   assert.equal(closeCalls, 0);
 });
 
+test("submitting without a fee declaration warns and never calls the API", async () => {
+  // The backend refuses a replay without declared costs (400, #84 fail-closed).
+  await renderModal();
+  await chooseAccount("acc-1");
+  await click(submitButton());
+  assert.ok(
+    toasts().some((t) => t.tone === "warning" && /trading costs/i.test(t.message)),
+  );
+  assert.equal((globalThis.__srpApiCalls ?? []).length, 0);
+});
+
+test("a declared fee rate is sent as a fraction of notional", async () => {
+  await renderModal();
+  await chooseAccount("acc-1");
+  await chooseFeesMode("custom");
+  await typeInto("Fee rate (%)", "0.01");
+  await click(submitButton());
+  const calls = globalThis.__srpApiCalls ?? [];
+  assert.equal(calls.length, 1);
+  const payload = calls[0].payload as Record<string, unknown>;
+  assert.equal(payload.fee_rate, 0.0001);
+  assert.equal("fees_zero" in payload, false);
+});
+
+test("a conscious zero-cost replay sends fees_zero", async () => {
+  await renderModal();
+  await chooseAccount("acc-1");
+  await chooseFeesMode("zero");
+  await click(submitButton());
+  const payload = (globalThis.__srpApiCalls ?? [])[0]?.payload as Record<string, unknown>;
+  assert.equal(payload.fees_zero, true);
+  assert.equal("fee_rate" in payload, false);
+});
+
 test("a valid submit posts the form and reports the task id", async () => {
   await renderModal();
   await chooseAccount("acc-1");
+  await chooseFeesMode("zero");
   await click(submitButton());
   const calls = globalThis.__srpApiCalls ?? [];
   assert.equal(calls.length, 1);
@@ -236,6 +301,7 @@ test("an API failure surfaces the error and keeps the modal open", async () => {
   };
   await renderModal();
   await chooseAccount("acc-1");
+  await chooseFeesMode("zero");
   await click(submitButton());
   assert.ok(
     toasts().some(

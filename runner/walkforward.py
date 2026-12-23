@@ -35,7 +35,7 @@ from runner.portfolio_optimizer import (
 )
 from runner.run_request import EngineRunRequest, check_engine_applies_rules
 from runner.slippage import assert_slippage_supported
-from runner.stats import merge_canonical_stats
+from runner.stats import merge_canonical_stats, record_data_dir
 from shared.atomic_io import write_text_atomically
 from shared.constants import DATA_DIR, normalize_timeframe
 
@@ -180,6 +180,7 @@ def _run_fold_backtest(
     if errors:
         raise ValueError("; ".join(errors))
     result = engine.run(config, strategy)
+    record_data_dir(result, config.data_dir)
     if not result.equity_curve:
         attach_daily_equity(result, start=start, end=end)
     # Freshly computed canonical stats win over stale engine-provided stats.

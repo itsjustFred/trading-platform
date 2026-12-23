@@ -47,10 +47,13 @@ Files land in the tester agent's sandbox —
 terminal's own `MQL5\Files`. The workflow globs the agent directories.
 
 **Custom-symbol margin mode.** Index/metal symbols are imported with
-`calc_mode=cfdleverage` (`tools/mt5_ci/contract_specs.py`): plain
+`calc_mode=cfdleverage` (`tools/mt5_ci/contract_specs.py::CALC_MODES`): plain
 `SYMBOL_CALC_MODE_CFD` has no leverage term, so the tester `Leverage`
 setting would be ignored and orders above deposit/contract-size notional
-would be refused — see `ENUM_SYMBOL_CALC_MODE` in the MQL5 docs.
+would be refused — see `ENUM_SYMBOL_CALC_MODE` in the MQL5 docs. A
+`calc_mode` outside `CALC_MODES` is rejected by `ContractSpec` and by
+`tools/mt5_ci/ImportCustomSymbol.mq5::CalcMode` instead of silently
+falling back to forex.
 
 **Timestamps are server time.** On the CI custom symbol built from UTC bars
 that is UTC, which is what the reader assumes. For a broker-time symbol pass
