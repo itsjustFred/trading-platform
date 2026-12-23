@@ -801,6 +801,19 @@ class PositionLimitError(ValueError):
         )
 
 
+class UnmeasurablePositionsError(ValueError):
+    """A configured position cap has no position count to check (#610)."""
+
+
+def configured_position_caps(settings: Mapping[str, Any] | None) -> list[str]:
+    """The position-cap keys the deployment's ``settings`` set explicitly.
+
+    The built-in ``max_positions`` default does not count as configured.
+    """
+    values = settings or {}
+    return [key for key in _CAP_KEYS.values() if values.get(key) is not None]
+
+
 def _check_position_caps(
     signal: LiveSignal,
     deployment: LiveDeploymentConfig,
@@ -937,7 +950,9 @@ def size_live_signal_for_submission(
             only production caller, always passes a broker-resolved value.
         current_positions: Open-position count from the broker. ``None`` when
             the broker cannot report positions; the payload's
-            ``current_positions`` is never used in its place.
+            ``current_positions`` is never used in its place. The entry gate
+            refuses that case before sizing if a position cap is configured
+            (#610).
         deployment_positions: Open positions charged to THIS deployment
             (#422), from ``_deployment_open_positions_count`` - attributed
             plus unclassifiable on a shared hedged book. ``None`` only
@@ -2778,9 +2793,10 @@ async def _deployment_open_positions_count(
     """This deployment's open-position count and how it was measured (#422).
 
     The count is ``None`` when the account count itself is unknown (the adapter
-    cannot report positions): the caps then have nothing to check, exactly
-    as before. The basis is :data:`ACCOUNT_COUNT_BASIS` whenever the account
-    count stood in for this deployment's, and :data:`ATTRIBUTED_BASIS` once
+    cannot report positions). The entry gate has then already refused the entry
+    if a position cap is configured (#610). The basis is
+    :data:`ACCOUNT_COUNT_BASIS` whenever the account count stood in for this
+    deployment's, and :data:`ATTRIBUTED_BASIS` once
     ``resolve_owned_positions`` ran. Otherwise:
 
     * ``max_deployment_positions`` unset or >= ``max_positions``: the

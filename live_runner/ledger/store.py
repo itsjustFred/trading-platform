@@ -61,6 +61,8 @@ from live_runner.control_state import (
     _pause_live_deployment_for_conflict,
     record_live_control_audit,
 )
+from live_runner.fill_deviation import report_fill_deviation
+from live_runner.pending_entries import pending_entry_spec
 from shared.alpaca_symbols import (
     crypto_pair_key,
 )
@@ -486,6 +488,39 @@ def _log_dedupe_key_owned_by_other_signal(
     )
 
 
+def _report_booked_fill_deviation(
+    *, signal_id: str, actual_price: float | None, price_verdict: str | None
+) -> None:
+    """Compare a stored fill with its expected price and page on a large gap (#304).
+
+    The fill is committed by now. Nothing here may raise, or the caller would
+    take a stored fill for a failed write. It reads through its own session, so a
+    failed read cannot leave the caller's session in a broken transaction.
+    """
+    try:
+        with get_session() as session:
+            signal = session.get(LiveSignalModel, signal_id)
+        if signal is None:
+            return
+        # A resting entry's level is rounded onto the broker's tick before it is
+        # submitted; the signal's own price is not.
+        pending = pending_entry_spec(signal.metadata_json)
+        expected_price = signal.theoretical_price if pending is None else pending.level
+        report_fill_deviation(
+            deployment_id=str(signal.deployment_id),
+            symbol=str(signal.symbol or ""),
+            action=str(signal.action or ""),
+            signal_id=signal_id,
+            expected_price=expected_price,
+            actual_price=actual_price,
+            price_verdict=price_verdict,
+        )
+    except Exception as exc:  # except-kind: loop-survival - fill is stored, only the alert is lost
+        logger.error(
+            "Fill deviation check failed for signal %s: %s", signal_id, exc, exc_info=True
+        )
+
+
 def _insert_live_execution_locked(session: Session, record: LiveExecutionModel) -> bool:
     """Insert-or-skip one execution under a write lock (C1: single path).
 
@@ -507,6 +542,10 @@ def _insert_live_execution_locked(session: Session, record: LiveExecutionModel) 
             "Skipping duplicate live execution (dedupe_key=%s)", record.dedupe_key
         )
         return False
+    # Read before the commit expires the row's attributes.
+    signal_id = str(record.signal_id)
+    actual_price = record.actual_price
+    price_verdict = record.actual_price_observed
     session.add(record)
     try:
         session.commit()
@@ -530,6 +569,9 @@ def _insert_live_execution_locked(session: Session, record: LiveExecutionModel) 
             record.dedupe_key,
         )
         return False
+    _report_booked_fill_deviation(
+        signal_id=signal_id, actual_price=actual_price, price_verdict=price_verdict
+    )
     return True
 
 
@@ -1735,6 +1777,11 @@ def _requested_signal_qty(metadata: Mapping[str, Any]) -> float | None:
     Same source as the unfilled-exit listing: ``explicit_qty`` wins over the
     sizing stamp's ``qty``. Non-finite and unparseable values are ``None`` —
     callers decide whether that fails open or closed.
+
+    Both adapters overwrite the two keys with the quantity they put on the wire
+    (after the leverage clamp and the broker's quantity grid) *before* the row
+    is saved and the request sent (#578), so an ambiguous submit or a crash in
+    between leaves the right figure on a row that still has nothing filled.
     """
     try:
         requested = abs(float(metadata.get("explicit_qty", metadata.get("qty"))))

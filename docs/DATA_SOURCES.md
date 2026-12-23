@@ -411,7 +411,8 @@ Each symbol entry in `manifest.json` records `asset_class`, `region`,
 - `data_tools/dukascopy/upload.py` — SigV4-signed S3 client for R2;
   manifest-driven and idempotent: every listed object is HEAD-compared by
   size and single-part ETag (MD5), missing/drifted objects are PUT and
-  re-verified, and `manifest.json` is always uploaded last.
+  re-verified, and `manifest.json` is always uploaded last. Keys start with
+  `dukascopy/` (see [Bucket layout](#bucket-layout)).
 
 ### CLI and scheduling
 
@@ -481,7 +482,44 @@ for a deliberate full download; it is not part of the cron line.
 
 `R2_ENDPOINT`, `R2_ACCESS_KEY_ID`, `R2_SECRET_ACCESS_KEY`, `R2_BUCKET`
 (`tp-ohlcv`), optional `R2_REGION` (default `auto`). Upload is only attempted
-with `--upload`.
+with `--upload`. `R2_BUCKET` is the bare bucket name: the upload adds the
+`dukascopy/` prefix itself.
+
+### Bucket layout
+
+The bucket mirrors `<data_root>/ohlcv/`, so each file keeps its path below
+that directory:
+
+```
+s3://tp-ohlcv/dukascopy/manifest.json
+s3://tp-ohlcv/dukascopy/<SYM>/<SYM>_<TF>.parquet
+```
+
+`shared/ohlcv_store.py::mirror_prefix` is the one definition of the
+`dukascopy/` prefix. The upload
+(`data_tools/dukascopy/upload.py::upload_dataset`) and the CI sync
+(`scripts/ci/fetch_ohlcv.py::fetch_plan`) both use it, and
+`tests/test_ohlcv_mirror_roundtrip.py` runs one against the other.
+
+**One-time maintainer step after #861.** Before that fix the weekly job wrote
+to the bucket root, so the copy below `dukascopy/` was never refreshed.
+
+1. Before the upload, check the pinned windows against the dataset that is
+   about to be uploaded. This only reads the store:
+
+   ```bash
+   TP_TEST_OHLCV_DIR=$DATA_DIR/ohlcv FAIL_ON_MISSING_DATA=1 python -m pytest \
+     tests/strategies/test_ohlcv_slice_pins.py tests/strategies/test_native_goldens.py
+   ```
+
+   A failure here is what `ohlcv-data-tests` would report on every PR after
+   the upload.
+2. Update the production checkout and run one upload: the weekly command with
+   `--upload`, or wait for the next cron run. The first run sends every file
+   that differs from the old copy, so it takes longer than usual.
+3. The objects at the bucket root (`manifest.json` and `<SYM>/`, without
+   `dukascopy/`) are leftovers that nothing reads or writes. They may be
+   deleted once step 2 has succeeded.
 
 ### R2 sync in CI (#474)
 
@@ -491,6 +529,11 @@ local parquet. The composite action `.github/actions/fetch-ohlcv` syncs
 `s3://tp-ohlcv/dukascopy/` into `<dest>/ohlcv/dukascopy/` via
 `scripts/ci/fetch_ohlcv.py` (AWS CLI, `AWS_REQUEST_CHECKSUM_CALCULATION=
 when_required` / `AWS_RESPONSE_CHECKSUM_VALIDATION=when_required` for R2).
+Every weekly upload overwrites the CI copy in place, so a job spec pinned to
+an earlier `manifest.json` is refused with `ManifestMismatchError`. A sync that overlaps an upload can combine files and
+manifest of different weeks. Neither the sync nor the manifest pin detects
+that; only the window hashes described below do, for the windows they pin.
+
 Because composite actions cannot select a GitHub environment, the **calling
 job** must declare `environment: cloudflare_r2`, which holds the
 `R2_ACCESS_KEY_ID` / `R2_SECRET_ACCESS_KEY` / `R2_ENDPOINT` secrets; the

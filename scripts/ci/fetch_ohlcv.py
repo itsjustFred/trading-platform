@@ -1,7 +1,8 @@
 #!/usr/bin/env python3
 """Sync requested OHLCV files from the R2 mirror into a local data root (#474).
 
-The ``tp-ohlcv`` bucket mirrors ``<data_root>/ohlcv/dukascopy/``: one
+The ``tp-ohlcv`` bucket mirrors ``<data_root>/ohlcv/``, so the dataset lives
+below ``dukascopy/`` (``shared/ohlcv_store.py::mirror_prefix``): one
 ``manifest.json`` plus ``<SYMBOL>/<SYMBOL>_<TF>.parquet`` per dataset (and
 ``<SYMBOL>_<TF>_YYYY_MM.parquet`` monthly segments for TICK/S1). This script
 downloads *only* the requested ``(symbol, timeframe)`` files — never the
@@ -136,7 +137,7 @@ def fetch_plan(
             )
     return FetchPlan(
         source=src,
-        manifest_key=f"{src}/{MANIFEST_NAME}",
+        manifest_key=f"{ohlcv_store.mirror_prefix(src)}{MANIFEST_NAME}",
         syncs=tuple(syncs),
     )
 
@@ -173,7 +174,7 @@ def fetch_plan_pairs(source: str, pairs: list[tuple[str, str]]) -> FetchPlan:
         raise ValueError("fetch_ohlcv requires at least one pair")
     return FetchPlan(
         source=src,
-        manifest_key=f"{src}/{MANIFEST_NAME}",
+        manifest_key=f"{ohlcv_store.mirror_prefix(src)}{MANIFEST_NAME}",
         syncs=tuple(syncs),
     )
 
@@ -261,6 +262,7 @@ def fetch(
     not there yet.
     """
     src_dir = ohlcv_store.source_dir(dest, plan.source)
+    prefix = ohlcv_store.mirror_prefix(plan.source)
     # `dest` is the caller's own output directory and `plan.source` passed
     # _safe_component inside fetch_plan; symbol segments are _SYMBOL_RE
     # validated. The operator already controls where files land.
@@ -271,7 +273,7 @@ def fetch(
         # Same accepted sink as ``src_dir`` above: ``local_dir`` adds only a
         # _SYMBOL_RE-validated segment under the operator-chosen ``dest``.
         local_dir.mkdir(parents=True, exist_ok=True)  # NOSONAR
-        args = ["s3", "sync", f"s3://{bucket}/{plan.source}/{sync.symbol}/", str(local_dir)]
+        args = ["s3", "sync", f"s3://{bucket}/{prefix}{sync.symbol}/", str(local_dir)]
         args.append("--exclude")
         args.append("*")
         for pattern in sync.includes:
@@ -359,7 +361,7 @@ def main(argv: list[str] | None = None) -> int:
         print(
             json.dumps(
                 {
-                    "bucket_prefix": f"{plan.source}/",
+                    "bucket_prefix": ohlcv_store.mirror_prefix(plan.source),
                     "manifest_key": plan.manifest_key,
                     "syncs": [
                         {
