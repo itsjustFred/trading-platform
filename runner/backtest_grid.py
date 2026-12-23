@@ -645,6 +645,9 @@ def _stale_cell_reason(
     )
     if not matched:
         return reason
+    if identity["config"]["strategy_sha256"] is None:
+        # Two unknown sources compare equal, but unknown is not unchanged.
+        return "the strategy source could not be read; pass the strategy as a file path"
     return None
 
 
