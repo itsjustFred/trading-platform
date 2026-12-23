@@ -64,9 +64,9 @@ manifest class exists.
 A single run follows the same convention. The native and PyneCore engines
 record source and class of the dataset they read in `meta.data.datasets`
 (`runner/stats.py::datasets_meta`), so a `runner.cli run` that names no source
-reports the numbers of the matching grid cell. Optimizer trials and walk-forward
-folds follow it too, including a broker schedule cached for the symbol
-(`runner/stats.py::record_data_dir`). In a book of several symbols each
+reports the numbers of the matching grid cell. Optimizer trials, walk-forward
+folds and `scripts/regenerate_backtests.py` follow it too, including a broker
+schedule cached for the symbol (`runner/stats.py::record_data_dir`). In a book of several symbols each
 one keeps the calendar of its own dataset, and a day counts when any of them
 trades. Older single-run artifacts without that record keep the old lookup until
 they are run again.

@@ -75,7 +75,7 @@ from runner.fees import (
 )
 from runner.run_request import EngineRunRequest, build_backtest_config
 from runner.slippage import SLIPPAGE_COST_PARAM_KEYS, slippage_declared
-from runner.stats import compute_stats_for_result
+from runner.stats import compute_stats_for_result, record_data_dir
 from shared import backtest_store, ohlcv_store
 from shared.backtest_store import BACKTESTS_DIR, backtests_dir_for_data_dir
 from shared.db import core as _db_core
@@ -799,6 +799,7 @@ def _run_strategy(
 
     try:
         result = engine.run(config, str(strategy_path))
+        record_data_dir(result, data_dir)
         result.stats = {**(result.stats or {}), **compute_stats_for_result(result)}
         output_name = f"{result.meta.id}.trades.json"
         try:

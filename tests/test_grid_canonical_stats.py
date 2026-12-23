@@ -30,6 +30,7 @@ from runner.stats import (
     compute_stats_for_result,
     record_data_dir,
 )
+from scripts import regenerate_backtests
 from shared import ohlcv_store
 from shared.constants import DATA_DIR
 from shared.models import BacktestResult
@@ -368,6 +369,30 @@ def _walkforward_fold_stats(symbol: str, data_dir: str = "") -> dict:
     )
 
 
+def _regenerated_stats(symbol: str, data_dir: str = "") -> dict:
+    saved: list[BacktestResult] = []
+    with pytest.MonkeyPatch.context() as patch:
+        patch.setattr(
+            regenerate_backtests.backtest_store,
+            "save",
+            lambda result, *, path: saved.append(result),
+        )
+        regenerate_backtests._run_strategy(
+            {
+                "engine": "native",
+                "strategy": "example_sma",
+                "symbol": symbol,
+                "timeframe": "1h",
+                "start": WINDOW["start"],
+                "end": WINDOW["end"],
+            },
+            rjob.resolve_strategy_path("example_sma"),
+            data_dir=Path(data_dir or DATA_DIR),
+            backtests_dir=Path("unused"),
+        )
+    return saved[0].stats
+
+
 def test_an_empty_data_dir_is_recorded_as_the_default_store():
     result = SimpleNamespace(meta=SimpleNamespace(data={"kept": 1}))
 
@@ -408,9 +433,13 @@ def test_optimizer_and_walkforward_use_the_cached_broker_schedule(
 
 @pytest.mark.parametrize(
     ("symbol", "run"),
-    [("CVOPTDIR", _optimizer_trial_stats), ("CVWALKDIR", _walkforward_fold_stats)],
+    [
+        ("CVOPTDIR", _optimizer_trial_stats),
+        ("CVWALKDIR", _walkforward_fold_stats),
+        ("CVREGENDIR", _regenerated_stats),
+    ],
 )
-def test_optimizer_and_walkforward_use_the_schedule_of_the_store_they_read(
+def test_every_direct_engine_run_uses_the_schedule_of_the_store_it_reads(
     symbol, run, tmp_path
 ):
     """A schedule in another store than the default one counts for runs on that store."""
