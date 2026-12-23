@@ -1178,6 +1178,37 @@ pass still in flight - tripped first is a per-pass accident): every one of them
 stays in the finding detail the report serves, but none of them may move the
 digest, or an unchanged set reads as changed and pages at every interval.
 
+**A seconds-old position is re-checked before it pages** (#662). A pass can
+see a new broker position before its fill is booked. A
+`position_without_ledger_lot` whose broker open time (the finding's `open_ms`)
+is younger than
+`live_runner/broker_reconciliation.py::FRESH_POSITION_GRACE_SECONDS` (60 s) is
+logged at INFO without an alert marker, and one follow-up check of that account
+runs when the grace ends. If the position is still unclaimed, or the follow-up
+cannot verify the book, it pages at ERROR as usual - about a minute after the
+position opened (up to about two when another per-position page has just gone
+out, because of the page bound below). The grace counts from the broker's open
+time, so later passes and daemon restarts do not restart it. A missing or
+unusable open time, one further in the future than
+`live_runner/broker_reconciliation.py::FRESH_POSITION_CLOCK_SKEW_SECONDS`, or a
+row without a position id is not held. Neither is any other finding of the same
+pass: they page right away, subject only to the page bound below. The served
+report lists the held finding from the first pass until the next regular pass
+replaces it.
+
+Two limits. A follow-up page opens the account's page window like any other, so a
+different finding first seen inside that window owes its page to the next regular
+pass; with the default interval of 300 s that needs several follow-ups in a row.
+And if no active or paused deployment is left on the account when the follow-up is
+due, the held position is dropped without a page, because the account is no longer
+reconciled.
+
+Only this page waits. The follow-up runs the per-position check alone and never
+moves `consecutive_mismatches`, the entry halt or its release. The net-per-symbol
+floor can lose the same race: it then counts a `position_qty_mismatch` toward the
+streak and logs the below-threshold warning with
+`alert=broker_reconciliation_mismatch` at once.
+
 Pages are bounded per ACCOUNT, independent of the digest: at most one page
 per account per
 `live_runner/broker_reconciliation.py::POSITION_MISMATCH_MIN_PAGE_SECONDS`,
