@@ -52,8 +52,6 @@ from itertools import pairwise
 import numpy as np
 import pandas as pd
 
-from shared.timestamps import as_utc_timestamp
-
 
 @dataclass(frozen=True)
 class ClockSegment:
@@ -187,7 +185,8 @@ class BrokerClock:
 def _as_utc(value: pd.Timestamp | None) -> pd.Timestamp | None:
     if value is None:
         return None
-    return as_utc_timestamp(value)
+    ts = pd.Timestamp(value)
+    return ts.tz_localize("UTC") if ts.tzinfo is None else ts.tz_convert("UTC")
 
 
 def _to_utc_index(timestamps) -> pd.DatetimeIndex:
