@@ -1351,7 +1351,7 @@ The import closure of a strategy or a processor is the set of repository modules
 reached from its `import` statements, transitively, those inside functions
 included, plus the packages they live in (their `__init__.py` runs on import, and
 `signal_bots/__init__.py` imports every bot). `from package import *` binds every
-direct submodule of a package that defines `__all__`. Standard-library and third-party
+direct submodule of a package whose `__init__.py` mentions `__all__`. Standard-library and third-party
 modules are not bound, nor are files the code reads or loads by path (config,
 data, templates). Imports that are not static (`importlib`, `__import__`) are not
 visible to the gate and are a reviewer responsibility. A module that resolves
