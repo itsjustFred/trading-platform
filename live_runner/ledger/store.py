@@ -3071,6 +3071,28 @@ def clear_live_signal_metadata_key(signal_id: str, key: str) -> bool:
     return True
 
 
+def stamp_live_pending_entry_ended(signal_id: str, ended_at: datetime) -> bool:
+    """Record that the broker reported a pending entry's order as over (#579).
+
+    The first stamp wins. Returns whether the row carries one afterwards.
+    """
+    from live_runner.pending_entries import PENDING_ENTRY_ENDED_AT_KEY
+
+    init_db()
+    with get_session() as session:
+        session.connection().exec_driver_sql(_SQLITE_BEGIN_IMMEDIATE)
+        record = session.get(LiveSignalModel, str(signal_id or "").strip())
+        if record is None:
+            return False
+        metadata = dict(record.metadata_json or {})
+        if PENDING_ENTRY_ENDED_AT_KEY not in metadata:
+            metadata[PENDING_ENTRY_ENDED_AT_KEY] = ended_at.isoformat()
+            record.metadata_json = metadata
+            session.add(record)
+            session.commit()
+    return True
+
+
 def set_live_signal_broker_order_id(
     signal_id: str,
     broker_order_id: str,
