@@ -100,7 +100,7 @@ def test_stats_and_balance_payloads_match_the_full_record_read(isolated_db, monk
     reference_rows = _full_records("acct")
     execution_rows = load_live_account_stats_inputs("acct")[1]
     assert stats == live_stats._live_account_stats_payload_from_inputs(
-        "acct", reference_rows, execution_rows
+        "acct", reference_rows, execution_rows, pip_value_required=False
     )
     import viewer.routers.live as live_router
 
