@@ -18,24 +18,13 @@ concurrency:
   cancel-in-progress: ${{ github.event_name == 'pull_request' }}
 
 jobs:
-  python:
-    name: Python ubuntu-latest
+  # The Python checks run as separate jobs so a pull request does not wait for
+  # them one after another. `python` at the end collects their results under
+  # the check name the ruleset on main requires.
+  static:
+    name: Python static checks
     runs-on: ubuntu-latest
-    timeout-minutes: 60
-    env:
-      # The differential real-data slice is downloaded, not committed (see
-      # scripts/fetch_differential_slice.py). Pointing the tests at a cached path
-      # keeps the scenario from depending on the working directory of the step
-      # that reads it. On pull requests REQUIRE_REAL_DATA_SLICE is set on the
-      # test step only when the fetch succeeded, so a Dukascopy outage warns and
-      # skips the real-data scenarios instead of failing the job; on push to
-      # main the fetch step itself fails on a download error, so the slice is
-      # always required there and a permanent outage is noticed. A present
-      # malformed slice still fails inside the tests either way.
-      DIFFERENTIAL_REAL_SLICE_CSV: ${{ github.workspace }}/.cache/differential/eurusd_15m_slice.csv
-      # Raw daily .bi5 files kept between runs for the slice fetch only; the
-      # fetch step opts in by passing this path with --raw-cache-dir.
-      DIFFERENTIAL_RAW_CACHE_DIR: ${{ github.workspace }}/.cache/differential/raw
+    timeout-minutes: 20
     steps:
       - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
       - uses: actions/setup-python@6d4fd22b20465ccc0f7354476588e8df7c9ca0e0 # v7.1.0
@@ -90,8 +79,54 @@ jobs:
         # overlay, no second copy of the type-checker, and a version bump is one
         # lock change.
         run: uv run --no-sync --no-build mypy
+      - name: Build wheel
+        run: uv build --wheel --out-dir dist --no-create-gitignore
+      - name: Wheel and import smoke
+        run: uv run --no-sync --no-build python scripts/wheel_smoke.py
+
+  tests:
+    name: Python tests (${{ matrix.part }})
+    runs-on: ubuntu-latest
+    timeout-minutes: 30
+    strategy:
+      # Every part reports its own failures; one red part must not hide the rest.
+      fail-fast: false
+      matrix:
+        # Numbered 1..N without gaps: `strategy.job-total` below is the N that
+        # scripts/ci/pytest_split.py divides the test files by.
+        part: [1, 2, 3, 4, 5]
+    env:
+      # The differential real-data slice is downloaded, not committed (see
+      # scripts/fetch_differential_slice.py). Pointing the tests at a cached path
+      # keeps the scenario from depending on the working directory of the step
+      # that reads it. On pull requests REQUIRE_REAL_DATA_SLICE is set on the
+      # test step only when the fetch succeeded, so a Dukascopy outage warns and
+      # skips the real-data scenarios instead of failing the job; on push to
+      # main the fetch step itself fails on a download error, so the slice is
+      # always required there and a permanent outage is noticed. A present
+      # malformed slice still fails inside the tests either way.
+      DIFFERENTIAL_REAL_SLICE_CSV: ${{ github.workspace }}/.cache/differential/eurusd_15m_slice.csv
+      # Raw daily .bi5 files kept between runs for the slice fetch only; the
+      # fetch step opts in by passing this path with --raw-cache-dir.
+      DIFFERENTIAL_RAW_CACHE_DIR: ${{ github.workspace }}/.cache/differential/raw
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+      - uses: actions/setup-python@6d4fd22b20465ccc0f7354476588e8df7c9ca0e0 # v7.1.0
+        with:
+          python-version: "3.12"
+      # Same uv pin the pip install carried; setup-uv also restores the uv
+      # cache, which is where `uv sync --frozen` spends its time (#297).
+      - uses: astral-sh/setup-uv@36300bab3f61b84e19f32b6bd26b7897f3c7e951 # v10.4.2
+        with:
+          version: "0.10.4"
+          enable-cache: true
+      - name: Install locked dependencies
+        run: uv sync --frozen --all-extras --no-install-project --no-build
+      # Only part 1 runs the tests that read the slice
+      # (scripts/ci/pytest_split.py::SLICE_FILES), so only part 1 downloads it.
       - name: Restore the differential slice raw days
         id: restore-raw-days
+        if: matrix.part == 1
         uses: actions/cache/restore@55cc8345863c7cc4c66a329aec7e433d2d1c52a9 # v6.1.0
         with:
           path: ${{ env.DIFFERENTIAL_RAW_CACHE_DIR }}
@@ -103,6 +138,7 @@ jobs:
           restore-keys: |
             differential-slice-raw-EURUSD-bid-2026-02-20T00-00-00Z_2026-03-02T06-00-00Z-
       - name: Restore the differential real-data slice
+        if: matrix.part == 1
         uses: actions/cache@55cc8345863c7cc4c66a329aec7e433d2d1c52a9 # v6.1.0
         with:
           path: ${{ github.workspace }}/.cache/differential/eurusd_15m_slice.csv
@@ -115,6 +151,7 @@ jobs:
           key: differential-slice-${{ hashFiles('scripts/fetch_differential_slice.py', 'data_tools/**/*.py') }}
       - name: Fetch the differential real-data slice
         id: fetch-slice
+        if: matrix.part == 1
         shell: bash
         run: |
           snapshot_raw_days() {
@@ -157,29 +194,90 @@ jobs:
       - name: Tests
         env:
           REQUIRE_REAL_DATA_SLICE: ${{ steps.fetch-slice.outputs.download_failed == 'true' && '0' || '1' }}
+        # `python -m pytest` puts the checkout on sys.path, which `-p` needs to
+        # find the split plugin.
         run: >-
-          uv run --no-sync --no-build pytest -q -p no:cacheprovider -m "not slow"
-          --ignore=tests/strategies --junitxml=pytest-junit.xml
+          uv run --no-sync --no-build python -m pytest -q -p no:cacheprovider -m "not slow"
+          -p scripts.ci.pytest_split --ci-split ${{ matrix.part }}/${{ strategy.job-total }}
+          --ignore=tests/strategies --junitxml=pytest-junit-${{ matrix.part }}.xml
+      - name: Upload the JUnit report
+        uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7.0.2
+        with:
+          name: pytest-junit-${{ matrix.part }}
+          path: pytest-junit-${{ matrix.part }}.xml
+          if-no-files-found: error
+          overwrite: true
+          retention-days: 7
+
+  gates:
+    name: Python strategy tests and harness gates
+    runs-on: ubuntu-latest
+    timeout-minutes: 30
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+      - uses: actions/setup-python@6d4fd22b20465ccc0f7354476588e8df7c9ca0e0 # v7.1.0
+        with:
+          python-version: "3.12"
+      # Same uv pin the pip install carried; setup-uv also restores the uv
+      # cache, which is where `uv sync --frozen` spends its time (#297).
+      - uses: astral-sh/setup-uv@36300bab3f61b84e19f32b6bd26b7897f3c7e951 # v10.4.2
+        with:
+          version: "0.10.4"
+          enable-cache: true
+      - name: Install locked dependencies
+        run: uv sync --frozen --all-extras --no-install-project --no-build
       - name: Strategy tests
         # Mostly dataset-gated skips today (#289); kept so a change that makes
         # them runnable cannot land without the step existing to run them.
         run: uv run --no-sync --no-build pytest -q -p no:cacheprovider tests/strategies --junitxml=strategy-junit.xml
-      - name: Skip report
-        if: runner.os == 'Linux'
-        # Makes visible what CI never runs: skips grouped by reason in the job
-        # summary, and a failure when a money-path test skips for a reason that
-        # is not an allowed dataset gate (#289 tracks closing those gates).
-        run: >-
-          uv run --no-sync --no-build python scripts/ci/skip_report.py
-          pytest-junit.xml strategy-junit.xml
+      - name: Upload the JUnit report
+        uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7.0.2
+        with:
+          name: strategy-junit
+          path: strategy-junit.xml
+          if-no-files-found: error
+          overwrite: true
+          retention-days: 7
       - name: Harness gates
         run: |
           PYTHON="$(uv run --no-sync --no-build python -c 'import sys; print(sys.executable)')" \
             bash scripts/gate-tests.sh
-      - name: Build wheel
-        run: uv build --wheel --out-dir dist --no-create-gitignore
-      - name: Wheel and import smoke
-        run: uv run --no-sync --no-build python scripts/wheel_smoke.py
+
+  python:
+    # The required check on main. A required check that is skipped counts as
+    # passed, so this job always runs and fails itself unless every job it needs
+    # succeeded.
+    name: Python ubuntu-latest
+    if: always()
+    needs: [static, tests, gates]
+    runs-on: ubuntu-latest
+    timeout-minutes: 10
+    steps:
+      - name: Every Python job succeeded
+        env:
+          RESULTS: ${{ toJSON(needs) }}
+        run: |
+          jq -r 'to_entries[] | "\(.key): \(.value.result)"' <<< "$RESULTS"
+          jq -e 'length > 0 and all(.[]; .result == "success")' <<< "$RESULTS"
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+      - uses: actions/setup-python@6d4fd22b20465ccc0f7354476588e8df7c9ca0e0 # v7.1.0
+        with:
+          python-version: "3.12"
+      - uses: actions/download-artifact@9000827ccba6bdab643e8b6fd33ac0654aef8333 # v8.0.2
+        with:
+          path: junit
+          pattern: "*-junit*"
+          merge-multiple: true
+      - name: Skip report
+        # Makes visible what CI never runs: skips grouped by reason in the job
+        # summary, and a failure when a money-path test skips for a reason that
+        # is not an allowed dataset gate (#289 tracks closing those gates).
+        # Every report is named, so a part without one fails this step.
+        # --require-broker-contracts: the broker contract tests ran in one of them.
+        run: >-
+          python scripts/ci/skip_report.py --require-broker-contracts
+          junit/pytest-junit-1.xml junit/pytest-junit-2.xml junit/pytest-junit-3.xml
+          junit/pytest-junit-4.xml junit/pytest-junit-5.xml junit/strategy-junit.xml
 
   frontend:
     name: Frontend focused checks
