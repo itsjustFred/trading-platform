@@ -549,6 +549,66 @@ def _prestore_trading_days(cache_dir: Path) -> dict[datetime, str]:
     return urls
 
 
+def _day_without_its_last_hour(day: datetime) -> bytes:
+    raw = lzma.decompress(_encoded_candle_day(day))
+    return lzma.compress(raw[: -60 * struct.calcsize(">5if")])
+
+
+@pytest.mark.parametrize("short_day", [0, -1], ids=["full-day", "last-partial-day"])
+def test_a_stored_short_day_is_replaced_by_the_next_attempt(tmp_path, monkeypatch, short_day):
+    """A readable but incomplete stored day must not fail every later run (#838)."""
+    cache = tmp_path / "raw"
+    urls = _prestore_trading_days(cache)
+    day = [day for day in urls if day.weekday() <= 4][short_day]
+    _raw_day_path(cache, day).write_bytes(_day_without_its_last_hour(day))
+    calls, _sleeps = _install_slice_network(
+        monkeypatch, lambda d: _encoded_candle_day(d) if d.weekday() <= 4 else None
+    )
+
+    frame = _run_slice_fetch(cache, attempts=2)
+
+    assert len(frame) == EXPECTED_SLICE_ROWS
+    requested = [url for url in calls if url in {urls[d] for d in urls if d.weekday() <= 4}]
+    assert requested == [urls[day]], "complete stored days must not be requested again"
+    assert _raw_day_path(cache, day).read_bytes() == _encoded_candle_day(day)
+
+
+def test_a_short_answer_on_the_last_attempt_is_not_left_in_the_cache(tmp_path, monkeypatch):
+    """The next run has to ask for the day again (#838)."""
+    cache = tmp_path / "raw"
+    urls = _prestore_trading_days(cache)
+    trading_days = [day for day in urls if day.weekday() <= 4]
+    short = trading_days[2]
+    _raw_day_path(cache, short).unlink()
+    _install_slice_network(
+        monkeypatch, lambda d: _day_without_its_last_hour(d) if d == short else None
+    )
+
+    with pytest.raises(SliceDownloadError, match="596 rows"):
+        _run_slice_fetch(cache, attempts=1)
+
+    assert {day for day in urls if _raw_day_path(cache, day).exists()} == {
+        day for day in trading_days if day != short
+    }
+
+
+def test_a_short_day_that_cannot_be_removed_stays_a_download_error(tmp_path, monkeypatch):
+    """Like every other cache fault: logged, and the bounded retry goes on (#838)."""
+    cache = tmp_path / "raw"
+    short = next(iter(_prestore_trading_days(cache)))
+    _raw_day_path(cache, short).write_bytes(_day_without_its_last_hour(short))
+    _install_slice_network(monkeypatch, lambda _day: None)
+
+    def _read_only(self, missing_ok=False):
+        del missing_ok
+        raise PermissionError(13, "read-only cache", str(self))
+
+    monkeypatch.setattr(Path, "unlink", _read_only)
+
+    with pytest.raises(SliceDownloadError, match="596 rows"):
+        _run_slice_fetch(cache, attempts=2)
+
+
 def test_raw_cache_paths_keep_the_instrument_of_other_urls(tmp_path):
     """Tick files of two symbols for the same hour must not share a stored file."""
     hour = datetime(2026, 2, 20, 13, tzinfo=timezone.utc)
