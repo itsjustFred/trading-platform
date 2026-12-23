@@ -5,7 +5,9 @@ import type {
   LiveAccount,
   SignalProcessorOption,
 } from "../api/types";
+import { SignalFeesFields } from "../features/signals/SignalFeesFields";
 import { describeError } from "../lib/errorMessage";
+import { buildSignalFees, EMPTY_SIGNAL_FEES, type SignalFeesForm } from "../lib/signalFees";
 import { liveAccountOptionLabel } from "../lib/liveAccount";
 import { Modal } from "./Modal";
 import { useToast } from "./toastContext";
@@ -118,6 +120,7 @@ export function SignalReplayModal({
   const [isStarting, setIsStarting] = useState(false);
   const [processors, setProcessors] = useState<SignalProcessorOption[]>([]);
   const [processorsLoading, setProcessorsLoading] = useState(false);
+  const [fees, setFees] = useState<SignalFeesForm>(EMPTY_SIGNAL_FEES);
 
   // Reset the form and fetch the processor registry each time the modal
   // opens: a processor advertised meanwhile must not be missed, and a stale
@@ -125,6 +128,7 @@ export function SignalReplayModal({
   useEffect(() => {
     if (!open) return;
     setForm(defaultReplayForm(defaultAccountId));
+    setFees(EMPTY_SIGNAL_FEES);
     setProcessorsLoading(true);
     getSignalProcessors()
       .then((payload) => setProcessors(payload))
@@ -157,6 +161,11 @@ export function SignalReplayModal({
       showToast("Start date must be before end date.", "warning");
       return;
     }
+    const feeResult = buildSignalFees(fees);
+    if (!feeResult.ok) {
+      showToast(feeResult.error, "warning");
+      return;
+    }
 
     setIsStarting(true);
     try {
@@ -168,6 +177,7 @@ export function SignalReplayModal({
         end_date: form.end_date,
         timeframe: form.timeframe || "1h",
         auto_download: form.auto_download,
+        ...feeResult.fees,
       });
       const taskId = response.task_id || response.job_id;
       showToast(`Signal replay started (task ${taskId}).`, "success");
@@ -266,6 +276,8 @@ export function SignalReplayModal({
             ))}
           </select>
         </label>
+
+        <SignalFeesFields value={fees} onChange={setFees} />
 
         <label
           style={{

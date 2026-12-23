@@ -36,12 +36,15 @@ from live_runner.control_state import (
 from live_runner.ctrader_deployment import build_ctrader_deployment_plan
 from live_runner.deployment_validation import validate_deployment
 from live_runner.deployments_store import (
+    LiveDeploymentChangedError,
     LiveDeploymentInUseError,
+    LiveDeploymentSnapshot,
     LiveDeploymentSubmissionClaim,
     UnresolvedOldAccountOrdersError,
     create_live_deployment,
     delete_live_deployment,
     get_live_deployment,
+    get_live_deployment_snapshot,
     list_live_deployment_submission_claims,
     update_live_deployment_account,
     update_live_deployment_status,
@@ -566,12 +569,19 @@ async def create_live_deployment_endpoint(
 @router.put(
     "/api/live/deployments/{deployment_id}/status",
     responses={
+        400: {
+            "description": (
+                "Activation is refused because the stored deployment failed "
+                "validation"
+            )
+        },
         409: {
             "description": (
-                "Activation is refused by the promotion gate (#165) or by an "
-                "unresolved broker order id conflict (#126)"
+                "Activation is refused because the deployment is STOPPED, cannot "
+                "trade or was changed during the checks, by the promotion gate "
+                "(#165) or by an unresolved broker order id conflict (#126)"
             )
-        }
+        },
     },
 )
 async def update_live_deployment_status_endpoint(
@@ -586,6 +596,7 @@ async def update_live_deployment_status_endpoint(
     )
     requested_status = str(payload.status or "").strip().upper()
     pending_claims: list[LiveDeploymentSubmissionClaim] = []
+    checked: LiveDeploymentSnapshot | None = None
 
     await _require_live_control_confirmation(
         action="deployment.status",
@@ -595,9 +606,31 @@ async def update_live_deployment_status_endpoint(
     )
 
     if requested_status == "ACTIVE":
-        deployment = await asyncio.to_thread(get_live_deployment, deployment_id)
-        if deployment is None:
+        checked = await asyncio.to_thread(get_live_deployment_snapshot, deployment_id)
+        if checked is None:
             raise HTTPException(status_code=404, detail="Live deployment not found")
+        deployment = checked.deployment
+
+        # Only a paused deployment resumes. A stop cancels orders and flattens in the
+        # daemon's next passes, and re-arming would call that off half-way.
+        if deployment.status == "STOPPED":
+            stopped_reason = (
+                "This deployment is STOPPED and cannot be resumed; only a PAUSED "
+                "deployment can. Create a new deployment to trade it again."
+            )
+            await _audit_live_control(
+                action="deployment.status",
+                target_type="live_deployment",
+                target_id=deployment_id,
+                request=request,
+                succeeded=False,
+                detail={
+                    "requested_status": requested_status,
+                    "reason": stopped_reason,
+                    "account_id": str(deployment.account_id or ""),
+                },
+            )
+            raise HTTPException(status_code=409, detail=stopped_reason)
 
         # Fail closed (#126): a deployment that still carries a broker order id conflict is
         # halted, and this endpoint is the documented way back - so it must not be the way
@@ -643,32 +676,37 @@ async def update_live_deployment_status_endpoint(
             )
 
         # Check what can actually trade before spending a broker round-trip on
-        # it. An internal-source deployment has no viewer arm path, so no
-        # account verification can make it capable of trading, and a 409 naming
-        # that reason is far more actionable than a broker error.
-        source_type = str(deployment.signal_source_type or "").strip().lower()
-        if source_type == "internal":
-            await _audit_live_control(
-                action="deployment.status",
-                target_type="live_deployment",
-                target_id=deployment_id,
-                request=request,
-                succeeded=False,
-                detail={
-                    "requested_status": requested_status,
-                    "reason": "internal signal source has no live evaluator",
-                    "account_id": str(deployment.account_id or ""),
-                },
+        # it. An internal-source deployment is traded by the internal strategy
+        # runner only when it opted in and its strategy resolves; ask the
+        # runner's own predicate against the ACTIVE row this write would create
+        # (#785). A 409 naming that reason is far more actionable than a broker
+        # error, and the account/promotion gates below still apply to the rows
+        # the runner can trade.
+        if "internal" in (deployment.signal_source_type, deployment.signal_source):
+            from live_runner.internal_strategy_runner import (
+                internal_runner_untradeable_reason,
             )
-            raise HTTPException(
-                status_code=409,
-                detail=(
-                    "This deployment uses the 'internal' signal source, which has "
-                    "no live evaluator on this path, so it can never produce a "
-                    "signal. Arming it would report it as trading while it never "
-                    "can."
-                ),
+
+            internal_reason = internal_runner_untradeable_reason(
+                deployment.model_copy(update={"status": "ACTIVE"})
             )
+            if internal_reason is not None:
+                await _audit_live_control(
+                    action="deployment.status",
+                    target_type="live_deployment",
+                    target_id=deployment_id,
+                    request=request,
+                    succeeded=False,
+                    detail={
+                        "requested_status": requested_status,
+                        "reason": internal_reason,
+                        "account_id": str(deployment.account_id or ""),
+                    },
+                )
+                raise HTTPException(
+                    status_code=409,
+                    detail=internal_reason,
+                )
 
         # A retired source (discord) can never produce a signal either; refuse
         # it with the policy's own reason instead of spending broker
@@ -705,6 +743,35 @@ async def update_live_deployment_status_endpoint(
                     "while it never can."
                 ),
             )
+
+        # G05: resuming is a deployment activation like create, so the stored
+        # row re-runs the one deployment validator against its current account
+        # before any broker round-trip. A row create would refuse cannot be
+        # armed through resume either.
+        account_config = await asyncio.to_thread(
+            _vh.get_live_account, deployment.account_id
+        )
+        try:
+            validate_deployment(
+                deployment,
+                account_config,
+                accounts_env_values=_accounts_env_values_for_validation(),
+            )
+        except ValueError as exc:
+            reason = _vh._public_value_error_detail(exc)
+            await _audit_live_control(
+                action="deployment.status",
+                target_type="live_deployment",
+                target_id=deployment_id,
+                request=request,
+                succeeded=False,
+                detail={
+                    "requested_status": requested_status,
+                    "reason": reason,
+                    "account_id": str(deployment.account_id or ""),
+                },
+            )
+            raise HTTPException(status_code=400, detail=reason) from exc
 
         # Re-verify the account against the broker immediately before arming so
         # a stale identity can never be reused to arm a deployment.
@@ -767,8 +834,27 @@ async def update_live_deployment_status_endpoint(
 
     try:
         updated = await asyncio.to_thread(
-            update_live_deployment_status, deployment_id, payload.status
+            update_live_deployment_status,
+            deployment_id,
+            payload.status,
+            expected=checked,
         )
+    except LiveDeploymentChangedError as exc:
+        # The checks above waited for the broker and describe the row as it was
+        # read. Whatever was confirmed to an operator meanwhile stays in force.
+        await _audit_live_control(
+            action="deployment.status",
+            target_type="live_deployment",
+            target_id=deployment_id,
+            request=request,
+            succeeded=False,
+            detail={
+                "requested_status": requested_status,
+                "reason": str(exc),
+                "account_id": str(exc.current.account_id or ""),
+            },
+        )
+        raise HTTPException(status_code=409, detail=str(exc)) from exc
     except ValueError as exc:
         raise HTTPException(status_code=400, detail=_vh._public_value_error_detail(exc)) from exc
     if updated is None:
@@ -1585,13 +1671,55 @@ async def get_live_control_audit(
         list_live_control_audit, limit=limit, target_id=target_id
     )
 
+def _min_max_bucket_indices(values: list[float], max_points: int) -> list[int]:
+    """Indices of a min/max reduction of ``values`` to at most ``max_points``.
+
+    The first and last row are kept on their own; every bucket in between
+    contributes its lowest and highest value in time order, so the curve's
+    start, end and extremes survive.
+    """
+    last = len(values) - 1
+    if len(values) <= max_points:
+        return list(range(len(values)))
+    bucket_count = (max_points - 2) // 2
+    if bucket_count == 0:
+        return [0, last]
+    step = (len(values) - 2) / bucket_count
+    kept = [0]
+    for bucket in range(bucket_count):
+        start = 1 + int(bucket * step)
+        end = last if bucket == bucket_count - 1 else 1 + int((bucket + 1) * step)
+        if start >= end:
+            continue
+        window = range(start, end)
+        low = min(window, key=values.__getitem__)
+        high = max(window, key=values.__getitem__)
+        kept.extend(sorted({low, high}))
+    kept.append(last)
+    return kept
+
+
 @router.get("/api/live/balances/{account_id}")
-async def get_live_balances(account_id: str) -> dict[str, Any]:
+async def get_live_balances(
+    account_id: str,
+    max_points: int | None = Query(
+        None,
+        ge=2,
+        le=20_000,
+        description=(
+            "Reduce the history to at most this many rows (per-bucket min/max "
+            "equity plus the first and last row). Omit for every row."
+        ),
+    ),
+) -> dict[str, Any]:
     _log_live_endpoint_request(
         "/api/live/balances/{account_id}",
         account_id=account_id,
     )
     records = await asyncio.to_thread(list_live_balances, account_id)
+    if max_points is not None and len(records) > max_points:
+        equities = [float(record.equity) for record in records]
+        records = [records[index] for index in _min_max_bucket_indices(equities, max_points)]
     series: list[dict[str, Any]] = []
     for record in records:
         iso_ts, unix_ts = _vh._serialize_live_timestamp(record.timestamp)

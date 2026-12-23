@@ -298,7 +298,7 @@ def test_live_deployments_crud_endpoints(monkeypatch, isolated_db):
     monkeypatch.setattr(
         viewer.routers.live,
         "update_live_deployment_status",
-        lambda _deployment_id, _status: LiveDeploymentConfig(
+        lambda _deployment_id, _status, *, expected=None: LiveDeploymentConfig(
             id=_deployment_id,
             strategy_name=created_deployment["strategy_name"],
             account_id=created_deployment["account_id"],
@@ -717,11 +717,11 @@ def test_arming_a_deployment_with_an_unresolved_conflict_is_refused(
             "confirmation": {"confirmed_deployment_id": deployment_id},
         },
     )
-    # The conflict gate is cleared, so the refusal now comes from the next gate:
-    # an internal deployment has no viewer arm path (arming internal deployments
-    # is a separate follow-up), which proves the conflict check no longer fires.
-    assert resumed.status_code == 409, resumed.text
-    assert "internal" in resumed.json()["detail"]
+    # The conflict gate is cleared, so the same write now arms this tradeable,
+    # broker-confirmed internal deployment; the conflict check no longer fires.
+    assert resumed.status_code == 200, resumed.text
+    assert resumed.json()["status"] == "ACTIVE"
+    assert database_module.get_live_deployment(deployment_id).status == "ACTIVE"
 
 
 def test_resolving_on_a_missing_deployment_is_a_404_and_is_audited(
@@ -2258,14 +2258,10 @@ def test_arming_an_internal_source_deployment_is_refused_by_the_api(
 ):
     """End-to-end, through the real endpoint.
 
-    The database gate already refuses this, but a refusal the operator sees as a
-    bare 400 after a pointless broker round-trip is not a control they can act
-    on. This asserts the API names the real reason, and that the refusal is
-    audited like every other refused live control.
-
-    Also asserts the broker is never contacted: no account verification can make
-    a deployment without an evaluator capable of trading, so spending a
-    round-trip on it would only hide the actual cause.
+    An internal deployment the daemon would never trade (here: no
+    ``settings.internal_runner_enabled`` opt-in) is refused with the internal
+    strategy runner's own reason, audited like every other refused live
+    control, and without a pointless broker round-trip.
     """
     database_module, _engine, _data_dir = isolated_db_sandbox
     database_module.ensure_live_account("acc-int", "ctrader", is_demo=True)
@@ -2311,8 +2307,7 @@ def test_arming_an_internal_source_deployment_is_refused_by_the_api(
 
     assert response.status_code == 409
     detail = response.json()["detail"]
-    assert "internal" in detail
-    assert "no live evaluator" in detail
+    assert "internal_runner_enabled" in detail
     # The broker was never contacted: the refusal is not a broker problem.
     assert broker_calls == []
     # And the row is untouched.
@@ -3115,7 +3110,7 @@ def test_a_live_control_audit_row_records_who_asked(monkeypatch, isolated_db):
     monkeypatch.setattr(
         viewer.routers.live,
         "update_live_deployment_status",
-        lambda _deployment_id, _status: _deployment_config(_deployment_id, "PAUSED"),
+        lambda _deployment_id, _status, *, expected=None: _deployment_config(_deployment_id, "PAUSED"),
     )
 
     client = TestClient(viewer_main_module.app)
