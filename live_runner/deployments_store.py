@@ -134,14 +134,18 @@ def get_live_deployment(deployment_id: str) -> LiveDeploymentConfig | None:
 
 @dataclass(frozen=True)
 class LiveDeploymentSnapshot:
-    """A deployment as it was read, plus the write stamp that dates the read.
+    """A deployment as it was read, plus what else a check of it relied on.
 
-    The stamp catches what the fields cannot: a row stopped and paused again in the
-    meantime reads the same, but somebody has decided about it since.
+    ``updated_at`` catches what the fields cannot: a row stopped and paused again in
+    the meantime reads the same, but somebody has decided about it since. The account
+    and the unresolved broker order id conflicts live in other tables, so changing
+    them leaves the deployment row untouched.
     """
 
     deployment: LiveDeploymentConfig
     updated_at: datetime
+    account_identity: tuple[str | None, ...]
+    conflicting_broker_order_ids: tuple[str, ...]
 
 
 def get_live_deployment_snapshot(deployment_id: str) -> LiveDeploymentSnapshot | None:
@@ -149,11 +153,29 @@ def get_live_deployment_snapshot(deployment_id: str) -> LiveDeploymentSnapshot |
     init_db()
     with get_session() as session:
         record = session.get(LiveDeploymentModel, deployment_id)
-        return None if record is None else _live_deployment_snapshot(record)
+        return None if record is None else _live_deployment_snapshot(session, record)
 
 
-def _live_deployment_snapshot(record: LiveDeploymentModel) -> LiveDeploymentSnapshot:
-    return LiveDeploymentSnapshot(record.to_live_deployment(), record.updated_at)
+def _live_deployment_snapshot(
+    session: Session, record: LiveDeploymentModel
+) -> LiveDeploymentSnapshot:
+    from live_runner.ledger.store import conflicting_broker_order_ids_of_deployment
+
+    account = session.get(LiveAccountModel, record.account_id)
+    return LiveDeploymentSnapshot(
+        deployment=record.to_live_deployment(),
+        updated_at=record.updated_at,
+        # The plain columns: a stored row the config model refuses must not turn a
+        # comparison into an error.
+        account_identity=(
+            ()
+            if account is None
+            else (account.broker, account.name, account.ctid, account.broker_login)
+        ),
+        conflicting_broker_order_ids=conflicting_broker_order_ids_of_deployment(
+            session, record.id
+        ),
+    )
 
 
 class LiveDeploymentChangedError(RuntimeError):
@@ -161,9 +183,10 @@ class LiveDeploymentChangedError(RuntimeError):
 
     def __init__(self, deployment_id: str, current: LiveDeploymentConfig) -> None:
         super().__init__(
-            f"Deployment {deployment_id} was changed while its resume was being "
-            f"checked (it is now {current.status}); nothing was written. Reload it "
-            "and resume it again if that is still intended."
+            f"Deployment {deployment_id}, its account or its broker order conflicts "
+            f"was changed while its resume was being checked (it is now "
+            f"{current.status}); nothing was written. Reload it and resume it again "
+            "if that is still intended."
         )
         self.current = current
 
@@ -398,7 +421,7 @@ def update_live_deployment_status(
         record = session.get(LiveDeploymentModel, deployment_id)
         if record is None:
             return None
-        if expected is not None and _live_deployment_snapshot(record) != expected:
+        if expected is not None and _live_deployment_snapshot(session, record) != expected:
             raise LiveDeploymentChangedError(deployment_id, record.to_live_deployment())
         if next_status == "ACTIVE" and release_entries_halt:
             # Resuming is the operator's explicit "trade again": it also
@@ -418,6 +441,32 @@ def update_live_deployment_status(
         session.commit()
         session.refresh(record)
     return record.to_live_deployment()
+
+
+
+
+
+def pause_active_live_deployment(deployment_id: str) -> LiveDeploymentSnapshot | None:
+    """Pause a deployment only if it is ACTIVE, and return the row as this left it.
+
+    ``None`` means nothing was written. For a caller that borrows the pause and may
+    have to undo it (the delete endpoint): handing the snapshot back as ``expected``
+    restores ACTIVE only while nobody has decided about the deployment since. Check,
+    write and snapshot share one write lock, so no other writer's change can slip in
+    unnoticed. An entry halt stays in place.
+    """
+    init_db()
+    with get_session() as session:
+        session.connection().exec_driver_sql(_SQLITE_BEGIN_IMMEDIATE)
+        record = session.get(LiveDeploymentModel, deployment_id)
+        if record is None or str(record.status or "").strip().upper() != "ACTIVE":
+            return None
+        _apply_live_deployment_status_row(record, "PAUSED")
+        session.add(record)
+        session.flush()
+        snapshot = _live_deployment_snapshot(session, record)
+        session.commit()
+    return snapshot
 
 
 
