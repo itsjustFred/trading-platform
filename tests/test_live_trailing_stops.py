@@ -2396,6 +2396,16 @@ def test_trailing_timeframes_respect_the_adapters_serve_flag() -> None:
     assert trailing_stops.adapter_live_trailing_timeframes(adapter) == {"1m"}
 
 
+def test_trailing_offers_no_timeframe_an_adapter_does_not_declare() -> None:
+    """#765: the base default serves nothing, so trailing is refused up front."""
+    from tests.helpers.adapter import FakeLiveAdapter
+
+    class _Undeclared(FakeLiveAdapter):
+        broker_name = "alpaca"
+
+    assert trailing_stops.adapter_live_trailing_timeframes(_Undeclared()) == frozenset()
+
+
 def test_adapter_live_trailing_timeframes_fail_closed_on_adapter_error() -> None:
     """An adapter whose capability read raises resolves to no timeframes,
     never propagates the error into the trailing scheduler."""

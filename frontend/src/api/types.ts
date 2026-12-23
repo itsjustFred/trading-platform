@@ -52,7 +52,7 @@ export interface RunBacktestRequest {
   max_position_pct?: number;
   max_leverage?: number;
   modeling_resolution?: string;
-  parameters?: Record<string, number | string>;
+  parameters?: Record<string, number | string | boolean>;
   /** Explicit cost declarations (#635), shaped like the job spec's cost
    * fields. Omit for today's behaviour; declaring the same cost in
    * `parameters` too is refused with a 422. */
@@ -141,6 +141,7 @@ export interface Trade {
   duration: string;
   bars_held?: number;
   holding_bars?: number;
+  r_multiple?: number | null;
   exits?: TradeExitView[];
   meta?: TradeMeta;
 }
@@ -206,6 +207,8 @@ export interface DataCheckResponse {
 export interface IndicatorPoint {
   time: number;
   value: number | null;
+  /** 1 (up) / -1 (down), only on a line that switches sides (Supertrend). */
+  direction?: 1 | -1;
 }
 
 export interface IndicatorStyle {
@@ -223,6 +226,8 @@ export interface IndicatorSeriesView {
   color?: string;
   lineStyle?: number;
   pane?: string;
+  /** True when the viewer derived the series from the strategy source, not recorded by the run. */
+  auto_detected?: boolean;
 }
 
 export interface BacktestInfo {
@@ -245,6 +250,24 @@ export interface BacktestInfo {
   created_at: string;
   trade_count: number;
   parameters: Record<string, StrategyParameterValue>;
+  /** Risk settings recorded by the run (used to prefill `?from=<backtest_id>`). */
+  risk_config?: {
+    risk_per_trade_pct?: number | null;
+    max_position_exposure_pct?: number | null;
+    max_leverage?: number | null;
+    modeling_resolution?: string | null;
+  };
+  /**
+   * The run's rule set as configured (`meta.data.rules_config`, or rebuilt from a
+   * legacy run's resolved `meta.data.rules`); `{}` = no rules.
+   */
+  rules?: Record<string, unknown>;
+  /** True when the run had rules that could not be rebuilt for a re-run. */
+  rules_unrecoverable?: boolean;
+  /** True when `rules` was rebuilt from a legacy run's resolved values (approximate). */
+  rules_rebuilt?: boolean;
+  /** Resolved slippage models per symbol (`meta.data.slippage`). */
+  slippage?: Record<string, unknown>;
   has_equity_curve: boolean;
   has_indicators: boolean;
 }
@@ -257,10 +280,45 @@ export interface OptimizationParameterRange {
   choices?: Array<number | string | boolean>;
 }
 
-export interface OptimizationRunRequest {
+/**
+ * Every objective spelling `runner/optimizer.py::TARGET_METRIC_ALIASES` accepts.
+ * `p_value` is the only minimise-direction metric.
+ */
+export type OptimizationTargetMetric =
+  | "sharpe"
+  | "sharpe_ratio"
+  | "sortino"
+  | "sortino_ratio"
+  | "calmar"
+  | "calmar_ratio"
+  | "net_profit"
+  | "total_pnl"
+  | "cagr"
+  | "win_rate"
+  | "profit_factor"
+  | "psr"
+  | "p_value"
+  | "total_return";
+
+/** Optional tuning knobs of `OptimizationConfig`; omitted keys use the backend default. */
+export interface OptimizationTuningFields {
+  risk_adjust_objective?: boolean;
+  min_trades_for_full_credit?: number;
+  drawdown_penalty_weight?: number;
+  embargo_days?: number;
+  embargo_pct?: number;
+  walk_forward_splits?: number;
+  test_top_fraction?: number;
+  max_train_validation_degradation?: number;
+  min_deflated_sharpe?: number;
+  min_oos_daily_observations?: number;
+}
+
+export interface OptimizationRunRequest extends OptimizationTuningFields {
   base_backtest_id: string;
-  target_metric: "sharpe" | "net_profit" | "calmar" | "cagr" | "win_rate";
+  target_metric: OptimizationTargetMetric;
   n_trials: number;
+  /** Fractions in [0, 1]; the three split fields sum to 1. */
   train_split_pct: number;
   validation_split_pct?: number;
   test_split_pct?: number;
@@ -325,7 +383,13 @@ export interface ThreeWayTestDistribution {
   median_target_metric: number;
   target_metric: string;
   spearman_validation_to_test: number;
-  ranked_by_test: Array<Record<string, unknown>>;
+  /** One row per trial in the validation top set, ranked by test (`runner/optimizer.py`). */
+  ranked_by_test: Array<{
+    number: number;
+    validation_rank: number;
+    test_rank: number;
+    test_metric_value: number | null;
+  }>;
   note: string;
 }
 
@@ -471,6 +535,17 @@ export interface OptimizationDetail {
   three_way?: ThreeWayPayload;
 }
 
+export interface RejectedSignalEntry {
+  time?: string;
+  symbol?: string;
+  reason?: string;
+}
+
+export interface RejectedSignalsStat {
+  count: number;
+  entries?: RejectedSignalEntry[];
+}
+
 export interface BacktestStats {
   // null when the producer could not measure the figure (named in the stats'
   // undefined_metrics); the card renders an em dash instead of a measured 0.
@@ -507,6 +582,8 @@ export interface BacktestStats {
   ruin_time?: string | null;
   /** Why each unmeasured figure is missing, keyed by payload field name. */
   missing_reasons?: Record<string, string>;
+  /** #801: entries skipped because their sizing stop equalled the entry price. */
+  rejected_signals?: RejectedSignalsStat | null;
   [key: string]: unknown;
 }
 
@@ -576,6 +653,12 @@ export interface Service {
    * "is it still trying?". Mirrors `shared.models.Service`.
    */
   last_attempt_at?: string | null;
+  /** Seconds since `last_activity`; null when unknown. */
+  last_activity_age_seconds?: number | null;
+  /** Seconds since `last_attempt_at`; null when unknown. */
+  last_attempt_age_seconds?: number | null;
+  /** True when `last_activity` is missing or older than the registry's 120s stale threshold. */
+  is_stale?: boolean;
   /** discord_bot rows are retired: Discord signal ingestion was removed. */
   retired?: boolean;
   created_at: string;
@@ -669,6 +752,14 @@ export interface LiveDeploymentConfig {
   entries_halted?: boolean;
   entries_halted_at?: string | null;
   entries_halted_by?: string | null;
+  /**
+   * Unresolved broker order id conflicts for this deployment (#126). `null` when
+   * the response did not read the conflict ledger, `[]` when it read none.
+   */
+  broker_order_conflicts?: Record<string, unknown>[] | null;
+  broker_order_conflicts_truncated?: boolean;
+  /** Not ACTIVE and carrying a broker order id conflict: the pause is not the operator's. */
+  halted_for_broker_order_conflict?: boolean;
   signal_source_type?: LiveSignalSource;
   signal_source_id?: string | null;
   symbol_filter?: string[];
@@ -809,6 +900,13 @@ export interface LiveAccountStats {
   total_pnl: number | null;
   pnl_complete?: boolean;
   price_unknown_count?: number;
+  /**
+   * #784: false when a closing fill has no stored pip_value on a broker whose
+   * qty unit is not account currency per 1.0 price move (cTrader). The money
+   * figures are then unknown, not wrong; win/loss counts still report.
+   */
+  pip_value_complete?: boolean;
+  pip_value_missing_count?: number;
   total_commission?: number | null;
   commission_unknown_count?: number;
   commission_corrupt_count?: number;
@@ -857,8 +955,26 @@ export interface LiveTradeSlippage {
   broker_ack_at?: string | null;
   /** null: the filled size was not stated or is not usable (G22). */
   filled_qty: number | null;
+  /**
+   * #784: account-currency value of one filled_qty unit per 1.0 price move.
+   * null on rows written before the column existed or when the best-effort
+   * lookup failed; on a pip-value-required account that makes money unknown.
+   */
+  pip_value?: number | null;
   /** null: the fee is not known yet (Alpaca posts crypto fees end of day); not a zero fee. */
   commission: number | null;
+  /**
+   * #799: realized PnL of the round trip this fill closed, computed once on
+   * the server (broker-side closes included). null on an opening fill or when
+   * the figure is unknown (see `realized_pnl_missing_reason`); 0 only for a
+   * measured breakeven close.
+   */
+  realized_pnl?: number | null;
+  /** Why `realized_pnl` is unknown: missing fill price, missing pip value,
+   *  or a fill the ledger cannot match to the position it moved. */
+  realized_pnl_missing_reason?: "price" | "pip_value" | "position" | null;
+  /** Sign of the closed round trip; kept when only the money scale is unknown. */
+  realized_outcome?: "win" | "loss" | "breakeven" | null;
   position_size?: number | null;
   risk_amount?: number | null;
   risk_percent?: number | null;
@@ -880,6 +996,12 @@ export interface LiveTradesResponse {
   account_id: string;
   deployment_ids: string[];
   trades: LiveTradeSlippage[];
+  /**
+   * #784: true when the account's broker qty unit is not account currency per
+   * 1.0 price move (cTrader) or the broker is unknown, so a fill without
+   * `pip_value` has unknown money. Only an explicit false skips it.
+   */
+  pip_value_required?: boolean;
 }
 
 export interface LiveDashboardAccount extends LiveAccount {
@@ -1011,6 +1133,7 @@ export interface BacktestListItem {
 export interface BacktestMetadataItem {
   id: string;
   strategy_name: string;
+  strategy_slug?: string;
   symbols: string[];
   timeframe: string;
   total_return: number | null;
@@ -1156,6 +1279,8 @@ export interface MatrixGridRow {
   finished_at?: string | null;
   duration_minutes?: number | null;
   total_trades: number;
+  /** Entries refused because their stop equalled the entry price (#801); null = unknown. */
+  rejected_signals?: number | null;
   total_pnl?: number | null;
   net_profit_pct?: number | null;
   sharpe?: number | null;
@@ -1520,6 +1645,12 @@ export interface PortfolioComponent {
   trade_count?: number;
   win_rate?: number;
   wins?: number;
+  /**
+   * Correlation of this component's daily returns to the combined portfolio
+   * (`viewer/routers/portfolios.py::_component_correlations_to_portfolio`).
+   * null/absent = unknown (flat stream, or a portfolio created before it was stored).
+   */
+  correlation_to_portfolio?: number | null;
 }
 
 export interface PortfolioSummary {

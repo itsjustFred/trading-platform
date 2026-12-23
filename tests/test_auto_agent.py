@@ -258,6 +258,27 @@ def test_run_auto_agent_retries_only_step_three_after_screening_failure(tmp_path
     assert "screening" in str(llm_calls[3]["prompt"])
 
 
+def test_run_auto_agent_screens_the_bytes_it_writes(tmp_path, monkeypatch):
+    """Generated text can hide a call that only the coding line reveals."""
+    _setup_agent(monkeypatch, tmp_path)
+    _install_fake_provider(monkeypatch, [STEP_ONE_MARKDOWN, STEP_TWO_META, STEP_THREE_CODE])
+    monkeypatch.setattr(
+        auto_agent,
+        "_assemble_strategy_module",
+        lambda _meta, _body: "# coding: utf-7\nvalue = +AGU-val('1')\n",
+    )
+
+    with pytest.raises(RuntimeError, match="safety screening"):
+        auto_agent.run_auto_agent(
+            "strategy.entry('Long', strategy.long)",
+            strategy_name="Hidden Agent",
+            max_iterations=1,
+            log=lambda *args, **kwargs: None,
+        )
+
+    assert not list((tmp_path / "strategies").rglob("*.py"))
+
+
 def test_normalize_strategy_meta_accepts_list_tags():
     normalized = auto_agent._normalize_strategy_meta(
         {

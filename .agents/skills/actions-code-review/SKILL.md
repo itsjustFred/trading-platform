@@ -14,7 +14,7 @@ You run unattended in CI. Nobody answers questions. The workflow posts your fina
 
 ## Non-negotiables
 
-1. **Read only.** Do not edit files or change git state. If a fix is needed, write it into the finding.
+1. **Read only.** Do not create or edit files or change git state. If a fix is needed, write it into the finding.
 2. **Run nothing that executes repo code.** No tests, linters, builds, scripts or package managers. Allowed: file read and search tools, `ls`, `cat`, `grep`/`rg`, `find`, `git diff/show/log/blame`. When a finding depends on runtime behaviour, mark it `possible` and name what would settle it.
 3. **Never post yourself.** Do not post, label, approve or comment via `gh` or any API.
 4. **One pass, no subagents.**
@@ -99,6 +99,8 @@ Judgement calls. Each item says *what it is → how to fix* and names what the n
 - **Cap 15 findings.** All BLOCKERs are always listed. Drop NITs first, then SHOULD-FIXes, and say how many you dropped.
 
 ## Output
+
+The report is your final message, never a file: do not write it to a file, in the checkout or anywhere else. The workflow reads only your final message, and an extra file in the checkout fails the job. Do not end with a recap instead of the report.
 
 Your final message is exactly this block, with no preamble and at most 1,200 words. Do not wrap it in a code fence; the fence below only marks the template. Leave out severity sections that have no findings. With no findings at all, write `No findings.` in their place.
 

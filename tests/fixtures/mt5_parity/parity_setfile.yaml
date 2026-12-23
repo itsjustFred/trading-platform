@@ -1,0 +1,15 @@
+version: 1
+ea: IntradayVolatilityBreakout.mq5
+# Fixture for tests/test_mt5_parity_setfile_plan.py (#759), copied next to the
+# strategy's EA in a temporary strategies/ tree. parity_setfile.set is written in
+# the shape MT5 saves: UTF-16LE with BOM, [Tester] + [TesterInputs], optimisation
+# ranges on every line.
+setfile: parity_setfile.set
+model: 1
+reason: >-
+  Fixture only, not a parity run target.
+runs:
+  - symbol: EURUSD
+    tf: H1
+    from: "2024-01-02"
+    to: "2024-01-31"

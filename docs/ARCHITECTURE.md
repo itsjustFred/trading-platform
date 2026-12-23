@@ -76,7 +76,16 @@ LLM-generated strategy code is untrusted until a human approves it: drafts are
 statically screened (`runner/codegen_safety.py`), marked, and only runnable
 after a SHA256-bound approval (`runner/approval_gate.py`,
 `POST /api/strategies/{file}/approve`) — any change to the file after approval
-invalidates it. Any new execution route for generated
+invalidates it. Loaders go through
+`runner/approval_gate.py::execute_strategy_module`: the file is read once, that
+snapshot is screened and hashed, and the same bytes are compiled in memory, so
+neither a swap after the check nor a `__pycache__` entry can change the code that
+runs. The native engine and the live runner take the `STRATEGY_META` parameter
+defaults from that snapshot too. Parameters a caller resolved earlier (CLI, job
+spec) are inputs of the run: they are recorded with it, the approval does not
+cover them.
+The module is registered in `sys.modules` under a name that is unique per file.
+Any new execution route for generated
 strategy files MUST call `runner.approval_gate.require_generated_strategy_approval`
 (or `runner.auto_agent.run_validated_backtest`) before importing or executing
 the module. Engine adapters and grid entry points re-check the approval as a

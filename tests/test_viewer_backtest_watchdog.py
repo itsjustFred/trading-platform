@@ -296,5 +296,3 @@ def test_run_reports_timeout_reason_not_kill_exit_code(
     assert "timed out after 0" in error_text, (
         f"failure reason must name the timeout budget, got: {error_text!r}"
     )
-
-

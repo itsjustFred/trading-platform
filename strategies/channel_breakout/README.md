@@ -3,7 +3,7 @@
 ## Quelle
 - Original: `Intraday Channel Breakout nt8.txt` (NQ 5 min US Equities RTH, bi-direktional mit EMA-Filter, Gap-Filter, Trailing-ATR-Stop)
 - Discord: `https://discord.com/channels/1230977283888648315/1383712509831155782/1388096847498707044`
-- Version: 1.2.0 (Session-Close eine Bar frueher fuer Next-Open-Fills; keine Market-Close-exit_price)
+- Version: 1.2.1 (1.2.1: ein Entry aus dem Warm-up vor dem Trading-Start oeffnet keine simulierte Position mehr, #849; 1.2.0: Session-Close eine Bar frueher fuer Next-Open-Fills; keine Market-Close-exit_price)
 - Konvertiert: 2026-03-08, source-faithful Fix: 2026-09-09
 
 ## Kernlogik

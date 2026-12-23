@@ -62,6 +62,112 @@ documented here.
 *Post-#318 the native engine is the only backtest engine; "live" below is
 the live-trading path, not a selectable backtest engine.*
 
+- **native (`TradeEngine`)**: the flag caps one position's notional at
+  realized cash `× max_position_exposure_pct`; **unset means "bounded by
+  `max_leverage`"** — the maintainer-decided semantics (improvement-run N01
+  follow-up): 1.0x equity when leverage is unset/1, up to `max_leverage`x
+  when declared, so notional above 100% of equity needs no explicit value.
+  An explicit value always wins. The aggregate `RiskConfig.max_total_exposure`
+  remains the risk engine default (`0.05`). `max_leverage` is an independent
+  ceiling.
+  Both sizing branches floor the sized quantity onto the declared
+  `lot_step` grid (`runner/engine_pkg/trading_engine.py::_floor_to_lot_grid`,
+  the same shared floor the leverage clamp uses): the fixed-risk branch always did, and #746
+  extended it to the percent-risk path so MT5-parity percent sizing
+  produces broker-grid sizes like `MathFloor(lot/step)*step`. With
+  neither a `lot_step` nor a `rules.broker_volume` rule configured the size
+  is untouched; the rule brings its own grid and replaces `lot_step`.
+  A size reduced by one of the notional caps is floored again. The size
+  estimated when an order is created is not floored on the percent-risk
+  path: the fill sets the final size, and a floored estimate could drop an
+  order whose fill-time size is at least one step. On multi-symbol runs the
+  shared-equity replay re-scales the size from before that floor
+  (`trade.meta["unfloored_quantity"]`) and floors the result onto
+  `trade.meta["lot_step"]` once. Flooring the filled size a second time would
+  cost a whole step for any small loss of shared equity. A trade left with less than one step is
+  dropped and counted on `stats["lot_step_dropped"]` and
+  `meta.data["shared_equity"]["lot_step_dropped"]`.
+  Since #347 the leverage check is MT5-style: the order's margin
+  (notional / `max_leverage`) must fit **free margin** — mark-to-market
+  equity minus the margin already used by open positions — and an order that
+  would need more leverage than the broker maximum is clamped down (floored
+  to `lot_step` when it binds) instead of refused. The exposure cap itself
+  stays on realized cash.
+  Two documented limitations of the native free-margin check:
+  - **Per symbol, not per account.** `TradeEngine` runs once per symbol, so
+    in multi-symbol native runs each engine judges its order against its own
+    equity and positions; margin used by other symbols' positions is
+    invisible to it (pre-existing for the leverage cap, now stated for the
+    free-margin rule).
+  - **Pending orders hold no margin.** Several pending orders created on the
+    same bar are each judged against the full free margin, so with
+    pyramiding they can jointly exceed it — the same convention MT5 applies
+    to pending orders.
+  `fixed_risk_amount` (the MT5-alignment sizing protocol) routes through the
+  same `RiskEngine.calculate_position_size` via `risk_amount_override` on a
+  dedicated engine instance: `max_positions` (pending orders included) and
+  the aggregate `max_total_exposure` ceiling — which clamps the declared
+  amount to the remaining exposure budget — apply, with their own
+  configurable limits (`fixed_risk_max_positions`,
+  `fixed_risk_max_total_exposure`). `None` on either field means UNCAPPED —
+  the settled parity-safe default, because the MT5 EA the protocol mirrors
+  applies neither cap; setting a
+  field opts that one cap back in. Both fields are **refused on
+  multi-symbol runs** — at spec load by `runner.job.JobSpec`
+  (`symbols_mode: together` baskets) and, for every other entry point, at
+  `runner.run_request::build_backtest_config`, the seam `runner.cli run`,
+  `run_job` and the grid/matrix/walk-forward
+  builders share: each symbol gets its own engine and `RiskEngine`, so
+  the ceiling would bind per symbol rather than to the basket (#556).
+  `fixed_risk_amount = 0` is the #170
+  "off" idiom: the order falls through to pct sizing like an absent key,
+  while NaN/inf/negative amounts raise `ValueError`. Open
+  risk is measured in account currency: each position contributes
+  `|entry - stop| * qty * (tick_value / tick_size)`, and positions sized on
+  an explicit `stop_distance` carry their declared per-unit risk instead of
+  being re-measured against `|entry - stop|` — except once the stop has
+  trailed off its sizing value (breakeven/locked profit), where the smaller
+  of the declared per-unit risk and the current `|entry - stop|` counts.
+  The accepted quantity is
+  recomputed in the legacy MT5 order `(risk / distance) *
+  (tick_size / tick_value)` so unclamped sizes are bit-identical to the
+  pre-#279 formula; the per-position notional cap and the free-margin
+  leverage clamp are unchanged. `min_lot` is applied after the exposure
+  clamp, so a sub-minimum size can be raised back above the remaining
+  risk budget — pre-existing behaviour shared with the pct path. For the
+  shared-equity replay, an unclamped fixed-risk
+  quantity stays absolute-$ while a clamp-bound one is marked
+  equity-proportional and re-scaled; an equity-proportional ruled quantity
+  is re-scaled from the
+  size before the fill-time floor (`trade.meta["unfloored_quantity"]`) and
+  floored once onto the grid stamped on `trade.meta["broker_volume"]` (a
+  trade without that size raises; a `refuse`-mode trade landing below the
+  minimum, or any trade without a positive finite size, is dropped, counted on
+  `meta.data["shared_equity"]["broker_volume_dropped"]`; exit legs
+  scale by the same ratio but keep the legacy 4-decimal round — they
+  are bookkeeping that must sum back to the position quantity, not
+  entry orders the broker grid governs).
+  The `rules.broker_volume` run rule (#431, `docs/backtest_job_spec.md`
+  "Rule sets") can replace that raise with live parity: `mode: refuse`
+  floors the sized volume onto the broker step grid and skips — counting
+  in `stats["broker_volume_refusals"]` — any entry below the broker
+  minimum, exactly as the live `_resolve_order_volume` refusal does;
+  `mode: round_up` is the same raise as `min_lot`. Only a real
+  sub-minimum volume counts as a refusal: a RiskEngine rejection
+  (`missing_stop`, `max_positions`, …) returns before the rule runs, and
+  a zero produced by the leverage/free-margin clamp is a margin
+  rejection, not a broker-volume one. The rule binds at the fill-time
+  re-size only — every order type's creation-time size is an estimate
+  priced at the signal close, so it never floors, raises, or counts
+  there. The resolved grid is denominated
+  in the fixed-risk sizing unit; on a run whose declared tick pair makes
+  that unit lots (`tick_value / tick_size == units_per_lot`, the MT5
+  convention), the pct path applies the `pip_value`-converted copy in
+  base units — see `docs/backtest_job_spec.md` "Rule sets". Note the
+  pct-sizing path never had a `min_lot` raise, so under a rule
+  `round_up` raises a sub-minimum pct-sized volume pre-cap too —
+  `round_up` means "raise to the minimum", not a bit-exact replay of
+  either legacy path.
 - **live**: `risk_per_trade_pct` maps to
   `RiskConfig.max_risk_per_trade`; the exposure request maps to
   `RiskConfig.max_total_exposure`. `RiskConfig.max_notional_per_trade`

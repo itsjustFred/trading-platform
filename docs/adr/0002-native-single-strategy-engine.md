@@ -159,4 +159,3 @@ instead, along with its viewer routes and CLI paths; and the #484 status
 note that "signal replay stays" no longer holds. The 2026-12-11 #318
 maintainer decision extends native-only to every non-native engine and
 product path.
-

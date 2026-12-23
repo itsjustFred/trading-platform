@@ -7,7 +7,6 @@ import errno
 import json
 import math
 import os
-import re
 import stat
 import subprocess
 import sys
@@ -17,7 +16,6 @@ import traceback
 import uuid
 from collections.abc import Iterator
 from dataclasses import dataclass
-from datetime import datetime
 from pathlib import Path
 from typing import (
     Any,
@@ -705,18 +703,6 @@ def _delete_backtest_with_artifacts(backtest_id: str) -> dict[str, Any]:
         _remove_backtest_meta_cache(normalized_id)
     return result
 
-def _parse_request_date(value: str, *, field_name: str, end_of_day: bool = False) -> datetime:
-    text = str(value or "").strip()
-    if not text:
-        raise HTTPException(status_code=400, detail=f"{field_name} is required")
-    parsed = pd.to_datetime(text, utc=True, errors="coerce")
-    if pd.isna(parsed):
-        raise HTTPException(status_code=400, detail=f"Invalid {field_name}: {value}")
-    timestamp = pd.Timestamp(parsed)
-    if end_of_day and re.fullmatch(r"\d{4}-\d{2}-\d{2}", text):
-        timestamp = timestamp + pd.Timedelta(days=1) - pd.Timedelta(microseconds=1)
-    return timestamp.to_pydatetime()
-
 def _returns_from_equity_curve(equity_curve: list[_vh.EquityPoint]) -> pd.Series:
     if len(equity_curve) < 2:
         raise ValueError("Backtest has insufficient equity history for CAPM")
@@ -923,6 +909,34 @@ def _matrix_result_response(filename: str, *, not_found_detail: str) -> _MatrixC
         },
     )
 
+_ARTIFACT_IDENTITY_CACHE: dict[str, tuple[tuple[int, int], dict[str, Any] | None]] = {}
+_ARTIFACT_IDENTITY_CACHE_LOCK = threading.Lock()
+
+
+def _artifact_identity(artifact: Path) -> dict[str, Any] | None:
+    """``read_identity`` for a grid artifact, re-read only when the file changes.
+
+    Artifacts can hold tens of thousands of trades, so parsing all of them on
+    every overview request took most of a minute. The identity lives inside
+    the file, so (mtime, size) is a sound key; the data fingerprints it names
+    are still re-checked by ``data_staleness_reason`` on every call.
+    """
+    key = str(artifact)
+    try:
+        stat = artifact.stat()
+    except OSError:
+        return read_identity(artifact)
+    signature = (int(stat.st_mtime_ns), int(stat.st_size))
+    with _ARTIFACT_IDENTITY_CACHE_LOCK:
+        cached = _ARTIFACT_IDENTITY_CACHE.get(key)
+    if cached is not None and cached[0] == signature:
+        return cached[1]
+    identity = read_identity(artifact)
+    with _ARTIFACT_IDENTITY_CACHE_LOCK:
+        _ARTIFACT_IDENTITY_CACHE[key] = (signature, identity)
+    return identity
+
+
 def _stale_grid_findings(
     rows: list[dict[str, Any]], *, source: str
 ) -> list[dict[str, Any]]:
@@ -959,7 +973,7 @@ def _stale_grid_findings(
                 {"row": label or output, "output": output, "reason": "artifact is gone"}
             )
             continue
-        reason = data_staleness_reason(read_identity(output))
+        reason = data_staleness_reason(_artifact_identity(artifact))
         if reason:
             findings.append(
                 {"row": label or output, "output": output, "reason": reason}
@@ -1082,7 +1096,7 @@ def _matrix_grid_row_with_trades(row: dict[str, Any], *, trades_limit: int) -> d
 
 @router.get("/api/backtests/matrix/summary")
 async def get_backtest_matrix_summary() -> dict[str, Any]:
-    return _matrix_summary_payload()
+    return await asyncio.to_thread(_matrix_summary_payload)
 
 @router.get("/api/backtests/matrix/matrix.csv", response_class=_MatrixCsvResponse)
 async def get_backtest_matrix_csv() -> _MatrixCsvResponse:
@@ -1099,6 +1113,12 @@ async def get_grid_strategy_detail(
     strategy_id: str,
     trades_limit: int = Query(default=3, ge=0, le=20),
 ) -> dict[str, Any]:
+    # The staleness check reads every grid artifact; on the event loop it
+    # froze every other request for as long as that took.
+    return await asyncio.to_thread(_grid_strategy_payload, strategy_id, trades_limit)
+
+
+def _grid_strategy_payload(strategy_id: str, trades_limit: int) -> dict[str, Any]:
     payload = _load_matrix_grid_overview_payload()
     normalized_strategy = str(strategy_id or "").strip()
     include_all = normalized_strategy.lower() in {"", "all", "*"}
@@ -1997,11 +2017,35 @@ def _replay_timeframe(result: _vh.BacktestResult) -> str:
     raw = configured[0] if configured else "1h"
     return _vh.normalize_timeframe(str(raw or "1h"))
 
+#: Bars kept around the backtest window, for the chart and indicator warm-up.
+_BACKTEST_RANGE_PAD = pd.Timedelta(days=7)
+
+def _load_backtest_ohlcv_df(
+    symbol: str, timeframe: str, result: _vh.BacktestResult
+) -> pd.DataFrame | None:
+    """The whole series, or the backtest window when the series is too large (#805)."""
+    df = _vh.legacy_viewer._load_ohlcv_df(symbol, timeframe)
+    if df is not None:
+        return df
+    bounds = pd.to_datetime(
+        pd.Series([str(result.meta.backtest_start or ""), str(result.meta.backtest_end or "")]),
+        utc=True,
+        errors="coerce",
+        format="ISO8601",
+    )
+    if bounds.isna().any():
+        return None
+    return _vh.legacy_viewer._load_ohlcv_df(
+        symbol,
+        timeframe,
+        time_range=(bounds[0] - _BACKTEST_RANGE_PAD, bounds[1] + _BACKTEST_RANGE_PAD),
+    )
+
 def _load_symbol_ohlcv_with_details(
     symbol: str, timeframe: str, result: _vh.BacktestResult
 ) -> tuple[pd.DataFrame | None, dict[str, Any] | None]:
     """Load a symbol frame, or the user-facing missing-data details for it."""
-    df = _vh.legacy_viewer._load_ohlcv_df(symbol, timeframe)
+    df = _load_backtest_ohlcv_df(symbol, timeframe, result)
     if df is None or len(df) == 0:
         return None, _vh.legacy_viewer._missing_ohlcv_details(
             symbol,
@@ -2011,10 +2055,11 @@ def _load_symbol_ohlcv_with_details(
         )
     return df, None
 
-def _detect_indicators_for_result(result: _vh.BacktestResult) -> dict[str, Any]:
-    """Indicator specs detected from the result's first strategy, if any."""
+def _detect_indicators_for_result(result: _vh.BacktestResult) -> list[dict[str, Any]]:
+    """Indicator specs detected from the result's first strategy, resolved with the run's parameters."""
     strategy_identifier = result.meta.strategies[0] if result.meta.strategies else ""
-    return _vh.legacy_viewer._detect_indicators(strategy_identifier)
+    params = result.meta.parameters if isinstance(result.meta.parameters, dict) else {}
+    return _vh.legacy_viewer._detect_indicators(strategy_identifier, params)
 
 def _slice_replay_ohlcv(df: pd.DataFrame, trade_payloads: list[dict[str, Any]]) -> pd.DataFrame:
     if df is None or len(df) == 0:
@@ -2184,7 +2229,6 @@ def _replay_ohlcv_by_symbol(
 def _replay_indicators(
     result: _vh.BacktestResult,
     timeframe: str,
-    trades: list[dict[str, Any]],
     ohlcv_by_symbol: dict[str, list[dict[str, Any]]],
     primary_symbol: str,
 ) -> list[dict[str, Any]]:
@@ -2197,16 +2241,14 @@ def _replay_indicators(
     if not detected:
         return indicators
 
-    df = _vh.legacy_viewer._load_ohlcv_df(primary_symbol, timeframe)
+    df = _load_backtest_ohlcv_df(primary_symbol, timeframe, result)
     if df is None or len(df) == 0:
         return indicators
 
-    primary_trades = [
-        trade for trade in trades if str(trade.get("symbol") or "").upper() == primary_symbol.upper()
-    ]
-    replay_df = _slice_replay_ohlcv(df, primary_trades)
+    # On all bars, as the strategy did: a long replay only shows windows around the
+    # trades, and an EMA or Supertrend run over those joined pieces is a different line.
     ohlcv_times = [row["time"] for row in ohlcv_by_symbol[primary_symbol]]
-    return _vh.legacy_viewer._compute_indicators(replay_df, detected, ohlcv_times)
+    return _vh.legacy_viewer._compute_indicators(df, detected, ohlcv_times)
 
 def _replay_payload(backtest_id: str) -> dict[str, Any]:
     result = _vh._load_result(backtest_id)
@@ -2225,7 +2267,7 @@ def _replay_payload(backtest_id: str) -> dict[str, Any]:
             raise HTTPException(status_code=404, detail=detail)
 
         primary_symbol = next(iter(ohlcv_by_symbol))
-        indicators = _replay_indicators(result, timeframe, trades, ohlcv_by_symbol, primary_symbol)
+        indicators = _replay_indicators(result, timeframe, ohlcv_by_symbol, primary_symbol)
 
         if indicators and ohlcv_by_symbol.get(primary_symbol):
             symbol_ohlcv = ohlcv_by_symbol[primary_symbol]
@@ -2270,7 +2312,7 @@ def _backtest_ohlcv_payload(backtest_id: str) -> dict[str, Any]:
 
     ohlcv_data: dict[str, Any] = {}
     for symbol in symbols[:10]:
-        df = _vh.legacy_viewer._load_ohlcv_df(symbol, timeframe)
+        df = _load_backtest_ohlcv_df(symbol, timeframe, result)
         if df is not None:
             ohlcv_data[symbol] = _vh.legacy_viewer._df_to_ohlcv_records(df)
     return ohlcv_data
@@ -2307,6 +2349,7 @@ def _compare_backtests_payload(ids: str) -> dict[str, Any]:
                     ),
                     "equity_curve": eq_pairs,
                     "drawdown_curve": dd_pairs,
+                    "symbols": list((result.meta.data or {}).get("symbols") or []),
                     "stats": stats,
                     "trades": {
                         "total_trades": len(result.trades),

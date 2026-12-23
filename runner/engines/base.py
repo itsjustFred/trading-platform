@@ -20,7 +20,11 @@ from runner.engines import contract
 from runner.engines.rules import BacktestRuleSet
 from shared.logging import get_logger
 from shared.models import VALID_TIMEFRAMES, BacktestResult
-from shared.strategy_registry import load_strategy_meta_strict, read_strategy_source
+from shared.strategy_registry import (
+    load_strategy_meta_strict,
+    read_strategy_source,
+    strategy_meta_from_source,
+)
 
 logger = get_logger("runner.engines.base")
 
@@ -346,8 +350,15 @@ class BacktestConfig(BaseModel):
 def resolve_strategy_parameters(
     strategy_path: str | Path,
     overrides: dict[str, Any] | None,
+    *,
+    source_bytes: bytes | None = None,
 ) -> dict[str, Any]:
-    """Merge STRATEGY_META.parameters defaults with explicit overrides."""
+    """Merge STRATEGY_META.parameters defaults with explicit overrides.
+
+    Pass ``source_bytes`` (``approval_gate.strategy_source_bytes``) once the
+    strategy is loaded: the defaults then belong to the code that was checked,
+    whatever happened to the file since. Without it the file is read.
+    """
     resolved = Path(strategy_path).resolve()
     try:
         # The run already trusts this explicit path (it is about to be imported
@@ -356,7 +367,11 @@ def resolve_strategy_parameters(
         # same convention read_strategy_source documents. Metadata that cannot
         # be loaded is a hard failure: running on overrides alone would
         # silently drop every STRATEGY_META.parameters default.
-        meta = load_strategy_meta_strict(resolved, resolved.parent)
+        meta = (
+            load_strategy_meta_strict(resolved, resolved.parent)
+            if source_bytes is None
+            else strategy_meta_from_source(source_bytes, resolved)
+        )
     except ValueError:
         # Already names the strategy path and the cause; wrapping it again
         # would only duplicate both ("cannot resolve ...: cannot load ...").
