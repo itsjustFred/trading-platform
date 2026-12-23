@@ -79,8 +79,8 @@ from runner.fees import (
 )
 from runner.run_request import EngineRunRequest, build_engine_run
 from runner.slippage import (
-    SLIPPAGE_CAPABLE_ENGINES,
     assert_slippage_supported,
+    engine_supports_slippage,
     resolve_slippage_model,
 )
 from runner.stats import merge_canonical_stats
@@ -500,7 +500,7 @@ class JobSpec(BaseModel):
     modeling_resolution: str = "open_close"
     #: Signal-exit fill convention (#153/#208). ``None`` leaves the choice to
     #: the shared builder, which declares the engine's default (``next_open``
-    #: on native, the legacy ``close`` on the frozen engines); an explicit
+    #: on native, the only engine since #318); an explicit
     #: value passes through to ``BacktestConfig`` like every other engine knob.
     signal_exit_fill: Literal["next_open", "close"] | None = None
     #: Risk/exit guards the shared engine request carries. ``None`` leaves the
@@ -1277,7 +1277,7 @@ def annotate_job_result(
     result.meta.data["pnl_basis"] = {
         "pnl": "gross",
         "net_pnl": "net_after_fees",
-        "slippage_embedded": engine_name in SLIPPAGE_CAPABLE_ENGINES,
+        "slippage_embedded": engine_supports_slippage(engine_name),
     }
     result.meta.data.setdefault(
         "slippage",
@@ -1285,7 +1285,7 @@ def annotate_job_result(
             "models": {},
             "note": (
                 f"engine '{engine_name}' does not apply a slippage model "
-                "(#130 scope: native + signal replay)"
+                "(#130 scope: native)"
             ),
         },
     )

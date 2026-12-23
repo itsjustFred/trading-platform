@@ -77,6 +77,15 @@ class TestFieldValidation:
         restored = ValidationReference.model_validate(ref.model_dump())
         assert restored.source_framework == "mt5_xlsx"
 
+    def test_native_engine_reference_deserializes(self):
+        """#318: ``native`` is the only engine that can produce a
+        ``BacktestResult``, and the BacktestResult → ValidationReference
+        conversion (``scripts/backtest_to_validation_ref.py``) maps
+        ``source_framework=result.meta.engine`` — so it must be an allowed
+        framework instead of refusing every artifact the repo can produce."""
+        ref = _make_minimal_valid_reference(source_framework="native")
+        assert ref.source_framework == "native"
+
     def test_validation_status_must_be_allowed(self):
         for status in ALLOWED_STATUSES:
             ref = _make_minimal_valid_reference(validation_status=status)

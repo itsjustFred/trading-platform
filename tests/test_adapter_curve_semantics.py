@@ -3,7 +3,7 @@
 Kills the survived mutation-testing mutants on the adapter equity-curve
 builders:
 
-- native/pynecore: the curve is the MARK-TO-MARKET portfolio equity (one
+- native: the curve is the MARK-TO-MARKET portfolio equity (one
   observation per bar plus every entry/exit leg time, see
   ``runner/engines/mtm_equity.py``): chronological, credits FULL pnl per
   trade exactly at its exit, shows open-position PnL while a trade is open,

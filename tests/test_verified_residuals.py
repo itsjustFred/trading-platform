@@ -1,28 +1,13 @@
 from __future__ import annotations
 
-from pathlib import Path
-
 import pandas as pd
 import pytest
 
 from runner.daily_equity import build_daily_equity_curve
 from runner.engines._drawings import _normalize_drawing_time
-from runner.engines.pynecore_adapter import _parse_trade_csv
-from runner.engines.signal_replay_adapter import ReplaySignal, SignalReplayEngine
 from runner.stats import compute_stats
 from runner.walkforward import _build_windows
 from shared.models import BacktestMeta, BacktestResult, EquityPoint, Trade, TradeExit
-
-
-def test_replay_uses_the_declared_finest_timeframe() -> None:
-    timestamp = pd.Timestamp("2024-01-01T00:00:00Z")
-    signals = [
-        ReplaySignal(timestamp, "X", "buy", 100.0, timeframe="5m"),
-        ReplaySignal(timestamp, "Y", "buy", 100.0, timeframe="1h"),
-    ]
-    grid, unreplayable = SignalReplayEngine._infer_replay_timeframe(signals, "1d")
-    assert grid == "5m"
-    assert unreplayable == []
 
 
 def test_drawing_epoch_units_and_invalid_values() -> None:
@@ -34,24 +19,6 @@ def test_drawing_epoch_units_and_invalid_values() -> None:
     ).startswith("2023-11-14")
     with pytest.raises(ValueError):
         _normalize_drawing_time("not-a-time", field_name="time", drawing_index=0)
-
-
-def test_pynecore_parser_groups_partial_exits(tmp_path: Path) -> None:
-    csv_path = tmp_path / "trades.csv"
-    csv_path.write_text(
-        "Trade #,Bar Index,Type,Signal,Date/Time,Price USD,Contracts,Profit USD,"
-        "Profit %,Cumulative profit USD,Cumulative profit %,Run-up USD,Run-up %,"
-        "Drawdown USD,Drawdown %\n"
-        "1,0,Entry long,,2024-01-01T00:00:00Z,100,2,0,0,0,0,0,0,0,0\n"
-        "1,1,Exit long,first,2024-01-01T01:00:00Z,101,1,1,0,1,0,0,0,0,0\n"
-        "1,2,Exit long,second,2024-01-01T02:00:00Z,102,1,2,0,3,0,0,0,0,0\n",
-        encoding="utf-8",
-    )
-    trades = _parse_trade_csv(csv_path, "X", 0)
-    assert len(trades) == 1
-    assert len(trades[0].exits) == 2
-    assert trades[0].quantity == 2.0
-    assert trades[0].pnl == 3.0
 
 
 def test_daily_curve_has_explicit_initial_point_and_preserves_nonpositive_returns() -> None:

@@ -2,8 +2,8 @@
 
 One definition of the trailing modes that exist and of which executing path
 supports which mode. Everything downstream (risk engine, signal-bot
-processors, replay adapter, live runner) validates against these constants
-instead of hard-coding its own list.
+processors, live runner) validates against these constants instead of
+hard-coding its own list.
 
 Fail closed: a mode that is unknown, or that the executing path cannot
 execute, is rejected with a ``ValueError`` — at configuration/deployment
@@ -64,12 +64,6 @@ REMOVED_TRAILING_MODES: frozenset[str] = frozenset({"supertrend_flip"})
 REMOVED_SUPERTREND_FLIP_OPT_IN_KEY = "live_supertrend_flip"
 
 _TRUE_OPT_IN_TOKENS = frozenset({"1", "true", "yes", "on"})
-
-#: Modes the replay backtest adapter (`runner/engines/signal_replay_adapter.py`)
-#: executes.
-REPLAY_SUPPORTED_TRAILING_MODES: frozenset[str] = frozenset(
-    {TRAILING_MODE_NONE, TRAILING_MODE_PERCENT}
-)
 
 #: Modes a live adapter runs when it cannot amend a broker-side stop, and the
 #: fail-closed answer for an unknown broker: the explicit "no trailing" only.
@@ -205,8 +199,8 @@ def validate_trailing_sl_config(
         context=context,
     )
     if mode == TRAILING_MODE_PERCENT:
-        # Checked here, not only in the engine: the replay gate must refuse a
-        # bad percent before any bar is traded, not fail later mid-run.
+        # Checked here, not only in the engine: the entry gate must refuse a
+        # bad percent before the order is placed, not fail later mid-trail.
         validate_trailing_percent(trailing_cfg, context=context)
     return mode
 

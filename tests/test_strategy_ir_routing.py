@@ -25,7 +25,7 @@ def test_resolve_codegen_route_uses_ir_generator_for_supported_engine():
 
 def test_resolve_codegen_route_uses_legacy_when_engine_not_registered():
     route = resolve_codegen_route(
-        engine="pynecore",
+        engine="retired_engine",
         strategy_ir=StrategyIR(name="Routing Demo"),
         generators={"native": _demo_generator},
     )
@@ -34,7 +34,7 @@ def test_resolve_codegen_route_uses_legacy_when_engine_not_registered():
     assert route.first_llm_attempt == 1
     assert route.generator is None
     assert route.allow_legacy_fallback is True
-    assert "pynecore" in route.reason
+    assert "retired_engine" in route.reason
 
 
 def test_resolve_codegen_route_uses_legacy_when_strategy_ir_missing():

@@ -56,8 +56,6 @@ RESOURCE_ENTRIES = (
     "signal_bots/nitro/config.yaml",
     "signal_bots/ramjet/config.yaml",
     "signal_bots/rocketfuel/config.yaml",
-    "strategies/pynecore_orb/pynecore_orb.toml",
-    "strategies/pynecore_sma_crossover/pynecore_sma_crossover.toml",
 )
 
 
