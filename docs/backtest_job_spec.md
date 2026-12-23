@@ -753,7 +753,8 @@ the path must stay inside the checkout, and an inline spec is written to
    with the same `cloudflare_r2` environment secrets as the parity
    workflows. Because the full source manifest is downloaded, the spec's
    `data.manifest_sha` pin verifies exactly as it does locally — a partial
-   sync cannot weaken it.
+   sync cannot weaken it. The sync itself fails when files and manifest are
+   from different uploads (`docs/DATA_SOURCES.md` "R2 sync in CI").
 3. Runs `python -m runner.job run --spec <spec> --out backtest-results
    --data-dir <synced root>`.
 4. Rebuilds every artifact to the public allow-list
