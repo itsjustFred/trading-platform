@@ -10157,13 +10157,29 @@ def test_strategy_detail_backtests_carry_the_run_id_and_list_metrics(
     artifacts = tmp_path / "artifacts"
     artifacts.mkdir()
     # Same period, symbol, timeframe and trade count: only the id tells them apart.
+    artifact_meta = {
+        "strategies": ["demo"],
+        "backtest_start": "2020-01-01",
+        "backtest_end": "2024-01-01",
+        "data": {"symbols": ["EURUSD"], "timeframes": ["1h"]},
+    }
+    list_row = {
+        "strategy_name": "demo",
+        "start_date": "2020-01-01",
+        "end_date": "2024-01-01",
+        "symbols": ["EURUSD"],
+        "timeframe": "1h",
+        "trade_count": 2,
+    }
     for stem, run_id in [
         ("demo_1", "native-demo-1"),
         ("demo_2", "native-demo-2"),
         ("demo_3", "native-demo-3"),
     ]:
         artifacts.joinpath(f"{stem}.trades.json").write_text(
-            json.dumps({"meta": {"id": run_id, "strategies": ["demo"]}, "trades": []}),
+            json.dumps(
+                {"meta": {"id": run_id, **artifact_meta}, "trades": [{"pnl": 5.0}, {"pnl": -2.0}]}
+            ),
             encoding="utf-8",
         )
     monkeypatch.setattr(viewer.http_helpers.legacy_viewer, "BACKTESTS_DIR", artifacts)
@@ -10174,12 +10190,13 @@ def test_strategy_detail_backtests_carry_the_run_id_and_list_metrics(
         "total_return": 0.12,
         "max_drawdown": -0.15,
     }
+    other = {"sharpe_ratio": -0.31, "psr": float("nan"), "p_value": 0.61, "total_return": -0.04}
     monkeypatch.setattr(
         viewer.http_helpers,
         "list_backtest_metadata_rows",
         lambda: [
-            {"id": "native-demo-1", "strategy_name": "demo", **measured},
-            {"id": "native-demo-2", "strategy_name": "demo", "sharpe_ratio": float("nan")},
+            {"id": "native-demo-1", **list_row, **measured},
+            {"id": "native-demo-2", **list_row, **other},
         ],
     )
     with viewer_state_module._BACKTEST_META_CACHE_LOCK:
@@ -10194,10 +10211,16 @@ def test_strategy_detail_backtests_carry_the_run_id_and_list_metrics(
         "demo_2": "native-demo-2",
         "demo_3": None,  # not in the list, so there is no list id to join on
     }
+    for field in ("backtest_start", "backtest_end", "symbols", "timeframes", "trade_count"):
+        assert rows["demo_1"][field] == rows["demo_2"][field] == rows["demo_3"][field]
+        assert rows["demo_1"][field]
     assert rows["demo_1"]["sharpe_ratio"] == 1.25
+    assert rows["demo_2"]["sharpe_ratio"] == -0.31
+    assert rows["demo_2"]["psr"] is None  # listed, but not measured
+    assert rows["demo_2"]["max_drawdown"] is None
     for metric in measured:
         assert rows["demo_1"][metric] == listed["native-demo-1"][metric]
-        assert rows["demo_2"][metric] is None
+        assert rows["demo_2"][metric] == listed["native-demo-2"][metric]
         assert rows["demo_3"][metric] is None
 
 
