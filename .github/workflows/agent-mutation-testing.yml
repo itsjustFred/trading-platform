@@ -47,10 +47,12 @@ name: Agent Mutation Testing
 #   files (to apply a mutation) and has a shell. The guards: the job holds no
 #   token or secret (`persist-credentials: false`, no GH_TOKEN), and the run
 #   fails if HEAD moved or the tree is dirty, so a mutation left in place is
-#   never reported as a clean result - with one exception: a run the agent
+#   never reported as a clean result - with two exceptions: a run the agent
 #   step already classified as quota-cut gets its checkout reverted and still
 #   posts "not run: quota", because the cut-off can land between applying a
-#   mutation and reverting it (issue #568).
+#   mutation and reverting it (issue #568); and a lone untracked copy of the
+#   report in the checkout root is deleted, while the report from the agent's
+#   final message is posted (issue #852).
 # - This workflow file itself is not pinned: on pull_request GitHub runs the
 #   PR's copy. Accepted, since only collaborators with write access can open
 #   same-repo PRs. Fork PRs and drafts are skipped - a draft is tested when it
