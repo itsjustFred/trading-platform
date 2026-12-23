@@ -132,6 +132,7 @@ MUST_NOT_SKIP_PATTERNS: tuple[re.Pattern[str], ...] = tuple(
         # tests drive moved under live_runner/ (S01p2), so they import the
         # money path directly now.
         r"^tests\.test_database_control_plane",
+        r"^tests\.test_delete_live_deployment",
         r"^tests\.test_database_migrations",
         r"^tests\.test_repair_ctrader_close_attribution",
         r"^tests\.test_signal_deployment_referential_integrity",
@@ -190,6 +191,8 @@ MUST_NOT_SKIP_PATTERNS: tuple[re.Pattern[str], ...] = tuple(
         r"^tests\.test_fees",
         r"^tests\.test_execution_timing",
         r"^tests\.test_fill_dedupe",
+        # test_trading_start pins from which bar a backtest may trade.
+        r"^tests\.test_trading_start",
         r"^tests\.test_trailing_modes",
         r"^tests\.test_signal_replay_adapter",
         r"^tests\.test_stockkit",

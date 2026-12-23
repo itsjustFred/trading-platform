@@ -4,7 +4,7 @@ from __future__ import annotations
 
 import math
 from collections.abc import Iterator
-from dataclasses import dataclass
+from dataclasses import dataclass, field
 from typing import Any
 
 # Module-level name binding on purpose: tests monkeypatch
@@ -14,15 +14,37 @@ from live_runner.ledger.store import load_live_account_stats_inputs
 from shared.broker_facts import find_broker_facts
 from shared.logging import get_logger
 from shared.models import execution_price_is_usable, usable_pip_value
+from viewer.live_position_books import (
+    LIVE_POSITION_FLAT_THRESHOLD,
+    BookKey,
+    assign_position_books,
+    fill_direction,
+)
 from viewer.utils import known_commission, safe_float, serialize_live_timestamp
 
-# Residual position size below this threshold is treated as flat. Broker
-# fills and aggregated quantities are floats; exact-zero equality (S1244)
-# leaves dust positions open and pollutes the average price of the next fill.
-# 1e-6 also absorbs the float error of closing fills that overshoot by dust.
-LIVE_POSITION_FLAT_THRESHOLD = 1e-6
-
 logger = get_logger("viewer")
+
+
+@dataclass(frozen=True)
+class FillRealizedPnl:
+    """What one fill's closing part realized (#799).
+
+    ``realized_pnl`` is account currency, or ``None`` when the fill closed
+    nothing (an opening or adding fill) or when the closing part's money is
+    unknown.  ``missing_reason`` is ``"pip_value"`` when a closing part
+    cannot be turned into money, ``"price"`` from an unpriced fill of its
+    position onwards, and ``"position"`` where the ledger cannot tell which
+    position the fill moved, so a caller can tell "nothing closed" (no reason) from
+    "unknown".
+    ``outcome`` is the sign of the closed round trip (``"win"`` / ``"loss"`` /
+    ``"breakeven"``), or ``None`` when no close happened or its sign is
+    unknown; a missing pip value cannot flip the sign, so the win/loss counts
+    stay measurable while the money is unknown (#784).
+    """
+
+    realized_pnl: float | None
+    missing_reason: str | None = None
+    outcome: str | None = None
 
 
 @dataclass(frozen=True)
@@ -33,13 +55,19 @@ class RealizedLivePnl:
     ``pip_value`` (or the account does not require one); it is ``None`` when a
     required value is missing, because a partially-scaled sum would be a wrong
     number that looks complete. ``__iter__`` keeps the historical
-    ``total_pnl, wins, losses = ...`` unpack working.
+    ``total_pnl, wins, losses = ...`` unpack working.  ``fill_realized`` maps
+    ``id(row)`` to what that fill realized (#799), so the trades payload reuses
+    this walk; a row without an entry closed nothing.
     """
 
     total_pnl: float | None
     wins: int
     losses: int
     pip_value_missing_count: int = 0
+    fill_realized: dict[int, FillRealizedPnl] = field(default_factory=dict)
+    #: Fills whose position the ledger cannot tell; the total and the counts are
+    #: unknown then (#799).
+    unmatched_count: int = 0
 
     def __iter__(self) -> Iterator[float | int | None]:
         yield self.total_pnl
@@ -47,18 +75,8 @@ class RealizedLivePnl:
         yield self.losses
 
 
-def _iter_live_position_fills(
-    rows: list[dict[str, Any]],
-) -> Iterator[tuple[str, float, float, float, dict[str, Any]]]:
-    """Position-moving fills in execution order: ``(symbol, direction, qty, price, row)``.
-
-    The shared preamble of the realised-PnL walk and the closed-round-trip
-    commission walk (#149): buy/sell rows with a usable quantity and price,
-    sorted by the serialized execution timestamp, symbol upper-cased, and
-    direction ``+1`` for buys / ``-1`` for sells. Both walks must keep closing
-    the same quantities — change them together.
-    """
-    ordered_rows = sorted(
+def _in_execution_order(rows: list[dict[str, Any]]) -> list[dict[str, Any]]:
+    return sorted(
         rows,
         key=lambda row: (
             serialize_live_timestamp(row.get("execution_timestamp"))[1],
@@ -68,27 +86,62 @@ def _iter_live_position_fills(
             str(row.get("execution_id") or ""),
         ),
     )
-    for row in ordered_rows:
-        symbol = str(row.get("symbol") or "UNKNOWN").upper()
-        action = str(row.get("action") or "").strip().lower()
-        if action == "buy":
-            direction = 1.0
-        elif action == "sell":
-            direction = -1.0
-        else:
-            continue
 
+
+def _iter_live_position_fills(
+    rows: list[dict[str, Any]],
+    *,
+    per_deployment: bool,
+) -> Iterator[tuple[BookKey, float, float, float, dict[str, Any]]]:
+    """Position-moving fills in execution order: ``(book, direction, qty, price, row)``.
+
+    The shared preamble of the realised-PnL walk and the closed-round-trip
+    commission walk (#149): buy/sell rows with a usable quantity and price,
+    sorted by the serialized execution timestamp, keyed by ``assign_position_books``, and
+    direction ``+1`` for buys / ``-1`` for sells. Both walks must keep closing
+    the same quantities — change them together.
+    """
+    ordered_rows = _in_execution_order(rows)
+    books = assign_position_books(ordered_rows, per_deployment=per_deployment)
+    for row, book in zip(ordered_rows, books.keys, strict=True):
+        direction = fill_direction(row)
         quantity = abs(safe_float(row.get("filled_qty"), 0.0))
         price = safe_float(row.get("actual_price"), 0.0)
-        if quantity <= 0.0 or price <= 0.0:
+        if not direction or quantity <= 0.0 or price <= 0.0:
             continue
-        yield symbol, direction, quantity, price, row
+        yield book, float(direction), quantity, price, row
+
+
+def _unknown_fills(
+    rows: list[dict[str, Any]],
+    *,
+    per_deployment: bool,
+) -> dict[int, FillRealizedPnl]:
+    """The fills whose realized figure cannot be told (#799).
+
+    An unpriced fill still moved the position, so what any later fill of it closes, and
+    at which average, is unknown - including a fill the walk took for an opening. The
+    same holds where the fill's position itself is uncertain.
+    """
+    unknown: dict[int, FillRealizedPnl] = {}
+    unpriced: set[BookKey] = set()
+    ordered = _in_execution_order(rows)
+    books = assign_position_books(ordered, per_deployment=per_deployment)
+    for index, (row, book) in enumerate(zip(ordered, books.keys, strict=True)):
+        if _is_unpriced_fill(row):
+            unpriced.add(book)
+        if book in unpriced:
+            unknown[id(row)] = FillRealizedPnl(None, "price")
+        elif index in books.uncertain:
+            unknown[id(row)] = FillRealizedPnl(None, "position")
+    return unknown
 
 
 def calculate_realized_live_pnl(
     rows: list[dict[str, Any]],
     *,
     pip_value_required: bool,
+    per_deployment: bool = False,
 ) -> RealizedLivePnl:
     """Realized PnL in account currency, plus closed-round-trip win/loss counts.
 
@@ -105,17 +158,25 @@ def calculate_realized_live_pnl(
     currency per 1.0 price move (Alpaca shares in a USD account) pass
     ``pip_value_required=False`` and keep the pre-#784 numbers, stored value
     or not.
+
+    ``per_deployment`` is for accounts that can hedge
+    (``deployment_books_for_broker``): a fill then moves its own broker position, or
+    its deployment's when no position is known (``assign_position_books``). Otherwise
+    all fills of a symbol share the account's one position.
     """
-    positions: dict[str, dict[str, float]] = {}
+    positions: dict[BookKey, dict[str, float]] = {}
     total_pnl = 0.0
     pnl_known = True
     pip_value_missing_count = 0
     wins = 0
     losses = 0
+    fill_realized: dict[int, FillRealizedPnl] = {}
 
-    for symbol, direction, quantity, price, row in _iter_live_position_fills(rows):
+    for book, direction, quantity, price, row in _iter_live_position_fills(
+        rows, per_deployment=per_deployment
+    ):
         delta = quantity * direction
-        state = positions.setdefault(symbol, {"qty": 0.0, "avg": 0.0})
+        state = positions.setdefault(book, {"qty": 0.0, "avg": 0.0})
         current_qty = state["qty"]
         current_avg = state["avg"]
 
@@ -147,10 +208,18 @@ def calculate_realized_live_pnl(
                 scale = pip_value
             realized = realized_units * scale
             total_pnl += realized
+            outcome = "breakeven"
             if realized > 0:
                 wins += 1
+                outcome = "win"
             elif realized < 0:
                 losses += 1
+                outcome = "loss"
+            if pip_value is None and pip_value_required:
+                # A positive pip value cannot flip the sign, so the outcome stays.
+                fill_realized[id(row)] = FillRealizedPnl(None, "pip_value", outcome)
+            else:
+                fill_realized[id(row)] = FillRealizedPnl(realized, None, outcome)
 
         new_qty = current_qty + delta
         if abs(new_qty) < LIVE_POSITION_FLAT_THRESHOLD:
@@ -162,13 +231,21 @@ def calculate_realized_live_pnl(
             state["qty"] = new_qty
             state["avg"] = price
 
+    unknown = _unknown_fills(rows, per_deployment=per_deployment)
+    fill_realized.update(unknown)
+    unmatched_count = sum(
+        1 for fill in unknown.values() if fill.missing_reason == "position"
+    )
+
     return RealizedLivePnl(
-        total_pnl=total_pnl if pnl_known else None,
+        total_pnl=total_pnl if pnl_known and not unmatched_count else None,
         wins=wins,
         losses=losses,
         pip_value_missing_count=(
             pip_value_missing_count if pip_value_required else 0
         ),
+        fill_realized=fill_realized,
+        unmatched_count=unmatched_count,
     )
 
 
@@ -201,14 +278,17 @@ def _live_commission_totals(
     return (None if unknown else total), unknown, corrupt
 
 
-def closed_round_trip_commission(rows: list[dict[str, Any]]) -> float | None:
+def closed_round_trip_commission(
+    rows: list[dict[str, Any]], *, per_deployment: bool = False
+) -> float | None:
     """Commission attributable to CLOSED round trips only (#149).
 
     ``net_pnl`` is realised PnL of closed trades minus the fees of exactly
     those trades, so commissions are attributed per round trip on the SAME
-    average-cost basis as ``calculate_realized_live_pnl``. Per symbol a
-    pool tracks the open position's signed quantity, the total commission
-    paid to build it (``fee_pool``) and whether any pooled fee is unknown.
+    average-cost basis as ``calculate_realized_live_pnl`` (pass the same
+    ``per_deployment``). Per position a pool tracks the open position's
+    signed quantity, the total commission paid to build it (``fee_pool``)
+    and whether any pooled fee is unknown.
     A same-direction fill adds its whole commission to the pool — that
     exposure is still open, so its fee stays unrealised. An opposing fill
     releases the pool's pro-rata share for the closed quantity
@@ -225,15 +305,17 @@ def closed_round_trip_commission(rows: list[dict[str, Any]]) -> float | None:
     when any fee touching a closed round trip is unknown (NULL commission —
     the broker has not reported it yet, e.g. an unposted Alpaca ``CFEE``).
     """
-    state: dict[str, dict[str, Any]] = {}
+    state: dict[BookKey, dict[str, Any]] = {}
     closed_fees = 0.0
     fees_known = True
-    for symbol, direction, quantity, _price, row in _iter_live_position_fills(rows):
+    for book, direction, quantity, _price, row in _iter_live_position_fills(
+        rows, per_deployment=per_deployment
+    ):
         fee = known_commission(row.get("commission"))
         rate = None if fee is None else fee / quantity
         delta = quantity * direction
         st = state.setdefault(
-            symbol, {"qty": 0.0, "fee_pool": 0.0, "fee_unknown": False}
+            book, {"qty": 0.0, "fee_pool": 0.0, "fee_unknown": False}
         )
         current = float(st["qty"])
         if abs(current) < LIVE_POSITION_FLAT_THRESHOLD:
@@ -284,6 +366,32 @@ def closed_round_trip_commission(rows: list[dict[str, Any]]) -> float | None:
     return None if not fees_known else closed_fees
 
 
+def _is_unpriced_fill(row: dict[str, Any]) -> bool:
+    """A buy/sell fill with real quantity at an unusable price, or unreadable size."""
+    action = str(row.get("action") or "").strip().lower()
+    if action not in ("buy", "sell"):
+        return False
+    qty_raw = row.get("filled_qty")
+    if qty_raw is None:
+        return False
+    qty = safe_float(qty_raw, 0.0)
+    # A quantity that cannot be read as a finite number is corrupt, not
+    # zero: safe_float would fold it to 0.0 and the fill would slip
+    # through the quantity gate uncounted while still having moved the
+    # position. A bool is corrupt data too, not 1.0/0.0 — the same rule
+    # known_commission and _optional_float apply (G22). Count either as
+    # unpriced so pnl_complete fails closed.
+    if isinstance(qty_raw, bool) or not math.isfinite(
+        safe_float(qty_raw, float("nan"))
+    ):
+        return True
+    if abs(qty) <= 0.0:
+        return False
+    return not execution_price_is_usable(
+        row.get("actual_price"), row.get("actual_price_observed")
+    )
+
+
 def _live_unpriced_fill_count(rows: list[dict[str, Any]]) -> int:
     """How many buy/sell fills carry real quantity at an unusable price (#124, review of #143).
 
@@ -291,37 +399,14 @@ def _live_unpriced_fill_count(rows: list[dict[str, Any]]) -> int:
     `actual_price: None`) still moved the position. `calculate_realized_live_pnl` cannot price
     it, so every realized number after it is unknown rather than a smaller real number.
     """
-    count = 0
-    for row in rows:
-        action = str(row.get("action") or "").strip().lower()
-        if action not in ("buy", "sell"):
-            continue
-        qty_raw = row.get("filled_qty")
-        if qty_raw is None:
-            continue
-        qty = safe_float(qty_raw, 0.0)
-        # A quantity that cannot be read as a finite number is corrupt, not
-        # zero: safe_float would fold it to 0.0 and the fill would slip
-        # through the quantity gate uncounted while still having moved the
-        # position. A bool is corrupt data too, not 1.0/0.0 — the same rule
-        # known_commission and _optional_float apply (G22). Count either as
-        # unpriced so pnl_complete fails closed.
-        if isinstance(qty_raw, bool) or not math.isfinite(
-            safe_float(qty_raw, float("nan"))
-        ):
-            count += 1
-            continue
-        if abs(qty) <= 0.0:
-            continue
-        if not execution_price_is_usable(row.get("actual_price"), row.get("actual_price_observed")):
-            count += 1
-    return count
+    return sum(1 for row in rows if _is_unpriced_fill(row))
 
 
 def _live_missing_reasons(
     *,
     pnl_complete: bool,
     price_unknown_count: int,
+    unmatched_count: int = 0,
     net_pnl: float | None,
     total_commission: float | None,
     commission_unknown_count: int,
@@ -336,7 +421,7 @@ def _live_missing_reasons(
     reasons: dict[str, str] = {}
     if not pnl_complete:
         reasons.update(
-            _live_price_incomplete_reasons(price_unknown_count)
+            _live_pnl_incomplete_reasons(price_unknown_count, unmatched_count)
         )
     if not pip_value_complete:
         _add_pip_value_reasons(
@@ -399,12 +484,20 @@ def _add_pip_value_reasons(
         reasons[key] = text
 
 
-def _live_price_incomplete_reasons(price_unknown_count: int) -> dict[str, str]:
-    """The reason an unpriced fill makes each realized stat incomplete."""
-    price_reason = (
-        f"{price_unknown_count} fill(s) have an unknown price, so every "
-        "realized figure after them is incomplete"
-    )
+def _live_pnl_incomplete_reasons(
+    price_unknown_count: int, unmatched_count: int
+) -> dict[str, str]:
+    """Why an unpriced or unmatched fill makes each realized stat incomplete."""
+    causes = []
+    if price_unknown_count:
+        causes.append(
+            f"{price_unknown_count} fill(s) have an unknown price, so every "
+            "realized figure after them is incomplete"
+        )
+    if unmatched_count:
+        causes.append(
+            f"{unmatched_count} fill(s) cannot be matched to the position they moved"
+        )
     return dict.fromkeys(
         (
             "total_pnl",
@@ -413,7 +506,7 @@ def _live_price_incomplete_reasons(price_unknown_count: int) -> dict[str, str]:
             "losing_trades",
             "win_rate",
         ),
-        price_reason,
+        "; ".join(causes),
     )
 
 
@@ -424,6 +517,16 @@ def pip_value_required_for_broker(broker: str | None) -> bool:
     """
     facts = find_broker_facts(str(broker or "").strip().lower())
     return facts is None or facts.fills_need_pip_value
+
+
+def deployment_books_for_broker(broker: str | None) -> bool:
+    """Whether ``broker``'s fills are kept apart per position, else per deployment (#799).
+
+    An unknown broker is treated like one that can hedge, as it is for the pip
+    value: its money figures then need a stored value, too.
+    """
+    facts = find_broker_facts(str(broker or "").strip().lower())
+    return facts is None or facts.accounts_can_hedge
 
 
 def get_live_account_broker(account_id: str) -> str | None:
@@ -448,9 +551,12 @@ def _live_account_stats_payload_from_inputs(
     execution_rows: list[dict[str, Any]],
     *,
     pip_value_required: bool,
+    per_deployment: bool = False,
 ) -> dict[str, Any]:
     realized = calculate_realized_live_pnl(
-        execution_rows, pip_value_required=pip_value_required
+        execution_rows,
+        pip_value_required=pip_value_required,
+        per_deployment=per_deployment,
     )
     total_pnl_realized = realized.total_pnl
     wins = realized.wins
@@ -460,7 +566,8 @@ def _live_account_stats_payload_from_inputs(
     # A fill at an unknown price makes realized PnL unknown, like an unknown fee makes net PnL
     # unknown: never a 0.0 price.
     price_unknown_count = _live_unpriced_fill_count(execution_rows)
-    pnl_complete = price_unknown_count == 0
+    unmatched_count = realized.unmatched_count
+    pnl_complete = price_unknown_count == 0 and unmatched_count == 0
     # Also None when a close lacks a required pip value (#784): the money is
     # then unknown even though the counts still report.
     gross_pnl = total_pnl_realized if pnl_complete else None
@@ -473,7 +580,9 @@ def _live_account_stats_payload_from_inputs(
     # cent to a few cents per sale (TAF capped per trade), Alpaca does not
     # break them out per execution, and net PnL therefore slightly
     # overstates the true net on equity round trips by those small amounts.
-    closed_commission = closed_round_trip_commission(execution_rows)
+    closed_commission = closed_round_trip_commission(
+        execution_rows, per_deployment=per_deployment
+    )
     # `total_commission`/`commission_unknown_count` still describe ALL
     # executions (open legs included) for transparency; they no longer
     # gate `net_pnl`, whose completeness is `closed_commission is not None`.
@@ -533,6 +642,7 @@ def _live_account_stats_payload_from_inputs(
     missing_reasons = _live_missing_reasons(
         pnl_complete=pnl_complete,
         price_unknown_count=price_unknown_count,
+        unmatched_count=unmatched_count,
         net_pnl=net_pnl,
         total_commission=total_commission,
         commission_unknown_count=commission_unknown_count,
@@ -586,12 +696,15 @@ def live_account_stats_payload(account_id: str) -> dict[str, Any]:
         balances,
         execution_rows,
         pip_value_required=pip_value_required_for_broker(broker),
+        per_deployment=deployment_books_for_broker(broker),
     )
 
 
 __all__ = [
+    "FillRealizedPnl",
     "LIVE_POSITION_FLAT_THRESHOLD",
     "calculate_realized_live_pnl",
     "closed_round_trip_commission",
+    "deployment_books_for_broker",
     "live_account_stats_payload",
 ]
