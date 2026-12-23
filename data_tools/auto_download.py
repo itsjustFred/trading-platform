@@ -831,9 +831,10 @@ def _uses_us_equity_calendar(
 #: Widest stretch of *unexplained* open time a 24x5 CFD closure gap may
 #: contain and still be excused, in minutes. A feed often stops hours before a
 #: holiday and resumes hours after it: in the Dukascopy data since 2015 that
-#: leaves up to 6 h of open time for metals and up to 12 h for index CFDs. A
-#: lost trading day adds 24 h, so half a day keeps the two apart. The US index
-#: closures at the end of 2015 (13-14 h) stay above it and are refused.
+#: leaves up to 6 h of open time for metals and WTI, up to 8 h for Brent and
+#: up to 12 h for index CFDs. A lost trading day adds 24 h, so half a day keeps
+#: the two apart. The US index closures at the end of 2015 (13-14 h) stay above
+#: it and are refused.
 _CFD_24X5_MAX_UNEXPLAINED_OPEN_MINUTES = 12.0 * 60.0
 
 
@@ -846,7 +847,8 @@ def _closure_calendar(
 
     Metadata wins: every contributing dataset's ``asset_class`` has to belong
     to one closure group (``shared.venue_calendar.closure_group``: forex,
-    metals or index; crypto, energy, volatility and futures have none). With no
+    metals, index or WTI/Brent; crypto, other energy, volatility and futures
+    have none). With no
     metadata the Dukascopy ``SYMBOL_CONFIG`` class answers for
     Dukascopy-served symbols; anything else fails closed.
 
@@ -1521,7 +1523,7 @@ def _gap_is_market_closure(
     Two venue models answer, in this order. US-equity venues go through
     :func:`_gap_is_us_equity_closure` — the NYSE session shape plus the
     calendar-derived width allowance. 24x5 CFD venues (forex/metals/index
-    asset classes, e.g. Dukascopy) go through :func:`_gap_is_24x5_closure`,
+    asset classes and WTI/Brent, e.g. Dukascopy) go through :func:`_gap_is_24x5_closure`,
     which subtracts the group's Christmas/New-Year/Easter closures and
     tolerates only a bounded stretch of still-open time (#751). ``indices``
     sits in both class sets, so the US-equity check runs first: a US index
@@ -1730,9 +1732,9 @@ def analyze_ohlcv_coverage(data_root: Path, requirement: DataRequirement) -> dic
     #
     # The calendar only speaks for venues it models, so `_gap_is_market_closure`
     # returns False for anything else: US equity sessions via the NYSE model,
-    # and 24x5 CFD venues (forex/metals/index) via the holiday closures of
-    # their group in `shared.venue_calendar.fx_week_closure_dates`.
-    # Crypto, energy, volatility and futures get no holiday excuse at all.
+    # and 24x5 CFD venues (forex/metals/index/WTI/Brent) via the holiday
+    # closures of their group in `shared.venue_calendar.fx_week_closure_dates`.
+    # Crypto, other energy, volatility and futures get no holiday excuse at all.
     # Known cost, accepted deliberately: closures OUTSIDE the modeled set —
     # local bank holidays on index CFDs, one-off venue closures — still
     # hard-fail rather than being excused, because guessing closure dates for

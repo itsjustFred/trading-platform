@@ -41,7 +41,7 @@ weights treats an unobserved sleeve-day as flat; estimation statistics stay
 pairwise-complete. Non-weekend gaps (holidays, feed outages) are NOT
 compounded into a single return: walk-forward fold returns leave the first
 day after a gap unobserved when the gap contains a weekday that was not a
-US equity holiday (mirroring `runner.walkforward`), so a multi-day move is
+US equity holiday (as `runner/walkforward.py::_returns_from_curve` does), so a multi-day move is
 never booked as a one-day return. Matrix `daily_return` values are taken
 per observation as recorded.
 
