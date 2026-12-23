@@ -361,6 +361,21 @@ class FxWeekCalendar(VenueCalendar):
 ClosureGroup = Literal["fx", "us_holidays", "eu_index"]
 
 
+@lru_cache(maxsize=256)
+def _good_friday(year: int) -> frozenset[dt.date]:
+    """Good Friday of ``year``. Cached: the pandas rule takes milliseconds and
+    the file validator asks once per gap."""
+    # Naive bounds by necessity: `Holiday.dates` is a naive-datetime API,
+    # the same constraint `shared.market_calendar.holidays` documents.
+    return frozenset(
+        moment.date()
+        for moment in GoodFriday.dates(
+            dt.datetime(year, 1, 1),  # noqa: DTZ001
+            dt.datetime(year, 12, 31),  # noqa: DTZ001
+        )
+    )
+
+
 @lru_cache(maxsize=32)
 def fx_week_closure_dates(
     first: dt.date, last: dt.date, group: ClosureGroup
@@ -392,15 +407,7 @@ def fx_week_closure_dates(
         found |= {christmas, new_year}
         if group == "fx":
             continue
-        # Naive bounds by necessity: `Holiday.dates` is a naive-datetime API,
-        # the same constraint `shared.market_calendar.holidays` documents.
-        found |= {
-            moment.date()
-            for moment in GoodFriday.dates(
-                dt.datetime(year, 1, 1),  # noqa: DTZ001
-                dt.datetime(year, 12, 31),  # noqa: DTZ001
-            )
-        }
+        found |= _good_friday(year)
         if group == "eu_index":
             continue
         if christmas.weekday() == 5:
@@ -494,15 +501,20 @@ class FxHolidayCalendar(FxWeekCalendar):
         return fx_week_closure_dates(first, last, self.group)
 
 
-class ClosedVenueCalendar(VenueCalendar):
-    """A venue calendar minus the holiday closures of a 24x5 CFD group.
+#: Open time a daily window may keep and still count as closed, in minutes. The
+#: published gold schedule opens at 18:01 on Sunday but at 18:00 on other days,
+#: so its daily windows overlap the next session by one minute.
+_DAILY_WINDOW_SKEW_MINUTES = 5.0
 
-    For venues with their own weekly schedule (``BrokerScheduleCalendar``): the
-    schedule keeps deciding the week and the daily break, ``closures`` only
-    takes its holidays out.
+
+class ClosedVenueCalendar(VenueCalendar):
+    """A broker schedule minus the holiday closures of a 24x5 CFD group.
+
+    The schedule keeps deciding the week, the daily break and the daily
+    rollover; ``closures`` only takes its holidays out.
     """
 
-    def __init__(self, venue: VenueCalendar, closures: FxHolidayCalendar) -> None:
+    def __init__(self, venue: BrokerScheduleCalendar, closures: FxHolidayCalendar) -> None:
         self.venue = venue
         self.closures = closures
         self.name = f"{venue.name}-holidays-{closures.group}"
@@ -518,9 +530,14 @@ class ClosedVenueCalendar(VenueCalendar):
         )
 
     def daily_bar_dates(self, start: pd.Timestamp, end: pd.Timestamp) -> set[dt.date]:
-        return self.venue.daily_bar_dates(start, end) - self.closures.closure_dates(
-            start, end
-        )
+        # A closure runs 17:00-17:00 New York. A venue with another rollover
+        # can stay open for part of its day and then still owes the bar.
+        return {
+            day
+            for day in self.venue.daily_bar_dates(start, end)
+            if self.trading_minutes_between(*self.venue.daily_window(day))
+            > _DAILY_WINDOW_SKEW_MINUTES
+        }
 
     def daily_bar_date(self, ts: pd.Timestamp) -> dt.date | None:
         return self.venue.daily_bar_date(ts)
@@ -894,7 +911,7 @@ class BrokerScheduleCalendar(VenueCalendar):
         seconds = first_open % 86_400
         return dt.time(seconds // 3600, (seconds % 3600) // 60, seconds % 60)
 
-    def _daily_window(self, day: dt.date) -> tuple[pd.Timestamp, pd.Timestamp]:
+    def daily_window(self, day: dt.date) -> tuple[pd.Timestamp, pd.Timestamp]:
         """``(open, close)`` UTC instants of the daily bar labelled ``day``."""
         close_local = dt.datetime.combine(day, self._daily_anchor(), tzinfo=self.zone)
         open_local = close_local - dt.timedelta(days=1)
@@ -911,7 +928,7 @@ class BrokerScheduleCalendar(VenueCalendar):
         last_day = end.tz_convert(self.zone).date() + dt.timedelta(days=2)
         day = first_day
         while day <= last_day:
-            lo, hi = self._daily_window(day)
+            lo, hi = self.daily_window(day)
             # A daily bar can only exist once its window has closed inside
             # the segment; a window still open at ``end`` is not expected.
             if hi <= end and hi > start:
@@ -932,7 +949,7 @@ class BrokerScheduleCalendar(VenueCalendar):
             local_day + dt.timedelta(days=1),
             local_day + dt.timedelta(days=2),
         ):
-            lo, hi = self._daily_window(day)
+            lo, hi = self.daily_window(day)
             # Half-open [lo, hi): daily bars are stamped at their OPEN, so a
             # stamp exactly on the rollover belongs to the window starting
             # there. A stamp inside a window with no trading at all is

@@ -802,6 +802,12 @@ def _segment_venue_metadata(
     return asset_classes, sources
 
 
+def _is_us_equity_metadata(asset_classes: set[str], sources: set[str]) -> bool:
+    return asset_classes.issubset(US_EQUITY_ASSET_CLASSES) and sources.issubset(
+        US_EQUITY_CALENDAR_SOURCES
+    )
+
+
 def _uses_us_equity_calendar(
     symbol: str,
     timeframe: str = "",
@@ -809,9 +815,7 @@ def _uses_us_equity_calendar(
 ) -> bool:
     asset_classes, sources = _segment_venue_metadata(symbol, timeframe, data_dir)
     if asset_classes and sources:
-        return asset_classes.issubset(US_EQUITY_ASSET_CLASSES) and sources.issubset(
-            US_EQUITY_CALENDAR_SOURCES
-        )
+        return _is_us_equity_metadata(asset_classes, sources)
     if asset_classes:
         return False
     normalized = str(symbol or "").strip().upper()
@@ -872,6 +876,21 @@ def cfd_closure_calendar(
     if _uses_us_equity_calendar(symbol, timeframe, data_dir):
         return None
     return _closure_calendar(symbol, timeframe, data_dir)
+
+
+def entry_closure_calendar(
+    entry: DatasetEntry,
+) -> venue_calendar.FxHolidayCalendar | None:
+    """:func:`cfd_closure_calendar` for one dataset, from its own metadata.
+
+    Listing the store per symbol costs seconds, so a caller that walks every
+    file must not ask by symbol.
+    """
+    asset_class = entry.asset_class.lower()
+    if _is_us_equity_metadata({asset_class}, {entry.source.lower()}):
+        return None
+    group = venue_calendar.closure_group(entry.symbol, {asset_class})
+    return venue_calendar.FxHolidayCalendar(group) if group is not None else None
 
 
 def _closed_session_dates(

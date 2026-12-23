@@ -138,8 +138,9 @@ take them from the same list (`shared/venue_calendar.py::closure_group`,
 The optimizer is stricter on purpose, so it can refuse a range the coverage gate
 accepts. The usual case is an early close on 24 December: that is a trading day,
 and its missing hours count. A symbol without a closure list gets no exception,
-and an index or metal without a cached broker schedule is always refused by the
-optimizer because its trading hours are unknown.
+and an index or metal without a cached broker schedule is refused by the
+optimizer because its trading hours are unknown, unless the base backtest has an
+explicit session window.
 
 ## Source overview
 

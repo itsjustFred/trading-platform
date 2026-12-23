@@ -30,8 +30,8 @@ import pandas as pd
 from data_tools import session_model
 from data_tools.auto_download import (
     TIMEFRAME_MINUTES,
-    cfd_closure_calendar,
     daily_gap_is_24x5_closure,
+    entry_closure_calendar,
 )
 from data_tools.path_safety import ensure_dataset_path_within
 from shared import venue_calendar
@@ -617,11 +617,11 @@ def validate_parquet(
         diffs = ts.diff().dropna()
         threshold = pd.Timedelta(minutes=GAP_THRESHOLD_MINUTES.get(timeframe, 180))
 
-        closures = cfd_closure_calendar(entry.symbol, timeframe, data_root)
-
         large_gaps = diffs[diffs > threshold]
         unexpected_gaps = 0
         unreported_gaps = 0
+        closures: venue_calendar.FxHolidayCalendar | None = None
+        closures_resolved = False
         # Classify EVERY large gap, not the first 20.
         #
         # The first 20 gaps in a multi-month intraday file are all weekends,
@@ -655,6 +655,9 @@ def validate_parquet(
             )
             if classification in _EXPECTED_GAP_CLASSIFICATIONS:
                 continue
+            if not closures_resolved:
+                closures = entry_closure_calendar(entry)
+                closures_resolved = True
             if closures is not None and _cfd_closure_explains(
                 closures, gap_start, gap_end, timeframe, threshold
             ):

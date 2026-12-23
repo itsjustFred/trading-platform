@@ -16,6 +16,7 @@ import numpy as np
 import pandas as pd
 import pytest
 
+from data_tools import validate
 from data_tools.auto_download import (
     DataRequirement,
     analyze_ohlcv_coverage,
@@ -91,6 +92,27 @@ def _cache_metals_schedule(root: Path, symbol: str = "XAUUSD") -> None:
                 "symbol": symbol,
                 "schedule_timezone": "America/New_York",
                 "schedule": _METALS_WEEK,
+                "holidays": [],
+            }
+        ),
+        encoding="utf-8",
+    )
+
+
+def _cache_utc_schedule(root: Path, symbol: str = "XAUUSD") -> None:
+    """A venue whose trading day runs from midnight to midnight UTC."""
+    week = {"start_second": 86_400, "end_second": 6 * 86_400}
+    path = root / "venue_calendars" / "ctrader" / f"{symbol}.json"
+    path.parent.mkdir(parents=True)
+    path.write_text(
+        json.dumps(
+            {
+                "kind": "broker_schedule",
+                "name": f"ctrader-{symbol}",
+                "source": "ctrader",
+                "symbol": symbol,
+                "schedule_timezone": "UTC",
+                "schedule": [week],
                 "holidays": [],
             }
         ),
@@ -217,6 +239,33 @@ def test_metals_hole_is_still_refused_on_a_broker_schedule(tmp_path, hole):
         tmp_path, "XAUUSD", "1h", "metals", _bars(start, end, "1h", "us_holidays", (hole,))
     )
     assert not _passes(tmp_path, "XAUUSD", "1h", start, end)
+
+
+@pytest.mark.parametrize(("missing", "accepted"), [(None, True), ("2024-12-24", False)])
+def test_a_utc_venue_owes_every_day_the_closure_covers_only_partly(
+    tmp_path, missing, accepted
+):
+    """Christmas 2024 is closed from 24 December 22:00 to 25 December 22:00 UTC.
+    On a midnight-UTC schedule both days keep open hours and thus a daily bar."""
+    start, end = "2024-12-16", "2024-12-28"
+    _cache_utc_schedule(tmp_path)
+    grid = pd.date_range(start, end, freq="1D", tz="UTC", inclusive="left")
+    grid = grid[[t.weekday() < 5 and t.date().isoformat() != missing for t in grid]]
+    _store(tmp_path, "XAUUSD", "1d", "metals", grid)
+    assert _passes(tmp_path, "XAUUSD", "1d", start, end) is accepted
+
+
+def test_a_one_minute_schedule_offset_does_not_keep_a_closed_day(tmp_path):
+    """Published gold schedule: Sunday opens at 18:01, other days at 18:00, so
+    the daily window ends one minute after trading resumes."""
+    start, end = "2023-12-18", "2024-01-06"
+    _cache_metals_schedule(tmp_path)
+    path = tmp_path / "venue_calendars" / "ctrader" / "XAUUSD.json"
+    payload = json.loads(path.read_text(encoding="utf-8"))
+    payload["schedule"][0]["start_second"] += 60
+    path.write_text(json.dumps(payload), encoding="utf-8")
+    _store(tmp_path, "XAUUSD", "1d", "metals", _bars(start, end, "1d", "us_holidays"))
+    assert _passes(tmp_path, "XAUUSD", "1d", start, end)
 
 
 # ── Symbols without a closure list ───────────────────────────────────────────
@@ -347,3 +396,52 @@ def test_validator_daily_closure_needs_a_list(tmp_path, symbol, gaps):
         ohlcv_root=tmp_path / "ohlcv",
     )
     assert len(result.gaps) == gaps
+
+
+def test_validator_resolves_the_calendar_only_for_a_reportable_gap(tmp_path, monkeypatch):
+    """A full run covers 20,000 files; one store scan per file cost hours."""
+    full = _bars("2024-06-03", "2024-06-07", "1h", "fx")
+    holed = full[(full.day != 5)]
+    for symbol in ("EURUSD", "GBPUSD"):
+        _store(tmp_path, symbol, "1h", "forex", full)
+    for symbol in ("USDJPY", "USDCHF"):
+        _store(tmp_path, symbol, "1h", "forex", holed)
+
+    looked_up: list[str] = []
+    resolve = validate.entry_closure_calendar
+    monkeypatch.setattr(
+        validate,
+        "entry_closure_calendar",
+        lambda entry: looked_up.append(entry.symbol) or resolve(entry),
+    )
+    scans: list[str] = []
+    scan = ohlcv_store._dataset_entries_for_source
+    monkeypatch.setattr(
+        ohlcv_store,
+        "_dataset_entries_for_source",
+        lambda root, source: scans.append(source) or scan(root, source),
+    )
+
+    results = {result.symbol: result for result in validate.validate_all(tmp_path)}
+
+    assert sorted(looked_up) == ["USDCHF", "USDJPY"]
+    assert len(results["USDJPY"].gaps) == 1
+    assert len(results["EURUSD"].gaps) == 0
+    assert scans == ["dukascopy"]  # the one listing validate_all starts from
+
+
+def test_good_friday_is_computed_once_per_year(monkeypatch):
+    """The validator asks for closure dates once per gap, over ever new ranges."""
+    asked: list[int] = []
+    rule = venue_calendar.GoodFriday
+
+    def _dates(start, end):
+        asked.append(start.year)
+        return rule.dates(start, end)
+
+    monkeypatch.setattr(venue_calendar, "GoodFriday", SimpleNamespace(dates=_dates))
+    for first in range(1, 29):
+        venue_calendar.fx_week_closure_dates(
+            date(1987, 3, first), date(1987, 4, 30), "us_holidays"
+        )
+    assert sorted(asked) == [1986, 1987, 1988]
