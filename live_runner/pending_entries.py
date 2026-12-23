@@ -72,6 +72,12 @@ PENDING_ENTRY_MAX_EXPIRY_BARS = 10_000
 #: entry still retires its same-side pending (decision d).
 PENDING_ENTRY_SUPERSEDES_KEY = "pending_entry_supersedes"
 
+#: ISO-8601 instant at which reconciliation first saw the broker report this
+#: pending entry as over (cancelled, expired, rejected or filled). Written by
+#: ``live_runner/ledger/store.py::stamp_live_pending_entry_ended``; such a row
+#: is never expected to be working again (#579).
+PENDING_ENTRY_ENDED_AT_KEY = "pending_entry_ended_at"
+
 #: Every metadata key the pending-entry contract owns. The entry gate pops
 #: all of them when a crossed stop is substituted by a market entry (#527
 #: decision d): the persisted row must read as the market order it became,
