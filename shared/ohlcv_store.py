@@ -61,6 +61,7 @@ __all__ = [
     "load_dataset",
     "manifest_path",
     "manifest_update_lock",
+    "mirror_prefix",
     "normalize_ohlcv_frame",
     "parquet_timestamp_bounds",
     "parse_date_bound",
