@@ -294,20 +294,29 @@ def test_a_reused_cell_counts_as_ok(tmp_path: Path) -> None:
 def test_a_matrix_without_a_report_is_read_from_its_strategy_directories(tmp_path: Path) -> None:
     """``runner.cli matrix`` writes no ``matrix_run_report.json``."""
     runs = [
-        {"symbol": "A", "timeframe": "1h", "status": "ok", "finished_at": "2026-01-02"},
-        {"symbol": "B", "timeframe": "1h", "status": "skipped_existing", "finished_at": "2026-01-03"},
+        {"symbol": "A", "timeframe": "1h", "status": "ok", "started_at": "2026-01-02", "finished_at": "2026-01-02"},
+        {"symbol": "B", "timeframe": "1h", "status": "skipped_existing", "started_at": "2026-01-01", "finished_at": "2026-01-03"},
         {"symbol": "C", "timeframe": "1h", "status": "failed"},
     ]
     (tmp_path / "s").mkdir()
     (tmp_path / "s" / "grid_summary.json").write_text(json.dumps({"runs": runs}), encoding="utf-8")
 
+    (tmp_path / "s" / "a.trades.json").write_text("{}", encoding="utf-8")
+    skipped = [{"strategy": "bad", "status": "skipped_unavailable", "error": "no module"}]
+    (tmp_path / "matrix_summary.json").write_text(
+        json.dumps({"skipped_strategies": skipped}), encoding="utf-8"
+    )
+
     overview = _load_generator().build_overview(tmp_path)
 
     assert overview["counts"]["ok_rows"] == 2
+    (blocked,) = overview["blocked_strategies"]
+    assert (blocked["strategy"], blocked["blocked_reason"]) == ("bad", "no module")
     (summary,) = overview["strategy_summaries"]
     assert summary["strategy"] == "s"
     assert [summary[key] for key in ("ok", "failed", "skipped_existing", "requested")] == [2, 1, 1, 3]
-    assert overview["report_updated_at"] == "2026-01-03"
+    assert summary["trades"] == 1
+    assert (overview["report_started_at"], overview["report_updated_at"]) == ("2026-01-01", "2026-01-03")
 
 
 def test_a_directory_without_matrix_results_is_refused(tmp_path: Path) -> None:

@@ -213,17 +213,20 @@ def load_report(base: Path) -> dict[str, Any]:
     """The run report of ``base``, or one derived from its strategy directories.
 
     ``runner.cli matrix`` writes no ``matrix_run_report.json``; each strategy
-    directory with a ``grid_summary.json`` is then a finished strategy.
+    directory with a ``grid_summary.json`` is then a finished strategy, and the
+    strategies ``matrix_summary.json`` names as skipped are listed as blocked.
     """
     path = base / 'matrix_run_report.json'
     if path.exists():
         with path.open('r', encoding='utf-8') as fh:
             return json.load(fh)
-    items = []
+    items: list[dict[str, Any]] = []
+    started: list[str] = []
     for summary_path in sorted(base.glob('*/grid_summary.json')):
         with summary_path.open('r', encoding='utf-8') as fh:
             runs = [run for run in json.load(fh).get('runs', []) if isinstance(run, dict)]
         good = sum(run.get('status') in {'ok', 'skipped_existing'} for run in runs)
+        started.extend(run['started_at'] for run in runs if run.get('started_at'))
         finished = max((run.get('finished_at') or '' for run in runs), default='') or None
         items.append({
             'strategy': summary_path.parent.name,
@@ -232,14 +235,23 @@ def load_report(base: Path) -> dict[str, Any]:
             'failed': len(runs) - good,
             'skipped_existing': sum(run.get('status') == 'skipped_existing' for run in runs),
             'requested': len(runs),
-            'trades': good,
+            'trades': len(list(summary_path.parent.glob(f'*{_TRADES_SUFFIX}'))),
             'completed_at': finished,
             'updated_at': finished,
         })
     if not items:
         raise SystemExit(f'{base} holds neither a matrix_run_report.json nor a */grid_summary.json')
-    updated_at = max((item['updated_at'] or '' for item in items), default='') or None
-    return {'strategies': items, 'started_at': None, 'updated_at': updated_at}
+    matrix_summary = base / 'matrix_summary.json'
+    if matrix_summary.exists():
+        with matrix_summary.open('r', encoding='utf-8') as fh:
+            for skipped in json.load(fh).get('skipped_strategies') or []:
+                items.append({
+                    'strategy': skipped.get('strategy'),
+                    'status': skipped.get('status'),
+                    'blocked_reason': skipped.get('error'),
+                })
+    updated_at = max((item.get('updated_at') or '' for item in items), default='') or None
+    return {'strategies': items, 'started_at': min(started, default=None), 'updated_at': updated_at}
 
 
 def build_overview(base: Path) -> dict[str, Any]:
