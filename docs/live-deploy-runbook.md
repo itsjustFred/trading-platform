@@ -1722,6 +1722,15 @@ What counts as "this deployment's" depends on the book:
   own order-placement section has its own, longer, 120 s wait bound
   (`live_runner/account_order_lock.py::ACCOUNT_ORDER_LOCK_TIMEOUT_SECONDS`).
 
+An adapter that cannot report positions (no `get_positions` override) gives
+neither cap a count to check. If the deployment's `settings` set
+`max_positions` or `max_deployment_positions`, every entry is refused with
+`UnmeasurablePositionsError` and an ERROR alert
+(`alert=entry_refused_positions_unmeasurable`) (#610). The built-in
+`max_positions` default does not count as configured, so a deployment that
+sets neither key is not refused. This refusal does not apply to exits. Alpaca
+and cTrader both report positions.
+
 Working pending entries count against BOTH caps (#562): a resting
 stop/limit entry is committed-but-unfilled exposure no position row shows,
 so before this rule every deployment on an account could stack pendings
