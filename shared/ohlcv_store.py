@@ -212,6 +212,18 @@ def source_name(source: str) -> str:
     return _source_name(source)
 
 
+def mirror_prefix(source: str) -> str:
+    """Key prefix of ``source`` in the R2 mirror (``dukascopy`` → ``dukascopy/``).
+
+    The bucket mirrors ``<data_root>/ohlcv/``, so a file's key is this prefix
+    plus its path below :func:`source_dir`. The one definition for the upload
+    (``data_tools/dukascopy/upload.py``) and the CI sync
+    (``scripts/ci/fetch_ohlcv.py``): with one spelling per side the upload
+    refreshed keys nobody read (#861).
+    """
+    return f"{_source_name(source)}/"
+
+
 def _source_name(source: str) -> str:
     return _safe_component(source, what="source").lower()
 
