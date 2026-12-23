@@ -10,6 +10,7 @@ from __future__ import annotations
 
 import asyncio
 import contextlib
+import logging
 import os
 import types
 from datetime import UTC, datetime, timedelta
@@ -149,6 +150,65 @@ def test_a_second_report_of_the_same_refusal_neither_extends_nor_escalates(clock
     assert runtime.ctrader_auth_blocked_reasons[ACCOUNT] == "second"
 
 
+def _errors(caplog) -> list[str]:
+    return [r.getMessage() for r in caplog.records if r.levelno >= logging.ERROR]
+
+
+def _refused_again(clock) -> None:
+    """Let the running backoff end and connect once more."""
+    clock.value = current_runtime().ctrader_auth_retry_at[ACCOUNT]
+    asyncio.run(daemon._release_due_ctrader_blocks({}))
+    _ensure({})
+
+
+def test_one_refusal_that_clears_on_the_retry_does_not_page(clock, broker, caplog):
+    caplog.set_level(logging.INFO, logger=daemon.logger.name)
+    _ensure({})
+    broker.refuse = False
+    _refused_again(clock)
+
+    assert broker.attempts == 2
+    assert _errors(caplog) == []
+    assert daemon._ACCOUNT_AUTH_OUTAGE_OVER_LOG not in caplog.messages
+
+
+def test_an_account_refused_again_after_the_backoff_pages_once_per_outage(
+    clock, broker, caplog
+):
+    caplog.set_level(logging.INFO, logger=daemon.logger.name)
+    _ensure({})
+    assert _errors(caplog) == []
+
+    _refused_again(clock)
+    assert _errors(caplog) == [daemon._ACCOUNT_AUTH_OUTAGE_LOG]
+    [page] = [r for r in caplog.records if r.levelno >= logging.ERROR]
+    # The marker routes the record to the ops webhook (``shared/alerts.py``).
+    assert page.data["alert"] == "account_auth_outage"
+    assert page.data["account_id"] == ACCOUNT
+
+    for _ in range(3):
+        _refused_again(clock)
+    assert _errors(caplog) == [daemon._ACCOUNT_AUTH_OUTAGE_LOG]
+
+    # A connect that does not hold is still the same outage.
+    broker.refuse = False
+    _refused_again(clock)
+    broker.refuse = True
+    _ensure({})
+    assert _errors(caplog) == [daemon._ACCOUNT_AUTH_OUTAGE_LOG]
+
+    broker.refuse = False
+    _refused_again(clock)
+    clock.value += token_refresh_budget.AUTH_SETTLE_SECONDS
+    assert current_runtime().note_ctrader_session_ok(ACCOUNT) is True
+    assert current_runtime().note_ctrader_session_ok(ACCOUNT) is False
+
+    broker.refuse = True
+    _ensure({})
+    _refused_again(clock)
+    assert _errors(caplog) == [daemon._ACCOUNT_AUTH_OUTAGE_LOG] * 2
+
+
 def test_the_sync_loop_releases_a_due_block_before_it_connects(
     isolated_db_sandbox, clock, broker, monkeypatch
 ):
@@ -228,6 +288,7 @@ class _Listening(_Adapter):
 def _run_loop(monkeypatch, clock, env_path, *, account_ids, ticks, tick_seconds, on_tick=None):
     """Run ``ticks`` real sync ticks ``tick_seconds`` apart; return the live adapters."""
     accounts = [LiveAccountConfig(id=i, broker="ctrader", name=i) for i in account_ids]
+    # ``account_ids`` is read again on every tick, so a test can change it.
     real_sleep = asyncio.sleep
     done = 0
 
@@ -402,7 +463,7 @@ CONNECT_REQUESTS = [
 def _block_after_a_refresh() -> None:
     """The account is blocked and its refusal has already survived a refresh."""
     current_runtime().block_ctrader_account(ACCOUNT, "Trading account is not authorized")
-    current_runtime().token_refresh_budget(ACCOUNT).spend()
+    current_runtime().token_refresh_budget(ACCOUNT).spend("refresh-0")
 
 
 @pytest.mark.parametrize("refuse_at", CONNECT_REQUESTS)
@@ -447,6 +508,61 @@ def test_a_first_refusal_refreshes_once_and_then_backs_off(
 
     assert [at - start for at in shared_token.attempts] == [0.0, 10.0, 130.0]
     assert shared_token.refreshes == 1
+
+
+def test_the_quick_retry_after_a_token_refresh_is_too_early_to_page(
+    isolated_db_sandbox, clock, shared_token, monkeypatch, caplog
+):
+    """The refresh gives a second refusal after 10 s. The broker may still be
+    recovering then; the retry after the backoff is the one that counts."""
+    paged_at = []
+
+    async def _on_tick(_done, _adapters):
+        if not paged_at and _errors(caplog):
+            paged_at.append(clock.value - start)
+
+    start = clock.value
+    _run_loop(
+        monkeypatch,
+        clock,
+        shared_token.env_path,
+        account_ids=[ACCOUNT],
+        ticks=20,
+        tick_seconds=10,
+        on_tick=_on_tick,
+    )
+
+    assert [at - start for at in shared_token.attempts] == [0.0, 10.0, 130.0]
+    assert paged_at == [130.0]
+    assert _errors(caplog) == [daemon._ACCOUNT_AUTH_OUTAGE_LOG]
+
+
+def test_an_outage_is_forgotten_once_no_deployment_needs_the_account(
+    isolated_db_sandbox, clock, shared_token, monkeypatch, caplog
+):
+    """Otherwise a deployment started again days later would never page."""
+    wanted = {ACCOUNT}
+
+    async def _on_tick(done, _adapters):
+        if done == 20:
+            assert _errors(caplog) == [daemon._ACCOUNT_AUTH_OUTAGE_LOG]
+            wanted.clear()
+
+    _run_loop(
+        monkeypatch,
+        clock,
+        shared_token.env_path,
+        account_ids=wanted,
+        ticks=22,  # the running backoff would last until second 370
+        tick_seconds=10,
+        on_tick=_on_tick,
+    )
+
+    runtime = current_runtime()
+    assert ACCOUNT not in runtime.ctrader_auth_blocked_accounts
+    assert ACCOUNT not in runtime.ctrader_auth_failure_counts
+    assert ACCOUNT not in runtime.ctrader_auth_outage_since
+    assert ACCOUNT not in runtime.ctrader_auth_outage_paged
 
 
 def test_a_retry_still_refreshes_an_invalid_token(
@@ -571,19 +687,24 @@ def test_a_refusal_in_the_balance_poll_waits_longer_each_time(
 
 
 def test_a_successful_balance_poll_ends_the_outage_of_a_session_that_held(
-    isolated_db_sandbox, clock, shared_token, monkeypatch
+    isolated_db_sandbox, clock, shared_token, monkeypatch, caplog
 ):
     """The wiring: the poll is the periodic proof that the broker answers."""
     _block_after_a_refresh()
     current_runtime().release_ctrader_block(ACCOUNT)
+    current_runtime().ctrader_auth_outage_paged.add(ACCOUNT)
+    caplog.set_level(logging.INFO, logger=daemon.logger.name)
     shared_token.refuse_at = ()
     failures = {}
+    over_at = []
 
     async def _poll(_number, adapters):
         await daemon._poll_adapter_balance(
             adapters, ACCOUNT, adapters[ACCOUNT], datetime.now(UTC)
         )
         failures[clock.value - 1_000.0] = dict(current_runtime().ctrader_auth_failure_counts)
+        if daemon._ACCOUNT_AUTH_OUTAGE_OVER_LOG in caplog.messages:
+            over_at.append(clock.value - 1_000.0)
 
     _run_loop(
         monkeypatch,
@@ -595,6 +716,7 @@ def test_a_successful_balance_poll_ends_the_outage_of_a_session_that_held(
         on_tick=_poll,
     )
 
+    assert over_at == [900.0]
     assert failures == {0.0: {ACCOUNT: 1}, 300.0: {ACCOUNT: 1}, 600.0: {ACCOUNT: 1}, 900.0: {}}
     assert current_runtime().token_refresh_budget(ACCOUNT).available()
 
@@ -824,7 +946,7 @@ def test_a_spent_refresh_still_adopts_the_pair_a_sibling_wrote(
             "CTRADER_REFRESH_TOKEN": "refresh-0",
         },
     )
-    adapter.token_refresh_budget.spend()
+    adapter.token_refresh_budget.spend("refresh-0")
     text = shared_token.env_path.read_text(encoding="utf-8")
     shared_token.env_path.write_text(
         text.replace("access-0", "access-9").replace("refresh-0", "refresh-9"),
@@ -851,7 +973,7 @@ def test_a_withheld_refresh_counts_as_a_refusal(clock, isolated_db_sandbox, shar
         },
     )
     budget = adapter.token_refresh_budget
-    budget.spend()
+    budget.spend("refresh-0")
     clock.value += token_refresh_budget.AUTH_SETTLE_SECONDS - 1
 
     async def _refresh():
@@ -867,7 +989,7 @@ def test_a_withheld_refresh_counts_as_a_refusal(clock, isolated_db_sandbox, shar
 def test_an_account_that_stays_refused_may_refresh_again_after_a_day(clock):
     """Its token can expire meanwhile, and nothing else would replace it."""
     budget = token_refresh_budget.TokenRefreshBudget()
-    budget.spend()
+    budget.spend("refresh-0")
 
     clock.value += token_refresh_budget.REFRESH_REOPEN_SECONDS - 1
     assert not budget.available()
@@ -876,7 +998,7 @@ def test_an_account_that_stays_refused_may_refresh_again_after_a_day(clock):
 
 
 def test_two_accounts_have_their_own_refresh(clock):
-    current_runtime().token_refresh_budget(ACCOUNT).spend()
+    current_runtime().token_refresh_budget(ACCOUNT).spend("refresh-0")
 
     assert not current_runtime().token_refresh_budget(ACCOUNT).available()
     assert current_runtime().token_refresh_budget(HEALTHY).available()
@@ -918,3 +1040,68 @@ def test_a_refused_account_auth_uses_the_pair_another_request_just_got(
 
     assert shared_token.refreshes == 1
     assert adapter._session_access_token == "access-1"
+
+
+@pytest.mark.parametrize("released_by", ["backoff", "credentials"])
+def test_the_time_spent_blocked_does_not_count_as_quiet(clock, released_by):
+    """A balance poll can succeed while the connect after a long wait still runs."""
+    runtime = current_runtime()
+    for _ in range(5):
+        runtime.block_ctrader_account(ACCOUNT, "Trading account is not authorized")
+        clock.value = runtime.ctrader_auth_retry_at[ACCOUNT]
+        if released_by == "backoff":
+            assert runtime.release_due_ctrader_blocks() == [ACCOUNT]
+        else:
+            runtime.release_ctrader_block(ACCOUNT)
+
+    runtime.note_ctrader_session_ok(ACCOUNT)
+
+    assert runtime.ctrader_auth_failure_counts == {ACCOUNT: 5}
+
+
+@pytest.mark.parametrize(
+    ("entered", "refreshes"),
+    [
+        ("access-0", 1),  # still the expired one, only the refresh token is new
+        ("access-9", 0),  # works right away
+    ],
+)
+def test_entered_credentials_give_the_account_its_refresh_back(
+    isolated_db_sandbox, clock, shared_token, monkeypatch, entered, refreshes
+):
+    _block_after_a_refresh()
+    shared_token.only_first_token = True
+    text = shared_token.env_path.read_text(encoding="utf-8")
+
+    async def _enter(number, _adapters):
+        if number == 2:
+            shared_token.env_path.write_text(
+                text.replace("access-0", entered).replace("refresh-0", "refresh-new"),
+                encoding="utf-8",
+            )
+
+    _run_loop(
+        monkeypatch,
+        clock,
+        shared_token.env_path,
+        account_ids=[ACCOUNT],
+        ticks=5,
+        tick_seconds=10,
+        on_tick=_enter,
+    )
+
+    assert shared_token.refreshes == refreshes
+    assert current_runtime().ctrader_auth_blocked_accounts == set()
+
+
+def test_the_pair_of_a_siblings_refresh_does_not_give_a_refresh_back(clock):
+    runtime = current_runtime()
+    runtime.token_refresh_budget(ACCOUNT).spend("refresh-1")
+    runtime.token_refresh_budget(HEALTHY).spend("refresh-2")
+
+    runtime.allow_refresh_for_entered_credentials(ACCOUNT, "refresh-2")
+    assert not runtime.token_refresh_budget(ACCOUNT).available()
+
+    runtime.allow_refresh_for_entered_credentials(ACCOUNT, "refresh-new")
+    assert runtime.token_refresh_budget(ACCOUNT).available()
+    assert not runtime.token_refresh_budget(HEALTHY).available()

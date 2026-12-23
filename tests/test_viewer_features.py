@@ -6026,6 +6026,59 @@ def test_backtest_capm_endpoint_returns_regression_payload(viewer_client, tmp_pa
     assert payload["regression_line"]["intercept"] == pytest.approx(alpha_daily, rel=1e-6)
 
 
+def test_backtest_capm_endpoint_returns_null_for_unmeasured_metrics(
+    viewer_client, tmp_path
+):
+    backtests_dir = tmp_path / "backtests"
+    backtests_dir.mkdir(parents=True, exist_ok=True)
+
+    # A flat benchmark has zero return variance, so linregress cannot measure
+    # beta/alpha/R²/p-value (they come back NaN). The API must report them as
+    # null rather than coercing them into 0/0/0/1, which look measured.
+    flat_benchmark = pd.DataFrame(
+        {
+            "timestamp": pd.date_range("2024-01-01T00:00:00Z", periods=8, freq="D"),
+            "open": [100.0] * 8,
+            "high": [100.0] * 8,
+            "low": [100.0] * 8,
+            "close": [100.0] * 8,
+            "volume": [1000] * 8,
+        }
+    )
+    _write_store_ohlcv(tmp_path, "test_source", "FLAT", "1d", flat_benchmark)
+
+    result = BacktestResult(
+        meta=BacktestMeta(
+            id="capm-unmeasured",
+            created_at="2026-03-18T19:00:00Z",
+            engine="vectorbt",
+            strategies=["CAPM Unmeasured"],
+            backtest_start="2024-01-01",
+            backtest_end="2024-01-08",
+            initial_capital=100000.0,
+            duration_days=7,
+            data={"symbols": ["AAPL"], "timeframes": ["1d"], "source": "test_source"},
+        ),
+        trades=[],
+        equity_curve=_equity_curve_from_returns(
+            [0.004, -0.003, 0.002, 0.005, -0.001, 0.003, -0.002]
+        ),
+    )
+    result.save(backtests_dir / "capm-unmeasured.trades.json")
+
+    resp = viewer_client.get("/api/backtest/capm-unmeasured/capm?benchmark=FLAT")
+
+    assert resp.status_code == 200
+    payload = resp.json()
+    assert payload["benchmark_symbol"] == "FLAT"
+    assert payload["alpha"] is None
+    assert payload["beta"] is None
+    assert payload["r_squared"] is None
+    assert payload["p_value"] is None
+    assert payload["regression_line"] is None
+    assert len(payload["scatter_data"]) == 7
+
+
 def test_backtest_capm_endpoint_uses_first_symbol_when_benchmark_missing(viewer_client, tmp_path):
     backtests_dir = tmp_path / "backtests"
     backtests_dir.mkdir(parents=True, exist_ok=True)

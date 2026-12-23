@@ -57,6 +57,16 @@ def align_return_series(strategy_returns: pd.Series, benchmark_returns: pd.Serie
 def calculate_capm(strategy_returns: pd.Series, benchmark_returns: pd.Series) -> dict[str, Any]:
     """Compute CAPM regression metrics from aligned return series."""
     aligned = align_return_series(strategy_returns, benchmark_returns)
+    if aligned["benchmark_return"].nunique() <= 1:
+        # Zero benchmark variance makes the regression slope/intercept undefined.
+        # Return non-finite metrics (serialized as null) instead of handing a
+        # singular x series to linregress, which may raise or emit NaN.
+        return {
+            "alpha": math.nan,
+            "beta": math.nan,
+            "r_squared": math.nan,
+            "p_value": math.nan,
+        }
     regression = linregress(aligned["benchmark_return"], aligned["strategy_return"])
     alpha_daily = float(regression.intercept)
     beta = float(regression.slope)

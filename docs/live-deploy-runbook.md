@@ -2155,19 +2155,25 @@ ERROR with `data.alert = "loss_breaker_pnl_unmeasurable"` and a `reason`:
   resolution for the same `account:SYMBOL`; a NEW flag after a resolution
   blocks again. Until every flag on the account is resolved, deployment
   scopes stay refused (the account scope keeps working).
-- `missing_pip_value` / `unusable_quote` — the broker could not supply a pip
-  value or a two-sided quote for a symbol with an open ledger position.
-  Usually transient (market closed, symbol halted); if it persists, check the
-  symbol's market-data classification and the adapter's quote/pip path.
-  On the daemon's balance poll (no entry is refused there), `unusable_quote`
-  pages only once the account's gap has lasted
-  `live_runner/loss_breaker.py::UNUSABLE_QUOTE_PAGE_GRACE_SECONDS` (45 s, i.e.
-  it survived the next minute poll), so a cTrader quote timeout at a busy bar
-  boundary (the US cash open) that recovers by the next poll does not page
-  (#663). The gap is per account: the alert carries `account_gap_seconds`
-  and the `first_failed_symbol` that opened it next to the current `symbol`.
-  A measurement on the entry path refuses an entry and pages at once, and
-  every failure still logs a WARNING.
+- `missing_pip_value` / `pip_value_transient` / `unusable_quote` — the broker
+  could not supply a pip value or a two-sided quote for a symbol with an open
+  ledger position. `missing_pip_value` means the pip-value lookup ANSWERED
+  but the value is unusable (non-finite, non-positive) or failed permanently
+  (e.g. no broker `lotSize`); it pages on the first miss. `pip_value_transient`
+  means the lookup never answered - a timeout or the adapter not yet connected
+  right after a restart (#744); `unusable_quote` is the same shape for the
+  quote lookup (#663). These two usually clear by themselves (market closed,
+  symbol halted); if they persist, or on any `missing_pip_value`, check the symbol's market-data classification and
+  the adapter's quote/pip path.
+  On the daemon's balance poll (no entry is refused there), the two transient
+  reasons page only once the account's gap has lasted
+  `live_runner/loss_breaker.py::PNL_UNMEASURABLE_PAGE_GRACE_SECONDS` (45 s,
+  i.e. it survived the next minute poll), so a cTrader quote or pip-value
+  timeout at a busy bar boundary (the US cash open) that recovers by the next
+  poll does not page. The gap is per account and reason: the alert carries
+  `account_gap_seconds` and the `first_failed_symbol` that opened it next to
+  the current `symbol`. A measurement on the entry path refuses an entry and
+  pages at once, and every failure still logs a WARNING.
 - `flows_unreadable` — the ledger query itself raised; check the database.
 
 Pip values are cached per account+symbol per UTC day (a pip value is in the
@@ -2425,6 +2431,25 @@ there is deliberately no `runner.cli` subcommand for it.
 ## Commission sign migration (cTrader, #205)
 
 `live_executions.commission` is a positive cost for every broker. The first `init_db` of a build with this change converts existing cTrader rows once (`abs` of the stored value, recorded in `schema_data_migrations`). Stop the daemon (and any process on the same SQLite file) before starting the new build: an old build that still writes cTrader fills after the marker is recorded stores a raw negative charge, which is indistinguishable from a new-convention rebate and is never converted. Roll out as stop, deploy, start; do not run old and new builds side by side.
+
+## Account refused by the broker (#768, #795)
+
+When cTrader refuses an account ("Trading account is not authorized"), the daemon drops its
+adapter and retries after 60 s, then at doubling intervals of at most 15 minutes. Changed
+cTrader credentials are tried at the next sync tick instead. An "unauthorized" answer from
+Alpaca is handled the same way. Until a retry succeeds the account is neither traded nor
+monitored; stops already resting at the broker stay there.
+
+- The first refusal is a `WARNING` only, because a broker outage can cause it and clear by itself.
+- `ERROR` with `alert=account_auth_outage`, once per outage and daemon process: the account is refused again at
+  least 60 s after the first refusal. The quick retry after our own token refresh does not count.
+- `INFO` `The broker accepts the account again` ends an outage that had paged. It comes with
+  the first balance poll after 15 minutes without a refusal, not with the reconnect: the
+  broker can accept a connect and refuse the next request. A refusal within these 15
+  minutes belongs to the same outage and does not page again.
+
+If the alert comes, check the account's authorization at the broker and what the account
+holds.
 
 ## Conflicting broker order id on a duplicate signal (#126)
 

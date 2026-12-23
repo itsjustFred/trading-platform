@@ -1015,7 +1015,14 @@
     "properties": {
      "alpha": {
       "title": "Alpha",
-      "type": "number"
+      "anyOf": [
+       {
+        "type": "number"
+       },
+       {
+        "type": "null"
+       }
+      ]
      },
      "benchmark_symbol": {
       "title": "Benchmark Symbol",
@@ -1023,18 +1030,46 @@
      },
      "beta": {
       "title": "Beta",
-      "type": "number"
+      "anyOf": [
+       {
+        "type": "number"
+       },
+       {
+        "type": "null"
+       }
+      ]
      },
      "p_value": {
       "title": "P Value",
-      "type": "number"
+      "anyOf": [
+       {
+        "type": "number"
+       },
+       {
+        "type": "null"
+       }
+      ]
      },
      "r_squared": {
       "title": "R Squared",
-      "type": "number"
+      "anyOf": [
+       {
+        "type": "number"
+       },
+       {
+        "type": "null"
+       }
+      ]
      },
      "regression_line": {
-      "$ref": "#/components/schemas/CapmRegressionLine"
+      "anyOf": [
+       {
+        "$ref": "#/components/schemas/CapmRegressionLine"
+       },
+       {
+        "type": "null"
+       }
+      ]
      },
      "scatter_data": {
       "items": {
