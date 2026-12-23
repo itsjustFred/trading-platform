@@ -947,6 +947,8 @@ _WITHHELD_OOS_KEYS = {
 class _SparseOosEngineWithRiskMetrics(_SparseOosEngine):
     """Sparse OOS engine whose stats carry every risk metric that must be withheld."""
 
+    default_signal_exit_fill = "next_open"
+
     def run(
         self, config: BacktestConfig, strategy_path: str, progress_callback=None
     ) -> BacktestResult:
