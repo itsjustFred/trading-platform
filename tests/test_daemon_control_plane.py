@@ -7,6 +7,8 @@ fake adapter; no broker, network, service or production database is touched.
 from __future__ import annotations
 
 import asyncio
+import threading
+import time
 from dataclasses import dataclass, field
 from datetime import datetime, timezone
 
@@ -200,6 +202,31 @@ class _RecordingScheduler:
         self.stopped += 1
 
 
+async def _drain_is_waiting(coordinator: ShutdownCoordinator, cleanup: asyncio.Task[bool]) -> bool:
+    """Whether the started drain is now held up by the in-flight broker work.
+
+    The drain is waiting once ``wait_idle`` was entered and has suspended, so this needs no
+    grace period: a ``wait_idle`` that does not wait returns in the step that entered it.
+    """
+    entered = asyncio.Event()
+    returned = False
+    real_wait_idle = coordinator.wait_idle
+
+    async def _observed(timeout: float) -> bool:
+        nonlocal returned
+        entered.set()
+        try:
+            return await real_wait_idle(timeout)
+        finally:
+            returned = True
+
+    coordinator.wait_idle = _observed  # type: ignore[method-assign]
+    entry = asyncio.create_task(entered.wait())
+    await asyncio.wait({entry, cleanup}, timeout=10, return_when=asyncio.FIRST_COMPLETED)
+    entry.cancel()
+    return entered.is_set() and not returned and not cleanup.done()
+
+
 def _drain(
     coordinator: ShutdownCoordinator,
     *,
@@ -253,8 +280,9 @@ def test_a_running_stopped_enforcement_is_drained_not_cancelled(
         assert coordinator.inflight == 1, "the enforcement must be on the drain's ledger"
         coordinator.request("SIGTERM")
         cleanup = _drain(coordinator)
-        await asyncio.sleep(0.05)
-        assert not cleanup.done(), "the drain must wait for the running enforcement"
+        assert await _drain_is_waiting(coordinator, cleanup), (
+            "the drain must wait for the running enforcement"
+        )
         adapter.release.set()
         ok = await asyncio.wait_for(cleanup, timeout=30)
         await asyncio.gather(sweep, return_exceptions=True)
@@ -368,8 +396,9 @@ def test_the_orphan_sweep_after_the_flatten_is_drained_not_cancelled(
         assert coordinator.inflight == 1, "the orphan sweep must be on the drain's ledger"
         coordinator.request("SIGTERM")
         cleanup = _drain(coordinator)
-        await asyncio.sleep(0.05)
-        assert not cleanup.done(), "the drain must wait for the running orphan sweep"
+        assert await _drain_is_waiting(coordinator, cleanup), (
+            "the drain must wait for the running orphan sweep"
+        )
         adapter.release.set()
         ok = await asyncio.wait_for(cleanup, timeout=30)
         await asyncio.gather(sweep, return_exceptions=True)
@@ -968,13 +997,16 @@ def test_claim_is_renewed_while_the_submit_is_in_flight(
     before = list_live_deployment_submission_claims(DEPLOYMENT_ID)[0].expires_at
 
     renewals: list[str] = []
+    renewed = threading.Event()
     real_renew = daemon.renew_live_deployment_submission
 
     def _counted(token_arg, **kwargs):
         renewals.append(token_arg)
         # Keep the real 30 s lease so the renewal visibly extends the expiry;
         # only the loop interval is shortened by the patched module constant.
-        return real_renew(token_arg, ttl_seconds=30.0)
+        result = real_renew(token_arg, ttl_seconds=30.0)
+        renewed.set()
+        return result
 
     monkeypatch.setattr(daemon, "renew_live_deployment_submission", _counted)
     monkeypatch.setattr(daemon, "LIVE_SUBMISSION_CLAIM_TTL_SECONDS", 0.06)
@@ -983,7 +1015,7 @@ def test_claim_is_renewed_while_the_submit_is_in_flight(
         task = asyncio.create_task(
             daemon._renew_submission_claim_until_cancelled(token)
         )
-        await asyncio.sleep(0.14)
+        assert await asyncio.to_thread(renewed.wait, 10), "the lease was never renewed"
         task.cancel()
         with pytest.raises(asyncio.CancelledError):
             await task
@@ -996,8 +1028,9 @@ def test_claim_is_renewed_while_the_submit_is_in_flight(
 
 
 def test_alpaca_stopped_never_leaves_a_naked_position_when_the_flatten_fails(
-    isolated_db_sandbox,
+    isolated_db_sandbox, monkeypatch
 ) -> None:
+    import live_runner.alpaca_adapter as alpaca_module
     from tests.test_alpaca_adapter import (
         _FakeOrder,
         _FakePosition,
@@ -1020,6 +1053,9 @@ def test_alpaca_stopped_never_leaves_a_naked_position_when_the_flatten_fails(
     adapter = AlpacaLiveAdapter(api_key="key", secret_key="secret", paper=True)
     adapter._connected = True
     adapter._trading_client = client
+    # The refused flatten leaves the position open, so the adapter spends every bounded
+    # re-read. The number of reads is unchanged, only the pause between them.
+    monkeypatch.setattr(alpaca_module, "_CANCEL_VERIFY_INTERVAL_SECONDS", 0.001)
 
     ledger = _enforce(database, adapter)
 
@@ -1170,10 +1206,10 @@ def test_stamp_is_refused_while_an_expired_but_unreleased_lease_exists(
         is True
     )
     update_live_deployment_status(DEPLOYMENT_ID, "STOPPED")
-    import time
-
-    time.sleep(0.05)
-    assert list_live_deployment_submission_claims(DEPLOYMENT_ID)[0].expired is True
+    deadline = time.monotonic() + 10
+    while not list_live_deployment_submission_claims(DEPLOYMENT_ID)[0].expired:
+        assert time.monotonic() < deadline, "the 10 ms lease never expired"
+        time.sleep(0.002)
 
     ledger = _enforce(database, _ControlAdapter())
 

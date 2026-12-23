@@ -49,7 +49,6 @@ def test_sessions_are_set_for_every_day_and_a_rejection_is_an_error() -> None:
 
 
 def test_a_rejected_session_fails_the_import() -> None:
-    """The caller writes the FAIL status the workflow asserts on and stops."""
+    """The caller returns the FAIL status the workflow asserts on and stops."""
     caller = _squeezed(r"if\(!SetSessions\(symbol, session_error\)\).*?\n   \}")
-    assert 'WriteStatus(InpStatusFile,"FAIL"+session_error);' in caller
-    assert caller.endswith("TerminalClose(1);return;}")
+    assert caller.endswith('{return"FAIL"+session_error;}')

@@ -61,6 +61,7 @@ __all__ = [
     "load_dataset",
     "manifest_path",
     "manifest_update_lock",
+    "mirror_prefix",
     "normalize_ohlcv_frame",
     "parquet_timestamp_bounds",
     "parse_date_bound",
@@ -210,6 +211,18 @@ def source_name(source: str) -> str:
     callers that need the on-disk/R2 source spelling without a ``data_root``.
     """
     return _source_name(source)
+
+
+def mirror_prefix(source: str) -> str:
+    """Key prefix of ``source`` in the R2 mirror (``dukascopy`` → ``dukascopy/``).
+
+    The bucket mirrors ``<data_root>/ohlcv/``, so a file's key is this prefix
+    plus its path below :func:`source_dir`. The one definition for the upload
+    (``data_tools/dukascopy/upload.py``) and the CI sync
+    (``scripts/ci/fetch_ohlcv.py``): with one spelling per side the upload
+    refreshed keys nobody read (#861).
+    """
+    return f"{_source_name(source)}/"
 
 
 def _source_name(source: str) -> str:

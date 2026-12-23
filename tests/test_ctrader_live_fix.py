@@ -124,20 +124,27 @@ def test_parallel_refreshes_persist_one_consistent_token_pair(tmp_path: Path) ->
     """Two concurrent refresh attempts must yield exactly one refresh + one consistent pair."""
     adapter = _make_refresh_ready_adapter(tmp_path)
     refresh_count = {"n": 0}
+    both_started = asyncio.Event()
 
     async def fake_send_request(request, *, timeout_seconds: int = 10):
         if isinstance(request, _FakeRefreshReq):
             refresh_count["n"] += 1
-            await asyncio.sleep(0.01)  # widen the race window
+            # Hold the first refresh open until the second attempt has run up to its
+            # own first wait: the lock, or its own refresh request without one.
+            await asyncio.wait_for(both_started.wait(), timeout=10)
             return _FakeRefreshRes("new-access", "new-refresh")
         raise AssertionError("unexpected request")
 
     adapter._send_request = fake_send_request  # type: ignore[assignment]
 
+    async def second_attempt() -> bool:
+        both_started.set()
+        return await adapter._refresh_access_token()
+
     async def run_two() -> tuple[bool, bool]:
         return await asyncio.gather(
             adapter._refresh_access_token(),
-            adapter._refresh_access_token(),
+            second_attempt(),
         )
 
     results = asyncio.run(run_two())
@@ -233,9 +240,22 @@ def test_env_file_lock_uses_windows_primitives(monkeypatch) -> None:
     assert calls == [(17, _Msvcrt.LK_NBLCK, 1), (17, _Msvcrt.LK_UNLCK, 1)]
 
 
+def _is_blocked_on_a_flock(pid: int) -> bool:
+    """Whether ``pid`` is queued behind another holder of a ``flock``.
+
+    ``/proc/locks`` marks a waiter with ``->``:
+    ``3: -> FLOCK  ADVISORY  WRITE 4242 fd:01:1234 0 EOF``.
+    """
+    for line in Path("/proc/locks").read_text(encoding="utf-8").splitlines():
+        fields = line.split()
+        if fields[1:3] == ["->", "FLOCK"] and fields[5] == str(pid):
+            return True
+    return False
+
+
 @pytest.mark.skipif(
-    sys.platform == "win32",
-    reason="cross-process flock locking is POSIX-only (fcntl)",
+    not sys.platform.startswith("linux"),
+    reason="the blocked writer is observed through /proc/locks",
 )
 def test_env_key_persistence_serializes_concurrent_writers(tmp_path: Path) -> None:
     """The env read-modify-write path must wait on the cross-process file lock."""
@@ -263,8 +283,13 @@ def test_env_key_persistence_serializes_concurrent_writers(tmp_path: Path) -> No
             ],
             env=sandboxed_env(),
         )
-        time.sleep(0.2)
-        assert writer.poll() is None
+        # Wait until the writer really is queued on the lock. A fixed pause passed while
+        # the child was still importing, before it had touched the file at all.
+        deadline = time.monotonic() + 60
+        while not _is_blocked_on_a_flock(writer.pid):
+            assert writer.poll() is None, "the writer finished without waiting for the lock"
+            assert time.monotonic() < deadline, "the writer never reached the lock"
+            time.sleep(0.01)
         assert _read_env_pair(accounts_env) == {"EXISTING": "1"}
 
         fcntl.flock(lock_handle.fileno(), fcntl.LOCK_UN)

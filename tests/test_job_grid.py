@@ -397,6 +397,8 @@ def test_cell_request_fields_are_all_accounted_for_in_cell_job_spec():
         "save_sqlite",
         "keep_indicators",
         "max_position_pct",
+        # Where a finished result is read from; the spec is built first (#651).
+        "load_result",
     }
     fields = {f.name for f in dataclasses.fields(grid_module.CellRequest)}
     assert fields == set(forwarded) | excluded
@@ -2365,7 +2367,7 @@ def test_matrix_grid_warns_on_spec_inexpressible_cells(
 
 # ─── Persisted artifact parity: legacy vs job path ────────────────────────────
 
-#: ``meta.data`` keys ``runner.job._annotate_result``/``_record_price_basis``
+#: ``meta.data`` keys ``runner.job.annotate_job_result``/``_record_price_basis``
 #: add on top of what the grid cell's direct engine path ever wrote. They are
 #: provenance, not market data — every OTHER meta.data key must match the
 #: legacy artifact key-for-key.

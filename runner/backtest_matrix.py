@@ -32,6 +32,7 @@ from runner.approval_gate import require_generated_strategy_approval
 from runner.backtest_grid import (
     GRID_SYMBOLS,
     GRID_TIMEFRAMES,
+    CellResultLoader,
     _derive_net_profit_pct,
     build_run_id,
     get_engine,
@@ -39,6 +40,7 @@ from runner.backtest_grid import (
     normalize_timeframe_value,
     parse_csv_list,
     parse_params,
+    refuse_loader_in_subprocess,
     run_backtest_grid,
 )
 from runner.engines.base import (
@@ -57,6 +59,7 @@ from runner.job import ManifestMismatchError
 from runner.job_grid import (
     ROUTING_MARKERS,
     cell_stats,
+    collected_columns,
     legacy_cell_stats,
     log_pin_fallback,
     probe_cell_job_spec,
@@ -416,6 +419,7 @@ def _run_strategy_matrix_cell(
     save_sqlite: bool,
     keep_indicators: bool,
     rules: BacktestRuleSet | None = None,
+    load_result: CellResultLoader | None = None,
 ) -> dict[str, Any]:
     strategy_engine = engine or entry.engine
     require_generated_strategy_approval(str(entry.file_path))
@@ -444,6 +448,7 @@ def _run_strategy_matrix_cell(
         save_sqlite=save_sqlite,
         keep_indicators=keep_indicators,
         rules=rules,
+        load_result=load_result,
     )
     (strategy_output_dir / "grid_summary.json").write_text(
         json.dumps(summary, indent=2, ensure_ascii=False),
@@ -502,6 +507,7 @@ def write_matrix_csv(output_dir: Path, rows: list[dict[str, Any]]) -> Path:
         # ``_reuse_existing_cell_result``) instead of being dropped
         # silently.
         *ROUTING_MARKERS,
+        *collected_columns(rows),
     ]
     with path.open("w", encoding="utf-8", newline="") as f:
         writer = csv.DictWriter(f, fieldnames=fieldnames)
@@ -612,6 +618,7 @@ def run_backtest_matrix(
     strategies_dir: Path = Path("strategies"),
     max_position_pct: float | None = None,
     rules: RuleSetInput = None,
+    load_result: CellResultLoader | None = None,
 ) -> dict[str, Any]:
     """Run every selected strategy over the symbol/timeframe grid.
 
@@ -623,7 +630,9 @@ def run_backtest_matrix(
     ``rules`` (#431) is handed to every strategy's
     :func:`runner.backtest_grid.run_backtest_grid`; every strategy's engine
     must apply it — checked for all of them before any cell runs.
+    ``load_result`` is handed on too: see ``run_backtest_grid``.
     """
+    refuse_loader_in_subprocess(load_result, use_subprocess)
     rule_set = normalize_rule_set(rules)
     max_position_exposure_pct = resolve_legacy_max_position_kwarg(
         max_position_exposure_pct,
@@ -749,6 +758,7 @@ def run_backtest_matrix(
             "save_sqlite": save_sqlite,
             "keep_indicators": keep_indicators,
             "rules": rule_set,
+            "load_result": load_result,
         }
         for entry in entries
     ]
@@ -879,7 +889,7 @@ def run_backtest_matrix(
     return summary
 
 
-def main() -> None:
+def build_parser() -> argparse.ArgumentParser:
     parser = argparse.ArgumentParser(description="Run backtest grid matrix for all strategies")
     parser.add_argument(
         "--strategy",
@@ -945,10 +955,12 @@ def main() -> None:
         "--skip-sqlite", action="store_true", help="Do not persist grid cells to SQLite"
     )
     parser.add_argument("--rules", default="", help=RULES_ARG_HELP)
-    args = parser.parse_args()
-    ensure_log_dir()
+    return parser
 
-    summary = run_backtest_matrix(
+
+def run_options(args: argparse.Namespace) -> dict[str, Any]:
+    """The ``run_backtest_matrix`` arguments the CLI flags ask for."""
+    return dict(
         strategy_identifiers=args.strategy,
         symbols=parse_csv_list(args.symbols),
         timeframes=parse_csv_list(args.timeframes),
@@ -976,6 +988,13 @@ def main() -> None:
         strategies_dir=args.strategies_dir,
         rules=parse_rules_arg(args.rules),
     )
+
+
+def main() -> None:
+    args = build_parser().parse_args()
+    ensure_log_dir()
+
+    summary = run_backtest_matrix(**run_options(args))
     print(json.dumps(summary, indent=2, ensure_ascii=False))
     if summary["failed_cells"]:
         raise SystemExit(1)
