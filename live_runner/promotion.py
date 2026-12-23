@@ -25,8 +25,10 @@ What is hashed and which parameters are bound
   ``config.yaml`` those overrides are merged into, and the SHA256 of each
   imported repository module.
 * **Strategy deployment** (no signal processor): ``strategies/<name>/<name>.py``
-  for the deployment's ``strategy_name``. Bound parameters are the file's
-  ``STRATEGY_META["parameters"]`` defaults, and only those: no live code path
+  for the deployment's ``strategy_name``. Every repository module the file
+  imports, directly or transitively, is bound beside the parameters (#790),
+  never among them: parameter names are the strategy's own. Bound parameters
+  are the file's ``STRATEGY_META["parameters"]`` defaults, and only those: no live code path
   applies per-deployment strategy parameters, so the defaults are exactly what
   the strategy trades with. Deployment ``settings`` (risk limits, selection
   metadata, auth overrides, ...) do not parameterise the strategy and are not
@@ -51,7 +53,8 @@ from __future__ import annotations
 
 import ast
 import hashlib
-from dataclasses import dataclass
+import sys
+from dataclasses import dataclass, replace
 from pathlib import Path
 from typing import Any, Mapping
 
@@ -66,7 +69,7 @@ from shared.strategy_registry import (
 )
 
 SIGNAL_BOTS_ROOT = Path(__file__).resolve().parent.parent / "signal_bots"
-#: Repository root that the import closure of a signal bot is resolved against.
+#: Repository root that import closures are resolved against.
 REPOSITORY_ROOT = SIGNAL_BOTS_ROOT.parent
 STRATEGY_PARAMETERS_KEY = "strategy_parameters"
 
@@ -84,6 +87,9 @@ class PromotionTarget:
     #: Directory the ledger's ``file`` entry is relative to.
     root: Path
     parameters: dict[str, Any]
+    #: A strategy's import closure (:func:`strategy_promotion_target`). A signal
+    #: bot carries its own inside ``parameters``.
+    imported_modules_sha256: dict[str, str] | None = None
 
 
 def deployment_signal_processor_name(deployment: LiveDeploymentConfig) -> str:
@@ -152,7 +158,24 @@ def _import_statements(source: bytes, digest: str, filename: str) -> tuple[_Impo
     return result
 
 
-def _imported_names(statement: _ImportStatement, *, package: str | None) -> set[str]:
+def _star_import_submodules(package: str, repo_root: Path) -> set[str]:
+    """Submodules ``from package import *`` may load.
+
+    Python imports every submodule that the package's ``__all__`` names. The list
+    can be built at run time, so a package that mentions ``__all__`` binds all its
+    direct submodules rather than only those that can be read from the source.
+    """
+    init = repo_root.joinpath(*package.split("."), "__init__.py")
+    if not init.is_file() or b"__all__" not in init.read_bytes():
+        return set()
+    names = {path.stem for path in init.parent.glob("*.py") if path != init}
+    names |= {path.parent.name for path in init.parent.glob("*/__init__.py")}
+    return {f"{package}.{name}" for name in names}
+
+
+def _imported_names(
+    statement: _ImportStatement, *, package: str | None, repo_root: Path
+) -> set[str]:
     """Dotted names one import statement may load. ``package`` is None outside the repo."""
     level, module, names, is_from = statement
     if not is_from:
@@ -169,7 +192,10 @@ def _imported_names(statement: _ImportStatement, *, package: str | None) -> set[
     base = ".".join([*base_parts, *([module] if module else [])])
     result = {base} if base else set()
     for name in names:
-        if name != "*":
+        if name == "*":
+            if base:
+                result |= _star_import_submodules(base, repo_root)
+        else:
             result.add(".".join(part for part in (base, name) if part))
     return result
 
@@ -181,7 +207,8 @@ def repository_import_closure(start: Path, *, repo_root: Path | None = None) -> 
     and of each repository module it reaches. A dotted name binds every file
     Python would execute to load it: the module itself and each parent package
     ``__init__.py``; the parent packages of ``start`` itself are seeded the
-    same way. Only files under ``repo_root`` are returned, keyed by their
+    same way. ``from package import *`` also binds the submodules that
+    ``__all__`` may name. Only files under ``repo_root`` are returned, keyed by their
     POSIX path relative to it. ``start`` itself is not included: the promoted
     file is bound by its own SHA256. Standard-library and third-party names
     resolve to nothing under the repository and are skipped.
@@ -220,7 +247,7 @@ def repository_import_closure(start: Path, *, repo_root: Path | None = None) -> 
             # The package a module's relative imports resolve against.
             package = ".".join(current.relative_to(root).parent.parts)
         for statement in statements:
-            for name in _imported_names(statement, package=package):
+            for name in _imported_names(statement, package=package, repo_root=root):
                 for dotted in _parent_names(name):
                     if dotted not in resolved_names:
                         module = _module_file(dotted, root)
@@ -336,6 +363,59 @@ def strategy_target(
     )
 
 
+def _refuse_bare_folder_imports(path: Path, closure: Mapping[str, str]) -> None:
+    """Refuse ``import helper`` for a file beside the strategy.
+
+    A strategy is loaded by path, so its folder is not importable. Such an
+    import only works if something adds the folder to ``sys.path``, and the
+    closure, which resolves from the repository root, would not bind the file.
+    """
+    root = REPOSITORY_ROOT.resolve()
+    folder = path.resolve().parent
+    bound = (root / relative for relative in closure)
+    for current in [path.resolve(), *(item for item in bound if item.is_relative_to(folder))]:
+        source = current.read_bytes()
+        statements = _import_statements(source, hashlib.sha256(source).hexdigest(), str(current))
+        for level, module, names, is_from in statements:
+            if level:
+                continue
+            for name in (module,) if is_from else names:
+                top = name.split(".")[0]
+                if top in sys.stdlib_module_names or (root / top).exists():
+                    continue
+                if _module_file(top, root) is not None:
+                    continue
+                for beside in (current.parent, folder):
+                    if (beside / f"{top}.py").is_file() or any((beside / top).rglob("*.py")):
+                        raise PromotionTargetError(
+                            f"'{top}' imported by {current.name} is a file beside the "
+                            "strategy and cannot be bound; import it by its full "
+                            "name (strategies.<name>.<module>)"
+                        )
+
+
+def strategy_promotion_target(
+    strategy_name: str,
+    *,
+    strategies_dir: Path | str | None = None,
+) -> PromotionTarget:
+    """What a strategy promotion binds: :func:`strategy_target` plus its imports.
+
+    Kept apart from :func:`strategy_target`, which the internal runner also uses
+    on paper accounts to find the file: an import that cannot be bound must not
+    stop those.
+    """
+    target = strategy_target(strategy_name, strategies_dir=strategies_dir)
+    try:
+        closure = repository_import_closure(target.path)
+        _refuse_bare_folder_imports(target.path, closure)
+    except OSError as exc:
+        raise PromotionTargetError(
+            f"an import of '{strategy_name}' cannot be read for promotion: {exc.strerror}"
+        ) from exc
+    return replace(target, imported_modules_sha256=closure)
+
+
 def deployment_promotion_target(
     deployment: LiveDeploymentConfig,
     *,
@@ -364,7 +444,7 @@ def deployment_promotion_target(
             "a non-internal deployment without a signal_processor trades raw "
             "channel signals, which cannot be promoted"
         )
-    return strategy_target(deployment.strategy_name, strategies_dir=strategies_dir)
+    return strategy_promotion_target(deployment.strategy_name, strategies_dir=strategies_dir)
 
 
 def is_real_money(demo_flag: object) -> bool:
@@ -379,10 +459,14 @@ def is_real_money(demo_flag: object) -> bool:
 def _stale_loaded_files(target: PromotionTarget) -> list[str]:
     """Bound files of ``target`` this process runs as other bytes than on disk."""
     current = {target.path: sha256_of(target.path)}
-    if target.kind == "signal_bot":
-        # A strategy's parameters are its own tuning keys, whatever their names.
-        for relative, digest in target.parameters["imported_modules_sha256"].items():
-            current[REPOSITORY_ROOT / relative] = digest
+    # A strategy's parameters are its own tuning keys, whatever their names.
+    imported = (
+        target.parameters["imported_modules_sha256"]
+        if target.kind == "signal_bot"
+        else target.imported_modules_sha256 or {}
+    )
+    for relative, digest in imported.items():
+        current[REPOSITORY_ROOT / relative] = digest
     return sorted(path.name for path in loaded_code.stale_files(current))
 
 
@@ -419,7 +503,11 @@ def enforce_promotion_gate(
         ) from exc
     try:
         require_promoted(
-            target.path, target.parameters, kind=target.kind, root=target.root
+            target.path,
+            target.parameters,
+            kind=target.kind,
+            imported_modules_sha256=target.imported_modules_sha256,
+            root=target.root,
         )
     except StrategyNotPromotedError as exc:
         raise StrategyNotPromotedError(

@@ -628,7 +628,14 @@ wait for the broker, so the row is compared once more in the transaction that
 writes `ACTIVE`
 (`live_runner/deployments_store.py::update_live_deployment_status`, `expected`):
 a stop, pause, re-point or entry halt that landed in the meantime stays in force
-and the resume gets a `409`.
+and the resume gets a `409`. So does an edit of its account, or a broker order id
+conflict recorded meanwhile.
+
+Deleting an `ACTIVE` deployment pauses it first and puts `ACTIVE` back if the
+delete is refused because signals or executions still reference it. The same
+comparison guards that rollback: if a stop, pause or halt landed during the
+delete, the deployment stays as it is now, and the `409` says so
+(`status_restored: null`, `current_status`).
 
 **Risk policy (maintainer decision 2026-11-22).**
 
@@ -1096,7 +1103,18 @@ still raises `missing_working_order`. The expiry only extends the 7 days, it
 never shortens them
 (`live_runner/broker_reconciliation.py::_pending_entry_may_rest`). Once the
 broker reports it cancelled, expired, rejected or filled, the signal metadata
-is stamped `pending_entry_ended_at` and it is never expected again. The other
+is stamped `pending_entry_ended_at` and it is never expected again. Moving a
+deployment to another account is refused while it has such an entry, because
+the new broker never had the order and the missing order would halt entries
+there. Cancel the order at the old broker, close the position if it already
+filled, then wait for the next pass, or move with
+`acknowledge_unreconciled_submissions=true`. A STOPPED deployment is not
+reconciled, so waiting does not help there and only the acknowledgement does. The acknowledgement cancels
+nothing: it only records the entry as ended, so an order left at the old broker
+could still fill there without the platform noticing. The control audit lists
+the order ids. A deployment that was moved before this rule
+existed and is halted for that reason: check the old broker, then stop it and
+create a new one. The other
 order paths expire fast (cTrader `IMMEDIATE_OR_CANCEL`, and Alpaca market
 entries fill at the open or are rejected, they never rest unfilled; the
 adapter submits them `GTC` since 2026-11-25 only so the bracket/OTO SL/TP
@@ -1338,22 +1356,28 @@ bot's logic.
 ### What a promotion is bound to
 
 A promotion is bound to the SHA256 of one file **and** the SHA256 of a
-canonical parameter set (JSON, sorted keys, `10` and `10.0` equal). Change one
-byte or one parameter and the code is `experimental` again.
+canonical parameter set (JSON, sorted keys, `10` and `10.0` equal), and to the
+SHA256 of every repository module the file imports. Change one byte of the file or
+of an imported module, or one parameter, and the code is `experimental` again.
 
-| Deployment | Hashed file | Bound parameters |
+| Deployment | Hashed file | Bound with it |
 |---|---|---|
-| Internal strategy (no `signal_processor`) | `strategies/<strategy_name>/<strategy_name>.py` | `STRATEGY_META["parameters"]` defaults |
+| Internal strategy (no `signal_processor`) | `strategies/<strategy_name>/<strategy_name>.py` | `STRATEGY_META["parameters"]` defaults, SHA256 of every repository module the strategy imports |
 | Signal bot (`signal_config.signal_processor` set) | `signal_bots/<bot>/processor.py` | processor id, `signal_config.signal_processor_config`, SHA256 of the bot's `config.yaml`, SHA256 of every repository module the processor imports |
 
-A signal bot's import closure is the set of repository modules Python executes to
-load its processor: the modules it imports, the packages those modules live in
-(their `__init__.py` runs on import, and `signal_bots/__init__.py` imports every
-bot), transitively. Standard-library and third-party modules are not bound. A
-change to any bound module makes that bot `experimental` again, including a
-change to another bot's processor or to a shared model. Imports that are not
-static (`importlib`, `__import__`) are not visible to the gate and are a
-reviewer responsibility.
+The import closure of a strategy or a processor is the set of repository modules
+reached from its `import` statements, transitively, those inside functions
+included, plus the packages they live in (their `__init__.py` runs on import, and
+`signal_bots/__init__.py` imports every bot). `from package import *` binds every
+direct submodule of a package whose `__init__.py` mentions `__all__`. Standard-library and third-party
+modules are not bound, nor are files the code reads or loads by path (config,
+data, templates). Imports that are not static (`importlib`, `__import__`) are not
+visible to the gate and are a reviewer responsibility. A module that resolves
+outside the repository (e.g. a symlink) is refused.
+
+A strategy imports a helper in its own folder by the full name
+(`from strategies.<name> import helper`). A bare `import helper` would only work
+with the folder on `sys.path` and could not be bound, so it is refused.
 
 No live code path applies per-deployment strategy parameters, so a strategy is
 promoted with its `STRATEGY_META` defaults: write optimised parameters into the
@@ -1368,10 +1392,40 @@ The gate sits in the daemon, the preflight and the viewer. The operator tools
 `live_runner/test_signal_trigger.py --live` and `scripts/live_smoke.py` do not
 go through it: they are explicit, human-driven commands and bypass the gate.
 
-A signal bot's binding covers every repository module its processor imports, which includes
-the adapters, `risk/` and `shared/`. Any change to those files invalidates every signal-bot
-promotion, so re-promote after such a change before trading real money. A module that resolves
-outside the repository (e.g. a symlink) is refused.
+**Changes to shared code demote promotions.** Each promotion covers
+exactly the modules its own file imports, directly or through others. For a signal
+bot that is mostly `shared/` and, depending on the processor, `risk/` or the
+adapters. Strategies mostly share `shared/strategy_markers.py`,
+`shared/indicators/`, `shared/bar_timing.py` and the `__init__.py` of `shared/`
+and `strategies/`; a change to one of these invalidates every strategy promotion
+that imports it. Record those promotions again before trading real money. The
+refusal names the modules:
+
+```text
+Promotion gate refused ...: alpha.py is experimental, not promoted to production:
+modules the strategy imports differ from the promoted ones:
+shared/indicators/core.py (changed); record the promotion again.
+```
+
+A signal bot's refusal for a changed module reads "the parameter set differs",
+because its import map is part of its bound parameters. A strategy's is stored
+beside them, in the record's `imported_modules_sha256`: parameter names are the
+strategy's own, and the optimization result must match the parameters alone.
+
+#### Once after upgrading to bound strategy imports (#790)
+
+A strategy promotion recorded before #790 has no `imported_modules_sha256` and is
+refused on real money ("the record does not bind the modules the strategy
+imports"). Signal-bot promotions are unchanged.
+
+1. Before upgrading, list the ledgers (`find strategies -name "*.promoted.json"`)
+   and check that the evidence files each one names still exist.
+2. Update the checkout, then record every strategy promotion again with the same
+   command and evidence, in the checkout and at the commit the daemon will run.
+3. Commit the ledgers and restart the daemon.
+
+A daemon that was not restarted yet ignores the new field, so recording before
+the restart does not interrupt it.
 
 The ledger is `<file>.promoted.json` next to the hashed file (for example
 `strategies/foo/foo.py.promoted.json`) and must be committed: the promotion is
@@ -1403,9 +1457,12 @@ promoted code.
   changes, so a changed and re-promoted strategy is traded without a restart
   once the reload succeeded. A failed reload refuses entries until one succeeds.
   A change that keeps the mtime refuses until the file is loaded again, by a
-  restart or for another deployment of the same strategy. Modules a strategy
-  imports are not part of its promotion and are not checked; restart after
-  changing them.
+  restart or for another deployment of the same strategy.
+- Modules a strategy imports are never re-read. After changing one, record the
+  promotion again **and** restart the daemon. This includes a strategy file that
+  another strategy or a bot imports: the re-read file does not replace the
+  imported module, so entries of every deployment that binds the file are refused
+  until the restart.
 - The viewer and preflight judge the files on disk only. A passing viewer
   check does not say the running daemon has loaded that code.
 
