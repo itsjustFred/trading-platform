@@ -2481,10 +2481,10 @@ def test_daily_hole_with_a_live_trading_day_still_fails(tmp_path):
     assert report["failed_downloads"]
 
 
-def test_crypto_and_energy_get_no_holiday_excuse(tmp_path):
-    """Crypto is continuous and energy/volatility CFDs follow broker-specific
-    schedules: neither is in the 24x5 closure model, so the identical New
-    Year hole must still fail for them."""
+def test_crypto_and_unlisted_energy_get_no_holiday_excuse(tmp_path):
+    """Crypto is continuous, and an energy CFD other than WTI and Brent has no
+    measured closure list, so the identical New Year hole must still fail for
+    them."""
     stamps = [
         "2023-12-29T19:00:00Z",
         "2023-12-29T20:00:00Z",
@@ -2493,7 +2493,7 @@ def test_crypto_and_energy_get_no_holiday_excuse(tmp_path):
         "2024-01-01T23:00:00Z",
         "2024-01-02T00:00:00Z",
     ]
-    for symbol, asset_class in (("BTCUSD", "crypto"), ("BRENT", "energy")):
+    for symbol, asset_class in (("BTCUSD", "crypto"), ("GASCMDUSD", "energy")):
         report = _cfd_report(
             tmp_path, "test", symbol, "1h", stamps, asset_class
         )
@@ -2612,3 +2612,79 @@ def test_an_excused_gap_is_logged(tmp_path, caplog, monkeypatch):
     [message] = [m for m in caplog.messages if "accepted as a market closure" in m]
     assert "EURUSD 1h" in message
     assert "2023-12-29" in message
+
+
+# ── Energy: WTI (CRUDE) and Brent (#751) ─────────────────────────────────────
+
+
+def _energy_status(tmp_path, symbol, timeframe, last_bar, next_bar):
+    freq = {"15m": "15min", "1h": "h", "4h": "4h", "1d": "D"}[timeframe]
+    before = pd.date_range(end=last_bar, periods=2, freq=freq)
+    after = pd.date_range(next_bar, periods=2, freq=freq)
+    stamps = [f"{t:%Y-%m-%dT%H:%M:%SZ}" for t in before.append(after)]
+    report = _cfd_report(tmp_path, "dukascopy", symbol, timeframe, stamps, "energy")
+    assert max(gap["gap_days"] for gap in report["gaps"]) > 3.0
+    return report["status"]
+
+
+@pytest.mark.parametrize(
+    ("symbol", "timeframe", "last_bar", "next_bar"),
+    [
+        # Published gaps of the Dukascopy series, one per closure rule.
+        ("CRUDE", "1h", "2023-12-22T21:00:00Z", "2023-12-25T23:00:00Z"),
+        ("CRUDE", "1h", "2023-12-29T21:00:00Z", "2024-01-01T23:00:00Z"),
+        ("CRUDE", "1h", "2024-03-28T20:00:00Z", "2024-03-31T22:00:00Z"),
+        ("CRUDE", "1h", "2021-12-23T21:00:00Z", "2021-12-26T23:00:00Z"),
+        ("CRUDE", "15m", "2022-12-23T21:45:00Z", "2022-12-26T23:00:00Z"),
+        ("CRUDE", "1h", "2022-12-30T21:00:00Z", "2023-01-02T23:00:00Z"),
+        ("CRUDE", "1d", "2016-12-23T00:00:00Z", "2016-12-27T00:00:00Z"),
+        ("BRENT", "1h", "2023-12-22T19:00:00Z", "2023-12-26T01:00:00Z"),
+        ("BRENT", "1h", "2023-12-29T19:00:00Z", "2024-01-02T01:00:00Z"),
+        ("BRENT", "15m", "2024-03-28T20:45:00Z", "2024-04-01T00:00:00Z"),
+        ("BRENT", "1h", "2022-12-23T19:00:00Z", "2022-12-27T01:00:00Z"),
+        ("BRENT", "1h", "2022-12-30T19:00:00Z", "2023-01-03T01:00:00Z"),
+        ("BRENT", "1d", "2024-03-28T00:00:00Z", "2024-04-01T00:00:00Z"),
+        # An early close (24 December 2020, last bar 18:00) before the closure:
+        # the hours lost to it stay within the 12 open hours.
+        ("CRUDE", "4h", "2020-12-24T16:00:00Z", "2020-12-27T20:00:00Z"),
+        ("BRENT", "1h", "2020-12-24T18:00:00Z", "2020-12-28T01:00:00Z"),
+    ],
+)
+def test_energy_holiday_closures_warn_rather_than_fail(
+    tmp_path, symbol, timeframe, last_bar, next_bar
+):
+    assert _energy_status(tmp_path, symbol, timeframe, last_bar, next_bar) == "warning"
+
+
+@pytest.mark.parametrize(
+    ("symbol", "timeframe", "last_bar", "next_bar"),
+    [
+        # A trading day lost right after or right before a closure.
+        ("CRUDE", "1h", "2023-12-29T21:00:00Z", "2024-01-02T23:00:00Z"),
+        ("BRENT", "1h", "2023-12-29T19:00:00Z", "2024-01-03T01:00:00Z"),
+        ("CRUDE", "1h", "2024-03-27T20:00:00Z", "2024-03-31T22:00:00Z"),
+        ("BRENT", "1h", "2024-03-27T20:00:00Z", "2024-04-01T00:00:00Z"),
+        # Easter Monday and 26 December are ordinary trading days.
+        ("CRUDE", "1h", "2024-03-28T20:00:00Z", "2024-04-01T22:00:00Z"),
+        ("BRENT", "1h", "2024-03-28T20:00:00Z", "2024-04-02T00:00:00Z"),
+        ("BRENT", "1d", "2024-03-28T00:00:00Z", "2024-04-02T00:00:00Z"),
+        ("BRENT", "1h", "2024-12-24T18:00:00Z", "2024-12-27T19:00:00Z"),
+        # An early close does not excuse its day: 24 December 2020 traded until
+        # 18:00, so a series without any bar of that day has a hole.
+        ("CRUDE", "1h", "2020-12-23T21:00:00Z", "2020-12-27T23:00:00Z"),
+        ("BRENT", "1h", "2020-12-23T21:00:00Z", "2020-12-28T01:00:00Z"),
+        ("BRENT", "1d", "2020-12-23T00:00:00Z", "2020-12-28T00:00:00Z"),
+        # Brent traded a short session on Friday 24 December 2021, when WTI
+        # was closed for the observed Christmas holiday.
+        ("BRENT", "1h", "2021-12-23T21:00:00Z", "2021-12-27T01:00:00Z"),
+        ("BRENT", "1d", "2021-12-23T00:00:00Z", "2021-12-27T00:00:00Z"),
+        # The early close on the Friday after Thanksgiving 2025.
+        ("CRUDE", "1h", "2025-11-27T19:00:00Z", "2025-11-30T23:00:00Z"),
+        # An ordinary week without any holiday.
+        ("CRUDE", "1h", "2024-06-06T20:00:00Z", "2024-06-09T22:00:00Z"),
+    ],
+)
+def test_a_real_energy_hole_beside_a_holiday_still_fails(
+    tmp_path, symbol, timeframe, last_bar, next_bar
+):
+    assert _energy_status(tmp_path, symbol, timeframe, last_bar, next_bar) == "failed"
