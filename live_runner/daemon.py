@@ -86,6 +86,7 @@ from live_runner.base_adapter import (
 )
 from live_runner.broker_reconciliation import run_broker_reconciliation_loop
 from live_runner.brokers import find_broker_spec
+from live_runner.brokers.ctrader import REFRESH_TOKEN_ENV
 from live_runner.brokers.ctrader import resolve_credentials as _resolve_ctrader_credentials_impl
 from live_runner.control_state import (
     clear_live_deployment_stopped_enforced,
@@ -577,6 +578,9 @@ def _refresh_ctrader_blocked_state_for_accounts(
         # while the broker was refusing this account. A reset failure count
         # would restart the backoff, and refresh again, on every attempt.
         runtime.release_ctrader_block(account_id)
+        runtime.allow_refresh_for_entered_credentials(
+            account_id, str(env_values.get(REFRESH_TOKEN_ENV) or "").strip()
+        )
     return changed_account_ids
 
 
