@@ -311,5 +311,5 @@ def test_a_matrix_without_a_report_is_read_from_its_strategy_directories(tmp_pat
 
 
 def test_a_directory_without_matrix_results_is_refused(tmp_path: Path) -> None:
-    with pytest.raises(SystemExit, match="grid_summary.json"):
+    with pytest.raises(SystemExit, match="holds neither"):
         _load_generator().build_overview(tmp_path)
