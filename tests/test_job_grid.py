@@ -2365,7 +2365,7 @@ def test_matrix_grid_warns_on_spec_inexpressible_cells(
 
 # ─── Persisted artifact parity: legacy vs job path ────────────────────────────
 
-#: ``meta.data`` keys ``runner.job._annotate_result``/``_record_price_basis``
+#: ``meta.data`` keys ``runner.job.annotate_job_result``/``_record_price_basis``
 #: add on top of what the grid cell's direct engine path ever wrote. They are
 #: provenance, not market data — every OTHER meta.data key must match the
 #: legacy artifact key-for-key.

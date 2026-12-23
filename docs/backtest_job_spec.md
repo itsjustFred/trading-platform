@@ -745,7 +745,9 @@ the path must stay inside the checkout, and an inline spec is written to
 `job-spec.yaml`). The workflow then:
 
 1. Validates the spec through `runner.job` and derives the fetch plan —
-   the spec's own `symbols`, `timeframes` and `data.source`, nothing more.
+   the spec's own `symbols`, `timeframes` and `data.source`, plus the
+   intrabar timeframe `modeling_resolution` selects. A missing intrabar slice
+   fails the sync: the engine would run without it and fill differently.
 2. Syncs exactly those `(symbol, timeframe)` slices plus `manifest.json`
    from the `tp-ohlcv` R2 mirror via `.github/actions/fetch-ohlcv`, read-only,
    with the same `cloudflare_r2` environment secrets as the parity
@@ -853,5 +855,53 @@ committed; a committed path can also be typed into the workflow_dispatch
 `spec` box directly. `workflow_dispatch` requires the workflow file on the
 default branch, so the workflow is dispatchable only after this lands on
 `main`; `--ref` selects which ref's workflow file and code run.
+
+### Grids and the strategy matrix (#651)
+
+`scripts/dispatch_backtest_grid.py` runs a whole grid or matrix on this
+workflow. It takes the flags of the local runner plus its own:
+
+```bash
+python -m scripts.dispatch_backtest_grid grid --strategy strategies/example_sma/example_sma.py \
+    --symbols XAUUSD,EURUSD --timeframes 1h,4h --start 2020-01-01 --end 2024-12-31
+python -m scripts.dispatch_backtest_grid matrix --strategy example_sma --end 2024-12-31 \
+    --batch-size 5 --runner self-hosted-linux
+```
+
+1. **Plan.** The local grid or matrix runner builds each cell's job spec
+   (`runner/job_grid.py::probe_cell_job_spec`). If one cell has no job spec
+   (missing or single-price data, an engine other than native), nothing is
+   dispatched. Data is not downloaded; the local manifest must be the one in R2.
+2. **Dispatch.** `--batch-size` (default 10) is the most cells per workflow
+   run. A run has 120 minutes for all its cells, so use a smaller number for 1m
+   data. Cells share a run only when everything except symbol and timeframe is
+   equal. Without `--end` every dataset ends on its own date, which gives many
+   small runs; pass `--end`. `--dry-run` prints the runs and dispatches nothing.
+3. **Collect.** Every download goes through
+   `scripts/dispatch_backtest_job.py::_verify_downloaded_jobs`. The local runner
+   then writes its usual files, with each cell's result taken from the verified
+   job. A cell without one is a `failed` row, and the exit code is 1.
+
+`--resume` continues in the same `--output-dir`. It keeps verified jobs, waits
+for runs that are still going and dispatches only the cells left over. State and
+verified trees are in `<output-dir>/actions_dispatch/`. A job that raises stops
+the rest of its run; `--resume --batch-size 1` isolates it. Artifacts expire
+after 14 days.
+
+**Same code.** `runner/`, `shared/`, `risk/`, `uv.lock` and the strategy's folder
+must be equal on `--ref` and in this checkout. Otherwise the dispatch is refused.
+Push your branch and pass it as `--ref` to test local changes.
+
+**Differences from a local run.** They follow from the public allow-list above:
+
+- The artifact's `equity_curve` is the daily one, `pending_entry_orders` is
+  missing from its stats, and the slippage record is empty. All stats are the
+  ones the run computed.
+- `1d`/`1w` cells have no daily series, so `matrix_daily_equity.csv` leaves them
+  out. Their rows carry `daily_returns_withheld`, and the script prints a warning.
+- A local `--resume` recomputes a collected cell, because its stats cannot be
+  recomputed from the daily curve.
+
+Optimizer, walk-forward and portfolio job sets cannot be dispatched yet.
 
 The R2 sync in CI is described in `docs/DATA_SOURCES.md` "R2 sync in CI".

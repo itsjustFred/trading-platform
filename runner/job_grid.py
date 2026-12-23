@@ -34,9 +34,10 @@ would abort the whole grid on the first bad cell.
 
 from __future__ import annotations
 
+import json
 import logging
 import tempfile
-from datetime import date
+from datetime import date, datetime, timezone
 from pathlib import Path
 from typing import Any
 
@@ -48,13 +49,23 @@ from runner.job import (
     JobResult,
     JobSpec,
     JobSpecError,
+    annotate_job_result,
+    job_engine_request,
     manifest_sha256,
+    resolve_strategy_path,
     run_job,
 )
+from runner.run_request import build_engine_run
 from runner.stats import merge_canonical_stats
 from shared import ohlcv_store
 from shared.constants import DATA_DIR, normalize_timeframe
-from shared.models import STORE_TIMEFRAMES, BacktestResult
+from shared.models import (
+    STORE_TIMEFRAMES,
+    BacktestMeta,
+    BacktestResult,
+    EquityPoint,
+    Trade,
+)
 from shared.strategy_registry import (
     DEFAULT_STRATEGIES_DIR,
     StrategyEntry,
@@ -575,6 +586,69 @@ def run_cell_job(
             data_dir=data_root,
             strategies_dir=strategies_root,
         )
+
+
+#: ``meta.data`` key of a result rebuilt from a ``backtest-job`` artifact.
+COLLECTED_KEY = "collected_from_actions"
+
+
+def load_collected_result(job_dir: Path, *, data_root: str | Path) -> BacktestResult:
+    """Rebuild a ``BacktestResult`` from a downloaded, verified job directory.
+
+    ``scripts/ci/sanitize_backtest_results.py`` keeps the trades, the scalar
+    stats and, for intraday jobs, the daily series. The meta block is built
+    here from the job spec. The equity curve is the daily one, so the stats
+    must be used as they are and never recomputed from it.
+    """
+    job = JobSpec.model_validate_json((job_dir / "job.json").read_text(encoding="utf-8"))
+    payload = json.loads((job_dir / "result.json").read_text(encoding="utf-8"))
+    root = Path(data_root) if str(data_root or "").strip() else DATA_DIR
+    strategy_path = resolve_strategy_path(job.strategy)
+    entry = find_strategy_entry(job.strategy)
+    engine, config = build_engine_run(
+        job_engine_request(job, strategy_path=strategy_path, data_root=root)
+    )
+    daily_curve = payload.get("daily_equity_curve") or []
+    result = BacktestResult(
+        meta=BacktestMeta(
+            id=job_dir.name,
+            created_at=datetime.now(timezone.utc).isoformat(),
+            engine=engine.name,
+            strategies=[entry.display_name if entry else job.strategy],
+            backtest_start=config.start_date,
+            backtest_end=config.end_date,
+            duration_days=(
+                date.fromisoformat(config.end_date) - date.fromisoformat(config.start_date)
+            ).days,
+            data={
+                "timeframes": list(job.timeframes),
+                "symbols": list(job.symbols),
+                "universe": "",
+                "source": "ohlcv",
+                "slippage": {"models": {}, "note": "not part of the Actions artifact"},
+                "equity_frequency": "daily" if daily_curve else "unknown",
+                COLLECTED_KEY: True,
+                **({"daily_equity_curve": daily_curve} if daily_curve else {}),
+            },
+            initial_capital=config.initial_capital,
+            risk_per_trade_pct=config.risk_per_trade_pct,
+            max_position_exposure_pct=config.max_position_exposure_pct,
+            max_leverage=config.max_leverage,
+            modeling_resolution=config.modeling_resolution,
+            signal_exit_fill=config.signal_exit_fill,
+            allow_fallback_stop=config.allow_fallback_stop,
+            reject_missing_stop=config.reject_missing_stop,
+            require_explicit_column_roles=config.require_explicit_column_roles,
+            parameters=dict(config.parameters),
+        ),
+        trades=[Trade.from_dict(trade) for trade in payload["trades"]],
+        equity_curve=[EquityPoint.from_dict(point) for point in daily_curve],
+        stats=payload["stats"],
+    )
+    annotate_job_result(
+        result, job, config, root, engine.name, strategy_path, DEFAULT_STRATEGIES_DIR
+    )
+    return result
 
 
 def log_pin_fallback(

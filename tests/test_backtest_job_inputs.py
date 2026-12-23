@@ -156,6 +156,22 @@ def test_fetch_plan_counts_expanded_jobs() -> None:
     assert bj.fetch_plan(spec, Path("s.yaml"))["jobs"] == 4
 
 
+@pytest.mark.parametrize(
+    ("timeframes", "resolution", "expected"),
+    [
+        (["1h"], "1m", ["1h", "1m"]),
+        (["1h", "4h"], "1-lower", ["1h", "4h", "30m"]),
+        (["1h"], "open_close", ["1h"]),
+    ],
+)
+def test_fetch_plan_includes_the_intrabar_frames(timeframes, resolution, expected) -> None:
+    # The engine walks bars without intrabar data when the frame is absent and
+    # reports success, so the runner must sync it (#651).
+    payload = {**_VALID_SPEC, "timeframes": timeframes, "modeling_resolution": resolution}
+    spec, _ = bj.resolve_spec_input(json.dumps(payload))
+    assert bj.fetch_plan(spec, Path("s.yaml"))["timeframes"] == expected
+
+
 def test_cli_plan_json_output(tmp_path, monkeypatch, capsys) -> None:
     monkeypatch.chdir(tmp_path)
     rc = bj.main(

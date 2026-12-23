@@ -19,7 +19,7 @@ from concurrent.futures import ThreadPoolExecutor, as_completed
 from dataclasses import dataclass
 from datetime import datetime, timezone
 from pathlib import Path
-from typing import Any, Iterable, Mapping
+from typing import Any, Callable, Iterable, Mapping
 
 from pydantic import ValidationError
 
@@ -48,8 +48,9 @@ from runner.grid_identity import (
     identity_from_result_meta,
     identity_matches,
 )
-from runner.job import ManifestMismatchError, run_job
+from runner.job import JobSpec, JobSpecError, ManifestMismatchError, run_job
 from runner.job_grid import (
+    COLLECTED_KEY,
     ROUTING_MARKERS,
     log_pin_fallback,
     probe_cell_job_spec,
@@ -76,6 +77,8 @@ logger = get_logger("runner.grid")
 # One definition, in shared.constants. Kept as a module-level name because the
 # grid CLI and its tests read it from here.
 TIMEFRAME_ALIASES = GRID_TIMEFRAME_ALIASES
+#: Returns the finished result of a cell that ran elsewhere (#651).
+CellResultLoader = Callable[[JobSpec], BacktestResult]
 
 
 def parse_csv_list(raw: str | Iterable[str]) -> list[str]:
@@ -645,6 +648,9 @@ def _stale_cell_reason(
     )
     if not matched:
         return reason
+    if (backtest_result.meta.data or {}).get(COLLECTED_KEY):
+        # Reuse recomputes the stats, and this artifact lacks the bar-level curve.
+        return "collected from GitHub Actions without its bar-level equity curve"
     if identity["config"]["strategy_sha256"] is None:
         # Two unknown sources compare equal, but unknown is not unchanged.
         return "the strategy source could not be read; pass the strategy as a file path"
@@ -677,6 +683,8 @@ class CellRequest:
     #: #431 rule set, already normalised (``None`` = rule-free). Part of the
     #: cell identity, the job spec and the legacy ``EngineRunRequest`` alike.
     rules: BacktestRuleSet | None = None
+    #: When set, the cell's result comes from here instead of an engine run.
+    load_result: CellResultLoader | None = None
 
 
 def _run_routed_cell_spec(
@@ -854,6 +862,11 @@ def _finalize_cell_artifact(
     if "equity_frequency" not in cell_meta:
         attach_daily_equity(backtest_result, start=start_date, end=end_date)
     merge_canonical_stats(backtest_result)
+    return identity, _save_cell_artifact(backtest_result, request)
+
+
+def _save_cell_artifact(backtest_result: BacktestResult, request: CellRequest) -> bool:
+    """Persist a cell artifact; False when only its SQLite row is missing."""
     # Save to the exact path the cell record reports (result["output"]), so the
     # persisted artifact and the grid row can never diverge.
     try:
@@ -864,8 +877,56 @@ def _finalize_cell_artifact(
         )
     except backtest_store.BacktestSqlitePersistError as exc:
         logger.warning("Could not persist grid cell to SQLite: %s", exc, exc_info=True)
-        return identity, False
-    return identity, True
+        return False
+    return True
+
+
+def _probe_request_spec(
+    request: CellRequest, timeframe: str, start_date: str, end_date: str
+) -> tuple[JobSpec | None, str | None]:
+    """The one definition of "grid cell -> job spec" (see ``probe_cell_job_spec``)."""
+    return probe_cell_job_spec(
+        engine_name=request.engine,
+        strategy=request.strategy,
+        symbol=request.symbol,
+        timeframe=timeframe,
+        start=start_date,
+        end=end_date,
+        params=dict(request.params or {}),
+        capital=request.capital,
+        risk_per_trade_pct=request.risk_pct,
+        max_position_exposure_pct=request.max_position_exposure_pct,
+        max_leverage=request.max_leverage,
+        modeling_resolution=request.intrabar_resolution or "open_close",
+        data_root=request.data_dir,
+        rules=request.rules,
+    )
+
+
+def _persist_loaded_cell(
+    request: CellRequest,
+    load_result: CellResultLoader,
+    timeframe: str,
+    start_date: str,
+    end_date: str,
+) -> dict[str, Any]:
+    """Persist a cell that ran elsewhere; returns the extra cell fields.
+
+    The stats stay as the run computed them: the loaded result has no bar-level
+    equity curve to recompute them from.
+    """
+    spec, reason = _probe_request_spec(request, timeframe, start_date, end_date)
+    if spec is None:
+        raise JobSpecError(f"no job spec can express this cell: {reason}")
+    result = load_result(spec)
+    result.meta.id = build_run_id(request.strategy, request.symbol, request.timeframe)
+    identity = _cell_identity(request, start_date, end_date)
+    result.meta.data[GRID_IDENTITY_KEY] = identity
+    return {
+        "grid_identity": identity["fingerprint"],
+        "sqlite_persisted": _save_cell_artifact(result, request),
+        **({} if "daily_returns" in result.stats else {"daily_returns_withheld": True}),
+    }
 
 
 def _resolve_cell_dates(request: CellRequest, normalized_timeframe: str) -> tuple[str, str]:
@@ -908,6 +969,10 @@ def _run_backtest_in_process_body(
 
     normalized_timeframe = normalize_timeframe_value(timeframe)
     start_date, end_date = _resolve_cell_dates(request, normalized_timeframe)
+    if request.load_result is not None:
+        return _persist_loaded_cell(
+            request, request.load_result, normalized_timeframe, start_date, end_date
+        )
 
     downloaded = ensure_backtest_data(
         symbols=[symbol],
@@ -929,21 +994,8 @@ def _run_backtest_in_process_body(
     # itself (``_engine_parameters``), exactly like ``resolve_strategy_
     # parameters`` does for the legacy config.
     logger.info("Running grid cell: engine=%s strategy=%s symbol=%s timeframe=%s", request.engine, strategy, symbol, timeframe)
-    spec, inexpressible_reason = probe_cell_job_spec(
-        engine_name=request.engine,
-        strategy=strategy,
-        symbol=symbol,
-        timeframe=normalized_timeframe,
-        start=start_date,
-        end=end_date,
-        params=dict(request.params or {}),
-        capital=request.capital,
-        risk_per_trade_pct=request.risk_pct,
-        max_position_exposure_pct=request.max_position_exposure_pct,
-        max_leverage=request.max_leverage,
-        modeling_resolution=intrabar_resolution or "open_close",
-        data_root=data_dir,
-        rules=request.rules,
+    spec, inexpressible_reason = _probe_request_spec(
+        request, normalized_timeframe, start_date, end_date
     )
     spec_inexpressible = spec is None
     if spec_inexpressible:
@@ -1058,6 +1110,7 @@ def run_one_backtest(
     save_sqlite: bool = True,
     keep_indicators: bool = False,
     rules: RuleSetInput = None,
+    load_result: CellResultLoader | None = None,
 ) -> dict[str, Any]:
     # start/end are resolve-or-detect as a pair: _resolve_dates_for_equity fills
     # both-or-neither from the same detection, so the reported window and the
@@ -1082,6 +1135,7 @@ def run_one_backtest(
         save_sqlite=save_sqlite,
         keep_indicators=keep_indicators,
         rules=normalize_rule_set(rules),
+        load_result=load_result,
     )
     result = _init_cell_result(request)
     if result["status"] != "pending":
@@ -1317,6 +1371,7 @@ def run_backtest_grid(
     keep_indicators: bool = False,
     max_position_pct: float | None = None,
     rules: RuleSetInput = None,
+    load_result: CellResultLoader | None = None,
 ) -> dict[str, Any]:
     """Run one strategy across every symbol/timeframe combination.
 
@@ -1330,7 +1385,13 @@ def run_backtest_grid(
     (``runner.cli run --rules``) alike — and it is part of every cell's
     identity. An engine that cannot apply it refuses the whole grid up
     front rather than failing (or, worse, silently ignoring it in) each cell.
+
+    ``load_result`` makes every cell take its result from that callable
+    instead of an engine run: ``scripts/dispatch_backtest_grid.py`` collects a
+    grid that ran on GitHub Actions this way (#651).
     """
+    if load_result is not None and use_subprocess:
+        raise ValueError("load_result cannot be combined with use_subprocess")
     max_position_exposure_pct = resolve_legacy_max_position_kwarg(
         max_position_exposure_pct,
         max_position_pct,
@@ -1403,6 +1464,7 @@ def run_backtest_grid(
             "save_sqlite": save_sqlite,
             "keep_indicators": keep_indicators,
             "rules": rule_set,
+            "load_result": load_result,
         }
         for symbol in normalized_symbols
         for timeframe in normalized_timeframes
@@ -1438,7 +1500,7 @@ def run_backtest_grid(
     return summary
 
 
-def main() -> None:
+def build_parser() -> argparse.ArgumentParser:
     parser = argparse.ArgumentParser(description="Run a strategy backtest grid")
     parser.add_argument("--strategy", "-s", required=True, help="Path to strategy file")
     parser.add_argument("--symbols", default=",".join(GRID_SYMBOLS), help="Comma-separated symbols")
@@ -1478,10 +1540,12 @@ def main() -> None:
     parser.add_argument("--subprocess", action="store_true", help="Run each grid cell via runner.cli subprocess instead of in-process")
     parser.add_argument("--skip-sqlite", action="store_true", help="Do not persist grid cells to SQLite")
     parser.add_argument("--rules", default="", help=RULES_ARG_HELP)
-    args = parser.parse_args()
-    ensure_log_dir()
+    return parser
 
-    summary = run_backtest_grid(
+
+def run_options(args: argparse.Namespace) -> dict[str, Any]:
+    """The ``run_backtest_grid`` arguments the CLI flags ask for."""
+    return dict(
         strategy=args.strategy,
         symbols=parse_csv_list(args.symbols),
         timeframes=parse_csv_list(args.timeframes),
@@ -1507,6 +1571,13 @@ def main() -> None:
         save_sqlite=not args.skip_sqlite,
         rules=parse_rules_arg(args.rules),
     )
+
+
+def main() -> None:
+    args = build_parser().parse_args()
+    ensure_log_dir()
+
+    summary = run_backtest_grid(**run_options(args))
     print(json.dumps(summary, indent=2, ensure_ascii=False))
     if summary["failed"]:
         raise SystemExit(1)
