@@ -267,7 +267,8 @@ jobs:
           $iniPath = Join-Path $env:RUNNER_TEMP 'import.ini'
           [System.IO.File]::WriteAllText($iniPath, "[StartUp]`r`nScript=mt5_ci\ImportCustomSymbol`r`n", [System.Text.ASCIIEncoding]::new())
           $proc = Start-Process -FilePath (Join-Path $env:MT5_HOME 'terminal64.exe') -PassThru -ArgumentList @('/portable', "/config:`"$iniPath`"")
-          $finished = $proc.WaitForExit(300000 * @($manifest.symbols).Count)
+          # 5 minutes per symbol, plus the script's final flush delay.
+          $finished = $proc.WaitForExit(300000 * @($manifest.symbols).Count + 5000)
           if (-not $finished) { $proc.Kill(); Start-Sleep -Seconds 2 }
           # Runs after a timeout too, to name the symbols that did not finish.
           python -m tools.mt5_ci.check_import_status --manifest parity/mt5/data/symbols.json --status-dir $statusDir --root "$env:GITHUB_WORKSPACE" --root "$env:MT5_HOME"

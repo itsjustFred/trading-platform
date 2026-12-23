@@ -21,8 +21,8 @@ MQ5 = REPO_ROOT / "tools" / "mt5_ci" / "ImportCustomSymbol.mq5"
 
 MANIFEST = {
     "symbols": [
-        {"custom_symbol": "EURUSD_CI", "params": "EURUSD_CI.txt"},
-        {"custom_symbol": "XAUUSD_CI", "params": "XAUUSD_CI.txt"},
+        {"custom_symbol": "EURUSD_CI", "params": "EURUSD_CI.txt", "bars": 10},
+        {"custom_symbol": "XAUUSD_CI", "params": "XAUUSD_CI.txt", "bars": 20},
     ]
 }
 OK_EUR = "OK EURUSD_CI bars=10 first=2024.01.01 22:00 last=2024.01.02 22:00 replaced=10"
@@ -48,7 +48,12 @@ def test_every_symbol_with_its_own_ok_status_passes(tmp_path: Path) -> None:
         ("FAIL no bars parsed from x.csv", "XAUUSD_CI: FAIL no bars parsed from x.csv"),
         # The result of the symbol before it is not a result for this one.
         (OK_EUR, f"XAUUSD_CI: {OK_EUR}"),
-        ("OK XAUUSD_CI2 bars=20", "XAUUSD_CI: OK XAUUSD_CI2 bars=20"),
+        ("OK XAUUSD_CI2 replaced=20", "XAUUSD_CI: OK XAUUSD_CI2 replaced=20"),
+        # Fewer bars than exported: the tester would run on a short history.
+        (
+            "OK XAUUSD_CI bars=20 replaced=2",
+            "XAUUSD_CI: expected 20 bars, got: OK XAUUSD_CI bars=20 replaced=2",
+        ),
     ],
 )
 def test_one_bad_symbol_fails_and_is_named(
@@ -60,8 +65,9 @@ def test_one_bad_symbol_fails_and_is_named(
     assert import_failures(MANIFEST, status_dir) == [expected]
 
 
-def test_an_empty_manifest_is_not_a_pass(tmp_path: Path) -> None:
-    assert import_failures({"symbols": []}, tmp_path) == ["the manifest lists no symbols"]
+@pytest.mark.parametrize("manifest", [{}, {"symbols": []}])
+def test_an_empty_manifest_is_not_a_pass(tmp_path: Path, manifest: dict[str, object]) -> None:
+    assert import_failures(manifest, tmp_path) == ["the manifest lists no symbols"]
 
 
 def test_the_exit_code_fails_the_job(
@@ -81,8 +87,9 @@ def test_the_exit_code_fails_the_job(
 def test_the_workflow_starts_the_import_terminal_once() -> None:
     steps = yaml.safe_load(WORKFLOW.read_text(encoding="utf-8"))["jobs"]["mt5"]["steps"]
     step = next(s["run"] for s in steps if s.get("name") == "Create custom symbols")
-    loop = re.search(r"^foreach .*?^\}", step, flags=re.S | re.M)
-    assert loop and "Start-Process" not in loop.group(0)
+    loops = re.findall(r"^foreach .*?^\}", step, flags=re.S | re.M)
+    assert loops
+    assert not any("Start-Process" in loop for loop in loops)
     launch = step.index("Start-Process")
     assert step.count("Start-Process") == 1
     # Old status files are gone before the launch, the check comes after it.
@@ -99,5 +106,6 @@ def test_the_import_script_writes_one_status_per_params_file() -> None:
     assert loop
     assert r'stringstatus=ImportSymbol(InpParamsDir+"\\"+name);' in loop.group(1)
     assert r'WriteStatus(InpStatusDir+"\\"+name,status)' in loop.group(1)
-    # Closing the terminal inside the import would drop the symbols after it.
+    # Closing the terminal in the loop or the import would drop the symbols after it.
+    assert "TerminalClose" not in loop.group(1)
     assert "TerminalClose" not in code.split("stringImportSymbol(", 1)[1].split("voidOnStart()")[0]

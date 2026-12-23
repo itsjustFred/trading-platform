@@ -3,8 +3,11 @@
 
 One terminal launch imports all symbols and writes one status file per symbol,
 named like its params file. A symbol passes only if its own file says
-``OK <custom_symbol> ...``. A missing file, a ``FAIL`` line or the status of
-another symbol fails the check and names the symbol.
+``OK <custom_symbol> ...`` with as many bars as were exported. Anything else
+(no file, a ``FAIL`` line, another symbol's status) fails the check and names
+the symbol.
+
+Run from the repository root as a module, like ``export_mt5_bars.py``.
 """
 
 from __future__ import annotations
@@ -34,6 +37,9 @@ def import_failures(manifest: dict[str, Any], status_dir: Path) -> list[str]:
         print(f"import status {custom}: {status}")
         if not status.startswith(f"OK {custom} "):
             failures.append(f"{custom}: {status or 'empty status'}")
+        # "bars=" is capped by the terminal's chart limit, "replaced=" is not.
+        elif not status.endswith(f" replaced={item['bars']}"):
+            failures.append(f"{custom}: expected {item['bars']} bars, got: {status}")
     return failures
 
 
