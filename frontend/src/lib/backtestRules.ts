@@ -149,3 +149,49 @@ export function buildBacktestRules(form: BacktestRulesForm): BacktestRulesInput 
   if (brokerVolume.block) rules.broker_volume = brokerVolume.block;
   return { ok: true, rules: Object.keys(rules).length > 0 ? rules : undefined };
 }
+
+function finitePositive(value: unknown): number | undefined {
+  const parsed = typeof value === "number" ? value : Number.NaN;
+  return Number.isFinite(parsed) && parsed > 0 ? parsed : undefined;
+}
+
+/** A stored limit fraction as the form's percent text; the "off" fraction (1) is blank. */
+function limitPercentText(value: unknown): string {
+  const fraction = finitePositive(value);
+  if (fraction === undefined || fraction >= LIMIT_OFF_FRACTION) return "";
+  return String(Number((fraction * 100).toPrecision(10)));
+}
+
+/**
+ * The inverse of {@link buildBacktestRules}: a run's recorded rule set (the
+ * `rules` of `GET /api/backtest/{id}/info`, i.e. `meta.data.rules_config`) as
+ * form state, for "re-run with these settings" and for display. Unknown or
+ * malformed blocks leave the rule off.
+ */
+export function rulesFormFromRuleSet(rules: unknown): BacktestRulesForm {
+  const form: BacktestRulesForm = { ...EMPTY_RULES_FORM };
+  if (!rules || typeof rules !== "object") return form;
+  const record = rules as Record<string, unknown>;
+
+  const breaker = record.loss_breaker;
+  if (breaker && typeof breaker === "object") {
+    const block = breaker as Record<string, unknown>;
+    form.lossBreakerEnabled = block.enabled !== false;
+    form.dailyLossPct = limitPercentText(block.daily_loss_fraction);
+    form.maxDrawdownPct = limitPercentText(block.max_drawdown_fraction);
+    form.flattenOnTrip = block.flatten_on_trip === true;
+  }
+
+  const volume = record.broker_volume;
+  if (volume && typeof volume === "object") {
+    const block = volume as Record<string, unknown>;
+    if (block.mode === "refuse" || block.mode === "round_up") {
+      form.volumeMode = block.mode;
+      const minVolume = finitePositive(block.min_volume);
+      const volumeStep = finitePositive(block.volume_step);
+      form.minVolume = minVolume === undefined ? "" : String(minVolume);
+      form.volumeStep = volumeStep === undefined ? "" : String(volumeStep);
+    }
+  }
+  return form;
+}

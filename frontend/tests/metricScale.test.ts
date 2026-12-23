@@ -122,7 +122,7 @@ test("matrix_grid cells match the artifact producer's units", async () => {
 });
 
 test("every percent key the grid formatter binds is declared for matrix_grid", async () => {
-  // MatrixGridPage.formatGridPercent routes these keys through the declared
+  // lib/matrixGrid.ts routes these keys through the declared
   // matrix_grid scales; a key bound without a declared cell would render "—"
   // for a value the artifact does serve.
   const { metricScale } = await import("../src/api/metricScale.ts");

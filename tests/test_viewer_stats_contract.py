@@ -436,6 +436,31 @@ def test_the_backtest_info_payload_publishes_the_artifact_provenance():
     assert payload["data_files"] == ["EURUSD.csv"]
 
 
+def test_the_backtest_info_payload_publishes_the_rule_set_and_slippage():
+    """The run's rule set and slippage model belong to its configuration.
+
+    The detail page shows them next to capital and risk; without them a run
+    with a loss breaker looked identical to a rule-free one. Absent stays empty,
+    never a default rule.
+    """
+    from viewer.core import _backtest_info_payload
+
+    result = _result([_trade(1, 10.0)])
+    payload = _backtest_info_payload(result)
+    assert payload["rules"] == {}
+    assert payload["slippage"] == {}
+
+    rules = {"loss_breaker": {"enabled": True, "daily_loss_fraction": 0.03,
+                              "max_drawdown_fraction": 0.08, "flatten_on_trip": True}}
+    slippage = {"models": {"XAUUSD": {"model": "bar_spread", "default_bps": 2.0}}}
+    result.meta.data.update({"rules_config": rules, "slippage": slippage})
+
+    payload = _backtest_info_payload(result)
+
+    assert payload["rules"] == rules
+    assert payload["slippage"] == slippage
+
+
 def test_compare_payload_keeps_an_undefined_metric_absent(monkeypatch):
     """The compare endpoint must not turn an unmeasured metric into a 0.
 
@@ -996,6 +1021,68 @@ def test_empty_portfolio_does_not_invent_a_worst_case_psr_or_p_value():
 
     assert stats["psr"] is None
     assert stats["p_value"] is None
+
+
+def test_the_backtest_info_payload_recovers_a_legacy_runs_rule_set():
+    """A run from before ``rules_config`` keeps its rules under ``meta.data["rules"]``.
+
+    "Re-run" prefills from ``info.rules``; reading only ``rules_config`` re-ran
+    such a run without its loss breaker and said nothing. The same recovery
+    the optimizer uses (``runner/optimizer.py::_configured_rules_from_base_result``)
+    applies, and a legacy block it refuses is flagged rather than dropped.
+    """
+    from viewer.core import _backtest_info_payload
+
+    result = _result([_trade(1, 10.0)])
+    payload = _backtest_info_payload(result)
+    assert payload["rules_unrecoverable"] is False
+    assert payload["rules_rebuilt"] is False
+
+    resolved = {"enabled": True, "daily_loss_fraction": 0.03, "flatten_on_trip": True,
+                "sources": {"daily_loss_fraction": "config"}}
+    result.meta.data["rules"] = {"loss_breaker": {"EURUSD": resolved}}
+
+    payload = _backtest_info_payload(result)
+
+    assert payload["rules"] == {"loss_breaker": {"enabled": True, "daily_loss_fraction": 0.03,
+                                                 "flatten_on_trip": True}}
+    assert payload["rules_unrecoverable"] is False
+    # Rebuilt from resolved per-symbol values, not the configured rule: flagged.
+    assert payload["rules_rebuilt"] is True
+
+    # An empty ``rules_config`` carries no rule, so it is no source either.
+    result.meta.data["rules_config"] = {}
+    payload = _backtest_info_payload(result)
+    assert payload["rules"] == {"loss_breaker": {"enabled": True, "daily_loss_fraction": 0.03,
+                                                 "flatten_on_trip": True}}
+    assert payload["rules_rebuilt"] is True
+    del result.meta.data["rules_config"]
+
+    result.meta.data["rules"] = {"loss_breaker": {"EURUSD": resolved, "GBPUSD": resolved}}
+
+    payload = _backtest_info_payload(result)
+
+    assert payload["rules"] == {}
+    assert payload["rules_unrecoverable"] is True
+    assert payload["rules_rebuilt"] is False
+
+    result.meta.data["rules_config"] = {"loss_breaker": {"enabled": True}}
+    payload = _backtest_info_payload(result)
+    assert payload["rules"] == {"loss_breaker": {"enabled": True}}
+    assert payload["rules_rebuilt"] is False
+
+
+def test_an_explicitly_null_rule_set_or_slippage_publishes_empty():
+    """A stored ``null`` means "none", the same as an absent key — never ``null``."""
+    from viewer.core import _backtest_info_payload
+
+    result = _result([_trade(1, 10.0)])
+    result.meta.data.update({"rules_config": None, "slippage": None})
+
+    payload = _backtest_info_payload(result)
+
+    assert payload["rules"] == {}
+    assert payload["slippage"] == {}
 
 
 def test_stats_endpoint_passes_through_nested_rejected_signals(viewer_client, tmp_path):
