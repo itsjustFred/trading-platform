@@ -484,15 +484,17 @@ def _log_dedupe_key_owned_by_other_signal(
 
 
 def _report_booked_fill_deviation(
-    session: Session, *, signal_id: str, actual_price: float | None, price_verdict: str | None
+    *, signal_id: str, actual_price: float | None, price_verdict: str | None
 ) -> None:
     """Compare a stored fill with its expected price and page on a large gap (#304).
 
     The fill is committed by now. Nothing here may raise, or the caller would
-    take a stored fill for a failed write.
+    take a stored fill for a failed write. It reads through its own session, so a
+    failed read cannot leave the caller's session in a broken transaction.
     """
     try:
-        signal = session.get(LiveSignalModel, signal_id)
+        with get_session() as session:
+            signal = session.get(LiveSignalModel, signal_id)
         if signal is None:
             return
         # A resting entry's level is rounded onto the broker's tick before it is
@@ -561,7 +563,7 @@ def _insert_live_execution_locked(session: Session, record: LiveExecutionModel) 
         )
         return False
     _report_booked_fill_deviation(
-        session, signal_id=signal_id, actual_price=actual_price, price_verdict=price_verdict
+        signal_id=signal_id, actual_price=actual_price, price_verdict=price_verdict
     )
     return True
 

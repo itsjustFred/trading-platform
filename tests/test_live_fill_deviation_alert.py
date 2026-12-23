@@ -203,3 +203,27 @@ def test_a_failing_check_never_loses_the_booking(engine, records, monkeypatch):
 
     assert store.save_live_execution(_fill(signal_id, 2100.0)) is True
     assert len(_stored(engine)) == 1
+
+
+def test_a_failing_read_leaves_the_booking_session_alone(engine, records, monkeypatch):
+    """The close path commits again after the insert, so its session must stay usable."""
+    booking: list[Session] = []
+    calls = 0
+
+    def sessions():
+        nonlocal calls
+        calls += 1
+        if calls > 1:
+            raise RuntimeError("database gone")
+        booking.append(Session(engine))
+        return booking[0]
+
+    signal_id = _signal(engine)
+    monkeypatch.setattr(store, "get_session", sessions)
+
+    assert store.save_live_execution(_fill(signal_id, 2100.0)) is True
+
+    assert calls == 2, "the check must read through its own session"
+    assert not booking[0].in_transaction()
+    assert _alerts(records) == []
+    assert len(_stored(engine)) == 1
