@@ -2169,7 +2169,9 @@ def refuse_real_data_tasks(monkeypatch: pytest.MonkeyPatch) -> None:
 
     class _NoDataTaskThread(REAL_THREAD):  # type: ignore[misc,valid-type]
         def __init__(self, *args: object, **kwargs: object) -> None:
-            super().__init__(*args, **kwargs)  # type: ignore[arg-type]
+            # Not ``super()``: ``Timer`` and ``_DummyThread`` call ``Thread.__init__`` on
+            # objects that are no instance of this class.
+            REAL_THREAD.__init__(self, *args, **kwargs)  # type: ignore[arg-type]
             target = kwargs.get("target") or (args[1] if len(args) > 1 else None)
             self._data_task = getattr(target, "__qualname__", "").startswith("_start_data_task.")
 
