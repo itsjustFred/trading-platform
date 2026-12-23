@@ -1088,6 +1088,24 @@ def _order_expectations(
     return expected, sorted(tracked_ids)
 
 
+def open_pending_entries(
+    rows: Iterable[Mapping[str, Any]], deployment_id: str, *, now: datetime
+) -> list[dict[str, Any]]:
+    """The deployment's pending entries reconciliation still expects to rest.
+
+    A caller that moves the deployment has no adapter, so any unfilled remainder
+    above ``DEFAULT_QTY_TOLERANCE`` counts as resting.
+    """
+    expected, _tracked = _order_expectations(
+        rows,
+        lambda _symbol: DEFAULT_QTY_TOLERANCE,
+        step_for=lambda _symbol: None,
+        expected_deployment_ids={deployment_id},
+        now=now,
+    )
+    return [entry for entry in expected if entry["pending_entry"]]
+
+
 def _finding(kind: str, **detail: Any) -> ReconciliationFinding:
     return ReconciliationFinding(kind=kind, detail=detail)
 
