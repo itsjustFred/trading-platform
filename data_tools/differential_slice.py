@@ -270,6 +270,28 @@ def normalise_slice_frame(frame: pd.DataFrame) -> pd.DataFrame:
     return projected.sort_values("timestamp").reset_index(drop=True)
 
 
+def _discard_incomplete_days(frame: pd.DataFrame, raw_cache_dir: Path) -> None:
+    """Drop stored days that do not give all their bars, so they are loaded again.
+
+    The raw cache only checks that a day can be read. A short answer stored once
+    would otherwise fail every later run (#838).
+    """
+    from data_tools.dukascopy.native import discard_cached_minute_day
+
+    received = pd.to_datetime(frame["timestamp"], utc=True).dt.normalize().value_counts()
+    for day, expected in slice_grid().normalize().value_counts().items():
+        bars = int(received.get(day, 0))
+        if bars != expected and discard_cached_minute_day(
+            raw_cache_dir, SLICE_INSTRUMENT, day.to_pydatetime(), side=OFFER_SIDE
+        ):
+            logger.warning(
+                "stored raw day %s has %d of %d bars; removed so it is loaded again",
+                day.date(),
+                bars,
+                expected,
+            )
+
+
 async def fetch_slice_frame(
     *,
     batch_size: int = 4,
@@ -299,8 +321,9 @@ async def fetch_slice_frame(
 
     ``raw_cache_dir`` opts into keeping the raw daily .bi5 files in that
     directory: stored days are read before any network request, so a retry
-    only asks for days that are still missing. It is off by default and only
-    used when explicitly requested.
+    only asks for days that are still missing. A stored day that does not give
+    all its bars is removed and loaded again. It is off by default and only used
+    when explicitly requested.
     """
     from data_tools.dukascopy.native import download_minute_candles
 
@@ -342,6 +365,8 @@ async def fetch_slice_frame(
                     f"downloaded slice: {len(frame)} rows, expected {EXPECTED_SLICE_ROWS} "
                     f"(the window {SLICE_WINDOW_START} → {SLICE_WINDOW_END} on trading days)"
                 )
+                if raw_cache_dir is not None:
+                    _discard_incomplete_days(frame, raw_cache_dir)
             else:
                 validate_slice_frame(frame, source="downloaded slice")
                 return frame

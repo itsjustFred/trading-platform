@@ -1110,7 +1110,9 @@ python -m scripts.fetch_differential_slice
   `data_tools/differential_slice.py::fetch_slice_frame`): a valid stored day
   is read before any network request and a successful, non-empty, parseable
   response is written atomically; a corrupt stored day is ignored and fetched
-  again, and failed or empty answers are never stored. CI restores and saves
+  again, and failed or empty answers are never stored. A stored day that does
+  not give all its bars is removed, so the next attempt or run loads it again
+  (`data_tools/differential_slice.py::_discard_incomplete_days`). CI restores and saves
   that directory under a key that depends only on symbol, side and window
   (never on `data_tools` code), with a unique run suffix plus restore-keys so
   partial progress accumulates across failed runs while a complete slice can

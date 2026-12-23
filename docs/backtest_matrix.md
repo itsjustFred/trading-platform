@@ -98,6 +98,9 @@ of the request as it stands now. It refuses — and recomputes — when:
   (a legacy artifact promises nothing about what it was computed from);
 - any config field differs, including a strategy file edited after the run and
   a risk knob the artifact schema cannot express;
+- the strategy source could not be read. `runner.cli matrix` always passes the
+  strategy's file; `runner.cli grid` takes `--strategy` as given, so pass the
+  file path there, not the bare name;
 - the rule set differs (#431): a ruled cell's config half carries its
   canonical `rules`, so a ruled and a rule-free run of the same cell never
   share a fingerprint. A rule-free cell carries no `rules` key, so its
@@ -115,6 +118,9 @@ of the request as it stands now. It refuses — and recomputes — when:
 - the cell was computed under another **stats convention**
   (`STATS_CONVENTION_VERSION`, see above). The viewer refuses such artifacts
   too.
+
+The identity covers the strategy file only, not the modules it imports. After
+changing a shared indicator or helper, use a fresh output directory.
 
 A cell whose identity could not be stamped is reported as **failed**, not
 `ok`: an unstamped artifact is one the next `--resume` is obliged to throw away.
