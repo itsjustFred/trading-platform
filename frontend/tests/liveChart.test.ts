@@ -4,6 +4,7 @@ import test from "node:test";
 import type { LiveSignalLog, LiveTradeSlippage } from "../src/api/types.ts";
 import {
   liveBarsNote,
+  liveBarsNoteClass,
   liveBarsWindow,
   liveChartMarkers,
   markersInWindow,
@@ -162,6 +163,12 @@ test("the chart note states source and age as the server judged them", () => {
     liveBarsNote({ ...quote, source: "stored", stale: true }),
     " · 3 days ago · stored bars, not live prices",
   );
+});
+
+test("stored bars stand out, an old bar of the live stream does not", () => {
+  assert.equal(liveBarsNoteClass({ source: "stored" }), "text-warning");
+  // An old streamed bar is what a closed market looks like.
+  assert.equal(liveBarsNoteClass({ source: "live_stream" }), "text-muted-foreground");
 });
 
 test("a fill outside the loaded bars is not pinned to the last candle", () => {

@@ -230,6 +230,8 @@ export type StrategyBacktestSortKey =
 
 /** The backtest rows the detail page renders. */
 export interface StrategyBacktestRow {
+  /** The artifact name: unique per row, while two artifacts can hold the same run. */
+  key: string;
   /** The run id of `/api/backtests/all`; the artifact name when that list lacks the run. */
   id: string;
   title: string;
@@ -258,6 +260,7 @@ export function buildStrategyBacktestRows(
   detail: Pick<StrategyDetail, "slug" | "backtests">,
 ): StrategyBacktestRow[] {
   return detail.backtests.map((backtest) => ({
+    key: backtest.id,
     id: backtest.run_id || backtest.id,
     title: backtest.title || backtest.id,
     notes: backtest.notes ?? "",

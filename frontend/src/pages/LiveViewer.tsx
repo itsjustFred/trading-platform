@@ -19,6 +19,7 @@ import {
 } from "../lib/metricValue";
 import {
   liveBarsNote,
+  liveBarsNoteClass,
   liveBarsWindow,
   liveChartMarkers,
   markersInWindow,
@@ -435,7 +436,7 @@ export function LiveViewerPage() {
                 markers={markers}
               />
               {quotePayload && barsWindow ? (
-                <p className="pt-2 text-xs text-muted-foreground">
+                <p className={`pt-2 text-xs ${liveBarsNoteClass(quotePayload)}`}>
                   Last bar {formatLiveTime(quotePayload.last_bar_at)} UTC
                   {liveBarsNote(quotePayload)}
                   {hiddenMarkers > 0

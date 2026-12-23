@@ -142,6 +142,11 @@ export function liveBarsNote(
   return `${age}${quote.source === "stored" ? " · stored bars, not live prices" : ""}`;
 }
 
+/** Bars that are not live prices must stand out; an old streamed bar is just a closed market. */
+export function liveBarsNoteClass(quote: Pick<LiveQuoteResponse, "source">): string {
+  return quote.source === "stored" ? "text-warning" : "text-muted-foreground";
+}
+
 /** Markers the loaded bars can carry; the chart would pin any other one to the first or last bar. */
 export function markersInWindow(
   markers: readonly LiveChartMarker[],

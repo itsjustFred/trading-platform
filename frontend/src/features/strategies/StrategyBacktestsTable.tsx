@@ -138,7 +138,7 @@ export function StrategyBacktestsTable({
               row.maxDrawdown,
             );
             return (
-              <Tr key={row.id} className="relative">
+              <Tr key={row.key} className="relative">
                 <Td>
                   <Link
                     to={`/backtests/${encodeURIComponent(row.id)}`}

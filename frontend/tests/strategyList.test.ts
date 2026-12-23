@@ -211,6 +211,7 @@ test("buildStrategyBacktestRows takes id and metrics from the payload and keeps 
 test("sortStrategyBacktests keeps unmeasured metrics last in both directions", () => {
   const rows: StrategyBacktestRow[] = [
     {
+      key: "a",
       id: "a",
       title: "A",
       notes: "",
@@ -229,6 +230,7 @@ test("sortStrategyBacktests keeps unmeasured metrics last in both directions", (
       maxDrawdown: 0.2,
     },
     {
+      key: "b",
       id: "b",
       title: "B",
       notes: "",
@@ -264,6 +266,7 @@ test("sortStrategyBacktests keeps unmeasured metrics last in both directions", (
 test("buildStrategyMatrix keeps the best Sharpe per cell and marks missing cells", () => {
   const rows: StrategyBacktestRow[] = [
     {
+      key: "bt-a",
       id: "bt-a",
       title: "A",
       notes: "",
@@ -282,6 +285,7 @@ test("buildStrategyMatrix keeps the best Sharpe per cell and marks missing cells
       maxDrawdown: null,
     },
     {
+      key: "bt-b",
       id: "bt-b",
       title: "B",
       notes: "",
@@ -300,6 +304,7 @@ test("buildStrategyMatrix keeps the best Sharpe per cell and marks missing cells
       maxDrawdown: null,
     },
     {
+      key: "bt-c",
       id: "bt-c",
       title: "C",
       notes: "",
@@ -351,5 +356,22 @@ test("optimizations are found by the run id of the strategy's backtests", () => 
   assert.deepEqual(
     filterOptimizationsForStrategy(optimizations, rows.map((row) => row.id)).map((o) => o.id),
     ["opt-1"],
+  );
+});
+
+test("two artifacts of one run stay two rows with their own keys and the same link id", () => {
+  const rows = buildStrategyBacktestRows({
+    slug: "trend",
+    backtests: [
+      backtest({ id: "trend_1", run_id: "native-trend-1" }),
+      backtest({ id: "trend_1_copy", run_id: "native-trend-1" }),
+    ],
+  });
+  assert.deepEqual(
+    rows.map((row) => [row.key, row.id]),
+    [
+      ["trend_1", "native-trend-1"],
+      ["trend_1_copy", "native-trend-1"],
+    ],
   );
 });
