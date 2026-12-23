@@ -2271,11 +2271,18 @@ def _indicator_to_points(
     ``direction`` (1 up / -1 down per bar) is added to each point so the chart
     can colour a line that switches sides and break it at the flip.
     """
-    # Columns are read once: `df.iloc[i]` per bar builds a whole row each time and
-    # took most of a 1m replay's load time.
-    sides = [None] * len(series) if direction is None else direction.tolist()
+    # A multi-year 1m run has millions of bars but shows a few thousand: pick the
+    # rows by whole second first, convert and compare exactly only those.
+    stamps = pd.to_datetime(df["timestamp"], utc=True).to_numpy(dtype="datetime64[ns]")
+    shown_seconds = np.fromiter((math.floor(t) for t in time_set), dtype=np.int64, count=len(time_set))
+    seconds = stamps.astype("datetime64[s]").astype(np.int64)
+    rows = np.flatnonzero(np.isin(seconds, shown_seconds))
+    rows = rows[rows < len(series)]
+
     points = []
-    for ts, val, side in zip(df["timestamp"], series.tolist(), sides, strict=False):
+    values = series.to_numpy()[rows]
+    sides = [None] * len(rows) if direction is None else direction.to_numpy()[rows]
+    for ts, val, side in zip(df["timestamp"].iloc[rows], values, sides, strict=True):
         if not pd.notna(val):
             continue
         unix_ts = ts.timestamp() if hasattr(ts, "timestamp") else pd.Timestamp(ts).timestamp()
