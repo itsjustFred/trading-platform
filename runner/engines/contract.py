@@ -568,6 +568,11 @@ PENDING_ENTRY_ORDERS_KEY = "pending_entry_orders"
 PENDING_ENTRY_FILL_BAR_FALLBACK_KEY = "pending_entry_fill_bar_fallback"
 PENDING_ENTRY_STAT_KEYS = ("filled", "expired", "cancelled", "skipped")
 
+#: Entry signals on warm-up bars (before the trading start, #748) that
+#: ``TradeEngine`` did not trade; ``NativeAdapter`` sums it across symbols.
+#: Present only when greater than 0.
+WARMUP_ENTRIES_DROPPED_KEY = "warmup_entries_dropped"
+
 #: ``TradeEngine`` publishes the entries it refused because the sizing stop
 #: equals the entry price (#801) on ``result.stats`` as
 #: ``{"count": n, "entries": [{"time", "symbol", "reason"}, ...]}``;

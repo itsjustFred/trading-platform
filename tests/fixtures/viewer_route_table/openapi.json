@@ -5708,7 +5708,7 @@
   },
   "/api/live/deployments/{deployment_id}/account": {
    "put": {
-    "description": "Re-point a deployment at a different broker account.\n\nGuarded on the DB side: the target must be a known account, the deployment\nmust not be ACTIVE, and no submission lease may leave an order in flight or\nan outcome unknown. The target is re-verified against the broker here, the\nsame check arming performs.",
+    "description": "Re-point a deployment at a different broker account.\n\nGuarded on the DB side: the target must be a known account, the deployment\nmust not be ACTIVE, no submission lease may leave an order in flight or an\noutcome unknown, and no pending entry may still rest at the old account. The\ntarget is re-verified against the broker here, the same check arming performs.",
     "operationId": "update_live_deployment_account_endpoint_api_live_deployments__deployment_id__account_put",
     "parameters": [
      {

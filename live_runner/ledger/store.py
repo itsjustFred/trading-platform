@@ -2549,30 +2549,37 @@ def list_live_account_order_expectations(account_id: str) -> list[dict[str, Any]
         raise ValueError("An account id is required for order expectations")
     init_db()
     with get_session() as session:
-        rows = session.exec(
-            select(  # type: ignore[call-overload]  # sqlmodel types select() up to 4 columns
-                col(LiveSignalModel.id),
-                col(LiveSignalModel.deployment_id),
-                col(LiveSignalModel.symbol),
-                col(LiveSignalModel.action),
-                col(LiveSignalModel.broker_order_id),
-                col(LiveSignalModel.metadata_json),
-                col(LiveSignalModel.timestamp),
-                func.coalesce(func.sum(col(LiveExecutionModel.filled_qty)), 0.0),
-            )
-            .join(LiveDeploymentModel, LiveDeploymentModel.id == LiveSignalModel.deployment_id)
-            .outerjoin(LiveExecutionModel, LiveExecutionModel.signal_id == LiveSignalModel.id)
-            .where(LiveDeploymentModel.account_id == normalized_account_id)
-            .group_by(
-                LiveSignalModel.id,
-                LiveSignalModel.deployment_id,
-                LiveSignalModel.symbol,
-                LiveSignalModel.action,
-                LiveSignalModel.broker_order_id,
-                LiveSignalModel.metadata_json,
-                LiveSignalModel.timestamp,
-            )
-        ).all()
+        return live_account_order_expectation_rows(session, normalized_account_id)
+
+
+def live_account_order_expectation_rows(
+    session: Session, account_id: str
+) -> list[dict[str, Any]]:
+    """``list_live_account_order_expectations`` inside the caller's transaction."""
+    rows = session.exec(
+        select(  # type: ignore[call-overload]  # sqlmodel types select() up to 4 columns
+            col(LiveSignalModel.id),
+            col(LiveSignalModel.deployment_id),
+            col(LiveSignalModel.symbol),
+            col(LiveSignalModel.action),
+            col(LiveSignalModel.broker_order_id),
+            col(LiveSignalModel.metadata_json),
+            col(LiveSignalModel.timestamp),
+            func.coalesce(func.sum(col(LiveExecutionModel.filled_qty)), 0.0),
+        )
+        .join(LiveDeploymentModel, LiveDeploymentModel.id == LiveSignalModel.deployment_id)
+        .outerjoin(LiveExecutionModel, LiveExecutionModel.signal_id == LiveSignalModel.id)
+        .where(LiveDeploymentModel.account_id == account_id)
+        .group_by(
+            LiveSignalModel.id,
+            LiveSignalModel.deployment_id,
+            LiveSignalModel.symbol,
+            LiveSignalModel.action,
+            LiveSignalModel.broker_order_id,
+            LiveSignalModel.metadata_json,
+            LiveSignalModel.timestamp,
+        )
+    ).all()
     return [
         {
             "signal_id": str(signal_id),
@@ -3071,6 +3078,28 @@ def clear_live_signal_metadata_key(signal_id: str, key: str) -> bool:
     return True
 
 
+def stamp_live_pending_entry_ended(signal_id: str, ended_at: datetime) -> bool:
+    """Record that the broker reported a pending entry's order as over (#579).
+
+    The first stamp wins. Returns whether the row carries one afterwards.
+    """
+    from live_runner.pending_entries import PENDING_ENTRY_ENDED_AT_KEY
+
+    init_db()
+    with get_session() as session:
+        session.connection().exec_driver_sql(_SQLITE_BEGIN_IMMEDIATE)
+        record = session.get(LiveSignalModel, str(signal_id or "").strip())
+        if record is None:
+            return False
+        metadata = dict(record.metadata_json or {})
+        if PENDING_ENTRY_ENDED_AT_KEY not in metadata:
+            metadata[PENDING_ENTRY_ENDED_AT_KEY] = ended_at.isoformat()
+            record.metadata_json = metadata
+            session.add(record)
+            session.commit()
+    return True
+
+
 def set_live_signal_broker_order_id(
     signal_id: str,
     broker_order_id: str,
@@ -3312,6 +3341,35 @@ def list_live_signal_broker_order_conflicts(limit: int | None = 200) -> list[dic
             }
         )
     return conflicts
+
+
+def conflicting_broker_order_ids_of_deployment(
+    session: Session, deployment_id: str
+) -> tuple[str, ...]:
+    """One deployment's unresolved conflicting broker order ids, sorted.
+
+    Reads in the caller's transaction, so a write that depends on the answer can hold
+    the write lock around both.
+    """
+    metadata_rows = session.exec(
+        select(LiveSignalModel.metadata_json)
+        .where(LiveSignalModel.deployment_id == deployment_id)
+        .where(
+            func.json_array_length(
+                LiveSignalModel.metadata_json, f"$.{BROKER_ORDER_CONFLICTS_KEY}"
+            )
+            > 0
+        )
+    ).all()
+    return tuple(
+        sorted(
+            {
+                conflicting_id
+                for metadata in metadata_rows
+                for conflicting_id in _conflicting_broker_order_ids(metadata or {})
+            }
+        )
+    )
 
 
 def resolve_live_signal_broker_order_conflicts(signal_id: str) -> list[str]:

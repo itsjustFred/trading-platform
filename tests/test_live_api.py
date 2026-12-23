@@ -3523,6 +3523,121 @@ def test_an_acknowledged_expired_lease_allows_the_repoint_and_is_audited(
     ]
     assert entries, "the accepted risk must be audited"
     assert entries[0]["detail"].get("unreconciled_submissions_acknowledged") == 1
+    assert entries[0]["detail"]["pending_orders_recorded_as_ended"] == []
+
+
+def test_an_open_pending_entry_blocks_the_repoint_until_acknowledged(
+    isolated_db_sandbox, monkeypatch
+):
+    """The order may still rest at the old broker, which only a human can check (#835)."""
+    from datetime import datetime, timezone
+
+    from live_runner.control_state import list_live_control_audit
+    from live_runner.ledger.store import save_live_signal
+    from tests.builders import make_live_signal
+
+    database_module, _engine, _data_dir = isolated_db_sandbox
+    did, client, _viewer_main_module = _repoint_fixture(database_module)
+    save_live_signal(
+        make_live_signal(
+            deployment_id=did,
+            symbol="EURUSD",
+            action="buy",
+            theoretical_price=1.1,
+            timestamp=datetime.now(timezone.utc),
+            metadata={
+                "broker_order_id": "ord-pending",
+                "qty": 1000.0,
+                "pending_entry_order_type": "limit",
+                "pending_entry_level": 1.1,
+            },
+        )
+    )
+
+    async def _verified(_account_id: str) -> bool:
+        return True
+
+    monkeypatch.setattr(
+        viewer.routers.live, "_reverify_account_against_broker", _verified
+    )
+    url = f"/api/live/deployments/{did}/account"
+    body = {"account_id": "acc-new", "confirmation": {"confirmed_deployment_id": did}}
+
+    refused = client.put(url, json=body)
+
+    assert refused.status_code == 400, refused.text
+    assert "ord-pending" in refused.json()["detail"]
+    assert database_module.get_live_deployment(did).account_id == "acc-old"
+
+    allowed = client.put(
+        url, json={**body, "acknowledge_unreconciled_submissions": True}
+    )
+
+    assert allowed.status_code == 200, allowed.text
+    assert database_module.get_live_deployment(did).account_id == "acc-new"
+    (audited,) = [
+        entry
+        for entry in list_live_control_audit()
+        if entry.get("target_id") == did and entry.get("succeeded")
+    ]
+    assert audited["detail"]["pending_orders_recorded_as_ended"] == ["ord-pending"]
+
+
+def test_a_refused_repoint_names_every_open_order_and_the_way_out(
+    isolated_db_sandbox, monkeypatch
+):
+    """One acknowledgement covers them all, so none may be cut off the answer (#835)."""
+    import uuid
+    from datetime import datetime, timezone
+
+    from live_runner.control_state import list_live_control_audit
+    from live_runner.ledger.store import save_live_signal
+    from tests.builders import make_live_signal
+
+    database_module, _engine, _data_dir = isolated_db_sandbox
+    did, client, _viewer_main_module = _repoint_fixture(database_module, status="ACTIVE")
+    order_ids = [str(uuid.uuid4()) for _ in range(6)]
+    for minutes, order_id in enumerate(order_ids):
+        save_live_signal(
+            make_live_signal(
+                deployment_id=did,
+                symbol="EURUSD",
+                action="buy",
+                theoretical_price=1.1,
+                timestamp=datetime.now(timezone.utc) - timedelta(minutes=minutes),
+                metadata={
+                    "broker_order_id": order_id,
+                    "qty": 1000.0,
+                    "pending_entry_order_type": "limit",
+                    "pending_entry_level": 1.1,
+                },
+            )
+        )
+    _expire_a_submission_lease(database_module, did)
+
+    async def _verified(_account_id: str) -> bool:
+        return True
+
+    monkeypatch.setattr(
+        viewer.routers.live, "_reverify_account_against_broker", _verified
+    )
+
+    refused = client.put(
+        f"/api/live/deployments/{did}/account",
+        json={"account_id": "acc-new", "confirmation": {"confirmed_deployment_id": did}},
+    )
+
+    assert refused.status_code == 400, refused.text
+    (audited,) = [
+        entry
+        for entry in list_live_control_audit()
+        if entry.get("target_id") == did
+        and entry.get("action") == "deployment.account"
+    ]
+    for text in (refused.json()["detail"], audited["detail"]["reason"]):
+        assert "1 submission lease" in text
+        assert "acknowledge_unreconciled_submissions=true" in text
+        assert [order_id for order_id in order_ids if order_id not in text] == []
 
 
 

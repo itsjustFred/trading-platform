@@ -64,7 +64,9 @@ manifest class exists.
 A single run follows the same convention. The native and PyneCore engines
 record source and class of the dataset they read in `meta.data.datasets`
 (`runner/stats.py::datasets_meta`), so a `runner.cli run` that names no source
-reports the numbers of the matching grid cell. In a book of several symbols each
+reports the numbers of the matching grid cell. Optimizer trials, walk-forward
+folds and `scripts/regenerate_backtests.py` follow it too, including a broker
+schedule cached for the symbol (`runner/stats.py::record_data_dir`). In a book of several symbols each
 one keeps the calendar of its own dataset, and a day counts when any of them
 trades. Older single-run artifacts without that record keep the old lookup until
 they are run again.
@@ -96,6 +98,9 @@ of the request as it stands now. It refuses — and recomputes — when:
   (a legacy artifact promises nothing about what it was computed from);
 - any config field differs, including a strategy file edited after the run and
   a risk knob the artifact schema cannot express;
+- the strategy source could not be read. `runner.cli matrix` always passes the
+  strategy's file; `runner.cli grid` takes `--strategy` as given, so pass the
+  file path there, not the bare name;
 - the rule set differs (#431): a ruled cell's config half carries its
   canonical `rules`, so a ruled and a rule-free run of the same cell never
   share a fingerprint. A rule-free cell carries no `rules` key, so its
@@ -113,6 +118,9 @@ of the request as it stands now. It refuses — and recomputes — when:
 - the cell was computed under another **stats convention**
   (`STATS_CONVENTION_VERSION`, see above). The viewer refuses such artifacts
   too.
+
+The identity covers the strategy file only, not the modules it imports. After
+changing a shared indicator or helper, use a fresh output directory.
 
 A cell whose identity could not be stamped is reported as **failed**, not
 `ok`: an unstamped artifact is one the next `--resume` is obliged to throw away.

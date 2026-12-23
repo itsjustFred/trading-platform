@@ -3,6 +3,7 @@
 ## Quelle
 - Original: Pine Script v5 `post vix dip buy pine.txt` (Post-VIX Panic Intraday Long v4 [Dip + ORB Hybrid])
 - Discord: `https://discord.com/channels/1230977283888648315/1458625986039119982/1458626059988762696`
+- Version: 1.2.1 (ein Entry aus dem Warm-up vor dem Trading-Start oeffnet keine simulierte Position mehr, #849)
 - Konvertiert: 2026-03-08, source-faithful Rewrite: 2026-09-09; Version 1.2.0: Clock-Exits eine Bar frueher fuer Next-Open-Fills
 
 ## Kernlogik
