@@ -479,7 +479,9 @@ validation rejects `open` with a `ValueError` carrying that migration message
   reversal (exit + entry on one bar) closes the old position and opens the new
   one at the same open. SHORT exits buy the ask — on a two-sided frame
   that is the bar's own ask price (#472), so the quoted spread is inside
-  the fill rather than added by the slippage model.
+  the fill rather than added by the slippage model. The model gets the fill
+  bar like on every other fill, so on such data its fallback bps are not
+  charged on top either (#884).
 - **Clock exits (strategy authors).** A strategy that must be flat *at* a clock time
   T (end-of-day flatten, session close, forced exit) raises its exit signal on the
   bar BEFORE the one that opens at T - the first bar whose end reaches T - so the

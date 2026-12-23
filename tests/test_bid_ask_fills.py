@@ -463,7 +463,7 @@ class _RecordingSlippage:
         ("signal", {"exit_bar": 1}, {}),
         ("signal", {"exit_bar": 1}, {"signal_exit_fill": "close"}),
         ("stop_loss", {"stop": (99.0, 101.0)}, {}),
-        ("take_profit", {"tp": (101.0, 99.0)}, {}),
+        ("tp", {"tp": (101.0, 99.0)}, {}),
         ("end_of_data", {}, {}),
     ],
     ids=["signal-next-open", "signal-close", "stop", "target", "end-of-data"],

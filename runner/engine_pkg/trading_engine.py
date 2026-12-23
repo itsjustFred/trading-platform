@@ -4034,7 +4034,9 @@ class TradeEngine:
         """Execute a parked signal exit at this bar's open (next-open fill).
 
         #472: a SHORT exit buys, so it fills at the ask open; a LONG exit
-        sells at the bid open.
+        sells at the bid open. The slippage model needs the bar to see that
+        the fill already carries the spread; without it, it charges its
+        one-sided fallback bps on top (#884).
         """
         fill = self._buy_open(row) if position.direction != "LONG" else bar_price(row, "open")
         # The position is out at the open: nothing later in the bar belongs to it.
@@ -4045,6 +4047,7 @@ class TradeEngine:
             qty=position.remaining_qty,
             time_iso=time_iso,
             reason="signal",
+            bar=row,
         )
         self._finalize_position(position, i)
 
