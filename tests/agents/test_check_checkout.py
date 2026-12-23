@@ -196,6 +196,7 @@ def test_a_stray_report_copy_does_not_excuse_a_moved_head(
         pytest.param({"tests/report.md": REPORT}, id="not-at-the-root"),
         pytest.param({"report.md": REPORT, "scratch.py": "x\n"}, id="second-file"),
         pytest.param({"a.md": REPORT, "b.md": REPORT}, id="two-reports"),
+        pytest.param({"x\n::error::y.md": REPORT}, id="newline-in-the-name"),
     ],
 )
 def test_any_other_untracked_file_still_fails(

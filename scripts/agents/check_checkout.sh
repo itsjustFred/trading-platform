@@ -46,7 +46,9 @@ stray_report() {
   mapfile -d '' -t entries < <(git status --porcelain -z --untracked-files=all)
   [[ "${#entries[@]}" -eq 1 && "${entries[0]}" = '?? '* ]] || return 1
   name="${entries[0]:3}"
-  [[ "$name" = *.md && "$name" != */* && -f "$name" && ! -L "$name" ]] || return 1
+  # Plain characters only: the name goes into a workflow command, where a
+  # newline would start another one.
+  [[ "$name" =~ ^[A-Za-z0-9._-]+\.md$ && -f "$name" && ! -L "$name" ]] || return 1
   grep -q '^\*\*Summary:' -- "$name" || return 1
   printf '%s\n' "$name"
 }
