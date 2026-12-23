@@ -1102,6 +1102,16 @@ python -m scripts.fetch_differential_slice
 
 * `DIFFERENTIAL_REAL_SLICE_CSV` overrides that path (CI points it at a path it
   restores from `actions/cache`, keyed on the fetch script and `data_tools/`).
+* `--raw-cache-dir` opts into keeping the raw daily `.bi5` files between runs
+  (`scripts/fetch_differential_slice.py::main`,
+  `data_tools/differential_slice.py::fetch_slice_frame`): a valid stored day
+  is read before any network request and a successful, non-empty, parseable
+  response is written atomically; a corrupt stored day is ignored and fetched
+  again, and failed or empty answers are never stored. CI restores and saves
+  that directory under a key that depends only on symbol, side and window
+  (never on `data_tools` code), with a unique run suffix plus restore-keys so
+  partial progress accumulates across failed runs while a complete slice can
+  still be rebuilt from stored trading days when every request is rate-limited.
 * `REQUIRE_REAL_DATA_SLICE=1` turns a missing slice into a test failure. On pull
   requests CI sets it only after the fetch step succeeds, so a Dukascopy
   download failure warns and skips the real-data scenarios instead of failing

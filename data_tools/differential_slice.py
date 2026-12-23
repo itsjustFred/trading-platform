@@ -41,6 +41,10 @@ Usage::
 
     python -m scripts.fetch_differential_slice                 # generate the slice
     python -m scripts.fetch_differential_slice --skip-if-valid  # reuse a valid cached slice
+
+The optional ``--raw-cache-dir`` keeps the raw daily ``.bi5`` files between
+runs (the slice fetch is the only caller that opts in; the plain downloader
+path stays unchanged).
 """
 
 from __future__ import annotations
@@ -275,6 +279,7 @@ async def fetch_slice_frame(
     attempts: int = 4,
     retry_pause_seconds: float = 45.0,
     log_callback=None,
+    raw_cache_dir: Path | None = None,
 ) -> pd.DataFrame:
     """Download the window, resample it to 15m and return the slice frame.
 
@@ -291,6 +296,11 @@ async def fetch_slice_frame(
     a file that merely looks complete. A frame that reaches the full row count
     but still violates the contract is corrupt data rather than a transient
     download, so it fails immediately instead of being retried into a skip.
+
+    ``raw_cache_dir`` opts into keeping the raw daily .bi5 files in that
+    directory: stored days are read before any network request, so a retry
+    only asks for days that are still missing. It is off by default and only
+    used when explicitly requested.
     """
     from data_tools.dukascopy.native import download_minute_candles
 
@@ -298,17 +308,31 @@ async def fetch_slice_frame(
     last_error: Exception | None = None
     for attempt in range(1, max(1, attempts) + 1):
         try:
-            minute = await download_minute_candles(
-                SLICE_INSTRUMENT,
-                window.start,
-                window.end,
-                side=OFFER_SIDE,
-                batch_size=batch_size,
-                pipeline_batches=pipeline_batches,
-                pause_ms=pause_ms,
-                max_retries=max_retries,
-                log_callback=log_callback,
-            )
+            if raw_cache_dir is None:
+                minute = await download_minute_candles(
+                    SLICE_INSTRUMENT,
+                    window.start,
+                    window.end,
+                    side=OFFER_SIDE,
+                    batch_size=batch_size,
+                    pipeline_batches=pipeline_batches,
+                    pause_ms=pause_ms,
+                    max_retries=max_retries,
+                    log_callback=log_callback,
+                )
+            else:
+                minute = await download_minute_candles(
+                    SLICE_INSTRUMENT,
+                    window.start,
+                    window.end,
+                    side=OFFER_SIDE,
+                    batch_size=batch_size,
+                    pipeline_batches=pipeline_batches,
+                    pause_ms=pause_ms,
+                    max_retries=max_retries,
+                    log_callback=log_callback,
+                    raw_cache_dir=raw_cache_dir,
+                )
             frame = slice_from_minute_bars(minute)
         except (SliceValidationError, OSError) as exc:
             last_error = exc
@@ -394,7 +418,10 @@ def validate_slice_frame(frame: pd.DataFrame, *, source: str = "slice") -> None:
     prices = frame.loc[:, ["open", "high", "low", "close"]].apply(pd.to_numeric, errors="coerce")
     finite = np.isfinite(prices.to_numpy(dtype=float))
     if not bool(finite.all()):
-        counts = {column: int(n) for column, n in zip(prices.columns, (~finite).sum(axis=0), strict=True)}
+        counts = {
+            column: int(n)
+            for column, n in zip(prices.columns, (~finite).sum(axis=0), strict=True)
+        }
         raise SliceValidationError(f"{source}: non-finite OHLC values: {counts}")
     if not bool((prices > 0).all().all()):
         raise SliceValidationError(f"{source}: non-positive prices are not valid quotes")
