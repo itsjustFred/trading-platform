@@ -2038,7 +2038,16 @@ untouched": the internal strategy runner cancels a deployment's resting
 pendings whenever it stops managing it — PAUSED, opted out of the runner,
 unusable config, unloadable strategy, or an adapter that cannot serve its
 bars — because nothing would manage a later fill (#562). Each cancelled
-pending is logged at WARNING with the reason. A
+pending is logged at WARNING with the reason.
+The balance poll that trips a breaker also cancels the affected resting
+pendings, and an entry that had already passed the gate at that moment is
+refused by a last read of the latches directly before the broker request
+(`live_runner/loss_breaker.py::refuse_entry_if_loss_breaker_latched`, #605).
+Two conditions the runner cannot repair itself are reported as one ERROR per
+episode (#605): an ACTIVE deployment whose account has had no connected
+adapter for over a minute, and a pending row whose stored quantity is
+unreadable. The row is never changed or dropped; it keeps counting as possibly
+resting until an operator checks the order at the broker and repairs it. A
 breach latches and alerts once per episode through the `data.alert` log path —
 until #331 lands that is an ERROR log line (picked up by Sentry), not a
 webhook. An unreadable breaker state, unreadable equity, or a deployment P&L

@@ -194,6 +194,7 @@ from live_runner.loss_breaker import (
     deployment_loss_breaker_scope,
     forget_pnl_unmeasurable_page_gaps,
     observe_account_loss_breaker_equity,
+    refuse_entry_if_loss_breaker_latched,
     refuse_entry_if_loss_breaker_tripped,  # noqa: F401 - entry gate delegates via daemon attrs
     set_accounts_env_file,
 )
@@ -4500,6 +4501,14 @@ async def _claim_and_submit_prepared_signal(
                         "Pre-submit hook refused the order; nothing was sent "
                         "to the broker."
                     )
+                # #605: the balance poll trips the loss breaker without the
+                # order lock, so a trip can land during any await above. Read
+                # last, after the hook's broker calls: a pending the hook just
+                # retired is one the breaker's own sweep would cancel anyway.
+                if not is_exit:
+                    await asyncio.to_thread(
+                        refuse_entry_if_loss_breaker_latched, deployment
+                    )
             broker_order_id = await adapter.submit_order(
                 prepared_signal, qty=prepared_qty
             )
@@ -4580,7 +4589,9 @@ async def _claim_and_submit_prepared_signal(
                     stage="submit_exit" if is_exit else "submit",
                     exc=exc,
                 )
-                if decision is not None:
+                if isinstance(exc, LossBreakerBreachError):
+                    _record_loss_breaker_refusal(decision, exc)
+                elif decision is not None:
                     decision.refused(refusal_reason, detail=str(exc))
                 return SUBMIT_OUTCOME_REFUSED
             # **Do not release the lease.** The broker may have accepted the
@@ -4953,7 +4964,12 @@ async def _cancel_pending_entries_for_tripped_loss_breakers(
 
     Review decision (b): entries are already refused while a loss-breaker
     scope is breached, but a pending entry resting from *before* the breach
-    would keep live exposure the breaker exists to stop. The account scope
+    would keep live exposure the breaker exists to stop. An entry already past
+    its gate when the breaker trips is refused by the latch read directly
+    before ``adapter.submit_order``
+    (``loss_breaker.refuse_entry_if_loss_breaker_latched``, #605); one whose
+    broker request was already under way is retired by the next poll, since
+    this sweep runs on every poll while the breach lasts. The account scope
     covers every deployment on the account; a deployment scope covers only
     its own. Best-effort like the runner's expiry sweep: an unreadable
     ledger or a failed cancel is logged and retried on the next poll.

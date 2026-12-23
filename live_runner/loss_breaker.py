@@ -1254,6 +1254,77 @@ def refuse_entry_if_loss_breaker_tripped(
     )
 
 
+def refuse_entry_if_loss_breaker_latched(deployment: LiveDeploymentConfig) -> None:
+    """Refuse an entry whose breaker latched after its gate ran (#605).
+
+    :func:`refuse_entry_if_loss_breaker_tripped` runs before sizing; the
+    balance poll trips the breaker on its own task, without the account order
+    lock, so a trip can land while the entry still awaits the broker. The
+    poll's cancel sweep retires only orders it can already list, so the entry
+    must not go out. Reads the persisted latches only - no broker call, no
+    observation - and judges each scope by its own switch like the gate. A
+    failed read refuses; a scope without a row was never observed, so nothing
+    can have latched it.
+    """
+    account_id = deployment.account_id
+    deployment_id = str(deployment.id)
+    for scope, resolve_limits in (
+        (
+            account_loss_breaker_scope(account_id),
+            lambda: account_loss_breaker_limits(account_id),
+        ),
+        (
+            deployment_loss_breaker_scope(deployment_id),
+            lambda: deployment_loss_breaker_limits(deployment),
+        ),
+    ):
+        try:
+            if not resolve_limits().enabled:
+                continue
+            record = get_live_loss_breaker_state(scope)
+        except Exception as exc:  # except-kind: money-decision
+            logger.exception(
+                "Loss breaker latch is unreadable at submission; refusing the entry",
+                extra={
+                    "data": {
+                        "alert": "loss_breaker_state_unreadable",
+                        "scope": scope,
+                        "account_id": account_id,
+                        "deployment_id": deployment_id,
+                        "error": repr(exc),
+                    }
+                },
+            )
+            raise LossBreakerBreachError(
+                f"Refusing a live entry: the loss breaker latch for {scope} could "
+                f"not be read at submission ({exc!r}); an unreadable state is "
+                "never 'all clear'.",
+                scope=scope,
+                account_id=account_id,
+                deployment_id=deployment_id,
+                state_unreadable=True,
+            ) from exc
+        if record is None:
+            continue
+        kinds = [
+            kind
+            for kind, latched in (
+                ("daily", record.daily_breached),
+                ("drawdown", record.drawdown_breached),
+            )
+            if latched
+        ]
+        if kinds:
+            raise LossBreakerBreachError(
+                f"Refusing a live entry: the {'+'.join(kinds)} loss breaker on "
+                f"{scope} tripped while the entry was being prepared.",
+                scope=scope,
+                kind="+".join(kinds),
+                account_id=account_id,
+                deployment_id=deployment_id,
+            )
+
+
 def observe_account_loss_breaker_equity(
     account_id: str,
     equity: float,

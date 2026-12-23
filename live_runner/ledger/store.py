@@ -1784,7 +1784,9 @@ def _requested_signal_qty(metadata: Mapping[str, Any]) -> float | None:
     """
     try:
         requested = abs(float(metadata.get("explicit_qty", metadata.get("qty"))))
-    except (TypeError, ValueError):
+    except (TypeError, ValueError, OverflowError):
+        # OverflowError: a JSON integer too large for a float (#605). Raising
+        # here would hide every other row of the deployment from its caller.
         return None
     return requested if math.isfinite(requested) else None
 
@@ -1943,6 +1945,15 @@ class LivePendingEntryOrder:
         when a signal supersedes it.
         """
         return self.filled_qty > _EXIT_FILL_TOLERANCE
+
+    @property
+    def quantity_unreadable(self) -> bool:
+        """Whether the row's requested quantity cannot be read (#605).
+
+        Fills can never prove such a row done, so it stays listed on every
+        pass (fail closed) until its stored quantity is repaired.
+        """
+        return _requested_signal_qty(self.metadata) is None
 
 
 def list_live_deployment_pending_entry_orders(
