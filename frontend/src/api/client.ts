@@ -322,9 +322,15 @@ export const getLiveStats = async (accountId: string) => {
     `/live/stats/${encodeURIComponent(accountId)}`,
   );
 };
-export const getLiveBalances = (accountId: string) =>
+/**
+ * Balance history of one account. `maxPoints` asks the server for a min/max
+ * reduction (first, last and each bucket's extremes) — enough for a preview,
+ * where the full history can run to six figures of rows.
+ */
+export const getLiveBalances = (accountId: string, options: { maxPoints?: number } = {}) =>
   fetchJSON<LiveBalancesResponse>(
-    `/live/balances/${encodeURIComponent(accountId)}`,
+    `/live/balances/${encodeURIComponent(accountId)}` +
+      (options.maxPoints == null ? "" : `?max_points=${encodeURIComponent(String(options.maxPoints))}`),
   );
 export const getLiveTrades = (accountId: string) =>
   fetchJSON<LiveTradesResponse>(

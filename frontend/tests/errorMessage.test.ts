@@ -1,7 +1,7 @@
 import assert from "node:assert/strict";
 import test from "node:test";
 
-import { describeError } from "../src/lib/errorMessage.ts";
+import { describeError, describeRequestError } from "../src/lib/errorMessage.ts";
 
 test("a real message is preferred over the fallback", () => {
   assert.equal(
@@ -33,4 +33,41 @@ test("a non-Error value falls back", () => {
 test("a real message is never lost, even when padded", () => {
   // Padding is the operator's; only an all-whitespace message is discarded.
   assert.equal(describeError(new Error("  429  "), "Could not load"), "  429  ");
+});
+
+test("describeRequestError surfaces FastAPI validation detail from an API error", () => {
+  // ApiError.message is only the HTTP status text for a 422 detail list; the
+  // backend's reason (a cost conflict, a parameter error) lives in `detail`.
+  class FakeApiError extends Error {
+    detail: unknown;
+    constructor(message: string, detail: unknown) {
+      super(message);
+      this.detail = detail;
+    }
+  }
+  const validation = {
+    detail: [
+      {
+        loc: ["body", "fees"],
+        msg: "fees conflicts with strategy parameters (fee_rate)",
+      },
+    ],
+  };
+  assert.equal(
+    describeRequestError(new FakeApiError("Unprocessable Entity", validation.detail), "Failed"),
+    "fees: fees conflicts with strategy parameters (fee_rate)",
+  );
+  assert.equal(
+    describeRequestError(
+      new FakeApiError("Unprocessable Entity", "OHLCV coverage has internal gaps"),
+      "Failed",
+    ),
+    "OHLCV coverage has internal gaps",
+  );
+  assert.equal(
+    describeRequestError(new FakeApiError("Unprocessable Entity", []), "Failed to start backtest"),
+    "Unprocessable Entity",
+  );
+  assert.equal(describeRequestError(new Error("boom"), "Failed"), "boom");
+  assert.equal(describeRequestError("nope", "Failed"), "Failed");
 });

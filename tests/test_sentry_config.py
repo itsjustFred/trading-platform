@@ -171,7 +171,7 @@ def test_capture_exception_uses_scoped_context(monkeypatch: pytest.MonkeyPatch) 
         def __exit__(self, *args: object) -> None:
             calls["exited"] = True
 
-    monkeypatch.setattr(sentry_module.sentry_sdk, "push_scope", lambda: ScopeManager())
+    monkeypatch.setattr(sentry_module.sentry_sdk, "new_scope", lambda: ScopeManager())
     monkeypatch.setattr(sentry_module.sentry_sdk, "capture_exception", lambda exc: "event-id")
 
     event_id = sentry_module.capture_exception(
@@ -212,7 +212,7 @@ def test_capture_message_uses_scoped_context(monkeypatch: pytest.MonkeyPatch) ->
         seen["level"] = level
         return "event-id"
 
-    monkeypatch.setattr(sentry_module.sentry_sdk, "push_scope", lambda: ScopeManager())
+    monkeypatch.setattr(sentry_module.sentry_sdk, "new_scope", lambda: ScopeManager())
     monkeypatch.setattr(sentry_module.sentry_sdk, "capture_message", _capture_message)
 
     event_id = sentry_module.capture_message(
@@ -230,6 +230,40 @@ def test_capture_message_uses_scoped_context(monkeypatch: pytest.MonkeyPatch) ->
     assert calls["exited"] is True
     assert calls["tag:service"] == "live-runner"
     assert calls["context:error_context"] == {"component": "live_trailing_stops"}
+
+
+@pytest.mark.filterwarnings("error::DeprecationWarning:shared.sentry")
+@pytest.mark.parametrize("kind", ["exception", "message"])
+def test_the_real_sdk_sends_the_service_and_context_with_one_event_only(kind: str) -> None:
+    """Without a stand-in for the SDK: ``push_scope`` is gone in sentry-sdk 3 (#709)."""
+    import sentry_sdk
+
+    events: list[dict] = []
+
+    class Transport(sentry_sdk.transport.Transport):
+        def capture_envelope(self, envelope) -> None:
+            events.append(envelope.get_event())
+
+    client = sentry_sdk.Client(
+        dsn="https://public@example.invalid/1",
+        transport=Transport,
+        default_integrations=False,
+    )
+    with sentry_sdk.isolation_scope() as scope:
+        scope.set_client(client)
+        details = {"service_name": "live-runner", "context": {"task_id": "abc"}}
+        if kind == "exception":
+            event_id = sentry_module.capture_exception(RuntimeError("boom"), **details)
+        else:
+            event_id = sentry_module.capture_message("boom", **details)
+        sentry_sdk.capture_message("unrelated")
+
+    first, second = events
+    assert first["event_id"] == event_id
+    assert first["tags"]["service"] == "live-runner"
+    assert first["contexts"]["error_context"] == {"task_id": "abc"}
+    assert "service" not in second.get("tags", {})
+    assert "error_context" not in second.get("contexts", {})
 
 
 def test_flush_sentry_flushes_the_initialized_sdk_within_its_bound(

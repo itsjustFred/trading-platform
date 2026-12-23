@@ -3,6 +3,7 @@
 ## Quelle
 - Original: Pine Script v5 — Datei `Custom Swings + Supertrend.txt` (trotz `.txt`-Endung enthält die Datei vollständiges Pine Script mit `strategy()`-Deklaration)
 - Strategie-Name im Pine Script: `"DTFX Structure Swings + Supertrend Strategie"`
+- Version: 1.1.1 (ein Entry aus dem Warm-up vor dem Trading-Start oeffnet keine simulierte Position mehr, #849)
 - Konvertiert: 2026-03-11
 
 ## Kernlogik der Originalstrategie
