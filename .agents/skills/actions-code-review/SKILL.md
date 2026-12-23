@@ -10,7 +10,9 @@ You review one pull request of the trading-platform repository. The repo places 
 
 You run unattended in CI. Nobody answers questions. The workflow posts your final message verbatim as a PR comment.
 
-**Inputs.** The prompt gives you the PR number, the base SHA, the head SHA and the path of a metadata JSON file (title, body). The checkout is at the PR head. Get the diff yourself with `git diff <base>...<head>` (and `--stat` for the file list). If any of these inputs is missing, output `INCOMPLETE`.
+**Inputs.** The prompt gives you the PR number, the diff base SHA (`<base>` below), the head SHA, the path of a metadata JSON file (title, body) and the path of a copy of the base branch's `AGENTS.md` (or `none on the base branch`, which is a valid value, not a missing input). The checkout is at the PR head. Get the diff yourself with `git diff <base>...<head>` (and `--stat` for the file list). If any of these inputs is missing, output `INCOMPLETE`.
+
+`<base>` is the **merge base** of the PR and its base branch, not the branch's current tip, so `git diff <base> <head>` and `git diff <base>...<head>` show the same diff. Never diff against the base branch itself (`main`, `origin/main`). The checkout may lack commits the base branch gained since then: a file, symbol or test that exists only on the newer base branch is **not a deletion by this PR**. Only what `git diff <base> <head>` shows as removed was removed by it.
 
 ## Non-negotiables
 
@@ -27,7 +29,7 @@ You run unattended in CI. Nobody answers questions. The workflow posts your fina
 ## The repo is the source of truth
 
 This skill holds principles, not facts about the code. Facts change; read them at review time:
-- `AGENTS.md` from the **base branch** (`git show <base>:AGENTS.md`), because a PR can rewrite its own rules. If that fails (e.g. shallow checkout), read the working copy and note it under "Not verified". Where `AGENTS.md` and this skill disagree, `AGENTS.md` wins.
+- `AGENTS.md` from the **base branch** (the copy named in the prompt, taken from the branch's current tip), because a PR can rewrite its own rules. If the prompt says `none on the base branch`, there are no repo rules: never use the checkout's `AGENTS.md` instead, and note it under "Not verified". Where `AGENTS.md` and this skill disagree, `AGENTS.md` wins.
 - The contract doc for the area the diff touches, and only that one. Expected paths: `docs/sizing-semantics.md`, `docs/cross-engine-backtest-contract.md`, `docs/cleanup-16d1-money-path-semantics.md`, `docs/live-risk-consistency.md`, `docs/ARCHITECTURE.md`. If one is missing, search `docs/` by topic. A "contradicts the contract" finding must quote the doc line; otherwise it is `possible`.
 - `.github/workflows/ci.yml` and `scripts/gate-tests.sh` to decide whether a test actually runs in CI: on which OS, in which step, and whether a marker deselects it.
 - Existing code: before judging new logic, search for how the repo already solves the same problem (parsing, path safety, retries, sizing). Reusing the existing pattern is expected; diverging from it needs a reason.
@@ -106,7 +108,7 @@ Your final message is exactly this block, with no preamble and at most 1,200 wor
 
 ```markdown
 **Summary:** <one line: risk surface and counts, e.g. "Touches live sizing. 1 blocker, 2 should-fix, 1 nit.">
-**Scope:** <N> files · base <sha or unknown> … head <sha or unknown> · static read, nothing executed
+**Scope:** <N> files · diff base <sha or unknown> … head <sha or unknown> · static read, nothing executed
 
 ### BLOCKER
 - `path/to/file.py:123` · A · `confirmed` · `fail-open-limit`
