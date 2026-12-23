@@ -1088,9 +1088,17 @@ the next pass, so this cannot hide a live divergence. To make the halt
 permanent, leave the flag - or `PAUSED`/`STOPPED` the deployment.
 
 Only signals younger than 7 days and belonging to ACTIVE/PAUSED deployments
-count as orders the ledger still expects to be working: both live order paths
-expire fast (cTrader `IMMEDIATE_OR_CANCEL`, and Alpaca entries are market
-orders - they fill at the open or are rejected, never rest unfilled; the
+count as orders the ledger still expects to be working, with one exception:
+the newest resting pending entry (`pending_entry_order_type`) of a deployment
+and symbol stays expected until its `pending_entry_expiry_time`, or without a
+time limit when it has none, so one that vanishes at the broker after weeks
+still raises `missing_working_order`. The expiry only extends the 7 days, it
+never shortens them
+(`live_runner/broker_reconciliation.py::_pending_entry_may_rest`). Once the
+broker reports it cancelled, expired, rejected or filled, the signal metadata
+is stamped `pending_entry_ended_at` and it is never expected again. The other
+order paths expire fast (cTrader `IMMEDIATE_OR_CANCEL`, and Alpaca market
+entries fill at the open or are rejected, they never rest unfilled; the
 adapter submits them `GTC` since 2026-11-25 only so the bracket/OTO SL/TP
 legs survive the session close, and Alpaca's aged-order policy cancels any
 GTC order after 90 days regardless - protective orders inside the lead
