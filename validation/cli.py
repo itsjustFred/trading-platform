@@ -39,6 +39,14 @@ from validation.stats.calculator import compute_trade_statistics
 
 logger = logging.getLogger(__name__)
 
+#: ``source_framework`` values that name the platform's own engine rather
+#: than an external oracle. ``native`` is the only engine (#318), so a
+#: ``native`` ``--reference`` compares the platform against itself: the
+#: metrics match by construction and a promotion decision would be signed
+#: off on a number that measures nothing. ``--allow-self-reference`` is the
+#: explicit opt-in for a deliberate native-vs-native comparison.
+_SELF_FRAMEWORKS = frozenset({"native"})
+
 
 def _setup_logging() -> None:
     logging.basicConfig(
@@ -194,6 +202,14 @@ def _build_argument_parser() -> argparse.ArgumentParser:
         dest="readiness_golden",
         help="Optional golden reference JSON for the regression readiness check.",
     )
+    parser.add_argument(
+        "--allow-self-reference",
+        action="store_true",
+        help="Allow a --reference or --readiness-golden whose source_framework "
+             "is the platform's own engine (native). Without it such a "
+             "reference is refused: the comparison would measure the platform "
+             "against itself (#318).",
+    )
     return parser
 
 
@@ -242,6 +258,7 @@ def _readiness_report(
     trade_delta_report: TradeDeltaReport,
     risk_report: RiskComparisonReport,
     golden_path: str | None,
+    golden_reference: ValidationReference | None,
     trade_config: TradeComparisonConfig,
     time_tolerance: float,
     stats_tolerance: float = 0.001,
@@ -258,6 +275,7 @@ def _readiness_report(
             golden_path,
             current_data=platform,
             config=regression_config,
+            golden_reference=golden_reference,
         )
         if golden_path
         else None
@@ -336,6 +354,50 @@ def main(argv: list[str] | None = None) -> int:
         logger.error("Failed to load reference '%s': %s", ref_path, exc)
         return 2
 
+    if reference.source_framework in _SELF_FRAMEWORKS and not args.allow_self_reference:
+        logger.error(
+            "Reference '%s' has source_framework %r — the platform's own "
+            "engine cannot be its own validation oracle (#318). Pass "
+            "--allow-self-reference to run a deliberate self-comparison.",
+            ref_path,
+            reference.source_framework,
+        )
+        return 2
+
+    golden_reference: ValidationReference | None = None
+    if args.readiness_golden:
+        # The golden feeds run_regression, which used to deserialize it a
+        # second time — load it once here so the self-framework gate and the
+        # consumer share one read, and a bad golden fails with a clear error
+        # instead of surfacing inside the regression run (#318 pre-mortem).
+        try:
+            golden_reference = _load_validation_reference(
+                Path(args.readiness_golden), "auto"
+            )
+        except FileNotFoundError as exc:
+            logger.error(str(exc))
+            return 2
+        except Exception as exc:
+            logger.error(
+                "Failed to load readiness golden '%s': %s",
+                args.readiness_golden,
+                exc,
+            )
+            return 2
+        if (
+            golden_reference.source_framework in _SELF_FRAMEWORKS
+            and not args.allow_self_reference
+        ):
+            logger.error(
+                "Readiness golden '%s' has source_framework %r — the "
+                "platform's own engine cannot be its own regression oracle "
+                "(#318). Pass --allow-self-reference to run a deliberate "
+                "self-comparison.",
+                args.readiness_golden,
+                golden_reference.source_framework,
+            )
+            return 2
+
     # --- load platform ---------------------------------------------------
     try:
         platform = _load_validation_reference(
@@ -390,6 +452,7 @@ def main(argv: list[str] | None = None) -> int:
             trade_delta_report,
             risk_report,
             args.readiness_golden,
+            golden_reference,
             config,
             args.time_tolerance,
             args.stats_tolerance,

@@ -159,8 +159,8 @@ def _run_fold_backtest(
     # range form) and built by ``runner.job.job_engine_request``; a fold the
     # spec cannot express keeps the legacy ``EngineRunRequest`` build and is
     # marked on ``ledger``. ``signal_exit_fill`` stays unset so the shared
-    # builder declares the engine default — the legacy close fill on the
-    # frozen engines, next_open on native.
+    # builder declares the engine default (``next_open`` on native, the only
+    # engine since #318).
     config = route_window_config(
         EngineRunRequest(
             engine_name=str(getattr(engine, "name", "") or "native"),

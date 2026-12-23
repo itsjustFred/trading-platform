@@ -358,7 +358,7 @@ class FxWeekCalendar(VenueCalendar):
 
 
 #: Closure groups of :func:`fx_week_closure_dates`.
-ClosureGroup = Literal["fx", "us_holidays", "eu_index"]
+ClosureGroup = Literal["fx", "us_holidays", "eu_index", "ice_brent"]
 
 
 @lru_cache(maxsize=32)
@@ -373,12 +373,18 @@ def fx_week_closure_dates(
 
     - ``"fx"``: 25 December and 1 January. All other days, Good Friday and
       Easter Monday included, have 23-24 bars every year.
-    - ``"us_holidays"`` (metals, US indices): these two days, their observed
-      weekday when they fall on a weekend (Friday 24 or Monday 26 December,
-      Monday 2 January), and Good Friday.
+    - ``"us_holidays"`` (metals, US indices, WTI): these two days, their
+      observed weekday when they fall on a weekend (Friday 24 or Monday
+      26 December, Monday 2 January), and Good Friday.
+    - ``"ice_brent"`` (Brent): the same days without Friday 24 December. ICE
+      moves a Sunday holiday to Monday, but on 24 December 2021 Brent traded a
+      short session while WTI was closed.
     - ``"eu_index"``: 25 December, 1 January and Good Friday. The days around
       them (24, 26 and 31 December, 2 January, Easter Monday) are closed in
       some years and traded in others, so they are never excused.
+
+    Early closes (24 December, 31 December, Thanksgiving, ...) are not listed:
+    the venue trades on those days, so a series without them has a hole.
 
     Good Friday comes from ``pandas``' rule, so no table is kept by hand. Only
     weekdays are returned: a weekend needs no subtraction.
@@ -403,7 +409,7 @@ def fx_week_closure_dates(
         }
         if group == "eu_index":
             continue
-        if christmas.weekday() == 5:
+        if christmas.weekday() == 5 and group != "ice_brent":
             found.add(dt.date(year, 12, 24))
         if christmas.weekday() == 6:
             found.add(dt.date(year, 12, 26))
@@ -1042,6 +1048,7 @@ CRYPTO_ASSET_CLASSES = frozenset({"crypto", "cryptocurrency"})
 METALS_ASSET_CLASSES = frozenset({"metals", "metal", "xau", "xag", "xpt", "xpd"})
 INDEX_ASSET_CLASSES = frozenset({"index", "indices", "idx"})
 FUTURES_ASSET_CLASSES = frozenset({"futures", "future"})
+ENERGY_ASSET_CLASSES = frozenset({"energy"})
 US_EQUITY_ASSET_CLASSES = frozenset(
     {"equity", "equities", "stock", "stocks", "etf", "etfs"}
 )
@@ -1054,7 +1061,8 @@ BROKER_CFD_ASSET_CLASSES = frozenset(
     METALS_ASSET_CLASSES
     | INDEX_ASSET_CLASSES
     | FUTURES_ASSET_CLASSES
-    | {"energy", "volatility", "commodity", "commodities"}
+    | ENERGY_ASSET_CLASSES
+    | {"volatility", "commodity", "commodities"}
 )
 
 #: ISO-4217-style currency codes for strict FX pair shapes.  Mirrors the
@@ -1139,12 +1147,20 @@ _US_INDEX_SYMBOLS = frozenset(
 )
 
 
+#: WTI crude oil CFDs (NYMEX hours), under every spelling the pipeline uses.
+_WTI_SYMBOLS = frozenset({"CRUDE", "USOIL", "LIGHTCMDUSD"})
+
+#: Brent crude oil CFDs (ICE hours), under every spelling the pipeline uses.
+_BRENT_SYMBOLS = frozenset({"BRENT", "UKOIL", "BRENTCMDUSD"})
+
+
 def closure_group(symbol: str, asset_classes: Iterable[str]) -> ClosureGroup | None:
     """Which closure list applies to a 24x5 CFD, or ``None`` if none does.
 
     An index gets a list only if it is known to be a European or a US one. Any
     other index is refused rather than excused: Tokyo, for example, trades on
-    25 December and Good Friday.
+    25 December and Good Friday. Energy works the same way: only WTI and Brent
+    have a list, gas and diesel do not.
     """
     classes = frozenset(asset_classes)
     if not classes:
@@ -1159,6 +1175,12 @@ def closure_group(symbol: str, asset_classes: Iterable[str]) -> ClosureGroup | N
             return "eu_index"
         if name in _US_INDEX_SYMBOLS:
             return "us_holidays"
+    if classes <= ENERGY_ASSET_CLASSES:
+        name = symbol.strip().upper()
+        if name in _WTI_SYMBOLS:
+            return "us_holidays"
+        if name in _BRENT_SYMBOLS:
+            return "ice_brent"
     return None
 
 

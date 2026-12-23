@@ -88,9 +88,7 @@ _BANNED_ROOT_ATTRIBUTES = frozenset(
     }
 )
 
-# Calls that must never appear in generated code. Shared with the helper-code
-# screen in runner/engines/pynecore_adapter.py so the two deny lists cannot
-# drift apart.
+# Calls that must never appear in generated code.
 BANNED_CALL_NAMES = frozenset(
     {
         "eval",

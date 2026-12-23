@@ -50,7 +50,7 @@ def _backtests() -> Any:
 
 
 RECOVERY_SPEC_VERSION = 1
-RECOVERY_BACKTEST_ENGINES = {"native", "lean", "pynecore"}
+RECOVERY_BACKTEST_ENGINES = {"native"}
 RECOVERY_DOWNLOAD_SOURCES = {"yfinance", "huggingface", "alpaca", "dolthub", "dukascopy", "jforex"}
 RECOVERY_OPERATIONS = {"download", "resample", "harvest", "validate", "calibrate"}
 RECOVERY_SYMBOL_RE = re.compile(r"^[A-Za-z0-9][A-Za-z0-9._/+:-]{0,63}$")
@@ -318,9 +318,16 @@ def backtest_request_from_recovery_spec(
         payload = spec
     strategy = str(payload.get("strategy") or "").strip()
     engine = str(payload.get("engine") or "native").strip().lower()
+    if engine not in _helpers()._RECOVERY_BACKTEST_ENGINES:
+        # #318: a stored spec naming a removed engine gets a specific
+        # refusal, not the generic config error — the operator should know
+        # the engine is gone, not that the spec is malformed.
+        raise ValueError(
+            f"engine {engine!r} was removed; only 'native' backtests can be resumed"
+        )
     symbols = _helpers()._recovery_symbols(payload, required=True)
     timeframe = str(payload.get("timeframe") or "1d").strip().lower()
-    if not strategy or engine not in _helpers()._RECOVERY_BACKTEST_ENGINES:
+    if not strategy:
         raise ValueError("invalid recovery backtest configuration")
     if _helpers()._RECOVERY_TIMEFRAME_RE.fullmatch(timeframe) is None:
         raise ValueError("invalid recovery timeframe")
@@ -580,11 +587,12 @@ def resume_interrupted_backtest_task(
         _helpers()._mark_task_manual_required(record, task_id, raw_config, str(exc))
         return
     _helpers().logger.info(
-        "Auto-restarting backtest task %s (%s %s %s)",
+        "Auto-restarting backtest task %s (%s %s %s engine=%s)",
         task_id,
         request_payload.strategy,
         ",".join(request_payload.symbols),
         request_payload.timeframe,
+        request_payload.engine,
     )
     try:
         restarted = _helpers()._run_backtest_sync(_backtests().run_backtest, request_payload)

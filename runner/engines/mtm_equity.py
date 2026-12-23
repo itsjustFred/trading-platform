@@ -15,9 +15,7 @@ Position *sizing* is a separate matter and is deliberately untouched: it keeps
 drawing on realized cash (``TradeEngine._sizing_equity``, see
 ``docs/sizing-semantics.md``). This module only builds the *reporting* curve.
 
-Semantics (native adapter, single- and multi-symbol; the frozen vectorbt /
-pynecore / signal-replay adapters keep their realized-only curves until they
-are removed under ADR ``docs/adr/0002-native-single-strategy-engine.md``):
+Semantics (native adapter, single- and multi-symbol):
 
 * The curve has one observation per bar timestamp of the traded symbols (plus
   every entry / exit leg time), starting at ``start_time`` with the initial

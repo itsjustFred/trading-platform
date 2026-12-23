@@ -431,8 +431,6 @@ export type BuildBacktestResult =
   | { ok: false; errors: BacktestFormErrorMap };
 
 export interface BacktestBuildOptions {
-  /** The engine the old modal sent for this strategy ("native" default, "pynecore"). */
-  engine?: string;
   /** Allows `feesMode: "strategy"` (the strategy's parameters declare a fee). */
   strategyFeeDefaults?: boolean;
 }
@@ -642,10 +640,9 @@ export function buildBacktestPayload(
     return { ok: false, errors };
   }
 
-  const engine = (options.engine ?? "native").trim() || "native";
   const payload: BacktestPayload = {
     strategy,
-    engine,
+    engine: "native",
     symbols,
     timeframe,
     start,

@@ -7,7 +7,6 @@ from typing import Any
 
 import pandas as pd
 
-from risk.config import DEFAULT_MAX_NOTIONAL_PER_TRADE
 from shared.lot_grid import floor_qty_to_step
 from shared.models import EquityPoint, Trade
 from shared.money import MoneyParseError, is_bool_value, parse_money
@@ -52,37 +51,10 @@ def serialize_meta_value(value: Any) -> Any | None:
     return str(value)
 
 
-def resolve_max_position_exposure_pct(explicit: float | None, asset_class: str) -> float:
-    """Cap on notional as a fraction of equity; default 100% on every asset class.
-
-    Frozen-engine rule (vectorbt/pynecore, removed by #490): unset defaults
-    to ``DEFAULT_MAX_NOTIONAL_PER_TRADE`` (1.0) regardless of asset class —
-    the old equities-100%/other-20% differentiation is gone. The native
-    engine and signal replay resolve unset to the ``max_leverage`` bound
-    instead, and live deployments resolve it to 1.0 via
-    ``effective_max_notional_per_trade``. An explicit positive value passes
-    through unchanged. Values above 1 are leverage: the frozen adapters
-    still reject per-position caps above 1 (pre-existing).
-    ``asset_class`` is retained for call-site compatibility; the default no
-    longer differentiates by class.
-    """
-    if explicit is not None and explicit > 0:
-        return float(explicit)
-    return DEFAULT_MAX_NOTIONAL_PER_TRADE
-
-
-def resolve_max_leverage(explicit: float | None) -> float:
-    """Leverage ceiling applied to risk-sized notional; default 2.0x."""
-    if explicit is not None and explicit > 0:
-        return float(explicit)
-    return 2.0
-
-
 def resolve_bar_spread(row: pd.Series, raw_col: Any) -> float:
     """Per-bar spread surcharge in price units (shared D3 helper).
 
-    Byte-identical consolidation of ``TradeEngine._bar_spread``,
-    ``_vbt_bar_spread`` and ``_pyne_bar_spread``: opt-in via a strategy
+    Shared implementation of ``TradeEngine._bar_spread``: opt-in via a strategy
     parameter naming a data column with the spread in PRICE units. Default
     off (0.0). The configured name is normalized (strip + lowercase) the
     same way data columns are lowercased on load, so an uppercase config
@@ -283,9 +255,9 @@ def frame_has_ask_side(data: pd.DataFrame) -> bool:
     four quote columns must be present AND hold a non-NaN value — an
     all-NaN ask column or an ``ask_volume``-only frame prices exactly like
     a one-sided feed. This is the single predicate the native engine's
-    slippage re-resolution, the native adapter's ``price_basis`` and
-    signal replay share, so the three can never disagree about whether a
-    frame is two-sided.
+    slippage re-resolution and the native adapter's ``price_basis``
+    share, so the two can never disagree about whether a frame is
+    two-sided.
 
     Presence probe only: a boolean ``ask_*`` cell still counts as present
     here, so the frame stays "two-sided" and the per-row :func:`_row_value`
@@ -366,16 +338,15 @@ def bar_spread_units(row: Any) -> float | None:
 def resolve_ask_high_low(row: pd.Series, spread: float) -> tuple[float | None, float | None]:
     """Per-bar ask-side high/low in price units (shared D3 helper).
 
-    Byte-identical consolidation of ``TradeEngine._ask_bar`` and
-    ``_vbt_ask_bar``: reads explicit ``ask_high``/``ask_low`` data columns
-    when present, otherwise falls back to bid high/low plus ``spread``.
-    ``(None, None)`` means the row carries no ask information at all (no
-    ask columns and no configured spread) — NOT that a present bid cell
-    was unreadable: the fallback goes through :func:`bar_price`, which
-    refuses a corrupt or absent bid cell instead of degrading to
-    "unavailable" (#615). Callers supply the spread they price with
-    (native ``_bar_spread`` / ``_vbt_bar_spread``), so this helper stays
-    free of engine-specific config plumbing.
+    Shared implementation of ``TradeEngine._ask_bar``: reads explicit
+    ``ask_high``/``ask_low`` data columns when present, otherwise falls back
+    to bid high/low plus ``spread``. ``(None, None)`` means the row carries
+    no ask information at all (no ask columns and no configured spread) —
+    NOT that a present bid cell was unreadable: the fallback goes through
+    :func:`bar_price`, which refuses a corrupt or absent bid cell instead of
+    degrading to "unavailable" (#615). Callers supply the spread they price
+    with (``resolve_bar_spread``), so this helper stays free of
+    engine-specific config plumbing.
     """
     ask_high = _row_value(row, "ask_high")
     ask_low = _row_value(row, "ask_low")

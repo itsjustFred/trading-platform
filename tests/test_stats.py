@@ -871,6 +871,38 @@ class TestComputeStatsForResult:
         assert stats["total_pnl"] == 50.0
 
 
+class TestNativeStatsFractionScale:
+    """#318/#672: ``validation/reference.py::FRACTION_SCALE_FRAMEWORKS`` lists
+    ``"native"``, so a stored native artifact's stats must be fraction-scale
+    (0.01 = 1%), never percent-scale. ``merge_canonical_stats`` is the
+    finalisation step every native run goes through
+    (``runner/cli.py``, ``runner/job.py``, ``runner/backtest_grid.py``);
+    pin that it overwrites percent-scale engine stats with fractions."""
+
+    def test_native_result_stats_are_fractions_after_canonical_merge(self):
+        result = BacktestResult(
+            meta=BacktestMeta(
+                id="native-fraction",
+                created_at="2026-01-01T00:00:00Z",
+                engine="native",
+                strategies=["test"],
+                backtest_start="2021-01-01",
+                backtest_end="2021-12-31",
+                initial_capital=100000,
+            ),
+            trades=[_trade(100), _trade(-50)],
+            stats={"win_rate": 50.0, "total_return": 0.05},  # percent-scale junk
+            equity_curve=[
+                EquityPoint(time="2021-01-01", equity=100000),
+                EquityPoint(time="2021-01-02", equity=100100),
+                EquityPoint(time="2021-01-03", equity=100050),
+            ],
+        )
+        merge_canonical_stats(result)
+        assert result.stats["win_rate"] == pytest.approx(0.5)
+        assert result.stats["total_return"] == pytest.approx(0.0005)
+
+
 class TestTotalReturnDefinitionConsistency:
     """Mutation hardening (F17): total_return is the equity-endpoint ratio."""
 
