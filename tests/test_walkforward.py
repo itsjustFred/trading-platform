@@ -669,6 +669,18 @@ def test_a_skipped_fold_does_not_decide_the_annualisation() -> None:
         assert wf_module._aggregate_oos_metrics([crypto, skipped])[0] == pytest.approx(alone)
 
 
+@pytest.mark.parametrize("periods", [252.0, 365.0])
+def test_a_flat_aggregate_curve_has_a_zero_sharpe(periods: float) -> None:
+    """No variance means no Sharpe to divide by, not a crash."""
+    fold = {
+        "oos_equity_curve": [
+            {"time": day, "equity": 100.0} for day in ("2020-01-06", "2020-01-07", "2020-01-08")
+        ],
+        "oos_stats": {"equity_return_periods_per_year": periods},
+    }
+    assert wf_module._aggregate_oos_metrics([fold, fold]) == (0.0, 0.0)
+
+
 @pytest.mark.parametrize(("symbol", "periods"), [("BTCUSD", 365.0), ("SPY", 252.0)])
 def test_strategy_walkforward_annualises_the_aggregate_by_asset_class(
     tmp_path: Path, symbol: str, periods: float
