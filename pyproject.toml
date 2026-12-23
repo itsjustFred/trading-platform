@@ -34,6 +34,9 @@ dependencies = [
     "python-multipart>=0.0.9,<1",
     "websockets>=16.0,<18",
     "sqlmodel>=0.0.22,<1",
+    # Held below 3 on purpose (#709), do not raise it with a routine update: 3.x rejects
+    # options shared/sentry.py passes (the process does not start), and its replacement for
+    # send_default_pii=False collects more data by default. See docs/dependency-security.md.
     "sentry-sdk[fastapi]>=2.35.0,<3",
     "apscheduler>=3.10,<4",
     "discord.py>=2.4,<3",

@@ -1427,6 +1427,11 @@ A strategy imports a helper in its own folder by the full name
 (`from strategies.<name> import helper`). A bare `import helper` would only work
 with the folder on `sys.path` and could not be bound, so it is refused.
 
+`POST /api/live/deployments` refuses a `settings` key that no live reader knows
+(`live_runner/deployment_settings.py::KNOWN_DEPLOYMENT_SETTINGS_KEYS`) and names
+a similar known key when there is one, so a mistyped risk limit cannot be stored
+as if it applied (#755). Rows already stored are not re-checked.
+
 No live code path applies per-deployment strategy parameters, so a strategy is
 promoted with its `STRATEGY_META` defaults: write optimised parameters into the
 file, then promote. A deployment that carries `settings.strategy_parameters` is
@@ -1716,6 +1721,15 @@ What counts as "this deployment's" depends on the book:
   which the pre-submit caps and the leverage read also use); the account's
   own order-placement section has its own, longer, 120 s wait bound
   (`live_runner/account_order_lock.py::ACCOUNT_ORDER_LOCK_TIMEOUT_SECONDS`).
+
+An adapter that cannot report positions (no `get_positions` override) gives
+neither cap a count to check. If the deployment's `settings` set
+`max_positions` or `max_deployment_positions`, every entry is refused with
+`UnmeasurablePositionsError` and an ERROR alert
+(`alert=entry_refused_positions_unmeasurable`) (#610). The built-in
+`max_positions` default does not count as configured, so a deployment that
+sets neither key is not refused. This refusal does not apply to exits. Alpaca
+and cTrader both report positions.
 
 Working pending entries count against BOTH caps (#562): a resting
 stop/limit entry is committed-but-unfilled exposure no position row shows,
