@@ -41,6 +41,7 @@ from runner.llm_providers import (  # noqa: F401 - re-exported for viewer/main.p
 )
 from runner.optimizer import (
     OptimizationConfig,  # noqa: F401 - re-exported for viewer/main.py and the API surface
+    configured_rules_from_base_result,
 )
 from runner.optimizer import (
     run_optimization as execute_optimization,  # noqa: F401 - re-exported for viewer/main.py and the API surface
@@ -78,6 +79,7 @@ from shared.strategy_registry import (
     strategy_slug_for_path,
     update_strategy_display_name,  # noqa: F401 - re-exported for viewer/main.py and the API surface
 )
+from viewer import strategy_indicators
 from viewer.comparison import (  # noqa: F401 - re-exported for viewer/main.py and the API surface
     compare_backtests,
     compute_drawdown_pct,
@@ -434,8 +436,30 @@ def _strategy_labels(identifier: str) -> tuple[str, str, str]:
     return slug, display_name, relative_file
 
 
+def _rules_for_rerun(result: BacktestResult) -> tuple[dict[str, Any], bool, bool]:
+    """The run's rule set for a re-run, plus ``(rebuilt, unrecoverable)``.
+
+    Same recovery the optimizer applies to a base run: ``rules_config`` when
+    present, else the legacy resolved ``meta.data["rules"]``. A legacy rule set
+    is rebuilt from the per-symbol values the engine resolved (volume grids
+    from that symbol's spec), so it only approximates the configuration and is
+    flagged ``rebuilt``. A legacy block covering several symbols cannot be
+    rebuilt at all and is flagged ``unrecoverable``. Either way "Re-run" says
+    so instead of passing the rules off as the run's own.
+    """
+    data = result.meta.data if isinstance(result.meta.data, dict) else {}
+    configured = data.get("rules_config")
+    from_config = isinstance(configured, dict) and bool(configured)
+    try:
+        rules = configured_rules_from_base_result(result) or {}
+    except ValueError:
+        return {}, False, True
+    return rules, bool(rules) and not from_config, False
+
+
 def _backtest_info_payload(result: BacktestResult) -> dict:
     meta = result.meta
+    rules, rules_rebuilt, rules_unrecoverable = _rules_for_rerun(result)
     raw_strategy = meta.strategies[0] if meta.strategies else "unknown"
     strategy_slug, strategy_display_name, strategy_file = _strategy_labels(raw_strategy)
     notes = (meta.notes or "").strip()
@@ -460,6 +484,12 @@ def _backtest_info_payload(result: BacktestResult) -> dict:
         "data_files": meta.data.get("data_files", []),
         "pnl_basis": meta.data.get("pnl_basis", {}),
         "risk_config": meta.data.get("risk_config", {}),
+        # The run's rule set as configured (``runner/engines/rules.py``) and
+        # the resolved slippage models; empty when the run had none.
+        "rules": rules,
+        "rules_rebuilt": rules_rebuilt,
+        "rules_unrecoverable": rules_unrecoverable,
+        "slippage": meta.data.get("slippage") or {},
         "initial_capital": meta.initial_capital,
         "duration_days": meta.duration_days,
         "total_bars": meta.total_bars,
@@ -1829,6 +1859,12 @@ def _stats_payload_from_result(result: BacktestResult) -> dict:
     stats["missing_reasons"] = _stats_missing_reasons(
         raw, stats, closed_trades_measured=bool(net_pnls)
     )
+    # #801: native backtests record entries refused because their sizing stop
+    # equals the entry price. Pass the nested producer value through when the
+    # result carries it (absent on older results); the client parses it
+    # defensively so a malformed value cannot break the page.
+    if "rejected_signals" in raw:
+        stats["rejected_signals"] = raw.get("rejected_signals")
     return stats
 
 
@@ -1967,8 +2003,14 @@ def _closed_trade_missing_reason(
     return "not measured"
 
 
-def _detect_indicators(strategy_file: str) -> list[dict]:
-    """Detect indicators used by a strategy from source code with basic parameter extraction."""
+def _detect_indicators(strategy_file: str, params: dict[str, Any] | None = None) -> list[dict]:
+    """Detect indicators used by a strategy from its source.
+
+    Calls to the shared indicator presets are read with ``ast`` and resolved
+    against ``params`` (the run's own parameters), so the chart shows the
+    strategy's real periods. Only when none are found does it fall back to the
+    name-based guesses below, which use fixed default periods.
+    """
     path = _strategy_path(strategy_file)
     if path is None or not path.exists():
         return []
@@ -1976,6 +2018,10 @@ def _detect_indicators(strategy_file: str) -> list[dict]:
         source = path.read_text(encoding="utf-8")
     except OSError:
         return []
+
+    resolved = strategy_indicators.detect_strategy_indicators(source, params)
+    if resolved:
+        return resolved
 
     import re
 
@@ -2056,6 +2102,8 @@ def _indicator_payload(
         "color": color,
         "lineStyle": line_style,
         "style": {"color": color, "lineStyle": line_style},
+        # Computed by the viewer from the strategy source, not recorded by the run.
+        "auto_detected": True,
     }
 
 
@@ -2077,15 +2125,40 @@ def _compute_indicators(
         kind = (ind.get("kind") or ind.get("name") or "").upper()
         period = int(ind.get("period")) if ind.get("period") else None
         try:
-            series_payloads = _compute_indicator_series(
-                df, kind, period, time_set
-            )
+            if kind == strategy_indicators.STRATEGY_KIND:
+                # Taken per indicator, so the two Donchian lines keep one colour.
+                used_colors = {payload["color"] for payload in results}
+                series_payloads = [
+                    (
+                        row.label,
+                        _indicator_to_points(df, row.series, time_set, row.direction),
+                        row.pane,
+                        strategy_indicators.distinct_color(row.color, used_colors),
+                        row.line_style,
+                    )
+                    for row in strategy_indicators.compute_strategy_indicator(df, ind)
+                ]
+            else:
+                series_payloads = _compute_indicator_series(
+                    df, kind, period, time_set
+                )
             for label, data, pane, color, line_style in series_payloads:
                 if data and label not in seen_names:
                     seen_names.add(label)
                     results.append(_indicator_payload(label, pane, data, color, line_style))
         except (ValueError, KeyError) as e:
             logger.warning("Indicator %s computation failed: %s", kind, e)
+        except Exception:
+            # An auto-detected series is optional chart context read from the
+            # strategy source; a shared preset whose signature or result shape
+            # changed must drop that one line, not fail the whole trade view.
+            if kind != strategy_indicators.STRATEGY_KIND:
+                raise
+            logger.warning(
+                "Auto-detected indicator %s could not be computed",
+                strategy_indicators.spec_label(ind),
+                exc_info=True,
+            )
 
     return results
 
@@ -2178,33 +2251,46 @@ def _compute_supertrend_series(
     result = indicator_presets.supertrend_chart(
         df["high"], df["low"], df["close"], 7, 3.0
     )
-    # The overlay line is the active band: support in an uptrend, the
-    # ratcheted resistance in a downtrend — masked to ready bars so the
-    # warm-up never draws a fabricated line.
-    line = result.lower_band.where(result.trend == 1, result.upper_band)
-    line = line.where(result.ready)
-    data = _indicator_to_points(df, line, time_set)
+    line = strategy_indicators.active_supertrend_band(result)
+    data = _indicator_to_points(df, line, time_set, result.trend)
     return [("SuperTrend", data, "overlay", "#22c55e", 0)]
 
 
-def _indicator_to_points(df: pd.DataFrame, series: pd.Series, time_set: set[float]) -> list[dict]:
+def _indicator_to_points(
+    df: pd.DataFrame,
+    series: pd.Series,
+    time_set: set[float],
+    direction: pd.Series | None = None,
+) -> list[dict]:
     """Convert a pandas Series to time/value points filtered to the OHLCV window.
 
     The series may carry non-contiguous labels (e.g. a row slice that keeps its
-    original index), so values are paired with timestamps positionally: iterate
-    the series values in order and index the frame positions with `.iloc`,
-    never treating a label as a position.
+    original index), so values are paired with timestamps positionally, never
+    treating a label as a position.
+
+    ``direction`` (1 up / -1 down per bar) is added to each point so the chart
+    can colour a line that switches sides and break it at the flip.
     """
+    # A multi-year 1m run has millions of bars but shows a few thousand: pick the
+    # rows by whole second first, convert and compare exactly only those.
+    stamps = pd.to_datetime(df["timestamp"], utc=True).to_numpy(dtype="datetime64[ns]")
+    shown_seconds = np.fromiter((math.floor(t) for t in time_set), dtype=np.int64, count=len(time_set))
+    seconds = stamps.astype("datetime64[s]").astype(np.int64)
+    rows = np.flatnonzero(np.isin(seconds, shown_seconds))
+    rows = rows[rows < len(series)]
+
     points = []
-    values = series.reset_index(drop=True)
-    for i in range(len(values)):
-        val = values.iloc[i]
-        if i >= len(df) or not pd.notna(val):
+    values = series.to_numpy()[rows]
+    sides = [None] * len(rows) if direction is None else direction.to_numpy()[rows]
+    for ts, val, side in zip(df["timestamp"].iloc[rows], values, sides, strict=True):
+        if not pd.notna(val):
             continue
-        ts = df.iloc[i]["timestamp"]
         unix_ts = ts.timestamp() if hasattr(ts, "timestamp") else pd.Timestamp(ts).timestamp()
         if unix_ts in time_set:
-            points.append({"time": unix_ts, "value": round(float(val), 6)})
+            point: dict[str, float | int] = {"time": unix_ts, "value": round(float(val), 6)}
+            if direction is not None:
+                point["direction"] = 1 if side == 1 else -1
+            points.append(point)
     return points
 
 

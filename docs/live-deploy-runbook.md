@@ -1095,9 +1095,28 @@ the next pass, so this cannot hide a live divergence. To make the halt
 permanent, leave the flag - or `PAUSED`/`STOPPED` the deployment.
 
 Only signals younger than 7 days and belonging to ACTIVE/PAUSED deployments
-count as orders the ledger still expects to be working: both live order paths
-expire fast (cTrader `IMMEDIATE_OR_CANCEL`, and Alpaca entries are market
-orders - they fill at the open or are rejected, never rest unfilled; the
+count as orders the ledger still expects to be working, with one exception:
+the newest resting pending entry (`pending_entry_order_type`) of a deployment
+and symbol stays expected until its `pending_entry_expiry_time`, or without a
+time limit when it has none, so one that vanishes at the broker after weeks
+still raises `missing_working_order`. The expiry only extends the 7 days, it
+never shortens them
+(`live_runner/broker_reconciliation.py::_pending_entry_may_rest`). Once the
+broker reports it cancelled, expired, rejected or filled, the signal metadata
+is stamped `pending_entry_ended_at` and it is never expected again. Moving a
+deployment to another account is refused while it has such an entry, because
+the new broker never had the order and the missing order would halt entries
+there. Cancel the order at the old broker, close the position if it already
+filled, then wait for the next pass, or move with
+`acknowledge_unreconciled_submissions=true`. A STOPPED deployment is not
+reconciled, so waiting does not help there and only the acknowledgement does. The acknowledgement cancels
+nothing: it only records the entry as ended, so an order left at the old broker
+could still fill there without the platform noticing. The control audit lists
+the order ids. A deployment that was moved before this rule
+existed and is halted for that reason: check the old broker, then stop it and
+create a new one. The other
+order paths expire fast (cTrader `IMMEDIATE_OR_CANCEL`, and Alpaca market
+entries fill at the open or are rejected, they never rest unfilled; the
 adapter submits them `GTC` since 2026-11-25 only so the bracket/OTO SL/TP
 legs survive the session close, and Alpaca's aged-order policy cancels any
 GTC order after 90 days regardless - protective orders inside the lead
@@ -1337,22 +1356,27 @@ bot's logic.
 ### What a promotion is bound to
 
 A promotion is bound to the SHA256 of one file **and** the SHA256 of a
-canonical parameter set (JSON, sorted keys, `10` and `10.0` equal). Change one
-byte or one parameter and the code is `experimental` again.
+canonical parameter set (JSON, sorted keys, `10` and `10.0` equal), and to the
+SHA256 of every repository module the file imports. Change one byte of the file or
+of an imported module, or one parameter, and the code is `experimental` again.
 
-| Deployment | Hashed file | Bound parameters |
+| Deployment | Hashed file | Bound with it |
 |---|---|---|
-| Internal strategy (no `signal_processor`) | `strategies/<strategy_name>/<strategy_name>.py` | `STRATEGY_META["parameters"]` defaults |
+| Internal strategy (no `signal_processor`) | `strategies/<strategy_name>/<strategy_name>.py` | `STRATEGY_META["parameters"]` defaults, SHA256 of every repository module the strategy imports |
 | Signal bot (`signal_config.signal_processor` set) | `signal_bots/<bot>/processor.py` | processor id, `signal_config.signal_processor_config`, SHA256 of the bot's `config.yaml`, SHA256 of every repository module the processor imports |
 
-A signal bot's import closure is the set of repository modules Python executes to
-load its processor: the modules it imports, the packages those modules live in
-(their `__init__.py` runs on import, and `signal_bots/__init__.py` imports every
-bot), transitively. Standard-library and third-party modules are not bound. A
-change to any bound module makes that bot `experimental` again, including a
-change to another bot's processor or to a shared model. Imports that are not
-static (`importlib`, `__import__`) are not visible to the gate and are a
-reviewer responsibility.
+The import closure of a strategy or a processor is the set of repository modules
+reached from its `import` statements, transitively, those inside functions
+included, plus the packages they live in (their `__init__.py` runs on import, and
+`signal_bots/__init__.py` imports every bot). Standard-library and third-party
+modules are not bound, nor are files the code reads or loads by path (config,
+data, templates). Imports that are not static (`importlib`, `__import__`) are not
+visible to the gate and are a reviewer responsibility. A module that resolves
+outside the repository (e.g. a symlink) is refused.
+
+A strategy imports a helper in its own folder by the full name
+(`from strategies.<name> import helper`). A bare `import helper` would only work
+with the folder on `sys.path` and could not be bound, so it is refused.
 
 No live code path applies per-deployment strategy parameters, so a strategy is
 promoted with its `STRATEGY_META` defaults: write optimised parameters into the
@@ -1367,10 +1391,40 @@ The gate sits in the daemon, the preflight and the viewer. The operator tools
 `live_runner/test_signal_trigger.py --live` and `scripts/live_smoke.py` do not
 go through it: they are explicit, human-driven commands and bypass the gate.
 
-A signal bot's binding covers every repository module its processor imports, which includes
-the adapters, `risk/` and `shared/`. Any change to those files invalidates every signal-bot
-promotion, so re-promote after such a change before trading real money. A module that resolves
-outside the repository (e.g. a symlink) is refused.
+**Changes to shared code demote promotions.** Each promotion covers
+exactly the modules its own file imports, directly or through others. For a signal
+bot that is mostly `shared/` and, depending on the processor, `risk/` or the
+adapters. Strategies mostly share `shared/strategy_markers.py`,
+`shared/indicators/`, `shared/bar_timing.py` and the `__init__.py` of `shared/`
+and `strategies/`; a change to one of these invalidates every strategy promotion
+that imports it. Record those promotions again before trading real money. The
+refusal names the modules:
+
+```text
+Promotion gate refused ...: alpha.py is experimental, not promoted to production:
+modules the strategy imports differ from the promoted ones:
+shared/indicators/core.py (changed); record the promotion again.
+```
+
+A signal bot's refusal for a changed module reads "the parameter set differs",
+because its import map is part of its bound parameters. A strategy's is stored
+beside them, in the record's `imported_modules_sha256`: parameter names are the
+strategy's own, and the optimization result must match the parameters alone.
+
+#### Once after upgrading to bound strategy imports (#790)
+
+A strategy promotion recorded before #790 has no `imported_modules_sha256` and is
+refused on real money ("the record does not bind the modules the strategy
+imports"). Signal-bot promotions are unchanged.
+
+1. Before upgrading, list the ledgers (`find strategies -name "*.promoted.json"`)
+   and check that the evidence files each one names still exist.
+2. Update the checkout, then record every strategy promotion again with the same
+   command and evidence, in the checkout and at the commit the daemon will run.
+3. Commit the ledgers and restart the daemon.
+
+A daemon that was not restarted yet ignores the new field, so recording before
+the restart does not interrupt it.
 
 The ledger is `<file>.promoted.json` next to the hashed file (for example
 `strategies/foo/foo.py.promoted.json`) and must be committed: the promotion is
@@ -1378,6 +1432,35 @@ only in force where the ledger is. It follows `runner/approval_gate.py` and
 reuses its hashing and atomic-write helpers. A missing, unreadable or malformed
 ledger, a missing strategy file or unreadable `STRATEGY_META`, an unknown
 processor: all mean `experimental`, and the deployment is refused on real money.
+
+### Restart the daemon after changing promoted code (#736)
+
+The ledger describes files on disk; the daemon runs what it loaded. It records
+the hash of every repository module as it imports it
+(`shared/loaded_code.py::install`), and refuses an **entry** whose promoted
+files it is running as other bytes, with:
+
+```text
+Promotion gate refused ...: this process loaded a different version of
+processor.py than the promoted file on disk; restart the daemon to trade the
+promoted code.
+```
+
+- Restart the daemon (`sudo systemctl restart trading-daemon.service`). The
+  daemon never re-imports a repository module by itself; only strategy files are
+  re-read, see below.
+- Exits are never refused.
+- A module the daemon has not imported yet is no conflict: it is read from disk
+  when first needed.
+- A strategy file is different: the internal runner re-reads it when its mtime
+  changes, so a changed and re-promoted strategy is traded without a restart
+  once the reload succeeded. A failed reload refuses entries until one succeeds.
+  A change that keeps the mtime refuses until the file is loaded again, by a
+  restart or for another deployment of the same strategy.
+- Modules a strategy imports are never re-read. After changing one, record the
+  promotion again **and** restart the daemon.
+- The viewer and preflight judge the files on disk only. A passing viewer
+  check does not say the running daemon has loaded that code.
 
 ### The evidence files are re-hashed on every check (#260)
 
@@ -2242,10 +2325,10 @@ Bars are keyed by canonical pair (`BTC/USD`) in every spelling (`BTCUSD`, `btc-u
 
 ## Per-trade realized PnL and slippage on the Live pages (#799)
 
-The Live Detail and Live Viewer P&L column shows the **realized PnL of the round trip** a fill closed, not a per-fill price difference. It is computed once on the server by the same average-cost walk as the stats endpoint (`viewer/live_stats.py::calculate_realized_live_pnl`) and attached per row by `viewer/http_helpers.py::_live_trades_payload` as `realized_pnl`, `realized_pnl_missing_reason` (`price`, `pip_value` or `position`) and `realized_outcome` (`win`, `loss` or `breakeven`). Whenever the stats endpoint reports a `total_pnl`, the per-trade `realized_pnl` values sum to it for the same rows (the endpoint rounds its total to two decimals). From a fill with an unknown price or unreadable size onwards, every fill of that position shows the `price` reason, because what it closes is unknown. On a broker whose accounts can hedge (cTrader, `shared/broker_facts.py::BrokerFacts` `accounts_can_hedge`) a fill belongs to the broker position it moved (`live_executions.broker_position_id`), in the stats endpoint too: several lots of one deployment keep separate round trips, and deployments sharing one position on a netted account share its round trip. Where a fill has no stored id, `viewer/live_position_books.py::assign_position_books` finds the position from the entry a close names or from the deployment's only open position; older entries nothing names are read at average cost per deployment and symbol. There, a close that still matches no open quantity is never read as an opening: it and the later fills of that position show the `position` reason (`price` where the price is unknown too), and the account's realized totals and win/loss counts are unknown. On a netted broker (Alpaca) all fills of a symbol share the account's one position, and a close without a known opening still counts as one. Partial closes, adds and reversals realize only the closed quantity proportionally. Broker-side closes (stop/target/manual at the broker) are closing rows in the trades payload and carry their realized PnL; their `theoretical_price` stays unusable (0.0), so they show no signal entry price and no slippage.
+The Live Detail and Live Viewer **Realized P&L** column shows the **realized PnL of the round trip** a fill closed, not a per-fill price difference. It is computed once on the server by the same average-cost walk as the stats endpoint (`viewer/live_stats.py::calculate_realized_live_pnl`) and attached per row by `viewer/http_helpers.py::_live_trades_payload` as `realized_pnl`, `realized_pnl_missing_reason` (`price`, `pip_value` or `position`) and `realized_outcome` (`win`, `loss` or `breakeven`). Whenever the stats endpoint reports a `total_pnl`, the per-trade `realized_pnl` values sum to it for the same rows (the endpoint rounds its total to two decimals). From a fill with an unknown price or unreadable size onwards, every fill of that position shows the `price` reason, because what it closes is unknown. On a broker whose accounts can hedge (cTrader, `shared/broker_facts.py::BrokerFacts` `accounts_can_hedge`) a fill belongs to the broker position it moved (`live_executions.broker_position_id`), in the stats endpoint too: several lots of one deployment keep separate round trips, and deployments sharing one position on a netted account share its round trip. Where a fill has no stored id, `viewer/live_position_books.py::assign_position_books` finds the position from the entry a close names or from the deployment's only open position; older entries nothing names are read at average cost per deployment and symbol. There, a close that still matches no open quantity is never read as an opening: it and the later fills of that position show the `position` reason (`price` where the price is unknown too), and the account's realized totals and win/loss counts are unknown. On a netted broker (Alpaca) all fills of a symbol share the account's one position, and a close without a known opening still counts as one. Partial closes, adds and reversals realize only the closed quantity proportionally. Broker-side closes (stop/target/manual at the broker) are closing rows in the trades payload and carry their realized PnL; their `theoretical_price` stays unusable (0.0), so they show no signal entry price and no slippage.
 
 - Opening and adding fills closed nothing: their P&L cell is an em dash, never `$0.00`. When the figure cannot be computed (missing fill price or missing required pip value) the cell is an em dash with the reason in the tooltip; `frontend/src/lib/livePositionMath.ts::fillRealizedPnl` maps the server fields and never guesses. `signal_metadata.pnl` has an unknown unit and is no longer shown as PnL.
-- Slippage has its own **Slippage** column (`frontend/src/lib/livePositionMath.ts::fillSlippagePnl`, rendered by `frontend/src/lib/liveTradeRows.ts::buildLiveDetailTradeRows` on Live Detail and `frontend/src/lib/liveViewerTrades.ts::toTradeHistoryRows` on Live Viewer). It is money in the account currency in our favour: positive means the fill was **better** than the signal price (buy filled below / sell filled above), negative means worse. It is an em dash when the signal price or the required pip value is missing.
+- Slippage has its own **Slippage P&L** column (`frontend/src/lib/livePositionMath.ts::fillSlippagePnl`, carried by `frontend/src/lib/liveTradeRows.ts::toLiveFillRows` for the fills table on Live Detail and Live Viewer). It is money in the account currency in our favour: positive means the fill was **better** than the signal price (buy filled below / sell filled above), negative means worse. It is an em dash when the signal price or the required pip value is missing.
 - The fallback stats when the stats endpoint is unavailable (`frontend/src/lib/livePositionMath.ts::summarizeFillRealizedPnl`, used by Live Hub and Live Detail fallbacks) count **closed round trips** as the stats endpoint does (closing fills that won or lost), not fills: trade count is wins + losses and win rate is wins / (wins + losses), unknown ("no closed round trips") when there are none.
 
 ## Signal Bot Health Check (#158)

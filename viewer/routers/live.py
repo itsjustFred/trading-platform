@@ -40,6 +40,7 @@ from live_runner.deployments_store import (
     LiveDeploymentInUseError,
     LiveDeploymentSnapshot,
     LiveDeploymentSubmissionClaim,
+    UnresolvedOldAccountOrdersError,
     create_live_deployment,
     delete_live_deployment,
     get_live_deployment,
@@ -55,6 +56,7 @@ from live_runner.kill_switch import (
 )
 from live_runner.ledger.store import deployments_with_broker_order_conflicts
 from shared.broker_facts import KNOWN_BROKER_NAMES
+from shared.logging import redact_text
 from shared.models import (
     LiveAccountConfig,
     LiveControlConfirmation,
@@ -1292,9 +1294,9 @@ async def update_live_deployment_account_endpoint(
     """Re-point a deployment at a different broker account.
 
     Guarded on the DB side: the target must be a known account, the deployment
-    must not be ACTIVE, and no submission lease may leave an order in flight or
-    an outcome unknown. The target is re-verified against the broker here, the
-    same check arming performs.
+    must not be ACTIVE, no submission lease may leave an order in flight or an
+    outcome unknown, and no pending entry may still rest at the old account. The
+    target is re-verified against the broker here, the same check arming performs.
     """
     _log_live_endpoint_request(
         "/api/live/deployments/{deployment_id}/account",
@@ -1404,6 +1406,7 @@ async def update_live_deployment_account_endpoint(
     # a live lease would have refused the re-point, so counting every claim
     # overstates the accepted risk in the audit.
     acknowledged_leases = sum(1 for lease in pending_leases if lease.expired)
+    ended_pending_orders: list[str] = []
 
     try:
         updated = await asyncio.to_thread(
@@ -1413,8 +1416,14 @@ async def update_live_deployment_account_endpoint(
             acknowledge_unreconciled=bool(
                 payload.acknowledge_unreconciled_submissions
             ),
+            ended_pending_orders=ended_pending_orders,
         )
     except ValueError as exc:
+        reason = (
+            redact_text(str(exc))
+            if isinstance(exc, UnresolvedOldAccountOrdersError)
+            else _vh._public_value_error_detail(exc)
+        )
         # A refused re-point is a live control that did not happen, and the audit
         # contract covers refusals too: without this entry the only trace of an
         # attempt to move a deployment to another account is the 400 the caller
@@ -1425,9 +1434,9 @@ async def update_live_deployment_account_endpoint(
             target_id=deployment_id,
             request=request,
             succeeded=False,
-            detail={"reason": _vh._public_value_error_detail(exc)},
+            detail={"reason": reason},
         )
-        raise HTTPException(status_code=400, detail=_vh._public_value_error_detail(exc)) from exc
+        raise HTTPException(status_code=400, detail=reason) from exc
     if updated is None:
         raise HTTPException(status_code=404, detail="Live deployment not found")
     await _audit_live_control(
@@ -1438,6 +1447,7 @@ async def update_live_deployment_account_endpoint(
         detail={
             "account_id": str(updated.account_id or ""),
             "unreconciled_submissions_acknowledged": acknowledged_leases,
+            "pending_orders_recorded_as_ended": ended_pending_orders,
         },
     )
     return _serialize_live_deployment_payload(updated)
@@ -1668,13 +1678,55 @@ async def get_live_control_audit(
         list_live_control_audit, limit=limit, target_id=target_id
     )
 
+def _min_max_bucket_indices(values: list[float], max_points: int) -> list[int]:
+    """Indices of a min/max reduction of ``values`` to at most ``max_points``.
+
+    The first and last row are kept on their own; every bucket in between
+    contributes its lowest and highest value in time order, so the curve's
+    start, end and extremes survive.
+    """
+    last = len(values) - 1
+    if len(values) <= max_points:
+        return list(range(len(values)))
+    bucket_count = (max_points - 2) // 2
+    if bucket_count == 0:
+        return [0, last]
+    step = (len(values) - 2) / bucket_count
+    kept = [0]
+    for bucket in range(bucket_count):
+        start = 1 + int(bucket * step)
+        end = last if bucket == bucket_count - 1 else 1 + int((bucket + 1) * step)
+        if start >= end:
+            continue
+        window = range(start, end)
+        low = min(window, key=values.__getitem__)
+        high = max(window, key=values.__getitem__)
+        kept.extend(sorted({low, high}))
+    kept.append(last)
+    return kept
+
+
 @router.get("/api/live/balances/{account_id}")
-async def get_live_balances(account_id: str) -> dict[str, Any]:
+async def get_live_balances(
+    account_id: str,
+    max_points: int | None = Query(
+        None,
+        ge=2,
+        le=20_000,
+        description=(
+            "Reduce the history to at most this many rows (per-bucket min/max "
+            "equity plus the first and last row). Omit for every row."
+        ),
+    ),
+) -> dict[str, Any]:
     _log_live_endpoint_request(
         "/api/live/balances/{account_id}",
         account_id=account_id,
     )
     records = await asyncio.to_thread(list_live_balances, account_id)
+    if max_points is not None and len(records) > max_points:
+        equities = [float(record.equity) for record in records]
+        records = [records[index] for index in _min_max_bucket_indices(equities, max_points)]
     series: list[dict[str, Any]] = []
     for record in records:
         iso_ts, unix_ts = _vh._serialize_live_timestamp(record.timestamp)
