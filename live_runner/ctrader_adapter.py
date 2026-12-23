@@ -7904,6 +7904,9 @@ class CTraderLiveAdapter(BaseLiveAdapter, CTraderBrokerCloseScan):
         }
         if position_id > 0:
             row["position_id"] = position_id
+        # Reconciliation waits before paging for a seconds-old position (#662).
+        if open_ms is not None:
+            row["open_ms"] = open_ms
         return {
             "row": row,
             "symbol": normalized_symbol,

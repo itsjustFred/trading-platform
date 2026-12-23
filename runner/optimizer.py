@@ -36,7 +36,11 @@ from runner.portfolio_optimizer import (
 )
 from runner.risk_parity_optimizer import select_best_risk_parity_universe
 from runner.run_request import EngineRunRequest
-from runner.stats import compute_stats_for_result, daily_returns_moments_for_result
+from runner.stats import (
+    compute_stats_for_result,
+    daily_returns_moments_for_result,
+    record_data_dir,
+)
 from runner.universe_provenance import (
     UNIVERSE_PROVENANCE_KEY,
     observe_symbol_coverage,
@@ -2477,6 +2481,7 @@ def _run_native_backtest(config: BacktestConfig, strategy_path: Path) -> Backtes
         log_callback=lambda message: None,
     )
     result = NativeAdapter().run(config, str(strategy_path))
+    record_data_dir(result, config.data_dir)
     result.stats = {**result.stats, **compute_stats_for_result(result)}
     return result
 
