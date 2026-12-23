@@ -24,7 +24,11 @@ from runner.engine_pkg import trading_engine
 from runner.engines.registry import get_engine
 from runner.fees import ZeroFeeModel
 from runner.run_request import EngineRunRequest
-from runner.stats import STATS_CONVENTION_VERSION, compute_stats_for_result
+from runner.stats import (
+    STATS_CONVENTION_VERSION,
+    compute_stats_for_result,
+    record_data_dir,
+)
 from shared import ohlcv_store
 from shared.constants import DATA_DIR
 from shared.models import BacktestResult
@@ -337,7 +341,10 @@ def _optimizer_trial_stats(symbol: str) -> dict:
         ),
         strategy,
     )
-    return optimizer._canonical_stats(optimizer._run_native_backtest(config, strategy))
+    result = optimizer._run_native_backtest(config, strategy)
+    stats = optimizer._canonical_stats(result)
+    assert result.stats["sharpe_ratio"] == stats["sharpe_ratio"]
+    return stats
 
 
 def _walkforward_fold_stats(symbol: str) -> dict:
@@ -357,6 +364,14 @@ def _walkforward_fold_stats(symbol: str) -> dict:
         data_dir="",
         parameters={},
     )
+
+
+def test_an_empty_data_dir_is_recorded_as_the_default_store():
+    result = SimpleNamespace(meta=SimpleNamespace(data={"kept": 1}))
+
+    record_data_dir(result, "")
+
+    assert result.meta.data == {"kept": 1, "data_dir": str(DATA_DIR)}
 
 
 @pytest.mark.parametrize(
