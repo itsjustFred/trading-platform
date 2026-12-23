@@ -354,6 +354,7 @@ def test_flush_sentry_flushes_the_initialized_sdk_within_its_bound(
     daemon count the flush inside its exit window - a flush is a network wait,
     and the shutdown has a budget.
     """
+    monkeypatch.setattr(sentry_module, "_INITIALIZED", True)
     flushed: list[float] = []
 
     def _flush(*, timeout: float) -> None:
