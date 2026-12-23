@@ -794,7 +794,7 @@
    "table",
    "live_executions",
    "live_executions",
-   "CREATE TABLE live_executions (\n\tid VARCHAR NOT NULL, \n\tsignal_id VARCHAR NOT NULL, \n\tactual_price FLOAT NOT NULL, \n\tfilled_qty FLOAT NOT NULL, \n\tcommission FLOAT, \n\ttimestamp DATETIME NOT NULL, \n\tbroker_order_id VARCHAR NOT NULL, \n\tdedupe_key VARCHAR, \n\tbroker_fill_id INTEGER, \n\tbroker_position_id INTEGER, \n\tactual_price_observed VARCHAR, \n\torder_type VARCHAR, \n\trequested_qty FLOAT, \n\tPRIMARY KEY (id), \n\tFOREIGN KEY(signal_id) REFERENCES live_signals (id)\n)"
+   "CREATE TABLE live_executions (\n\tid VARCHAR NOT NULL, \n\tsignal_id VARCHAR NOT NULL, \n\tactual_price FLOAT NOT NULL, \n\tfilled_qty FLOAT NOT NULL, \n\tcommission FLOAT, \n\ttimestamp DATETIME NOT NULL, \n\tbroker_order_id VARCHAR NOT NULL, \n\tdedupe_key VARCHAR, \n\tbroker_fill_id INTEGER, \n\tbroker_position_id INTEGER, \n\tactual_price_observed VARCHAR, \n\torder_type VARCHAR, \n\trequested_qty FLOAT, \n\tpip_value FLOAT, \n\tPRIMARY KEY (id), \n\tFOREIGN KEY(signal_id) REFERENCES live_signals (id)\n)"
   ],
   [
    "table",

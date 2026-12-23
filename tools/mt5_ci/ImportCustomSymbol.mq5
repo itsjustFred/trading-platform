@@ -149,7 +149,27 @@ bool ReadRates(const string file_name, MqlRates &rates[], string &error)
 }
 
 //+------------------------------------------------------------------+
-void SetProperties(const string symbol, const string &keys[], const string &values[])
+//| Resolve the calc_mode param to an ENUM_SYMBOL_CALC_MODE.         |
+//| There is no safe default: an unknown or missing name must fail  |
+//| the import, not silently become forex margin/profit maths (#758).|
+//+------------------------------------------------------------------+
+bool CalcMode(const string calc_mode_name, long &mode)
+{
+   if(calc_mode_name == "forex")
+      mode = SYMBOL_CALC_MODE_FOREX;
+   else if(calc_mode_name == "cfd")
+      mode = SYMBOL_CALC_MODE_CFD;
+   else if(calc_mode_name == "cfdindex")
+      mode = SYMBOL_CALC_MODE_CFDINDEX;
+   else if(calc_mode_name == "cfdleverage")
+      mode = SYMBOL_CALC_MODE_CFDLEVERAGE;
+   else
+      return false;
+   return true;
+}
+
+//+------------------------------------------------------------------+
+void SetProperties(const string symbol, const string &keys[], const string &values[], const long calc_mode)
 {
    int digits        = (int)StringToInteger(Param(keys, values, "digits", "5"));
    double point      = StringToDouble(Param(keys, values, "point", "0.00001"));
@@ -161,15 +181,6 @@ void SetProperties(const string symbol, const string &keys[], const string &valu
    string currency_base   = Param(keys, values, "currency_base", "USD");
    string currency_profit = Param(keys, values, "currency_profit", "USD");
    string currency_margin = Param(keys, values, "currency_margin", "USD");
-   string calc_mode_name  = Param(keys, values, "calc_mode", "forex");
-
-   long calc_mode = SYMBOL_CALC_MODE_FOREX;
-   if(calc_mode_name == "cfd")
-      calc_mode = SYMBOL_CALC_MODE_CFD;
-   else if(calc_mode_name == "cfdindex")
-      calc_mode = SYMBOL_CALC_MODE_CFDINDEX;
-   else if(calc_mode_name == "cfdleverage")
-      calc_mode = SYMBOL_CALC_MODE_CFDLEVERAGE;
 
    CustomSymbolSetInteger(symbol, SYMBOL_DIGITS, digits);
    CustomSymbolSetDouble(symbol, SYMBOL_POINT, point);
@@ -191,6 +202,33 @@ void SetProperties(const string symbol, const string &keys[], const string &valu
    CustomSymbolSetInteger(symbol, SYMBOL_TRADE_EXEMODE, SYMBOL_TRADE_EXECUTION_INSTANT);
    CustomSymbolSetInteger(symbol, SYMBOL_CHART_MODE, SYMBOL_CHART_MODE_BID);
    CustomSymbolSetInteger(symbol, SYMBOL_SPREAD_FLOAT, 0);
+}
+
+//+------------------------------------------------------------------+
+//| Give the custom symbol quote and trade sessions covering a full  |
+//| day on every day of the week. A fresh custom symbol has none,    |
+//| and the Strategy Tester then treats every bar as outside session |
+//| hours — zero ticks, including the Sunday-open bars the Dukascopy |
+//| export carries (#747). Trading sessions cannot exceed quote      |
+//| sessions (MQL5 docs, CustomSymbolSetSessionTrade), so both are   |
+//| set to the same 00:00-24:00 window; days without exported bars   |
+//| simply never produce ticks.                                      |
+//+------------------------------------------------------------------+
+bool SetSessions(const string symbol, string &error)
+{
+   // Only the time-of-day part is used; 86400s is the next day's 00:00.
+   const datetime session_from = D'1970.01.01 00:00:00';
+   const datetime session_to   = D'1970.01.02 00:00:00';
+   for(int day = SUNDAY; day <= SATURDAY; day++)
+   {
+      if(!CustomSymbolSetSessionQuote(symbol, (ENUM_DAY_OF_WEEK)day, 0, session_from, session_to)
+         || !CustomSymbolSetSessionTrade(symbol, (ENUM_DAY_OF_WEEK)day, 0, session_from, session_to))
+      {
+         error = StringFormat("session setup failed on day %d (error %d)", day, GetLastError());
+         return false;
+      }
+   }
+   return true;
 }
 
 //+------------------------------------------------------------------+
@@ -219,6 +257,15 @@ void OnStart()
    if(StringToDouble(Param(keys, values, "tick_value", "0")) <= 0.0)
    {
       WriteStatus(InpStatusFile, "FAIL params must define tick_value (>0)");
+      TerminalClose(1);
+      return;
+   }
+   // calc_mode has no safe default: an unrecognised name must fail the
+   // import rather than silently become forex margin/profit maths (#758).
+   long calc_mode = 0;
+   if(!CalcMode(Param(keys, values, "calc_mode", ""), calc_mode))
+   {
+      WriteStatus(InpStatusFile, "FAIL params must define calc_mode (forex|cfd|cfdindex|cfdleverage)");
       TerminalClose(1);
       return;
    }
@@ -253,7 +300,16 @@ void OnStart()
       }
    }
 
-   SetProperties(symbol, keys, values);
+   SetProperties(symbol, keys, values, calc_mode);
+
+   string session_error = "";
+   if(!SetSessions(symbol, session_error))
+   {
+      WriteStatus(InpStatusFile, "FAIL " + session_error);
+      TerminalClose(1);
+      return;
+   }
+
    SymbolSelect(symbol, true);
 
    CustomRatesDelete(symbol, 0, LONG_MAX);

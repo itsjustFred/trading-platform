@@ -18,7 +18,6 @@ Prints per symbol: matched trades, same entry/exit minute and exit price vs the 
 from __future__ import annotations
 
 import argparse
-import importlib.util
 import json
 import pathlib
 import re
@@ -36,6 +35,7 @@ for entry in (str(REPO), str(HERE)):
 import score_parity as sp  # noqa: E402
 
 from runner.engine import TradeEngine  # noqa: E402
+from runner.engines.native_adapter import load_strategy_module  # noqa: E402
 from runner.run_request import EngineRunRequest, build_backtest_config  # noqa: E402
 from shared.broker_clock import resolve_broker_clock  # noqa: E402
 
@@ -52,13 +52,6 @@ STOP_ATR_MULTIPLIER = 0.25
 LEVELS_RE = re.compile(
     r"(\d{4}\.\d{2}\.\d{2}) \d{2}:\d{2}:\d{2}\s+Levels calculated \|.*\| Stop: ([\d.]+)"
 )
-
-
-def _load_strategy(path: pathlib.Path):
-    spec = importlib.util.spec_from_file_location("ivb_audit_strategy", str(path))
-    mod = importlib.util.module_from_spec(spec)
-    spec.loader.exec_module(mod)
-    return mod
 
 
 def _logged_atr(log_path: pathlib.Path) -> pd.Series:
@@ -107,6 +100,11 @@ def _inject_atr(mod, atr_by_day: pd.Series, period: int):
 def run_case(key: str, args) -> tuple[dict, pd.DataFrame]:
     folder, csv_glob, log_name, clock_name = CASES[key]
     clock = resolve_broker_clock(clock_name)
+    # Gate the executed strategy before any audit data is loaded: an
+    # unapproved generated ``--strategy-file`` must refuse quickly instead of
+    # after parsing the feed.
+    mod = load_strategy_module(str(args.strategy_file))
+    params = mod.STRATEGY_META["parameters"].copy()
     ref_dir = args.references / folder
     csv_path = next(ref_dir.glob(csv_glob))
     frame = _load_feed(csv_path, clock)
@@ -118,8 +116,6 @@ def run_case(key: str, args) -> tuple[dict, pd.DataFrame]:
             f"{key}: feed prices no spread (spread_price_col is all zero) — "
             "refusing a zero-cost audit run"
         )
-    mod = _load_strategy(args.strategy_file)
-    params = mod.STRATEGY_META["parameters"].copy()
     _inject_atr(mod, _logged_atr(ref_dir / log_name), int(params["atr_period"]))
     params.update({"broker_clock": clock_name, "confirmation_timeframe": "15m"})
 

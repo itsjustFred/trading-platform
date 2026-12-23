@@ -430,6 +430,39 @@ def test_a_position_close_books_against_the_parent_deployment_ledger(database) -
     assert _ledger(database, DEP_OTHER) == pytest.approx(0.0)
 
 
+def test_a_cold_position_close_is_valued_once_the_lookup_succeeds(database) -> None:
+    """#784: a stop recovered before any lookup must not stay NULL; the older
+    entry row, whose rate is unknown, must."""
+    signal_id = _persist_entry(database, qty=10.0)
+    adapter = _adapter(
+        database,
+        position_orders={POSITION_ID: [_entry_order(signal_id), _protection_order()]},
+    )
+    adapter._connected = True
+    adapter._authenticated = True
+
+    async def _lookup(symbol: str) -> Any:
+        adapter._note_pip_value_for_ledger(symbol, 0.5)
+        return SimpleNamespace(value=0.5)
+
+    adapter.get_pip_value = _lookup  # type: ignore[method-assign]
+
+    async def _run() -> None:
+        await adapter._persist_execution_event(_event(_closing_order(), _close_deal()))
+        for _ in range(200):
+            await asyncio.sleep(0.01)
+            if asyncio.all_tasks() == {asyncio.current_task()}:
+                return
+
+    asyncio.run(_run())
+    with _db_core.get_session() as session:
+        rows = session.exec(select(LiveExecutionModel)).all()
+    assert sorted((row.filled_qty, row.actual_price, row.pip_value) for row in rows) == [
+        (10.0, 95.0, 0.5),
+        (10.0, 100.0, None),
+    ]
+
+
 def test_the_close_lands_on_a_broker_close_signal_of_the_parents_deployment(database) -> None:
 
     signal_id = _persist_entry(database, qty=10.0)
@@ -4536,3 +4569,22 @@ def test_a_success_between_failures_resets_the_consecutive_failure_count(databas
 
     assert len(_deal_windows(adapter)) == 5
     assert sorted(pending) == sorted(r for r in ranges if r != succeeding)
+
+
+@pytest.mark.parametrize("cached", [0.5, None])
+def test_a_reconciled_position_close_carries_the_cached_pip_value(database, cached) -> None:
+    """#784: the scan stamps the close with what the cache holds, NULL if cold."""
+    entry_id = _persist_entry(database, qty=10.0)
+    adapter = _reconcilable_adapter(
+        database,
+        position_orders={POSITION_ID: [_entry_order(entry_id)]},
+        deal_list=[_close_deal()],
+        order_details={CLOSE_ORDER_ID: _closing_order()},
+    )
+    if cached is not None:
+        adapter._note_pip_value_for_ledger("AAPL", cached)
+
+    asyncio.run(adapter.reconcile_executions())
+
+    rows = _signal_execution_rows(database, broker_close_signal_id(entry_id))
+    assert [row.pip_value for row in rows] == [cached]

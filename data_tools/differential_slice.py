@@ -41,6 +41,10 @@ Usage::
 
     python -m scripts.fetch_differential_slice                 # generate the slice
     python -m scripts.fetch_differential_slice --skip-if-valid  # reuse a valid cached slice
+
+The optional ``--raw-cache-dir`` keeps the raw daily ``.bi5`` files between
+runs (the slice fetch is the only caller that opts in; the plain downloader
+path stays unchanged).
 """
 
 from __future__ import annotations
@@ -266,6 +270,28 @@ def normalise_slice_frame(frame: pd.DataFrame) -> pd.DataFrame:
     return projected.sort_values("timestamp").reset_index(drop=True)
 
 
+def _discard_incomplete_days(frame: pd.DataFrame, raw_cache_dir: Path) -> None:
+    """Drop stored days that do not give all their bars, so they are loaded again.
+
+    The raw cache only checks that a day can be read. A short answer stored once
+    would otherwise fail every later run (#838).
+    """
+    from data_tools.dukascopy.native import discard_cached_minute_day
+
+    received = pd.to_datetime(frame["timestamp"], utc=True).dt.normalize().value_counts()
+    for day, expected in slice_grid().normalize().value_counts().items():
+        bars = int(received.get(day, 0))
+        if bars != expected and discard_cached_minute_day(
+            raw_cache_dir, SLICE_INSTRUMENT, day.to_pydatetime(), side=OFFER_SIDE
+        ):
+            logger.warning(
+                "stored raw day %s has %d of %d bars; removed so it is loaded again",
+                day.date(),
+                bars,
+                expected,
+            )
+
+
 async def fetch_slice_frame(
     *,
     batch_size: int = 4,
@@ -275,6 +301,7 @@ async def fetch_slice_frame(
     attempts: int = 4,
     retry_pause_seconds: float = 45.0,
     log_callback=None,
+    raw_cache_dir: Path | None = None,
 ) -> pd.DataFrame:
     """Download the window, resample it to 15m and return the slice frame.
 
@@ -291,6 +318,12 @@ async def fetch_slice_frame(
     a file that merely looks complete. A frame that reaches the full row count
     but still violates the contract is corrupt data rather than a transient
     download, so it fails immediately instead of being retried into a skip.
+
+    ``raw_cache_dir`` opts into keeping the raw daily .bi5 files in that
+    directory: stored days are read before any network request, so a retry
+    only asks for days that are still missing. A stored day that does not give
+    all its bars is removed and loaded again. It is off by default and only used
+    when explicitly requested.
     """
     from data_tools.dukascopy.native import download_minute_candles
 
@@ -298,17 +331,31 @@ async def fetch_slice_frame(
     last_error: Exception | None = None
     for attempt in range(1, max(1, attempts) + 1):
         try:
-            minute = await download_minute_candles(
-                SLICE_INSTRUMENT,
-                window.start,
-                window.end,
-                side=OFFER_SIDE,
-                batch_size=batch_size,
-                pipeline_batches=pipeline_batches,
-                pause_ms=pause_ms,
-                max_retries=max_retries,
-                log_callback=log_callback,
-            )
+            if raw_cache_dir is None:
+                minute = await download_minute_candles(
+                    SLICE_INSTRUMENT,
+                    window.start,
+                    window.end,
+                    side=OFFER_SIDE,
+                    batch_size=batch_size,
+                    pipeline_batches=pipeline_batches,
+                    pause_ms=pause_ms,
+                    max_retries=max_retries,
+                    log_callback=log_callback,
+                )
+            else:
+                minute = await download_minute_candles(
+                    SLICE_INSTRUMENT,
+                    window.start,
+                    window.end,
+                    side=OFFER_SIDE,
+                    batch_size=batch_size,
+                    pipeline_batches=pipeline_batches,
+                    pause_ms=pause_ms,
+                    max_retries=max_retries,
+                    log_callback=log_callback,
+                    raw_cache_dir=raw_cache_dir,
+                )
             frame = slice_from_minute_bars(minute)
         except (SliceValidationError, OSError) as exc:
             last_error = exc
@@ -318,6 +365,8 @@ async def fetch_slice_frame(
                     f"downloaded slice: {len(frame)} rows, expected {EXPECTED_SLICE_ROWS} "
                     f"(the window {SLICE_WINDOW_START} → {SLICE_WINDOW_END} on trading days)"
                 )
+                if raw_cache_dir is not None:
+                    _discard_incomplete_days(frame, raw_cache_dir)
             else:
                 validate_slice_frame(frame, source="downloaded slice")
                 return frame
@@ -394,7 +443,10 @@ def validate_slice_frame(frame: pd.DataFrame, *, source: str = "slice") -> None:
     prices = frame.loc[:, ["open", "high", "low", "close"]].apply(pd.to_numeric, errors="coerce")
     finite = np.isfinite(prices.to_numpy(dtype=float))
     if not bool(finite.all()):
-        counts = {column: int(n) for column, n in zip(prices.columns, (~finite).sum(axis=0), strict=True)}
+        counts = {
+            column: int(n)
+            for column, n in zip(prices.columns, (~finite).sum(axis=0), strict=True)
+        }
         raise SliceValidationError(f"{source}: non-finite OHLC values: {counts}")
     if not bool((prices > 0).all().all()):
         raise SliceValidationError(f"{source}: non-positive prices are not valid quotes")

@@ -623,7 +623,8 @@ _STUB_OPENCODE = """#!/usr/bin/env bash
 # quota (a cap signature on stderr, exit 1), quota-out / quota-err / quota-zero
 # (the same signature on a ZERO exit - the shape run 44962245768 showed the
 # probe cannot currently see), quota-verdict (a started report that never
-# reaches a verdict, cap signature on stdout, exit 0), garbage (a zero exit
+# reaches a verdict, cap signature on stdout, exit 0), talked-on (a finished
+# report with text after its verdict, quota words in it), garbage (a zero exit
 # with no signature and no report), no-ok (a zero exit whose reply carries no
 # OK token), other (a non-quota failure, exit 1). kilo-429 / kilo-signup /
 # kilo-400 are what opencode 2.2.7 printed against Kilo's gateway: a 429 it
@@ -647,6 +648,11 @@ case "${STUB_OPENCODE_MODE:-ok}" in
   quota-zero) printf 'Free usage limit reached for this model\\n'; exit 0 ;;
   quota-verdict)
     printf '**Summary:** the agent started.\\nFree usage limit reached for this model\\n'
+    exit 0
+    ;;
+  talked-on)
+    printf 'Read docs/quota.md: rate limit\\n' >&2
+    printf '**Summary:** done.\\n**Verdict: PASS**\\n\\nKey trace: no quota left out.\\n'
     exit 0
     ;;
   garbage) printf 'The agent said something unrelated.\\n'; exit 0 ;;
@@ -847,7 +853,9 @@ def test_the_mid_run_quota_skip_reports_instead_of_failing(tmp_path) -> None:
         # The cap has been seen arriving on a ZERO exit: with no report at all
         # (quota-zero), or with a report that never reaches a verdict
         # (quota-verdict), the step must still take the quota path. A zero exit
-        # with no signature (garbage) is still a failure.
+        # with no signature (garbage) is still a failure, and so is a report that
+        # has its verdict but goes on after it (talked-on): it only mentions quota
+        # words, and a re-run "after the quota resets" would not help.
         for mode in (
             "quota",
             "quota-zero",
@@ -857,6 +865,7 @@ def test_the_mid_run_quota_skip_reports_instead_of_failing(tmp_path) -> None:
             "nvidia-429",
             "nvidia-cut",
             "verdict",
+            "talked-on",
             "garbage",
             "other",
             "kilo-400",
