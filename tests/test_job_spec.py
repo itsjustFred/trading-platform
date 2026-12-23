@@ -711,6 +711,35 @@ def test_run_job_slippage_embedded_recorded_for_native(store, tmp_path):
     assert pnl_basis["net_pnl"] == "net_after_fees"
 
 
+def test_run_job_slippage_embedded_is_capability_not_application(store, tmp_path):
+    """A deliberate gross run keeps the flag; the recorded model is ``none``."""
+    data_root, sha = store
+    spec = _spec(sha, slippage="none")
+    result = run_job(spec, tmp_path / "out", data_dir=data_root)
+    data = json.loads(result.result_path.read_text(encoding="utf-8"))["meta"]["data"]
+    assert data["pnl_basis"]["slippage_embedded"] is True
+    models = data["slippage"]["models"]
+    assert models and {model["model"] for model in models.values()} == {"none"}
+
+
+def test_run_job_refuses_declared_slippage_on_a_gross_engine(
+    store, tmp_path, monkeypatch
+):
+    """An engine that does not declare the capability must not run the job
+    gross while the spec declares a slippage model."""
+    from runner.engines.native_adapter import NativeAdapter
+
+    class _GrossEngine(NativeAdapter):
+        default_signal_exit_fill = "next_open"
+
+    monkeypatch.setattr("runner.run_request.get_engine", lambda _name: _GrossEngine())
+    data_root, sha = store
+    spec = _spec(sha, slippage="bps", slippage_bps=5.0)
+    with pytest.raises(ValueError, match="does not model slippage"):
+        run_job(spec, tmp_path / "out", data_dir=data_root)
+    assert not (tmp_path / "out").exists()
+
+
 def test_run_jobs_writes_summary_and_runs_matrix(store, tmp_path):
     data_root, sha = store
     spec = _spec(

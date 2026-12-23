@@ -1446,8 +1446,9 @@ go through it: they are explicit, human-driven commands and bypass the gate.
 
 **Changes to shared code demote promotions.** Each promotion covers
 exactly the modules its own file imports, directly or through others. For a signal
-bot that is mostly `shared/` and, depending on the processor, `risk/` or the
-adapters. Strategies mostly share `shared/strategy_markers.py`,
+bot that is mostly `shared/` and `risk/`. The broker adapters and the rest of
+`live_runner/` are covered for neither: a change there needs no new promotion.
+Strategies mostly share `shared/strategy_markers.py`,
 `shared/indicators/`, `shared/bar_timing.py` and the `__init__.py` of `shared/`
 and `strategies/`; a change to one of these invalidates every strategy promotion
 that imports it. Record those promotions again before trading real money. The

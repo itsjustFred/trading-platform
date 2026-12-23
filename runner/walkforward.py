@@ -580,7 +580,7 @@ def run_walkforward(
     # #130: an engine outside the slippage scope must refuse a declared
     # model rather than run every fold gross while the user believes it
     # applied.
-    assert_slippage_supported(engine.name, parameters)
+    assert_slippage_supported(engine, parameters)
     effective_step_months = test_months if step_months is None else step_months
     windows = _build_windows(
         start=start,

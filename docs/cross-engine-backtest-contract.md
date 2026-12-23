@@ -388,6 +388,15 @@ and filled at level + spread; it is not "unchanged" behaviour.
   no slippage model — REFUSE under the default `auto` resolution
   (fail closed like fees, #84): pass `slippage="none"` for a deliberate
   gross run or an explicit cost (`"bps"`/`"spread"`/`slippage_bps`).
+- An engine claims this capability with `supports_slippage = True` in its
+  own adapter class (`runner/engines/base.py::EngineAdapter`). The
+  declaration is not inherited. Without it, a run with declared slippage is
+  refused (`runner/slippage.py::engine_supports_slippage`). Artifacts of
+  `runner.cli run` and `runner.job` record the answer in
+  `pnl_basis.slippage_embedded`. Cells that `runner.backtest_grid` runs
+  directly, without a job spec, have no `pnl_basis`; for an engine without
+  the capability they carry a "does not apply a slippage model" note in
+  `slippage`. `tests/test_slippage.py` checks every claiming engine's fills.
 - Every run records the resolved model per symbol in
   `meta.data["slippage"]["models"]` (plus the data's `price_basis`), so a
   reader never has to guess which cost model produced the numbers.
@@ -479,7 +488,9 @@ validation rejects `open` with a `ValueError` carrying that migration message
   reversal (exit + entry on one bar) closes the old position and opens the new
   one at the same open. SHORT exits buy the ask — on a two-sided frame
   that is the bar's own ask price (#472), so the quoted spread is inside
-  the fill rather than added by the slippage model.
+  the fill rather than added by the slippage model. The model gets the fill
+  bar like on every other fill, so on such data its fallback bps are not
+  charged on top either (#884).
 - **Clock exits (strategy authors).** A strategy that must be flat *at* a clock time
   T (end-of-day flatten, session close, forced exit) raises its exit signal on the
   bar BEFORE the one that opens at T - the first bar whose end reaches T - so the

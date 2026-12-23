@@ -239,6 +239,29 @@ def test_cmd_run_allows_explicit_none_slippage_on_out_of_scope_engine(
     assert payload["meta"]["data"]["pnl_basis"]["slippage_embedded"] is False
 
 
+def test_cmd_run_takes_slippage_capability_from_the_adapter_not_its_name(
+    monkeypatch, tmp_path: Path
+):
+    """#766: an adapter named ``native`` that declares no slippage support ran
+    gross while the artifact claimed ``slippage_embedded``."""
+
+    class _GrossEngine(_DummyEngine):
+        name = "native"
+        default_signal_exit_fill = "next_open"
+
+    output_path = tmp_path / "gross.trades.json"
+    monkeypatch.setattr(runner_cli, "get_engine", lambda _: _GrossEngine())
+    monkeypatch.setattr(runner_cli, "ensure_backtest_data", lambda **_kwargs: [])
+
+    runner_cli.cmd_run(_slippage_args(output=str(output_path)))
+    data = json.loads(output_path.read_text(encoding="utf-8"))["meta"]["data"]
+    assert data["pnl_basis"]["slippage_embedded"] is False
+    assert "does not apply a slippage model" in data["slippage"]["note"]
+
+    with pytest.raises(ValueError, match="does not model slippage"):
+        runner_cli.cmd_run(_slippage_args(slippage="bps", slippage_bps=5.0))
+
+
 def test_cmd_run_forwards_slippage_flags_into_params(monkeypatch, tmp_path: Path):
     """Mutant guard: the CLI slippage flags must reach engine params."""
     captured: dict[str, object] = {}
@@ -246,6 +269,7 @@ def test_cmd_run_forwards_slippage_flags_into_params(monkeypatch, tmp_path: Path
     class _CaptureEngine(_DummyEngine):
         name = "native"
         default_signal_exit_fill = "next_open"
+        supports_slippage = True
 
         def validate_config(self, config):
             captured["parameters"] = dict(config.parameters)

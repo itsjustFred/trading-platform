@@ -432,6 +432,12 @@ class EngineAdapter(ABC):
     #: ``__dict__``, so a subclass that does not re-declare is refused even
     #: when its parent declares a value.
     default_signal_exit_fill: str | None = None
+    #: Whether the adapter prices ``runner/slippage.py`` models into its fills
+    #: (#766). Read from the concrete class's own ``__dict__`` like
+    #: ``default_signal_exit_fill``: an adapter that does not declare it, or
+    #: only inherits it, refuses declared slippage, and its CLI and job
+    #: artifacts say ``slippage_embedded: false``.
+    supports_slippage: bool = False
 
     @property
     @abstractmethod

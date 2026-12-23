@@ -97,6 +97,16 @@ def test_adapter_account_type_is_none_when_the_read_raises() -> None:
     assert asyncio.run(read_account_type(_Raising())) is None
 
 
+def test_adapter_account_type_is_none_when_the_adapter_declines_to_answer() -> None:
+    """``NotImplementedError`` is no proof of a hedging account."""
+
+    class _Declines(_ProbeAdapter):
+        async def account_type(self) -> Any:
+            raise NotImplementedError
+
+    assert asyncio.run(read_account_type(_Declines())) is None
+
+
 def test_adapter_account_type_is_none_when_the_attribute_is_not_callable() -> None:
     class _NotCallable(_ProbeAdapter):
         account_type = "hedged"  # type: ignore[assignment]

@@ -57,8 +57,10 @@ GRID_IDENTITY_VERSION = 1
 #:    daily-equity paths, ratios undefined on an unreadable clock (#107/#113).
 #: 3: percent-risk sizes are floored to the declared ``lot_step`` (#746).
 #: 4: the shared-equity replay floors ``broker_volume`` sizes once (#806).
+#: 5: a next-open signal exit on bid/ask data no longer pays the fallback bps
+#:    on top of the quoted spread (#884).
 #: Unversioned (pre-#113) artifacts carry no value and therefore never match.
-ACCOUNTING_VERSION = 4
+ACCOUNTING_VERSION = 5
 
 #: Where the identity lives inside a persisted ``BacktestResult``.
 GRID_IDENTITY_KEY = "grid_identity"

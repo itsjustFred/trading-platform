@@ -433,6 +433,42 @@ def test_dead_key_refusal_still_fires_for_registry_keys(monkeypatch):
         engine.run(frame, strategy_fn)
 
 
+def test_native_adapter_refuses_a_dead_key_before_loading_the_strategy(
+    monkeypatch, tmp_path
+):
+    """#766: the adapter's static scan refuses on its own. The strategy raises
+    on import, so neither its code nor the runtime backstop above is reached."""
+    import shared.strategy_registry as registry
+    from runner.engines.native_adapter import (
+        NativeAdapter,
+        native_unsupported_signal_key_errors,
+    )
+
+    strategy = tmp_path / "dead_key.py"
+    strategy.write_text(
+        "raise RuntimeError('strategy was imported')\n"
+        "def generate_signals(df, params):\n"
+        "    return df['a'], df['b'], {'entry_stop': df['close']}, []\n"
+    )
+    assert native_unsupported_signal_key_errors(str(strategy)) == []
+
+    monkeypatch.setattr(
+        registry, "VECTORBT_ONLY_SIGNAL_KEYS", frozenset({"entry_stop"})
+    )
+    (error,) = native_unsupported_signal_key_errors(str(strategy))
+    assert "no engine executes: entry_stop" in error
+    config = make_backtest_config(
+        start_date="2024-01-02",
+        end_date="2024-01-05",
+        symbols=["EURUSD"],
+        timeframe="1h",
+        data_dir=str(tmp_path),
+        parameters={"fees": "zero", "slippage": "none"},
+    )
+    with pytest.raises(ValueError, match="no engine executes: entry_stop"):
+        NativeAdapter().run(config, str(strategy))
+
+
 def test_normalize_strategy_output_does_not_refuse_dead_signal_keys():
     """The live internal runner calls ``_normalize_strategy_output``
     directly; the dead-key refusal is a backtest gate and must not fire
