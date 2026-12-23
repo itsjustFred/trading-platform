@@ -1026,3 +1026,160 @@ class TestAssertSlippageSupported:
         assert_slippage_supported("  Native  ", {"slippage": "bps"})
         with pytest.raises(ValueError, match="does not model slippage"):
             assert_slippage_supported("LEAN", {"slippage_bps": 5.0})
+
+    def test_capability_is_declared_in_the_adapters_own_class_body(self):
+        """#766: read like ``default_signal_exit_fill``. An adapter that
+        declares nothing — even one named ``native``, or one inheriting from
+        ``NativeAdapter`` — does not count as pricing slippage."""
+        from runner.engines.native_adapter import NativeAdapter
+        from runner.slippage import assert_slippage_supported, engine_supports_slippage
+
+        class _Undeclared:
+            name = "native"
+
+        class _SilentSubclass(NativeAdapter):
+            pass
+
+        class _TruthyButNotTrue(NativeAdapter):
+            supports_slippage = "no"  # type: ignore[assignment]
+
+        class _Declared(NativeAdapter):
+            supports_slippage = True
+
+        assert engine_supports_slippage(NativeAdapter())
+        assert engine_supports_slippage(_Declared())
+        for engine in (_Undeclared(), _SilentSubclass(), _TruthyButNotTrue(), None):
+            assert not engine_supports_slippage(engine)  # type: ignore[arg-type]
+            with pytest.raises(ValueError, match="does not model slippage"):
+                assert_slippage_supported(engine, {"slippage_bps": 5.0})  # type: ignore[arg-type]
+            assert_slippage_supported(engine, {"slippage": "none"})  # type: ignore[arg-type]
+
+    def test_a_name_resolves_to_the_registered_adapters_declaration(self, monkeypatch):
+        """#766: grid and matrix gate on a name; being registered under it is
+        not enough, the adapter behind it must declare the capability."""
+        import runner.engines.registry as registry
+        from runner.slippage import engine_supports_slippage
+
+        class _GrossEngine:
+            name = "native"
+
+        monkeypatch.setattr(registry, "get_engine", lambda _name: _GrossEngine())
+        assert not engine_supports_slippage("native")
+
+
+def _shipped_adapter_classes() -> list[type]:
+    """Every concrete adapter class defined under ``runner.engines``."""
+    import importlib
+    import inspect
+    import pkgutil
+
+    import runner.engines
+    from runner.engines.base import EngineAdapter
+
+    found = []
+    for info in pkgutil.walk_packages(runner.engines.__path__, "runner.engines."):
+        module = importlib.import_module(info.name)
+        found += [
+            cls
+            for cls in vars(module).values()
+            if inspect.isclass(cls)
+            and issubclass(cls, EngineAdapter)
+            and not inspect.isabstract(cls)
+            and cls.__module__ == module.__name__
+        ]
+    return found
+
+
+def _fills(
+    engine: Any, tmp_path: Path, direction: str, parameters: dict
+) -> tuple[float, float]:
+    """Entry and exit price of one signal-to-signal trade through ``run``."""
+    from runner.engines.base import BacktestConfig
+    from tests.helpers import write_ohlcv
+
+    write_ohlcv(tmp_path, "SLIP", _engine_frame(), asset_class="equities")
+    strategy_path = tmp_path / "strat.py"
+    strategy_path.write_text(
+        "import pandas as pd\n"
+        "def generate_signals(df, params):\n"
+        "    n = len(df)\n"
+        "    entries = pd.Series([i == 10 for i in range(n)], index=df.index)\n"
+        "    exits = pd.Series([i == 20 for i in range(n)], index=df.index)\n"
+        f"    direction = pd.Series({direction!r}, index=df.index)\n"
+        "    return entries, exits, {'direction': direction}, []\n"
+    )
+    config = BacktestConfig(
+        strategy_name="slip",
+        symbols=["SLIP"],
+        timeframe="1h",
+        start_date="2024-01-01",
+        end_date="2024-01-31",
+        initial_capital=100_000,
+        risk_per_trade_pct=0.01,
+        modeling_resolution="main_timeframe",
+        data_dir=str(tmp_path),
+        parameters={"fees": "zero", **parameters},
+    )
+    (trade,) = engine.run(config, str(strategy_path)).trades
+    assert trade.direction == direction
+    return trade.entry_price, trade.exits[-1].price
+
+
+def _assert_prices_slippage(engine: Any, tmp_path: Path) -> None:
+    """Both fills of a trade move adversely by exactly the modelled bps.
+
+    ``{}`` is the auto model (5 bps on equities): the case in which no
+    slippage is declared, so no gate would catch an engine that ignores it.
+    """
+    for direction, entry_side in (("LONG", 1), ("SHORT", -1)):
+        entry, exit_ = _fills(engine, tmp_path, direction, {"slippage": "none"})
+        for parameters, bps in (({}, 5.0), ({"slippage_bps": 50.0}, 50.0)):
+            shift = entry_side * bps / 10_000
+            assert _fills(engine, tmp_path, direction, parameters) == pytest.approx(
+                (entry * (1 + shift), exit_ * (1 - shift)), rel=1e-12
+            ), (direction, parameters)
+
+
+class TestSlippageCapabilityIsReal:
+    """#766: the declaration must be backed by the engine's own fills."""
+
+    def test_every_shipped_adapter_is_registered_under_its_name(self) -> None:
+        """Closes the loop for the proof below: no adapter escapes it."""
+        from runner.engines.registry import get_engine
+        from shared.constants import VALID_ENGINES
+
+        classes = _shipped_adapter_classes()
+        assert {type(get_engine(name)) for name in VALID_ENGINES} == set(classes)
+        assert {cls().name for cls in classes} == set(VALID_ENGINES)
+
+    @pytest.mark.parametrize(
+        "adapter", _shipped_adapter_classes(), ids=lambda cls: cls.__name__
+    )
+    def test_every_engine_claiming_slippage_prices_it_into_fills(
+        self, adapter: type, tmp_path: Path
+    ) -> None:
+        from runner.slippage import engine_supports_slippage
+
+        engine = adapter()
+        if engine_supports_slippage(engine):
+            _assert_prices_slippage(engine, tmp_path)
+        else:
+            assert adapter.__name__ != "NativeAdapter"
+
+    def test_the_proof_rejects_an_engine_that_only_claims_slippage(
+        self, tmp_path: Path
+    ) -> None:
+        from runner.engines.native_adapter import NativeAdapter
+
+        class _ClaimsButFillsGross(NativeAdapter):
+            supports_slippage = True
+
+            def run(self, config, strategy_path, progress_callback=None):
+                gross = {
+                    k: v for k, v in config.parameters.items() if k != "slippage_bps"
+                }
+                config.parameters = {**gross, "slippage": "none"}
+                return super().run(config, strategy_path, progress_callback)
+
+        with pytest.raises(AssertionError, match="LONG"):
+            _assert_prices_slippage(_ClaimsButFillsGross(), tmp_path)

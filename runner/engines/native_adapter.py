@@ -217,6 +217,8 @@ class NativeAdapter(EngineAdapter):
     #: runs — the only default ``build_backtest_config`` resolves on its
     #: own (#318 pre-mortem).
     default_signal_exit_fill: str = contract.SIGNAL_EXIT_FILL_NEXT_OPEN
+    #: ``TradeEngine`` slips every fill price (#130).
+    supports_slippage: bool = True
 
     @property
     def name(self) -> str:

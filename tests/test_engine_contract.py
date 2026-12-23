@@ -40,6 +40,7 @@ from runner.engines.contract import (
     level_fill_price,
     level_gapped_at_open,
     normalize_ohlcv_frame,
+    normalize_signal_exit_fill,
     parse_date_bound,
     resolve_intrabar_timeframe,
     resolve_protective_exit,
@@ -1072,3 +1073,25 @@ def test_intrabar_load_end_date_bound_needs_no_bar_length() -> None:
         {"timestamp": pd.to_datetime(["2024-01-01T10:00:00Z"], utc=True)}
     )
     assert native_adapter._intrabar_load_end("2024-01-01", base_frame, "7m") == "2024-01-01"
+
+
+@pytest.mark.parametrize("value", ["open", " OPEN "])
+def test_signal_exit_fill_refuses_the_removed_open_mode_by_name(value: str) -> None:
+    """#766: the lookahead mode gets its migration message, not the generic
+    typo error, whatever its spelling."""
+    with pytest.raises(ValueError, match=r"'open' was removed \(issue #153\)"):
+        normalize_signal_exit_fill(value)
+
+
+@pytest.mark.parametrize("value", ["clos", "next-open", "closed", "", None, 0, True])
+def test_signal_exit_fill_refuses_invalid_values(value: object) -> None:
+    """#766: nothing falls through to another fill convention."""
+    with pytest.raises(ValueError, match="Invalid signal_exit_fill"):
+        normalize_signal_exit_fill(value)
+
+
+@pytest.mark.parametrize(
+    ("value", "expected"), [(" Close ", "close"), ("NEXT_OPEN", "next_open")]
+)
+def test_signal_exit_fill_normalizes_the_valid_modes(value: str, expected: str) -> None:
+    assert normalize_signal_exit_fill(value) == expected

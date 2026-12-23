@@ -36,15 +36,17 @@ from __future__ import annotations
 
 import math
 from dataclasses import dataclass
-from typing import Any, Protocol
+from typing import TYPE_CHECKING, Any, Protocol
 
 from runner.engines._shared import bar_spread_units
 from shared import venue_calendar
 
+if TYPE_CHECKING:
+    from runner.engines.base import EngineAdapter
+
 __all__ = [
     "BarSpreadSlippage",
     "FixedBpsSlippage",
-    "SLIPPAGE_CAPABLE_ENGINES",
     "SLIPPAGE_COST_PARAM_KEYS",
     "SLIPPAGE_TUNING_PARAM_KEYS",
     "SlippageModel",
@@ -181,19 +183,25 @@ SLIPPAGE_COST_PARAM_KEYS = (
     *SLIPPAGE_TUNING_PARAM_KEYS,
 )
 
-#: Engines that apply a fill-price slippage model (#130 scope: the native
-#: engine). Every other engine must reject an explicit slippage declaration
-#: instead of running gross while the user believes slippage was applied.
-SLIPPAGE_CAPABLE_ENGINES = frozenset({"native"})
 
+def engine_supports_slippage(engine: EngineAdapter | str) -> bool:
+    """Whether the engine declares that it prices slippage into its fills.
 
-def engine_supports_slippage(engine_name: Any) -> bool:
-    """Whether ``engine_name`` resolves to a slippage-capable engine.
-
-    Normalizes case/whitespace the same way ``get_engine`` does, so a
-    mixed-case ``--engine NATIVE`` is the native engine here too (#318).
+    Reads ``EngineAdapter.supports_slippage`` from the concrete class's own
+    body, the way ``build_backtest_config`` resolves
+    ``default_signal_exit_fill``: an adapter that declares nothing, or only
+    inherits the declaration, counts as not supporting slippage (#766). A
+    name is resolved through ``get_engine``; an unknown one supports nothing.
     """
-    return str(engine_name or "").strip().lower() in SLIPPAGE_CAPABLE_ENGINES
+    if isinstance(engine, str):
+        # Deferred: the native adapter's engine imports this module.
+        from runner.engines.registry import get_engine
+
+        try:
+            engine = get_engine(engine)
+        except ValueError:
+            return False
+    return type(engine).__dict__.get("supports_slippage") is True
 
 
 def _normalize_asset_class(asset_class: Any) -> str:
@@ -674,7 +682,9 @@ def slippage_declared(params: dict[str, Any] | None) -> bool:
     return _slippage_params_declare_cost(dict(params or {}))
 
 
-def assert_slippage_supported(engine_name: str, params: dict[str, Any] | None) -> None:
+def assert_slippage_supported(
+    engine: EngineAdapter | str, params: dict[str, Any] | None
+) -> None:
     """Fail closed when an engine cannot honour a declared slippage model.
 
     #130 scopes fill-price slippage to the native engine — the only engine
@@ -683,9 +693,10 @@ def assert_slippage_supported(engine_name: str, params: dict[str, Any] | None) -
     declarations are allowed everywhere: they assert the gross behaviour
     the engine already has.
     """
-    if engine_supports_slippage(engine_name):
+    if engine_supports_slippage(engine):
         return
     if slippage_declared(params):
+        engine_name = engine if isinstance(engine, str) else getattr(engine, "name", engine)
         raise ValueError(
             f"engine '{engine_name}' does not model slippage (#130 scope: "
             "native); the declared slippage params would be "

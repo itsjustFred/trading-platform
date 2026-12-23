@@ -1205,3 +1205,50 @@ class TestIssueC1FallbackGuards:
         signal.stop_loss = 98.0
         result = self._engine().apply_trailing_stop(signal, market_price=101.0)
         assert result == pytest.approx(101.0 * 0.98)
+
+    def test_trailing_mode_outside_the_engines_own_set_is_refused(
+        self, monkeypatch
+    ) -> None:
+        """#766: the engine gates on its OWN executable set, not on every
+        known mode. Both sets are equal today, so the test narrows this one."""
+        monkeypatch.setattr(
+            "risk.engine.RISK_ENGINE_SUPPORTED_TRAILING_MODES", frozenset({"none"})
+        )
+        signal = self._signal(trailing_sl_config={"mode": "percent", "percent": 0.02})
+        signal.stop_loss = 90.0
+        with pytest.raises(ValueError, match="not supported by risk engine trailing"):
+            self._engine().apply_trailing_stop(signal, market_price=101.0)
+        assert signal.stop_loss == pytest.approx(90.0)
+
+    @pytest.mark.parametrize(
+        ("action", "market_price", "stop", "expected"),
+        [
+            ("buy", 100.0, 97.0, 98.0),  # tightens
+            ("buy", 100.0, 99.0, 99.0),  # never loosens
+            ("sell", 100.0, 103.0, 102.0),
+            ("sell", 100.0, 101.0, 101.0),
+        ],
+    )
+    def test_percent_trailing_only_ever_tightens(
+        self, action: str, market_price: float, stop: float, expected: float
+    ) -> None:
+        signal = self._signal(trailing_sl_config={"mode": "percent", "percent": 0.02})
+        signal.action = action
+        signal.stop_loss = stop
+        result = self._engine().apply_trailing_stop(signal, market_price=market_price)
+        assert result == pytest.approx(expected)
+        assert signal.stop_loss == pytest.approx(expected)
+
+    @pytest.mark.parametrize(("action", "level"), [("buy", "98.0"), ("sell", "102.0")])
+    def test_percent_trailing_leaves_an_equal_stop_alone(
+        self, action: str, level: str
+    ) -> None:
+        """#766: the ratchet is strict. The value cannot show that, so the
+        test checks that the original stop object is still in place."""
+        stop = float(level)
+        signal = self._signal(trailing_sl_config={"mode": "percent", "percent": 0.02})
+        signal.action = action
+        signal.stop_loss = stop
+        result = self._engine().apply_trailing_stop(signal, market_price=100.0)
+        assert result == stop
+        assert signal.stop_loss is stop
