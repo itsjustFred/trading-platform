@@ -2,7 +2,7 @@
 
 ## Quelle
 - Original: `desenyon/quantconnect-strategies` — `short_term_reversal_strategy.py` (cross-sectional long/short-Universum, 20/20)
-- Version: 1.2.0 (Market-Exits ohne exit_price=close; 5-Bar-Hold dokumentiert)
+- Version: 1.2.1 (1.2.1: ein Entry aus dem Warm-up vor dem Trading-Start oeffnet keine simulierte Position mehr, #849; 1.2.0: Market-Exits ohne exit_price=close; 5-Bar-Hold dokumentiert)
 - Konvertiert: 2026-03-08, korrigiert: 2026-09-09 (Hold 10→5 Bars, Target +3 %→+5 % PnL, fixer 8-%-Stop statt ATR, RSI-Filter ersatzlos entfernt)
 
 ## Kernlogik

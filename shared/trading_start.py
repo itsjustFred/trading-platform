@@ -7,8 +7,10 @@ state must not open a simulated position on those bars: it would still be
 
 Usage inside a strategy::
 
-    start = trading_start(df)
-    may_enter = start is None or bar_time >= start
+    first_entry = first_entry_bar(df)
+    for i in range(len(df)):
+        if not in_trade and i >= first_entry and signal[i]:
+            ...
 
 See ``docs/cross-engine-backtest-contract.md`` for the full contract.
 """
@@ -37,3 +39,17 @@ def trading_start(df: pd.DataFrame) -> pd.Timestamp | None:
     """
     value = df.attrs.get(TRADING_START_ATTR)
     return None if value is None else pd.Timestamp(value).tz_convert("UTC")
+
+
+def first_entry_bar(df: pd.DataFrame) -> int:
+    """Position of the first bar on which ``df``'s strategy may signal an entry.
+
+    0 without a restriction, ``len(df)`` when every bar is a warm-up bar. For
+    bar loops: ``if not in_trade and i >= first_entry and signal``. Like
+    :func:`trading_start`, call it on the frame ``generate_signals`` received.
+    """
+    start = trading_start(df)
+    if start is None:
+        return 0
+    times = df["timestamp"] if "timestamp" in df.columns else df.index
+    return int((pd.to_datetime(times, utc=True) < start).sum())
