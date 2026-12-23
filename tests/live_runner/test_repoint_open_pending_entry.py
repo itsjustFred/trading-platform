@@ -26,8 +26,11 @@ from live_runner.pending_entries import (
     PENDING_ENTRY_LEVEL_KEY,
     PENDING_ENTRY_ORDER_TYPE_KEY,
 )
-from shared.db.core import get_session
-from shared.db.live_models import LiveDeploymentModel
+from shared.db.core import _utcnow_naive, get_session
+from shared.db.live_models import (
+    LiveDeploymentModel,
+    LiveDeploymentSubmissionClaimModel,
+)
 from tests.builders import make_live_signal
 from tests.test_broker_reconciliation import (
     ACCOUNT_ID,
@@ -85,11 +88,14 @@ def _account() -> str:
     return str(deployment.account_id)
 
 
-@pytest.mark.parametrize("age_days", [1, 30])
+@pytest.mark.parametrize(
+    ("age_days", "status"), [(1, "PAUSED"), (30, "PAUSED"), (1, "STOPPED")]
+)
 def test_a_move_is_refused_while_a_pending_entry_may_rest(
-    ledger: None, age_days: float
+    ledger: None, age_days: float, status: str
 ) -> None:
     signal_id = _entry(age_days=age_days)
+    update_live_deployment_status(DEPLOYMENT_ID, status)
 
     with pytest.raises(ValueError, match=r"pending entry.*ord-pending"):
         update_live_deployment_account(DEPLOYMENT_ID, NEW_ACCOUNT_ID)
@@ -134,9 +140,33 @@ def test_a_move_without_an_open_pending_entry_is_allowed(
 
 def test_moving_to_the_same_account_does_not_end_the_entry(ledger: None) -> None:
     signal_id = _entry()
+    ended: list[str] = []
 
     update_live_deployment_account(
-        DEPLOYMENT_ID, ACCOUNT_ID, acknowledge_unreconciled=True
+        DEPLOYMENT_ID,
+        ACCOUNT_ID,
+        acknowledge_unreconciled=True,
+        ended_pending_orders=ended,
     )
 
+    assert ended == []
     assert PENDING_ENTRY_ENDED_AT_KEY not in get_live_signal_metadata(signal_id)
+
+
+def test_one_refusal_names_the_expired_lease_and_the_open_order(ledger: None) -> None:
+    """One acknowledgement covers both, so the operator must see both first."""
+    _entry()
+    with get_session() as session:
+        session.add(
+            LiveDeploymentSubmissionClaimModel(
+                deployment_id=DEPLOYMENT_ID,
+                token="stale",
+                expires_at=_utcnow_naive() - timedelta(minutes=1),
+            )
+        )
+        session.commit()
+
+    with pytest.raises(ValueError, match=r"lease.*ord-pending"):
+        update_live_deployment_account(DEPLOYMENT_ID, NEW_ACCOUNT_ID)
+
+    assert _account() == ACCOUNT_ID

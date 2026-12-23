@@ -3528,7 +3528,7 @@ def test_an_acknowledged_expired_lease_allows_the_repoint_and_is_audited(
     ]
     assert entries, "the accepted risk must be audited"
     assert entries[0]["detail"].get("unreconciled_submissions_acknowledged") == 1
-    assert entries[0]["detail"].get("open_pending_entries_acknowledged") == 0
+    assert entries[0]["detail"]["pending_orders_recorded_as_ended"] == []
 
 
 def test_an_open_pending_entry_blocks_the_repoint_until_acknowledged(
@@ -3585,7 +3585,7 @@ def test_an_open_pending_entry_blocks_the_repoint_until_acknowledged(
         for entry in list_live_control_audit()
         if entry.get("target_id") == did and entry.get("succeeded")
     ]
-    assert audited["detail"]["open_pending_entries_acknowledged"] == 1
+    assert audited["detail"]["pending_orders_recorded_as_ended"] == ["ord-pending"]
 
 
 

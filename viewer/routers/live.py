@@ -38,7 +38,6 @@ from live_runner.deployment_validation import validate_deployment
 from live_runner.deployments_store import (
     LiveDeploymentInUseError,
     LiveDeploymentSubmissionClaim,
-    count_live_deployment_open_pending_entries,
     create_live_deployment,
     delete_live_deployment,
     get_live_deployment,
@@ -1318,10 +1317,7 @@ async def update_live_deployment_account_endpoint(
     # a live lease would have refused the re-point, so counting every claim
     # overstates the accepted risk in the audit.
     acknowledged_leases = sum(1 for lease in pending_leases if lease.expired)
-    # Same for a pending entry that may still rest at the old broker (#835).
-    acknowledged_entries = await asyncio.to_thread(
-        count_live_deployment_open_pending_entries, deployment_id
-    )
+    ended_pending_orders: list[str] = []
 
     try:
         updated = await asyncio.to_thread(
@@ -1331,6 +1327,7 @@ async def update_live_deployment_account_endpoint(
             acknowledge_unreconciled=bool(
                 payload.acknowledge_unreconciled_submissions
             ),
+            ended_pending_orders=ended_pending_orders,
         )
     except ValueError as exc:
         # A refused re-point is a live control that did not happen, and the audit
@@ -1356,7 +1353,7 @@ async def update_live_deployment_account_endpoint(
         detail={
             "account_id": str(updated.account_id or ""),
             "unreconciled_submissions_acknowledged": acknowledged_leases,
-            "open_pending_entries_acknowledged": acknowledged_entries,
+            "pending_orders_recorded_as_ended": ended_pending_orders,
         },
     )
     return _serialize_live_deployment_payload(updated)
