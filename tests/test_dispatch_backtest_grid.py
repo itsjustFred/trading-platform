@@ -26,6 +26,7 @@ from scripts import dispatch_backtest_job as dj
 from scripts.ci.sanitize_backtest_results import sanitize_tree
 from shared import ohlcv_store
 from shared.models import BacktestResult
+from tests.conftest import sandboxed_env
 from tests.helpers import deterministic_ohlcv_frame, two_sided_ohlcv_frame
 
 _STRATEGY = str(resolve_strategy_path("example_sma"))
@@ -475,7 +476,7 @@ def test_code_diff_status_sees_a_changed_tracked_file(tmp_path, monkeypatch) -> 
     def git(*args: str) -> str:
         return subprocess.run(
             ["git", "-c", "user.name=t", "-c", "user.email=t@t", *args],
-            cwd=tmp_path, check=True, capture_output=True, text=True,
+            cwd=tmp_path, check=True, capture_output=True, text=True, env=sandboxed_env(),
         ).stdout.strip()
 
     (tmp_path / "runner").mkdir()

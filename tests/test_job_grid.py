@@ -397,6 +397,8 @@ def test_cell_request_fields_are_all_accounted_for_in_cell_job_spec():
         "save_sqlite",
         "keep_indicators",
         "max_position_pct",
+        # Where a finished result is read from; the spec is built first (#651).
+        "load_result",
     }
     fields = {f.name for f in dataclasses.fields(grid_module.CellRequest)}
     assert fields == set(forwarded) | excluded

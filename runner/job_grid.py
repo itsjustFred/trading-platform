@@ -626,7 +626,6 @@ def load_collected_result(job_dir: Path, *, data_root: str | Path) -> BacktestRe
                 "universe": "",
                 "source": "ohlcv",
                 "slippage": {"models": {}, "note": "not part of the Actions artifact"},
-                "equity_frequency": "daily" if daily_curve else "unknown",
                 COLLECTED_KEY: True,
                 **({"daily_equity_curve": daily_curve} if daily_curve else {}),
             },
