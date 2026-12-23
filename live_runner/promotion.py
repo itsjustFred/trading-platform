@@ -158,7 +158,24 @@ def _import_statements(source: bytes, digest: str, filename: str) -> tuple[_Impo
     return result
 
 
-def _imported_names(statement: _ImportStatement, *, package: str | None) -> set[str]:
+def _star_import_submodules(package: str, repo_root: Path) -> set[str]:
+    """Submodules ``from package import *`` may load.
+
+    Python imports every submodule that the package's ``__all__`` names. The list
+    can be built at run time, so a package that mentions ``__all__`` binds all its
+    direct submodules rather than only those that can be read from the source.
+    """
+    init = repo_root.joinpath(*package.split("."), "__init__.py")
+    if not init.is_file() or b"__all__" not in init.read_bytes():
+        return set()
+    names = {path.stem for path in init.parent.glob("*.py") if path != init}
+    names |= {path.parent.name for path in init.parent.glob("*/__init__.py")}
+    return {f"{package}.{name}" for name in names}
+
+
+def _imported_names(
+    statement: _ImportStatement, *, package: str | None, repo_root: Path
+) -> set[str]:
     """Dotted names one import statement may load. ``package`` is None outside the repo."""
     level, module, names, is_from = statement
     if not is_from:
@@ -175,7 +192,10 @@ def _imported_names(statement: _ImportStatement, *, package: str | None) -> set[
     base = ".".join([*base_parts, *([module] if module else [])])
     result = {base} if base else set()
     for name in names:
-        if name != "*":
+        if name == "*":
+            if base:
+                result |= _star_import_submodules(base, repo_root)
+        else:
             result.add(".".join(part for part in (base, name) if part))
     return result
 
@@ -187,7 +207,8 @@ def repository_import_closure(start: Path, *, repo_root: Path | None = None) -> 
     and of each repository module it reaches. A dotted name binds every file
     Python would execute to load it: the module itself and each parent package
     ``__init__.py``; the parent packages of ``start`` itself are seeded the
-    same way. Only files under ``repo_root`` are returned, keyed by their
+    same way. ``from package import *`` also binds the submodules that
+    ``__all__`` may name. Only files under ``repo_root`` are returned, keyed by their
     POSIX path relative to it. ``start`` itself is not included: the promoted
     file is bound by its own SHA256. Standard-library and third-party names
     resolve to nothing under the repository and are skipped.
@@ -226,7 +247,7 @@ def repository_import_closure(start: Path, *, repo_root: Path | None = None) -> 
             # The package a module's relative imports resolve against.
             package = ".".join(current.relative_to(root).parent.parts)
         for statement in statements:
-            for name in _imported_names(statement, package=package):
+            for name in _imported_names(statement, package=package, repo_root=root):
                 for dotted in _parent_names(name):
                     if dotted not in resolved_names:
                         module = _module_file(dotted, root)

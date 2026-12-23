@@ -228,3 +228,64 @@ def test_signal_bot_records_keep_their_format() -> None:
     record = json.loads(ledger_path_for(target.path).read_text(encoding="utf-8"))
     assert "imported_modules_sha256" not in record["promotions"][0]
     enforce_promotion_gate(ramjet_deployment(), real_money=True)
+
+
+@pytest.mark.parametrize("importer", ["strategy", "helper"])
+def test_a_reloaded_strategy_file_does_not_hide_its_old_import(
+    repo: Path, importer: str
+) -> None:
+    """Loading a strategy by path does not replace the module others imported (#836)."""
+    strategies = repo / "strategies"
+    other = strategies / "other836" / "other836.py"
+    other.parent.mkdir()
+    other.write_text("LIMIT = 1\n", encoding="utf-8")
+    target = _strategy_path(repo) if importer == "strategy" else repo / PACKAGE / "deep.py"
+    source = target.read_text(encoding="utf-8")
+    # The real ``strategies`` package is already imported by the test process.
+    link = repo / PACKAGE / "strategies836"
+    link.symlink_to(strategies, target_is_directory=True)
+    target.write_text(
+        f"from {PACKAGE}.strategies836.other836.other836 import LIMIT\n" + source,
+        encoding="utf-8",
+    )
+    _promote(repo)
+    load_strategy_module(_strategy_path(repo), strategies)
+    load_strategy_module(other, strategies)
+    _gate()
+    other.write_text("LIMIT = 2\n", encoding="utf-8")
+    _promote(repo)
+    load_strategy_module(other, strategies)
+
+    with pytest.raises(StrategyNotPromotedError, match=r"other836\.py.*restart the daemon"):
+        _gate()
+
+
+@pytest.mark.parametrize(
+    "exported", ['__all__ = ["listed"]', '__all__ = ["list" + "ed"]'], ids=["literal", "built"]
+)
+@pytest.mark.parametrize("submodule", ["listed.py", "listed/__init__.py"])
+def test_a_submodule_loaded_only_through_a_star_import_is_bound(
+    repo: Path, exported: str, submodule: str
+) -> None:
+    """``import *`` loads the submodules that ``__all__`` names (#836)."""
+    (repo / PACKAGE / "__init__.py").write_text(exported + "\n", encoding="utf-8")
+    listed = repo / PACKAGE / submodule
+    listed.parent.mkdir(exist_ok=True)
+    listed.write_text("LIMIT = 1\n", encoding="utf-8")
+    _strategy_path(repo).write_text(
+        f"from {PACKAGE} import *\n" + STRATEGY_SOURCE, encoding="utf-8"
+    )
+    _promote(repo)
+    _gate()
+    listed.write_text("LIMIT = 2\n", encoding="utf-8")
+
+    with pytest.raises(StrategyNotPromotedError, match=rf"{PACKAGE}/{submodule} \(changed\)"):
+        _gate()
+
+
+def test_a_star_import_without_all_binds_only_the_package(repo: Path) -> None:
+    _strategy_path(repo).write_text(
+        f"from {PACKAGE} import *\n" + STRATEGY_SOURCE, encoding="utf-8"
+    )
+
+    assert set(_promote(repo)["imported_modules_sha256"]) == {f"{PACKAGE}/__init__.py"}
