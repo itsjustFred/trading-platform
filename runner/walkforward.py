@@ -278,6 +278,7 @@ def _gap_contains_only_weekend(start: pd.Timestamp, end: pd.Timestamp) -> bool:
 
 def _aggregate_oos_metrics(folds: list[dict[str, Any]]) -> tuple[float | None, float | None]:
     return_values: list[float] = []
+    fold_periods: set[float | None] = set()
     max_drawdown = 0.0
     for fold in folds:
         if fold.get("oos_status") == "insufficient_oos_bars":
@@ -288,6 +289,12 @@ def _aggregate_oos_metrics(folds: list[dict[str, Any]]) -> tuple[float | None, f
         if not curve:
             continue
         daily_equity = _daily_close_series(curve)
+        fold_stats = fold.get("oos_stats") or {}
+        periods = _float_or_none(fold_stats.get("equity_return_periods_per_year"))
+        if periods is not None and periods >= 365.0 and not daily_equity.empty:
+            # A book that counts every calendar day: a day without a bar is a
+            # flat day, as in the fold's own stats, not a day to leave out.
+            daily_equity = daily_equity.asfreq("D").ffill()
         fold_returns: list[float] = []
         for previous_timestamp, timestamp in zip(
             daily_equity.index[:-1], daily_equity.index[1:], strict=False
@@ -302,6 +309,8 @@ def _aggregate_oos_metrics(folds: list[dict[str, Any]]) -> tuple[float | None, f
             if start > 0 and math.isfinite(start) and math.isfinite(end):
                 fold_returns.append(float(end / start - 1.0))
         return_values.extend(fold_returns)
+        if fold_returns:
+            fold_periods.add(periods)
         running = 1.0
         peak = 1.0
         for value in fold_returns:
@@ -313,7 +322,11 @@ def _aggregate_oos_metrics(folds: list[dict[str, Any]]) -> tuple[float | None, f
     mean = sum(return_values) / len(return_values)
     variance = sum((value - mean) ** 2 for value in return_values) / len(return_values)
     std = math.sqrt(variance)
-    sharpe = mean / std * math.sqrt(252.0) if std > 0 else 0.0
+    # The factor the folds' own Sharpe used: 365 for a 24/7 book, otherwise 252.
+    # Folds that disagree or carry no usable value get 252, the smaller of the two.
+    shared_periods = fold_periods.pop() if len(fold_periods) == 1 else None
+    periods_per_year = shared_periods if shared_periods and shared_periods > 0 else 252.0
+    sharpe = mean / std * math.sqrt(periods_per_year) if std > 0 else 0.0
     return sharpe, max_drawdown
 
 

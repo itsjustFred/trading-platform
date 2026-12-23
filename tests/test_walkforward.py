@@ -576,6 +576,153 @@ def test_aggregate_oos_metrics_uses_daily_closes_and_epoch_seconds() -> None:
     assert drawdown == pytest.approx(0.0)
 
 
+_AGGREGATE_CURVE = [
+    {"time": f"2024-01-{day:02d}T23:00:00+00:00", "equity": equity}
+    for day, equity in ((1, 100.0), (2, 102.0), (3, 101.0), (4, 104.0), (5, 103.0))
+]
+
+
+@pytest.mark.parametrize(
+    ("fold_periods", "expected_periods"),
+    [
+        ([365.0, 365.0], 365.0),
+        ([252.0, 252.0], 252.0),
+        # Folds that disagree or do not say: the conservative factor.
+        ([365.0, 252.0], 252.0),
+        ([365.0, None], 252.0),
+        # Not a usable factor: a finished run must not be lost over it.
+        ([-365.0, -365.0], 252.0),
+        ([0.0, 0.0], 252.0),
+    ],
+)
+def test_aggregate_oos_sharpe_is_annualised_like_its_folds(fold_periods, expected_periods) -> None:
+    """A 24/7 book annualises at 365 days in every fold, so in the aggregate too (#282)."""
+    folds = [
+        {
+            "oos_equity_curve": _AGGREGATE_CURVE,
+            "oos_stats": {"equity_return_periods_per_year": periods},
+        }
+        for periods in fold_periods
+    ]
+    without_stats, _ = wf_module._aggregate_oos_metrics([{"oos_equity_curve": _AGGREGATE_CURVE}])
+
+    sharpe, _ = wf_module._aggregate_oos_metrics(folds)
+
+    assert sharpe == pytest.approx(without_stats * math.sqrt(expected_periods / 252.0))
+
+
+def _fold_without_some_days(periods: float, *, filled: bool) -> dict[str, Any]:
+    """Two weeks from Monday 2024-01-08; no bars on the weekend and on Wednesday the 17th."""
+    equities = [100.0, 102.0, 101.0, 104.0, 103.0, None, None, 90.0, 95.0, None, 97.0, 96.0]
+    curve = []
+    last = equities[0]
+    for offset, equity in enumerate(equities):
+        if equity is None and not filled:
+            continue
+        last = last if equity is None else equity
+        curve.append({"time": f"2024-01-{8 + offset:02d}T23:00:00+00:00", "equity": last})
+    return {
+        "oos_equity_curve": curve,
+        "oos_stats": {"equity_return_periods_per_year": periods},
+    }
+
+
+def test_missing_days_of_a_365_day_book_count_as_flat_days() -> None:
+    """Its folds fill them before they annualise at 365, so the aggregate must too (#282).
+
+    Skipping them keeps the variance of the traded days and still scales it by
+    365 days: the Sharpe comes out too high, and the move across the gap is lost.
+    """
+    gaps = wf_module._aggregate_oos_metrics([_fold_without_some_days(365.0, filled=False)])
+    filled = wf_module._aggregate_oos_metrics([_fold_without_some_days(365.0, filled=True)])
+
+    assert gaps == pytest.approx(filled)
+    # 104 -> 90, the fall over the missing weekend included.
+    assert gaps[1] == pytest.approx(14.0 / 104.0)
+
+
+def test_missing_days_of_a_252_day_book_are_still_skipped() -> None:
+    fold = _fold_without_some_days(252.0, filled=False)
+    without_stats = {"oos_equity_curve": fold["oos_equity_curve"]}
+
+    assert wf_module._aggregate_oos_metrics([fold]) == wf_module._aggregate_oos_metrics(
+        [without_stats]
+    )
+
+
+def test_a_skipped_fold_does_not_decide_the_annualisation() -> None:
+    crypto = {
+        "oos_equity_curve": _AGGREGATE_CURVE,
+        "oos_stats": {"equity_return_periods_per_year": 365.0},
+    }
+    alone, _ = wf_module._aggregate_oos_metrics([crypto])
+
+    for skipped in (
+        {"oos_status": "insufficient_oos_bars", "oos_equity_curve": _AGGREGATE_CURVE},
+        {"oos_equity_curve": []},
+        # One point gives no return, so its factor has no say either.
+        {
+            "oos_equity_curve": _AGGREGATE_CURVE[:1],
+            "oos_stats": {"equity_return_periods_per_year": 252.0},
+        },
+    ):
+        assert wf_module._aggregate_oos_metrics([crypto, skipped])[0] == pytest.approx(alone)
+
+
+@pytest.mark.parametrize("periods", [252.0, 365.0])
+def test_a_flat_aggregate_curve_has_a_zero_sharpe(periods: float) -> None:
+    """No variance means no Sharpe to divide by, not a crash."""
+    fold = {
+        "oos_equity_curve": [
+            {"time": day, "equity": 100.0} for day in ("2020-01-06", "2020-01-07", "2020-01-08")
+        ],
+        "oos_stats": {"equity_return_periods_per_year": periods},
+    }
+    assert wf_module._aggregate_oos_metrics([fold, fold]) == (0.0, 0.0)
+
+
+@pytest.mark.parametrize(("symbol", "periods"), [("BTCUSD", 365.0), ("SPY", 252.0)])
+def test_strategy_walkforward_annualises_the_aggregate_by_asset_class(
+    tmp_path: Path, symbol: str, periods: float
+) -> None:
+    """The value a real run stores on its folds is the one the aggregate reads."""
+    result = wf_module.run_walkforward(
+        strategy="strategies/example.py",
+        engine=_FakeEngine(),
+        symbols=[symbol],
+        timeframe="1d",
+        start="2020-01-01",
+        end="2021-10-01",
+        train_months=12,
+        test_months=3,
+        step_months=3,
+        output_dir=tmp_path / "walkforward_results",
+    )
+
+    folds = result["folds"]
+    assert {fold["oos_stats"]["equity_return_periods_per_year"] for fold in folds} == {periods}
+    # The engine double has a point every few days. A 365-day book counts the days
+    # between them as flat, so they are written out for the comparison.
+    curves = [
+        {
+            "oos_equity_curve": [
+                {"time": day.isoformat(), "equity": equity}
+                for day, equity in (
+                    wf_module._daily_close_series(fold["oos_equity_curve"]).asfreq("D").ffill()
+                    if periods == 365.0
+                    else wf_module._daily_close_series(fold["oos_equity_curve"])
+                ).items()
+            ]
+        }
+        for fold in folds
+    ]
+    at_252, _ = wf_module._aggregate_oos_metrics(curves)
+    assert at_252
+    assert result["summary"]["aggregate_oos_sharpe"] == pytest.approx(
+        at_252 * math.sqrt(periods / 252.0), abs=1e-5
+    )
+
+
 def test_strategy_walkforward_builds_rolling_folds_and_summary(tmp_path: Path) -> None:
     engine = _FakeEngine()
     result = wf_module.run_walkforward(

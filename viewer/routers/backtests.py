@@ -94,12 +94,12 @@ class CapmRegressionLine(SQLModel):
     intercept: float
 
 class CapmResponse(SQLModel):
-    alpha: float
-    beta: float
-    r_squared: float
-    p_value: float
+    alpha: float | None
+    beta: float | None
+    r_squared: float | None
+    p_value: float | None
     scatter_data: list[CapmScatterPoint]
-    regression_line: CapmRegressionLine
+    regression_line: CapmRegressionLine | None
     benchmark_symbol: str
 
 class SignalReplayInput(SQLModel):
@@ -1958,18 +1958,23 @@ async def get_backtest_capm(
         for row in aligned.itertuples(index=False)
     ]
 
-    beta = _vh._safe_float(capm.get("beta"), 0.0)
-    alpha_annualized = _vh._safe_float(capm.get("alpha"), 0.0)
+    beta = _vh._optional_float(capm.get("beta"))
+    alpha_annualized = _vh._optional_float(capm.get("alpha"))
+    regression_line = (
+        CapmRegressionLine(
+            slope=beta,
+            intercept=alpha_annualized / 252.0,
+        )
+        if beta is not None and alpha_annualized is not None
+        else None
+    )
     return CapmResponse(
         alpha=alpha_annualized,
         beta=beta,
-        r_squared=_vh._safe_float(capm.get("r_squared"), 0.0),
-        p_value=_vh._safe_float(capm.get("p_value"), 1.0),
+        r_squared=_vh._optional_float(capm.get("r_squared")),
+        p_value=_vh._optional_float(capm.get("p_value")),
         scatter_data=scatter,
-        regression_line=CapmRegressionLine(
-            slope=beta,
-            intercept=alpha_annualized / 252.0,
-        ),
+        regression_line=regression_line,
         benchmark_symbol=benchmark_symbol,
     )
 
