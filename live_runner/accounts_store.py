@@ -7,11 +7,15 @@ from __future__ import annotations
 from collections.abc import (
     Callable,
     Mapping,
+    Sequence,
 )
+from datetime import datetime
 from typing import (
     Any,
 )
 
+from sqlalchemy import select as sa_select
+from sqlalchemy.engine import Row
 from sqlmodel import (
     Session,
     col,
@@ -391,15 +395,27 @@ def upsert_live_accounts(accounts: list[LiveAccountConfig]) -> None:
 
 
 
-def list_live_balances(account_id: str) -> list[LiveBalanceRecord]:
+def list_live_balances(account_id: str) -> Sequence[Row[tuple[str, str, datetime, float, float]]]:
+    """An account's whole balance history, oldest first, as plain column rows.
+
+    An account accumulates well over 100k snapshots, so no ORM object or
+    ``LiveBalanceRecord`` is built per row (#786). Each row has the record's
+    attributes; ``id`` is the stored string form of its UUID.
+    """
     init_db()
     with get_session() as session:
-        rows = session.exec(
-            select(LiveBalanceModel)
-            .where(LiveBalanceModel.account_id == account_id)
+        # SQLAlchemy's select: SQLModel's has no overload for five columns.
+        return session.connection().execute(
+            sa_select(
+                col(LiveBalanceModel.id),
+                col(LiveBalanceModel.account_id),
+                col(LiveBalanceModel.timestamp),
+                col(LiveBalanceModel.balance),
+                col(LiveBalanceModel.equity),
+            )
+            .where(col(LiveBalanceModel.account_id) == account_id)
             .order_by(col(LiveBalanceModel.timestamp).asc(), col(LiveBalanceModel.id).asc())
         ).all()
-    return [row.to_live_balance() for row in rows]
 
 
 

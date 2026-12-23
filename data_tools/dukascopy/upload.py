@@ -3,6 +3,10 @@
 Reads ``R2_ENDPOINT``, ``R2_ACCESS_KEY_ID``, ``R2_SECRET_ACCESS_KEY`` and
 ``R2_BUCKET`` from the environment (``R2_REGION`` optional, default ``auto``).
 
+Every key is ``shared/ohlcv_store.py::mirror_prefix`` (``dukascopy/``) plus the
+file's path below the source directory — the prefix
+``scripts/ci/fetch_ohlcv.py`` reads (#861).
+
 Ordering contract: data files are uploaded first and ``manifest.json`` last,
 so a reader never sees a manifest pointing at objects that are not there yet.
 Every uploaded object is verified with a HEAD request: size must match and,
@@ -22,6 +26,9 @@ from pathlib import Path
 from typing import Callable
 
 import requests
+
+from data_tools.dukascopy.pipeline import SOURCE
+from shared import ohlcv_store
 
 logger = logging.getLogger(__name__)
 
@@ -167,8 +174,9 @@ class R2Client:
 
 
 def dataset_upload_plan(root: str | Path) -> tuple[list[str], str]:
-    """``(data keys, manifest key)`` the remote mirror should hold.
+    """``(data files, manifest file)`` the remote mirror should hold.
 
+    Paths are relative to ``root``; ``upload_dataset`` adds the key prefix.
     Derived from ``manifest.json`` — every file it lists plus the manifest
     itself — so a rerun after a partial upload re-sends whatever is missing
     or content-drifted instead of trusting a publish list that only covers
@@ -248,33 +256,37 @@ def upload_dataset(
     Missing or mismatched objects are PUT and re-verified. ``manifest.json``
     is always uploaded last, after every data file it lists is confirmed
     present — a reader never sees a manifest pointing at objects that are
-    not there. Safe to re-run: matching objects are skipped. Returns the
-    list of uploaded keys. Raises on the first failure.
+    not there. A key is the source's ``mirror_prefix`` (``dukascopy/``) plus
+    the file's path below ``root``. Safe to re-run: matching objects are
+    skipped. Returns the list of uploaded keys. Raises on the first failure.
     """
     root = Path(root)
     if client is None:
         client = R2Client(r2_config_from_env(env))
 
-    data_files, manifest_key = dataset_upload_plan(root)
+    prefix = ohlcv_store.mirror_prefix(SOURCE)
+    data_files, manifest_name = dataset_upload_plan(root)
     uploaded: list[str] = []
     for rel in data_files:
         local = root / rel
+        key = f"{prefix}{rel}"
         size = local.stat().st_size
-        remote_size, remote_etag = client.head(rel)
+        remote_size, remote_etag = client.head(key)
         md5_hex: str | None = None
         if remote_size == size:
             md5_hex = _file_md5(local)
             if _etag_is_md5(remote_etag, md5_hex):
-                log(f"unchanged {rel} ({size} bytes)")
+                log(f"unchanged {key} ({size} bytes)")
                 continue
-        client.put_file(local, rel)
+        client.put_file(local, key)
         if md5_hex is None:
             md5_hex = _file_md5(local)
-        _verify_remote(client, rel, size=size, md5_hex=md5_hex)
-        uploaded.append(rel)
-        log(f"uploaded {rel} ({size} bytes)")
+        _verify_remote(client, key, size=size, md5_hex=md5_hex)
+        uploaded.append(key)
+        log(f"uploaded {key} ({size} bytes)")
 
-    manifest_local = root / manifest_key
+    manifest_local = root / manifest_name
+    manifest_key = f"{prefix}{manifest_name}"
     client.put_file(manifest_local, manifest_key)
     _verify_remote(
         client,

@@ -100,8 +100,8 @@ live daemon installs the sink today; other entry points are unaffected.
 ### Failed services, missed heartbeats and fail-closed refusals (#304)
 
 The log-record sink above cannot see a daemon that is dead, hung or crash-looping, and it only pages
-on `ERROR` and on explicit markers. Three more mechanisms close that gap. They are handled locally
-with systemd - no external dead-man-switch service - and all three page through the same webhook
+on `ERROR` and on explicit markers. The mechanisms below close that gap. The first two are handled locally
+with systemd - no external dead-man-switch service - and all of them page through the same webhook
 (`OPS_ALERT_WEBHOOK_URL`, read from the `.env` / `.accounts.env` the units already load).
 
 **1. A unit that ends up `failed` pages (`OnFailure=`).** `scripts/setup_services.sh` generates every
@@ -190,6 +190,23 @@ generic "signal refused before submission" catch-all in
 logged at its origin - a cap refusal at `ERROR` - so a marker there would page twice for one event);
 the pre-submit-caps refusals (already `ERROR` with `alert=pre_submit_cap_refusal`); and refusals
 that already log once at `ERROR` per episode (the STOPPED shared-account refusals).
+
+**4. A fill far from its expected price pages.** After a fill is stored,
+`live_runner/fill_deviation.py::report_fill_deviation` compares it with the expected price:
+the signal bar's close for a market order, the submitted level for a resting entry. At
+`OPS_ALERT_FILL_DEVIATION_BPS` basis points or more in either direction (default `100`, i.e. 1 %;
+`0` turns it off; an unusable value logs a warning and falls back to the default) it logs a `WARNING` with
+`alert=fill_price_deviation`. A large gap in our favour pages too, because it can mean a wrong symbol
+or price scale. The check cannot change or lose the booking. Not covered: closes the broker makes
+itself (a stop or target hit has no price of ours on its ledger row), fills without a usable price,
+and a later growth of an already stored fill.
+
+**5. A reconciliation pass that crashes as a whole pages.** While every pass crashes, drift between
+ledger and broker is not looked for at all. `live_runner/broker_reconciliation.py::run_broker_reconciliation_loop`
+marks that `WARNING` with `alert=broker_reconciliation_iteration_failed`, at most once per
+`live_runner/broker_reconciliation.py::ITERATION_FAILED_PAGE_GAP_SECONDS` while the daemon runs (a
+restart starts the count again). Drift the passes do find
+already pages (see the broker reconciliation section).
 
 **Operator steps.** Set `OPS_ALERT_WEBHOOK_URL`, then install and arm the units - this script
 writes `/etc/systemd/system` and is never run by tests or CI:
@@ -1410,6 +1427,11 @@ A strategy imports a helper in its own folder by the full name
 (`from strategies.<name> import helper`). A bare `import helper` would only work
 with the folder on `sys.path` and could not be bound, so it is refused.
 
+`POST /api/live/deployments` refuses a `settings` key that no live reader knows
+(`live_runner/deployment_settings.py::KNOWN_DEPLOYMENT_SETTINGS_KEYS`) and names
+a similar known key when there is one, so a mistyped risk limit cannot be stored
+as if it applied (#755). Rows already stored are not re-checked.
+
 No live code path applies per-deployment strategy parameters, so a strategy is
 promoted with its `STRATEGY_META` defaults: write optimised parameters into the
 file, then promote. A deployment that carries `settings.strategy_parameters` is
@@ -1700,6 +1722,15 @@ What counts as "this deployment's" depends on the book:
   own order-placement section has its own, longer, 120 s wait bound
   (`live_runner/account_order_lock.py::ACCOUNT_ORDER_LOCK_TIMEOUT_SECONDS`).
 
+An adapter that cannot report positions (no `get_positions` override) gives
+neither cap a count to check. If the deployment's `settings` set
+`max_positions` or `max_deployment_positions`, every entry is refused with
+`UnmeasurablePositionsError` and an ERROR alert
+(`alert=entry_refused_positions_unmeasurable`) (#610). The built-in
+`max_positions` default does not count as configured, so a deployment that
+sets neither key is not refused. This refusal does not apply to exits. Alpaca
+and cTrader both report positions.
+
 Working pending entries count against BOTH caps (#562): a resting
 stop/limit entry is committed-but-unfilled exposure no position row shows,
 so before this rule every deployment on an account could stack pendings
@@ -1947,10 +1978,15 @@ On Windows only Ctrl-C/Ctrl-Break (`SIGINT`) can be delivered; `SIGTERM` cannot,
 The shared indicator hot loops (`shared/indicators/`) run as `numba.njit`
 compiled kernels. Importing `shared.indicators` stays cheap — numba is
 imported lazily — but the **first call of each kernel in a process pays a
-one-time compile of roughly 0.1–0.8 s** (four kernels: the two Supertrend
-recursions and the two `custom_swings` ATR loops). For a live signal bot
-that is the first bar it evaluates; for a backtest it is inside the first
-strategy evaluation and is amortised over the run. Compiled kernels are
+one-time compile of roughly 0.1 s to over 1 s** (five kernels: the two Supertrend
+recursions, the Wilder and EMA smoothers and the `superosc_luxalgo` bands).
+For a live signal bot that is the first bar it evaluates; for a backtest it
+is inside the first strategy evaluation and is amortised over the run. The
+smoothers stay on the Python path below
+`shared/indicators/core.py::SMOOTHER_MIN_COMPILED_BARS` bars and the
+`superosc_luxalgo` bands below
+`shared/indicators/presets.py::SUPEROSC_MIN_COMPILED_BARS` bars, so on the
+short windows of a live bot only the Supertrend kernels compile. Compiled kernels are
 cached in the `__pycache__` directory next to `shared/indicators/` (or
 under `NUMBA_CACHE_DIR` when set), so a warm checkout does not recompile
 after the first process. Set `TP_DISABLE_NUMBA=1` to force the pure
@@ -2312,7 +2348,8 @@ Every attempt, refused ones included, is attributed in `live_control_audit`
   transition; the kill switch is an account- or platform-level halt that stays in force until it
   is lifted.
 - It is not a guarantee about the broker. An account whose halt cannot be enforced (no adapter
-  can be connected - including a cTrader account in a terminal auth block - the broker refuses
+  can be connected - including a cTrader account in an auth block, which is retried after 60 s and then at
+  doubling intervals of at most 15 minutes - the broker refuses
   a cancel, or a cancel is still settling in `pending_cancel` - such an order can still fill in
   a cancel/fill race) is reported as `unmet` or `without_adapter` in an ERROR every tick, and
   its entries are still refused. A halt that could not be enforced says so rather than looking
@@ -2388,6 +2425,25 @@ there is deliberately no `runner.cli` subcommand for it.
 ## Commission sign migration (cTrader, #205)
 
 `live_executions.commission` is a positive cost for every broker. The first `init_db` of a build with this change converts existing cTrader rows once (`abs` of the stored value, recorded in `schema_data_migrations`). Stop the daemon (and any process on the same SQLite file) before starting the new build: an old build that still writes cTrader fills after the marker is recorded stores a raw negative charge, which is indistinguishable from a new-convention rebate and is never converted. Roll out as stop, deploy, start; do not run old and new builds side by side.
+
+## Account refused by the broker (#768, #795)
+
+When cTrader refuses an account ("Trading account is not authorized"), the daemon drops its
+adapter and retries after 60 s, then at doubling intervals of at most 15 minutes. Changed
+cTrader credentials are tried at the next sync tick instead. An "unauthorized" answer from
+Alpaca is handled the same way. Until a retry succeeds the account is neither traded nor
+monitored; stops already resting at the broker stay there.
+
+- The first refusal is a `WARNING` only, because a broker outage can cause it and clear by itself.
+- `ERROR` with `alert=account_auth_outage`, once per outage and daemon process: the account is refused again at
+  least 60 s after the first refusal. The quick retry after our own token refresh does not count.
+- `INFO` `The broker accepts the account again` ends an outage that had paged. It comes with
+  the first balance poll after 15 minutes without a refusal, not with the reconnect: the
+  broker can accept a connect and refuse the next request. A refusal within these 15
+  minutes belongs to the same outage and does not page again.
+
+If the alert comes, check the account's authorization at the broker and what the account
+holds.
 
 ## Conflicting broker order id on a duplicate signal (#126)
 
