@@ -2549,30 +2549,37 @@ def list_live_account_order_expectations(account_id: str) -> list[dict[str, Any]
         raise ValueError("An account id is required for order expectations")
     init_db()
     with get_session() as session:
-        rows = session.exec(
-            select(  # type: ignore[call-overload]  # sqlmodel types select() up to 4 columns
-                col(LiveSignalModel.id),
-                col(LiveSignalModel.deployment_id),
-                col(LiveSignalModel.symbol),
-                col(LiveSignalModel.action),
-                col(LiveSignalModel.broker_order_id),
-                col(LiveSignalModel.metadata_json),
-                col(LiveSignalModel.timestamp),
-                func.coalesce(func.sum(col(LiveExecutionModel.filled_qty)), 0.0),
-            )
-            .join(LiveDeploymentModel, LiveDeploymentModel.id == LiveSignalModel.deployment_id)
-            .outerjoin(LiveExecutionModel, LiveExecutionModel.signal_id == LiveSignalModel.id)
-            .where(LiveDeploymentModel.account_id == normalized_account_id)
-            .group_by(
-                LiveSignalModel.id,
-                LiveSignalModel.deployment_id,
-                LiveSignalModel.symbol,
-                LiveSignalModel.action,
-                LiveSignalModel.broker_order_id,
-                LiveSignalModel.metadata_json,
-                LiveSignalModel.timestamp,
-            )
-        ).all()
+        return live_account_order_expectation_rows(session, normalized_account_id)
+
+
+def live_account_order_expectation_rows(
+    session: Session, account_id: str
+) -> list[dict[str, Any]]:
+    """``list_live_account_order_expectations`` inside the caller's transaction."""
+    rows = session.exec(
+        select(  # type: ignore[call-overload]  # sqlmodel types select() up to 4 columns
+            col(LiveSignalModel.id),
+            col(LiveSignalModel.deployment_id),
+            col(LiveSignalModel.symbol),
+            col(LiveSignalModel.action),
+            col(LiveSignalModel.broker_order_id),
+            col(LiveSignalModel.metadata_json),
+            col(LiveSignalModel.timestamp),
+            func.coalesce(func.sum(col(LiveExecutionModel.filled_qty)), 0.0),
+        )
+        .join(LiveDeploymentModel, LiveDeploymentModel.id == LiveSignalModel.deployment_id)
+        .outerjoin(LiveExecutionModel, LiveExecutionModel.signal_id == LiveSignalModel.id)
+        .where(LiveDeploymentModel.account_id == account_id)
+        .group_by(
+            LiveSignalModel.id,
+            LiveSignalModel.deployment_id,
+            LiveSignalModel.symbol,
+            LiveSignalModel.action,
+            LiveSignalModel.broker_order_id,
+            LiveSignalModel.metadata_json,
+            LiveSignalModel.timestamp,
+        )
+    ).all()
     return [
         {
             "signal_id": str(signal_id),

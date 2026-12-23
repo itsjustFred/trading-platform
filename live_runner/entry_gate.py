@@ -980,8 +980,8 @@ class EntryGate:
         # only on exits (#145): a payload value on an entry must never reach
         # persistence (#350 review).
         final_metadata.pop(daemon.EXIT_REPROTECTION_METADATA_KEY, None)
-        # Likewise the stamp that ends a pending entry's expectation: only
-        # reconciliation may write it, on the broker's proof (#579).
+        # Likewise the stamp that ends a pending entry's expectation: only the
+        # broker's proof (#579) or an operator's acknowledgement (#835) sets it.
         final_metadata.pop(PENDING_ENTRY_ENDED_AT_KEY, None)
         substitution = self._pending_market_substitution
         if substitution is not None:
