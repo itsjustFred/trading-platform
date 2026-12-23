@@ -193,6 +193,7 @@ tests/               — Test suite
 | `OPS_ALERT_DEDUP_SECONDS` | `300` | Ops alerts with the same dedup key (alert marker or message template, scoped by account/deployment/symbol) inside this window are sent once |
 | `OPS_ALERT_MIN_LEVEL` | `ERROR` | Minimum level for level-triggered ops alerts (level name or number); `data.alert` markers bypass this floor. Invalid values fall back to `ERROR` |
 | `OPS_ALERT_EVENTS` | — | Comma-separated allowlist of event classes (a record's `data.alert` marker or logger name); when set, only matching records alert. Empty/unset alerts everything |
+| `OPS_ALERT_FILL_DEVIATION_BPS` | `100` | A stored fill this many basis points or more away from its expected price alerts; `0` turns it off |
 
 ## FastAPI + WebSocket
 

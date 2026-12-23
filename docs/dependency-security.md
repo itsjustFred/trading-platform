@@ -71,6 +71,28 @@ Exposure differs per package:
 Revisit all four when `ctrader-open-api` ships a release that relaxes its
 pins; the weekly audit will keep reporting them until then.
 
+## Held majors
+
+`sentry-sdk` stays below 3 (#709). `shared/sentry.py::initialize_sentry`
+passes `profiles_sample_rate`, `send_default_pii` and `enable_logs`; 3.x
+removed all three and raises `TypeError: Unknown option`, which stops the
+process that is starting. Renaming them is not enough, because 3.x also
+changes what is sent, so these need a maintainer decision first:
+
+- **Personal data**: `data_collection` replaces `send_default_pii`, and its
+  defaults collect more than `send_default_pii=False` does today (user
+  identity, request bodies, more headers and cookies). The SDK's own scrubber
+  is gone, and local variables in stack frames are no longer scrubbed by
+  default.
+- **Logs**: they are sent without an opt-in, so `SENTRY_ENABLE_LOGS=false`
+  needs a new implementation, and `LoggingIntegration`'s `level` now selects
+  the logs that are sent instead of the breadcrumbs.
+- **Profiling**: `SENTRY_PROFILES_SAMPLE_RATE` has no equivalent; only
+  continuous profiling, which is sampled per session, is left.
+
+`tests/test_sentry_config.py::test_the_real_sdk_accepts_every_option_initialize_sentry_passes`
+runs the installed SDK and fails on an update that removes an option.
+
 ## Python version cap
 
 `requires-python` is `>=3.12,<3.13`. 3.12 is the only tested interpreter:
