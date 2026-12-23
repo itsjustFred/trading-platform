@@ -57,3 +57,18 @@ def test_the_limit_keeps_tasks_that_wait_for_the_operator(client, status):
 
 def test_a_negative_limit_is_refused(client):
     assert client.get("/api/data/tasks?finished_limit=-1").status_code == 422
+
+
+@pytest.mark.parametrize("query", ["", "?finished_limit=0", "?finished_limit=2"])
+def test_status_counts_cover_the_tasks_the_limit_leaves_out(client, query):
+    """The task pages show totals, which must not shrink with the list."""
+    helpers.DATA_TASKS["task-0"]["status"] = "no such status"
+
+    assert client.get(f"/api/data/tasks{query}").json()["status_counts"] == {
+        "manual_required": 1,
+        "running": 1,
+        "failed": 1,
+        "queued": 1,
+        "completed": 2,
+        "cancelled": 1,
+    }

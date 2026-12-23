@@ -1,4 +1,5 @@
-import type { DataTaskStatusResponse } from "../api/types";
+import type { DataTaskListResponse, DataTaskStatusResponse } from "../api/types";
+import { normalizeTaskStatus } from "./taskStatus.ts";
 
 /**
  * Task vocabulary shared by the Task Hub and its row/log rendering.
@@ -211,4 +212,22 @@ function readResultId(value: unknown, key: string): string | null {
     }
   }
   return null;
+}
+
+/**
+ * Tasks per status over the whole history, also when the list was requested
+ * with a limit on finished tasks.
+ */
+export function taskStatusCounts(payload: DataTaskListResponse): Record<string, number> {
+  if (payload.status_counts) return payload.status_counts;
+  const counts: Record<string, number> = {};
+  for (const task of payload.tasks) {
+    const status = normalizeTaskStatus(task.status);
+    counts[status] = (counts[status] ?? 0) + 1;
+  }
+  return counts;
+}
+
+export function totalTaskCount(payload: DataTaskListResponse): number {
+  return Object.values(taskStatusCounts(payload)).reduce((sum, count) => sum + count, 0);
 }

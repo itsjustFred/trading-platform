@@ -659,9 +659,13 @@ export const startAgentConvert = (data: AgentConvertRequest) =>
     method: "POST",
     body: JSON.stringify(data),
   });
-export const listTasks = () => fetchJSON<DataTaskListResponse>("/tasks");
-export const listDataTasks = () =>
-  fetchJSON<DataTaskListResponse>("/data/tasks");
+/** Every open task plus the `finishedLimit` newest finished ones (default: all). */
+export const listDataTasks = (finishedLimit?: number) =>
+  fetchJSON<DataTaskListResponse>(
+    finishedLimit === undefined
+      ? "/data/tasks"
+      : `/data/tasks?finished_limit=${finishedLimit}`,
+  );
 export const getDataTask = (taskId: string) =>
   fetchJSON<DataTaskStatusResponse>(`/data/tasks/${taskId}`);
 export const pauseDataTask = (taskId: string) =>
