@@ -162,3 +162,106 @@ def test_stats_are_merged_across_symbols(tmp_path, monkeypatch):
     assert result.stats["qqq_only"] == 7.0
     assert result.stats["total_pnl"] != 100.0  # merged, not last-symbol-wins
     assert result.stats["sharpe_ratio"] != 1.0
+    # The stats look the venue up by what was read, not by the constant "source" (#596).
+    assert result.meta.data["datasets"] == {
+        symbol: {"source": "test", "asset_class": "equities"}
+        for symbol in ("SPY", "QQQ")
+    }
+
+
+def test_pyne_cli_executes_the_approval_bound_bytes(tmp_path, monkeypatch):
+    """Survivor #11: the bytes the ``pyne`` CLI executes are the approval-bound
+    snapshot: ``adapter.run`` must call ``require_generated_strategy_approval``
+    with ``source_bytes`` equal to the file bytes for the CLI copy, and the
+    written copy must equal those bytes (no second, unapproved disk read).
+    """
+    strategy = tmp_path / "pyne_demo.py"
+    strategy.write_text("STRATEGY_META = {'name': 'pyne_demo'}\n", encoding="utf-8")
+    file_bytes = strategy.read_bytes()
+    _write_ohlcv(tmp_path, "SPY")
+    monkeypatch.setattr(
+        "runner.engines.pynecore_adapter.shutil.which", lambda name: "/usr/bin/pyne"
+    )
+
+    seen_source_bytes: list[bytes | None] = []
+
+    def spy(path, *, strategies_root=None, force=False, source_bytes=None):
+        seen_source_bytes.append(source_bytes)
+        return None
+
+    monkeypatch.setattr(
+        "runner.engines.pynecore_adapter.require_generated_strategy_approval", spy
+    )
+
+    copied_bytes: list[bytes] = []
+
+    def fake_run(*args, **kwargs):
+        cmd = list(args[0])
+        copy_path = Path(cmd[cmd.index("run") + 1])
+        copied_bytes.append(copy_path.read_bytes())
+        stats_csv = Path(cmd[cmd.index("--strat") + 1])
+        stats_csv.write_text("metric,value\ntotal_pnl,0.0\n", encoding="utf-8")
+        return subprocess.CompletedProcess(args, returncode=0, stdout="", stderr="")
+
+    monkeypatch.setattr("runner.engines.pynecore_adapter.subprocess.run", fake_run)
+
+    adapter = PyneCoreAdapter()
+    config = _config(tmp_path, ["SPY"])
+    adapter.run(config, str(strategy))
+
+    # The gate binds the snapshot to the executed bytes three times:
+    # strategy-artifact loading, the helper-namespace load, and the pyne CLI
+    # copy. Mutant #11 drops the last one (no approval of the executed copy).
+    assert seen_source_bytes.count(file_bytes) == 3
+    assert copied_bytes and copied_bytes[0] == file_bytes
+
+
+@pytest.mark.parametrize("swap", ["after the first read", "during the first symbol"])
+def test_a_run_keeps_the_code_and_defaults_it_read_first(tmp_path, monkeypatch, swap):
+    """A file swapped during the run changes neither the parameters nor the code."""
+    from runner.engines import pynecore_adapter
+
+    source = "STRATEGY_META = {{'name': 'pyne_demo', 'parameters': {{'risk': {risk}}}}}\n"
+    strategy = _write_strategy(tmp_path)
+    strategy.write_text(source.format(risk=1), encoding="utf-8")
+    _write_ohlcv(tmp_path, "SPY")
+    _write_ohlcv(tmp_path, "QQQ")
+    monkeypatch.setattr(
+        "runner.engines.pynecore_adapter.shutil.which", lambda name: "/usr/bin/pyne"
+    )
+    executed: list[str] = []
+    fill_parameters: list[int] = []
+
+    real_read = pynecore_adapter.read_strategy_bytes
+
+    def swap_file():
+        strategy.write_text(source.format(risk=99), encoding="utf-8")
+
+    def read_then_swap(path):
+        read = real_read(path)
+        if swap == "after the first read":
+            swap_file()
+        return read
+
+    monkeypatch.setattr(pynecore_adapter, "read_strategy_bytes", read_then_swap)
+
+    def fake_run(cmd, *args, **kwargs):
+        executed.append(Path(cmd[cmd.index("run") + 1]).read_text(encoding="utf-8"))
+        Path(cmd[cmd.index("--trade") + 1]).write_text("", encoding="utf-8")
+        swap_file()
+        return subprocess.CompletedProcess(cmd, returncode=0, stdout="", stderr="")
+
+    monkeypatch.setattr("runner.engines.pynecore_adapter.subprocess.run", fake_run)
+    monkeypatch.setattr(
+        "runner.engines.pynecore_adapter._parse_trade_csv", lambda *args: []
+    )
+    monkeypatch.setattr(
+        "runner.engines.pynecore_adapter._apply_fill_parity",
+        lambda trades, df, config, parameters: fill_parameters.append(parameters["risk"]),
+    )
+
+    result = PyneCoreAdapter().run(_config(tmp_path, ["SPY", "QQQ"]), str(strategy))
+
+    assert executed == [source.format(risk=1)] * 2
+    assert fill_parameters == [1, 1]
+    assert result.meta.parameters["risk"] == 1

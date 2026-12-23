@@ -7,6 +7,9 @@ interface SymbolInputProps {
   onChange: (val: string) => void;
   placeholder?: string;
   style?: React.CSSProperties;
+  /** Optional class for the text input (when styling through Tailwind tokens). */
+  className?: string;
+  id?: string;
 }
 
 const CATEGORY_LABELS: Record<string, string> = {
@@ -20,11 +23,17 @@ const CATEGORY_LABELS: Record<string, string> = {
   other: "📁 Other",
 };
 
+const SYMBOL_INPUT_CLASS =
+  "h-8 w-full rounded-md border border-border bg-input/60 px-2.5 text-sm text-foreground " +
+  "placeholder:text-muted-foreground/70 focus:border-primary focus:outline-none";
+
 export function SymbolInput({
   value,
   onChange,
   placeholder,
   style,
+  className = SYMBOL_INPUT_CLASS,
+  id,
 }: Readonly<SymbolInputProps>) {
   const [query, setQuery] = useState("");
   const [showDropdown, setShowDropdown] = useState(false);
@@ -111,12 +120,14 @@ export function SymbolInput({
     <div ref={wrapperRef} style={{ position: "relative" }}>
       <input
         ref={inputRef}
+        id={id}
         type="text"
         value={value}
         onChange={(e) => handleChange(e.target.value)}
         onFocus={() => setShowDropdown(true)}
         placeholder={placeholder || "AAPL, MSFT"}
         style={style}
+        className={className}
       />
       {showDropdown && (
         <div

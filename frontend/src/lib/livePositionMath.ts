@@ -1,67 +1,7 @@
-export interface PositionState {
-  qty: number;
-  avg: number;
-}
-
 export interface RealizedStats {
   totalPnl: number;
   winningTrades: number;
   losingTrades: number;
-}
-
-/** Folds a fill into an existing position, returning realized PnL from any closed part. */
-export function applyFillToPosition(
-  positions: Map<string, PositionState>,
-  symbol: string,
-  delta: number,
-  price: number,
-): RealizedStats {
-  const stats: RealizedStats = {
-    totalPnl: 0,
-    winningTrades: 0,
-    losingTrades: 0,
-  };
-  const current = positions.get(symbol) ?? { qty: 0, avg: 0 };
-  const currentQty = current.qty;
-  const currentAvg = current.avg;
-
-  if (currentQty === 0) {
-    positions.set(symbol, { qty: delta, avg: price });
-    return stats;
-  }
-
-  if (currentQty * delta > 0) {
-    const combinedQty = Math.abs(currentQty) + Math.abs(delta);
-    const nextAvg =
-      combinedQty > 0
-        ? (Math.abs(currentQty) * currentAvg + Math.abs(delta) * price) /
-          combinedQty
-        : price;
-    positions.set(symbol, { qty: currentQty + delta, avg: nextAvg });
-    return stats;
-  }
-
-  const closedQty = Math.min(Math.abs(currentQty), Math.abs(delta));
-  if (closedQty > 0) {
-    const sideSign = currentQty > 0 ? 1 : -1;
-    const realizedPnl = (price - currentAvg) * closedQty * sideSign;
-    stats.totalPnl += realizedPnl;
-    if (realizedPnl > 0) {
-      stats.winningTrades += 1;
-    } else if (realizedPnl < 0) {
-      stats.losingTrades += 1;
-    }
-  }
-
-  const newQty = currentQty + delta;
-  if (newQty === 0) {
-    positions.set(symbol, { qty: 0, avg: 0 });
-  } else if (currentQty * newQty > 0) {
-    positions.set(symbol, { qty: newQty, avg: currentAvg });
-  } else {
-    positions.set(symbol, { qty: newQty, avg: price });
-  }
-  return stats;
 }
 
 /** Price verdicts that vouch for the stored price (mirrors shared/models.py); null = legacy row. */
@@ -74,7 +14,48 @@ export interface PricedFill {
   actual_price_observed?: string | null;
   /** null: the broker did not state a usable size; the fill is skipped, not zero-sized (G22). */
   filled_qty: number | null;
+  /**
+   * #784: account-currency value of one filled_qty unit per 1.0 price move.
+   * Required (non-null) on brokers whose qty unit is not account currency -
+   * cTrader - where a missing value makes money unknown, never 1.0.
+   */
+  pip_value?: number | null;
   execution_time: number;
+}
+
+/**
+ * The money scale a fill's realized PnL needs (#784): its stored pip_value
+ * when usable, else 1.0 on brokers whose qty unit already is account currency
+ * per 1.0 price move, else null - unknown, never a wrong number.
+ */
+export function pipValueScale(
+  fill: Pick<PricedFill, "pip_value">,
+  pipValueRequired: boolean,
+): number | null {
+  const raw = fill.pip_value;
+  const value = typeof raw === "number" ? raw : Number(raw);
+  if (Number.isFinite(value) && value > 0) return value;
+  return pipValueRequired ? null : 1;
+}
+
+/**
+ * A fill's slippage as money in the account currency (positive is in our
+ * favour), or null when the slippage or the money scale is unknown (#784).
+ */
+export function slippagePnl(
+  fill: {
+    action: string;
+    slippage: number | null;
+    filled_qty: number | null;
+    pip_value?: number | null;
+  },
+  pipValueRequired: boolean,
+): number | null {
+  const scale = pipValueScale(fill, pipValueRequired);
+  if (scale === null || fill.slippage === null || fill.filled_qty === null) return null;
+  const direction = String(fill.action || "").toUpperCase() === "SELL" ? -1 : 1;
+  const value = -fill.slippage * fill.filled_qty * direction * scale;
+  return Number.isFinite(value) ? value : null;
 }
 
 /** Whether a fill's price may be used as a price: a usable verdict and a finite positive number. */
@@ -100,98 +81,112 @@ export function signalPriceIsUsable(price: unknown): boolean {
   return typeof price === "number" && Number.isFinite(price) && price > 0;
 }
 
-/**
- * The PnL a closed-trade row may claim: the first finite candidate, but only
- * when the fill's price is usable. An unpriced or mispriced fill
- * (`sent_bad`/`absent`/`derived_unavailable`, or a stored 0.0) has no
- * measurable PnL, whatever the signal metadata happens to carry (#124, G22).
- */
-export function resolveTradePnl(
-  fill: Pick<PricedFill, "actual_price" | "actual_price_observed">,
-  ...candidates: readonly (number | null)[]
-): number | null {
-  if (!fillPriceIsUsable(fill)) return null;
-  for (const candidate of candidates) {
-    if (candidate !== null && Number.isFinite(candidate)) return candidate;
+/** Why the server could not compute a closing fill's realized PnL (#799). */
+export type PnlUnknownReason = "price" | "pip_value" | "position";
+
+/** The server-computed realized PnL a fill closed, or the reason it is unknown. */
+export function fillRealizedPnl(fill: {
+  realized_pnl?: number | null;
+  realized_pnl_missing_reason?: PnlUnknownReason | null;
+}): { pnl: number | null; unknownReason: PnlUnknownReason | null } {
+  const reason = fill.realized_pnl_missing_reason ?? null;
+  if (reason !== null) return { pnl: null, unknownReason: reason };
+  const pnl = fill.realized_pnl;
+  if (typeof pnl === "number" && Number.isFinite(pnl)) {
+    return { pnl, unknownReason: null };
   }
-  return null;
+  return { pnl: null, unknownReason: null };
+}
+
+/** Human label for the reason a closing fill's realized PnL is unknown. */
+export function pnlUnknownReasonLabel(reason: PnlUnknownReason): string {
+  const labels: Record<PnlUnknownReason, string> = {
+    price: "fill price",
+    pip_value: "pip value",
+    position: "position of the fill",
+  };
+  return labels[reason];
+}
+
+/**
+ * A fill's slippage as money in our favour, or null when the signal price,
+ * the slippage or the money scale is unknown (#799). A broker-side close has
+ * no signal price, so its slippage is unknown rather than a guessed number.
+ */
+export function fillSlippagePnl(
+  fill: {
+    theoretical_price: number | null;
+    action: string;
+    slippage: number | null;
+    filled_qty: number | null;
+    pip_value?: number | null;
+  },
+  pipValueRequired: boolean,
+): number | null {
+  if (!signalPriceIsUsable(fill.theoretical_price)) return null;
+  // Only an explicit false skips the stored value: unstated is unknown (#784).
+  return slippagePnl(fill, pipValueRequired !== false);
 }
 
 export interface RealizedTradeStats extends RealizedStats {
-  /** False when any buy/sell fill has real quantity at an unknown price. */
+  /** False when any fill has an unknown price or moved an unknown position. */
   complete: boolean;
-  unpricedFills: number;
+  unknownFills: number;
+  /**
+   * #784: false when a closing fill on a pip-value-required account has no
+   * usable stored pip_value - `totalPnl` is then unknown (NaN), while the
+   * win/loss counts still report because a positive scale cannot flip a sign.
+   */
+  pipComplete: boolean;
+  pipValueMissingFills: number;
 }
 
 /**
- * Realized PnL over fills in execution order.
- *
- * A fill with quantity but no usable price still moved the position, so everything realized after
- * it is unknown: `totalPnl` is NaN and `complete` is false, rather than a smaller number that reads
- * as real (#124, review of #143).
+ * Reduces the server-computed per-fill realized PnL (#799) into the stats
+ * card shape. A fill that closed nothing has neither PnL, outcome nor reason,
+ * except after an unpriced fill: the position is unknown then, so every later
+ * fill of that position carries the "price" reason. "position" marks fills the
+ * ledger cannot match to the position they moved.
  */
-export function calculateRealizedTradeStats(trades: readonly PricedFill[]): RealizedTradeStats {
-  const positions = new Map<string, PositionState>();
+export function summarizeFillRealizedPnl(
+  fills: readonly {
+    realized_pnl?: number | null;
+    realized_pnl_missing_reason?: PnlUnknownReason | null;
+    realized_outcome?: "win" | "loss" | "breakeven" | null;
+  }[],
+): RealizedTradeStats {
   const stats: RealizedTradeStats = {
     totalPnl: 0,
     winningTrades: 0,
     losingTrades: 0,
     complete: true,
-    unpricedFills: 0,
+    unknownFills: 0,
+    pipComplete: true,
+    pipValueMissingFills: 0,
   };
 
-  const orderedTrades = [...trades].sort((a, b) => a.execution_time - b.execution_time);
-  for (const trade of orderedTrades) {
-    const action = String(trade.action || "").toLowerCase();
-    let direction = 0;
-    if (action === "buy") {
-      direction = 1;
-    } else if (action === "sell") {
-      direction = -1;
-    }
-    if (direction === 0) {
-      continue;
-    }
-
-    // A null or non-numeric size is unknown, not zero: dropping the fill
-    // silently would publish a P&L that omits an executed trade while
-    // claiming `complete` (G22). Same fail-closed rule as an unpriced fill.
-    // (`Number(null)` is 0, so the null case must be checked explicitly.)
-    const rawQuantity =
-      trade.filled_qty === null ? Number.NaN : Number(trade.filled_qty);
-    if (!Number.isFinite(rawQuantity)) {
-      stats.unpricedFills += 1;
+  for (const fill of fills) {
+    const { pnl, unknownReason } = fillRealizedPnl(fill);
+    if (unknownReason === "price" || unknownReason === "position") {
+      stats.unknownFills += 1;
       stats.complete = false;
       continue;
     }
-    const quantity = Math.abs(rawQuantity);
-    if (quantity <= 0) {
-      continue;
+    if (unknownReason === "pip_value") {
+      stats.pipValueMissingFills += 1;
+      stats.pipComplete = false;
     }
-    if (!fillPriceIsUsable(trade)) {
-      stats.unpricedFills += 1;
-      stats.complete = false;
-      continue;
-    }
-
-    const symbol = String(trade.symbol || "UNKNOWN").toUpperCase();
-    const fillStats = applyFillToPosition(
-      positions,
-      symbol,
-      quantity * direction,
-      trade.actual_price as number,
-    );
-    stats.totalPnl += fillStats.totalPnl;
-    stats.winningTrades += fillStats.winningTrades;
-    stats.losingTrades += fillStats.losingTrades;
+    if (fill.realized_outcome === "win") stats.winningTrades += 1;
+    else if (fill.realized_outcome === "loss") stats.losingTrades += 1;
+    stats.totalPnl += pnl ?? 0;
   }
 
   if (!stats.complete) {
-    // Win/loss counts come from the same walk as the PnL: an unpriced fill leaves them as
-    // incomplete as the total, never a measured win or loss.
     stats.totalPnl = Number.NaN;
     stats.winningTrades = Number.NaN;
     stats.losingTrades = Number.NaN;
+  } else if (!stats.pipComplete) {
+    stats.totalPnl = Number.NaN;
   }
   return stats;
 }

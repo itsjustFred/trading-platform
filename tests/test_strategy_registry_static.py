@@ -8,6 +8,7 @@ actual backtests may import a module.
 from __future__ import annotations
 
 import builtins
+import sys
 from pathlib import Path
 
 import pytest
@@ -785,3 +786,30 @@ def test_iter_strategy_files_skips_declared_aux_dirs(tmp_path: Path) -> None:
         (aux / f"{name}.py").write_text("X = 1\n", encoding="utf-8")
 
     assert iter_strategy_files(tmp_path) == []
+
+
+def test_registry_load_registers_each_strategy_under_its_own_name(tmp_path: Path) -> None:
+    """Survivor #13: two registry loads must register under distinct,
+    path-derived module names and keep distinct ``sys.modules`` entries. A
+    shared ``module_name = "strategy"`` would make the second load clobber
+    the first."""
+    from shared.strategy_registry import load_strategy_module
+
+    first_dir = tmp_path / "alpha_strategy"
+    first_dir.mkdir()
+    (first_dir / "alpha_strategy.py").write_text("VALUE = 'first'\n", encoding="utf-8")
+    second_dir = tmp_path / "beta_strategy"
+    second_dir.mkdir()
+    (second_dir / "beta_strategy.py").write_text("VALUE = 'second'\n", encoding="utf-8")
+
+    first = load_strategy_module(first_dir / "alpha_strategy.py", tmp_path)
+    second = load_strategy_module(second_dir / "beta_strategy.py", tmp_path)
+
+    assert first.__name__.startswith("strategy_alpha_strategy_")
+    assert second.__name__.startswith("strategy_beta_strategy_")
+    assert first.__name__ != second.__name__
+    assert sys.modules[first.__name__] is first
+    assert sys.modules[second.__name__] is second
+
+    del sys.modules[first.__name__]
+    del sys.modules[second.__name__]

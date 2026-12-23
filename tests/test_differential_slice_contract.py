@@ -19,9 +19,12 @@ makes that safe lives in this file, without the network:
 from __future__ import annotations
 
 import asyncio
+import lzma
 import re
+import struct
 import subprocess
 import sys
+import types
 from datetime import datetime, timezone
 from pathlib import Path
 
@@ -421,6 +424,376 @@ def test_a_complete_but_invalid_slice_fails_instead_of_becoming_a_download_error
     assert len(calls) == 1, "a contract violation is not a retryable download failure"
 
 
+# ───────────────────────────── the opt-in raw-day cache ─────────────────────
+
+
+_EURUSD_FACTOR = 100000
+
+
+def _encoded_candle_day(day: datetime) -> bytes:
+    """A valid Dukascopy daily m1 bi5 payload for ``day`` over the slice's buckets."""
+    records = []
+    for stamp in slice_grid():
+        if stamp.date() != day.date():
+            continue
+        for minute in range(15):
+            ts = stamp + pd.Timedelta(minutes=minute)
+            seconds = int((ts.to_pydatetime() - day).total_seconds())
+            records.append(
+                struct.pack(
+                    ">5if",
+                    seconds,
+                    round(1.18 * _EURUSD_FACTOR),
+                    round(1.18 * _EURUSD_FACTOR),
+                    round(1.1795 * _EURUSD_FACTOR),
+                    round(1.1805 * _EURUSD_FACTOR),
+                    1.0,
+                )
+            )
+    return lzma.compress(b"".join(records))
+
+
+def _slice_day_urls() -> dict[datetime, str]:
+    start = datetime.fromisoformat(SLICE_WINDOW_START)
+    end = datetime.fromisoformat(SLICE_WINDOW_END)
+    return dict(
+        dukascopy_native.generate_minute_urls(
+            "EURUSD", start, end, price_type="bid"
+        )
+    )
+
+
+def _raw_day_path(cache_dir: Path, day: datetime) -> Path:
+    """Pinned layout of a stored raw day (same tree as ``dukascopy/fetch.py``)."""
+    return (
+        cache_dir
+        / "EURUSD"
+        / "BID"
+        / f"{day.year:04d}"
+        / f"{day.month:02d}"
+        / f"{day.day:02d}.bi5"
+    )
+
+
+class _FakeAsyncSession:
+    def __init__(self, *args, **kwargs):
+        del args, kwargs
+
+    async def __aenter__(self):
+        return object()
+
+    async def __aexit__(self, exc_type, exc, tb):
+        del exc_type, exc, tb
+        return False
+
+
+def _install_slice_network(monkeypatch, payload_for_day):
+    """Replace the network edge with a per-day fake; no real network or sleeps."""
+    import data_tools.dukascopy.native as native
+
+    fake_aiohttp = types.SimpleNamespace(
+        TCPConnector=lambda *args, **kwargs: None,
+        ClientTimeout=lambda *args, **kwargs: None,
+        ClientSession=_FakeAsyncSession,
+    )
+    monkeypatch.setitem(sys.modules, "aiohttp", fake_aiohttp)
+    calls: list[str] = []
+    sleeps: list[float] = []
+
+    async def _fake_fetch_one(
+        session,
+        dt,
+        url,
+        semaphore,
+        max_retries=3,
+        *,
+        pause_event=None,
+        stop_event=None,
+    ):
+        del session, semaphore, max_retries, pause_event, stop_event
+        calls.append(url)
+        payload = payload_for_day(dt)
+        if payload is None:
+            return native.FetchResult(dt=dt, data=b"", throttle_signal=True)
+        return native.FetchResult(dt=dt, data=payload)
+
+    async def _no_sleep(delay_seconds, pause_event, stop_event):
+        del pause_event, stop_event
+        sleeps.append(delay_seconds)
+
+    monkeypatch.setattr(native, "_fetch_one", _fake_fetch_one)
+    monkeypatch.setattr(native, "_sleep_with_control", _no_sleep)
+    return calls, sleeps
+
+
+def _run_slice_fetch(cache_dir: Path, *, attempts: int = 1) -> pd.DataFrame:
+    return asyncio.run(
+        fetch_slice_frame(
+            batch_size=32,
+            pause_ms=0,
+            max_retries=0,
+            attempts=attempts,
+            retry_pause_seconds=0,
+            raw_cache_dir=cache_dir,
+        )
+    )
+
+
+def _prestore_trading_days(cache_dir: Path) -> dict[datetime, str]:
+    urls = _slice_day_urls()
+    for day in urls:
+        if day.weekday() <= 4:
+            path = _raw_day_path(cache_dir, day)
+            path.parent.mkdir(parents=True, exist_ok=True)
+            path.write_bytes(_encoded_candle_day(day))
+    return urls
+
+
+def _day_without_its_last_hour(day: datetime) -> bytes:
+    raw = lzma.decompress(_encoded_candle_day(day))
+    return lzma.compress(raw[: -60 * struct.calcsize(">5if")])
+
+
+@pytest.mark.parametrize("short_day", [0, -1], ids=["full-day", "last-partial-day"])
+def test_a_stored_short_day_is_replaced_by_the_next_attempt(tmp_path, monkeypatch, short_day):
+    """A readable but incomplete stored day must not fail every later run (#838)."""
+    cache = tmp_path / "raw"
+    urls = _prestore_trading_days(cache)
+    day = [day for day in urls if day.weekday() <= 4][short_day]
+    _raw_day_path(cache, day).write_bytes(_day_without_its_last_hour(day))
+    calls, _sleeps = _install_slice_network(
+        monkeypatch, lambda d: _encoded_candle_day(d) if d.weekday() <= 4 else None
+    )
+
+    frame = _run_slice_fetch(cache, attempts=2)
+
+    assert len(frame) == EXPECTED_SLICE_ROWS
+    requested = [url for url in calls if url in {urls[d] for d in urls if d.weekday() <= 4}]
+    assert requested == [urls[day]], "complete stored days must not be requested again"
+    assert _raw_day_path(cache, day).read_bytes() == _encoded_candle_day(day)
+
+
+def test_a_short_answer_on_the_last_attempt_is_not_left_in_the_cache(tmp_path, monkeypatch):
+    """The next run has to ask for the day again (#838)."""
+    cache = tmp_path / "raw"
+    urls = _prestore_trading_days(cache)
+    trading_days = [day for day in urls if day.weekday() <= 4]
+    short = trading_days[2]
+    _raw_day_path(cache, short).unlink()
+    _install_slice_network(
+        monkeypatch, lambda d: _day_without_its_last_hour(d) if d == short else None
+    )
+
+    with pytest.raises(SliceDownloadError, match="596 rows"):
+        _run_slice_fetch(cache, attempts=1)
+
+    assert {day for day in urls if _raw_day_path(cache, day).exists()} == {
+        day for day in trading_days if day != short
+    }
+
+
+def test_a_short_day_that_cannot_be_removed_stays_a_download_error(tmp_path, monkeypatch):
+    """Like every other cache fault: logged, and the bounded retry goes on (#838)."""
+    cache = tmp_path / "raw"
+    short = next(iter(_prestore_trading_days(cache)))
+    _raw_day_path(cache, short).write_bytes(_day_without_its_last_hour(short))
+    _install_slice_network(monkeypatch, lambda _day: None)
+
+    def _read_only(self, missing_ok=False):
+        del missing_ok
+        raise PermissionError(13, "read-only cache", str(self))
+
+    monkeypatch.setattr(Path, "unlink", _read_only)
+
+    with pytest.raises(SliceDownloadError, match="596 rows"):
+        _run_slice_fetch(cache, attempts=2)
+
+
+def test_raw_cache_paths_keep_the_instrument_of_other_urls(tmp_path):
+    """Tick files of two symbols for the same hour must not share a stored file."""
+    hour = datetime(2026, 2, 20, 13, tzinfo=timezone.utc)
+    paths = {
+        dukascopy_native._raw_cache_path(
+            tmp_path,
+            f"https://datafeed.dukascopy.com/datafeed/{symbol}/2026/01/20/13h_ticks.bi5",
+            hour,
+        )
+        for symbol in ("EURUSD", "GBPUSD")
+    }
+    assert len(paths) == 2
+    assert all(path.is_relative_to(tmp_path) for path in paths)
+
+
+def test_a_stored_raw_day_is_read_before_any_network_request(tmp_path, monkeypatch):
+    cache = tmp_path / "raw"
+    urls = _prestore_trading_days(cache)
+    calls, sleeps = _install_slice_network(monkeypatch, lambda _day: None)
+
+    async def _no_outer_sleep(_seconds):
+        raise AssertionError("the slice fetch must not pause through whole-window retries")
+
+    monkeypatch.setattr(asyncio, "sleep", _no_outer_sleep)
+
+    frame = _run_slice_fetch(cache, attempts=4)
+
+    assert len(frame) == EXPECTED_SLICE_ROWS
+    stored_urls = {url for day, url in urls.items() if day.weekday() <= 4}
+    assert not (set(calls) & stored_urls), "stored days must not be requested again"
+    assert set(calls) == {urls[day] for day in urls if day.weekday() > 4}
+    assert sleeps == []
+
+
+def test_partial_raw_cache_accumulates_until_the_slice_is_complete(tmp_path, monkeypatch):
+    cache = tmp_path / "raw"
+    urls = _slice_day_urls()
+    trading_days = [day for day in urls if day.weekday() <= 4]
+    first_success = set(trading_days[:3])
+
+    def first_payload(day):
+        return _encoded_candle_day(day) if day in first_success else None
+
+    _install_slice_network(monkeypatch, first_payload)
+    with pytest.raises(SliceDownloadError):
+        _run_slice_fetch(cache, attempts=1)
+
+    for day in urls:
+        assert _raw_day_path(cache, day).exists() is (day in first_success)
+    assert len(list(cache.rglob("*.bi5"))) == len(first_success)
+
+    def second_payload(day):
+        if day in first_success:
+            raise AssertionError("a stored day must not be fetched a second time")
+        return _encoded_candle_day(day) if day.weekday() <= 4 else b""
+
+    calls, _ = _install_slice_network(monkeypatch, second_payload)
+    frame = _run_slice_fetch(cache, attempts=2)
+
+    assert len(frame) == EXPECTED_SLICE_ROWS
+    expected_calls = {urls[day] for day in urls if day not in first_success}
+    assert set(calls) == expected_calls
+    assert len(list(cache.rglob("*.bi5"))) == len(trading_days)
+
+
+@pytest.mark.parametrize(
+    "corrupt",
+    [
+        b"",
+        b"not a compressed bi5",
+        b"<html>429 Too Many Requests</html>",
+        lzma.compress(b"\x00" * 7),
+    ],
+)
+def test_a_corrupt_stored_raw_day_is_refetched(tmp_path, monkeypatch, corrupt):
+    cache = tmp_path / "raw"
+    urls = _prestore_trading_days(cache)
+    target_day = next(day for day in urls if day.weekday() <= 4)
+    corrupt_path = _raw_day_path(cache, target_day)
+    corrupt_path.write_bytes(corrupt)
+
+    def payload(day):
+        return _encoded_candle_day(day) if day == target_day else None
+
+    calls, _ = _install_slice_network(monkeypatch, payload)
+    frame = _run_slice_fetch(cache, attempts=1)
+
+    assert len(frame) == EXPECTED_SLICE_ROWS
+    expected_calls = {urls[target_day]} | {
+        urls[day] for day in urls if day.weekday() > 4
+    }
+    assert set(calls) == expected_calls
+    assert corrupt_path.read_bytes() == _encoded_candle_day(target_day)
+
+
+def test_failed_empty_or_unparseable_responses_are_never_stored(tmp_path, monkeypatch):
+    cache = tmp_path / "raw"
+    urls = _slice_day_urls()
+    days = list(urls)
+    valid_day, empty_day, failed_day, html_day = days[:4]
+    payloads = {
+        valid_day: _encoded_candle_day(valid_day),
+        empty_day: b"",
+        failed_day: None,
+        html_day: b"<html>429 Too Many Requests</html>",
+    }
+
+    def payload(day):
+        return payloads.get(day, b"")
+
+    _install_slice_network(monkeypatch, payload)
+    start = datetime.fromisoformat(SLICE_WINDOW_START)
+    end = datetime.fromisoformat(SLICE_WINDOW_END)
+    frame = asyncio.run(
+        dukascopy_native.download_minute_candles(
+            "eurusd",
+            start,
+            end,
+            side="bid",
+            batch_size=32,
+            pause_ms=0,
+            max_retries=0,
+            raw_cache_dir=cache,
+        )
+    )
+
+    assert not frame.empty
+    assert _raw_day_path(cache, valid_day).read_bytes() == payloads[valid_day]
+    for day in urls:
+        if day != valid_day:
+            assert not _raw_day_path(cache, day).exists()
+    assert list(cache.rglob("*.tmp*")) == []
+
+
+def test_a_complete_slice_builds_from_stored_days_while_every_request_answers_429(
+    tmp_path, monkeypatch
+):
+    cache = tmp_path / "raw"
+    urls = _prestore_trading_days(cache)
+    calls, sleeps = _install_slice_network(monkeypatch, lambda _day: None)
+
+    async def _no_sleep(_seconds):
+        raise AssertionError("stored days must not wait through whole-window retries")
+
+    monkeypatch.setattr(asyncio, "sleep", _no_sleep)
+
+    frame = _run_slice_fetch(cache, attempts=4)
+
+    assert len(frame) == EXPECTED_SLICE_ROWS
+    assert sleeps == []
+    stored_urls = {urls[day] for day in urls if day.weekday() <= 4}
+    assert not (set(calls) & stored_urls)
+    # Saturday/Sunday are legitimately empty and cannot be stored, so only those
+    # days may still be asked for.
+    assert set(calls) == {urls[day] for day in urls if day.weekday() > 4}
+
+
+def test_the_raw_cache_is_opt_in_and_the_default_download_path_is_unchanged(
+    tmp_path, monkeypatch
+):
+    cache = tmp_path / "unused-cache"
+    urls = _prestore_trading_days(cache)
+    calls, _ = _install_slice_network(
+        monkeypatch,
+        lambda day: _encoded_candle_day(day) if day.weekday() <= 4 else b"",
+    )
+    start = datetime.fromisoformat(SLICE_WINDOW_START)
+    end = datetime.fromisoformat(SLICE_WINDOW_END)
+    minute = asyncio.run(
+        dukascopy_native.download_minute_candles(
+            "eurusd",
+            start,
+            end,
+            side="bid",
+            batch_size=32,
+            pause_ms=0,
+            max_retries=0,
+        )
+    )
+
+    assert set(calls) == set(urls.values()), "without opt-in every day is requested"
+    frame = slice_from_minute_bars(minute)
+    assert len(frame) == EXPECTED_SLICE_ROWS
+
+
 # ───────────────────────────── nothing is committed again ─────────────────────
 
 
@@ -551,6 +924,72 @@ def test_an_invalid_generated_slice_exits_one_and_writes_nothing(
     assert fetch_script.main(["--out", str(path), "--quiet"]) == 1
     assert not path.exists()
     assert "599 rows, expected 600" in capsys.readouterr().err
+
+
+@pytest.mark.parametrize(
+    ("cli_args", "expected_cache"),
+    [([], None), (["--raw-cache-dir", "{cache}"], "cache")],
+)
+def test_the_fetch_script_opts_into_the_raw_cache_only_when_asked(
+    tmp_path, monkeypatch, cli_args, expected_cache
+):
+    captured: dict[str, object] = {}
+    cache = tmp_path / "raw"
+
+    async def _download(**kwargs):
+        captured.update(kwargs)
+        return slice_like_frame()
+
+    monkeypatch.setattr(fetch_script, "fetch_slice_frame", _download)
+    args = [
+        str(cache) if arg == "{cache}" else arg for arg in cli_args
+    ]
+    out = tmp_path / "slice.csv"
+
+    assert (
+        fetch_script.main(["--out", str(out), "--quiet", *args]) == 0
+    )
+    assert captured["raw_cache_dir"] == (cache if expected_cache else None)
+
+
+def test_ci_caches_raw_days_separately_from_the_code_keyed_slice():
+    """Raw daily .bi5 files are finished history and keep their own cache key."""
+    workflow = (REPO_ROOT / ".github" / "workflows" / "ci.yml").read_text(encoding="utf-8")
+    sha_match = re.search(r"actions/cache@([0-9a-f]{40})", workflow)
+    assert sha_match is not None
+    sha = sha_match.group(1)
+    raw_restore = workflow.split(
+        "- name: Restore the differential slice raw days", 1
+    )[1].split("- name:", 1)[0]
+    raw_save = workflow.split(
+        "- name: Save the differential slice raw days", 1
+    )[1].split("- name:", 1)[0]
+    fetch_step = workflow.split(
+        "- name: Fetch the differential real-data slice", 1
+    )[1].split("- name:", 1)[0]
+
+    assert f"actions/cache/restore@{sha}" in raw_restore
+    assert f"actions/cache/save@{sha}" in raw_save
+    assert (
+        "DIFFERENTIAL_RAW_CACHE_DIR: ${{ github.workspace }}/.cache/differential/raw"
+        in workflow
+    )
+    for block in (raw_restore, raw_save):
+        assert "path: ${{ env.DIFFERENTIAL_RAW_CACHE_DIR }}" in block
+        assert "EURUSD-bid-2026-02-20T00-00-00Z_2026-03-02T06-00-00Z" in block
+        assert "hashFiles(" not in block
+        assert "data_tools/" not in block
+        assert "${{ github.run_id }}-${{ github.run_attempt }}" in block
+    assert "restore-keys:" in raw_restore
+    assert (
+        "differential-slice-raw-EURUSD-bid-2026-02-20T00-00-00Z_2026-03-02T06-00-00Z-"
+        in raw_restore.split("restore-keys:", 1)[1]
+    )
+    assert "if: always()" in raw_save
+    assert "raw_days_fetched" in raw_save
+    assert "--raw-cache-dir" in fetch_step
+    assert "secrets." not in raw_restore and "secrets." not in raw_save
+    assert "secrets." not in fetch_step
 
 
 def test_ci_requires_the_slice_only_when_the_fetch_succeeded():
