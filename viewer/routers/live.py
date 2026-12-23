@@ -38,6 +38,7 @@ from live_runner.deployment_validation import validate_deployment
 from live_runner.deployments_store import (
     LiveDeploymentInUseError,
     LiveDeploymentSubmissionClaim,
+    count_live_deployment_open_pending_entries,
     create_live_deployment,
     delete_live_deployment,
     get_live_deployment,
@@ -1205,9 +1206,9 @@ async def update_live_deployment_account_endpoint(
     """Re-point a deployment at a different broker account.
 
     Guarded on the DB side: the target must be a known account, the deployment
-    must not be ACTIVE, and no submission lease may leave an order in flight or
-    an outcome unknown. The target is re-verified against the broker here, the
-    same check arming performs.
+    must not be ACTIVE, no submission lease may leave an order in flight or an
+    outcome unknown, and no pending entry may still rest at the old account. The
+    target is re-verified against the broker here, the same check arming performs.
     """
     _log_live_endpoint_request(
         "/api/live/deployments/{deployment_id}/account",
@@ -1317,6 +1318,10 @@ async def update_live_deployment_account_endpoint(
     # a live lease would have refused the re-point, so counting every claim
     # overstates the accepted risk in the audit.
     acknowledged_leases = sum(1 for lease in pending_leases if lease.expired)
+    # Same for a pending entry that may still rest at the old broker (#835).
+    acknowledged_entries = await asyncio.to_thread(
+        count_live_deployment_open_pending_entries, deployment_id
+    )
 
     try:
         updated = await asyncio.to_thread(
@@ -1351,6 +1356,7 @@ async def update_live_deployment_account_endpoint(
         detail={
             "account_id": str(updated.account_id or ""),
             "unreconciled_submissions_acknowledged": acknowledged_leases,
+            "open_pending_entries_acknowledged": acknowledged_entries,
         },
     )
     return _serialize_live_deployment_payload(updated)

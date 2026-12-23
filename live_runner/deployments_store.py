@@ -13,6 +13,7 @@ from dataclasses import (
 from datetime import (
     datetime,
     timedelta,
+    timezone,
 )
 from typing import (
     Any,
@@ -29,6 +30,7 @@ from sqlalchemy.exc import (
     IntegrityError,
 )
 from sqlmodel import (
+    Session,
     col,
     select,
 )
@@ -625,6 +627,55 @@ class LiveDeploymentInUseError(RuntimeError):
 
 
 
+def _open_pending_entries(
+    session: Session, record: LiveDeploymentModel
+) -> list[dict[str, Any]]:
+    from live_runner.broker_reconciliation import open_pending_entries
+    from live_runner.ledger.store import live_account_order_expectation_rows
+
+    return open_pending_entries(
+        live_account_order_expectation_rows(session, record.account_id),
+        record.id,
+        now=datetime.now(timezone.utc),
+    )
+
+
+def count_live_deployment_open_pending_entries(deployment_id: str) -> int:
+    """How many of the deployment's pending entries may still rest at its broker."""
+    init_db()
+    with get_session() as session:
+        record = session.get(LiveDeploymentModel, str(deployment_id or "").strip())
+        return 0 if record is None else len(_open_pending_entries(session, record))
+
+
+def _settle_open_pending_entries(
+    session: Session, record: LiveDeploymentModel, *, acknowledged: bool
+) -> None:
+    """Refuse a move past an open pending entry, or end it once acknowledged (#835)."""
+    from live_runner.pending_entries import PENDING_ENTRY_ENDED_AT_KEY
+
+    entries = _open_pending_entries(session, record)
+    if not entries:
+        return
+    if not acknowledged:
+        orders = ", ".join(entry["broker_order_id"] for entry in entries)
+        raise ValueError(
+            f"Refusing to re-point: {len(entries)} pending entry order(s) may still "
+            f"rest at the old account ({orders}). Cancel them there, then wait for "
+            "the next reconciliation pass, or retry with "
+            "acknowledge_unreconciled_submissions=true"
+        )
+    ended_at = datetime.now(timezone.utc).isoformat()
+    for entry in entries:
+        signal = session.get(LiveSignalModel, entry["signal_id"])
+        if signal is not None:
+            signal.metadata_json = {
+                **(signal.metadata_json or {}),
+                PENDING_ENTRY_ENDED_AT_KEY: ended_at,
+            }
+            session.add(signal)
+
+
 def update_live_deployment_account(
     deployment_id: str,
     account_id: str,
@@ -645,7 +696,11 @@ def update_live_deployment_account(
       outcome was never observed, so whether that order reached the old account is
       unknown. The operator can verify the old account and retry with
       ``acknowledge_unreconciled=True``; the acknowledgement is audited by the
-      caller.
+      caller;
+    * a pending entry that may still rest at the old broker blocks it as well
+      (#835): its signal moves along, so reconciliation would look for the order
+      at the new broker and halt entries there. The same acknowledgement moves
+      the deployment and records the entry as ended.
 
     Returns None when the deployment does not exist.
 
@@ -741,6 +796,11 @@ def update_live_deployment_account(
                         )
                         & (LiveDeploymentSubmissionClaimModel.expires_at <= now)
                     )
+                )
+
+            if normalized_account != record.account_id:
+                _settle_open_pending_entries(
+                    session, record, acknowledged=acknowledge_unreconciled
                 )
 
             record.account_id = normalized_account

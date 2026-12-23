@@ -1071,7 +1071,14 @@ still raises `missing_working_order`. The expiry only extends the 7 days, it
 never shortens them
 (`live_runner/broker_reconciliation.py::_pending_entry_may_rest`). Once the
 broker reports it cancelled, expired, rejected or filled, the signal metadata
-is stamped `pending_entry_ended_at` and it is never expected again. The other
+is stamped `pending_entry_ended_at` and it is never expected again. Moving a
+deployment to another account is refused while it has such an entry, because
+the new broker never had the order and the missing order would halt entries
+there. Cancel the order at the old broker and wait for the next pass, or check
+the old account and move with `acknowledge_unreconciled_submissions=true`,
+which records the entry as ended. A deployment that was moved before this rule
+existed and is halted for that reason: check the old broker, then stop it and
+create a new one. The other
 order paths expire fast (cTrader `IMMEDIATE_OR_CANCEL`, and Alpaca market
 entries fill at the open or are rejected, they never rest unfilled; the
 adapter submits them `GTC` since 2026-11-25 only so the bracket/OTO SL/TP
