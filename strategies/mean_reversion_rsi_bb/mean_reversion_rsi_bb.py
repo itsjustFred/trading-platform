@@ -26,10 +26,11 @@ import numpy as np
 import pandas as pd
 
 from shared.strategy_markers import entry_exit_markers
+from shared.trading_start import first_entry_bar
 
 STRATEGY_META = {
     "name": "Overnight Gap Mean Reversion (Daily Proxy)",
-    "version": "2.0.0",
+    "version": "2.0.1",
     "source_url": "https://github.com/alexisbouley2/quantconnect/tree/main/strategies/overnight_gap_mean_reverse",
     "notes": (
         "Daily-expressible proxy of overnight_gap_mean_reverse "
@@ -90,6 +91,7 @@ def generate_signals(df: pd.DataFrame, params: dict):
     exit_reason = pd.Series(index=df.index, dtype="object")
 
     in_trade = False
+    first_entry = first_entry_bar(df)
     for i in range(len(df)):
         if in_trade:
             # Daily proxy for the 09:45 liquidate: flat after one bar.
@@ -97,7 +99,7 @@ def generate_signals(df: pd.DataFrame, params: dict):
             exit_reason.iloc[i] = "time_exit_next_open"
             in_trade = False
             continue
-        if bool(raw_signal.iloc[i]):
+        if i >= first_entry and bool(raw_signal.iloc[i]):
             in_trade = True
             entries.iloc[i] = True
             is_gap_up = bool(gap.iloc[i] > 0)

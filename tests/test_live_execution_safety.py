@@ -3625,13 +3625,16 @@ def test_ctrader_get_positions_qty_matches_volume_contract():
 
     positions = asyncio.run(adapter.get_positions())
 
+    # The broker's own open time (#662): reconciliation reads it from the row.
+    open_ms = broker.positions[800001].proto.tradeData.openTimestamp
+    assert open_ms > 0
     assert positions == [
         {"symbol": "EURUSD", "qty": pytest.approx(2500.0), "entry_price": pytest.approx(1.1),
          "current_price": 0.0, "unrealized_pnl": 0.0, "take_profit": 1.2,
-         "position_id": 800001},
+         "position_id": 800001, "open_ms": open_ms},
         {"symbol": "EURUSD", "qty": pytest.approx(-1000.0), "entry_price": pytest.approx(1.1),
          "current_price": 0.0, "unrealized_pnl": 0.0, "take_profit": None,
-         "position_id": 800002},
+         "position_id": 800002, "open_ms": open_ms},
     ]
 
 

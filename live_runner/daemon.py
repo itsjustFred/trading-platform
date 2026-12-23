@@ -143,6 +143,7 @@ from live_runner.exit_signals import (
     ensure_ledgers_match_broker,
     exit_instruction_from_metadata,
     exit_intent_metadata,
+    floor_exit_qty_to_step,
     is_exit_intent,
     is_exit_order,
     resolve_exit_order,
@@ -270,7 +271,6 @@ from shared.db.core import DatabaseFileUnresolvableError
 from shared.fill_keys import canonical_utc_timestamp
 from shared.heartbeat import run_heartbeat_loop, stop_heartbeat
 from shared.logging import ensure_log_dir, get_logger
-from shared.lot_grid import floor_qty_to_step
 from shared.models import (
     LiveAccountConfig,
     LiveBalanceRecord,
@@ -1701,17 +1701,7 @@ def _round_exit_qty_to_adapter_step(
         raise ValueError(
             f"exit quantity step for {symbol} must be a number, got {step_raw!r}"
         )
-    step = float(step_raw)
-    rounded = floor_qty_to_step(qty, step)
-    if rounded <= 0.0:
-        raise ExitBelowStepError(
-            f"Exit for {symbol} ignored: the requested {qty:g} is below the "
-            f"instrument's quantity step {step:g}; closing one step would close more "
-            "than this deployment owns or was asked to close.",
-            requested_qty=qty,
-            qty_step=step,
-        )
-    return rounded
+    return floor_exit_qty_to_step(symbol, qty=qty, step=float(step_raw))
 
 
 def _log_exit_below_step(

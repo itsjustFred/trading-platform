@@ -44,6 +44,9 @@ rule set if you want to keep both results.
 
 - **SQLite Storage:** Ergebnisse werden in `backtests.db` (Tabelle `grid_results`) gespeichert
 - **Heatmap-Daten:** Sharpe, CAGR, MaxDD, Win-Rate pro Kombination
+- **Stats-Konvention:** Jede Zelle meldet die vollständigen kanonischen Stats,
+  annualisiert mit der Asset-Klasse aus dem OHLCV-Manifest — siehe
+  "Grid stats convention" in `docs/backtest_matrix.md`
 - **CSV:** `grid_matrix.csv` pro Grid-Run; `matrix_matrix.csv` / `matrix_daily_equity.csv` im Matrix-Runner
 
 ## GridRecord Model
