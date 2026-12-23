@@ -17,9 +17,13 @@ These cover the three silent-skip defects of Cleanup 17-B:
 from __future__ import annotations
 
 import importlib.util
+import subprocess
+import sys
 from pathlib import Path
 
 import pytest
+
+from tests.conftest import sandboxed_env
 
 
 def _load_gate():
@@ -286,3 +290,46 @@ def test_missing_dataset_message_names_the_requested_window(gate):
     message = str(excinfo.value)
     assert "US500/1h" in message
     assert "2025-04-01..2025-06-30" in message
+
+
+def test_directory_conftest_gates_every_file_when_paths_are_mixed(tmp_path):
+    """A directory's conftest fixtures must reach all of its files, in any argument order.
+
+    pytest 9.1.0 and 9.1.1 lost them for ``tests/strategies/a.py tests/b.py
+    tests/strategies/c.py`` (pytest #14635): the data gate silently did not run for the
+    last file, which then errored on missing data instead of skipping.
+    """
+    suite = tmp_path / "tests"
+    gated = suite / "gated"
+    gated.mkdir(parents=True)
+    (tmp_path / "pytest.ini").write_text("[pytest]\n", encoding="utf-8")
+    (suite / "__init__.py").write_text("", encoding="utf-8")
+    (gated / "conftest.py").write_text(
+        "import pytest\n\n\n"
+        "@pytest.fixture(autouse=True, scope='module')\n"
+        "def gate():\n"
+        "    pytest.skip('gate ran')\n",
+        encoding="utf-8",
+    )
+    for name in ("test_first.py", "test_last.py"):
+        (gated / name).write_text(
+            "def test_needs_gate():\n    raise AssertionError('gate did not run')\n",
+            encoding="utf-8",
+        )
+    (suite / "test_between.py").write_text("def test_plain():\n    pass\n", encoding="utf-8")
+
+    result = subprocess.run(
+        [
+            sys.executable, "-m", "pytest", "-q", "-p", "no:cacheprovider",
+            "tests/gated/test_first.py", "tests/test_between.py", "tests/gated/test_last.py",
+        ],
+        cwd=tmp_path,
+        env=sandboxed_env(),
+        capture_output=True,
+        text=True,
+        timeout=120,
+        check=False,
+    )
+
+    assert result.returncode == 0, result.stdout + result.stderr
+    assert "1 passed, 2 skipped" in result.stdout
