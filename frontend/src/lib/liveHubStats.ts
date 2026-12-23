@@ -1,7 +1,7 @@
 /** The Live Hub card's stats when the server's stats endpoint is unavailable. */
 import type { LiveBalanceRecord, LiveTradeSlippage } from "../api/types.ts";
 import { incompleteReasonFor } from "./liveDetailStats.ts";
-import { calculateRealizedTradeStats } from "./livePositionMath.ts";
+import { summarizeFillRealizedPnl } from "./livePositionMath.ts";
 
 export type LiveHubAccountStats = {
   tradesCount: number;
@@ -20,7 +20,6 @@ export function buildLiveHubFallbackStats(
   balances: LiveBalanceRecord[],
   trades: LiveTradeSlippage[] | null,
   openPositions: number | null,
-  pipValueRequired: boolean,
 ): LiveHubAccountStats {
   const sparkline = balances
     .map((item) => Number(item.equity ?? Number.NaN))
@@ -38,20 +37,30 @@ export function buildLiveHubFallbackStats(
     };
   }
 
-  const tradesCount = trades.length;
-  const realized = calculateRealizedTradeStats(trades, { pipValueRequired });
-  const winRate = tradesCount > 0 ? (realized.winningTrades / tradesCount) * 100 : 0;
+  // #799: the server already computed each closing fill's realized PnL, so
+  // the fallback counts closed round trips rather than fills.
+  const realized = summarizeFillRealizedPnl(trades);
   const reason = incompleteReasonFor(realized);
-  // A missing pip value leaves the win/loss counts measured; an unpriced fill does not.
-  const unknownKeys = realized.complete ? ["total_pnl"] : ["total_pnl", "win_rate"];
+  const decided = realized.winningTrades + realized.losingTrades;
+  // NaN > 0 is false: an incomplete result has no win rate either.
+  const winRate = decided > 0 ? (realized.winningTrades / decided) * 100 : Number.NaN;
+  const missingReasons: Record<string, string> = {};
+  if (!realized.complete) {
+    const incomplete = reason ?? "some fills have an unknown price";
+    for (const key of FALLBACK_STAT_KEYS) missingReasons[key] = incomplete;
+  } else {
+    if (decided === 0) missingReasons.win_rate = "no closed round trips";
+    if (!realized.pipComplete) {
+      missingReasons.total_pnl = reason ?? "a closing fill has no stored pip value";
+    }
+  }
 
   return {
-    tradesCount,
+    tradesCount: decided,
     winRate,
     totalPnl: realized.totalPnl,
     openPositions,
     sparkline,
-    missingReasons:
-      reason === null ? {} : Object.fromEntries(unknownKeys.map((key) => [key, reason])),
+    missingReasons,
   };
 }

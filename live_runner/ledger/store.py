@@ -4286,6 +4286,7 @@ def _serialize_live_signal_execution_rows(rows: Iterable[Any]) -> list[dict[str,
                 "order_submitted_at": signal.order_submitted_at,
                 "broker_ack_at": signal.broker_ack_at,
                 "broker_order_id": execution.broker_order_id,
+                "broker_position_id": execution.broker_position_id,
                 "signal_metadata": signal.metadata_json or {},
             }
         )

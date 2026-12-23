@@ -47,6 +47,9 @@ class BrokerFacts:
     #: Whether a ledger ``filled_qty`` unit is NOT one account-currency unit per
     #: 1.0 price move, so realized money needs each fill's ``pip_value`` (#784).
     fills_need_pip_value: bool
+    #: Whether an account can hold several positions in one symbol (hedging), so
+    #: a fill moves its own position and not the account's net (#799).
+    accounts_can_hedge: bool
 
 
 BROKER_FACTS: dict[str, BrokerFacts] = {
@@ -75,6 +78,7 @@ BROKER_FACTS: dict[str, BrokerFacts] = {
         supports_market_data_stream=True,
         # Shares/coins in a USD account.
         fills_need_pip_value=False,
+        accounts_can_hedge=False,
     ),
     "ctrader": BrokerFacts(
         name="ctrader",
@@ -96,6 +100,7 @@ BROKER_FACTS: dict[str, BrokerFacts] = {
         supports_market_data_stream=False,
         # 0.01-lot steps, quoted in any currency.
         fills_need_pip_value=True,
+        accounts_can_hedge=True,
     ),
 }
 
