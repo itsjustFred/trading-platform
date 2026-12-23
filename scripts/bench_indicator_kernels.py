@@ -42,7 +42,7 @@ _guard.ensure_own_checkout("bench_indicator_kernels")
 import numpy as np
 
 import shared  # noqa: F401
-from shared.indicators import core
+from shared.indicators import core, presets
 
 
 def _bench(fn, *args, reps: int) -> tuple[float, float]:
@@ -89,6 +89,24 @@ def main() -> int:
             "supertrend ta",
             core._supertrend_ta_kernel_py,
             core._supertrend_ta_kernel_nb,
+            (src, close, atr, 3.0),
+        ),
+        (
+            "wilder smoother",
+            core._rma_valid_kernel_py,
+            core._rma_valid_kernel_nb,
+            (atr, 14, 1.0, 13.0, 14.0),
+        ),
+        (
+            "ema smoother (pine)",
+            core._ema_valid_kernel_py,
+            core._ema_valid_kernel_nb,
+            (close, 14, 100.0, 2.0 / 15.0, True),
+        ),
+        (
+            "superosc bands",
+            presets._superosc_bands_kernel_py,
+            presets._superosc_bands_kernel_nb,
             (src, close, atr, 3.0),
         ),
     ]
