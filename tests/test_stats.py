@@ -1793,3 +1793,74 @@ def test_an_artifact_without_a_record_keeps_the_old_lookup():
 
     assert context["data_source"] == "yfinance"
     assert context["symbol_venues"] == {}
+
+
+def _result_with_curve(points: list[tuple[str, float]], symbol: str = "SPY") -> BacktestResult:
+    return BacktestResult(
+        meta=BacktestMeta(
+            id="x",
+            created_at="2024-01-01T00:00:00+00:00",
+            engine="native",
+            initial_capital=100.0,
+            data={"symbols": [symbol]},
+        ),
+        trades=[],
+        equity_curve=[EquityPoint(time=time, equity=equity) for time, equity in points],
+        stats={},
+    )
+
+
+def test_daily_returns_for_result_are_the_returns_behind_its_sharpe():
+    """Tuesday has no point and Sunday is no SPY session (#282)."""
+    from runner.stats import daily_returns_for_result
+
+    returns = daily_returns_for_result(
+        _result_with_curve(
+            [
+                ("2024-01-05T21:00:00+00:00", 100.0),
+                ("2024-01-07T21:00:00+00:00", 101.0),
+                ("2024-01-08T21:00:00+00:00", 102.0),
+                ("2024-01-10T21:00:00+00:00", 51.0),
+            ]
+        )
+    )
+
+    assert returns is not None
+    assert [day.date().isoformat() for day in returns.index] == [
+        "2024-01-08",
+        "2024-01-09",
+        "2024-01-10",
+    ]
+    assert returns.tolist() == pytest.approx([0.02, 0.0, -0.5])
+
+
+def test_daily_returns_for_result_end_at_ruin():
+    from runner.stats import daily_returns_for_result
+
+    returns = daily_returns_for_result(
+        _result_with_curve(
+            [
+                ("2024-01-08T21:00:00+00:00", 100.0),
+                ("2024-01-09T21:00:00+00:00", 0.0),
+                ("2024-01-10T21:00:00+00:00", 80.0),
+            ]
+        )
+    )
+
+    assert returns is not None
+    assert returns.tolist() == [-1.0]
+
+
+@pytest.mark.parametrize(
+    "points",
+    [
+        [],
+        [("2024-01-08T21:00:00+00:00", 100.0)],
+        [("bar-1", 100.0), ("bar-2", 101.0), ("bar-3", 99.0)],
+    ],
+    ids=["empty", "one_point", "no_clock"],
+)
+def test_a_result_without_dated_returns_has_none(points):
+    from runner.stats import daily_returns_for_result
+
+    assert daily_returns_for_result(_result_with_curve(points)) is None
