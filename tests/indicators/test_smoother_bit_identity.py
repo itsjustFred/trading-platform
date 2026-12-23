@@ -368,10 +368,19 @@ def test_superosc_bands(mode, seed):
             _assert_same_bits(a, e)
 
 
-def test_superosc_bands_keep_the_signed_zero_of_a_tie(mode):
-    # ``min(raw, prev)`` returns ``raw`` on a tie, also for 0.0 vs -0.0.
+@pytest.mark.parametrize(
+    "atr",
+    [
+        # src + atr alternates 0.0 / -0.0: ties on the upper band.
+        np.array([0.0, -0.0, 0.0, -0.0]),
+        # src - atr alternates 0.0 / -0.0: ties on the lower band.
+        np.zeros(4),
+    ],
+    ids=["upper", "lower"],
+)
+def test_superosc_bands_keep_the_signed_zero_of_a_tie(mode, atr):
+    # ``min``/``max(raw, prev)`` return ``raw`` on a tie, also 0.0 vs -0.0.
     src = np.array([0.0, -0.0, 0.0, -0.0])
-    atr = np.array([0.0, -0.0, 0.0, -0.0])
     for close in (np.full(4, -1.0), np.full(4, 1.0)):
         expected = _frozen_superosc_bands(src, close, atr, 1.0)
         actual = _numba.call_for_length(
@@ -388,12 +397,16 @@ def test_superosc_bands_keep_the_signed_zero_of_a_tie(mode):
             _assert_same_bits(a, e)
 
 
-def test_superosc_refuses_high_low_shorter_than_close(mode):
+def test_superosc_needs_high_low_for_every_close_bar(mode):
     close = pd.Series(np.arange(30, dtype=float) + 100.0)
+    one_short = close.iloc[:-1]
     with pytest.raises(IndexError):
         presets.superosc_luxalgo(
-            close.iloc[:20] + 1.0, close.iloc[:20] - 1.0, close, 3, 2.0
+            one_short + 1.0, one_short - 1.0, close, 3, 2.0
         )
+    equal = presets.superosc_luxalgo(close + 1.0, close - 1.0, close, 3, 2.0)
+    assert len(equal) == len(close)
+    assert np.isfinite(equal.iloc[-1])
 
 
 # ── Dispatch ────────────────────────────────────────────────────────────
@@ -427,7 +440,20 @@ def _run_all(smoother_bars: int, superosc_bars: int) -> None:
     presets.superosc_luxalgo(close + 1.0, close - 1.0, close, 10, 2.0)
 
 
-def test_short_frames_never_touch_the_compiler(compiled_calls):
+@pytest.mark.parametrize("bars", [20, 1_000])
+def test_live_windows_never_touch_the_compiler(compiled_calls, bars):
+    # Fixed sizes on purpose: relative to the thresholds, a threshold of 0
+    # would leave an empty frame that reaches no kernel at all.
+    _run_all(bars, bars)
+    close = pd.Series(100.0 + np.sin(np.arange(bars)))
+    core.rma(close, 14, seed="first", skipna=True)
+    core.ema(close, 14, seed="first", skipna=True)
+    assert compiled_calls == []
+
+
+def test_frames_just_below_the_thresholds_never_touch_the_compiler(
+    compiled_calls,
+):
     _run_all(
         core.SMOOTHER_MIN_COMPILED_BARS - 1,
         presets.SUPEROSC_MIN_COMPILED_BARS - 1,
