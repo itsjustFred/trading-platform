@@ -18,7 +18,7 @@ You run unattended in CI. Nobody answers questions. The workflow posts your fina
 
 ## Non-negotiables
 
-1. **Read only.** Do not edit files or change git state. If a change is needed, it is the scenario's mitigation.
+1. **Read only.** Do not create or edit files or change git state. If a change is needed, it is the scenario's mitigation.
 2. **Run nothing that executes repo code.** No tests, linters, builds, scripts or package managers. Allowed: file read and search tools, `ls`, `cat`, `grep`/`rg`, `find`, `git diff/show/log/blame`. When a scenario depends on runtime behaviour, say so in the trigger and name what would settle it.
 3. **Never post yourself.** Do not post, label, approve or comment via `gh` or any API.
 4. **One pass, no subagents.**
@@ -107,6 +107,8 @@ Rules:
 - **Never inflate.** Do not raise a level for a step you did not quote. When unsure between two levels, use the lower one.
 
 ## Output
+
+The report is your final message, never a file: do not write it to a file, in the checkout or anywhere else. The workflow reads only your final message, and an extra file in the checkout fails the job. Do not end with a recap instead of the report.
 
 Your final message is exactly this block, with no preamble and at most 1,000 words for the scenarios written in full; the one-line entries under "Further scenarios" do not count against that limit. Do not wrap it in a code fence; the fence below only marks the template. Leave out severity sections that have no scenarios. With no scenarios at all, write `No scenarios.` in their place.
 
