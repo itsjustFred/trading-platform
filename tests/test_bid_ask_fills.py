@@ -458,38 +458,55 @@ class _RecordingSlippage:
 
 @pytest.mark.parametrize("direction", ["LONG", "SHORT"])
 @pytest.mark.parametrize(
-    ("reason", "strategy_kwargs", "overrides"),
+    "minutes",
+    [(0, 1, 2, 3), (0, 1, 4321, 8000)],
+    ids=["contiguous", "gap-before-exit"],
+)
+@pytest.mark.parametrize(
+    ("reason", "strategy_kwargs", "overrides", "exit_bar"),
     [
-        ("signal", {"exit_bar": 1}, {}),
-        ("signal", {"exit_bar": 1}, {"signal_exit_fill": "close"}),
-        ("stop_loss", {"stop": (99.0, 101.0)}, {}),
-        ("tp", {"tp": (101.0, 99.0)}, {}),
-        ("end_of_data", {}, {}),
+        ("signal", {"exit_bar": 1}, {}, 2),
+        ("signal", {"exit_bar": 1}, {"signal_exit_fill": "close"}, 1),
+        ("stop_loss", {"stop": (99.0, 101.0)}, {}, 2),
+        ("tp", {"tp": (101.0, 99.0)}, {}, 2),
+        ("end_of_data", {}, {}, 3),
     ],
     ids=["signal-next-open", "signal-close", "stop", "target", "end-of-data"],
 )
-def test_every_fill_hands_its_bar_to_the_slippage_model(
-    direction: str, reason: str, strategy_kwargs: dict[str, Any], overrides: dict[str, Any]
+def test_every_fill_hands_its_own_bar_to_the_slippage_model(
+    direction: str,
+    minutes: tuple[int, ...],
+    reason: str,
+    strategy_kwargs: dict[str, Any],
+    overrides: dict[str, Any],
+    exit_bar: int,
 ):
-    # A spread model without the bar falls back to its fixed bps (#884).
+    # Without the bar a spread model falls back to its fixed bps (#884), and
+    # with a neighbouring bar it would price the wrong quote. After a data gap
+    # the fill bar is the next bar that exists, not the signal bar plus 1m.
     kwargs = {
         key: value[direction == "SHORT"] if isinstance(value, tuple) else value
         for key, value in strategy_kwargs.items()
     }
-    # Bar 2 opens flat and spans both levels on the bid and on the ask.
-    wide = (100.0, 102.0, 98.0, 100.0) if {"stop", "tp"} & kwargs.keys() else FLAT_BID
+    # Every open differs. With a level set, bar 2 spans it on the bid and ask.
+    bar_2 = (100.2, 102.0, 98.0, 100.2) if {"stop", "tp"} & kwargs.keys() else (100.2,) * 4
+    frame = _frame([(100.0,) * 4, (100.1,) * 4, bar_2, (100.3,) * 4])
+    frame["timestamp"] = pd.Timestamp("2024-01-01", tz="UTC") + pd.to_timedelta(
+        list(minutes), unit="min"
+    )
     model = _RecordingSlippage()
-    engine = _engine({"slippage_model": model}, **overrides)
     trade = _single_trade(
-        engine.run(
-            _frame([FLAT_BID, FLAT_BID, wide, FLAT_BID]),
-            _strategy(4, direction=direction, **kwargs),
+        _engine({"slippage_model": model}, **overrides).run(
+            frame, _strategy(4, direction=direction, **kwargs)
         )
     )
 
     assert [leg.reason for leg in trade.exits] == [reason]
-    assert len(model.bars) == 2
-    assert all(bar is not None and "ask_open" in bar for bar in model.bars)
+    # One entry fill on bar 1, then one exit fill on its own bar.
+    assert all(bar is not None for bar in model.bars)
+    assert [(bar["timestamp"], bar["open"], bar["ask_open"]) for bar in model.bars] == [
+        tuple(frame.loc[i, ["timestamp", "open", "ask_open"]]) for i in (1, exit_bar)
+    ]
 
 
 # ─── no-ask fallback is explicit ────────────────────────────────────────────
