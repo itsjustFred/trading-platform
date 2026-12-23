@@ -1368,7 +1368,8 @@ of an imported module, or one parameter, and the code is `experimental` again.
 The import closure of a strategy or a processor is the set of repository modules
 reached from its `import` statements, transitively, those inside functions
 included, plus the packages they live in (their `__init__.py` runs on import, and
-`signal_bots/__init__.py` imports every bot). Standard-library and third-party
+`signal_bots/__init__.py` imports every bot). `from package import *` binds every
+direct submodule of a package whose `__init__.py` mentions `__all__`. Standard-library and third-party
 modules are not bound, nor are files the code reads or loads by path (config,
 data, templates). Imports that are not static (`importlib`, `__import__`) are not
 visible to the gate and are a reviewer responsibility. A module that resolves
@@ -1458,7 +1459,10 @@ promoted code.
   A change that keeps the mtime refuses until the file is loaded again, by a
   restart or for another deployment of the same strategy.
 - Modules a strategy imports are never re-read. After changing one, record the
-  promotion again **and** restart the daemon.
+  promotion again **and** restart the daemon. This includes a strategy file that
+  another strategy or a bot imports: the re-read file does not replace the
+  imported module, so entries of every deployment that binds the file are refused
+  until the restart.
 - The viewer and preflight judge the files on disk only. A passing viewer
   check does not say the running daemon has loaded that code.
 

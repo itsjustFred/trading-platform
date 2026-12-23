@@ -28,8 +28,13 @@ REPOSITORY_ROOT = Path(__file__).resolve().parent.parent
 #: Directory names below the root that never hold platform code.
 _SKIPPED_PARTS = frozenset({".venv", "venv", "site-packages", "node_modules", "tests"})
 
-#: Resolved source path -> the SHA256 values this process is running it as.
+#: Resolved source path -> the SHA256 values this process imported it as. An
+#: imported module keeps running for whoever imported it, so nothing is removed.
 _LOADED: dict[str, set[str]] = {}
+#: Resolved source path -> the SHA256 it was last executed as by path. Separate
+#: from the imports: a strategy file can be both (another strategy imports it),
+#: and loading it by path again does not touch the imported module (#836).
+_EXECUTED: dict[str, str] = {}
 
 
 class _RecordingLoader(importlib.machinery.SourceFileLoader):
@@ -98,15 +103,18 @@ def record_executed(path: Path | str, source_bytes: bytes) -> None:
     """Record that this process now runs ``path`` as ``source_bytes``.
 
     For files loaded by path (strategies), which are re-loaded when they change:
-    the newest successful load replaces what was recorded for the file. Call it
-    only after the execution succeeded, with exactly the bytes that were compiled.
+    the newest successful load replaces the previous one, but not what the file
+    was imported as. Call it only after the execution succeeded, with exactly the
+    bytes that were compiled.
     """
-    _LOADED[str(Path(path).resolve())] = {hashlib.sha256(source_bytes).hexdigest()}
+    _EXECUTED[str(Path(path).resolve())] = hashlib.sha256(source_bytes).hexdigest()
 
 
 def loaded_sha256(path: Path | str) -> frozenset[str]:
     """The hashes this process is running ``path`` as; empty if never recorded."""
-    return frozenset(_LOADED.get(str(Path(path).resolve()), ()))
+    key = str(Path(path).resolve())
+    executed = _EXECUTED.get(key)
+    return frozenset(_LOADED.get(key, ())) | ({executed} if executed else frozenset())
 
 
 def stale_files(current: Mapping[Path, str]) -> list[Path]:
@@ -119,8 +127,8 @@ def stale_files(current: Mapping[Path, str]) -> list[Path]:
     stale: list[Path] = []
     for path, digest in current.items():
         key = str(path.resolve())
-        recorded = _LOADED.get(key)
-        if recorded is None:
+        recorded = loaded_sha256(path)
+        if not recorded:
             if unrecorded is None:
                 unrecorded = _imported_files()
             if key in unrecorded:
