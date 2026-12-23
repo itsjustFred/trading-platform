@@ -4398,7 +4398,19 @@ class CTraderLiveAdapter(BaseLiveAdapter, CTraderBrokerCloseScan):
             # The position this fill belongs to (#422): on a hedging book it is
             # the entry->position record the exit resolver prefers.
             broker_position_id=_deal_position_id_or_none(deal),
+            # #784: best-effort cached value; NULL when the lookup has not
+            # resolved yet - the viewer reports the money as unknown.
+            pip_value=self._ledger_pip_value_for_fill(deal_symbol),
         )
+
+    def _remember_if_unvalued(
+        self, execution: LiveExecution, deal: Any, *, broker_order_id: str, order: Any | None
+    ) -> None:
+        """Queue a recovered deal booked without a pip value for the backfill (#784)."""
+        if execution.pip_value is not None:
+            return
+        symbol = self._reconciled_deal_symbol(deal, broker_order_id=broker_order_id, order=order)
+        self._remember_unvalued_ledger_row(symbol or "", execution.id)
 
     async def _persist_recovered_deals(
         self,
@@ -4459,6 +4471,10 @@ class CTraderLiveAdapter(BaseLiveAdapter, CTraderBrokerCloseScan):
                 )
             ).stored
             if persisted:
+                self._remember_if_unvalued(
+                    execution, deal, broker_order_id=broker_order_id, order=details_order
+                )
+            if persisted:
                 recovered += 1
                 logger.info(
                     "Reconciled missed cTrader fill",
@@ -4474,6 +4490,7 @@ class CTraderLiveAdapter(BaseLiveAdapter, CTraderBrokerCloseScan):
         return recovered
 
     async def disconnect(self) -> None:
+        self._cancel_ledger_pip_value_tasks()
         client = self._client
         loop = self._loop
         self._client = None
@@ -5733,6 +5750,9 @@ class CTraderLiveAdapter(BaseLiveAdapter, CTraderBrokerCloseScan):
         value = units_per_qty * rate
         if not math.isfinite(value) or value <= 0:
             raise ValueError(f"cTrader pip value for {upper!r} is not positive: {value!r}")
+        # #784: every resolved value also warms the ledger cache the fill
+        # booking path reads, so entries sized here stamp their executions.
+        self._note_pip_value_for_ledger(upper, value)
         return LivePipValue(
             value=value,
             units_per_qty=units_per_qty,
@@ -7884,6 +7904,9 @@ class CTraderLiveAdapter(BaseLiveAdapter, CTraderBrokerCloseScan):
         }
         if position_id > 0:
             row["position_id"] = position_id
+        # Reconciliation waits before paging for a seconds-old position (#662).
+        if open_ms is not None:
+            row["open_ms"] = open_ms
         return {
             "row": row,
             "symbol": normalized_symbol,
@@ -8101,6 +8124,9 @@ class CTraderLiveAdapter(BaseLiveAdapter, CTraderBrokerCloseScan):
             broker_position_id=_deal_position_id_or_none(deal),
             order_type=self._order_type_name(order),
             requested_qty=self._requested_order_qty(order, fill_symbol),
+            # #784: best-effort cached value; NULL when the lookup has not
+            # resolved yet - the viewer reports the money as unknown.
+            pip_value=self._ledger_pip_value_for_fill(fill_symbol),
         )
         # P1's amendment semantics, not a second insert: the same key with a *larger*
         # quantity amends the stored row, the same quantity is a redelivery, and nothing is
@@ -8118,6 +8144,8 @@ class CTraderLiveAdapter(BaseLiveAdapter, CTraderBrokerCloseScan):
                 account_id=self.account_config_id,
             )
         ).stored
+        if persisted and execution.pip_value is None:
+            self._remember_unvalued_ledger_row(fill_symbol, execution.id)
         if not persisted:
             # Either a redelivery of a fill already stored, or - when deals arrive out of order -
             # a fill the broker's cumulative cap has no room for yet (a later deal with a larger

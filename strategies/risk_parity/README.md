@@ -10,6 +10,7 @@
 
 ## Quelle
 - Original: Python-Strategie im Repository, inspiriert durch `desenyon/RiskParityAlpha`
+- Version: 1.2.1 (ein Entry aus dem Warm-up vor dem Trading-Start oeffnet keine simulierte Position mehr, #849)
 - Konvertiert: 2026-03-08
 - Umbenannt/umetikettiert: 2026-09-02 (Cleanup #35)
 

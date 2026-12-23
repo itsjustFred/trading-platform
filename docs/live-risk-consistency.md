@@ -351,7 +351,9 @@ vs. signal price), `execution_slippage_bps` (fill vs. the same quote) and `sprea
 `NULL` when their inputs are missing. Only `signal_delay_bps + execution_slippage_bps`
 gives the total cost - the spread sits in both terms and would be counted twice. A fill
 without a usable quote snapshot sets `quote_snapshot_missing=true` - missing data is
-marked, never read as 0.
+marked, never read as 0. The Live pages' **Slippage** money column uses the opposite
+sign convention to these adverse-positive bps: positive means in our favour (better than
+the signal price), negative means worse (#799).
 
 ## Pre-Submit Hard Caps (#302)
 
