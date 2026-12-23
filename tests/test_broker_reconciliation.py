@@ -3,6 +3,7 @@ from __future__ import annotations
 
 import asyncio
 import json
+import threading
 import time
 from datetime import datetime, timedelta, timezone
 from pathlib import Path
@@ -137,6 +138,27 @@ def _manager(tmp_path: Path, halted: list[str]) -> BrokerReconciliationManager:
 
 def _reconcile(manager: BrokerReconciliationManager, deployments, adapters):
     return asyncio.run(manager.reconcile_once(deployments, adapters))
+
+
+#: How long a wedged read blocks if the test never releases it. A test releases it
+#: once its passes are done, so only a pass that waits for the read gets this far.
+_WEDGE_BACKSTOP_SECONDS = 30.0
+
+
+def _run_then_release(passes, release: threading.Event):
+    """Run ``passes``, then free the worker thread a wedged read is blocking.
+
+    ``asyncio.run`` joins the executor's threads on the way out, so a read that is
+    still wedged when the passes return would cost its full wait there.
+    """
+
+    async def _main():
+        try:
+            return await passes
+        finally:
+            release.set()
+
+    return asyncio.run(_main())
 
 
 def test_clean_account_reconciles_and_writes_report(isolated_db, tmp_path) -> None:
@@ -2390,9 +2412,6 @@ def test_a_timed_out_resolver_read_blocks_the_next_lots_lookup(
         for f in report.position_findings
     )
 
-    # Let the orphaned read finish so the loop closes cleanly.
-    asyncio.run(asyncio.sleep(2.2))
-
 
 def test_persisted_id_from_another_symbol_is_not_trusted(
     isolated_db, tmp_path
@@ -3567,9 +3586,6 @@ def test_a_hung_account_type_read_cannot_stall_the_loop(
         for record in caplog.records
     )
 
-    # Let the orphaned read finish so the loop closes cleanly.
-    asyncio.run(asyncio.sleep(1.1))
-
 
 def test_unchanged_position_findings_never_page(
     isolated_db, tmp_path, monkeypatch
@@ -4428,10 +4444,10 @@ def test_a_wedged_ledger_read_fails_closed_instead_of_hanging(
         DEPLOYMENT_ID, qty=10.0, broker_order_id="ord-a", position_id=None
     )
 
-    def wedged(account_id: str):
-        import threading
+    release = threading.Event()
 
-        threading.Event().wait(30)
+    def wedged(account_id: str):
+        release.wait(_WEDGE_BACKSTOP_SECONDS)
         return []
 
     monkeypatch.setattr(
@@ -4451,7 +4467,9 @@ def test_a_wedged_ledger_read_fails_closed_instead_of_hanging(
     )
     manager = _manager(tmp_path, [])
 
-    report = _reconcile(manager, [deployment], {ACCOUNT_ID: adapter})[ACCOUNT_ID]
+    report = _run_then_release(
+        manager.reconcile_once([deployment], {ACCOUNT_ID: adapter}), release
+    )[ACCOUNT_ID]
 
     # The pass completed: the read failed closed as an unreadable attribution,
     # the net floor still ran, and the account is readable.
@@ -4488,10 +4506,10 @@ def test_a_timed_out_prefetched_read_blocks_the_next_pass(
         DEPLOYMENT_ID, qty=10.0, broker_order_id="ord-a", position_id=None
     )
 
-    def wedged(account_id: str):
-        import threading
+    release = threading.Event()
 
-        threading.Event().wait(2)
+    def wedged(account_id: str):
+        release.wait(_WEDGE_BACKSTOP_SECONDS)
         return []
 
     monkeypatch.setattr(
@@ -4519,7 +4537,7 @@ def test_a_timed_out_prefetched_read_blocks_the_next_pass(
             for report in (first[ACCOUNT_ID], second[ACCOUNT_ID])
         ]
 
-    first_findings, second_findings = asyncio.run(two_passes())
+    first_findings, second_findings = _run_then_release(two_passes(), release)
 
     # The first pass's read timed out and failed closed.
     assert [f.kind for f in first_findings] == ["position_attribution_unreadable"]
@@ -4549,11 +4567,12 @@ def test_a_wedged_ledger_read_is_not_reissued_while_in_flight(
     )
 
     lots_calls = 0
+    release = threading.Event()
 
     def wedged(account_id: str):
         nonlocal lots_calls
         lots_calls += 1
-        threading.Event().wait(2)
+        release.wait(_WEDGE_BACKSTOP_SECONDS)
         return []
 
     monkeypatch.setattr(
@@ -4586,7 +4605,7 @@ def test_a_wedged_ledger_read_is_not_reissued_while_in_flight(
             for report in reports
         ]
 
-    kinds = asyncio.run(three_passes())
+    kinds = _run_then_release(three_passes(), release)
 
     # The first pass's read timed out and failed closed; passes two and three
     # found it still in flight and issued NOTHING - before the prefetch was

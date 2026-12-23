@@ -889,7 +889,8 @@ def test_the_mid_run_quota_skip_reports_instead_of_failing(tmp_path) -> None:
                 GITHUB_OUTPUT=str(case / "github-output"),
                 GITHUB_STEP_SUMMARY=str(case / "step-summary"),
                 PR_NUMBER="296",
-                BASE_SHA="1" * 40,
+                # Readable: the step refuses a base without a merge base.
+                BASE_SHA=head,
                 HEAD_SHA=head,
                 SKILL_SOURCE="base branch",
                 SKILL_PATH=f".agents/skills/{stage}/SKILL.md",
@@ -993,7 +994,8 @@ def test_an_agent_output_carrying_the_nvidia_key_is_never_kept(tmp_path) -> None
                 GITHUB_OUTPUT=str(case / "out"),
                 GITHUB_STEP_SUMMARY=str(case / "step-summary"),
                 PR_NUMBER="409",
-                BASE_SHA="1" * 40,
+                # Readable: the step refuses a base without a merge base.
+                BASE_SHA=head,
                 HEAD_SHA=head,
                 SKILL_SOURCE="base branch",
                 SKILL_PATH=f".agents/skills/{stage}/SKILL.md",
