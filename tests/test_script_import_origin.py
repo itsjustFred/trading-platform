@@ -417,7 +417,7 @@ def test_every_guarded_script_reaches_the_shared_guard_module(tmp_path: Path) ->
         text=True,
         cwd=str(tmp_path),
         env=sandboxed_env(PYTHONPATH=str(site)),
-        timeout=600,
+        timeout=120,  # below pytest's own limit, so a stuck fork fails here by name
     )
     assert runner.returncode == 0, runner.stdout + runner.stderr
     offenders = []
