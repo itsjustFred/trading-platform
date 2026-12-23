@@ -90,6 +90,16 @@ def test_the_result_equals_the_previous_query(isolated_db, seed):
     assert set(get_latest_live_balances(["unknown", *everyone])) == set(everyone)
 
 
+def test_ids_are_stripped_and_blank_ids_read_nothing(isolated_db):
+    _seed([("acct", START), ("", START)])
+
+    assert set(get_latest_live_balances([" acct "])) == {"acct"}
+    padded = get_latest_live_balance(" acct ")
+    assert padded is not None and padded.account_id == "acct"
+    assert get_latest_live_balance("") is None
+    assert get_latest_live_balance("  ") is None
+
+
 def test_a_shared_newest_timestamp_goes_to_the_highest_id(isolated_db):
     _seed([("acct", START)] * 20 + [("acct", START - timedelta(seconds=1))] * 20)
     with Session(db_core.get_engine()) as session:
