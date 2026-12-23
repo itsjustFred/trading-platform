@@ -9,6 +9,7 @@ stats. The store symbols below are deliberately not crypto-shaped, so a
 from __future__ import annotations
 
 import json
+import shutil
 import sys
 from pathlib import Path
 from types import SimpleNamespace
@@ -324,7 +325,7 @@ def test_a_cached_broker_schedule_does_not_change_the_crypto_convention(tmp_path
     assert after.stats["p_value"] == before.stats["p_value"]
 
 
-def _optimizer_trial_stats(symbol: str) -> dict:
+def _optimizer_trial_stats(symbol: str, data_dir: str = "") -> dict:
     strategy = rjob.resolve_strategy_path("example_sma")
     config = optimizer._window_config(
         EngineRunRequest(
@@ -341,13 +342,14 @@ def _optimizer_trial_stats(symbol: str) -> dict:
         ),
         strategy,
     )
+    config.data_dir = data_dir
     result = optimizer._run_native_backtest(config, strategy)
     stats = optimizer._canonical_stats(result)
     assert result.stats["sharpe_ratio"] == stats["sharpe_ratio"]
     return stats
 
 
-def _walkforward_fold_stats(symbol: str) -> dict:
+def _walkforward_fold_stats(symbol: str, data_dir: str = "") -> dict:
     return walkforward._run_fold_backtest(
         engine=get_engine("native"),
         strategy=str(rjob.resolve_strategy_path("example_sma")),
@@ -361,7 +363,7 @@ def _walkforward_fold_stats(symbol: str) -> dict:
         max_position_exposure_pct=None,
         max_leverage=None,
         modeling_resolution="open_close",
-        data_dir="",
+        data_dir=data_dir,
         parameters={},
     )
 
@@ -402,6 +404,36 @@ def test_optimizer_and_walkforward_use_the_cached_broker_schedule(
     assert cli["sharpe_ratio"] != weekday_grid
     assert stats["sharpe_ratio"] == cli["sharpe_ratio"]
     assert stats["p_value"] == cli["p_value"]
+
+
+@pytest.mark.parametrize(
+    ("symbol", "run"),
+    [("CVOPTDIR", _optimizer_trial_stats), ("CVWALKDIR", _walkforward_fold_stats)],
+)
+def test_optimizer_and_walkforward_use_the_schedule_of_the_store_they_read(
+    symbol, run, tmp_path
+):
+    """A schedule in another store than the default one counts for runs on that store."""
+    _write_store(symbol, asset_class="forex", source="ctrader")
+    other = tmp_path / "other-store"
+    shutil.copytree(DATA_DIR, other)
+    save_cached_calendar(
+        data_dir=other,
+        source="ctrader",
+        symbol=symbol,
+        payload={
+            **CTRADER_WEEKDAY_SCHEDULE,
+            "name": f"ctrader-{symbol}",
+            "symbol": symbol,
+            "schedule": [{"start_second": 86_400, "end_second": 4 * 86_400}],
+        },
+    )
+
+    default_store = run(symbol)
+    other_store = run(symbol, str(other))
+
+    assert other_store["max_drawdown_pct"] == default_store["max_drawdown_pct"]
+    assert other_store["sharpe_ratio"] != default_store["sharpe_ratio"]
 
 
 def test_identity_carries_stats_convention_version(tmp_path, monkeypatch):
