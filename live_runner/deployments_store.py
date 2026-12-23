@@ -627,6 +627,14 @@ class LiveDeploymentInUseError(RuntimeError):
 
 
 
+class UnresolvedOldAccountOrdersError(ValueError):
+    """A move is refused because orders may still exist at the old account.
+
+    The operator acknowledges exactly what this message lists, so a caller must
+    pass it on in full (the viewer cuts other errors short).
+    """
+
+
 def _open_pending_entries(
     session: Session, record: LiveDeploymentModel
 ) -> list[dict[str, Any]]:
@@ -781,10 +789,11 @@ def update_live_deployment_account(
                     f"the old account ({', '.join(open_orders)})"
                 )
             if unresolved and not acknowledge_unreconciled:
-                raise ValueError(
-                    f"Refusing to re-point: {'; '.join(unresolved)}. At the old "
-                    "account, cancel what still rests and close what filled, then "
-                    "retry with acknowledge_unreconciled_submissions=true"
+                raise UnresolvedOldAccountOrdersError(
+                    "Refusing to re-point: orders may still exist at the old "
+                    "account. Cancel what still rests and close what filled there, "
+                    "then retry with acknowledge_unreconciled_submissions=true. "
+                    f"Unresolved: {'; '.join(unresolved)}"
                 )
             if expired > 0:
                 # The operator confirmed the old account was checked, so the

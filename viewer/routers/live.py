@@ -38,6 +38,7 @@ from live_runner.deployment_validation import validate_deployment
 from live_runner.deployments_store import (
     LiveDeploymentInUseError,
     LiveDeploymentSubmissionClaim,
+    UnresolvedOldAccountOrdersError,
     create_live_deployment,
     delete_live_deployment,
     get_live_deployment,
@@ -51,6 +52,7 @@ from live_runner.kill_switch import (
 )
 from live_runner.ledger.store import deployments_with_broker_order_conflicts
 from shared.broker_facts import KNOWN_BROKER_NAMES
+from shared.logging import redact_text
 from shared.models import (
     LiveAccountConfig,
     LiveControlConfirmation,
@@ -1330,6 +1332,11 @@ async def update_live_deployment_account_endpoint(
             ended_pending_orders=ended_pending_orders,
         )
     except ValueError as exc:
+        reason = (
+            redact_text(str(exc))
+            if isinstance(exc, UnresolvedOldAccountOrdersError)
+            else _vh._public_value_error_detail(exc)
+        )
         # A refused re-point is a live control that did not happen, and the audit
         # contract covers refusals too: without this entry the only trace of an
         # attempt to move a deployment to another account is the 400 the caller
@@ -1340,9 +1347,9 @@ async def update_live_deployment_account_endpoint(
             target_id=deployment_id,
             request=request,
             succeeded=False,
-            detail={"reason": _vh._public_value_error_detail(exc)},
+            detail={"reason": reason},
         )
-        raise HTTPException(status_code=400, detail=_vh._public_value_error_detail(exc)) from exc
+        raise HTTPException(status_code=400, detail=reason) from exc
     if updated is None:
         raise HTTPException(status_code=404, detail="Live deployment not found")
     await _audit_live_control(

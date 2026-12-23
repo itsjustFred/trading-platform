@@ -1076,7 +1076,8 @@ deployment to another account is refused while it has such an entry, because
 the new broker never had the order and the missing order would halt entries
 there. Cancel the order at the old broker, close the position if it already
 filled, then wait for the next pass, or move with
-`acknowledge_unreconciled_submissions=true`. The acknowledgement cancels
+`acknowledge_unreconciled_submissions=true`. A STOPPED deployment is not
+reconciled, so waiting does not help there and only the acknowledgement does. The acknowledgement cancels
 nothing: it only records the entry as ended, so an order left at the old broker
 could still fill there without the platform noticing. The control audit lists
 the order ids. A deployment that was moved before this rule
