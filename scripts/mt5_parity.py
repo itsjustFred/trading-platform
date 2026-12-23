@@ -579,7 +579,11 @@ def write_platform_specs(
                 "to": run.end.isoformat(),
             }
         )
-    payload = {"strategy": config.strategy, "runs": manifest_runs}
+    payload = {
+        "strategy": config.strategy,
+        "ohlcv_manifest_sha": manifest_sha,
+        "runs": manifest_runs,
+    }
     (out_path / "platform_manifest.json").write_text(  # NOSONAR
         json.dumps(payload, indent=2) + "\n", encoding="utf-8"
     )
@@ -679,12 +683,16 @@ def collect_platform(
                 "stats": f"run_{int(run['index']):03d}/stats.json",
             }
         )
+    payload = {
+        "strategy": manifest.get("strategy"),
+        # scripts/parity_compare.py checks it against the MT5 side's (#864).
+        "ohlcv_manifest_sha": manifest.get("ohlcv_manifest_sha"),
+        "runs": copied,
+    }
     (dest_root / "manifest.json").write_text(  # NOSONAR
-        json.dumps({"strategy": manifest.get("strategy"), "runs": copied}, indent=2)
-        + "\n",
-        encoding="utf-8",
+        json.dumps(payload, indent=2) + "\n", encoding="utf-8"
     )
-    return {"strategy": manifest.get("strategy"), "runs": copied}
+    return payload
 
 
 def _read_changed_files(path: str) -> list[str]:
