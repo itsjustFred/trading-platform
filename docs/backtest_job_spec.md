@@ -858,6 +858,22 @@ committed; a committed path can also be typed into the workflow_dispatch
 default branch, so the workflow is dispatchable only after this lands on
 `main`; `--ref` selects which ref's workflow file and code run.
 
+**Everything dispatched is public.** The repository is public, so anyone can read
+the log and the artifact of every run: the strategy, its parameters, every trade and
+the stats. An optimization grid shows more than a single run, namely which parameters
+were searched and how each of them performed. Run a set locally if that must stay
+private.
+
+**Only strategies that use nothing but their bars.** The runner has the synced bars
+of the spec, not this machine's `DATA_DIR`. A strategy that reads other data would
+find none and could report success with other trades. So every dispatch script, and
+the workflow before it fetches data, refuses a strategy whose `STRATEGY_META`
+declares `data_requirements`, or whose source imports or calls something that can
+read data (`scripts/ci/backtest_job_inputs.py::require_only_bars`). The source check
+is an allow-list of imports: a new helper that reads nothing must be added there.
+Today only `post_vix_dip_buy` is refused, because it reads VIX. A matrix that includes
+it is refused as a whole; name the other strategies with `--strategy`.
+
 ### Grids and the strategy matrix (#651)
 
 `scripts/dispatch_backtest_grid.py` runs a whole grid or matrix on this
@@ -919,6 +935,49 @@ gets a column of that name. Local runs do not have the column.
 - A local `--resume` recomputes a collected cell, because its stats cannot be
   recomputed from the daily curve.
 
-Optimizer, walk-forward and portfolio job sets cannot be dispatched yet.
+### Job sets: optimization grids and portfolio runs (#651)
+
+The `jobs` kind of the same script runs whole job specs. An optimization grid is
+one spec whose `params` is a list. The component runs of a portfolio are several
+specs. It takes `--spec` (repeatable) and `--out` like `runner.job run`:
+
+```bash
+python -m scripts.dispatch_backtest_grid jobs --spec specs/my_optimization.yaml \
+    --out data/job_runs/my_optimization --dry-run
+python -m scripts.dispatch_backtest_grid jobs --spec specs/a.yaml --spec specs/b.yaml \
+    --out data/job_runs/my_portfolio --batch-size 5
+```
+
+Batches, `--resume`, the verification of every download and the "same code" rule
+are those of the grids above. Jobs that differ only in `params`, symbol or
+timeframe share a run. A `symbols_mode: together` basket is one job, and baskets
+with different symbols get separate runs. `scripts/dispatch_backtest_job.py` sends a spec as one run
+instead, without `--resume`.
+
+**Refused before the dispatch:** `engine: mt5`, a strategy outside the registry or
+one that reads more than its bars, a
+`data.root` (a directory of this machine), and `params` values that change on the
+way to the runner, such as an unquoted YAML date. `--out` must be empty, or hold an
+earlier dispatch that `--resume` continues. The spec's `manifest_sha` is checked on
+the runner against the data in R2, so this machine does not need the data.
+
+**Output.** The job directories have the names and the files of a local
+`runner.job run` after `scripts/ci/sanitize_backtest_results.py`, byte for byte
+(`tests/test_dispatch_job_sets.py` compares them). So `trades.parquet` and
+`job.json` equal the local files, while `result.json` has no `meta` and no
+bar-level curve. `summary.json` lists the jobs in the local order, with two
+differences: `collected_from_actions` names the run and commit of each directory,
+and `failed_jobs` lists every job without a result, not only the first. The exit
+code is 1 while a job is missing. `summary.json` is written last: without it the
+collection was interrupted, and `--resume` repeats it.
+
+**Still local.** These read the bar-level equity curve, which the public artifact
+does not contain, or depend on an unseeded search:
+
+- `runner/optimizer.py::run_optimization` picks each trial from the results of the
+  earlier ones.
+- `runner/walkforward.py::run_walkforward` computes its fold statistics itself.
+- `runner/portfolio_optimizer.py::optimize_portfolio_job_specs` runs its specs
+  locally. It cannot search weights on collected directories.
 
 The R2 sync in CI is described in `docs/DATA_SOURCES.md` "R2 sync in CI".

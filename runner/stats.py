@@ -637,6 +637,25 @@ def compute_stats_for_result(
     )
 
 
+def daily_returns_for_result(result: BacktestResult) -> pd.Series | None:
+    """The dated daily returns ``compute_stats_for_result`` measures its Sharpe on.
+
+    Same curve (cut at ruin), same trading days and same first-day base, for a
+    caller that pools the returns of several results (#282). ``None`` when the
+    curve has no readable clock or fewer than two points: it has no daily returns.
+    """
+    curve, _ruined, _ruin_time = _truncate_at_ruin(result.equity_curve or [])
+    if len(curve) < 2:
+        return None
+    _periods, trading_dates = _resolve_return_convention(
+        equity_curve=curve, **_result_venue_context(result)
+    )
+    returns = _daily_returns_series_from_equity_curve(curve, trading_dates=trading_dates)
+    if returns is None or not isinstance(returns.index, pd.DatetimeIndex):
+        return None
+    return returns
+
+
 def merge_canonical_stats(
     result: BacktestResult,
     risk_free_rate: float = DEFAULT_RISK_FREE_RATE,

@@ -41,7 +41,8 @@ rules are part of the cell identity), so use a separate `--output-dir` per
 rule set if you want to keep both results.
 
 To run a grid or the matrix on GitHub Actions instead of this machine, see
-`docs/backtest_job_spec.md` "Grids and the strategy matrix".
+`docs/backtest_job_spec.md` "Grids and the strategy matrix". For a grid over
+parameter sets, see "Job sets" there.
 
 ## Output
 
