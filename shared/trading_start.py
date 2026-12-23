@@ -51,4 +51,5 @@ def first_entry_bar(df: pd.DataFrame) -> int:
     start = trading_start(df)
     if start is None:
         return 0
-    return int((pd.to_datetime(df["timestamp"], utc=True) < start).sum())
+    times = df["timestamp"] if "timestamp" in df.columns else df.index
+    return int((pd.to_datetime(times, utc=True) < start).sum())

@@ -7,7 +7,7 @@ the trading window.
 
 from __future__ import annotations
 
-from dataclasses import dataclass, field
+from dataclasses import dataclass, field, replace
 from typing import Any
 
 import numpy as np
@@ -105,9 +105,22 @@ def _spiking_vix(start: str | None = None, end: str | None = None) -> pd.Series:
     return pd.Series([30.0 if i % 4 == 0 else 20.0 for i in range(len(days))], index=days)
 
 
-@pytest.mark.parametrize("name", sorted(CASES))
-def test_a_warmup_entry_never_hides_a_window_entry(name, monkeypatch):
-    case = CASES[name]
+_BREAKOUT = CASES["intraday_volatility_breakout"]
+
+
+@pytest.mark.parametrize(
+    ("name", "case"),
+    [
+        *(pytest.param(name, case, id=name) for name, case in sorted(CASES.items())),
+        # Without candle-close confirmation the signal bar is the candidate itself.
+        pytest.param(
+            "intraday_volatility_breakout",
+            replace(_BREAKOUT, params=_BREAKOUT.params | {"use_candle_close": False}),
+            id="intraday_volatility_breakout-touch",
+        ),
+    ],
+)
+def test_a_warmup_entry_never_hides_a_window_entry(name, case, monkeypatch):
     module = load_strategy_module(DEFAULT_STRATEGIES_DIR / name / f"{name}.py")
     if hasattr(module, "_load_vix_data"):
         monkeypatch.setattr(module, "_load_vix_data", _spiking_vix)
@@ -120,6 +133,10 @@ def test_a_warmup_entry_never_hides_a_window_entry(name, monkeypatch):
         return np.flatnonzero(module.generate_signals(df, dict(case.params))[0])
 
     unrestricted = entry_bars()
+    # The boundary is inclusive: a window that starts on a signal bar keeps it.
+    first = unrestricted[0]
+    assert entry_bars(frame["timestamp"].iloc[first])[0] == first
+
     recovered = 0
     # Start the window right behind an entry, while its position is still open.
     for warmup_entry in unrestricted[:12]:
@@ -153,3 +170,4 @@ def test_first_entry_bar(start, expected):
         frame.attrs[TRADING_START_ATTR] = start
 
     assert first_entry_bar(frame) == expected
+    assert first_entry_bar(frame.set_index("timestamp")) == expected

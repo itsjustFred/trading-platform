@@ -499,7 +499,8 @@ is `start_date` in UTC (a date-only value means 00:00).
   with its own position state must not enter on a bar earlier than it, or a
   simulated warm-up position blocks the first real entry. In a bar loop use
   `shared/trading_start.py::first_entry_bar`. The strategies in `strategies/`
-  this applies to do so, pinned by `tests/test_trading_start_strategies.py`.
+  this applies to do so, pinned by
+  `tests/test_trading_start_strategies.py::test_a_warmup_entry_never_hides_a_window_entry`.
   Indicators may use every bar. `None` means no restriction: a run without `warmup_start`, and
   live evaluation (`live_runner/internal_strategy_runner.py`), which acts only
   on newly closed bars and so never suppresses a signal by trading start.
