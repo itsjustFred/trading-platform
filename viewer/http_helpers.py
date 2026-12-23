@@ -68,7 +68,6 @@ from live_runner.deployments_store import (
     list_live_deployments_for_account,
 )
 from live_runner.ledger.store import (
-    BROKER_CLOSE_SIGNAL_SOURCE,
     list_live_signal_executions_for_deployments,
     list_live_signals_for_deployments,
 )
@@ -150,6 +149,9 @@ from shared.tasks_store import (
 from signal_bots.registry import get_signal_processor as get_signal_processor  # noqa: F401, PLC2701
 from viewer import (
     core as legacy_viewer,
+)
+from viewer import (
+    live_stats as _live_stats,
 )
 from viewer import (
     state as _viewer_state,
@@ -5498,15 +5500,26 @@ async def _live_trades_payload(account_id: str) -> dict[str, Any]:
     deployments = await asyncio.to_thread(list_live_deployments_for_account, account_id)
     deployment_ids = _deployment_ids_for_account(account_id, deployments)
     rows = await asyncio.to_thread(list_live_signal_executions_for_deployments, deployment_ids)
+    # #784: the client-side P&L walks need the same pip-value rule the stats
+    # endpoint applies, so the payload carries the per-fill stored value and
+    # whether this account's broker requires it.
+    broker = await asyncio.to_thread(_live_stats.get_live_account_broker, account_id)
+    pip_value_required = _live_stats.pip_value_required_for_broker(broker)
+    # #799: the same round-trip walk the stats endpoint uses also yields what
+    # each fill's closing part realized, so the Live pages show realized PnL
+    # instead of a second client-side calculation (and broker-side closes are
+    # priced like any other closing fill).
+    realized = _live_stats.calculate_realized_live_pnl(
+        rows,
+        pip_value_required=pip_value_required,
+        per_deployment=_live_stats.deployment_books_for_broker(broker),
+    )
 
     trades: list[dict[str, Any]] = []
     for row in rows:
-        # #144: a broker-side close is a ledger row for a fill the broker made, not a
-        # trade of ours: it has no theoretical price, so any P&L or slippage computed
-        # from it would be fabricated (a stop at 95 would read as a -950 loss on 10
-        # shares). The realized-PnL stats path prices it from actual prices instead.
-        if str(row.get("source") or "") == BROKER_CLOSE_SIGNAL_SOURCE:
-            continue
+        fill_realized = realized.fill_realized.get(
+            id(row), _live_stats.FillRealizedPnl(None)
+        )
         signal_metadata = row.get("signal_metadata")
         metadata = signal_metadata if isinstance(signal_metadata, dict) else {}
         signal_iso, signal_unix = _serialize_live_timestamp(row.get("signal_timestamp"))
@@ -5556,6 +5569,15 @@ async def _live_trades_payload(account_id: str) -> dict[str, Any]:
                 "broker_ack_at": _serialize_live_timestamp(row.get("broker_ack_at"))[0]
                 or None,
                 "filled_qty": _optional_float(row.get("filled_qty")),
+                # #784: NULL stays null - "no trusted scale", not 1.0.
+                "pip_value": _optional_float(row.get("pip_value")),
+                # #799: realized PnL of the closed part of this fill in account
+                # currency; null for opening/adds and when unknown (the reason
+                # names the cause). Where the stats endpoint reports a
+                # total_pnl, it is their sum rounded to two decimals.
+                "realized_pnl": fill_realized.realized_pnl,
+                "realized_pnl_missing_reason": fill_realized.missing_reason,
+                "realized_outcome": fill_realized.outcome,
                 "position_size": _execution_risk_value(row, metadata, "position_size"),
                 "risk_amount": _execution_risk_value(row, metadata, "risk_amount"),
                 "risk_percent": _execution_risk_value(row, metadata, "risk_percent"),
@@ -5575,7 +5597,12 @@ async def _live_trades_payload(account_id: str) -> dict[str, Any]:
                 "signal_metadata": metadata,
             }
         )
-    return {"account_id": account_id, "deployment_ids": deployment_ids, "trades": trades}
+    return {
+        "account_id": account_id,
+        "deployment_ids": deployment_ids,
+        "trades": trades,
+        "pip_value_required": pip_value_required,
+    }
 
 async def _live_signals_payload(account_id: str, *, limit: int = 200) -> dict[str, Any]:
     deployments = await asyncio.to_thread(list_live_deployments_for_account, account_id)

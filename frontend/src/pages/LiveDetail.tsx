@@ -14,8 +14,7 @@ import {
   useLiveDetailData,
 } from "../features/live-detail/useLiveDetailData";
 import { describeError } from "../lib/errorMessage";
-import { isAccountNotFoundError, liveAccountLabel, unpricedPnlReason } from "../lib/liveAccount";
-import { withoutUnpricedPnl } from "../lib/liveDetailStats";
+import { isAccountNotFoundError, liveAccountLabel } from "../lib/liveAccount";
 import { liveEquityCurves } from "../lib/liveDetailEquity";
 import { parseLiveDetailTab, type LiveDetailTab } from "../lib/liveDetailTab";
 import { toLiveFillRows } from "../lib/liveTradeRows";
@@ -60,7 +59,10 @@ export function LiveDetailPage() {
     () => [{ label: "Balance", data: curves.balance, color: CHART_COLORS.primary }],
     [curves.balance],
   );
-  const fillRows = useMemo(() => toLiveFillRows(data?.trades ?? []), [data?.trades]);
+  const fillRows = useMemo(
+    () => toLiveFillRows(data?.trades ?? [], data?.pipValueRequired ?? true),
+    [data?.trades, data?.pipValueRequired],
+  );
 
   const updateTab = (value: LiveDetailTab) => {
     setSearchParams(
@@ -170,7 +172,7 @@ export function LiveDetailPage() {
     );
   }
 
-  const stats = withoutUnpricedPnl(data.stats, unpricedPnlReason(account));
+  const stats = data.stats;
   const tabItems: TabItem<LiveDetailTab>[] = [
     { value: "trades", label: "Fills", count: data.trades.length },
     { value: "stats", label: "Stats" },

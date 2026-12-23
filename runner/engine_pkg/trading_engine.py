@@ -296,9 +296,11 @@ class TradeEngine:
         asset_class: str = "",
         account_loss_breaker: AccountLossBreakerSchedule | None = None,
         loss_breaker_account_scope_only: bool = False,
+        warn_rejected_signals: bool = True,
     ):
         self.config = config
         self.symbol = symbol
+        self._warn_rejected_signals = warn_rejected_signals
         # #130: fill-price slippage model, resolved once per engine. The
         # adapter supplies the instrument's asset class (from the OHLCV
         # path); direct engine use leaves it "" and the auto resolution
@@ -352,6 +354,15 @@ class TradeEngine:
         self._pending_entry_stats = dict.fromkeys(
             contract.PENDING_ENTRY_STAT_KEYS, 0
         )
+        # #801: entries refused because the sizing stop equals the entry
+        # price (zero risk distance). Recorded with time/symbol/reason and
+        # published on ``result.stats["rejected_signals"]`` only when at
+        # least one refusal happened, so runs without one stay byte-identical.
+        # The count is always full; the entries list is capped so a 1m run
+        # cannot bloat the stored stats.
+        self._rejected_signals: list[dict[str, str]] = []
+        self._rejected_signals_count = 0
+        self._last_sizing_refusal_reason: str | None = None
         # #528: pending-entry trades whose fill-bar SL/TP check ran on the
         # pessimistic whole-bar fallback because no intrabar chronology was
         # available. Published as
@@ -1352,6 +1363,40 @@ class TradeEngine:
         )
         return 0.0
 
+    @staticmethod
+    def _prices_equal(left: float | None, right: float | None) -> bool:
+        """Exact equality of two usable prices (finite and > 0).
+
+        Used for the #801 flat-stop guard: only an exact zero risk distance
+        is the case ``RiskEngine`` refuses with its ValueError; invalid
+        prices still fail through the risk engine as before.
+        """
+        if left is None or right is None:
+            return False
+        try:
+            left_value = float(left)
+            right_value = float(right)
+        except (TypeError, ValueError):
+            return False
+        return (
+            math.isfinite(left_value)
+            and left_value > 0
+            and right_value == left_value
+        )
+
+    def _record_rejected_signal(self, timestamp: Any) -> None:
+        """Record a refused entry (#801) for the stored result."""
+        self._rejected_signals_count += 1
+        if len(self._rejected_signals) >= contract.REJECTED_SIGNALS_MAX_ENTRIES:
+            return
+        self._rejected_signals.append(
+            {
+                "time": self._to_iso(timestamp),
+                "symbol": self.symbol,
+                "reason": contract.REJECTED_SIGNAL_REASON_STOP_EQUALS_ENTRY,
+            }
+        )
+
     def _calculate_position_size(
         self,
         *,
@@ -1362,8 +1407,10 @@ class TradeEngine:
         stop_distance: float | None = None,
         exclude_order: Order | None = None,
         creation_estimate: bool = False,
+        refuse_equal_stop: bool = False,
     ) -> float:
         self._last_sizing = None
+        self._last_sizing_refusal_reason = None
         # #347: two different denominators now. The per-position exposure cap
         # stays a sizing rule on realized cash (D2); the leverage/margin
         # check is MT5-style and judges the order against FREE MARGIN
@@ -1465,6 +1512,24 @@ class TradeEngine:
             refuse_volume = (
                 volume_rule is not None and volume_rule.mode == "refuse"
             )
+            # #801: a sizing stop exactly at the entry price is a zero risk
+            # distance and the risk engine refuses it. In a backtest run
+            # refuse only this entry and let the rest of the run continue.
+            # An explicit positive ``stop_distance`` (ATR sizing) gives the
+            # risk engine a usable distance, so that case still sizes as
+            # before. The check sits after the fixed-risk parameter
+            # validation above so an unusable tick pair / lot grid still
+            # fails as a config error.
+            if (
+                refuse_equal_stop
+                and stop_loss_price is not None
+                and not (stop_distance is not None and stop_distance > 0)
+                and self._prices_equal(entry_price, stop_loss_price)
+            ):
+                self._last_sizing_refusal_reason = (
+                    contract.REJECTED_SIGNAL_REASON_STOP_EQUALS_ENTRY
+                )
+                return 0.0
             # MT5 parity: when the strategy provides an explicit stop distance
             # (e.g. ATR-based, as the MT5 EA computes lots from the ATR
             # distance at order time), size from it directly instead of
@@ -1589,8 +1654,12 @@ class TradeEngine:
                     lot_step=lot_step,
                     cap_by_leverage=cap_by_leverage,
                 )
-                if lot_step > 0 and volume_rule is None:
-                    unfloored = max(raw_shares, min_lot)
+                if lot_step > 0:
+                    # Under a ``broker_volume`` rule the replay applies the
+                    # minimum itself, so it needs the size before the raise.
+                    unfloored = (
+                        max(raw_shares, min_lot) if volume_rule is None else raw_shares
+                    )
                     if max_lot > 0:
                         unfloored = min(unfloored, max_lot_grid)
                     self._last_unfloored_size = self._apply_notional_caps(
@@ -1681,6 +1750,18 @@ class TradeEngine:
                 return max(shares, 0.0)
 
         if self._risk_enabled:
+            # #801: same flat-stop refusal on the percentage branch (no
+            # fixed_risk_amount configured). Only exact equality is caught;
+            # every other risk-engine sizing error still raises.
+            if (
+                refuse_equal_stop
+                and stop_loss_price is not None
+                and self._prices_equal(entry_price, stop_loss_price)
+            ):
+                self._last_sizing_refusal_reason = (
+                    contract.REJECTED_SIGNAL_REASON_STOP_EQUALS_ENTRY
+                )
+                return 0.0
             # #279: a ``stop_distance``-only fixed-risk order has no stop at
             # creation, so its creation-time estimate lands on this pct path
             # even though the fill-time re-size applies the fixed-risk
@@ -1779,6 +1860,12 @@ class TradeEngine:
             # final volume, like live's submitted-volume check.
             lot_step = pct_rule.volume_step
             if pct_rule.volume_step > 0:
+                self._last_unfloored_size = self._apply_notional_caps(
+                    shares,
+                    entry_price=float(entry_price),
+                    exposure_limit=exposure_limit,
+                    lot_step=0.0,
+                )
                 shares = _floor_to_lot_grid(shares, pct_rule.volume_step)
             if pct_rule.mode == "round_up" and pct_rule.min_volume > 0:
                 shares = max(shares, pct_rule.min_volume)
@@ -2345,7 +2432,16 @@ class TradeEngine:
             # below the minimum can clear it at the fill price, and live
             # never sees the estimate at all.
             creation_estimate=True,
+            refuse_equal_stop=True,
         )
+        if (
+            self._last_sizing_refusal_reason
+            == contract.REJECTED_SIGNAL_REASON_STOP_EQUALS_ENTRY
+        ):
+            # #801: stop equals the sizing entry — refuse only this entry;
+            # the run continues and the refusal is recorded on the result.
+            self._record_rejected_signal(row["timestamp"])
+            return
         if qty <= 0:
             # #347: a zero size is usually the free-margin leverage clamp
             # (no free margin remains); an engine rejection names its reason
@@ -2485,6 +2581,8 @@ class TradeEngine:
                 "min_volume": applied_volume_grid.min_volume,
                 "volume_step": applied_volume_grid.volume_step,
             }
+            # The replay refuses a grid without this size (#806).
+            position_meta["unfloored_quantity"] = order.unfloored_quantity
         elif self._broker_volume is None:
             # #746: the same for the strategy's own ``lot_step`` grid.
             lot_step = _sizing_value(
@@ -3059,24 +3157,31 @@ class TradeEngine:
                             order.direction != "LONG"
                             and stop_value <= float(fill_price)
                         )
-                        if (
-                            not math.isfinite(stop_value)
-                            or math.isclose(
+                        stop_equals_entry = (
+                            math.isfinite(stop_value)
+                            and math.isclose(
                                 stop_value, float(fill_price), abs_tol=1e-12
                             )
+                        )
+                        if (
+                            not math.isfinite(stop_value)
+                            or stop_equals_entry
                             or wrong_side
                         ):
-                            logger.warning(
-                                "Skipping %s %s %s fill at %s on %s: sizing "
-                                "stop %r is not on the protective side of "
-                                "the fill price",
-                                order.symbol,
-                                order.direction,
-                                order.order_type.value,
-                                fill_price,
-                                fill_time,
-                                sizing_stop_price,
-                            )
+                            if stop_equals_entry:
+                                self._record_rejected_signal(fill_time)
+                            else:
+                                logger.warning(
+                                    "Skipping %s %s %s fill at %s on %s: sizing "
+                                    "stop %r is not on the protective side of "
+                                    "the fill price",
+                                    order.symbol,
+                                    order.direction,
+                                    order.order_type.value,
+                                    fill_price,
+                                    fill_time,
+                                    sizing_stop_price,
+                                )
                             self._pending_entry_stats["skipped"] += 1
                             continue
                     order.quantity = self._calculate_position_size(
@@ -3090,12 +3195,20 @@ class TradeEngine:
                         ),
                         stop_distance=order.stop_distance,
                         exclude_order=order,
+                        refuse_equal_stop=True,
                     )
                     order.applied_volume_grid = self._last_volume_grid
                     order.unfloored_quantity = self._last_unfloored_size
                     # F21 (D2): the quantity was just recomputed from the
                     # fill-time ledger, so that is now the basis to record.
                     order._sizing_equity = float(self._sizing_equity)
+                    if (
+                        self._last_sizing_refusal_reason
+                        == contract.REJECTED_SIGNAL_REASON_STOP_EQUALS_ENTRY
+                    ):
+                        self._record_rejected_signal(fill_time)
+                        self._pending_entry_stats["skipped"] += 1
+                        continue
                     if order.quantity <= 0:
                         # Usually the free-margin leverage clamp (no free
                         # margin remains) — log like the creation skip
@@ -3143,16 +3256,25 @@ class TradeEngine:
                             order.direction != "LONG"
                             and sizing_stop_value <= float(fill_price)
                         )
+                        stop_equals_entry = (
+                            math.isfinite(sizing_stop_value)
+                            and math.isclose(
+                                sizing_stop_value,
+                                float(fill_price),
+                                abs_tol=1e-12,
+                            )
+                        )
                         if (
                             not math.isfinite(sizing_stop_value)
-                            or math.isclose(
-                                sizing_stop_value, float(fill_price), abs_tol=1e-12
-                            )
+                            or stop_equals_entry
                             or wrong_side
                         ):
-                            logger.warning(
-                                "Skipping market order with invalid sizing stop at fill"
-                            )
+                            if stop_equals_entry:
+                                self._record_rejected_signal(fill_time)
+                            else:
+                                logger.warning(
+                                    "Skipping market order with invalid sizing stop at fill"
+                                )
                             continue
                         take_profit = (
                             float(order.take_profit_levels[0]["price"])
@@ -3166,6 +3288,7 @@ class TradeEngine:
                             take_profit_price=take_profit,
                             stop_distance=order.stop_distance,
                             exclude_order=order,
+                            refuse_equal_stop=True,
                         )
                         order.applied_volume_grid = self._last_volume_grid
                         order.unfloored_quantity = self._last_unfloored_size
@@ -3173,6 +3296,12 @@ class TradeEngine:
                         # surviving quantity is the fill-time one, so the
                         # fill-time basis is the one to record.
                         order._sizing_equity = float(self._sizing_equity)
+                        if (
+                            self._last_sizing_refusal_reason
+                            == contract.REJECTED_SIGNAL_REASON_STOP_EQUALS_ENTRY
+                        ):
+                            self._record_rejected_signal(fill_time)
+                            continue
                         if order.quantity <= 0:
                             # Usually the free-margin leverage clamp (no free
                             # margin remains) — log like the creation skip
@@ -3221,6 +3350,7 @@ class TradeEngine:
                             ),
                             stop_distance=order.stop_distance,
                             exclude_order=order,
+                            refuse_equal_stop=True,
                         )
                         order.applied_volume_grid = self._last_volume_grid
                         order.unfloored_quantity = self._last_unfloored_size
@@ -3228,6 +3358,12 @@ class TradeEngine:
                         # surviving quantity is the fill-time one, so the
                         # fill-time basis is the one to record.
                         order._sizing_equity = float(self._sizing_equity)
+                        if (
+                            self._last_sizing_refusal_reason
+                            == contract.REJECTED_SIGNAL_REASON_STOP_EQUALS_ENTRY
+                        ):
+                            self._record_rejected_signal(fill_time)
+                            continue
                         if order.quantity <= 0:
                             # Usually the free-margin leverage clamp (no free
                             # margin remains) — log like the creation skip
@@ -4898,6 +5034,17 @@ class TradeEngine:
     ) -> list[IndicatorSeries]:
         return build_indicator_series(indicators, data)
 
+    def _log_rejected_signals(self) -> None:
+        """Log one WARNING per run when entries were refused (#801)."""
+        if not self._warn_rejected_signals or not self._rejected_signals_count:
+            return
+        logger.warning(
+            "Refused %d entry signal(s) whose stop_loss equals the entry "
+            "price used for sizing; see result.stats[%r]",
+            self._rejected_signals_count,
+            contract.REJECTED_SIGNALS_KEY,
+        )
+
     def _build_result(self) -> BacktestResult:
         result = build_result(
             config=self.config,
@@ -4917,6 +5064,14 @@ class TradeEngine:
         result.stats[contract.PENDING_ENTRY_FILL_BAR_FALLBACK_KEY] = (
             self._pending_entry_fill_bar_fallbacks
         )
+        # #801: entries refused because the sizing stop equals the entry
+        # price. Published only when at least one refusal happened so runs
+        # without one keep byte-identical stats (golden fixtures pin that).
+        if self._rejected_signals_count:
+            result.stats[contract.REJECTED_SIGNALS_KEY] = {
+                "count": self._rejected_signals_count,
+                "entries": list(self._rejected_signals),
+            }
         # #431: entries the ``broker_volume`` rule refused (mode
         # ``"refuse"``). Published only when the rule is configured so a
         # rule-free run's stats stay byte-identical to before the field
@@ -5023,6 +5178,7 @@ class TradeEngine:
 
     def run(self, data: pd.DataFrame, strategy_fn: Callable[..., Any]) -> BacktestResult:
         if data is None or data.empty:
+            self._log_rejected_signals()
             return self._build_result()
 
         frame = data.copy()
@@ -5239,4 +5395,5 @@ class TradeEngine:
             self._close_position(last_row, total_bars - 1, reason="end_of_data")
             self._update_equity(last_row, total_bars - 1)
 
+        self._log_rejected_signals()
         return self._build_result()

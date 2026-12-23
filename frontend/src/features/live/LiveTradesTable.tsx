@@ -1,7 +1,13 @@
 import { Badge, Table, Td, Th, THead, Tr } from "../../ui";
 import type { LiveFillRow } from "../../lib/liveTradeRows";
-import { formatUsd, UNAVAILABLE_STAT_TEXT } from "../../lib/statFormat";
+import { formatSignedUsd, formatUsd, UNAVAILABLE_STAT_TEXT } from "../../lib/statFormat";
 import { formatLivePrice, formatLiveQty, formatLiveTime, signedTextClass } from "./liveFormat";
+
+function realizedPnlTooltip(missingReason: string | null): string {
+  return missingReason === null
+    ? "this fill closed no position"
+    : `unknown: ${missingReason} is missing`;
+}
 
 /** Fills of a live account: signal price against fill price. Unknown values show as the em dash. */
 export function LiveTradesTable({ fills }: Readonly<{ fills: readonly LiveFillRow[] }>) {
@@ -16,6 +22,8 @@ export function LiveTradesTable({ fills }: Readonly<{ fills: readonly LiveFillRo
           <Th align="right">Signal price</Th>
           <Th align="right">Fill price</Th>
           <Th align="right">Slippage (bps, + = worse)</Th>
+          <Th align="right">Slippage P&L</Th>
+          <Th align="right">Realized P&L</Th>
           <Th align="right">Commission</Th>
           <Th>Reason</Th>
         </tr>
@@ -38,6 +46,22 @@ export function LiveTradesTable({ fills }: Readonly<{ fills: readonly LiveFillRo
               title={fill.slippageBps === null ? "unknown: the signal or fill price is not usable" : undefined}
             >
               {fill.slippageBps === null ? UNAVAILABLE_STAT_TEXT : fill.slippageBps.toFixed(2)}
+            </Td>
+            <Td
+              align="right"
+              mono
+              className={signedTextClass(fill.slippagePnl)}
+              title={fill.slippagePnl === null ? "unknown: signal price, fill price, size or pip value is missing" : undefined}
+            >
+              {formatSignedUsd(fill.slippagePnl)}
+            </Td>
+            <Td
+              align="right"
+              mono
+              className={signedTextClass(fill.pnl)}
+              title={fill.pnl === null ? realizedPnlTooltip(fill.pnlMissingReason) : undefined}
+            >
+              {formatSignedUsd(fill.pnl)}
             </Td>
             <Td align="right" mono>{formatUsd(fill.commission)}</Td>
             <Td className="text-muted-foreground">{fill.reason ?? UNAVAILABLE_STAT_TEXT}</Td>

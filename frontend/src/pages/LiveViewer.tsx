@@ -7,7 +7,7 @@ import type { Time } from "lightweight-charts";
 import { getLiveAccounts, getLiveDeployments, getLiveStats, getLiveTrades } from "../api/client";
 import { useLivePositions, useLiveQuotes, useLiveSignalLog } from "../api/queries";
 import { StatCard } from "../components/StatCard";
-import { liveAccountLabel, unpricedPnlReason } from "../lib/liveAccount";
+import { liveAccountLabel } from "../lib/liveAccount";
 import { describeError } from "../lib/errorMessage";
 import { countNoun } from "../lib/countNoun";
 import {
@@ -92,6 +92,9 @@ export function LiveViewerPage() {
   const [account, setAccount] = useState<LiveAccount | null>(null);
   const [deployments, setDeployments] = useState<LiveDeploymentConfig[]>([]);
   const [fills, setFills] = useState<LiveTradeSlippage[]>([]);
+  // #784: whether this account's broker needs a stored pip_value per fill
+  // (cTrader); set with every trades payload the fills came from.
+  const [pipValueRequired, setPipValueRequired] = useState(true);
   const [selectedSymbol, setSelectedSymbol] = useState("");
   const [loadingHeader, setLoadingHeader] = useState(true);
   const [headerError, setHeaderError] = useState("");
@@ -124,6 +127,7 @@ export function LiveViewerPage() {
         setAccount(foundAccount);
         setDeployments(accountDeployments);
         setFills(sortedFills);
+        setPipValueRequired(tradesPayload.pip_value_required !== false);
         setFillsError("");
         setSelectedSymbol((current) => {
           if (current && symbols.includes(current)) return current;
@@ -167,6 +171,7 @@ export function LiveViewerPage() {
       return;
     }
     setFills(sortLiveTrades(executionsStream.data.trades));
+    setPipValueRequired(executionsStream.data.pip_value_required !== false);
     setFillsError("");
   }, [executionsStream.data]);
 
@@ -182,6 +187,7 @@ export function LiveViewerPage() {
           return;
         }
         setFills(sortLiveTrades(payload.trades));
+        setPipValueRequired(payload.pip_value_required !== false);
         setFillsError("");
       } catch (error: unknown) {
         if (cancelled) {
@@ -236,7 +242,7 @@ export function LiveViewerPage() {
   const signalsPayloadSignals = signalsPayload?.signals;
   const positions = useMemo(() => positionsPayloadPositions ?? [], [positionsPayloadPositions]);
   const signals = useMemo(() => signalsPayloadSignals ?? [], [signalsPayloadSignals]);
-  const fillRows = useMemo(() => toLiveFillRows(fills), [fills]);
+  const fillRows = useMemo(() => toLiveFillRows(fills, pipValueRequired), [fills, pipValueRequired]);
   const symbols = useMemo(
     () => uniqueSymbols(deployments, fills, positions, signals),
     [deployments, fills, positions, signals],
@@ -284,10 +290,10 @@ export function LiveViewerPage() {
   });
   const balance = account?.balance ?? null;
   const equity = headerEquity(balance, openPositions.unrealizedPnl, openPositions.count);
-  const realizedPnl = realizedPnlMetric(statsQuery.data, statsQuery.isError, account);
+  const realizedPnl = realizedPnlMetric(statsQuery.data, statsQuery.isError);
 
   const barsWindow = useMemo(() => liveBarsWindow(chartBars, Date.now() / 1000), [chartBars]);
-  const allMarkers = useMemo(() => liveChartMarkers(selectedSignals), [selectedSignals]);
+  const allMarkers = useMemo(() => liveChartMarkers(selectedSignals, fills), [selectedSignals, fills]);
   // Declared before the early returns: hooks must not be conditional.
   const markers = useMemo(
     () => markersInWindow(allMarkers, barsWindow).map(toTradeMarker),
@@ -377,7 +383,7 @@ export function LiveViewerPage() {
             label="Fills (24h)"
             value={fillsSince(fills, Date.now() / 1000 - DAY_SECONDS)}
             format="number"
-            title="our orders; closes made by the broker are in the signal log"
+            title="our orders and closes made by the broker"
           />
           <StatCard
             label="Open positions"
@@ -529,10 +535,7 @@ function uniqueSymbols(
 function realizedPnlMetric(
   stats: LiveAccountStats | undefined,
   failed: boolean,
-  account: LiveAccount | null,
 ): MetricValue {
-  const unpriced = unpricedPnlReason(account);
-  if (unpriced !== null) return missingMetric(unpriced);
   if (stats === undefined) return missingMetric(failed ? "account stats unavailable" : "loading");
   const reason = missingReasonFor(stats.missing_reasons, "total_pnl");
   return stats.pnl_complete ? metricValue(stats.total_pnl, reason) : missingMetric(reason);

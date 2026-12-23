@@ -4,7 +4,8 @@ import type {
   LiveBalanceRecord,
   LiveTradeSlippage,
 } from "../api/types.ts";
-import { calculateRealizedTradeStats } from "./livePositionMath.ts";
+import { incompleteReasonFor } from "./liveDetailStats.ts";
+import { summarizeFillRealizedPnl } from "./livePositionMath.ts";
 
 /**
  * Per-account figures the Live Hub account cards show. NaN means unknown: the
@@ -27,19 +28,21 @@ export function normalizeLiveHubStats(
   balances: LiveBalanceRecord[],
   openPositions: number | null,
 ): LiveHubAccountStats {
-  const pnlIncomplete = !stats.pnl_complete || stats.total_pnl === null;
-  const tradesCount = pnlIncomplete
+  // #784: an unknown pip value nulls the money figures but NOT the win/loss
+  // counts - a positive scale cannot flip a round trip's sign, so the counts
+  // stay measured and only `pnl_complete === false` (an unpriced fill) makes
+  // them incomplete.
+  const countsIncomplete = stats.pnl_complete === false;
+  const pnlIncomplete = countsIncomplete || stats.total_pnl === null;
+  const tradesCount = countsIncomplete
     ? Number.NaN
     : asFiniteNumber(stats.total_trades, Number.NaN);
   // Win rate is as incomplete as the PnL it is counted from: NaN, shown as "incomplete".
-  const winRate = pnlIncomplete
+  const winRate = countsIncomplete
     ? Number.NaN
     : (liveWinRateToPoints(stats.win_rate) ?? Number.NaN);
   // An incomplete server result is unknown (NaN, shown as "incomplete"), never 0 (#124).
-  const totalPnl =
-    stats.pnl_complete === false || stats.total_pnl === null
-      ? Number.NaN
-      : asFiniteNumber(stats.total_pnl, Number.NaN);
+  const totalPnl = pnlIncomplete ? Number.NaN : asFiniteNumber(stats.total_pnl, Number.NaN);
   return {
     tradesCount,
     winRate,
@@ -53,30 +56,60 @@ export function normalizeLiveHubStats(
   };
 }
 
+const FALLBACK_STAT_KEYS = ["total_trades", "win_rate", "total_pnl"] as const;
+
 /**
- * Fallback when the stats endpoint is unavailable: derived from the trade list.
- * With no trades the win rate is unknown, not 0%.
+ * Fallback when the stats endpoint is unavailable, from the trade list.
+ * `trades` is null when they could not be loaded either: every stat is then unknown.
  */
 export function buildLiveHubFallbackStats(
   balances: LiveBalanceRecord[],
-  trades: LiveTradeSlippage[],
+  trades: LiveTradeSlippage[] | null,
   openPositions: number | null,
 ): LiveHubAccountStats {
-  const tradesCount = trades.length;
-  const realized = calculateRealizedTradeStats(trades);
-  const winRate =
-    tradesCount > 0 ? (realized.winningTrades / tradesCount) * 100 : Number.NaN;
-  const sparklineSource = balances.map((item) =>
-    asFiniteNumber(item.equity, Number.NaN),
-  );
+  const sparkline = balances
+    .map((item) => Number(item.equity ?? Number.NaN))
+    .filter((value) => Number.isFinite(value));
+  if (trades === null) {
+    return {
+      tradesCount: Number.NaN,
+      winRate: Number.NaN,
+      totalPnl: Number.NaN,
+      currentEquity: Number.NaN,
+      openPositions,
+      sparkline,
+      missingReasons: Object.fromEntries(
+        FALLBACK_STAT_KEYS.map((key) => [key, "stats and trades could not be loaded"]),
+      ),
+    };
+  }
+
+  // #799: the server already computed each closing fill's realized PnL, so
+  // the fallback counts closed round trips rather than fills.
+  const realized = summarizeFillRealizedPnl(trades);
+  const reason = incompleteReasonFor(realized);
+  const decided = realized.winningTrades + realized.losingTrades;
+  // NaN > 0 is false: an incomplete result has no win rate either.
+  const winRate = decided > 0 ? (realized.winningTrades / decided) * 100 : Number.NaN;
+  const missingReasons: Record<string, string> = {};
+  if (!realized.complete) {
+    const incomplete = reason ?? "some fills have an unknown price";
+    for (const key of FALLBACK_STAT_KEYS) missingReasons[key] = incomplete;
+  } else {
+    if (decided === 0) missingReasons.win_rate = "no closed round trips";
+    if (!realized.pipComplete) {
+      missingReasons.total_pnl = reason ?? "a closing fill has no stored pip value";
+    }
+  }
 
   return {
-    tradesCount,
+    tradesCount: decided,
     winRate,
     totalPnl: realized.totalPnl,
     currentEquity: Number.NaN,
     openPositions,
-    sparkline: sparklineSource.filter((value) => Number.isFinite(value)),
+    sparkline,
+    missingReasons,
   };
 }
 
@@ -91,17 +124,4 @@ export function asFiniteNumber(value: unknown, fallback: number): number {
     }
   }
   return fallback;
-}
-
-/** The card without its P&L when the backend cannot price it for this broker. */
-export function withoutUnpricedPnl(
-  stats: LiveHubAccountStats,
-  reason: string | null,
-): LiveHubAccountStats {
-  if (reason === null) return stats;
-  return {
-    ...stats,
-    totalPnl: Number.NaN,
-    missingReasons: { ...stats.missingReasons, total_pnl: reason },
-  };
 }

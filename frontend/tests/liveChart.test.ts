@@ -1,7 +1,7 @@
 import assert from "node:assert/strict";
 import test from "node:test";
 
-import type { LiveSignalLog } from "../src/api/types.ts";
+import type { LiveSignalLog, LiveTradeSlippage } from "../src/api/types.ts";
 import {
   liveBarsWindow,
   liveChartMarkers,
@@ -59,6 +59,44 @@ test("a broker close is its own SELL marker at the price it filled", () => {
     ["entry", "BUY", 1.07025],
     ["close", "SELL", 1.07034],
   ]);
+});
+
+test("a broker close filled in parts gets one marker per part (#799)", () => {
+  const part = (execution_id: string, overrides: Partial<LiveTradeSlippage> = {}) =>
+    ({
+      signal_id: "close",
+      execution_id,
+      action: "sell",
+      signal_time: 1_200,
+      execution_time: 1_200,
+      actual_price: 1.07034,
+      filled_qty: 40,
+      signal_metadata: { broker_side_close: true },
+      ...overrides,
+    }) as LiveTradeSlippage;
+  const second = part("part-2", { execution_time: 1_260, actual_price: 1.0704, filled_qty: 53 });
+
+  assert.deepEqual(
+    liveChartMarkers([brokerClose, signal()], [part("part-1"), second]).map(
+      ({ id, time, qty, price }) => [id, time, qty, price],
+    ),
+    [
+      ["entry", 1_010, 93, 1.07025],
+      ["part-1", 1_200, 40, 1.07034],
+      ["part-2", 1_260, 53, 1.0704],
+    ],
+  );
+
+  // One part, or a part without a price, keeps the signal's own marker.
+  for (const fills of [[part("part-1")], [part("part-1"), part("part-2", { actual_price: null })]]) {
+    assert.deepEqual(liveChartMarkers([brokerClose], fills).map(({ id }) => id), ["close"]);
+  }
+  // Our own orders keep one marker per signal.
+  const own = { signal_id: "entry", signal_metadata: {} };
+  assert.deepEqual(
+    liveChartMarkers([signal()], [part("a", own), part("b", own)]).map(({ id }) => id),
+    ["entry"],
+  );
 });
 
 test("a signal without a priced fill stays at its signal time and price", () => {

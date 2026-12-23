@@ -3,7 +3,7 @@
  * broker filled, stop and target lines only while the entry is not closed, and
  * how old the loaded bars are. Kept free of the chart library so it is testable.
  */
-import type { LiveQuoteBar, LiveSignalLog } from "../api/types.ts";
+import type { LiveQuoteBar, LiveSignalLog, LiveTradeSlippage } from "../api/types.ts";
 import { resolveExitChartTime } from "./liveChartTime.ts";
 import { fillPriceIsUsable, signalPriceIsUsable } from "./livePositionMath.ts";
 
@@ -23,9 +23,45 @@ export interface LiveChartMarker {
   price: number | null;
 }
 
-export function liveChartMarkers(signals: readonly LiveSignalLog[]): LiveChartMarker[] {
+/**
+ * Broker closes that filled in several parts, keyed by their shared signal. One
+ * marker cannot show each time and price, so every part gets its own (#799). A
+ * part without a price could not be drawn, so then the shared marker stays.
+ */
+function partialBrokerCloses(
+  fills: readonly LiveTradeSlippage[],
+): Map<string, LiveTradeSlippage[]> {
+  const bySignal = new Map<string, LiveTradeSlippage[]>();
+  for (const fill of fills) {
+    if (fill.signal_metadata?.broker_side_close !== true) continue;
+    bySignal.set(fill.signal_id, [...(bySignal.get(fill.signal_id) ?? []), fill]);
+  }
+  return new Map(
+    [...bySignal].filter(([, parts]) => parts.length > 1 && parts.every(fillPriceIsUsable)),
+  );
+}
+
+export function liveChartMarkers(
+  signals: readonly LiveSignalLog[],
+  fills: readonly LiveTradeSlippage[] = [],
+): LiveChartMarker[] {
   const markers: LiveChartMarker[] = [];
+  const partialCloses = partialBrokerCloses(fills);
   for (const signal of signals) {
+    const parts = partialCloses.get(signal.signal_id);
+    if (parts) {
+      for (const [index, part] of parts.entries()) {
+        markers.push({
+          id: part.execution_id || `${signal.signal_id}-${index}`,
+          time: resolveExitChartTime(part.execution_time, part.signal_time) ?? signal.signal_time,
+          side: String(part.action || "").toLowerCase() === "sell" ? "SELL" : "BUY",
+          filled: true,
+          qty: part.filled_qty,
+          price: part.actual_price,
+        });
+      }
+      continue;
+    }
     const filled = fillPriceIsUsable(signal);
     const time = resolveExitChartTime(filled ? signal.execution_time : 0, signal.signal_time);
     if (time === null) continue;

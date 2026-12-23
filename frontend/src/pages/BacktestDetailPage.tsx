@@ -19,6 +19,7 @@ import {
   Tabs,
   type TabItem,
 } from "../ui";
+import { RejectedSignalsNotice } from "../components/RejectedSignalsNotice";
 import { describeError } from "../lib/errorMessage";
 import { missingReasonFor } from "../lib/metricValue";
 import {
@@ -296,6 +297,9 @@ export function BacktestDetailPage() {
             </Notice>
           </div>
         ) : null}
+
+        {/* #801: entries the engine skipped because their stop equalled the entry. */}
+        <RejectedSignalsNotice rejectedSignals={stats?.rejected_signals} />
 
         {statsQuery.isError ? (
           <ErrorState

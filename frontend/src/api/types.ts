@@ -587,6 +587,17 @@ export interface OptimizationDetail {
   three_way?: ThreeWayPayload;
 }
 
+export interface RejectedSignalEntry {
+  time?: string;
+  symbol?: string;
+  reason?: string;
+}
+
+export interface RejectedSignalsStat {
+  count: number;
+  entries?: RejectedSignalEntry[];
+}
+
 export interface BacktestStats {
   // null when the producer could not measure the figure (named in the stats'
   // undefined_metrics); the card renders an em dash instead of a measured 0.
@@ -623,6 +634,8 @@ export interface BacktestStats {
   ruin_time?: string | null;
   /** Why each unmeasured figure is missing, keyed by payload field name. */
   missing_reasons?: Record<string, string>;
+  /** #801: entries skipped because their sizing stop equalled the entry price. */
+  rejected_signals?: RejectedSignalsStat | null;
   [key: string]: unknown;
 }
 
@@ -939,6 +952,13 @@ export interface LiveAccountStats {
   total_pnl: number | null;
   pnl_complete?: boolean;
   price_unknown_count?: number;
+  /**
+   * #784: false when a closing fill has no stored pip_value on a broker whose
+   * qty unit is not account currency per 1.0 price move (cTrader). The money
+   * figures are then unknown, not wrong; win/loss counts still report.
+   */
+  pip_value_complete?: boolean;
+  pip_value_missing_count?: number;
   total_commission?: number | null;
   commission_unknown_count?: number;
   commission_corrupt_count?: number;
@@ -987,8 +1007,26 @@ export interface LiveTradeSlippage {
   broker_ack_at?: string | null;
   /** null: the filled size was not stated or is not usable (G22). */
   filled_qty: number | null;
+  /**
+   * #784: account-currency value of one filled_qty unit per 1.0 price move.
+   * null on rows written before the column existed or when the best-effort
+   * lookup failed; on a pip-value-required account that makes money unknown.
+   */
+  pip_value?: number | null;
   /** null: the fee is not known yet (Alpaca posts crypto fees end of day); not a zero fee. */
   commission: number | null;
+  /**
+   * #799: realized PnL of the round trip this fill closed, computed once on
+   * the server (broker-side closes included). null on an opening fill or when
+   * the figure is unknown (see `realized_pnl_missing_reason`); 0 only for a
+   * measured breakeven close.
+   */
+  realized_pnl?: number | null;
+  /** Why `realized_pnl` is unknown: missing fill price, missing pip value,
+   *  or a fill the ledger cannot match to the position it moved. */
+  realized_pnl_missing_reason?: "price" | "pip_value" | "position" | null;
+  /** Sign of the closed round trip; kept when only the money scale is unknown. */
+  realized_outcome?: "win" | "loss" | "breakeven" | null;
   position_size?: number | null;
   risk_amount?: number | null;
   risk_percent?: number | null;
@@ -1010,6 +1048,12 @@ export interface LiveTradesResponse {
   account_id: string;
   deployment_ids: string[];
   trades: LiveTradeSlippage[];
+  /**
+   * #784: true when the account's broker qty unit is not account currency per
+   * 1.0 price move (cTrader) or the broker is unknown, so a fill without
+   * `pip_value` has unknown money. Only an explicit false skips it.
+   */
+  pip_value_required?: boolean;
 }
 
 export interface LiveDashboardAccount extends LiveAccount {

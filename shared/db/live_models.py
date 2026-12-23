@@ -57,6 +57,7 @@ from shared.models import (
     LiveKillSwitchState,
     LiveLossBreakerRecord,
     LiveSignal,
+    usable_pip_value,
     validate_commission_cost,
 )
 
@@ -298,6 +299,11 @@ class LiveExecutionModel(SQLModel, table=True):
     # state them - never an invented value.
     order_type: str | None = Field(default=None, nullable=True)
     requested_qty: float | None = Field(default=None, nullable=True)
+    # Account-currency value of one `filled_qty` unit per 1.0 price move (#784).
+    # Same contract as the evidence columns above: nullable with no default -
+    # NULL is "no trusted value" (pre-#784 rows, failed best-effort lookup),
+    # never an implied 1.0 on a broker whose qty unit is not one.
+    pip_value: float | None = Field(default=None, nullable=True)
 
     @classmethod
     def from_live_execution(cls, execution: LiveExecution) -> "LiveExecutionModel":
@@ -326,6 +332,7 @@ class LiveExecutionModel(SQLModel, table=True):
                 if execution.requested_qty is not None
                 else None
             ),
+            pip_value=usable_pip_value(execution.pip_value),
         )
 
     def to_live_execution(self) -> LiveExecution:
@@ -353,6 +360,9 @@ class LiveExecutionModel(SQLModel, table=True):
             actual_price_observed=self.actual_price_observed,
             order_type=self.order_type,
             requested_qty=self.requested_qty,
+            # A corrupt stored scale reads as unknown: unlike commission it
+            # only drives display money, so it must not block rehydration.
+            pip_value=usable_pip_value(self.pip_value),
         )
 
 

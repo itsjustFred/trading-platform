@@ -31,7 +31,7 @@ import type {
 import { useToast } from "../components/toastContext";
 import { describeError } from "../lib/errorMessage";
 import { createLiveHubRefresher } from "../lib/liveHubRefresh";
-import { accountReportsOpenPositions, liveAccountLabel, unpricedPnlReason } from "../lib/liveAccount";
+import { accountReportsOpenPositions, liveAccountLabel } from "../lib/liveAccount";
 import {
   capitalAllocationLabel,
   countDeployments,
@@ -44,7 +44,6 @@ import { LIVE_TIMEFRAMES } from "../lib/liveDeploymentRequest";
 import {
   buildLiveHubFallbackStats,
   normalizeLiveHubStats,
-  withoutUnpricedPnl,
   type LiveHubAccountStats,
 } from "../lib/liveHubStats";
 import { missingReasonFor } from "../lib/metricValue";
@@ -521,18 +520,12 @@ async function loadAccountStats(account: LiveAccount): Promise<LiveHubAccountSta
   const openPositions =
     positionsResult.status === "fulfilled" ? (positionsResult.value?.positions.length ?? null) : null;
   if (statsResult.status === "fulfilled") {
-    return withoutUnpricedPnl(
-      normalizeLiveHubStats(statsResult.value, balanceSeries, openPositions),
-      unpricedPnlReason(account),
-    );
+    return normalizeLiveHubStats(statsResult.value, balanceSeries, openPositions);
   }
   const trades = await getLiveTrades(account.id)
     .then((payload) => payload.trades)
-    .catch(() => []);
-  return withoutUnpricedPnl(
-    buildLiveHubFallbackStats(balanceSeries, trades, openPositions),
-    unpricedPnlReason(account),
-  );
+    .catch(() => null);
+  return buildLiveHubFallbackStats(balanceSeries, trades, openPositions);
 }
 
 function AccountCard({

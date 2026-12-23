@@ -162,6 +162,11 @@ def test_stats_are_merged_across_symbols(tmp_path, monkeypatch):
     assert result.stats["qqq_only"] == 7.0
     assert result.stats["total_pnl"] != 100.0  # merged, not last-symbol-wins
     assert result.stats["sharpe_ratio"] != 1.0
+    # The stats look the venue up by what was read, not by the constant "source" (#596).
+    assert result.meta.data["datasets"] == {
+        symbol: {"source": "test", "asset_class": "equities"}
+        for symbol in ("SPY", "QQQ")
+    }
 
 
 def test_pyne_cli_executes_the_approval_bound_bytes(tmp_path, monkeypatch):

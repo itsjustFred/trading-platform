@@ -35,16 +35,3 @@ export function isAccountNotFoundError(error: unknown): boolean {
 export function accountReportsOpenPositions(account: LiveAccount): boolean {
   return account.broker.trim().toLowerCase() === "alpaca";
 }
-
-/**
- * Why an account's realized P&L from the backend cannot be shown, or null when
- * it can. The backend multiplies price moves by the raw fill quantity, which is
- * account currency only for Alpaca shares; for cTrader it misses the symbol's
- * point value and is wrong by orders of magnitude (#784).
- */
-export function unpricedPnlReason(account: LiveAccount | null): string | null {
-  if (account === null) return "the account's broker is not known yet";
-  return account.broker.trim().toLowerCase() === "alpaca"
-    ? null
-    : "the backend does not apply this broker's contract size yet (#784)";
-}

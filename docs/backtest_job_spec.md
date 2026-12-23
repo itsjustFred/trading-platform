@@ -262,8 +262,9 @@ not on the values' provenance. Every ruled position also carries
 the applied grid on `trade.meta["broker_volume"]` (in the quantity's own
 unit): on a multi-symbol run the shared-equity replay re-scales
 percent-sized quantities by the running portfolio equity — a raw ratio
-that can land off the broker grid — so it re-floors the re-scaled volume
-onto the stamped grid. A `refuse`-mode trade that lands below the minimum
+that can land off the broker grid. It starts from the size before the
+fill-time floor (`trade.meta["unfloored_quantity"]`) and floors the
+re-scaled volume onto the stamped grid once. A `refuse`-mode trade that lands below the minimum
 after the re-scale is dropped (the broker never would have booked it —
 a non-positive re-scale on negative shared equity drops too) and counted
 on `meta.data["shared_equity"]["broker_volume_dropped"]` and, for
@@ -647,18 +648,11 @@ Grid/matrix cell artifacts are a special case: a cell routed through
 carries strictly MORE provenance keys than a legacy-path cell artifact —
 `pnl_basis`, `risk_config`, `execution_context`, `job_spec` (with the
 `manifest_sha_scope` note) and universe provenance. Cell consumers must
-not assume key-set equality across routed and legacy cells in one grid;
-the venue-context keys inside `execution_context` are stripped before
-the cell's stats are computed so both paths annualise identically.
-
-This holds for in-process grids only. A `--subprocess` cell runs through
-`runner.cli`, which writes `execution_context` under the full CLI
-persisted-meta contract — venue keys (`data_dir`, `data_source`) intact,
-no strip is applied — so a subprocess cell annualises Sharpe/Sortino
-under the manifest asset class where a routed in-process cell falls back
-to the symbol-shape heuristics the legacy path uses. Such cells are
-stamped `subprocess_unpinned` (below), so a consumer can tell them
-apart; #596 tracks the deliberate reconciliation.
+not assume key-set equality across routed and legacy cells in one grid.
+Their stats do share one convention: every cell — routed, legacy or
+`--subprocess` — publishes the canonical stats annualised with the
+manifest asset class (see "Grid stats convention" in
+`docs/backtest_matrix.md`).
 
 Routing provenance is what lets a grid summary count its unpinned
 cells: `pin_fallback`, `spec_inexpressible` (with the reason the spec

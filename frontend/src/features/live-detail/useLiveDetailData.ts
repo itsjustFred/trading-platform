@@ -23,6 +23,8 @@ export interface LiveDetailData {
   balances: LiveBalanceRecord[];
   /** Newest first. */
   trades: LiveTradeSlippage[];
+  /** #784: whether a fill without a stored pip value has unknown money. */
+  pipValueRequired: boolean;
   deploymentIds: string[];
   stats: LiveDetailStats;
 }
@@ -49,6 +51,7 @@ async function loadLiveDetail(accountId: string): Promise<LiveDetailData> {
   return {
     balances: balancesPayload.series,
     trades: sortedTrades,
+    pipValueRequired: tradesPayload.pip_value_required !== false,
     deploymentIds: tradesPayload.deployment_ids,
     stats,
   };
