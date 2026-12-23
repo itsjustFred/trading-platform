@@ -153,6 +153,104 @@ class TestCliAutoImporterFallback:
         assert validation_cli._initial_capital(reference) == pytest.approx(12_345.0)
 
 
+class TestCliSelfReferenceRefusal:
+    """#318 pre-mortem: a ``native`` ``--reference`` is the platform's own
+    engine used as its own oracle — the comparison matches by construction.
+    It is refused unless ``--allow-self-reference`` opts in."""
+
+    def _native_pair(self, tmp_path: Path) -> tuple[Path, Path]:
+        reference = _make_reference(source_framework="native")
+        platform = _make_reference(source_framework="native")
+        ref_path = tmp_path / "reference_native.json"
+        platform_path = tmp_path / "platform_native.json"
+        ref_path.write_text(reference.model_dump_json(indent=2), encoding="utf-8")
+        platform_path.write_text(platform.model_dump_json(indent=2), encoding="utf-8")
+        return ref_path, platform_path
+
+    def test_native_reference_is_refused(
+        self,
+        tmp_path: Path,
+        capsys: pytest.CaptureFixture[str],
+        caplog: pytest.LogCaptureFixture,
+    ):
+        ref_path, platform_path = self._native_pair(tmp_path)
+
+        with caplog.at_level(logging.ERROR):
+            rc, _ = _invoke_cli([
+                "--reference", str(ref_path),
+                "--platform", str(platform_path),
+                "--format", "json",
+            ], capsys)
+
+        assert rc == 2
+        assert "allow-self-reference" in caplog.text
+
+    def test_native_reference_runs_with_opt_in(
+        self, tmp_path: Path, capsys: pytest.CaptureFixture[str]
+    ):
+        ref_path, platform_path = self._native_pair(tmp_path)
+
+        rc, out = _invoke_cli([
+            "--reference", str(ref_path),
+            "--platform", str(platform_path),
+            "--format", "json",
+            "--allow-self-reference",
+        ], capsys)
+
+        # The guard must not fire: a report is produced (rc 0/1 is the
+        # comparison verdict, 2 is the argument/load-error exit).
+        assert rc in (0, 1)
+        assert json.loads(out)["strategy_name"] == "test_strategy"
+
+    def test_native_readiness_golden_is_refused(
+        self,
+        tmp_path: Path,
+        capsys: pytest.CaptureFixture[str],
+        caplog: pytest.LogCaptureFixture,
+    ):
+        """#318 pre-mortem: ``--readiness-golden`` deserializes its own
+        ``ValidationReference`` inside ``run_regression`` — the ``--reference``
+        gate alone would let a native artifact be its own regression oracle."""
+        ref_path, platform_path = self._native_pair(tmp_path)
+        # A non-native reference keeps the --reference gate out of the way so
+        # only the golden check can fire.
+        ref_path.write_text(
+            _make_reference(source_framework="mt5_html").model_dump_json(indent=2),
+            encoding="utf-8",
+        )
+
+        with caplog.at_level(logging.ERROR):
+            rc, _ = _invoke_cli([
+                "--reference", str(ref_path),
+                "--platform", str(platform_path),
+                "--readiness-golden", str(platform_path),
+                "--format", "json",
+            ], capsys)
+
+        assert rc == 2
+        assert "allow-self-reference" in caplog.text
+        assert "golden" in caplog.text.lower()
+
+    def test_native_readiness_golden_runs_with_opt_in(
+        self, tmp_path: Path, capsys: pytest.CaptureFixture[str]
+    ):
+        ref_path, platform_path = self._native_pair(tmp_path)
+        ref_path.write_text(
+            _make_reference(source_framework="mt5_html").model_dump_json(indent=2),
+            encoding="utf-8",
+        )
+
+        rc, _ = _invoke_cli([
+            "--reference", str(ref_path),
+            "--platform", str(platform_path),
+            "--readiness-golden", str(platform_path),
+            "--format", "json",
+            "--allow-self-reference",
+        ], capsys)
+
+        assert rc in (0, 1)
+
+
 class TestCliJsonOutput:
     def test_cli_json_output(
         self,

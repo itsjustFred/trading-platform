@@ -59,8 +59,6 @@ const API_FUNCTIONS = [
   "deduplicateBacktests",
   "removeEmptyBacktests",
   "deleteBacktestsBulk",
-  "getSignalProcessors",
-  "runBacktestFromSignals",
 ] as const;
 
 const API_SHIM = `
@@ -71,7 +69,6 @@ ${API_FUNCTIONS.map(
     (globalThis.__btPreviewCalls ??= []).push(args[0]);
     return {};
   }
-  if ("${fn}" === "getSignalProcessors") return [];
   return undefined;
 }`,
 ).join("\n")}

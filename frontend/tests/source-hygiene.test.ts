@@ -74,19 +74,6 @@ test("live hub does not refetch on every websocket message", async () => {
   assert.doesNotMatch(streamEffect[0], /refreshDeployments\(/);
 });
 
-test("live detail replay modal fetches signal processors once per open", async () => {
-  const liveDetail = await read("../src/pages/LiveDetail.tsx");
-
-  // The old loop guarded on and depended on its own loading flag.
-  assert.doesNotMatch(liveDetail, /replayModalOpen, signalProcessorsLoading\]/);
-  assert.doesNotMatch(
-    liveDetail,
-    /if \(!replayModalOpen \|\| signalProcessorsLoading\)/,
-  );
-  // Fetching must still happen when the modal opens.
-  assert.match(liveDetail, /getSignalProcessors/);
-});
-
 test("live streams keep the last payload across non-data envelopes", async () => {
   const liveStreams = await read("../src/hooks/liveStreams.ts");
 

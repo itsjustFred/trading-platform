@@ -1,7 +1,7 @@
 """The differential reference slice: window, generation and validation.
 
 ``tests/test_differential_reference_strategies.py`` runs three textbook
-strategies on the native and vectorbt engines and compares them, trade by
+strategies on the native engine and compares them, trade by
 trade, against reference simulators written in the test module. Most of its
 scenarios are synthetic, but a handful run on a short **real** EURUSD 15m slice,
 because a float rolling mean flips the cross bar on real quotes in ways a

@@ -25,7 +25,7 @@ reason (never silently — the marker lands in the result payload and the log):
     hatch).
 ``engine_not_expressible``
     anything but the native adapter: the spec's ``platform`` engine is the
-    registry's ``native``; frozen engines and test doubles stay legacy.
+    registry's ``native``; test doubles stay legacy.
 ``symbols_not_single``
     a multi-symbol window: a job spec expands to one-symbol jobs, so a run
     that trades several symbols on one shared account is not a single job.

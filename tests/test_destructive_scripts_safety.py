@@ -524,10 +524,11 @@ def test_regenerate_sizing_fallback_only_when_engine_declares_none(
     assert captured["request"].risk_per_trade_pct == expected_risk_pct
 
 
-def test_regenerate_sizing_fallback_ignores_pynecore_fixed_risk(
+def test_regenerate_sizing_fallback_ignores_non_native_fixed_risk(
     monkeypatch, tmp_path
 ):
-    """pynecore reads only config.risk_per_trade_pct; parameter sizing is native-only."""
+    """Parameter sizing is native-only; a non-native engine entry reads only
+    config.risk_per_trade_pct."""
     from scripts import regenerate_backtests as script
 
     strategy_path = _write_sizing_strategy(tmp_path, {"fixed_risk_amount": 500.0})
@@ -541,7 +542,7 @@ def test_regenerate_sizing_fallback_ignores_pynecore_fixed_risk(
     monkeypatch.setattr(script, "build_backtest_config", fake_build_backtest_config)
 
     entry = {
-        "engine": "pynecore",
+        "engine": "legacy_engine",
         "strategy": "sized_demo",
         "symbol": "EURUSD",
         "timeframe": "1h",
@@ -1188,7 +1189,7 @@ def test_regenerate_dry_run_reports_plan_without_destroying(isolated_db, monkeyp
     assert hasattr(plan, "entries")
 
 
-def test_plan_regeneration_defaults_non_pynecore_strategies_to_native(
+def test_plan_regeneration_defaults_strategies_to_native(
     monkeypatch, tmp_path
 ):
     """plan_regeneration must plan engine="native" for regular strategies."""

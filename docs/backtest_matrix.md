@@ -64,8 +64,8 @@ that), and the p-value is the one-sided t-test on the daily returns of that
 calendar (not annualised). The symbol's name shape decides only when no
 manifest class exists.
 
-A single run follows the same convention. The native and PyneCore engines
-record source and class of the dataset they read in `meta.data.datasets`
+A single run follows the same convention. The native engine
+records source and class of the dataset it reads in `meta.data.datasets`
 (`runner/stats.py::datasets_meta`), so a `runner.cli run` that names no source
 reports the numbers of the matching grid cell. Optimizer trials, walk-forward
 folds and `scripts/regenerate_backtests.py` follow it too, including a broker
@@ -139,7 +139,7 @@ Outputs are written to `data/backtests/matrix_runner/` by default:
 
 - `matrix_summary.json` — full run metadata, per-cell statuses, skipped strategies, and aggregate counts.
 - `matrix_matrix.csv` — one row per strategy × symbol × timeframe cell with trades, PnL, return, Sharpe, CAGR, drawdown, win rate, and `daily_return_count`.
-- `matrix_daily_equity.csv` — daily `equity` and `daily_return` for every successful cell, intended for downstream portfolio allocation / BayesOpt.
+- `matrix_daily_equity.csv` — daily `equity` and `daily_return` for every successful cell, including cells a resumed run reused, intended for downstream portfolio allocation / BayesOpt.
 - `*/grid_summary.json` and `*/grid_<strategy>_<symbol>_<timeframe>.trades.json` — per-strategy grid outputs in the same format as `runner.cli grid`.
 
 A cell that `--resume` reuses has the status `skipped_existing`. Its stats enter

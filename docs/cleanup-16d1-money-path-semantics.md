@@ -355,7 +355,10 @@ curve) requires the structural replay rework deferred to 16-D2.
 > frozen engines keep realized-only curves). See
 > `docs/cross-engine-backtest-contract.md` §4b.
 
-**Pinned by:** `tests/test_portfolio_sharpe_annualization.py::TestReplaySizingEquity`.
+**Pinned by:** none — D9 governed the signal-replay engine, removed in #318
+(its sizing test went with it). The surviving native sizing basis is the
+realized-cash rule of D2, pinned by
+`tests/test_engine_behavior.py::TestSizingEquityExcludesUnrealizedPnl`.
 
 ## D10 — vectorbt: max_leverage is an independent cap; sizing semantics (F35, F7)
 
@@ -381,11 +384,12 @@ credited PnL at `trade.entry_time` (the simulator credits on close) — the
 persisted curve described a trajectory never traded.
 
 **Decision:** `total_bars` is the loaded bar count across symbols (same
-contract as native/pynecore). The portfolio curve is a realized-PnL curve
+contract as the engines then had). The portfolio curve is a realized-PnL curve
 over **exit** time, replayed in exit order (documented limitation: not an
 intraday mark-to-market path — per-symbol sizing compounds from shared
 capital and summing those paths would multiply capital by symbol count).
-Pynecore's curve is aligned to exit time for cross-engine comparability.
+(Historical note: the pynecore adapter this compared against was removed in
+#318.)
 
 > **Superseded (D11 curve semantics, native path).** The "realized-only,
 > drawdown/Sharpe describe the realized portfolio" limitation was a defect: a
