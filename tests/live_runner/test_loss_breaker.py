@@ -33,6 +33,7 @@ from live_runner.control_state import (
     reanchor_live_loss_breaker_deployment,
     reset_live_loss_breaker_drawdown,
 )
+from live_runner.ctrader_adapter import CTraderAuthTerminalError
 from live_runner.deployments_store import update_live_deployment_account
 from live_runner.ledger.store import (
     save_live_execution,
@@ -42,6 +43,7 @@ from live_runner.loss_breaker import (
     DEFAULT_DAILY_LOSS_FRACTION,
     DEFAULT_MAX_DRAWDOWN_FRACTION,
     LossBreakerBreachError,
+    account_deployment_trading_pnls,
     account_loss_breaker_limits,
     account_loss_breaker_scope,
     deployment_loss_breaker_limits,
@@ -56,7 +58,7 @@ from shared.db.live_models import (
     LiveDeploymentModel,
     LiveExecutionModel,
 )
-from shared.models import LiveBalanceRecord, LiveDeploymentConfig, LiveSignal
+from shared.models import LiveAccountConfig, LiveBalanceRecord, LiveDeploymentConfig, LiveSignal
 from tests.helpers.adapter import FakeLiveAdapter
 
 NO_ENV = {}
@@ -3558,7 +3560,7 @@ def test_persistent_quote_gap_pages_once(caplog, monkeypatch):
     import logging
 
     from live_runner.loss_breaker import (
-        UNUSABLE_QUOTE_PAGE_GRACE_SECONDS,
+        PNL_UNMEASURABLE_PAGE_GRACE_SECONDS,
         account_deployment_trading_pnls,
     )
 
@@ -3573,12 +3575,12 @@ def test_persistent_quote_gap_pages_once(caplog, monkeypatch):
                     _PnlAdapter(quote_fails=True), "acc-gap2", page_grace=True
                 )
             ) is None
-            clock[0] += UNUSABLE_QUOTE_PAGE_GRACE_SECONDS
+            clock[0] += PNL_UNMEASURABLE_PAGE_GRACE_SECONDS
     alerts = _unmeasurable_alerts(caplog)
     assert len(alerts) == 1
     assert alerts[0].data["reason"] == "unusable_quote"
     assert alerts[0].data["symbol"] == "AAPL"
-    assert alerts[0].data["account_gap_seconds"] == UNUSABLE_QUOTE_PAGE_GRACE_SECONDS
+    assert alerts[0].data["account_gap_seconds"] == PNL_UNMEASURABLE_PAGE_GRACE_SECONDS
     assert alerts[0].data["first_failed_symbol"] == "AAPL"
 
 
@@ -3618,9 +3620,9 @@ def test_poll_grace_is_shorter_than_the_balance_poll_interval():
     """The grace only silences a gap the NEXT poll would still see; at or
     above the poll cadence a persistent gap would wait an extra poll."""
     from live_runner import daemon
-    from live_runner.loss_breaker import UNUSABLE_QUOTE_PAGE_GRACE_SECONDS
+    from live_runner.loss_breaker import PNL_UNMEASURABLE_PAGE_GRACE_SECONDS
 
-    assert UNUSABLE_QUOTE_PAGE_GRACE_SECONDS < daemon.BALANCE_POLL_INTERVAL_SECONDS
+    assert PNL_UNMEASURABLE_PAGE_GRACE_SECONDS < daemon.BALANCE_POLL_INTERVAL_SECONDS
 
 
 
@@ -3630,7 +3632,7 @@ def test_another_unmeasurable_reason_restarts_the_quote_gap(caplog, monkeypatch)
     import logging
 
     from live_runner.loss_breaker import (
-        UNUSABLE_QUOTE_PAGE_GRACE_SECONDS,
+        PNL_UNMEASURABLE_PAGE_GRACE_SECONDS,
         account_deployment_trading_pnls,
     )
 
@@ -3659,20 +3661,20 @@ def test_another_unmeasurable_reason_restarts_the_quote_gap(caplog, monkeypatch)
             a for a in _unmeasurable_alerts(caplog) if a.data["reason"] == "unusable_quote"
         ]
         assert quote_pages == []
-        clock[0] += UNUSABLE_QUOTE_PAGE_GRACE_SECONDS
+        clock[0] += PNL_UNMEASURABLE_PAGE_GRACE_SECONDS
         assert measure(_PnlAdapter(quote_fails=True)) is None
     quote_pages = [
         a for a in _unmeasurable_alerts(caplog) if a.data["reason"] == "unusable_quote"
     ]
     assert len(quote_pages) == 1
-    assert quote_pages[0].data["account_gap_seconds"] == UNUSABLE_QUOTE_PAGE_GRACE_SECONDS
+    assert quote_pages[0].data["account_gap_seconds"] == PNL_UNMEASURABLE_PAGE_GRACE_SECONDS
 
 
 def test_dropping_an_adapter_forgets_its_quote_gap(monkeypatch):
     """#663: a gap opened before the adapter was dropped must not age through
     the downtime and page at once after the reconnect."""
-    loss_breaker._UNUSABLE_QUOTE_SINCE["acc-drop"] = (1.0, "AAPL")
-    loss_breaker._UNUSABLE_QUOTE_SINCE["acc-other"] = (1.0, "AAPL")
+    loss_breaker._PNL_UNMEASURABLE_PAGE_GAP[("acc-drop", "unusable_quote")] = (1.0, "AAPL")
+    loss_breaker._PNL_UNMEASURABLE_PAGE_GAP[("acc-other", "unusable_quote")] = (1.0, "AAPL")
     monkeypatch.setattr(daemon, "_block_ctrader_account", lambda *_a, **_k: None)
     monkeypatch.setattr(daemon, "_log_terminal_balance_auth_failure", lambda *_a, **_k: None)
 
@@ -3688,5 +3690,302 @@ def test_dropping_an_adapter_forgets_its_quote_gap(monkeypatch):
         )
     )
 
-    assert "acc-drop" not in loss_breaker._UNUSABLE_QUOTE_SINCE
-    assert "acc-other" in loss_breaker._UNUSABLE_QUOTE_SINCE
+    assert ("acc-drop", "unusable_quote") not in loss_breaker._PNL_UNMEASURABLE_PAGE_GAP
+    assert ("acc-other", "unusable_quote") in loss_breaker._PNL_UNMEASURABLE_PAGE_GAP
+
+
+# ─── #744: a transient pip-value miss fails closed at once but pages only if it persists ──
+
+
+def _pip_timeout_adapter() -> _PnlAdapter:
+    """A ``_PnlAdapter`` whose pip-value lookup never answers.
+
+    It raises what cTrader raises: Twisted's own ``TimeoutError``, which is not
+    the builtin."""
+    from twisted.internet import defer
+
+    assert not issubclass(defer.TimeoutError, OSError)
+
+    class _TimeoutPip(_PnlAdapter):
+        async def get_pip_value(self, symbol):
+            raise defer.TimeoutError(10, "Deferred")
+
+    return _TimeoutPip()
+
+
+def test_transient_pip_value_miss_fails_closed_without_paging(caplog, monkeypatch):
+    """#744: a pip-value lookup that times out right after a restart returns
+    ``None`` at once - entries stay refused - but raises no ERROR page while
+    the gap is younger than the grace; a measurable P&L ends the episode."""
+    clock = [1000.0]
+    monkeypatch.setattr(loss_breaker, "_monotonic", lambda: clock[0])
+    dep_id = str(uuid4())
+    _persist_fill("acc-pipgap", dep_id, "AAPL", "buy", 10.0, 100.0)
+    with caplog.at_level(logging.WARNING, logger=loss_breaker.logger.name):
+        assert asyncio.run(
+            account_deployment_trading_pnls(
+                _pip_timeout_adapter(), "acc-pipgap", page_grace=True
+            )
+        ) is None
+        clock[0] += 5.0
+        assert asyncio.run(
+            account_deployment_trading_pnls(
+                _pip_timeout_adapter(), "acc-pipgap", page_grace=True
+            )
+        ) is None
+        clock[0] += 60.0
+        assert asyncio.run(
+            account_deployment_trading_pnls(_PnlAdapter(100.0), "acc-pipgap", page_grace=True)
+        ) is not None
+    assert _unmeasurable_alerts(caplog) == []
+    # The refusal itself stays visible below ERROR.
+    assert any(
+        "no pip value" in r.getMessage() and r.levelno == logging.WARNING
+        for r in caplog.records
+    )
+
+
+def test_persistent_transient_pip_value_miss_pages_after_grace(caplog, monkeypatch):
+    """#744: a transient pip-value gap still there after the grace pages
+    exactly one ERROR."""
+    from live_runner.loss_breaker import (
+        PNL_UNMEASURABLE_PAGE_GRACE_SECONDS,
+        account_deployment_trading_pnls,
+    )
+
+    clock = [1000.0]
+    monkeypatch.setattr(loss_breaker, "_monotonic", lambda: clock[0])
+    dep_id = str(uuid4())
+    _persist_fill("acc-pipgap2", dep_id, "AAPL", "buy", 10.0, 100.0)
+    with caplog.at_level(logging.ERROR, logger=loss_breaker.logger.name):
+        for _ in range(4):
+            assert asyncio.run(
+                account_deployment_trading_pnls(
+                    _pip_timeout_adapter(), "acc-pipgap2", page_grace=True
+                )
+            ) is None
+            clock[0] += PNL_UNMEASURABLE_PAGE_GRACE_SECONDS
+    alerts = _unmeasurable_alerts(caplog)
+    assert len(alerts) == 1
+    assert alerts[0].data["reason"] == "pip_value_transient"
+    assert alerts[0].data["symbol"] == "AAPL"
+    assert alerts[0].data["account_gap_seconds"] == PNL_UNMEASURABLE_PAGE_GRACE_SECONDS
+    assert alerts[0].data["first_failed_symbol"] == "AAPL"
+
+
+@pytest.mark.parametrize("reason", ["pip_value_transient", "unusable_quote"])
+def test_a_gap_that_outlives_reconnects_still_pages(caplog, monkeypatch, reason):
+    """A session that drops and comes back between polls does not end the gap:
+    the P&L was not measurable in between either."""
+    clock = [1000.0]
+    monkeypatch.setattr(loss_breaker, "_monotonic", lambda: clock[0])
+    account_id = f"acc-reconnect-{reason}"
+    _persist_fill(account_id, str(uuid4()), "AAPL", "buy", 10.0, 100.0)
+    adapter = (
+        _pip_timeout_adapter()
+        if reason == "pip_value_transient"
+        else _PnlAdapter(quote_fails=True)
+    )
+
+    connects = []
+
+    async def _connect():
+        connects.append(clock[0])
+        adapter._connected = True
+
+    adapter.connect = _connect
+    adapter.is_demo = True
+    account = LiveAccountConfig(id=account_id, broker="ctrader", name="Demo")
+
+    async def _reconnect_and_poll():
+        adapter._connected = False
+        await daemon._ensure_adapter_for_active_account(
+            account_id, {account_id: account}, {account_id: adapter}, accounts_env_values={}
+        )
+        return await account_deployment_trading_pnls(adapter, account_id, page_grace=True)
+
+    with caplog.at_level(logging.ERROR, logger=loss_breaker.logger.name):
+        for _ in range(4):
+            assert asyncio.run(_reconnect_and_poll()) is None
+            clock[0] += daemon.BALANCE_POLL_INTERVAL_SECONDS
+    assert len(connects) == 4
+    assert [alert.data["reason"] for alert in _unmeasurable_alerts(caplog)] == [reason]
+
+
+def test_unusable_pip_value_pages_on_first_miss(caplog, monkeypatch):
+    """#744: the lookup ANSWERED but the value is unusable - a non-positive
+    pip value or a permanent adapter error - so it pages on the first miss,
+    grace or not."""
+    clock = [1000.0]
+    monkeypatch.setattr(loss_breaker, "_monotonic", lambda: clock[0])
+    _persist_fill("acc-pipbad", str(uuid4()), "AAPL", "buy", 10.0, 100.0)
+    _persist_fill("acc-piperr", str(uuid4()), "AAPL", "buy", 10.0, 100.0)
+
+    class _PermanentPip(_PnlAdapter):
+        async def get_pip_value(self, symbol):
+            raise ValueError("no broker lotSize for cTrader symbol 'AAPL'")
+
+    with caplog.at_level(logging.ERROR, logger=loss_breaker.logger.name):
+        assert asyncio.run(
+            account_deployment_trading_pnls(
+                _PnlAdapter(pip=0.0), "acc-pipbad", page_grace=True
+            )
+        ) is None
+        assert asyncio.run(
+            account_deployment_trading_pnls(
+                _PermanentPip(), "acc-piperr", page_grace=True
+            )
+        ) is None
+    alerts = _unmeasurable_alerts(caplog)
+    assert len(alerts) == 2
+    assert {a.data["reason"] for a in alerts} == {"missing_pip_value"}
+
+
+def test_entry_path_transient_pip_value_pages_at_once(caplog, monkeypatch):
+    """#744: like ``unusable_quote`` (#663), the grace is poll-only - a
+    measurement without ``page_grace`` refuses an entry and pages at once."""
+    clock = [1000.0]
+    monkeypatch.setattr(loss_breaker, "_monotonic", lambda: clock[0])
+    dep_id = str(uuid4())
+    _persist_fill("acc-pipentry", dep_id, "AAPL", "buy", 10.0, 100.0)
+    with caplog.at_level(logging.ERROR, logger=loss_breaker.logger.name):
+        assert asyncio.run(
+            account_deployment_trading_pnls(_pip_timeout_adapter(), "acc-pipentry")
+        ) is None
+    alerts = _unmeasurable_alerts(caplog)
+    assert len(alerts) == 1
+    assert alerts[0].data["reason"] == "pip_value_transient"
+
+
+def test_recovered_transient_pip_value_starts_a_new_grace(caplog, monkeypatch):
+    """#744: a measured P&L ends the transient episode, so the next gap's
+    ``account_gap_seconds`` does not include the recovered interval. The
+    second gap needs a symbol the recovery never cached a pip value for."""
+    from live_runner.loss_breaker import (
+        PNL_UNMEASURABLE_PAGE_GRACE_SECONDS,
+        account_deployment_trading_pnls,
+    )
+
+    class _SymbolTimeoutPip(_PnlAdapter):
+        def __init__(self, failing: str):
+            super().__init__()
+            self._failing = failing
+
+        async def get_pip_value(self, symbol):
+            if symbol == self._failing:
+                raise TimeoutError(10, "Deferred")
+            return await super().get_pip_value(symbol)
+
+    clock = [1000.0]
+    monkeypatch.setattr(loss_breaker, "_monotonic", lambda: clock[0])
+    dep_id = str(uuid4())
+    _persist_fill("acc-pipre", dep_id, "AAPL", "buy", 10.0, 100.0)
+    _persist_fill("acc-pipre", dep_id, "MSFT", "buy", 10.0, 100.0)
+    with caplog.at_level(logging.ERROR, logger=loss_breaker.logger.name):
+        assert asyncio.run(
+            account_deployment_trading_pnls(
+                _SymbolTimeoutPip("MSFT"), "acc-pipre", page_grace=True
+            )
+        ) is None
+        clock[0] += PNL_UNMEASURABLE_PAGE_GRACE_SECONDS
+        assert asyncio.run(
+            account_deployment_trading_pnls(_PnlAdapter(100.0), "acc-pipre", page_grace=True)
+        ) is not None
+        # A fill on a symbol with no cached pip value yet: the next transient
+        # gap is a NEW episode, measured from now - not from the first one.
+        _persist_fill("acc-pipre", dep_id, "TSLA", "buy", 10.0, 100.0)
+        clock[0] += 10.0
+        assert asyncio.run(
+            account_deployment_trading_pnls(
+                _SymbolTimeoutPip("TSLA"), "acc-pipre", page_grace=True
+            )
+        ) is None
+        assert _unmeasurable_alerts(caplog) == []
+        clock[0] += PNL_UNMEASURABLE_PAGE_GRACE_SECONDS
+        assert asyncio.run(
+            account_deployment_trading_pnls(
+                _SymbolTimeoutPip("TSLA"), "acc-pipre", page_grace=True
+            )
+        ) is None
+    alerts = _unmeasurable_alerts(caplog)
+    assert len(alerts) == 1
+    assert alerts[0].data["reason"] == "pip_value_transient"
+    assert alerts[0].data["account_gap_seconds"] == PNL_UNMEASURABLE_PAGE_GRACE_SECONDS
+
+
+@pytest.mark.parametrize(
+    "error",
+    [
+        ValueError("no lotSize for symbol"),
+        CTraderAuthTerminalError("Trading account is not authorized", error_code=""),
+    ],
+    ids=["contract-refusal", "terminal-auth"],
+)
+def test_a_permanent_pip_value_failure_pages_at_once_even_while_unauthenticated(
+    caplog, error
+):
+    """A terminal auth failure itself clears ``_authenticated``, so the
+    connection state must not turn a permanent failure into a graced one."""
+    dep_id = str(uuid4())
+    _persist_fill("acc-pipperm", dep_id, "AAPL", "buy", 10.0, 100.0)
+
+    class _RefusedPip(_PnlAdapter):
+        _authenticated = False
+
+        async def get_pip_value(self, symbol):
+            raise error
+
+    with caplog.at_level(logging.ERROR, logger=loss_breaker.logger.name):
+        assert asyncio.run(
+            account_deployment_trading_pnls(_RefusedPip(), "acc-pipperm", page_grace=True)
+        ) is None
+    alerts = _unmeasurable_alerts(caplog)
+    assert [alert.data["reason"] for alert in alerts] == ["missing_pip_value"]
+
+
+def test_answered_pip_values_end_the_pip_gap_even_if_the_quote_fails(caplog, monkeypatch):
+    """The pip lookup recovered, so its clock must not keep running behind a
+    quote gap and page on the next single pip miss."""
+    clock = [1000.0]
+    monkeypatch.setattr(loss_breaker, "_monotonic", lambda: clock[0])
+    dep_id = str(uuid4())
+    _persist_fill("acc-pipquote", dep_id, "AAPL", "buy", 10.0, 100.0)
+
+    class _NoQuote(_PnlAdapter):
+        async def get_quote(self, symbol):
+            raise TimeoutError("quote")
+
+    def _measure(adapter):
+        return asyncio.run(
+            account_deployment_trading_pnls(adapter, "acc-pipquote", page_grace=True)
+        )
+
+    with caplog.at_level(logging.ERROR, logger=loss_breaker.logger.name):
+        assert _measure(_pip_timeout_adapter()) is None
+        clock[0] += 20.0
+        assert _measure(_NoQuote()) is None
+        loss_breaker._PIP_VALUE_CACHE.clear()
+        clock[0] += 30.0
+        assert _measure(_pip_timeout_adapter()) is None
+    assert _unmeasurable_alerts(caplog) == []
+
+
+def test_disconnected_adapter_pip_value_miss_is_transient(caplog, monkeypatch):
+    """#744: 'adapter not yet connected' is the other transient shape - the
+    lookup cannot even be attempted, so the poll-side page waits too."""
+    clock = [1000.0]
+    monkeypatch.setattr(loss_breaker, "_monotonic", lambda: clock[0])
+    dep_id = str(uuid4())
+    _persist_fill("acc-pipdown", dep_id, "AAPL", "buy", 10.0, 100.0)
+
+    class _DownPip(_PnlAdapter):
+        _connected = False
+
+        async def get_pip_value(self, symbol):
+            raise RuntimeError("cTrader client is not initialized.")
+
+    with caplog.at_level(logging.ERROR, logger=loss_breaker.logger.name):
+        assert asyncio.run(
+            account_deployment_trading_pnls(_DownPip(), "acc-pipdown", page_grace=True)
+        ) is None
+    assert _unmeasurable_alerts(caplog) == []

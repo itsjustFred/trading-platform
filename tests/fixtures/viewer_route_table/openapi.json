@@ -634,7 +634,14 @@
     "properties": {
      "alpha": {
       "title": "Alpha",
-      "type": "number"
+      "anyOf": [
+       {
+        "type": "number"
+       },
+       {
+        "type": "null"
+       }
+      ]
      },
      "benchmark_symbol": {
       "title": "Benchmark Symbol",
@@ -642,18 +649,46 @@
      },
      "beta": {
       "title": "Beta",
-      "type": "number"
+      "anyOf": [
+       {
+        "type": "number"
+       },
+       {
+        "type": "null"
+       }
+      ]
      },
      "p_value": {
       "title": "P Value",
-      "type": "number"
+      "anyOf": [
+       {
+        "type": "number"
+       },
+       {
+        "type": "null"
+       }
+      ]
      },
      "r_squared": {
       "title": "R Squared",
-      "type": "number"
+      "anyOf": [
+       {
+        "type": "number"
+       },
+       {
+        "type": "null"
+       }
+      ]
      },
      "regression_line": {
-      "$ref": "#/components/schemas/CapmRegressionLine"
+      "anyOf": [
+       {
+        "$ref": "#/components/schemas/CapmRegressionLine"
+       },
+       {
+        "type": "null"
+       }
+      ]
      },
      "scatter_data": {
       "items": {
@@ -4398,6 +4433,27 @@
   "/api/data/tasks": {
    "get": {
     "operationId": "list_data_tasks_api_data_tasks_get",
+    "parameters": [
+     {
+      "description": "Keep only this many finished tasks, the most recently created ones. Unfinished, interrupted and manual_required tasks are always returned. Omit for every task.",
+      "in": "query",
+      "name": "finished_limit",
+      "required": false,
+      "schema": {
+       "anyOf": [
+        {
+         "minimum": 0,
+         "type": "integer"
+        },
+        {
+         "type": "null"
+        }
+       ],
+       "description": "Keep only this many finished tasks, the most recently created ones. Unfinished, interrupted and manual_required tasks are always returned. Omit for every task.",
+       "title": "Finished Limit"
+      }
+     }
+    ],
     "responses": {
      "200": {
       "content": {
@@ -4410,6 +4466,16 @@
        }
       },
       "description": "Successful Response"
+     },
+     "422": {
+      "content": {
+       "application/json": {
+        "schema": {
+         "$ref": "#/components/schemas/HTTPValidationError"
+        }
+       }
+      },
+      "description": "Validation Error"
      }
     },
     "summary": "List Data Tasks"

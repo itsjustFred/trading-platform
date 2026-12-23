@@ -598,12 +598,12 @@ export interface CapmRegressionLine {
 }
 
 export interface BacktestCapmResponse {
-  alpha: number;
-  beta: number;
-  r_squared: number;
-  p_value: number;
+  alpha: number | null;
+  beta: number | null;
+  r_squared: number | null;
+  p_value: number | null;
   scatter_data: CapmScatterPoint[];
-  regression_line: CapmRegressionLine;
+  regression_line: CapmRegressionLine | null;
   benchmark_symbol: string;
 }
 
