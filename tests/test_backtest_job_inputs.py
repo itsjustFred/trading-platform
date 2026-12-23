@@ -15,6 +15,7 @@ import yaml
 
 from runner.job import JobSpecError, load_spec
 from scripts.ci import backtest_job_inputs as bj
+from shared.strategy_registry import DEFAULT_STRATEGIES_DIR, iter_strategy_entries
 
 _VALID_SPEC = {
     "version": 1,
@@ -298,3 +299,66 @@ def test_github_output_refuses_newline_in_any_value(tmp_path, monkeypatch, capsy
     )
     assert rc == 1
     assert "spec=" not in capsys.readouterr().out
+
+
+# ─── Strategies that read more than their bars ───────────────────────────────
+
+
+def test_only_known_strategies_read_more_than_their_bars() -> None:
+    refused = set()
+    for entry in iter_strategy_entries(DEFAULT_STRATEGIES_DIR):
+        try:
+            bj.require_only_bars(entry.file_path)
+        except JobSpecError:
+            refused.add(entry.slug)
+    # A strategy that lands here cannot run on Actions; see the function.
+    assert refused == {"post_vix_dip_buy"}
+
+
+def test_the_runner_refuses_such_a_strategy_before_it_fetches_data(capsys) -> None:
+    spec = json.dumps({**_VALID_SPEC, "strategy": "post_vix_dip_buy"})
+    assert bj.main(["plan", "--input", spec]) == 1
+    assert "data_requirements" in capsys.readouterr().err
+
+
+@pytest.mark.parametrize(
+    "source",
+    [
+        "from shared import ohlcv_store",
+        "from shared.constants import DATA_DIR",
+        "import shared",
+        "from data_tools.auto_download import ensure_backtest_data",
+        "import os",
+        "from pathlib import Path",
+        "import requests",
+        "from . import helper",
+        "import pandas as pd\nx = pd.read_parquet('x')",
+        "from pandas import read_csv",
+        "import numpy as np\nx = np.load('x')",
+        "def f():\n    import sqlite3",
+        "x = open('x')",
+        "STRATEGY_META = {'data_requirements': {'vix': {'symbol': 'VIX'}}}",
+        "STRATEGY_META = dict(name='x')",
+        "x = (",
+    ],
+)
+def test_reads_beyond_the_bars_are_refused(tmp_path, source) -> None:
+    path = tmp_path / "strategy.py"
+    path.write_text(source + "\n", encoding="utf-8")
+    with pytest.raises(JobSpecError, match=r"strategy\.py"):
+        bj.require_only_bars(path)
+
+
+def test_working_on_the_bars_is_allowed(tmp_path) -> None:
+    path = tmp_path / "strategy.py"
+    path.write_text(
+        "from __future__ import annotations\n"
+        "import numpy as np\nimport pandas as pd\n"
+        "from numpy.lib.stride_tricks import sliding_window_view\n"
+        "from shared.indicators import presets\n"
+        "STRATEGY_META = {'name': 'x', 'data_requirements': {}}\n"
+        "def generate_signals(df, params):\n"
+        "    open = df['open']\n    return open, df.open, df.loc[0]\n",
+        encoding="utf-8",
+    )
+    bj.require_only_bars(path)

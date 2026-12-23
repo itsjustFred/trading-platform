@@ -27,6 +27,7 @@ from __future__ import annotations
 
 import argparse
 import json
+import re
 import secrets
 import shutil
 import subprocess
@@ -70,7 +71,7 @@ from runner.job import (  # noqa: E402
 )
 from runner.job_grid import COLLECTED_KEY, load_collected_result  # noqa: E402
 from scripts import dispatch_backtest_job as dispatch  # noqa: E402
-from scripts.ci.backtest_job_inputs import fetch_plan  # noqa: E402
+from scripts.ci.backtest_job_inputs import fetch_plan, require_only_bars  # noqa: E402
 from shared.atomic_io import write_text_atomically  # noqa: E402
 from shared.logging import ensure_log_dir  # noqa: E402
 from shared.models import BacktestResult  # noqa: E402
@@ -175,6 +176,8 @@ def plan_cells(run: Callable[..., dict[str, Any]], options: dict[str, Any]) -> l
             "these cells cannot run on Actions, nothing was dispatched:\n  "
             + "\n  ".join(problems)
         )
+    for strategy in dict.fromkeys(cell.strategy for cell in cells):
+        require_only_bars(resolve_strategy_path(strategy))
     return cells
 
 
@@ -462,14 +465,8 @@ class Dispatch:
 # ─── Job sets ────────────────────────────────────────────────────────────────
 
 
-def _listed_directories(out_dir: Path) -> set[str]:
-    """The job directories an earlier collection wrote into ``out_dir``."""
-    if not (out_dir / dispatch.SUMMARY_JSON).is_file():
-        return set()
-    names = dispatch._summary_job_dirs(dispatch._read_summary(out_dir))
-    if any(name in {".", ".."} or Path(name).name != name for name in names):
-        raise JobSpecError(f"{out_dir / dispatch.SUMMARY_JSON} names a path, not a directory")
-    return names
+#: ``runner/job.py::_job_dir_name``: strategy, symbols, timeframe and digest.
+_JOB_DIR_RE = re.compile(r".+__.+__.+__[0-9a-f]{16}")
 
 
 def write_job_set(state: Dispatch, jobs: list[JobSpec], out_dir: Path) -> int:
@@ -503,10 +500,13 @@ def write_job_set(state: Dispatch, jobs: list[JobSpec], out_dir: Path) -> int:
     if failed:
         summary["failed_jobs"] = failed
 
-    # A result from before that no longer counts must not stay behind.
-    for name in _listed_directories(out_dir) | set(origins):
-        if (out_dir / name).exists():
-            shutil.rmtree(out_dir / name)
+    # Without a summary an interrupted collection cannot look complete.
+    (out_dir / dispatch.SUMMARY_JSON).unlink(missing_ok=True)
+    # A result from before that no longer counts must not stay behind. --out was
+    # empty at the first dispatch, so every job directory is from a collection.
+    for path in tuple(out_dir.iterdir()):
+        if path.is_dir() and _JOB_DIR_RE.fullmatch(path.name):
+            shutil.rmtree(path)
     for job_dir in collected:
         shutil.copytree(job_dir, out_dir / job_dir.name)
     write_text_atomically(

@@ -116,7 +116,8 @@ def test_job_set_equals_the_local_run_file_by_file(
     origins = got.pop("collected_from_actions")
     assert set(origins) == {entry["directory"] for entry in want["jobs"]}
     assert {origin["commit"] for origin in origins.values()} == {actions.head}
-    assert want.pop("generated_at") and got.pop("generated_at")
+    assert want.pop("generated_at")
+    assert got.pop("generated_at")
     assert got == want  # also the order of the jobs
 
 
@@ -168,6 +169,9 @@ def test_dry_run_dispatches_and_writes_nothing(tmp_path, actions, write_spec, ca
     [
         ({"engine": "mt5"}, "mt5"),
         ({"strategy": "no_such_strategy"}, "no_such_strategy"),
+        # Reads VIX itself; the runner has only the bars of the spec.
+        ({"strategy": "post_vix_dip_buy"}, "data_requirements"),
+        ({"strategy": "post_vix_dip_buy", "symbols": ["AAA", "VIX"]}, "data_requirements"),
         ({"data": {"source": "testsrc", "manifest_sha": "a" * 64, "root": "/x"}}, "data.root"),
         ({"data": {"source": "a;b", "manifest_sha": "a" * 64}}, "source"),
         # YAML reads an unquoted date as a date object; the runner would get text.
@@ -275,6 +279,43 @@ def test_resume_drops_results_that_no_longer_count(
     monkeypatch.setattr(dg, "_code_diff_status", lambda sha, paths: 0)
     assert dg.main(_args(out, spec, extra=("--resume",))) == 0
     assert _job_files(out)
+    assert len(actions.specs) == 1
+
+
+def test_interrupted_collection_never_looks_complete(
+    tmp_path, actions, write_spec, monkeypatch
+) -> None:
+    out, spec = tmp_path / "out", write_spec()
+    assert dg.main(_args(out, spec)) == 0
+    want = _job_files(out)
+
+    real_copytree, copied = shutil.copytree, []
+
+    def killed(source, target, **kwargs):
+        if copied:
+            raise KeyboardInterrupt
+        copied.append(target)
+        return real_copytree(source, target, **kwargs)
+
+    with monkeypatch.context() as patch:
+        patch.setattr(dg.shutil, "copytree", killed)
+        with pytest.raises(KeyboardInterrupt):
+            dg.main(_args(out, spec, extra=("--resume",)))
+    assert len({Path(name).parts[0] for name in _job_files(out)}) == 1
+    assert not (out / "summary.json").exists()
+
+    # The set shrank since then: the copied directory is in no summary, but goes.
+    smaller = write_spec("smaller", params=_PARAMS[1:])
+    mine = out / "my_notes"
+    mine.mkdir()
+    assert Path(copied[0]).is_dir()
+    assert dg.main(_args(out, smaller, extra=("--resume",))) == 0
+    left = {Path(name).parts[0] for name in _job_files(out)}
+    assert left == {entry["directory"] for entry in _summary(out)["jobs"]}
+    assert len(left) == 2
+    assert mine.is_dir()
+    assert dg.main(_args(out, spec, extra=("--resume",))) == 0
+    assert _job_files(out) == want
     assert len(actions.specs) == 1
 
 

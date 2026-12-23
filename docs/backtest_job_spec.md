@@ -858,6 +858,22 @@ committed; a committed path can also be typed into the workflow_dispatch
 default branch, so the workflow is dispatchable only after this lands on
 `main`; `--ref` selects which ref's workflow file and code run.
 
+**Everything dispatched is public.** The repository is public, so anyone can read
+the log and the artifact of every run: the strategy, its parameters, every trade and
+the stats. An optimization grid shows more than a single run, namely which parameters
+were searched and how each of them performed. Run a set locally if that must stay
+private.
+
+**Only strategies that use nothing but their bars.** The runner has the synced bars
+of the spec, not this machine's `DATA_DIR`. A strategy that reads other data would
+find none and could report success with other trades. So every dispatch script, and
+the workflow before it fetches data, refuses a strategy whose `STRATEGY_META`
+declares `data_requirements`, or whose source imports or calls something that can
+read data (`scripts/ci/backtest_job_inputs.py::require_only_bars`). The source check
+is an allow-list of imports: a new helper that reads nothing must be added there.
+Today only `post_vix_dip_buy` is refused, because it reads VIX. A matrix that includes
+it is refused as a whole; name the other strategies with `--strategy`.
+
 ### Grids and the strategy matrix (#651)
 
 `scripts/dispatch_backtest_grid.py` runs a whole grid or matrix on this
@@ -934,10 +950,12 @@ python -m scripts.dispatch_backtest_grid jobs --spec specs/a.yaml --spec specs/b
 
 Batches, `--resume`, the verification of every download and the "same code" rule
 are those of the grids above. Jobs that differ only in `params`, symbol or
-timeframe share a run. `scripts/dispatch_backtest_job.py` sends a spec as one run
+timeframe share a run. A `symbols_mode: together` basket is one job, and baskets
+with different symbols get separate runs. `scripts/dispatch_backtest_job.py` sends a spec as one run
 instead, without `--resume`.
 
-**Refused before the dispatch:** `engine: mt5`, a strategy outside the registry, a
+**Refused before the dispatch:** `engine: mt5`, a strategy outside the registry or
+one that reads more than its bars, a
 `data.root` (a directory of this machine), and `params` values that change on the
 way to the runner, such as an unquoted YAML date. `--out` must be empty, or hold an
 earlier dispatch that `--resume` continues. The spec's `manifest_sha` is checked on
@@ -950,7 +968,8 @@ the runner against the data in R2, so this machine does not need the data.
 bar-level curve. `summary.json` lists the jobs in the local order, with two
 differences: `collected_from_actions` names the run and commit of each directory,
 and `failed_jobs` lists every job without a result, not only the first. The exit
-code is 1 while a job is missing.
+code is 1 while a job is missing. `summary.json` is written last: without it the
+collection was interrupted, and `--resume` repeats it.
 
 **Still local.** These read the bar-level equity curve, which the public artifact
 does not contain, or depend on an unseeded search:
