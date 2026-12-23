@@ -996,3 +996,44 @@ def test_empty_portfolio_does_not_invent_a_worst_case_psr_or_p_value():
 
     assert stats["psr"] is None
     assert stats["p_value"] is None
+
+
+def test_stats_endpoint_passes_through_nested_rejected_signals(viewer_client, tmp_path):
+    # #801: the backtest detail page reads the nested rejected_signals value
+    # from /api/backtest/{id}/stats. Pin that the endpoint serves it when the
+    # persisted result carries it, and omits it for older results.
+    backtests_dir = tmp_path / "backtests"
+    backtests_dir.mkdir(parents=True, exist_ok=True)
+
+    legacy = _result(_trades())
+    legacy.meta.id = "legacy-stats-demo"
+    legacy.save(backtests_dir / "legacy-stats-demo.trades.json")
+    legacy_resp = viewer_client.get("/api/backtest/legacy-stats-demo/stats")
+    assert legacy_resp.status_code == 200
+    assert "rejected_signals" not in legacy_resp.json()
+
+    rejected = {
+        "count": 12,
+        "entries": [
+            {
+                "time": "2021-01-01T00:00:00Z",
+                "symbol": "XAUUSD",
+                "reason": "stop_equals_entry",
+            }
+        ],
+    }
+    result = _result(_trades())
+    result.meta.id = "rejected-stats-demo"
+    result.stats = {
+        "total_pnl": 0.0,
+        "sharpe_ratio": 0.0,
+        "cagr": 0.0,
+        "max_drawdown_pct": 0.0,
+        "rejected_signals": rejected,
+    }
+    result.save(backtests_dir / "rejected-stats-demo.trades.json")
+
+    resp = viewer_client.get("/api/backtest/rejected-stats-demo/stats")
+
+    assert resp.status_code == 200
+    assert resp.json()["rejected_signals"] == rejected

@@ -1829,6 +1829,12 @@ def _stats_payload_from_result(result: BacktestResult) -> dict:
     stats["missing_reasons"] = _stats_missing_reasons(
         raw, stats, closed_trades_measured=bool(net_pnls)
     )
+    # #801: native backtests record entries refused because their sizing stop
+    # equals the entry price. Pass the nested producer value through when the
+    # result carries it (absent on older results); the client parses it
+    # defensively so a malformed value cannot break the page.
+    if "rejected_signals" in raw:
+        stats["rejected_signals"] = raw.get("rejected_signals")
     return stats
 
 
