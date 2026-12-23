@@ -20,8 +20,9 @@ from live_runner.broker_reconciliation import (
 MARKER = "broker_reconciliation_iteration_failed"
 
 
+@pytest.mark.parametrize("crash_in", ["deployments", "pass"])
 def test_a_crashing_pass_pages_once_per_gap_and_keeps_looping(
-    caplog, monkeypatch, tmp_path
+    caplog, monkeypatch, tmp_path, crash_in
 ):
     caplog.set_level(logging.WARNING)
     clock = [0.0]
@@ -41,11 +42,18 @@ def test_a_crashing_pass_pages_once_per_gap_and_keeps_looping(
 
     monkeypatch.setattr(manager, "wait_for_next_pass", wait)
 
-    def broken():
+    def deployments():
+        if crash_in == "deployments":
+            raise RuntimeError("store unreadable")
+        return []
+
+    async def crashing_pass(*_):
         raise RuntimeError("store unreadable")
 
+    monkeypatch.setattr(manager, "reconcile_once", crashing_pass)
+
     with pytest.raises(asyncio.CancelledError):
-        asyncio.run(run_broker_reconciliation_loop({}, broken, manager=manager))
+        asyncio.run(run_broker_reconciliation_loop({}, deployments, manager=manager))
 
     failed = [r for r in caplog.records if "iteration failed" in r.getMessage()]
     assert [r.data.get("alert") for r in failed] == [MARKER, None, MARKER]

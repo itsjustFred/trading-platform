@@ -56,6 +56,7 @@ from live_runner.control_state import (
     record_live_control_audit,
 )
 from live_runner.fill_deviation import report_fill_deviation
+from live_runner.pending_entries import pending_entry_spec
 from shared.alpaca_symbols import (
     crypto_pair_key,
 )
@@ -485,7 +486,7 @@ def _log_dedupe_key_owned_by_other_signal(
 def _report_booked_fill_deviation(
     session: Session, *, signal_id: str, actual_price: float | None, price_verdict: str | None
 ) -> None:
-    """Compare a stored fill with its signal's price and page on a large gap (#304).
+    """Compare a stored fill with its expected price and page on a large gap (#304).
 
     The fill is committed by now. Nothing here may raise, or the caller would
     take a stored fill for a failed write.
@@ -494,16 +495,20 @@ def _report_booked_fill_deviation(
         signal = session.get(LiveSignalModel, signal_id)
         if signal is None:
             return
+        # A resting entry's level is rounded onto the broker's tick before it is
+        # submitted; the signal's own price is not.
+        pending = pending_entry_spec(signal.metadata_json)
+        expected_price = signal.theoretical_price if pending is None else pending.level
         report_fill_deviation(
             deployment_id=str(signal.deployment_id),
             symbol=str(signal.symbol or ""),
             action=str(signal.action or ""),
             signal_id=signal_id,
-            expected_price=signal.theoretical_price,
+            expected_price=expected_price,
             actual_price=actual_price,
             price_verdict=price_verdict,
         )
-    except Exception as exc:  # except-kind: loop-survival - the fill is stored; only the alert is lost
+    except Exception as exc:  # except-kind: loop-survival - fill is stored, only the alert is lost
         logger.warning("Fill deviation check failed for signal %s: %s", signal_id, exc)
 
 

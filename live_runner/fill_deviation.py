@@ -1,9 +1,7 @@
 """Page when a fill lands far from the price its signal expected (#304).
 
-The expected price is the signal's ``theoretical_price``: the signal bar's close
-for a market order, the order's own level for a resting entry. This is the same
-comparison as ``slippage_bps`` in the ledger rows. It only reports; the fill is
-already stored when it runs.
+The expected price is the signal bar's close for a market order and the submitted
+level for a resting entry. It only reports; the fill is already stored when it runs.
 """
 
 from __future__ import annotations
@@ -58,8 +56,8 @@ def report_fill_deviation(
     actual = float(actual_price or 0.0)
     direction = 1.0 if str(action or "").lower() == "buy" else -1.0
     adverse_bps = direction * (actual - expected) / expected * 10_000.0
-    # The tolerance keeps a deviation of exactly the threshold on the paging side.
-    if abs(adverse_bps) < threshold - 1e-6:
+    # The relative tolerance keeps a deviation of exactly the threshold on the paging side.
+    if abs(adverse_bps) < threshold * (1.0 - 1e-9):
         return
     data: dict[str, Any] = {
         "alert": FILL_DEVIATION_ALERT,

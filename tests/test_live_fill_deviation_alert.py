@@ -49,7 +49,7 @@ def engine(monkeypatch):
     return engine
 
 
-def _signal(engine, *, action="buy", theoretical=2000.0) -> str:
+def _signal(engine, *, action="buy", theoretical=2000.0, metadata=None) -> str:
     signal_id = str(uuid.uuid4())
     with Session(engine) as session:
         session.add(
@@ -60,7 +60,7 @@ def _signal(engine, *, action="buy", theoretical=2000.0) -> str:
                 action=action,
                 theoretical_price=theoretical,
                 timestamp=NOW,
-                metadata_json={},
+                metadata_json=metadata or {},
             )
         )
         session.commit()
@@ -162,6 +162,30 @@ def test_the_threshold_is_configurable_and_zero_turns_it_off(engine, records, mo
     monkeypatch.setenv(FILL_DEVIATION_BPS_ENV, "0")
     store.save_live_execution(_fill(_signal(engine), 4000.0, key="deal:2"))
     assert len(_alerts(records)) == 1
+
+
+def test_a_resting_entry_is_measured_against_the_submitted_level(
+    engine, records, monkeypatch
+):
+    """The gate rounds the level onto the broker's tick; the signal keeps the raw one."""
+    monkeypatch.setenv(FILL_DEVIATION_BPS_ENV, "10")
+    metadata = {"pending_entry_order_type": "limit", "pending_entry_level": 5.0}
+    signal_id = _signal(engine, theoretical=5.0099, metadata=metadata)
+
+    store.save_live_execution(_fill(signal_id, 5.0, key="deal:1"))
+    assert _alerts(records) == []
+
+    store.save_live_execution(_fill(signal_id, 4.99, key="deal:2"))
+    [record] = _alerts(records)
+    assert record.data["expected_price"] == 5.0
+
+
+def test_a_tiny_threshold_does_not_page_an_exact_fill(engine, records, monkeypatch):
+    monkeypatch.setenv(FILL_DEVIATION_BPS_ENV, "1e-7")
+
+    store.save_live_execution(_fill(_signal(engine), 2000.0))
+
+    assert _alerts(records) == []
 
 
 @pytest.mark.parametrize("raw", ["", "abc", "-5", "nan", "inf"])

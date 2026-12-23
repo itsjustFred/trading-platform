@@ -192,8 +192,8 @@ the pre-submit-caps refusals (already `ERROR` with `alert=pre_submit_cap_refusal
 that already log once at `ERROR` per episode (the STOPPED shared-account refusals).
 
 **4. A fill far from its expected price pages.** After a fill is stored,
-`live_runner/fill_deviation.py::report_fill_deviation` compares it with the signal's price: the
-signal bar's close for a market order, the order's own level for a resting entry. At
+`live_runner/fill_deviation.py::report_fill_deviation` compares it with the expected price:
+the signal bar's close for a market order, the submitted level for a resting entry. At
 `OPS_ALERT_FILL_DEVIATION_BPS` basis points or more in either direction (default `100`, i.e. 1 %;
 `0` turns it off; an unusable value falls back to the default) it logs a `WARNING` with
 `alert=fill_price_deviation`. A large gap in our favour pages too, because it can mean a wrong symbol
@@ -204,7 +204,8 @@ and a later growth of an already stored fill.
 **5. A reconciliation pass that crashes as a whole pages.** While every pass crashes, drift between
 ledger and broker is not looked for at all. `live_runner/broker_reconciliation.py::run_broker_reconciliation_loop`
 marks that `WARNING` with `alert=broker_reconciliation_iteration_failed`, at most once per
-`live_runner/broker_reconciliation.py::ITERATION_FAILED_PAGE_GAP_SECONDS`. Drift the passes do find
+`live_runner/broker_reconciliation.py::ITERATION_FAILED_PAGE_GAP_SECONDS` while the daemon runs (a
+restart starts the count again). Drift the passes do find
 already pages (see the broker reconciliation section).
 
 **Operator steps.** Set `OPS_ALERT_WEBHOOK_URL`, then install and arm the units - this script
