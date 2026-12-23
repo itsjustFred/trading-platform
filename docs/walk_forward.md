@@ -54,6 +54,8 @@ See `docs/backtest_job_spec.md` "Rule sets per entry point".
   eigener Sharpe beruht (`oos_daily_returns`, aus `runner/stats.py::daily_returns_for_result`):
   Ein Handelstag ohne Kurs zählt als Tag ohne Bewegung, ein Kurs an einem handelsfreien Tag
   gehört zum nächsten Handelstag. Bei nur einem Fold ist der Wert deshalb der Sharpe dieses Folds.
+  Ausnahme: Hat der Fold selbst keinen Sharpe, weil sich sein Kapital nicht bewegt oder aufgebraucht
+  wird, steht hier trotzdem eine Zahl (0 bzw. ein Wert, der den Verlust enthält).
   Portfolio-Folds bringen keine Tagesrenditen mit; dort gilt immer 252, und eine Bewegung über
   einen fehlenden Werktag wird ausgelassen. Gibt es zu wenige Tagesrenditen, steht in
   `avg_oos_sharpe` der Mittelwert der Fold-Sharpes (`mean_fold_oos_sharpe`).
