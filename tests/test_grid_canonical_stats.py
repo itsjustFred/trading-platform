@@ -9,6 +9,7 @@ stats. The store symbols below are deliberately not crypto-shaped, so a
 from __future__ import annotations
 
 import json
+import shutil
 import sys
 from pathlib import Path
 from types import SimpleNamespace
@@ -19,11 +20,17 @@ import runner.backtest_grid as backtest_grid
 import runner.backtest_matrix as backtest_matrix
 import runner.grid_tester as grid_tester
 import runner.job as rjob
-from runner import cli, grid_identity
+from runner import cli, grid_identity, optimizer, walkforward
 from runner.engine_pkg import trading_engine
 from runner.engines.registry import get_engine
 from runner.fees import ZeroFeeModel
-from runner.stats import STATS_CONVENTION_VERSION, compute_stats_for_result
+from runner.run_request import EngineRunRequest
+from runner.stats import (
+    STATS_CONVENTION_VERSION,
+    compute_stats_for_result,
+    record_data_dir,
+)
+from scripts import regenerate_backtests
 from shared import ohlcv_store
 from shared.constants import DATA_DIR
 from shared.models import BacktestResult
@@ -317,6 +324,145 @@ def test_a_cached_broker_schedule_does_not_change_the_crypto_convention(tmp_path
     assert after.stats["equity_return_periods_per_year"] == 365.0
     assert after.stats["sharpe_ratio"] == before.stats["sharpe_ratio"]
     assert after.stats["p_value"] == before.stats["p_value"]
+
+
+def _optimizer_trial_stats(symbol: str, data_dir: str = "") -> dict:
+    strategy = rjob.resolve_strategy_path("example_sma")
+    config = optimizer._window_config(
+        EngineRunRequest(
+            engine_name="native",
+            strategy_name="example_sma",
+            symbols=(symbol,),
+            timeframe="1h",
+            start_date=WINDOW["start"],
+            end_date=WINDOW["end"],
+            initial_capital=100_000.0,
+            risk_per_trade_pct=0.01,
+            modeling_resolution="open_close",
+            parameters={},
+        ),
+        strategy,
+    )
+    config.data_dir = data_dir
+    result = optimizer._run_native_backtest(config, strategy)
+    stats = optimizer._canonical_stats(result)
+    assert result.stats["sharpe_ratio"] == stats["sharpe_ratio"]
+    return stats
+
+
+def _walkforward_fold_stats(symbol: str, data_dir: str = "") -> dict:
+    return walkforward._run_fold_backtest(
+        engine=get_engine("native"),
+        strategy=str(rjob.resolve_strategy_path("example_sma")),
+        strategy_name="example_sma",
+        symbols=[symbol],
+        timeframe="1h",
+        start=WINDOW["start"],
+        end=WINDOW["end"],
+        capital=100_000.0,
+        risk_pct=0.01,
+        max_position_exposure_pct=None,
+        max_leverage=None,
+        modeling_resolution="open_close",
+        data_dir=data_dir,
+        parameters={},
+    )
+
+
+def _regenerated_stats(symbol: str, data_dir: str = "") -> dict:
+    saved: list[BacktestResult] = []
+    with pytest.MonkeyPatch.context() as patch:
+        patch.setattr(
+            regenerate_backtests.backtest_store,
+            "save",
+            lambda result, *, path: saved.append(result),
+        )
+        regenerate_backtests._run_strategy(
+            {
+                "engine": "native",
+                "strategy": "example_sma",
+                "symbol": symbol,
+                "timeframe": "1h",
+                "start": WINDOW["start"],
+                "end": WINDOW["end"],
+            },
+            rjob.resolve_strategy_path("example_sma"),
+            data_dir=Path(data_dir or DATA_DIR),
+            backtests_dir=Path("unused"),
+        )
+    return saved[0].stats
+
+
+def test_an_empty_data_dir_is_recorded_as_the_default_store():
+    result = SimpleNamespace(meta=SimpleNamespace(data={"kept": 1}))
+
+    record_data_dir(result, "")
+
+    assert result.meta.data == {"kept": 1, "data_dir": str(DATA_DIR)}
+
+
+@pytest.mark.parametrize(
+    ("symbol", "run"),
+    [("CVOPT", _optimizer_trial_stats), ("CVWALK", _walkforward_fold_stats)],
+)
+def test_optimizer_and_walkforward_use_the_cached_broker_schedule(
+    symbol, run, monkeypatch, tmp_path
+):
+    """Every path counts the trading days the broker schedule names (#834)."""
+    _write_store(symbol, asset_class="forex", source="ctrader")
+    weekday_grid = run(symbol)["sharpe_ratio"]
+    save_cached_calendar(
+        data_dir=DATA_DIR,
+        source="ctrader",
+        symbol=symbol,
+        payload={
+            **CTRADER_WEEKDAY_SCHEDULE,
+            "name": f"ctrader-{symbol}",
+            "symbol": symbol,
+            "schedule": [{"start_second": 86_400, "end_second": 4 * 86_400}],
+        },
+    )
+
+    cli = _cli_artifact(symbol, tmp_path / "cli.json", monkeypatch).stats
+    stats = run(symbol)
+
+    assert cli["sharpe_ratio"] != weekday_grid
+    assert stats["sharpe_ratio"] == cli["sharpe_ratio"]
+    assert stats["p_value"] == cli["p_value"]
+
+
+@pytest.mark.parametrize(
+    ("symbol", "run"),
+    [
+        ("CVOPTDIR", _optimizer_trial_stats),
+        ("CVWALKDIR", _walkforward_fold_stats),
+        ("CVREGENDIR", _regenerated_stats),
+    ],
+)
+def test_every_direct_engine_run_uses_the_schedule_of_the_store_it_reads(
+    symbol, run, tmp_path
+):
+    """A schedule in another store than the default one counts for runs on that store."""
+    _write_store(symbol, asset_class="forex", source="ctrader")
+    other = tmp_path / "other-store"
+    shutil.copytree(DATA_DIR, other)
+    save_cached_calendar(
+        data_dir=other,
+        source="ctrader",
+        symbol=symbol,
+        payload={
+            **CTRADER_WEEKDAY_SCHEDULE,
+            "name": f"ctrader-{symbol}",
+            "symbol": symbol,
+            "schedule": [{"start_second": 86_400, "end_second": 4 * 86_400}],
+        },
+    )
+
+    default_store = run(symbol)
+    other_store = run(symbol, str(other))
+
+    assert other_store["max_drawdown_pct"] == default_store["max_drawdown_pct"]
+    assert other_store["sharpe_ratio"] != default_store["sharpe_ratio"]
 
 
 def test_identity_carries_stats_convention_version(tmp_path, monkeypatch):

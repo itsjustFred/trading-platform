@@ -68,7 +68,6 @@ from live_runner.deployments_store import (
     list_live_deployments_for_account,
 )
 from live_runner.ledger.store import (
-    BROKER_CLOSE_SIGNAL_SOURCE,
     list_live_signal_executions_for_deployments,
     list_live_signals_for_deployments,
 )
@@ -3697,6 +3696,16 @@ def _build_portfolio_components(source_components: list[dict[str, Any]]) -> list
             )
         )
 
+        # Optional: computed at create time from the daily return streams
+        # (``viewer/routers/portfolios.py::_component_correlations_to_portfolio``);
+        # absent on older portfolios, where it stays unknown instead of 0.
+        raw_correlation = raw_component.get(
+            "correlation_to_portfolio", settings.get("correlation_to_portfolio")
+        )
+        correlation_to_portfolio = (
+            _safe_float(raw_correlation, math.nan) if raw_correlation is not None else math.nan
+        )
+
         component_payload = PortfolioComponentModel(
             strategy_name=strategy_name,
             symbol=symbol,
@@ -3719,6 +3728,9 @@ def _build_portfolio_components(source_components: list[dict[str, Any]]) -> list
                 "wins": wins,
                 "legacy_risk_per_trade_pct": legacy_risk_per_trade_pct,
                 "legacy_max_positions": legacy_max_positions,
+                "correlation_to_portfolio": (
+                    correlation_to_portfolio if math.isfinite(correlation_to_portfolio) else None
+                ),
             }
         )
         components.append(component_payload)
@@ -3844,6 +3856,52 @@ def _compute_strategy_contributions(
         )
     return strategy_contributions
 
+def _known_trade_pnls(trades: list[dict[str, Any]]) -> list[float] | None:
+    """Every trade's P&L, or ``None`` when one is missing or not a finite number.
+
+    A row without a P&L is not a flat trade; a rate over the rest would look
+    measured while it leaves trades out.
+    """
+    pnls: list[float] = []
+    for trade in trades:
+        pnl = _optional_float(trade.get("pnl"))
+        if pnl is None:
+            return None
+        pnls.append(pnl)
+    return pnls
+
+
+def _portfolio_trade_win_rate(trades: list[dict[str, Any]]) -> float | None:
+    """Share of the combined trades with a positive (weighted) P&L, as a fraction.
+
+    The combined stats are computed from the equity curve alone
+    (``compute_stats(trades=[])``), which reports a measured ``0.0`` win rate
+    for every portfolio; the trades are what the win rate is about. ``None``
+    when there are no trades or one of them has no known P&L.
+    """
+    pnls = _known_trade_pnls(trades)
+    if not pnls:
+        return None
+    return round(sum(1 for pnl in pnls if pnl > 0) / len(pnls), 4)
+
+
+def _portfolio_trade_profit_factor(trades: list[dict[str, Any]]) -> float | None:
+    """Gross profit over gross loss of the combined (weighted) trades.
+
+    Like the win rate, the equity-only ``compute_stats`` reports ``0.0`` for
+    every portfolio. ``None`` when there are no trades, no losing trade (the
+    ratio is undefined, not zero) or a trade without a known P&L.
+    """
+    pnls = _known_trade_pnls(trades)
+    if not pnls:
+        return None
+    gross_loss = -sum(pnl for pnl in pnls if pnl < 0)
+    if gross_loss <= 0:
+        return None
+    gross_profit = sum(pnl for pnl in pnls if pnl > 0)
+    return round(gross_profit / gross_loss, 4)
+
+
 def _normalize_portfolio_payload(payload: dict[str, Any]) -> dict[str, Any]:
     normalized = dict(payload)
 
@@ -3890,6 +3948,15 @@ def _normalize_portfolio_payload(payload: dict[str, Any]) -> dict[str, Any]:
         normalized["combined_stats"] = {
             **combined_stats,
             **derived_stats,
+        }
+
+    if normalized_trades and isinstance(normalized.get("combined_stats"), dict):
+        # Portfolios stored before these came from the combined trades carry a
+        # measured-looking 0.0 for both; the trades are what they describe.
+        normalized["combined_stats"] = {
+            **normalized["combined_stats"],
+            "win_rate": _portfolio_trade_win_rate(normalized_trades),
+            "profit_factor": _portfolio_trade_profit_factor(normalized_trades),
         }
 
     return normalized
@@ -5438,15 +5505,21 @@ async def _live_trades_payload(account_id: str) -> dict[str, Any]:
     # whether this account's broker requires it.
     broker = await asyncio.to_thread(_live_stats.get_live_account_broker, account_id)
     pip_value_required = _live_stats.pip_value_required_for_broker(broker)
+    # #799: the same round-trip walk the stats endpoint uses also yields what
+    # each fill's closing part realized, so the Live pages show realized PnL
+    # instead of a second client-side calculation (and broker-side closes are
+    # priced like any other closing fill).
+    realized = _live_stats.calculate_realized_live_pnl(
+        rows,
+        pip_value_required=pip_value_required,
+        per_deployment=_live_stats.deployment_books_for_broker(broker),
+    )
 
     trades: list[dict[str, Any]] = []
     for row in rows:
-        # #144: a broker-side close is a ledger row for a fill the broker made, not a
-        # trade of ours: it has no theoretical price, so any P&L or slippage computed
-        # from it would be fabricated (a stop at 95 would read as a -950 loss on 10
-        # shares). The realized-PnL stats path prices it from actual prices instead.
-        if str(row.get("source") or "") == BROKER_CLOSE_SIGNAL_SOURCE:
-            continue
+        fill_realized = realized.fill_realized.get(
+            id(row), _live_stats.FillRealizedPnl(None)
+        )
         signal_metadata = row.get("signal_metadata")
         metadata = signal_metadata if isinstance(signal_metadata, dict) else {}
         signal_iso, signal_unix = _serialize_live_timestamp(row.get("signal_timestamp"))
@@ -5498,6 +5571,13 @@ async def _live_trades_payload(account_id: str) -> dict[str, Any]:
                 "filled_qty": _optional_float(row.get("filled_qty")),
                 # #784: NULL stays null - "no trusted scale", not 1.0.
                 "pip_value": _optional_float(row.get("pip_value")),
+                # #799: realized PnL of the closed part of this fill in account
+                # currency; null for opening/adds and when unknown (the reason
+                # names the cause). Where the stats endpoint reports a
+                # total_pnl, it is their sum rounded to two decimals.
+                "realized_pnl": fill_realized.realized_pnl,
+                "realized_pnl_missing_reason": fill_realized.missing_reason,
+                "realized_outcome": fill_realized.outcome,
                 "position_size": _execution_risk_value(row, metadata, "position_size"),
                 "risk_amount": _execution_risk_value(row, metadata, "risk_amount"),
                 "risk_percent": _execution_risk_value(row, metadata, "risk_percent"),

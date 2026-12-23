@@ -5623,9 +5623,12 @@ def test_get_positions_records_open_timestamps_for_the_resolver_window() -> None
 
     adapter._fetch_open_positions = _fetch
 
-    asyncio.run(adapter.get_positions())
+    rows = asyncio.run(adapter.get_positions())
 
     assert adapter._position_open_ms == {7: 1_700_000_000_000}
+    # The row carries it too: reconciliation ages a position by it (#662).
+    assert rows[0]["open_ms"] == 1_700_000_000_000
+    assert "open_ms" not in rows[1]
 
 
 def test_account_type_maps_proto_values_and_caches(monkeypatch) -> None:
