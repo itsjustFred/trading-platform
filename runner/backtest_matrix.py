@@ -40,6 +40,7 @@ from runner.backtest_grid import (
     normalize_timeframe_value,
     parse_csv_list,
     parse_params,
+    refuse_loader_in_subprocess,
     run_backtest_grid,
 )
 from runner.engines.base import (
@@ -629,6 +630,7 @@ def run_backtest_matrix(
     must apply it — checked for all of them before any cell runs.
     ``load_result`` is handed on too: see ``run_backtest_grid``.
     """
+    refuse_loader_in_subprocess(load_result, use_subprocess)
     rule_set = normalize_rule_set(rules)
     max_position_exposure_pct = resolve_legacy_max_position_kwarg(
         max_position_exposure_pct,

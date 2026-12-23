@@ -20,17 +20,18 @@ import yaml
 
 import runner.backtest_grid as backtest_grid
 import runner.backtest_matrix as backtest_matrix
+import runner.job as rjob
 from runner.job import JobSpec, expand_jobs, resolve_strategy_path, run_jobs
 from scripts import dispatch_backtest_grid as dg
 from scripts import dispatch_backtest_job as dj
+from scripts import recalculate_backtest_stats as recalc
 from scripts.ci.sanitize_backtest_results import sanitize_tree
 from shared import ohlcv_store
-from shared.models import BacktestResult
+from shared.models import BacktestResult, IndicatorSeries
 from tests.conftest import sandboxed_env
 from tests.helpers import deterministic_ohlcv_frame, two_sided_ohlcv_frame
 
 _STRATEGY = str(resolve_strategy_path("example_sma"))
-_HEAD = "c" * 40
 
 
 class FakeActions:
@@ -49,8 +50,11 @@ class FakeActions:
         self.no_artifact = False
         self.lose_run_list = False
         self.status = "completed"
+        self.head = "c" * 40
+        self.calls: list[list[str]] = []
 
     def __call__(self, args: list[str]) -> str:
+        self.calls.append(list(args))
         head = args[:2]
         if head == ["workflow", "run"]:
             inputs = dict(
@@ -73,7 +77,7 @@ class FakeActions:
                 {
                     "status": self.status,
                     "conclusion": self.conclusions[int(args[2])],
-                    "headSha": _HEAD,
+                    "headSha": self.head,
                 }
             )
         if head == ["run", "download"]:
@@ -84,7 +88,7 @@ class FakeActions:
             shutil.copytree(source, args[args.index("--dir") + 1], dirs_exist_ok=True)
             return ""
         if args[0] == "api":
-            return _HEAD + "\n"
+            return self.head + "\n"
         raise AssertionError(f"unexpected gh call: {args}")
 
     def _run(self, inputs: dict[str, str]) -> None:
@@ -95,36 +99,22 @@ class FakeActions:
         out = self.base / str(run_id)
         self.titles[run_id] = f"backtest-job [{inputs['correlation_id']}] on x"
         self.conclusions[run_id] = "success"
-        jobs = expand_jobs(spec)
-        good = [j for j in jobs if j.symbols[0] not in self.fail_symbols]
-        run_jobs(good or jobs, out, data_dir=self.data_root)
-        if len(good) != len(jobs):
-            self._mark_failed(run_id, out, jobs, good)
+        real_run_job = rjob.run_job
+
+        def run_job(job, *args, **kwargs):
+            if job.symbols[0] in self.fail_symbols:
+                raise RuntimeError("boom")
+            return real_run_job(job, *args, **kwargs)
+
+        with pytest.MonkeyPatch.context() as patch:
+            patch.setattr(rjob, "run_job", run_job)
+            try:
+                run_jobs(spec, out, data_dir=self.data_root)
+            except RuntimeError:  # fail-fast: the jobs after it never ran
+                self.conclusions[run_id] = "failure"
         sanitize_tree(out)
         if self.tamper is not None:
             self.tamper(out)
-
-    def _mark_failed(self, run_id, out, jobs, good) -> None:
-        """Turn the summary into the one a fail-fast ``run_jobs`` writes."""
-        self.conclusions[run_id] = "failure"
-        path = out / "summary.json"
-        summary = json.loads(path.read_text())
-        if not good:
-            for child in out.iterdir():
-                if child.is_dir():
-                    shutil.rmtree(child)
-            summary["jobs"] = []
-        failed = next(j for j in jobs if j.symbols[0] in self.fail_symbols)
-        summary["run_status"] = "failed"
-        summary["failed_jobs"] = [
-            {
-                "strategy": failed.strategy,
-                "symbol": failed.symbols[0],
-                "timeframe": failed.timeframes[0],
-                "error": "RuntimeError: boom",
-            }
-        ]
-        path.write_text(json.dumps(summary))
 
     @property
     def dispatched_cells(self) -> list[tuple[str, str]]:
@@ -194,7 +184,7 @@ def _csv_rows(path: Path) -> list[dict]:
     return rows
 
 
-_VOLATILE = {"output", "started_at", "finished_at"}
+_VOLATILE = {"output", "started_at", "finished_at", "collected_from_actions"}
 
 
 def _comparable(rows: list[dict]) -> list[dict]:
@@ -211,6 +201,8 @@ def test_grid_matches_the_local_run(tmp_path, data_root, actions) -> None:
 
     remote = json.loads((out / "grid_summary.json").read_text())
     assert local["ok"] == remote["ok"] == 3
+    # The rows say where their numbers come from; the rest is identical.
+    assert all(row["collected_from_actions"] for row in remote["runs"])
     assert any(row["total_trades"] for row in local["runs"])
     assert _comparable(remote["runs"]) == _comparable(local["runs"])
     assert _csv_rows(out / "grid_matrix.csv") == _csv_rows(tmp_path / "local/grid_matrix.csv")
@@ -342,9 +334,11 @@ def test_failed_job_is_a_failed_row_and_resume_runs_only_it(
     out = tmp_path / "out"
     flags = _flags(data_root, out)
     assert dg.main(["grid", *flags]) == 1
-    assert _statuses(out) == {"AAA": "ok", "BBB": "failed", "CCC": "ok"}
+    assert _statuses(out) == {"AAA": "ok", "BBB": "failed", "CCC": "failed"}
     assert not (out / "grid_example_sma_bbb_1h.trades.json").exists()
-    assert "boom" in capsys.readouterr().err
+    err = capsys.readouterr().err
+    assert "BBB/1h: no verified Actions job for this cell: RuntimeError: boom" in err
+    assert "CCC/1h: no verified Actions job for this cell: its run did not finish it" in err
 
     # Without --resume an unfinished dispatch is not touched.
     actions.fail_symbols = set()
@@ -354,7 +348,7 @@ def test_failed_job_is_a_failed_row_and_resume_runs_only_it(
 
     assert dg.main(["grid", *flags, "--resume"]) == 0
     assert _statuses(out) == {"AAA": "ok", "BBB": "ok", "CCC": "ok"}
-    assert [spec.symbols for spec in actions.specs[dispatched:]] == [["BBB"]]
+    assert [spec.symbols for spec in actions.specs[dispatched:]] == [["BBB", "CCC"]]
 
 
 def _drop_job(out: Path) -> None:
@@ -408,7 +402,7 @@ def test_resume_waits_for_a_running_run_instead_of_repeating_it(
 
 def test_run_on_a_commit_not_fetched_yet_is_kept(tmp_path, data_root, actions, monkeypatch) -> None:
     # The ref moved after the check before the dispatch.
-    answers = iter([0, 128, 0])
+    answers = iter([0, 128, 0, 0])
     monkeypatch.setattr(dg, "_code_diff_status", lambda sha, paths: next(answers))
     flags = _flags(data_root, tmp_path / "out", symbols="AAA")
     assert dg.main(["grid", *flags]) == 1
@@ -438,6 +432,204 @@ def test_dispatch_killed_before_the_run_was_found_is_picked_up(
     actions.lose_run_list = False
     assert dg.main(["grid", *flags, "--resume"]) == 0
     assert len(actions.specs) == 1
+
+
+def _answer_code_check(monkeypatch, answers: dict[str, int]) -> None:
+    monkeypatch.setattr(dg, "_code_diff_status", lambda sha, paths: answers[sha])
+
+
+def test_resume_never_reuses_jobs_of_other_code(
+    tmp_path, data_root, actions, monkeypatch
+) -> None:
+    # Same spec, but the checkout (or --ref) changed since those jobs ran.
+    out = tmp_path / "out"
+    flags = _flags(data_root, out, symbols="AAA")
+    assert dg.main(["grid", *flags]) == 0
+    old, new = actions.head, "d" * 40
+
+    # The ref still has the old code: nothing is reused and nothing dispatched.
+    _answer_code_check(monkeypatch, {old: 1})
+    (out / "grid_summary.json").unlink()
+    assert dg.main(["grid", *flags, "--resume"]) == 1
+    assert len(actions.specs) == 1
+    assert not (out / "grid_summary.json").exists()
+
+    # The ref has the new code: the cell runs again and names the new commit.
+    actions.head = new
+    _answer_code_check(monkeypatch, {old: 1, new: 0})
+    assert dg.main(["grid", *flags, "--resume"]) == 0
+    assert len(actions.specs) == 2
+    assert _collected(out)["commit"] == new
+
+    # Back on the old code its own jobs are found again, without a new run.
+    _answer_code_check(monkeypatch, {old: 0, new: 1})
+    assert dg.main(["grid", *flags, "--resume"]) == 0
+    assert len(actions.specs) == 2
+    assert _collected(out)["commit"] == old
+
+
+def test_resume_keeps_jobs_whose_commit_cannot_be_checked(
+    tmp_path, data_root, actions, monkeypatch
+) -> None:
+    out = tmp_path / "out"
+    flags = _flags(data_root, out, symbols="AAA")
+    assert dg.main(["grid", *flags]) == 0
+    _answer_code_check(monkeypatch, {actions.head: 128})
+    assert dg.main(["grid", *flags, "--resume"]) == 1
+    assert _statuses(out) == {"AAA": "failed"}
+    assert len(actions.specs) == 1
+
+
+def test_code_edited_while_the_runs_were_going_is_noticed(
+    tmp_path, data_root, actions, monkeypatch
+) -> None:
+    # Checked before dispatch, after the run, and again when the cell is stored.
+    answers = iter([0, 0, 1])
+    monkeypatch.setattr(dg, "_code_diff_status", lambda sha, paths: next(answers))
+    out = tmp_path / "out"
+    assert dg.main(["grid", *_flags(data_root, out, symbols="AAA")]) == 1
+    assert _statuses(out) == {"AAA": "failed"}
+
+
+def test_a_run_is_looked_up_in_the_repository_it_was_dispatched_to(
+    tmp_path, data_root, actions
+) -> None:
+    actions.download_errors = 1
+    flags = _flags(data_root, tmp_path / "out", symbols="AAA")
+    assert dg.main(["grid", *flags, "--repo", "o/first"]) == 1
+    actions.calls.clear()
+    assert dg.main(["grid", *flags, "--repo", "o/second", "--resume"]) == 0
+    assert actions.calls
+    assert all("o/first" in call for call in actions.calls)
+
+
+def test_code_check_covers_everything_that_decides_a_result(
+    tmp_path, data_root, actions, monkeypatch
+) -> None:
+    seen: list[str] = []
+    monkeypatch.setattr(dg, "_code_diff_status", lambda sha, paths: seen.extend(paths) or 0)
+    assert dg.main(["grid", *_flags(data_root, tmp_path / "out", symbols="AAA")]) == 0
+    assert {
+        "runner", "shared", "risk", "data_tools", "uv.lock", "strategies/example_sma",
+        ".github/workflows/backtest-job.yml", ".github/actions/fetch-ohlcv",
+        "scripts/ci/backtest_job_inputs.py", "scripts/ci/fetch_ohlcv.py",
+        "scripts/ci/sanitize_backtest_results.py",
+    } <= set(seen)  # fmt: skip
+    assert all((dg._REPO_ROOT / path).exists() for path in seen)
+
+
+# ─── What a collected cell says about itself ─────────────────────────────────
+
+
+def _collected(out: Path, name: str = "grid_example_sma_aaa_1h") -> dict:
+    result = BacktestResult.load(out / f"{name}.trades.json")
+    return result.meta.data["collected_from_actions"]
+
+
+def test_collected_cell_names_its_run_and_what_it_lacks(tmp_path, data_root, actions) -> None:
+    out = tmp_path / "out"
+    flags = _flags(data_root, out, "--timeframes", "1h,1d", symbols="AAA")
+    assert dg.main(["grid", *flags]) == 0
+    hourly = _collected(out)
+    assert hourly["run_id"] == 101
+    assert hourly["commit"] == actions.head
+    assert {"bar_level_equity_curve", "stats.pending_entry_orders", "slippage"} <= set(
+        hourly["missing"]
+    )
+    assert "stats.daily_returns" not in hourly["missing"]
+    assert "stats.daily_returns" in _collected(out, "grid_example_sma_aaa_1d")["missing"]
+
+
+@pytest.mark.parametrize("timeframe", ["1h", "1d"])
+def test_every_gap_to_a_local_result_is_declared(
+    tmp_path, data_root, actions, timeframe
+) -> None:
+    extra = ("--timeframes", timeframe, *_LONG)
+    local = _local(
+        backtest_grid, _flags(data_root, tmp_path / "local", *extra, symbols="AAA")
+    )
+    out = tmp_path / "out"
+    assert dg.main(["grid", *_flags(data_root, out, *extra, symbols="AAA")]) == 0
+    name = Path(local["runs"][0]["output"]).name
+    want = BacktestResult.load(tmp_path / "local" / name)
+    got = BacktestResult.load(out / name)
+    gaps = {key for key in want.meta.data if key not in got.meta.data}
+    gaps |= {f"stats.{key}" for key in want.stats if key not in got.stats}
+    assert gaps
+    assert gaps - set(got.meta.data["collected_from_actions"]["missing"]) == set()
+
+
+def test_collected_cell_keeps_the_configured_rules(tmp_path, data_root, actions) -> None:
+    # The optimizer and the viewer's re-run read a base run's rules from here.
+    rules = ("--rules", '{"broker_volume": {"min_volume": 1, "volume_step": 1}}')
+    local = _local(
+        backtest_grid, _flags(data_root, tmp_path / "local", *rules, symbols="AAA")
+    )
+    out = tmp_path / "out"
+    assert dg.main(["grid", *_flags(data_root, out, *rules, symbols="AAA")]) == 0
+    name = Path(local["runs"][0]["output"]).name
+    want = BacktestResult.load(tmp_path / "local" / name).meta.data["rules_config"]
+    got = BacktestResult.load(out / name).meta.data
+    assert got["rules_config"] == want
+    assert "rules" in got["collected_from_actions"]["missing"]
+
+
+def test_stats_recalculation_leaves_a_collected_cell_alone(
+    tmp_path, data_root, actions, monkeypatch
+) -> None:
+    out = tmp_path / "out"
+    assert dg.main(["grid", *_flags(data_root, out, *_LONG, symbols="AAA")]) == 0
+    path = next(out.glob("*.trades.json"))
+    before = path.read_bytes()
+    monkeypatch.setattr(recalc, "compute_stats_for_result", lambda result: {"cagr": 1.0})
+    assert recalc._recalculate_json_backtests(out, dry_run=False) == (1, 0, 0)
+    assert path.read_bytes() == before
+
+    saved: list = []
+    monkeypatch.setattr(recalc, "list_backtest_ids", lambda: ["x"])
+    monkeypatch.setattr(recalc, "load_backtest_result", lambda _id: BacktestResult.load(path))
+    monkeypatch.setattr(recalc, "save_result_to_sqlite", saved.append)
+    assert recalc._recalculate_sqlite_backtests(dry_run=False) == (1, 0, 0)
+    assert saved == []
+
+
+@pytest.mark.parametrize("keep", [False, True])
+def test_loaded_cell_honours_keep_indicators(tmp_path, data_root, keep) -> None:
+    local = _local(backtest_grid, _flags(data_root, tmp_path / "local", symbols="AAA"))
+
+    def load(spec):
+        result = BacktestResult.load(local["runs"][0]["output"])
+        result.indicators = [IndicatorSeries(name="sma", type="overlay", data=[])]
+        return result
+
+    options = backtest_grid.run_options(
+        backtest_grid.build_parser().parse_args(
+            _flags(data_root, tmp_path / "out", symbols="AAA")
+        )
+    )
+    summary = backtest_grid.run_backtest_grid(
+        **options, keep_indicators=keep, load_result=load
+    )
+    stored = BacktestResult.load(summary["runs"][0]["output"])
+    assert len(stored.indicators) == int(keep)
+
+
+@pytest.mark.parametrize(
+    ("run", "strategy"),
+    [
+        (backtest_grid.run_backtest_grid, {"strategy": _STRATEGY}),
+        (backtest_matrix.run_backtest_matrix, {"strategy_identifiers": ["example_sma"]}),
+    ],
+)
+def test_load_result_refuses_subprocess_mode_up_front(tmp_path, run, strategy) -> None:
+    with pytest.raises(ValueError, match="use_subprocess"):
+        run(
+            **strategy,
+            output_dir=tmp_path / "out",
+            use_subprocess=True,
+            load_result=lambda spec: pytest.fail("no cell may start"),
+        )
+    assert not (tmp_path / "out").exists()
 
 
 def test_damaged_local_copy_is_downloaded_again(tmp_path, data_root, actions) -> None:
@@ -490,3 +682,8 @@ def test_code_diff_status_sees_a_changed_tracked_file(tmp_path, monkeypatch) -> 
     (tmp_path / "runner" / "a.py").write_text("2\n")
     assert dg._code_diff_status(sha, ["runner"]) == 1
     assert dg._code_diff_status("d" * 40, ["runner"]) > 1
+    # An untracked file is code the commit does not have.
+    git("checkout", "-q", "--", ".")
+    assert dg._code_diff_status(sha, ["runner"]) == 0
+    (tmp_path / "runner" / "new.py").write_text("3\n")
+    assert dg._code_diff_status(sha, ["runner"]) == 1

@@ -29,11 +29,18 @@ _guard.ensure_own_checkout("recalculate_backtest_stats")
 # scripts that must carry the guard. Kept deliberately, and silenced rather than removed:
 # dropping it would take this script off the roster and out of the gate that keeps it alive.
 import shared  # noqa: F401
+from runner.job_grid import COLLECTED_KEY
 from runner.stats import compute_stats_for_result
 from shared.atomic_io import write_text_atomically
 from shared.backtest_store import list_backtest_ids, load_backtest_result, save_result_to_sqlite
 from shared.constants import DATA_DIR
 from shared.db.core import init_db
+from shared.models import BacktestResult
+
+
+def _is_collected(result: BacktestResult) -> bool:
+    """A result from GitHub Actions lacks the bar-level curve its stats came from."""
+    return bool((result.meta.data or {}).get(COLLECTED_KEY))
 
 
 def _iter_json_backtests(backtests_dir: Path) -> list[Path]:
@@ -55,6 +62,8 @@ def _recalculate_sqlite_backtests(*, dry_run: bool) -> tuple[int, int, int]:
             if result is None:
                 failed += 1
                 print(f"⚠️ SQLite backtest not found during recalc: {backtest_id}")
+                continue
+            if _is_collected(result):
                 continue
 
             existing_stats = dict(result.stats or {})
@@ -80,8 +89,6 @@ def _load_json_payload(path: Path) -> dict[str, Any]:
 
 
 def _parse_result_payload(payload: dict[str, Any]):
-    from shared.models import BacktestResult
-
     return BacktestResult.from_dict(payload)
 
 
@@ -100,6 +107,8 @@ def _recalculate_json_backtests(backtests_dir: Path, *, dry_run: bool) -> tuple[
         try:
             payload = _load_json_payload(path)
             result = _parse_result_payload(payload)
+            if _is_collected(result):
+                continue
             existing_stats = dict(result.stats or {})
             recalculated_stats = compute_stats_for_result(result)
             merged_stats = {**existing_stats, **recalculated_stats}

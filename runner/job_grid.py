@@ -588,17 +588,38 @@ def run_cell_job(
         )
 
 
-#: ``meta.data`` key of a result rebuilt from a ``backtest-job`` artifact.
+#: ``meta.data`` key of a result rebuilt from a ``backtest-job`` artifact. Holds
+#: the run, its commit and, as ``missing``, what a local result has and this one
+#: does not. Its stats must never be recomputed from its equity curve.
 COLLECTED_KEY = "collected_from_actions"
+#: Plain names are ``meta.data`` keys unless they name another result field.
+_ALWAYS_MISSING = (
+    "bar_level_equity_curve",
+    "stats.pending_entry_orders",
+    "slippage",
+    "datasets",
+    "total_bars",
+    "indicators",
+    "drawings",
+    "shared_equity",
+    "daily_return_count",
+    "equity_frequency",
+    "equity_curve_basis",
+    "engine_curve_reconciliation",
+    "window_start_basis",
+)
 
 
-def load_collected_result(job_dir: Path, *, data_root: str | Path) -> BacktestResult:
+def load_collected_result(
+    job_dir: Path, *, data_root: str | Path, origin: dict[str, Any]
+) -> BacktestResult:
     """Rebuild a ``BacktestResult`` from a downloaded, verified job directory.
 
     ``scripts/ci/sanitize_backtest_results.py`` keeps the trades, the scalar
     stats and, for intraday jobs, the daily series. The meta block is built
     here from the job spec. The equity curve is the daily one, so the stats
-    must be used as they are and never recomputed from it.
+    must be used as they are and never recomputed from it. ``origin`` names the
+    run and is stored under ``COLLECTED_KEY`` with the list of missing parts.
     """
     job = JobSpec.model_validate_json((job_dir / "job.json").read_text(encoding="utf-8"))
     payload = json.loads((job_dir / "result.json").read_text(encoding="utf-8"))
@@ -609,6 +630,15 @@ def load_collected_result(job_dir: Path, *, data_root: str | Path) -> BacktestRe
         job_engine_request(job, strategy_path=strategy_path, data_root=root)
     )
     daily_curve = payload.get("daily_equity_curve") or []
+    # The configured rules, as the engine publishes them; the optimizer and the
+    # viewer's re-run read them. The limits it resolved are not in the artifact.
+    rules = job.rules.model_dump(exclude_none=True) if job.rules is not None else {}
+    missing = [
+        *_ALWAYS_MISSING,
+        *([] if "daily_returns" in payload["stats"] else ["stats.daily_returns"]),
+        *([] if daily_curve else ["daily_equity_curve"]),
+        *(["rules"] if rules else []),
+    ]
     result = BacktestResult(
         meta=BacktestMeta(
             id=job_dir.name,
@@ -626,7 +656,8 @@ def load_collected_result(job_dir: Path, *, data_root: str | Path) -> BacktestRe
                 "universe": "",
                 "source": "ohlcv",
                 "slippage": {"models": {}, "note": "not part of the Actions artifact"},
-                COLLECTED_KEY: True,
+                COLLECTED_KEY: {**origin, "missing": missing},
+                **({"rules_config": rules} if rules else {}),
                 **({"daily_equity_curve": daily_curve} if daily_curve else {}),
             },
             initial_capital=config.initial_capital,

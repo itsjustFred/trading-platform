@@ -71,8 +71,20 @@ DEFAULT_BATCH_SIZE = 10
 STATE_DIR = "actions_dispatch"
 
 _REPO_ROOT = Path(__file__).resolve().parents[1]
-#: What decides a result besides the strategy's own folder.
-_ENGINE_PATHS = ("runner", "shared", "risk", "uv.lock")
+#: What decides a result besides the strategy's own folder: the engine, and
+#: the workflow code that picks the data and rewrites the artifact.
+_CODE_PATHS = (
+    "runner",
+    "shared",
+    "risk",
+    "data_tools",
+    "uv.lock",
+    ".github/workflows/backtest-job.yml",
+    ".github/actions/fetch-ohlcv",
+    "scripts/ci/backtest_job_inputs.py",
+    "scripts/ci/fetch_ohlcv.py",
+    "scripts/ci/sanitize_backtest_results.py",
+)
 _PLANNED = "planned for GitHub Actions"
 
 _RUNNERS: dict[str, tuple[Any, Callable[..., dict[str, Any]]]] = {
@@ -128,6 +140,20 @@ def _chunks(items: list[str], size: int) -> Iterator[list[str]]:
         yield items[start : start + size]
 
 
+def _rectangles(
+    by_symbol: dict[str, list[str]], batch_size: int, *, single_symbol: bool
+) -> Iterator[tuple[list[str], list[str]]]:
+    """Full symbols x timeframes products of at most ``batch_size`` cells."""
+    symbols_of: dict[tuple[str, ...], list[str]] = {}
+    for symbol, timeframes in by_symbol.items():
+        symbols_of.setdefault(tuple(dict.fromkeys(timeframes)), []).append(symbol)
+    for all_timeframes, symbols in symbols_of.items():
+        for timeframes in _chunks(list(all_timeframes), batch_size):
+            width = 1 if single_symbol else max(1, batch_size // len(timeframes))
+            for group in _chunks(symbols, width):
+                yield group, timeframes
+
+
 def plan_batches(cells: list[JobSpec], batch_size: int) -> list[JobSpec]:
     """Join cells into specs of at most ``batch_size`` jobs.
 
@@ -147,15 +173,11 @@ def plan_batches(cells: list[JobSpec], batch_size: int) -> list[JobSpec]:
         rules = template[shared_part].rules
         # A spec refuses loss_breaker over several expanded symbols.
         single_symbol = rules is not None and rules.loss_breaker is not None
-        symbols_of: dict[tuple[str, ...], list[str]] = {}
-        for symbol, timeframes in by_symbol.items():
-            symbols_of.setdefault(tuple(dict.fromkeys(timeframes)), []).append(symbol)
-        for timeframes_key, symbols in symbols_of.items():
-            for timeframes in _chunks(list(timeframes_key), batch_size):
-                width = 1 if single_symbol else max(1, batch_size // len(timeframes))
-                for group in _chunks(symbols, width):
-                    update = {"symbols": group, "timeframes": timeframes}
-                    batches.append(template[shared_part].model_copy(update=update))
+        for symbols, timeframes in _rectangles(
+            by_symbol, batch_size, single_symbol=single_symbol
+        ):
+            update = {"symbols": symbols, "timeframes": timeframes}
+            batches.append(template[shared_part].model_copy(update=update))
     return batches
 
 
@@ -166,19 +188,34 @@ class RetryLater(JobSpecError):
     """The run may still deliver: keep it and do not dispatch its cells again."""
 
 
+class OtherCode(JobSpecError):
+    """The run's code is not this checkout's: its jobs answer nothing here."""
+
+
 @dataclass
 class Batch:
     """One dispatched workflow run."""
 
     correlation_id: str
     spec: JobSpec
+    ref: str
+    repo: str
     run_id: int | None = None
+    #: The commit the run checked out. Its jobs count only while the code in
+    #: this checkout equals that commit's.
+    commit: str | None = None
+    other_code: bool = False
     #: Its tree is verified and indexed; cells it lacks need another run.
     collected: bool = False
 
     @property
     def payloads(self) -> set[str]:
         return {_job_key(job) for job in expand_jobs(self.spec)}
+
+
+def _run_info(run_id: int, repo: str) -> dict[str, str]:
+    args = ["run", "view", str(run_id), "--json", "status,conclusion,headSha"]
+    return json.loads(dispatch._gh([*args, *dispatch._repo_args(repo)]))
 
 
 @dataclass
@@ -190,8 +227,8 @@ class Dispatch:
     repo: str
     runner: str | None
     batches: list[Batch] = field(default_factory=list)
-    #: ``_job_key`` -> verified job directory.
-    jobs: dict[str, Path] = field(default_factory=dict)
+    #: ``_job_key`` -> verified job directory and the run it came from.
+    jobs: dict[str, tuple[Path, Batch]] = field(default_factory=dict)
     #: (strategy, symbol, timeframe) -> error the run reported.
     errors: dict[tuple[str, str, str], str] = field(default_factory=dict)
 
@@ -202,7 +239,7 @@ class Dispatch:
     def load(self) -> None:
         payload = json.loads(self.state_path.read_text(encoding="utf-8"))
         self.batches = [
-            Batch(item["correlation_id"], JobSpec.model_validate(item["spec"]), item["run_id"])
+            Batch(**{**item, "spec": JobSpec.model_validate(item["spec"])})
             for item in payload["runs"]
         ]
 
@@ -210,7 +247,10 @@ class Dispatch:
         runs = [
             {
                 "correlation_id": batch.correlation_id,
+                "ref": batch.ref,
+                "repo": batch.repo,
                 "run_id": batch.run_id,
+                "commit": batch.commit,
                 "spec": batch.spec.model_dump(mode="json", by_alias=True),
             }
             for batch in self.batches
@@ -225,7 +265,7 @@ class Dispatch:
         """The missing cells that no pending run will deliver."""
         pending: set[str] = set()
         for batch in self.batches:
-            if not batch.collected:
+            if not batch.collected and not batch.other_code:
                 pending |= batch.payloads
         return [c for c in self.missing(cells) if _job_key(c) not in pending]
 
@@ -235,7 +275,7 @@ class Dispatch:
         self.save()
 
     def start(self, spec: JobSpec) -> None:
-        batch = Batch(secrets.token_hex(8), spec)
+        batch = Batch(secrets.token_hex(8), spec, self.ref, self.repo)
         # Saved first: a kill between dispatch and lookup must not lose the run.
         self.batches.append(batch)
         self.save()
@@ -258,19 +298,24 @@ class Dispatch:
 
     def collect(self, cells: list[JobSpec]) -> None:
         """Wait for, download and verify every run that still owes a cell."""
-        for batch in list(self.batches):
+        for batch in tuple(self.batches):  # a copy: _drop removes entries
             missing = {_job_key(cell) for cell in self.missing(cells)}
             if batch.collected or not missing & batch.payloads:
                 continue
             try:
-                self._index(self._verified_tree(batch))
+                self._index(self._verified_tree(batch), batch)
                 batch.collected = True
+            except OtherCode as exc:
+                # Kept in the state: its jobs count again on that code.
+                batch.other_code = True
+                print(f"run {batch.run_id} is not reused: {exc}", file=sys.stderr)
             except (subprocess.CalledProcessError, OSError, JobSpecError) as exc:
                 print(f"error: run {batch.run_id}: {exc}", file=sys.stderr)
 
     def _verified_tree(self, batch: Batch) -> Path:
         tree = self.directory / batch.correlation_id
-        if tree.is_dir():
+        if tree.is_dir() and batch.commit is not None:
+            _require_same_code(batch.commit, [batch.spec])
             try:
                 dispatch._verify_downloaded_jobs(tree, batch.spec)
                 return tree
@@ -279,24 +324,24 @@ class Dispatch:
         if batch.run_id is None:
             try:
                 batch.run_id = dispatch._wait_for_run(
-                    batch.correlation_id, self.ref, self.repo, polls=1
+                    batch.correlation_id, batch.ref, batch.repo, polls=1
                 )
             except TimeoutError:
                 self._drop(batch)
                 raise
             self.save()
         try:
-            dispatch._watch(batch.run_id, self.repo)
+            dispatch._watch(batch.run_id, batch.repo)
         except subprocess.CalledProcessError:
             pass  # a failed run or a gh error; the run's own state decides
-        info = self._run_info(batch.run_id)
+        info = _run_info(batch.run_id, batch.repo)
         if info["status"] != "completed":
             raise RetryLater("still running; use --resume later")
+        batch.commit = info["headSha"]
+        self.save()
+        _require_same_code(info["headSha"], [batch.spec])
         try:
-            _require_same_code(info["headSha"], [batch.spec])
-            dispatch._download(batch.run_id, tree, self.repo, batch.spec)
-        except RetryLater:
-            raise
+            dispatch._download(batch.run_id, tree, batch.repo, batch.spec)
         except JobSpecError:
             self._drop(batch)
             raise
@@ -307,41 +352,50 @@ class Dispatch:
             raise
         return tree
 
-    def _run_info(self, run_id: int) -> dict[str, str]:
-        args = ["run", "view", str(run_id), "--json", "status,conclusion,headSha"]
-        return json.loads(dispatch._gh([*args, *dispatch._repo_args(self.repo)]))
-
-    def _index(self, tree: Path) -> None:
+    def _index(self, tree: Path, batch: Batch) -> None:
         for job_json in tree.glob("*/job.json"):
             job = JobSpec.model_validate_json(job_json.read_text(encoding="utf-8"))
-            self.jobs[_job_key(job)] = job_json.parent
+            self.jobs[_job_key(job)] = (job_json.parent, batch)
         summary = json.loads((tree / dispatch.SUMMARY_JSON).read_text(encoding="utf-8"))
         for entry in summary.get("failed_jobs") or []:
             key = (entry["strategy"], entry["symbol"], entry["timeframe"])
             self.errors[key] = str(entry["error"])
 
     def load_result(self, data_dir: str, spec: JobSpec) -> BacktestResult:
-        job_dir = self.jobs.get(_job_key(spec))
-        if job_dir is None:
+        found = self.jobs.get(_job_key(spec))
+        if found is None:
             key = (spec.strategy, spec.symbols[0], spec.timeframes[0])
             raise JobSpecError(
                 "no verified Actions job for this cell: "
                 + self.errors.get(key, "its run did not finish it")
             )
-        return load_collected_result(job_dir, data_root=data_dir)
+        job_dir, batch = found
+        # Again, because the runs can take hours and the files may have changed.
+        _require_same_code(str(batch.commit), [spec])
+        return load_collected_result(
+            job_dir,
+            data_root=data_dir,
+            origin={"run_id": batch.run_id, "commit": batch.commit},
+        )
 
 
 # ─── Same code on the ref ────────────────────────────────────────────────────
 
 
 def _code_diff_status(sha: str, paths: list[str]) -> int:
-    """``git diff --quiet``: 0 same as the working tree, 1 differs, else unknown."""
-    return subprocess.run(  # NOSONAR - argv list, no shell
-        ["git", "diff", "--quiet", sha, "--", *paths],
-        cwd=_REPO_ROOT,
-        check=False,
-        capture_output=True,
-    ).returncode
+    """0 when ``paths`` equal ``sha`` in the working tree, 1 if not, else unknown."""
+
+    def git(*args: str) -> subprocess.CompletedProcess[bytes]:
+        return subprocess.run(  # NOSONAR - argv list, no shell
+            ["git", *args, "--", *paths], cwd=_REPO_ROOT, check=False, capture_output=True
+        )
+
+    status = git("diff", "--quiet", sha).returncode
+    if status != 0:
+        return status
+    # git diff does not see untracked files.
+    untracked = git("ls-files", "--others", "--exclude-standard")
+    return untracked.returncode or int(bool(untracked.stdout))
 
 
 def _require_same_code(sha: str, specs: list[JobSpec]) -> None:
@@ -354,10 +408,10 @@ def _require_same_code(sha: str, specs: list[JobSpec]) -> None:
         str(resolve_strategy_path(spec.strategy).resolve().parent.relative_to(_REPO_ROOT))
         for spec in specs
     }
-    status = _code_diff_status(sha, [*_ENGINE_PATHS, *sorted(folders)])
+    status = _code_diff_status(sha, [*_CODE_PATHS, *sorted(folders)])
     if status == 1:
-        raise JobSpecError(
-            f"engine or strategy code at {sha[:9]} differs from this checkout; "
+        raise OtherCode(
+            f"engine, strategy or workflow code at {sha[:9]} differs from this checkout; "
             "push your branch and pass it as --ref, or check out that commit with git"
         )
     if status != 0:

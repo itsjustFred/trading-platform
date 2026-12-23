@@ -161,6 +161,7 @@ def test_fetch_plan_counts_expanded_jobs() -> None:
     [
         (["1h"], "1m", ["1h", "1m"]),
         (["1h", "4h"], "1-lower", ["1h", "4h", "30m"]),
+        (["4h"], "1-lower", ["4h", "1h"]),
         (["1h"], "open_close", ["1h"]),
     ],
 )

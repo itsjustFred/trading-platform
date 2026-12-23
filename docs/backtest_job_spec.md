@@ -886,17 +886,28 @@ python -m scripts.dispatch_backtest_grid matrix --strategy example_sma --end 202
 for runs that are still going and dispatches only the cells left over. State and
 verified trees are in `<output-dir>/actions_dispatch/`. A job that raises stops
 the rest of its run; `--resume --batch-size 1` isolates it. Artifacts expire
-after 14 days.
+after 14 days; a run that was never downloaded by then stays pending, so start again
+in a new `--output-dir`.
 
-**Same code.** `runner/`, `shared/`, `risk/`, `uv.lock` and the strategy's folder
-must be equal on `--ref` and in this checkout. Otherwise the dispatch is refused.
-Push your branch and pass it as `--ref` to test local changes.
+**Same code.** The engine (`runner/`, `shared/`, `risk/`, `data_tools/`, `uv.lock`),
+the strategy's folder and the workflow code that fetches the data and rewrites the
+artifact must be equal on `--ref` and in this checkout, without untracked files.
+Otherwise the dispatch is refused. Push your branch and pass it as `--ref` to test
+local changes. `state.json` keeps the commit of every run, and the same check runs
+against that commit each time a verified job is reused and again when its cell is
+written. Jobs of other code are not used; their cells are dispatched again.
 
-**Differences from a local run.** They follow from the public allow-list above:
+**Differences from a local run.** They follow from the public allow-list above.
+Every collected result says so itself: `meta.data["collected_from_actions"]`
+holds the `run_id`, the `commit` and a `missing` list
+(`runner/job_grid.py::load_collected_result`). Its row in the summary JSON is
+marked `collected_from_actions` too; the CSVs keep their local columns.
 
 - The artifact's `equity_curve` is the daily one, `pending_entry_orders` is
   missing from its stats, and the slippage record is empty. All stats are the
-  ones the run computed.
+  ones the run computed; `scripts/recalculate_backtest_stats.py` skips them.
+- The configured rules are kept as `rules_config`. The limits the engine resolved
+  from them are missing.
 - `1d`/`1w` cells have no daily series, so `matrix_daily_equity.csv` leaves them
   out. Their rows carry `daily_returns_withheld`, and the script prints a warning.
 - A local `--resume` recomputes a collected cell, because its stats cannot be

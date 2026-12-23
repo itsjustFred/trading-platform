@@ -81,6 +81,14 @@ TIMEFRAME_ALIASES = GRID_TIMEFRAME_ALIASES
 CellResultLoader = Callable[[JobSpec], BacktestResult]
 
 
+def refuse_loader_in_subprocess(
+    load_result: CellResultLoader | None, use_subprocess: bool
+) -> None:
+    """A subprocess cell runs the engine itself and would ignore the loader."""
+    if load_result is not None and use_subprocess:
+        raise ValueError("load_result cannot be combined with use_subprocess")
+
+
 def parse_csv_list(raw: str | Iterable[str]) -> list[str]:
     """Parse comma-separated CLI input while accepting already-split values."""
     if isinstance(raw, str):
@@ -919,12 +927,15 @@ def _persist_loaded_cell(
     if spec is None:
         raise JobSpecError(f"no job spec can express this cell: {reason}")
     result = load_result(spec)
+    if not request.keep_indicators:
+        result.indicators = []
     result.meta.id = build_run_id(request.strategy, request.symbol, request.timeframe)
     identity = _cell_identity(request, start_date, end_date)
     result.meta.data[GRID_IDENTITY_KEY] = identity
     return {
         "grid_identity": identity["fingerprint"],
         "sqlite_persisted": _save_cell_artifact(result, request),
+        **({COLLECTED_KEY: True} if result.meta.data.get(COLLECTED_KEY) else {}),
         **({} if "daily_returns" in result.stats else {"daily_returns_withheld": True}),
     }
 
@@ -1390,8 +1401,7 @@ def run_backtest_grid(
     instead of an engine run: ``scripts/dispatch_backtest_grid.py`` collects a
     grid that ran on GitHub Actions this way (#651).
     """
-    if load_result is not None and use_subprocess:
-        raise ValueError("load_result cannot be combined with use_subprocess")
+    refuse_loader_in_subprocess(load_result, use_subprocess)
     max_position_exposure_pct = resolve_legacy_max_position_kwarg(
         max_position_exposure_pct,
         max_position_pct,
