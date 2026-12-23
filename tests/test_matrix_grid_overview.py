@@ -313,3 +313,15 @@ def test_a_matrix_without_a_report_is_read_from_its_strategy_directories(tmp_pat
 def test_a_directory_without_matrix_results_is_refused(tmp_path: Path) -> None:
     with pytest.raises(SystemExit, match="holds neither"):
         _load_generator().build_overview(tmp_path)
+
+
+def test_the_defaults_are_used_without_arguments(tmp_path: Path) -> None:
+    module = _load_generator()
+    out = tmp_path / "public" / "overview.json"
+    with (
+        patch.object(module, "DEFAULT_BASE", _matrix_dir(tmp_path)),
+        patch.object(module, "DEFAULT_OUT", out),
+    ):
+        module.main([])
+
+    assert json.loads(out.read_text(encoding="utf-8"))["source"] == str(tmp_path / "matrix")

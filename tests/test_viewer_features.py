@@ -179,7 +179,7 @@ def test_grid_endpoint_counts_a_reused_cell_as_ok(viewer_client, monkeypatch, tm
     """A resumed matrix showed its reused cells as neither ok nor failed (#872)."""
     rows = [
         {"strategy": "s", "symbol": symbol, "timeframe": "1h", "status": status}
-        for symbol, status in (("A", "ok"), ("B", "skipped_existing"), ("C", "failed"))
+        for symbol, status in (("A", "ok"), ("B", "skipped_existing"), ("C", "failed"), ("D", ["ok"]))
     ]
     overview_path = tmp_path / "matrix-grid-overview.json"
     overview_path.write_text(json.dumps({"rows": rows}), encoding="utf-8")
@@ -189,7 +189,7 @@ def test_grid_endpoint_counts_a_reused_cell_as_ok(viewer_client, monkeypatch, tm
 
     assert resp.status_code == 200
     counts = resp.json()["counts"]
-    assert (counts["rows"], counts["ok_rows"], counts["failed_rows"]) == (3, 2, 1)
+    assert (counts["rows"], counts["ok_rows"], counts["failed_rows"]) == (4, 2, 1)
 
 
 def test_grid_strategy_endpoint_returns_rows_and_trade_samples(
