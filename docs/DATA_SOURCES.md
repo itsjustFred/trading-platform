@@ -559,6 +559,9 @@ The MT5 parity jobs sync separately. Each records the sha256 of its
 `manifest.json` as `ohlcv_manifest_sha` in its artifact, and
 `scripts/parity_compare.py` reports breakage instead of a comparison when the
 two differ or one is missing.
+Not detected: an upload between the two syncs that only corrects prices and
+leaves rows and bounds of every file as they were, because the manifest is then
+the same. The weekly upload extends the bounds and is detected.
 
 Because composite actions cannot select a GitHub environment, the **calling
 job** must declare `environment: cloudflare_r2`, which holds the
