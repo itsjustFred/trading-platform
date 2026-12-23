@@ -79,6 +79,7 @@ import pandas as pd
 
 from shared.bar_timing import modal_bar_minutes_by_group
 from shared.strategy_markers import entry_exit_markers
+from shared.trading_start import first_entry_bar
 
 
 def _load_vix_data(start: str | None = None, end: str | None = None) -> pd.Series | None:
@@ -349,6 +350,7 @@ def generate_signals(df: pd.DataFrame, params: dict | None = None):
     take_profit = np.nan
     stop_loss = np.nan
 
+    first_entry = first_entry_bar(df)
     for i in range(n):
         if in_trade:
             bars_held = i - entry_idx
@@ -392,7 +394,7 @@ def generate_signals(df: pd.DataFrame, params: dict | None = None):
             continue
 
         # Flat: evaluate entries.
-        if not bool(active.iloc[i]):
+        if i < first_entry or not bool(active.iloc[i]):
             continue
         rsi_v = rsi.iloc[i]
         if pd.isna(rsi_v):

@@ -22,6 +22,7 @@ import pandas as pd
 
 from shared.indicators import presets
 from shared.strategy_markers import entry_exit_markers
+from shared.trading_start import first_entry_bar
 
 
 def generate_signals(df: pd.DataFrame, params: dict):
@@ -57,8 +58,9 @@ def generate_signals(df: pd.DataFrame, params: dict):
     take_profit = 0.0
     warmup = max(sto_length, vmc_channel + vmc_avg, atr_sl_len) + 5
 
+    first_entry = first_entry_bar(df)
     for i in range(warmup, len(df)):
-        if not in_trade and bool(buy_signal.iloc[i]):
+        if not in_trade and i >= first_entry and bool(buy_signal.iloc[i]):
             risk = atr.iloc[i] * atr_sl_mult
             entries.iloc[i] = True
             in_trade = True

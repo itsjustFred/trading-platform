@@ -46,6 +46,7 @@ import numpy as np
 import pandas as pd
 
 from shared.strategy_markers import entry_exit_markers
+from shared.trading_start import first_entry_bar
 
 
 def generate_signals(df: pd.DataFrame, params: dict):
@@ -85,13 +86,14 @@ def generate_signals(df: pd.DataFrame, params: dict):
     active_stop = np.nan
     warmup = max(vol_period, trend_sma, 252)
 
+    first_entry = first_entry_bar(df)
     for i in range(warmup, len(df)):
         should_rebalance = i % rebalance == 0
         rebalance_eligible.iloc[i] = should_rebalance
         if not should_rebalance and not (in_trade and not calm_regime.iloc[i]):
             continue
         if not in_trade:
-            if bool(calm_regime.iloc[i]) and bool(uptrend.iloc[i]):
+            if i >= first_entry and bool(calm_regime.iloc[i]) and bool(uptrend.iloc[i]):
                 entries.iloc[i] = True
                 in_trade = True
                 atr_value = atr.iloc[i]

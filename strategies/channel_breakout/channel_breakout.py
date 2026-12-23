@@ -41,6 +41,7 @@ import pandas as pd
 
 from shared.bar_timing import modal_bar_minutes
 from shared.strategy_markers import signal_markers
+from shared.trading_start import first_entry_bar
 
 logger = logging.getLogger(__name__)
 
@@ -237,6 +238,7 @@ def generate_signals(df: pd.DataFrame, params: dict | None = None):
     active_sl = np.nan
     warmup = max(channel_length, ema_period, atr_period, 20)
 
+    first_entry = first_entry_bar(df)
     for i in range(warmup, n):
         up_prev = upper_channel.iloc[i - 1]
         dn_prev = lower_channel.iloc[i - 1]
@@ -356,7 +358,7 @@ def generate_signals(df: pd.DataFrame, params: dict | None = None):
                     in_trade = False
                     active_direction = None
                     trailing_stop_value = None
-        else:
+        elif i >= first_entry:
             # Gap gate: 1 -> longs only, -1 -> shorts only, 0 -> no trades.
             if gap_filter_active:
                 g = int(gap_direction.iloc[i])

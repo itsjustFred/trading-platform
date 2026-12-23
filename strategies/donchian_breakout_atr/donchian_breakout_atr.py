@@ -42,6 +42,7 @@ import pandas as pd
 
 from shared.indicators import core, presets
 from shared.strategy_markers import signal_markers
+from shared.trading_start import first_entry_bar
 
 STRATEGY_META = {
     "name": "donchian_breakout_atr",
@@ -482,11 +483,12 @@ def generate_signals(df: pd.DataFrame, params: dict | None = None):
     pending: dict | None = None
     position: dict | None = None
 
+    first_entry = first_entry_bar(df)
     for i in range(ctx.warmup, ctx.n):
         pending, position = _advance_position(pending, position, i, ctx)
 
         # The EA decides on the first tick of bar i+1: it needs a fill bar.
-        if i >= ctx.n - 1 or position is not None:
+        if i < first_entry or i >= ctx.n - 1 or position is not None:
             continue
 
         decision = _evaluate_entry(ctx, i)

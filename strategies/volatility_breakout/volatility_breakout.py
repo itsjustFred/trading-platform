@@ -76,6 +76,7 @@ import pandas as pd
 
 from shared.bar_timing import clock_exit_signal_mask, modal_bar_minutes
 from shared.strategy_markers import entry_exit_markers
+from shared.trading_start import first_entry_bar
 
 
 def _wilder_rma(series: pd.Series, length: int) -> pd.Series:
@@ -215,6 +216,7 @@ def generate_signals(df: pd.DataFrame, params: dict | None = None):
     active_stop = np.nan
     active_date = None
 
+    first_entry = first_entry_bar(df)
     for i in range(n):
         c = float(close.iloc[i])
         lo = float(low.iloc[i])
@@ -281,7 +283,7 @@ def generate_signals(df: pd.DataFrame, params: dict | None = None):
         # is day-based (5 prior daily bars for ATR(5)[1]) — a bar-count gate
         # (i < 20) would additionally eat 20 session bars on intraday data,
         # double-gating the same warmup.
-        if not clock_ok or not (start_min <= m < end_min):
+        if i < first_entry or not clock_ok or not (start_min <= m < end_min):
             continue
         if bool(exit_on_session_close) and bool(
             clock_exit_signal_mask(m, bar_minutes, end_min - bar_minutes)

@@ -63,6 +63,7 @@ import pandas as pd
 
 from shared.indicators import presets
 from shared.strategy_markers import entry_exit_markers
+from shared.trading_start import first_entry_bar
 
 
 def generate_signals(df: pd.DataFrame, params: dict):
@@ -136,10 +137,11 @@ def generate_signals(df: pd.DataFrame, params: dict):
     active_stop = np.nan
     warmup = int(max(momentum_medium, macd_slow + macd_signal_period, bb_period, rsi_period))
 
+    first_entry = first_entry_bar(df)
     for i in range(warmup, len(df)):
         if pd.isna(score.iloc[i]):
             continue
-        if not in_trade and bool(raw_entries.iloc[i]):
+        if not in_trade and i >= first_entry and bool(raw_entries.iloc[i]):
             in_trade = True
             entries.iloc[i] = True
             if use_atr_stop:

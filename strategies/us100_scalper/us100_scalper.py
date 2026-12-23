@@ -30,6 +30,7 @@ import pandas as pd
 
 from shared.bar_timing import clock_exit_signal_mask, modal_bar_minutes
 from shared.strategy_markers import entry_exit_markers
+from shared.trading_start import first_entry_bar
 
 STRATEGY_META = {
     "name": "US100 Intraday Scalper",
@@ -180,6 +181,7 @@ def generate_signals(df: pd.DataFrame, params: dict):
     pending_level = np.nan
     pending_sl = np.nan
 
+    first_entry = first_entry_bar(df)
     for i in range(len(df)):
         if et_day[i] != cur_day:
             if in_trade:
@@ -248,7 +250,8 @@ def generate_signals(df: pd.DataFrame, params: dict):
             continue
 
         if (
-            _BREAKOUT_END <= mins < _ENTRY_END
+            i >= first_entry
+            and _BREAKOUT_END <= mins < _ENTRY_END
             and cond
             and not traded
             and pd.notna(stop_level.iloc[i])
