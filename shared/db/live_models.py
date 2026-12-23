@@ -24,6 +24,7 @@ from sqlalchemy import (
     JSON,
     Boolean,
     Column,
+    Index,
     String,
     Text,
     UniqueConstraint,
@@ -427,6 +428,12 @@ class LiveSignalRejectionModel(SQLModel, table=True):
 
 class LiveBalanceModel(SQLModel, table=True):
     __tablename__ = "live_balances"
+    # Every history read filters on the account and orders by (timestamp, id).
+    # Also created on existing databases by
+    # ``shared.db.core._add_live_balances_history_index``.
+    __table_args__ = (
+        Index("ix_live_balances_account_timestamp", "account_id", "timestamp", "id"),
+    )
 
     id: str = Field(primary_key=True)
     account_id: str = Field(index=True)
