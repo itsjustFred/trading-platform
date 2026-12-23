@@ -376,7 +376,8 @@ class LiveDeploymentAccountUpdateRequest(BaseModel):
     #
     # A lease that expired without a release means the broker outcome was never
     # observed. That is not "nothing was in flight", so the re-point is refused
-    # unless the operator confirms they checked the old account.
+    # unless the operator confirms they checked the old account. The same goes
+    # for a pending entry that may still rest there (#835).
     acknowledge_unreconciled_submissions: bool = False
     # Re-pointing moves which account real orders reach. Required.
     confirmation: LiveControlConfirmation | None = None

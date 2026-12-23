@@ -14,6 +14,7 @@ from __future__ import annotations
 
 import asyncio
 import logging
+import threading
 import uuid
 from contextlib import contextmanager
 from dataclasses import dataclass, field
@@ -34,6 +35,8 @@ from live_runner import promotion as live_promotion
 from live_runner.base_adapter import BaseLiveAdapter
 from live_runner.preflight import run_live_preflight
 from runner.promotion_gate import StrategyNotPromotedError
+from shared.db import core as _db_core
+from shared.db.live_models import BROKER_ORDER_CONFLICTS_KEY, LiveSignalModel
 from shared.models import LiveAccountConfig, LiveSignal
 from tests.test_promotion_gate import (
     EVIDENCE_SUBDIR,
@@ -797,7 +800,17 @@ def _refused_activations(did: str) -> list[str]:
     ]
 
 
-@pytest.mark.parametrize("change", ["stop", "stop_and_pause", "repoint", "entries_halt"])
+@pytest.mark.parametrize(
+    "change",
+    [
+        "stop",
+        "stop_and_pause",
+        "repoint",
+        "entries_halt",
+        "account_edit",
+        "order_conflict",
+    ],
+)
 def test_a_change_during_the_broker_check_wins_over_the_resume(
     strategies_dir: Path, isolated_db_sandbox, monkeypatch: pytest.MonkeyPatch, change: str
 ) -> None:
@@ -817,6 +830,26 @@ def test_a_change_during_the_broker_check_wins_over_the_resume(
             database_module.update_live_deployment_account(did, "acc-2")
         elif change == "entries_halt":
             set_live_deployment_entries_halt(did, {"reason": "mismatch"})
+        elif change == "account_edit":
+            database_module.ensure_live_account(
+                "acc-1", "alpaca", is_demo=True, broker_login="PA3T0MQAGQ53"
+            )
+        elif change == "order_conflict":
+            with _db_core.get_session() as session:
+                session.add(
+                    LiveSignalModel(
+                        id="sig-conflict",
+                        deployment_id=did,
+                        symbol="AAPL",
+                        action="buy",
+                        theoretical_price=100.0,
+                        timestamp=datetime(2026, 10, 1, tzinfo=timezone.utc),
+                        source="internal",
+                        broker_order_id="bo-1",
+                        metadata_json={BROKER_ORDER_CONFLICTS_KEY: ["bo-2"]},
+                    )
+                )
+                session.commit()
         else:
             database_module.update_live_deployment_status(did, "STOPPED")
             if change == "stop_and_pause":
@@ -835,6 +868,43 @@ def test_a_change_during_the_broker_check_wins_over_the_resume(
         change == "entries_halt"
     )
     assert any("was changed while" in reason for reason in _refused_activations(did))
+
+
+@pytest.mark.parametrize("write", ["resume", "pause_for_a_delete"])
+def test_a_stop_cannot_land_between_the_check_and_the_write(
+    isolated_db_sandbox, monkeypatch: pytest.MonkeyPatch, write: str
+) -> None:
+    """The check and the write share one write lock: a second connection's stop
+    waits for the commit and is then the last word."""
+    import live_runner.deployments_store as store
+
+    database_module, _engine, _data_dir = isolated_db_sandbox
+    did = _paused_internal_deployment(database_module)
+    if write == "pause_for_a_delete":
+        database_module.update_live_deployment_status(did, "ACTIVE")
+    checked = store.get_live_deployment_snapshot(did)
+    real_apply = store._apply_live_deployment_status_row
+    stopper = threading.Thread(
+        target=database_module.update_live_deployment_status, args=(did, "STOPPED")
+    )
+
+    def apply_while_a_stop_arrives(row, status: str) -> None:
+        if status != "STOPPED":
+            stopper.start()
+            stopper.join(timeout=1.0)
+        real_apply(row, status)
+
+    monkeypatch.setattr(
+        store, "_apply_live_deployment_status_row", apply_while_a_stop_arrives
+    )
+    if write == "resume":
+        store.update_live_deployment_status(did, "ACTIVE", expected=checked)
+    else:
+        assert store.pause_active_live_deployment(did) is not None
+    stopper.join(timeout=30)
+
+    assert not stopper.is_alive()
+    assert database_module.get_live_deployment(did).status == "STOPPED"
 
 
 def test_viewer_activation_of_a_stopped_deployment_is_refused(

@@ -13,6 +13,7 @@ from dataclasses import (
 from datetime import (
     datetime,
     timedelta,
+    timezone,
 )
 from typing import (
     Any,
@@ -29,6 +30,7 @@ from sqlalchemy.exc import (
     IntegrityError,
 )
 from sqlmodel import (
+    Session,
     col,
     select,
 )
@@ -132,14 +134,18 @@ def get_live_deployment(deployment_id: str) -> LiveDeploymentConfig | None:
 
 @dataclass(frozen=True)
 class LiveDeploymentSnapshot:
-    """A deployment as it was read, plus the write stamp that dates the read.
+    """A deployment as it was read, plus what else a check of it relied on.
 
-    The stamp catches what the fields cannot: a row stopped and paused again in the
-    meantime reads the same, but somebody has decided about it since.
+    ``updated_at`` catches what the fields cannot: a row stopped and paused again in
+    the meantime reads the same, but somebody has decided about it since. The account
+    and the unresolved broker order id conflicts live in other tables, so changing
+    them leaves the deployment row untouched.
     """
 
     deployment: LiveDeploymentConfig
     updated_at: datetime
+    account_identity: tuple[str | None, ...]
+    conflicting_broker_order_ids: tuple[str, ...]
 
 
 def get_live_deployment_snapshot(deployment_id: str) -> LiveDeploymentSnapshot | None:
@@ -147,11 +153,29 @@ def get_live_deployment_snapshot(deployment_id: str) -> LiveDeploymentSnapshot |
     init_db()
     with get_session() as session:
         record = session.get(LiveDeploymentModel, deployment_id)
-        return None if record is None else _live_deployment_snapshot(record)
+        return None if record is None else _live_deployment_snapshot(session, record)
 
 
-def _live_deployment_snapshot(record: LiveDeploymentModel) -> LiveDeploymentSnapshot:
-    return LiveDeploymentSnapshot(record.to_live_deployment(), record.updated_at)
+def _live_deployment_snapshot(
+    session: Session, record: LiveDeploymentModel
+) -> LiveDeploymentSnapshot:
+    from live_runner.ledger.store import conflicting_broker_order_ids_of_deployment
+
+    account = session.get(LiveAccountModel, record.account_id)
+    return LiveDeploymentSnapshot(
+        deployment=record.to_live_deployment(),
+        updated_at=record.updated_at,
+        # The plain columns: a stored row the config model refuses must not turn a
+        # comparison into an error.
+        account_identity=(
+            ()
+            if account is None
+            else (account.broker, account.name, account.ctid, account.broker_login)
+        ),
+        conflicting_broker_order_ids=conflicting_broker_order_ids_of_deployment(
+            session, record.id
+        ),
+    )
 
 
 class LiveDeploymentChangedError(RuntimeError):
@@ -159,9 +183,10 @@ class LiveDeploymentChangedError(RuntimeError):
 
     def __init__(self, deployment_id: str, current: LiveDeploymentConfig) -> None:
         super().__init__(
-            f"Deployment {deployment_id} was changed while its resume was being "
-            f"checked (it is now {current.status}); nothing was written. Reload it "
-            "and resume it again if that is still intended."
+            f"Deployment {deployment_id}, its account or its broker order conflicts "
+            f"was changed while its resume was being checked (it is now "
+            f"{current.status}); nothing was written. Reload it and resume it again "
+            "if that is still intended."
         )
         self.current = current
 
@@ -396,7 +421,7 @@ def update_live_deployment_status(
         record = session.get(LiveDeploymentModel, deployment_id)
         if record is None:
             return None
-        if expected is not None and _live_deployment_snapshot(record) != expected:
+        if expected is not None and _live_deployment_snapshot(session, record) != expected:
             raise LiveDeploymentChangedError(deployment_id, record.to_live_deployment())
         if next_status == "ACTIVE" and release_entries_halt:
             # Resuming is the operator's explicit "trade again": it also
@@ -416,6 +441,32 @@ def update_live_deployment_status(
         session.commit()
         session.refresh(record)
     return record.to_live_deployment()
+
+
+
+
+
+def pause_active_live_deployment(deployment_id: str) -> LiveDeploymentSnapshot | None:
+    """Pause a deployment only if it is ACTIVE, and return the row as this left it.
+
+    ``None`` means nothing was written. For a caller that borrows the pause and may
+    have to undo it (the delete endpoint): handing the snapshot back as ``expected``
+    restores ACTIVE only while nobody has decided about the deployment since. Check,
+    write and snapshot share one write lock, so no other writer's change can slip in
+    unnoticed. An entry halt stays in place.
+    """
+    init_db()
+    with get_session() as session:
+        session.connection().exec_driver_sql(_SQLITE_BEGIN_IMMEDIATE)
+        record = session.get(LiveDeploymentModel, deployment_id)
+        if record is None or str(record.status or "").strip().upper() != "ACTIVE":
+            return None
+        _apply_live_deployment_status_row(record, "PAUSED")
+        session.add(record)
+        session.flush()
+        snapshot = _live_deployment_snapshot(session, record)
+        session.commit()
+    return snapshot
 
 
 
@@ -678,11 +729,50 @@ class LiveDeploymentInUseError(RuntimeError):
 
 
 
+class UnresolvedOldAccountOrdersError(ValueError):
+    """A move is refused because orders may still exist at the old account.
+
+    The operator acknowledges exactly what this message lists, so a caller must
+    pass it on in full (the viewer cuts other errors short).
+    """
+
+
+def _open_pending_entries(
+    session: Session, record: LiveDeploymentModel
+) -> list[dict[str, Any]]:
+    from live_runner.broker_reconciliation import open_pending_entries
+    from live_runner.ledger.store import live_account_order_expectation_rows
+
+    return open_pending_entries(
+        live_account_order_expectation_rows(session, record.account_id),
+        record.id,
+        now=datetime.now(timezone.utc),
+    )
+
+
+def _record_pending_entries_ended(
+    session: Session, entries: list[dict[str, Any]]
+) -> None:
+    """Stop expecting ``entries`` to rest, on the operator's word (#835)."""
+    from live_runner.pending_entries import PENDING_ENTRY_ENDED_AT_KEY
+
+    ended_at = datetime.now(timezone.utc).isoformat()
+    for entry in entries:
+        signal = session.get(LiveSignalModel, entry["signal_id"])
+        if signal is not None:
+            signal.metadata_json = {
+                **(signal.metadata_json or {}),
+                PENDING_ENTRY_ENDED_AT_KEY: ended_at,
+            }
+            session.add(signal)
+
+
 def update_live_deployment_account(
     deployment_id: str,
     account_id: str,
     *,
     acknowledge_unreconciled: bool = False,
+    ended_pending_orders: list[str] | None = None,
 ) -> LiveDeploymentConfig | None:
     """Re-point a deployment at a different broker account.
 
@@ -698,7 +788,15 @@ def update_live_deployment_account(
       outcome was never observed, so whether that order reached the old account is
       unknown. The operator can verify the old account and retry with
       ``acknowledge_unreconciled=True``; the acknowledgement is audited by the
-      caller.
+      caller;
+    * a pending entry that may still rest at the old broker blocks it as well
+      (#835): its signal moves along, so reconciliation would look for the order
+      at the new broker and halt entries there. The same acknowledgement moves
+      the deployment and records the entry as ended. It covers both cases, so
+      one refusal names both.
+
+    ``ended_pending_orders`` receives the broker order ids this move recorded as
+    ended, for the caller's audit.
 
     Returns None when the deployment does not exist.
 
@@ -775,12 +873,29 @@ def update_live_deployment_account(
                     "Refusing to re-point a deployment with in-flight submissions; "
                     "drain them first"
                 )
-            if expired > 0 and not acknowledge_unreconciled:
-                raise ValueError(
-                    f"Refusing to re-point: {expired} submission lease(s) expired "
-                    "without being released, so whether those orders reached the "
-                    "old account is unknown. Verify the old account, then retry "
-                    "with acknowledge_unreconciled=true"
+            open_entries = (
+                _open_pending_entries(session, record)
+                if normalized_account != record.account_id
+                else []
+            )
+            open_orders = [entry["broker_order_id"] for entry in open_entries]
+            unresolved = []
+            if expired > 0:
+                unresolved.append(
+                    f"{expired} submission lease(s) expired without being released, "
+                    "so whether those orders reached the old account is unknown"
+                )
+            if open_orders:
+                unresolved.append(
+                    f"{len(open_orders)} pending entry order(s) may still rest at "
+                    f"the old account ({', '.join(open_orders)})"
+                )
+            if unresolved and not acknowledge_unreconciled:
+                raise UnresolvedOldAccountOrdersError(
+                    "Refusing to re-point: orders may still exist at the old "
+                    "account. Cancel what still rests and close what filled there, "
+                    "then retry with acknowledge_unreconciled_submissions=true. "
+                    f"Unresolved: {'; '.join(unresolved)}"
                 )
             if expired > 0:
                 # The operator confirmed the old account was checked, so the
@@ -796,6 +911,8 @@ def update_live_deployment_account(
                     )
                 )
 
+            _record_pending_entries_ended(session, open_entries)
+
             record.account_id = normalized_account
             record.updated_at = _utcnow_naive()
             session.add(record)
@@ -804,6 +921,8 @@ def update_live_deployment_account(
         except Exception:  # except-kind: propagate - rollback then re-raise; nothing is swallowed
             session.rollback()
             raise
+    if ended_pending_orders is not None:
+        ended_pending_orders.extend(open_orders)
     return record.to_live_deployment()
 
 

@@ -255,3 +255,72 @@ def test_an_unconfirmed_delete_is_refused_before_any_delete_is_attempted(monkeyp
 
     assert response.status_code == 428, response.text
     assert attempts == []
+
+
+@pytest.mark.parametrize("moment", ["before_the_gate", "during_the_drain"])
+@pytest.mark.parametrize("change", ["stop", "pause", "stop_and_pause"])
+def test_a_refused_delete_does_not_undo_a_status_set_meanwhile(
+    isolated_db, monkeypatch, moment: str, change: str
+) -> None:
+    """The delete only borrows PAUSED. A stop or pause an operator sends while it
+    runs was confirmed to them, so the rollback must not arm the bot again (#833)."""
+    from fastapi.testclient import TestClient
+
+    import viewer.main as viewer_main_module
+    from live_runner.control_state import list_live_control_audit
+
+    database, _engine, _data_dir = isolated_db
+    _db_core.init_db()
+    deployment_id = _deployment(database, str(uuid.uuid4()))
+    _signal(database, deployment_id)
+    database.update_live_deployment_status(deployment_id, "ACTIVE")
+    router = viewer.routers.live
+
+    def _operator_acts() -> None:
+        if change != "pause":
+            database.update_live_deployment_status(deployment_id, "STOPPED")
+        if change != "stop":
+            database.update_live_deployment_status(deployment_id, "PAUSED")
+
+    if moment == "before_the_gate":
+        read = router.get_live_deployment
+
+        def _read_then_change(wanted: str) -> Any:
+            row = read(wanted)
+            _operator_acts()
+            return row
+
+        monkeypatch.setattr(router, "get_live_deployment", _read_then_change)
+    else:
+        drain = router._drain_live_deployment_submissions
+
+        async def _change_then_drain(*args: Any, **kwargs: Any) -> Any:
+            _operator_acts()
+            return await drain(*args, **kwargs)
+
+        monkeypatch.setattr(
+            router, "_drain_live_deployment_submissions", _change_then_drain
+        )
+
+    response = TestClient(viewer_main_module.app).delete(
+        f"/api/live/deployments/{deployment_id}?confirm_deployment_id={deployment_id}"
+    )
+
+    assert response.status_code == 409, response.text
+    detail = response.json()["detail"]
+    final = "STOPPED" if change == "stop" else "PAUSED"
+    row = database.get_live_deployment(deployment_id)
+    assert row is not None and row.status == final
+    assert detail["error"] == "deployment_in_use"
+    assert detail["status_restored"] is None
+    assert detail["current_status"] == final
+    audited = [
+        item["detail"]
+        for item in list_live_control_audit()
+        if item.get("target_id") == deployment_id and not item.get("succeeded")
+    ]
+    assert [(item["status_restored"], item["current_status"]) for item in audited] == [
+        (None, final)
+    ]
+    if moment == "during_the_drain":
+        assert f"it is now {final}" in detail["message"]

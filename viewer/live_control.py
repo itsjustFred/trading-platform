@@ -449,8 +449,12 @@ def promotion_gate_refusal(
     activate and the cTrader top-N deploy all go through here.
     """
     try:
+        # The viewer does not run the code, and its own imports say nothing
+        # about what the daemon loaded (#736).
         enforce_promotion_gate(
-            deployment, real_money=is_real_money(demo_flag)
+            deployment,
+            real_money=is_real_money(demo_flag),
+            check_loaded_code=False,
         )
     except StrategyNotPromotedError as exc:
         return str(exc)
