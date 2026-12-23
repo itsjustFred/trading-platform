@@ -1,3 +1,5 @@
+import { Notice } from "../ui";
+
 const MAX_LISTED_ENTRIES = 10;
 
 interface RejectedSignalRow {
@@ -57,47 +59,31 @@ export function RejectedSignalsNotice({ rejectedSignals }: RejectedSignalsNotice
       ? "1 entry was skipped: its stop equals the entry price."
       : `${count} entries were skipped: their stop equals the entry price.`;
   const remaining = count - rows.length;
-  const noticeStyle = {
-    border: "1px solid #d29922",
-    color: "#d29922",
-    borderRadius: "6px",
-    padding: "8px 12px",
-    marginBottom: "12px",
-    fontWeight: 600,
-  } as const;
 
   if (rows.length === 0) {
     return (
-      <div role="status" data-testid="rejected-signals-notice" style={noticeStyle}>
-        {message}
+      <div role="status" data-testid="rejected-signals-notice">
+        <Notice tone="warning">{message}</Notice>
       </div>
     );
   }
 
   return (
-    <div role="status" data-testid="rejected-signals-notice" style={noticeStyle}>
-      <details>
-        <summary style={{ cursor: "pointer" }}>{message}</summary>
-        <ul
-          style={{
-            margin: "8px 0 0",
-            paddingLeft: "18px",
-            fontWeight: 400,
-            color: "var(--color-text)",
-          }}
-        >
-          {rows.map((row, index) => (
-            <li
-              key={`${row.time}-${row.symbol}-${index}`}
-              style={{ fontFamily: "monospace", fontSize: "0.78rem" }}
-            >
-              {row.symbol ? `${row.symbol} ` : ""}
-              {row.time}
-            </li>
-          ))}
-          {remaining > 0 && <li>and {remaining} more</li>}
-        </ul>
-      </details>
+    <div role="status" data-testid="rejected-signals-notice">
+      <Notice tone="warning">
+        <details>
+          <summary className="cursor-pointer">{message}</summary>
+          <ul className="mt-2 list-disc pl-5 font-mono text-xs text-foreground">
+            {rows.map((row, index) => (
+              <li key={`${row.time}-${row.symbol}-${index}`}>
+                {row.symbol ? `${row.symbol} ` : ""}
+                {row.time}
+              </li>
+            ))}
+            {remaining > 0 && <li>and {remaining} more</li>}
+          </ul>
+        </details>
+      </Notice>
     </div>
   );
 }

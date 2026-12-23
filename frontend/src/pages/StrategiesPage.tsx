@@ -1,272 +1,159 @@
-import { memo, useMemo, useState } from "react";
-import { Link } from "react-router-dom";
-import { FilterBar } from "../components/FilterBar";
-import { useStrategies } from "../api/queries";
-import type { StrategyMeta } from "../api/types";
+import { useMemo } from "react";
+import { LayoutGrid, Plus, Table2 } from "lucide-react";
 
-const StrategyCard = memo(function StrategyCard({
-  strategy,
-}: {
-  strategy: StrategyMeta;
-}) {
-  const href = `/strategies/${encodeURIComponent(strategy.slug || strategy.name)}`;
-  return (
-    <Link
-      to={href}
-      style={{
-        background: "var(--color-surface)",
-        border: "1px solid var(--color-border)",
-        borderRadius: "8px",
-        padding: "16px",
-        cursor: "pointer",
-        color: "inherit",
-        display: "block",
-        textDecoration: "none",
-      }}
-      onMouseEnter={(e) =>
-        (e.currentTarget.style.borderColor = "rgba(88,166,255,0.4)")
-      }
-      onMouseLeave={(e) =>
-        (e.currentTarget.style.borderColor = "var(--color-border)")
-      }
-    >
-      <div
-        style={{
-          fontWeight: 600,
-          fontSize: "0.95rem",
-          marginBottom: "6px",
-        }}
-      >
-        {strategy.name}
-      </div>
-      <div
-        style={{
-          display: "flex",
-          gap: "6px",
-          flexWrap: "wrap",
-          marginBottom: "8px",
-        }}
-      >
-        {(strategy.tags?.type || []).map((t: string) => (
-          <span
-            key={t}
-            style={{
-              background: "rgba(88,166,255,0.12)",
-              color: "#58a6ff",
-              fontSize: "0.68rem",
-              padding: "2px 8px",
-              borderRadius: "3px",
-            }}
-          >
-            {t}
-          </span>
-        ))}
-        {(strategy.tags?.asset_class || []).map((a: string) => (
-          <span
-            key={a}
-            style={{
-              background: "rgba(63,185,80,0.12)",
-              color: "#3fb950",
-              fontSize: "0.68rem",
-              padding: "2px 8px",
-              borderRadius: "3px",
-            }}
-          >
-            {a}
-          </span>
-        ))}
-        {strategy.tags?.complexity && (
-          <span
-            style={{
-              background: "rgba(210,153,34,0.12)",
-              color: "#d29922",
-              fontSize: "0.68rem",
-              padding: "2px 8px",
-              borderRadius: "3px",
-            }}
-          >
-            {strategy.tags.complexity}
-          </span>
-        )}
-      </div>
-      <div
-        style={{
-          display: "flex",
-          justifyContent: "space-between",
-          fontSize: "0.75rem",
-          color: "var(--color-text-muted)",
-          gap: "8px",
-          flexWrap: "wrap",
-        }}
-      >
-        <span>{strategy.tags?.source || "unknown"}</span>
-        <span>{strategy.backtest_count || 0} backtests</span>
-        {strategy.created_at ? (
-          <span>
-            Added {new Date(strategy.created_at).toLocaleDateString("en-US")}
-          </span>
-        ) : null}
-      </div>
-    </Link>
-  );
-});
+import { useBacktestsAll, useStrategies } from "../api/queries";
+import { describeError } from "../lib/errorMessage";
+import {
+  buildStrategySharpeIndex,
+  filterStrategies,
+  sortStrategies,
+  strategyBestSharpe,
+  type StrategySortKey,
+} from "../lib/strategyList";
+import { Button, ButtonLink, EmptyState, ErrorState, PageBody, PageHeader, Spinner } from "../ui";
+import { StrategyCards } from "../features/strategies/StrategyCards";
+import { StrategyFilters } from "../features/strategies/StrategyFilters";
+import { StrategyTable } from "../features/strategies/StrategyTable";
+import { useStrategyListQuery } from "../features/strategies/useStrategyListQuery";
 
+/** Strategy library: table or cards, URL-backed filters, sorting and view. */
 export function StrategiesPage() {
-  const [filters, setFilters] = useState<Record<string, string>>({});
-  const [sortBy, setSortBy] = useState("name_asc");
+  const query = useStrategies();
+  const metadataQuery = useBacktestsAll();
+  const {
+    filters,
+    updateFilters,
+    toggleLabel,
+    sortKey,
+    sortDirection,
+    toggleSort,
+    view,
+    setView,
+    resetFilters,
+    hasActiveFilters,
+  } = useStrategyListQuery();
 
-  const strategiesQuery = useStrategies();
-  const strategies = useMemo(
-    () => strategiesQuery.data ?? [],
-    [strategiesQuery.data],
-  );
-  const loading = strategiesQuery.isLoading;
-  const [search, setSearch] = useState("");
-  const types = useMemo(
-    () => [...new Set(strategies.flatMap((s) => s.tags?.type || []))],
-    [strategies],
-  );
-  const sources = useMemo(
-    () => [
-      ...new Set(
-        strategies
-          .map((s) => s.tags?.source)
-          .filter((source): source is string => Boolean(source)),
-      ),
-    ],
-    [strategies],
-  );
-  const assetClasses = useMemo(
-    () => [...new Set(strategies.flatMap((s) => s.tags?.asset_class || []))],
-    [strategies],
-  );
-  const complexities = useMemo(
-    () => [
-      ...new Set(
-        strategies
-          .map((s) => s.tags?.complexity)
-          .filter((complexity): complexity is string => Boolean(complexity)),
-      ),
-    ],
-    [strategies],
+  const strategies = useMemo(() => query.data ?? [], [query.data]);
+  const sharpeIndex = useMemo(
+    () => buildStrategySharpeIndex(metadataQuery.data),
+    [metadataQuery.data],
   );
 
-  const filtered = useMemo(() => {
-    const matches = strategies.filter((s) => {
-      const q = search.toLowerCase();
-      const matchSearch =
-        !q ||
-        s.name?.toLowerCase().includes(q) ||
-        s.slug?.toLowerCase().includes(q) ||
-        s.tags?.source?.toLowerCase().includes(q);
-      const matchType =
-        !filters.type || (s.tags?.type || []).includes(filters.type);
-      const matchSource = !filters.source || s.tags?.source === filters.source;
-      const matchAsset =
-        !filters.asset_class ||
-        (s.tags?.asset_class || []).includes(filters.asset_class);
-      const matchComplexity =
-        !filters.complexity || s.tags?.complexity === filters.complexity;
-      return (
-        matchSearch && matchType && matchSource && matchAsset && matchComplexity
-      );
-    });
-    matches.sort((a, b) => {
-      switch (sortBy) {
-        case "name_desc":
-          return (b.name || "").localeCompare(a.name || "");
-        case "created_desc":
-          return Date.parse(b.created_at || "") - Date.parse(a.created_at || "");
-        case "created_asc":
-          return Date.parse(a.created_at || "") - Date.parse(b.created_at || "");
-        case "complexity":
-          return (a.tags?.complexity || "").localeCompare(
-            b.tags?.complexity || "",
-          );
-        case "backtests_asc":
-          return (a.backtest_count || 0) - (b.backtest_count || 0);
-        case "backtests_desc":
-          return (b.backtest_count || 0) - (a.backtest_count || 0);
-        default:
-          return (a.name || "").localeCompare(b.name || "");
-      }
-    });
-    return matches;
-  }, [strategies, search, filters, sortBy]);
+  const filtered = useMemo(
+    () =>
+      sortStrategies(
+        filterStrategies(strategies, filters),
+        sortKey as StrategySortKey,
+        sortDirection,
+        (strategy) => strategyBestSharpe(strategy, sharpeIndex),
+      ),
+    [strategies, filters, sortKey, sortDirection, sharpeIndex],
+  );
+
+  if (query.isLoading) {
+    return (
+      <PageBody>
+        <Spinner label="Loading strategies…" />
+      </PageBody>
+    );
+  }
+
+  if (query.error || query.data === undefined) {
+    return (
+      <PageBody>
+        <ErrorState
+          title="Could not load strategies"
+          error={describeError(query.error, "The strategy library could not be loaded.")}
+          action={
+            <Button variant="outline" size="sm" onClick={() => void query.refetch()}>
+              Retry
+            </Button>
+          }
+        />
+      </PageBody>
+    );
+  }
 
   return (
-    <div style={{ padding: "24px" }}>
-      <h1 style={{ fontSize: "1.5rem", fontWeight: 600, marginBottom: "20px" }}>
-        Strategies
-      </h1>
+    <>
+      <PageHeader
+        title="Strategies"
+        description={`${strategies.length} strategies`}
+        actions={
+          <ButtonLink
+            variant="primary"
+            size="sm"
+            icon={<Plus className="h-3.5 w-3.5" />}
+            to="/backtests/new"
+          >
+            New backtest
+          </ButtonLink>
+        }
+      >
+        <StrategyFilters
+          strategies={strategies}
+          filters={filters}
+          hasActiveFilters={hasActiveFilters}
+          onChange={updateFilters}
+          onToggleLabel={toggleLabel}
+          onReset={resetFilters}
+        />
+      </PageHeader>
 
-      <FilterBar
-        searchValue={search}
-        onSearchChange={setSearch}
-        searchPlaceholder="Search strategies..."
-        filters={[
-          {
-            key: "type",
-            label: "Type",
-            options: types.map((t) => ({ label: t, value: t })),
-          },
-          {
-            key: "source",
-            label: "Source",
-            options: sources.map((s) => ({ label: s, value: s })),
-          },
-          {
-            key: "asset_class",
-            label: "Asset Class",
-            options: assetClasses.map((a) => ({ label: a, value: a })),
-          },
-          {
-            key: "complexity",
-            label: "Complexity",
-            options: complexities.map((c) => ({ label: c, value: c })),
-          },
-        ]}
-        filterValues={filters}
-        onFilterChange={(k, v) => setFilters((prev) => ({ ...prev, [k]: v }))}
-        sortOptions={[
-          { label: "Name (A-Z)", value: "name_asc" },
-          { label: "Name (Z-A)", value: "name_desc" },
-          { label: "Creation Date (Newest First)", value: "created_desc" },
-          { label: "Creation Date (Oldest First)", value: "created_asc" },
-          { label: "Trade Count (High to Low)", value: "backtests_desc" },
-          { label: "Trade Count (Low to High)", value: "backtests_asc" },
-          { label: "Complexity", value: "complexity" },
-        ]}
-        sortValue={sortBy}
-        onSortChange={setSortBy}
-      />
+      <PageBody>
+        <div className="flex flex-wrap items-center justify-between gap-2">
+          <p className="text-xs text-muted-foreground">
+            {filtered.length} {filtered.length === 1 ? "strategy" : "strategies"}
+            {hasActiveFilters ? " (filtered)" : ""}
+          </p>
+          <div className="inline-flex items-center gap-0.5 rounded-md border border-border bg-card p-0.5">
+            <Button
+              variant={view === "table" ? "primary" : "ghost"}
+              size="sm"
+              icon={<Table2 className="h-3.5 w-3.5" />}
+              onClick={() => setView("table")}
+            >
+              Table
+            </Button>
+            <Button
+              variant={view === "cards" ? "primary" : "ghost"}
+              size="sm"
+              icon={<LayoutGrid className="h-3.5 w-3.5" />}
+              onClick={() => setView("cards")}
+            >
+              Cards
+            </Button>
+          </div>
+        </div>
 
-      {loading ? (
-        <div
-          style={{
-            textAlign: "center",
-            color: "var(--color-text-muted)",
-            padding: "60px 0",
-          }}
-        >
-          Loading...
-        </div>
-      ) : (
-        <div
-          style={{
-            display: "grid",
-            gridTemplateColumns: "repeat(auto-fit, minmax(300px, 1fr))",
-            gap: "12px",
-          }}
-        >
-          {filtered.map((strategy) => (
-            <StrategyCard
-              key={strategy.slug || strategy.name}
-              strategy={strategy}
-            />
-          ))}
-        </div>
-      )}
-    </div>
+        {filtered.length === 0 ? (
+          <EmptyState
+            title={strategies.length === 0 ? "No strategies yet" : "No strategies match your filters"}
+            description={
+              strategies.length === 0
+                ? "The strategy library is empty."
+                : "Try a different search or clear the label filters."
+            }
+            action={
+              hasActiveFilters ? (
+                <Button variant="outline" size="sm" onClick={resetFilters}>
+                  Clear filters
+                </Button>
+              ) : undefined
+            }
+          />
+        ) : view === "cards" ? (
+          <StrategyCards strategies={filtered} sharpeIndex={sharpeIndex} />
+        ) : (
+          <StrategyTable
+            strategies={filtered}
+            sharpeIndex={sharpeIndex}
+            sortKey={sortKey}
+            sortDirection={sortDirection}
+            onSort={toggleSort}
+          />
+        )}
+      </PageBody>
+    </>
   );
 }
