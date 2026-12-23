@@ -9,6 +9,7 @@ from pathlib import Path
 import pandas as pd
 import pytest
 
+from data_tools.dukascopy.calendar import easter_sunday
 from shared import venue_calendar
 from shared.venue_calendar import (
     BrokerScheduleCalendar,
@@ -1154,8 +1155,16 @@ def test_brent_moves_a_sunday_holiday_to_monday_but_not_a_saturday_one():
         ("EURUSD", {"forex"}, "fx"),
         ("XAUUSD", {"metals"}, "us_holidays"),
         ("NAS100", {"indices"}, "us_holidays"),
-        ("dax", {"index"}, "eu_index"),
-        ("DEUIDXEUR", {"indices"}, "eu_index"),
+        ("dax", {"index"}, "xetra"),
+        ("DEUIDXEUR", {"indices"}, "xetra"),
+        ("FTSE100", {"indices"}, "lse"),
+        ("GBRIDXGBP", {"indices"}, "lse"),
+        ("EURO50", {"indices"}, "eurex"),
+        ("EUSIDXEUR", {"indices"}, "eurex"),
+        # No stored bars, so no closure per year can be supported.
+        ("FRAIDXEUR", {"indices"}, "eu_index"),
+        ("ESPIDXEUR", {"indices"}, "eu_index"),
+        ("CHEIDXCHF", {"indices"}, "eu_index"),
         ("USATECHIDXUSD", {"indices"}, "us_holidays"),
         # Tokyo trades on 25 December and Good Friday.
         ("JPNIDXJPY", {"indices"}, None),
@@ -1210,3 +1219,102 @@ def test_fx_holiday_calendar_daily_dates_skip_closure_labels():
     assert date(2024, 1, 2) in dates
     assert date(2024, 1, 3) in dates
     assert date(2023, 12, 27) in dates
+
+
+# ── European index closures per exchange and year (#877) ─────────────────────
+#
+# Two independent sides. A day may be excused only if BOTH name it:
+# 1. the exchange's own holiday calendar (`_exchange_holidays`);
+# 2. the published Dukascopy H1 bars (`_DAYS_WITHOUT_BARS`).
+
+#: Weekdays without a single H1 bar per New York trading date (17:00 grid),
+#: 2 January 2015 to 18 December 2026. 25 December, 1 January and Good Friday
+#: are left out: the `eu_index` rule covers them.
+_DAYS_WITHOUT_BARS = {
+    "xetra": """
+        2015-04-06 2015-12-24 2015-12-31 2016-03-28 2016-10-03 2016-12-26
+        2017-04-17 2017-05-01 2017-06-05 2017-10-03 2018-04-02 2018-10-03
+        2018-12-24 2018-12-26 2018-12-31 2021-12-24 2022-12-26 2023-04-10
+        2023-12-26""",
+    "lse": """
+        2015-04-06 2015-12-28 2016-03-28 2016-05-30 2016-12-26 2016-12-27
+        2017-01-02 2017-04-17 2017-05-29 2017-08-28 2018-04-02 2018-08-27
+        2018-12-26 2019-05-27 2020-08-31 2020-12-28 2021-04-05 2021-05-03
+        2021-05-31 2022-04-18 2022-12-26 2023-04-10 2023-05-08 2023-05-29
+        2025-01-02""",
+    "eurex": """
+        2015-04-06 2015-12-24 2015-12-31 2016-03-28 2016-12-26 2017-04-17
+        2017-05-01 2017-12-26 2018-04-02 2018-05-01 2018-12-31 2019-04-22
+        2019-12-24 2019-12-31 2020-04-13 2020-05-01 2021-12-24 2022-12-26
+        2023-04-10 2023-05-01 2023-12-26 2024-04-01 2024-05-01 2024-07-19
+        2024-12-24 2024-12-26 2024-12-31 2025-04-21 2025-05-01 2025-12-24
+        2025-12-26 2025-12-31 2026-04-06 2026-05-01""",
+}
+
+#: No bars, but the exchange was open: a hole in the feed, never excused.
+_HOLES_ON_OPEN_DAYS = {"lse": {"2025-01-02"}, "eurex": {"2024-07-19"}}
+
+#: Bank holidays of England and Wales that no rule below yields (gov.uk).
+_UK_ONE_OFF = {"2020-05-08", "2022-06-02", "2022-06-03", "2022-09-19", "2023-05-08"}
+_UK_MOVED_AWAY = {"2020-05-04", "2022-05-30"}
+
+
+def _exchange_holidays(group: str, year: int) -> set[str]:
+    """Weekday holidays of the exchange, from its published calendar."""
+    easter_monday = date.fromordinal(easter_sunday(year).toordinal() + 1)
+    if group == "lse":  # closed on the bank holidays of England and Wales
+
+        def monday(month: int, day: int) -> date:
+            """The first Monday on or after the date."""
+            first = date(year, month, day)
+            return date.fromordinal(first.toordinal() + (-first.weekday()) % 7)
+
+        days = {easter_monday, monday(5, 1), monday(5, 25), monday(8, 25)}
+        for fixed in (date(year, 1, 1), date(year, 12, 25), date(year, 12, 26)):
+            while fixed.weekday() >= 5 or fixed in days:
+                fixed = date.fromordinal(fixed.toordinal() + 1)
+            days.add(fixed)
+        named = {day.isoformat() for day in days} - _UK_MOVED_AWAY
+        return named | {day for day in _UK_ONE_OFF if day.startswith(str(year))}
+    days = {easter_monday, date(year, 5, 1)}
+    days |= {date(year, 12, day) for day in (24, 25, 26, 31)}
+    if group == "xetra" and year <= 2018:
+        # Whit Monday, and the Day of German Unity from 2016 on.
+        days.add(date.fromordinal(easter_monday.toordinal() + 49))
+        if year >= 2016:
+            days.add(date(year, 10, 3))
+    return {day.isoformat() for day in days if day.weekday() < 5}
+
+
+def _only_eu_rule(first: str, last: str) -> set[str]:
+    return set(_closures(first, last, "eu_index"))
+
+
+@pytest.mark.parametrize("group", ["xetra", "lse", "eurex"])
+def test_exchange_closures_are_what_calendar_and_bars_both_name(group):
+    empty = set(_DAYS_WITHOUT_BARS[group].split())
+    holidays = set().union(*(_exchange_holidays(group, y) for y in range(2015, 2027)))
+    listed = set(_closures("2015-01-02", "2026-12-18", group)) - _only_eu_rule(
+        "2015-01-02", "2026-12-18"
+    )
+
+    assert listed == empty & holidays
+    assert empty - holidays == _HOLES_ON_OPEN_DAYS.get(group, set())
+
+
+@pytest.mark.parametrize("group", ["xetra", "lse", "eurex"])
+def test_an_exchange_holiday_on_which_the_cfd_traded_is_not_a_closure(group):
+    traded = {
+        "xetra": {"2015-05-01", "2015-05-25", "2016-05-16", "2024-04-01", "2024-12-24"},
+        "lse": {"2015-05-04", "2020-05-08", "2022-09-19", "2024-04-01", "2025-12-26"},
+        "eurex": {"2015-05-01", "2018-12-24", "2018-12-26", "2020-12-24"},
+    }[group]
+    assert all(day in _exchange_holidays(group, int(day[:4])) for day in traded)
+    assert not traded & set(_closures("2015-01-01", "2026-12-31", group))
+
+
+@pytest.mark.parametrize("group", ["xetra", "lse", "eurex"])
+def test_years_without_evidence_get_only_the_common_closures(group):
+    """The bars end on 18 December 2026; nothing after that is guessed."""
+    for first, last in (("2012-01-01", "2014-12-31"), ("2026-12-19", "2035-12-31")):
+        assert set(_closures(first, last, group)) == _only_eu_rule(first, last)

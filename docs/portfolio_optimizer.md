@@ -43,6 +43,10 @@ Zeitstempeln — `train_months`/`test_months` teilen die gemeinsame Spanne
 aller Curves (globaler erster/letzter Zeitstempel), nicht absolute
 Datenfenster.
 
+Die Einzelläufe der Specs können auch auf GitHub Actions laufen, die
+Gewichtssuche nicht: Sie braucht die Equity-Kurve pro Bar, die im öffentlichen
+Artefakt fehlt. Siehe `docs/backtest_job_spec.md` "Job sets".
+
 ## Datenquellen
 
 - Der Optimizer liest Equity-Curves zuerst aus SQLite (`BacktestRecord.equity_curve`).

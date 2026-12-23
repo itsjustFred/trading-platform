@@ -73,7 +73,12 @@ import pyarrow as pa  # noqa: E402
 import pyarrow.parquet as pq  # noqa: E402
 
 import shared  # noqa: F401,E402
-from runner.job import JobSpec, JobSpecError, expand_jobs  # noqa: E402
+from runner.job import (  # noqa: E402
+    JobSpec,
+    JobSpecError,
+    expand_jobs,
+    resolve_strategy_path,
+)
 from scripts.ci import backtest_job_inputs as _inputs  # noqa: E402
 
 WORKFLOW = "backtest-job.yml"
@@ -651,6 +656,20 @@ def _default_out(spec_input: str) -> Path:
     return _constants.DATA_DIR / "backtest_jobs" / name
 
 
+def _check_strategy(spec: JobSpec) -> None:
+    """Refuse a strategy whose own data reads the runner cannot serve.
+
+    A strategy this checkout does not know may exist on ``--ref``; the workflow
+    makes the same check there.
+    """
+    try:
+        strategy_path = resolve_strategy_path(spec.strategy)
+    except JobSpecError as exc:
+        print(f"warning: strategy not checked here, only on the runner: {exc}", file=sys.stderr)
+        return
+    _inputs.require_only_bars(strategy_path)
+
+
 def _build_parser() -> argparse.ArgumentParser:
     parser = argparse.ArgumentParser(
         prog="python -m scripts.dispatch_backtest_job",
@@ -741,6 +760,7 @@ def main(argv: list[str] | None = None) -> int:
             return 1
     try:
         spec, spec_path = _inputs.resolve_spec_input(args.spec)
+        _check_strategy(spec)
     except JobSpecError as exc:
         print(f"error: invalid job spec: {exc}", file=sys.stderr)
         return 1
