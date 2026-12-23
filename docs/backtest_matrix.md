@@ -139,7 +139,7 @@ Outputs are written to `data/backtests/matrix_runner/` by default:
 
 - `matrix_summary.json` — full run metadata, per-cell statuses, skipped strategies, and aggregate counts.
 - `matrix_matrix.csv` — one row per strategy × symbol × timeframe cell with trades, PnL, return, Sharpe, CAGR, drawdown, win rate, and `daily_return_count`.
-- `matrix_daily_equity.csv` — daily `equity` and `daily_return` for every successful cell, intended for downstream portfolio allocation / BayesOpt.
+- `matrix_daily_equity.csv` — daily `equity` and `daily_return` for every successful cell, including cells a resumed run reused, intended for downstream portfolio allocation / BayesOpt.
 - `*/grid_summary.json` and `*/grid_<strategy>_<symbol>_<timeframe>.trades.json` — per-strategy grid outputs in the same format as `runner.cli grid`.
 
 ## Normal single backtests

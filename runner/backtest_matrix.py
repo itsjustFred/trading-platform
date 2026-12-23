@@ -4,7 +4,7 @@
 This module wraps ``runner.backtest_grid.run_backtest_grid`` and produces:
 - ``matrix_summary.json``: all strategy/cell results
 - ``matrix_matrix.csv``: one row per strategy × symbol × timeframe cell
-- ``matrix_daily_equity.csv``: daily equity and daily returns for every OK cell
+- ``matrix_daily_equity.csv``: daily equity and daily returns for every OK or reused cell
 
 The daily equity file is intended for downstream portfolio allocation / BayesOpt:
 each row is a strategy cell at a calendar date with equity and pct return.
@@ -465,7 +465,9 @@ def _run_strategy_matrix_cell(
             f"{entry.slug}:{enriched.get('symbol', '')}:{enriched.get('timeframe', '')}"
         )
         rows.append(enriched)
-        if row.get("status") == "ok" and row.get("output"):
+        # A reused cell has the same daily series as one computed now; without it
+        # a resumed matrix hands the sleeve allocator an incomplete file.
+        if row.get("status") in {"ok", "skipped_existing"} and row.get("output"):
             daily_rows.extend(
                 _load_daily_rows(
                     Path(str(row["output"])),
