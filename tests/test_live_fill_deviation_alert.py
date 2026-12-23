@@ -153,6 +153,7 @@ def test_no_page_without_a_measurable_large_deviation(
     assert store.save_live_execution(_fill(signal_id, price, verdict=verdict)) is True
 
     assert _alerts(records) == []
+    assert not [r for r in records.records if "check failed" in r.getMessage()]
 
 
 def test_the_threshold_is_configurable_and_zero_turns_it_off(engine, records, monkeypatch):

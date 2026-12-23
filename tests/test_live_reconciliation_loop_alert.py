@@ -12,12 +12,14 @@ import logging
 import pytest
 
 from live_runner.broker_reconciliation import (
-    ITERATION_FAILED_PAGE_GAP_SECONDS,
     BrokerReconciliationManager,
     run_broker_reconciliation_loop,
 )
 
 MARKER = "broker_reconciliation_iteration_failed"
+# Written out, not imported: a longer gap would leave a loop that keeps crashing
+# unnoticed for longer, so changing it must fail here.
+ONE_HOUR = 3600.0
 
 
 @pytest.mark.parametrize("crash_in", ["deployments", "pass"])
@@ -34,9 +36,9 @@ def test_a_crashing_pass_pages_once_per_gap_and_keeps_looping(
     async def wait(interval, *_):
         waits.append(interval)
         if len(waits) == 1:
-            clock[0] = ITERATION_FAILED_PAGE_GAP_SECONDS - 1
+            clock[0] = ONE_HOUR - 1
         elif len(waits) == 2:
-            clock[0] = ITERATION_FAILED_PAGE_GAP_SECONDS
+            clock[0] = ONE_HOUR
         else:
             raise asyncio.CancelledError
 
