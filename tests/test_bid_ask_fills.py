@@ -384,6 +384,114 @@ def test_short_stop_is_not_charged_the_spread_twice():
     assert trade.exits[0].price == pytest.approx(101.0)
 
 
+def _signal_exit_bars() -> list[tuple[float, float, float, float]]:
+    # Entry fills at bar 1's open, the exit signalled on bar 1 at bar 2's open.
+    # Every open differs, so an exit priced off the wrong bar cannot pass.
+    return [FLAT_BID, FLAT_BID, (102.0, 102.2, 101.8, 102.0), (104.0, 104.2, 103.8, 104.0)]
+
+
+def _signal_exit_leg(
+    direction: str,
+    parameters: dict[str, Any],
+    *,
+    two_sided: bool = True,
+    asset_class: str = "forex",
+):
+    engine = TradeEngine(_config(parameters), symbol="EURUSD", asset_class=asset_class)
+    result = engine.run(
+        _frame(_signal_exit_bars(), two_sided=two_sided),
+        _strategy(4, direction=direction, exit_bar=1),
+    )
+    (exit_leg,) = _single_trade(result).exits
+    assert exit_leg.reason == "signal"
+    return exit_leg
+
+
+@pytest.mark.parametrize("asset_class", ["forex", "metals", "indices", "energy"])
+@pytest.mark.parametrize(
+    ("direction", "expected"), [("LONG", 102.0), ("SHORT", 102.0 + SPREAD)]
+)
+def test_signal_exit_pays_no_fallback_bps_on_two_sided_data(
+    direction: str, expected: float, asset_class: str
+):
+    # #884: the default model got no bar for a next-open signal exit, so it
+    # charged its one-sided fallback bps on top of the bid/ask fill.
+    leg = _signal_exit_leg(direction, {"slippage": "auto"}, asset_class=asset_class)
+
+    assert leg.price == expected
+
+
+@pytest.mark.parametrize(("direction", "sign"), [("LONG", -1), ("SHORT", 1)])
+@pytest.mark.parametrize(
+    ("parameters", "two_sided", "bps"),
+    [
+        ({"slippage": "bps", "slippage_bps": 3.0}, True, 3.0),
+        ({"slippage": "bps", "slippage_bps": 3.0}, False, 3.0),
+        ({"slippage": "auto"}, False, 1.0),
+        ({"slippage": "none"}, True, 0.0),
+    ],
+    ids=["fixed-two-sided", "fixed-one-sided", "auto-one-sided", "none-two-sided"],
+)
+def test_signal_exit_keeps_the_configured_bps_where_they_are_the_cost(
+    direction: str, sign: int, parameters: dict[str, Any], two_sided: bool, bps: float
+):
+    # Fixed-bps models and frames without ask columns are not touched by #884.
+    leg = _signal_exit_leg(direction, parameters, two_sided=two_sided)
+
+    raw = 102.0 + (SPREAD if two_sided and direction == "SHORT" else 0.0)
+    assert leg.price == pytest.approx(raw * (1 + sign * bps / 10_000.0), rel=1e-12)
+
+
+class _RecordingSlippage:
+    """Zero-cost model that records the bar every fill was priced from."""
+
+    def __init__(self) -> None:
+        self.bars: list[Any] = []
+
+    def slip_price(self, price, side, bar=None, *, fill_side=None):
+        self.bars.append(bar)
+        return float(price)
+
+    def describe(self) -> dict[str, Any]:
+        return {"model": "recording"}
+
+
+@pytest.mark.parametrize("direction", ["LONG", "SHORT"])
+@pytest.mark.parametrize(
+    ("reason", "strategy_kwargs", "overrides"),
+    [
+        ("signal", {"exit_bar": 1}, {}),
+        ("signal", {"exit_bar": 1}, {"signal_exit_fill": "close"}),
+        ("stop_loss", {"stop": (99.0, 101.0)}, {}),
+        ("take_profit", {"tp": (101.0, 99.0)}, {}),
+        ("end_of_data", {}, {}),
+    ],
+    ids=["signal-next-open", "signal-close", "stop", "target", "end-of-data"],
+)
+def test_every_fill_hands_its_bar_to_the_slippage_model(
+    direction: str, reason: str, strategy_kwargs: dict[str, Any], overrides: dict[str, Any]
+):
+    # A spread model without the bar falls back to its fixed bps (#884).
+    kwargs = {
+        key: value[direction == "SHORT"] if isinstance(value, tuple) else value
+        for key, value in strategy_kwargs.items()
+    }
+    # Bar 2 opens flat and spans both levels on the bid and on the ask.
+    wide = (100.0, 102.0, 98.0, 100.0) if {"stop", "tp"} & kwargs.keys() else FLAT_BID
+    model = _RecordingSlippage()
+    engine = _engine({"slippage_model": model}, **overrides)
+    trade = _single_trade(
+        engine.run(
+            _frame([FLAT_BID, FLAT_BID, wide, FLAT_BID]),
+            _strategy(4, direction=direction, **kwargs),
+        )
+    )
+
+    assert [leg.reason for leg in trade.exits] == [reason]
+    assert len(model.bars) == 2
+    assert all(bar is not None and "ask_open" in bar for bar in model.bars)
+
+
 # ─── no-ask fallback is explicit ────────────────────────────────────────────
 
 
