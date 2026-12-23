@@ -2012,6 +2012,8 @@ export interface DataTaskStatusResponse {
 
 export interface DataTaskListResponse {
   tasks: DataTaskStatusResponse[];
+  /** Tasks per status before `finished_limit`; absent on an older backend. */
+  status_counts?: Record<string, number>;
 }
 
 export interface DataTaskLogsResponse {

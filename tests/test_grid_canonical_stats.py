@@ -544,3 +544,34 @@ def test_overview_sorts_a_flat_strategy_above_a_losing_and_an_unmeasured_one():
     ]
     overview = backtest_matrix.build_strategy_overview(rows)
     assert [row["strategy"] for row in overview] == ["flat", "loss", "none"]
+
+
+def test_a_cell_reused_by_a_resumed_run_is_ranked_like_a_new_one():
+    """The overview of a resumed matrix used to rank only the new cells (#872)."""
+    rows = [
+        {
+            "strategy": "s",
+            "status": "skipped_existing",
+            "symbol": "REUSED",
+            "run_id": "r1",
+            "sharpe_ratio": 2.0,
+            "net_profit_pct": 9.0,
+            "total_trades": 4,
+        },
+        {
+            "strategy": "s",
+            "status": "ok",
+            "symbol": "NEW",
+            "run_id": "r2",
+            "sharpe_ratio": 1.0,
+            "net_profit_pct": 3.0,
+            "total_trades": 5,
+        },
+        {"strategy": "s", "status": "failed", "symbol": "BAD", "sharpe_ratio": 99.0},
+    ]
+    (overview,) = backtest_matrix.build_strategy_overview(rows)
+    assert (overview["best_symbol"], overview["best_run_id"]) == ("REUSED", "r1")
+    assert (overview["best_sharpe"], overview["best_net_profit_pct"]) == (2.0, 9.0)
+    assert overview["total_trades"] == 9
+    assert (overview["ok_cells"], overview["skipped_existing_cells"]) == (1, 1)
+    assert overview["failed_cells"] == 1
