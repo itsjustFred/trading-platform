@@ -28,7 +28,11 @@ from pathlib import Path
 import pandas as pd
 
 from data_tools import session_model
-from data_tools.auto_download import TIMEFRAME_MINUTES
+from data_tools.auto_download import (
+    TIMEFRAME_MINUTES,
+    cfd_closure_calendar,
+    daily_gap_is_24x5_closure,
+)
 from data_tools.path_safety import ensure_dataset_path_within
 from shared import venue_calendar
 from shared.constants import DATA_DIR, normalize_timeframe
@@ -357,6 +361,28 @@ def _gap_classification(
     return "holiday" if saw_missing_day else "data"
 
 
+def _cfd_closure_explains(
+    closures: venue_calendar.FxHolidayCalendar,
+    start: pd.Timestamp,
+    end: pd.Timestamp,
+    timeframe: str,
+    threshold: pd.Timedelta,
+) -> bool:
+    """Whether a gap is a holiday closure of a 24x5 CFD (#878).
+
+    The open time left beside the closure may be no longer than any other
+    unreported gap, so a hole next to a closure is still reported.
+    """
+    start, end = _utc_timestamp(start), _utc_timestamp(end)
+    if not _is_intraday_timeframe(timeframe):
+        return daily_gap_is_24x5_closure(
+            {"start": start.date().isoformat(), "end": end.date().isoformat()},
+            closures,
+        )
+    open_minutes = closures.trading_minutes_between(start, end)
+    return open_minutes <= threshold.total_seconds() / 60.0
+
+
 def _gap_is_expected_nontrading(
     gap_start: pd.Timestamp,
     gap_end: pd.Timestamp,
@@ -591,6 +617,8 @@ def validate_parquet(
         diffs = ts.diff().dropna()
         threshold = pd.Timedelta(minutes=GAP_THRESHOLD_MINUTES.get(timeframe, 180))
 
+        closures = cfd_closure_calendar(entry.symbol, timeframe, data_root)
+
         large_gaps = diffs[diffs > threshold]
         unexpected_gaps = 0
         unreported_gaps = 0
@@ -626,6 +654,10 @@ def validate_parquet(
                 observed_session=observed_session,
             )
             if classification in _EXPECTED_GAP_CLASSIFICATIONS:
+                continue
+            if closures is not None and _cfd_closure_explains(
+                closures, gap_start, gap_end, timeframe, threshold
+            ):
                 continue
 
             unexpected_gaps += 1

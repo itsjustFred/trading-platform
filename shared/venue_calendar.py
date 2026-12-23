@@ -412,6 +412,31 @@ def fx_week_closure_dates(
     return frozenset(day for day in found if first <= day <= last and day.weekday() < 5)
 
 
+def _subtract_intervals(
+    base: list[TradingInterval], cuts: list[TradingInterval]
+) -> list[TradingInterval]:
+    """``base`` without the time covered by ``cuts``, sorted by open."""
+    if not cuts:
+        return base
+    pieces: list[TradingInterval] = []
+    for iv in base:
+        spans = [(iv.open, iv.close)]
+        for cut in cuts:
+            nxt: list[tuple[pd.Timestamp, pd.Timestamp]] = []
+            for lo, hi in spans:
+                if cut.close <= lo or cut.open >= hi:
+                    nxt.append((lo, hi))
+                    continue
+                if lo < cut.open:
+                    nxt.append((lo, cut.open))
+                if hi > cut.close:
+                    nxt.append((cut.close, hi))
+            spans = nxt
+        pieces.extend(TradingInterval(lo, hi) for lo, hi in spans if hi > lo)
+    pieces.sort(key=lambda iv: iv.open)
+    return pieces
+
+
 class FxHolidayCalendar(FxWeekCalendar):
     """``FxWeekCalendar`` minus the modeled 24x5 CFD holiday closures.
 
@@ -420,7 +445,7 @@ class FxHolidayCalendar(FxWeekCalendar):
     ``FxWeekCalendar.daily_bar_dates`` uses — so a Christmas or New Year week
     reads as a run of missing daily bars rather than a partial-day hole.
 
-    This calendar exists for the coverage gate's gap excuse
+    This calendar exists for the data coverage checks
     (``data_tools.auto_download``). ``resolve_venue_calendar`` deliberately
     keeps returning the plain ``FxWeekCalendar``: some feeds trade for a few
     hours on a closure day, and session/staleness checks must not call them
@@ -432,9 +457,10 @@ class FxHolidayCalendar(FxWeekCalendar):
         self.group: ClosureGroup = group
         self.name = f"fx-24x5-holidays-{group}"
 
-    def _closure_intervals(
+    def closure_intervals(
         self, start: pd.Timestamp, end: pd.Timestamp
     ) -> list[TradingInterval]:
+        """The closures around ``[start, end]``, not clipped to it."""
         first = _as_utc(start).tz_convert(self.zone).date() - dt.timedelta(days=2)
         last = _as_utc(end).tz_convert(self.zone).date() + dt.timedelta(days=2)
         intervals: list[TradingInterval] = []
@@ -454,35 +480,50 @@ class FxHolidayCalendar(FxWeekCalendar):
     def trading_intervals(
         self, start: pd.Timestamp, end: pd.Timestamp
     ) -> list[TradingInterval]:
-        base = super().trading_intervals(start, end)
-        cuts = self._closure_intervals(start, end)
-        if not cuts:
-            return base
-        pieces: list[TradingInterval] = []
-        for iv in base:
-            spans = [(iv.open, iv.close)]
-            for cut in cuts:
-                nxt: list[tuple[pd.Timestamp, pd.Timestamp]] = []
-                for lo, hi in spans:
-                    if cut.close <= lo or cut.open >= hi:
-                        nxt.append((lo, hi))
-                        continue
-                    if lo < cut.open:
-                        nxt.append((lo, cut.open))
-                    if hi > cut.close:
-                        nxt.append((cut.close, hi))
-                spans = nxt
-            pieces.extend(
-                TradingInterval(lo, hi) for lo, hi in spans if hi > lo
-            )
-        pieces.sort(key=lambda iv: iv.open)
-        return pieces
+        return _subtract_intervals(
+            super().trading_intervals(start, end), self.closure_intervals(start, end)
+        )
 
     def daily_bar_dates(self, start: pd.Timestamp, end: pd.Timestamp) -> set[dt.date]:
-        dates = super().daily_bar_dates(start, end)
+        return super().daily_bar_dates(start, end) - self.closure_dates(start, end)
+
+    def closure_dates(self, start: pd.Timestamp, end: pd.Timestamp) -> frozenset[dt.date]:
+        """The closure dates of the group around ``[start, end]``."""
         first = _as_utc(start).date() - dt.timedelta(days=2)
         last = _as_utc(end).date() + dt.timedelta(days=2)
-        return dates - fx_week_closure_dates(first, last, self.group)
+        return fx_week_closure_dates(first, last, self.group)
+
+
+class ClosedVenueCalendar(VenueCalendar):
+    """A venue calendar minus the holiday closures of a 24x5 CFD group.
+
+    For venues with their own weekly schedule (``BrokerScheduleCalendar``): the
+    schedule keeps deciding the week and the daily break, ``closures`` only
+    takes its holidays out.
+    """
+
+    def __init__(self, venue: VenueCalendar, closures: FxHolidayCalendar) -> None:
+        self.venue = venue
+        self.closures = closures
+        self.name = f"{venue.name}-holidays-{closures.group}"
+        self.source = venue.source
+        self.grid_anchor = venue.grid_anchor
+
+    def trading_intervals(
+        self, start: pd.Timestamp, end: pd.Timestamp
+    ) -> list[TradingInterval]:
+        return _subtract_intervals(
+            self.venue.trading_intervals(start, end),
+            self.closures.closure_intervals(start, end),
+        )
+
+    def daily_bar_dates(self, start: pd.Timestamp, end: pd.Timestamp) -> set[dt.date]:
+        return self.venue.daily_bar_dates(start, end) - self.closures.closure_dates(
+            start, end
+        )
+
+    def daily_bar_date(self, ts: pd.Timestamp) -> dt.date | None:
+        return self.venue.daily_bar_date(ts)
 
 
 class NyseCalendar(VenueCalendar):
@@ -949,6 +990,8 @@ def us_holiday_tolerant_calendar(
     calendar: VenueCalendar,
     start: pd.Timestamp,
     end: pd.Timestamp,
+    *,
+    exclude: frozenset[dt.date] = frozenset(),
 ) -> VenueCalendar:
     """Calendar treating plausible US-market closure dates as closed.
 
@@ -960,13 +1003,14 @@ def us_holiday_tolerant_calendar(
     metals/index/energy CFDs largely follow it, and for FX it is a documented
     over-approximation (a real one-day hole on e.g. July 4 would be excused;
     multi-day holes still fail). Every other calendar type is returned
-    unchanged.
+    unchanged. ``exclude`` names dates the caller models itself, with exact
+    closing times instead of a whole local day.
     """
     if not isinstance(calendar, BrokerScheduleCalendar):
         return calendar
     first = _as_utc(start).date() - dt.timedelta(days=1)
     last = _as_utc(end).date() + dt.timedelta(days=1)
-    plausible = market_calendar.holidays(first, last)
+    plausible = market_calendar.holidays(first, last) - exclude
     if not plausible:
         return calendar
     tolerant = calendar.with_extra_closures(plausible)
