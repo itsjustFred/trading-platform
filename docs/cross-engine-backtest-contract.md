@@ -851,11 +851,12 @@ The engine's `BacktestResult.stats` must be able to expose the canonical
 `sharpe_ratio`, `sortino_ratio`, `calmar_ratio`, `total_return`, `p_value`
 (plus the optional `avg_holding_bars`, `psr`, `max_drawdown_duration`).
 
-The engine satisfies this by routing through `runner.stats.compute_stats` (derived
-from trades + equity curve). Engine-specific stats are merged **on top of** the
-canonical ones via `EngineStatsKeys.merge_over_canonical`; they may add keys
-but never remove or overwrite them — a same-named engine key loses the
-collision, so consumers always read the canonical value.
+The engine itself only writes its extras into `result.stats`. The entry points
+(CLI, job, grid, walk-forward) then call `runner/stats.py::merge_canonical_stats`,
+which computes the canonical keys from the trades and the equity curve and
+merges them over the engine's. Extras may add keys but never remove or
+overwrite canonical ones: a same-named engine key loses the collision, so
+consumers always read the canonical value.
 
 **Sharpe/Sortino convention (#229).** The equity curve is resampled to one
 observation per calendar day (the production `attach_daily_equity` shape

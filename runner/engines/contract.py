@@ -688,24 +688,3 @@ class EngineStatsKeys:
         if not stats:
             return cls.REQUIRED
         return frozenset(cls.REQUIRED - set(stats.keys()))
-
-    @classmethod
-    def merge_over_canonical(
-        cls,
-        canonical: Mapping[str, Any] | None,
-        engine_specific: Mapping[str, Any] | None,
-    ) -> dict[str, Any]:
-        """Merge engine-specific stats ON TOP of the canonical ones (contract §6).
-
-        Engine-specific stats may ADD keys but must never REMOVE or overwrite a
-        canonical one: a same-named engine key would silently replace the
-        canonical value that every consumer (viewer, walk-forward, live
-        scoring) reads uniformly. Canonical keys therefore always win a
-        collision; the engine value under a canonical name is dropped.
-        """
-        merged: dict[str, Any] = dict(engine_specific or {})
-        # `dict.update` is the same operation as the per-item loop it replaces, and
-        # it keeps the precedence the docstring promises: canonical wins on a
-        # collision, the engine value under a canonical name is dropped.
-        merged.update(canonical or {})
-        return merged

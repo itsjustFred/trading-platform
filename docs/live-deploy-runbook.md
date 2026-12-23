@@ -306,10 +306,10 @@ opt-in is refused the same way. There is no path where the mode is silently igno
 
 **How `percent` is executed (Alpaca)**
 
-- Arithmetic: `RiskEngine.apply_trailing_stop`, the same call the replay backtest makes, applied
-  once per closed bar to the bar close. A stop only ever moves in the favourable direction. The
-  broker stop is the computed stop rounded to Alpaca's price tick away from the market (down for
-  a long, up for a short), so it is at most one tick looser than the replay stop.
+- Arithmetic: `RiskEngine.apply_trailing_stop`, applied once per closed bar to the bar close. A
+  stop only ever moves in the favourable direction. The broker stop is the computed stop rounded
+  to Alpaca's price tick away from the market (down for a long, up for a short), so it is at most one tick
+  looser than the computed stop.
 - Trigger: each closed bar of the deployment's signal timeframe (`signal_config.timeframe`, else
   the deployment timeframe). The loop wakes every 15 s but only compares timestamps; it reads
   positions, orders and bars (`AlpacaLiveAdapter.get_market_data`) when a bar boundary has passed
@@ -321,7 +321,7 @@ opt-in is refused the same way. There is no path where the mode is silently igno
   `trailing_timeframes`). Their bars are stamped on UTC-aligned boundaries, which is what the
   manager's wake-up slots and the "closed at open + length" rule assume. `1d` is NOT trailable
   yet: Alpaca stamps equity daily bars at New-York midnight (05:00Z/04:00Z), so the trail would run
-  a session late versus replay. `4h`/`1w` are not served by the adapter at all. Per #150 such an
+  a session late. `4h`/`1w` are not served by the adapter at all. Per #150 such an
   entry is refused, not traded untrailed: a `percent` entry on an untrailable timeframe is rejected
   at signal time (processor gate and order-preparation gate), and a deployment that sets
   `trailing_mode: percent` in `signal_processor_config` is rejected at API create and YAML parse, and
@@ -367,8 +367,7 @@ opt-in is refused the same way. There is no path where the mode is silently igno
   counting again). The broker-side stop stays at its last level while given up.
   A trailed stop the market has already fallen through since the bar closed is not amended at
   all (see "Wrong side of the market" above): no replace is sent, the bars stay unprocessed and
-  the old stop keeps protecting the position, while the replay backtest would have exited on
-  that bar instead.
+  the old stop keeps protecting the position.
 - Restart: nothing needs to be restored. The current stop is read from the broker on every pass
   and the trailing config from the persisted entry signal (`live_signals.metadata`,
   `trailing_sl_config`). After a restart the trail continues from the broker's stop, catches up on
