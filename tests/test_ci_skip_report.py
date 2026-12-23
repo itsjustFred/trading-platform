@@ -1138,6 +1138,25 @@ def test_fakes_modules_not_run_does_not_count_a_skip_as_run(tmp_path: Path) -> N
     assert module in fakes_modules_not_run([path])
 
 
+@pytest.mark.parametrize(
+    ("classname", "counts"),
+    [
+        ("tests.fakes.{}", True),
+        ("tests.fakes.{}.TestClass", True),
+        ("tests/fakes/{}.py", True),
+        ("{}.TestClass", True),
+        ("tests.other.{}", False),
+    ],
+)
+def test_fakes_modules_not_run_recognises_the_module(
+    tmp_path: Path, classname: str, counts: bool
+) -> None:
+    module = sorted(FAKES_TEST_MODULES)[0]
+    path = _write(tmp_path, "junit.xml", [(classname.format(module), "test_x", None)])
+
+    assert (module not in fakes_modules_not_run([path])) is counts
+
+
 def test_main_fails_loudly_when_a_junit_input_is_missing(tmp_path: Path) -> None:
     """A missing JUnit file must not pass silently: no report, no verdict."""
     assert main([str(tmp_path / "absent.xml")]) == 2

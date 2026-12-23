@@ -467,7 +467,10 @@ def fakes_modules_not_run(paths: list[Path]) -> list[str]:
                 continue
             if any(_local_name(child.tag) == "skipped" for child in case):
                 continue
-            ran.update((case.get("classname") or "").split("."))
+            parts = _module_from_case((case.get("classname") or "").strip(), "").split(".")
+            # Under a ``fakes`` package, or package-less with the module first; the
+            # same name in another package proves nothing.
+            ran.update(parts if "fakes" in parts else parts[:1])
     return sorted(FAKES_TEST_MODULES - ran)
 
 

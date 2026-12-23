@@ -30,14 +30,19 @@ SLICE_FILES = frozenset({"tests/test_differential_reference_strategies.py"})
 #: Approximate CI seconds of the slowest files. They only balance the parts: a
 #: wrong or missing entry makes one part slower, it never drops a test.
 SLOW_FILES: Mapping[str, float] = {
-    "tests/test_gate_tests_harness.py": 510.0,  # runs scripts/gate-tests.sh as a whole
     "tests/test_suite_isolation.py": 430.0,
+    "tests/test_gate_tests_harness.py": 320.0,  # runs scripts/gate-tests.sh as a whole
     "tests/test_alpaca_adapter.py": 70.0,
-    "tests/test_backtest_account_loss_breaker.py": 26.0,
-    "tests/test_script_import_origin.py": 23.0,
-    "tests/agents/test_guard_shell.py": 15.0,
-    "tests/test_live_daemon_shutdown.py": 14.0,
-    "tests/test_dukascopy_pipeline.py": 13.0,
+    "tests/test_loss_breaker_cli.py": 59.0,
+    "tests/validation/test_cross_platform_metrics.py": 56.0,
+    "tests/test_job_spec_window_routing.py": 51.0,
+    "tests/test_broker_reconciliation.py": 47.0,
+    "tests/fakes/test_ctrader.py": 41.0,
+    "tests/test_backtest_account_loss_breaker.py": 35.0,
+    "tests/fakes/test_ctrader_reconcile_scan.py": 25.0,
+    "tests/test_walkforward.py": 24.0,
+    "tests/test_live_trailing_stops.py": 20.0,
+    "tests/test_script_import_origin.py": 20.0,
 }
 
 _SPLIT = re.compile(r"([1-9][0-9]*)/([1-9][0-9]*)")
@@ -55,11 +60,14 @@ def parse_split(value: str) -> tuple[int, int]:
 
 
 def _slow_file_parts(slow_files: Mapping[str, float], total: int) -> dict[str, int]:
-    """Give each slow file, longest first, to the part with the least work."""
+    """Give each slow file, longest first, to the part with the least work.
+
+    Ties go to the last part, because :data:`SLICE_PART` also downloads the slice.
+    """
     load = dict.fromkeys(range(1, total + 1), 0.0)
     parts: dict[str, int] = {}
     for path in sorted(slow_files, key=lambda p: (p not in SLICE_FILES, -slow_files[p], p)):
-        part = SLICE_PART if path in SLICE_FILES else min(load, key=lambda n: (load[n], n))
+        part = SLICE_PART if path in SLICE_FILES else min(load, key=lambda n: (load[n], -n))
         parts[path] = part
         load[part] += slow_files[path]
     return parts
