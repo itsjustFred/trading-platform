@@ -34,6 +34,7 @@ from live_runner.control_state import (
     set_live_kill_switch,
 )
 from live_runner.ctrader_deployment import build_ctrader_deployment_plan
+from live_runner.deployment_settings import refuse_unknown_deployment_settings
 from live_runner.deployment_validation import validate_deployment
 from live_runner.deployments_store import (
     LiveDeploymentChangedError,
@@ -554,6 +555,9 @@ async def create_live_deployment_endpoint(
             account_config,
             accounts_env_values=_accounts_env_values_for_validation(),
         )
+        # #755: a mistyped limit must not be stored as if it applied. Last, so a
+        # rule that refuses a key for its own reason reports that reason.
+        refuse_unknown_deployment_settings(deployment.settings)
     except ValueError as exc:
         raise HTTPException(status_code=400, detail=_vh._public_value_error_detail(exc)) from exc
     # Promotion gate (#165). A deployment is created ACTIVE, so this is a

@@ -534,7 +534,9 @@ Alpaca accepts bracket/OTO entries only in whole shares and with SL/TP on the pr
 (0.01 from 1 USD, 0.0001 below that). `AlpacaLiveAdapter` normalizes every entry before it
 is persisted: the risk-sized `qty` is rounded **down** to whole shares (below 1 share → refused),
 and SL and TP are rounded **toward the entry**. The actual risk therefore never exceeds the
-sized budget. Exit-only orders themselves stay simple market/limit close orders; a
+sized budget. An exit-only order capped to the broker position or floored to the quantity
+step persists that submitted qty too, so a full fill of it does not read as partly unfilled
+(#578). Exit-only orders themselves stay simple market/limit close orders; a
 **partial** exit-only order first releases the position's reserved bracket/OCO
 protection and places a new OCO for the remaining quantity at the original SL/TP
 (or the current trailing level) (#145/#350) - a persisted `exit_reprotection`

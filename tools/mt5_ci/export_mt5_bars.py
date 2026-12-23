@@ -9,7 +9,8 @@ writes, per symbol:
   points derived from ``ask_* - bid_*``),
 - ``imports/<custom_symbol>.txt`` — the key=value parameter file the import
   script reads from ``MQL5\\Files``,
-- ``symbols.json`` — the manifest the Windows workflow loops over.
+- ``symbols.json`` — the manifest the Windows workflow loops over, plus the
+  sha256 of the OHLCV manifest the bars came from (``ohlcv_manifest_sha``).
 
 Run from the repository root as a module::
 
@@ -21,6 +22,7 @@ Run from the repository root as a module::
 from __future__ import annotations
 
 import argparse
+import hashlib
 import json
 import math
 import sys
@@ -184,7 +186,12 @@ def export_plan(
                 "contract_size": spec.contract_size,
             }
         )
-    manifest = {"symbols": symbols_out}
+    # The digest of runner.job.manifest_sha256, which the platform side records.
+    store_manifest = ohlcv_store.manifest_path(root, source).read_bytes()
+    manifest = {
+        "ohlcv_manifest_sha": hashlib.sha256(store_manifest).hexdigest(),
+        "symbols": symbols_out,
+    }
     (out / "symbols.json").write_text(  # NOSONAR
         json.dumps(manifest, indent=2) + "\n", encoding="utf-8"
     )

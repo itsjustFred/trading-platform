@@ -9,6 +9,7 @@ itself is exercised by actionlint and the real CI run on the PR.
 from __future__ import annotations
 
 import json
+import os
 from pathlib import Path
 
 import pytest
@@ -215,6 +216,7 @@ def _record_aws(calls: list, *, sync_writes: bool, manifest_writes: bool):
             Path(args[3], "XAUUSD_H1.parquet").write_text("x")
         if args[1] == "cp" and manifest_writes:
             Path(args[3]).write_text("{}")
+            os.utime(args[3], (1_780_000_000, 1_780_000_000))
 
     return _run
 
@@ -229,7 +231,7 @@ def _fetch_kwargs(dest) -> dict:
     }
 
 
-def test_fetch_downloads_files_then_manifest_last(tmp_path, monkeypatch):
+def test_fetch_reads_the_manifest_before_and_after_the_files(tmp_path, monkeypatch):
     calls: list = []
     monkeypatch.setattr(
         fetch_ohlcv, "_run_aws", _record_aws(calls, sync_writes=True,
@@ -237,7 +239,7 @@ def test_fetch_downloads_files_then_manifest_last(tmp_path, monkeypatch):
     )
     root = fetch_ohlcv.fetch(**_fetch_kwargs(tmp_path))
     assert root == tmp_path.resolve()
-    assert calls == [("s3", "sync"), ("s3", "cp")]
+    assert calls == [("s3", "cp"), ("s3", "sync"), ("s3", "cp")]
     src_dir = tmp_path / "ohlcv" / "dukascopy"
     assert (src_dir / "manifest.json").is_file()
     assert (src_dir / "XAUUSD" / "XAUUSD_H1.parquet").is_file()
@@ -252,8 +254,9 @@ def test_fetch_raises_when_sync_produces_no_files(tmp_path, monkeypatch):
     kwargs = _fetch_kwargs(tmp_path)
     with pytest.raises(RuntimeError, match="produced no files"):
         fetch_ohlcv.fetch(**kwargs)
-    # The manifest is never fetched when a sync came back empty.
-    assert calls == [("s3", "sync")]
+    # No manifest is left behind when a sync came back empty.
+    assert calls == [("s3", "cp"), ("s3", "sync")]
+    assert not (tmp_path / "ohlcv" / "dukascopy" / "manifest.json").exists()
 
 
 def test_fetch_raises_when_manifest_download_missing(tmp_path, monkeypatch):
