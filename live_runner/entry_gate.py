@@ -300,6 +300,8 @@ class EntryGate:
             real_money=daemon.is_real_money(
                 daemon._adapter_is_demo(self.adapter)
             ),
+            # This process runs the code it is about to trade (#736).
+            check_loaded_code=True,
         )
 
     # ── broker-read steps (reads + dependent checks, original order) ────────

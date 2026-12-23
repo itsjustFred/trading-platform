@@ -229,7 +229,8 @@ def test_promotion_gate_refusal_returns_reason_or_none(monkeypatch):
 
     deployment = _deployment()
 
-    def _refuse(_deployment, *, real_money):
+    def _refuse(_deployment, *, real_money, check_loaded_code):
+        assert check_loaded_code is False  # the viewer does not run the code (#736)
         raise StrategyNotPromotedError("Promotion gate refused: no promotion ledger")
 
     monkeypatch.setattr(viewer.live_control, "enforce_promotion_gate", _refuse)
@@ -246,7 +247,8 @@ def test_require_promotion_gate_raises_409_on_refusal(monkeypatch):
     from runner.promotion_gate import StrategyNotPromotedError
     from viewer.live_control import require_promotion_gate
 
-    def _refuse(_deployment, *, real_money):
+    def _refuse(_deployment, *, real_money, check_loaded_code):
+        assert check_loaded_code is False  # the viewer does not run the code (#736)
         raise StrategyNotPromotedError("Promotion gate refused: no promotion ledger")
 
     monkeypatch.setattr(viewer.live_control, "enforce_promotion_gate", _refuse)

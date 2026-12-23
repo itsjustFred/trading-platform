@@ -130,6 +130,42 @@ def get_live_deployment(deployment_id: str) -> LiveDeploymentConfig | None:
 
 
 
+@dataclass(frozen=True)
+class LiveDeploymentSnapshot:
+    """A deployment as it was read, plus the write stamp that dates the read.
+
+    The stamp catches what the fields cannot: a row stopped and paused again in the
+    meantime reads the same, but somebody has decided about it since.
+    """
+
+    deployment: LiveDeploymentConfig
+    updated_at: datetime
+
+
+def get_live_deployment_snapshot(deployment_id: str) -> LiveDeploymentSnapshot | None:
+    """Read a deployment for a check whose result a later write depends on."""
+    init_db()
+    with get_session() as session:
+        record = session.get(LiveDeploymentModel, deployment_id)
+        return None if record is None else _live_deployment_snapshot(record)
+
+
+def _live_deployment_snapshot(record: LiveDeploymentModel) -> LiveDeploymentSnapshot:
+    return LiveDeploymentSnapshot(record.to_live_deployment(), record.updated_at)
+
+
+class LiveDeploymentChangedError(RuntimeError):
+    """Raised when a deployment is no longer the row the caller's checks were about."""
+
+    def __init__(self, deployment_id: str, current: LiveDeploymentConfig) -> None:
+        super().__init__(
+            f"Deployment {deployment_id} was changed while its resume was being "
+            f"checked (it is now {current.status}); nothing was written. Reload it "
+            "and resume it again if that is still intended."
+        )
+        self.current = current
+
+
 def _resolve_deployment_signal_source(deployment: LiveDeploymentConfig) -> tuple[str, str]:
     """Validate and normalize the deployment signal source type and source.
 
@@ -335,16 +371,33 @@ def _apply_live_deployment_status_row(row: LiveDeploymentModel, status: str) -> 
 
 
 def update_live_deployment_status(
-    deployment_id: str, status: str, *, release_entries_halt: bool = True
+    deployment_id: str,
+    status: str,
+    *,
+    release_entries_halt: bool = True,
+    expected: LiveDeploymentSnapshot | None = None,
 ) -> LiveDeploymentConfig | None:
+    """Write a deployment's status; ``None`` when the deployment does not exist.
+
+    With ``expected`` the write happens only while the row is still the one that was
+    read: resuming waits for the broker between its checks and this write, and a stop,
+    re-point or entry halt that lands in between must win
+    (:class:`LiveDeploymentChangedError`).
+    """
     next_status = str(status or "").upper()
     if next_status not in {"ACTIVE", "PAUSED", "STOPPED"}:
         raise ValueError(f"Invalid live deployment status '{status}'")
     init_db()
     with get_session() as session:
+        if expected is not None:
+            # Take the write lock before the comparison, so no other writer can get
+            # between it and the commit. Leaving the session rolls it back.
+            session.connection().exec_driver_sql(_SQLITE_BEGIN_IMMEDIATE)
         record = session.get(LiveDeploymentModel, deployment_id)
         if record is None:
             return None
+        if expected is not None and _live_deployment_snapshot(record) != expected:
+            raise LiveDeploymentChangedError(deployment_id, record.to_live_deployment())
         if next_status == "ACTIVE" and release_entries_halt:
             # Resuming is the operator's explicit "trade again": it also
             # releases a broker-reconciliation entry halt. A still-mismatched

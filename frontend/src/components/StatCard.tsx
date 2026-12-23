@@ -2,6 +2,7 @@ import { memo } from "react";
 
 import { toPercentPoints, type PercentScale } from "../api/metricScale";
 import {
+  fixedOrExponential,
   formatStatCardValue,
   isUnavailableStatValue,
   UNAVAILABLE_STAT_TEXT,
@@ -19,9 +20,9 @@ interface StatCardProps {
   title?: string;
 }
 
-const NEUTRAL_COLOR = "#c9d1d9";
-const POSITIVE_COLOR = "#3fb950";
-const NEGATIVE_COLOR = "#f85149";
+const NEUTRAL_COLOR = "var(--color-foreground)";
+const POSITIVE_COLOR = "var(--color-success)";
+const NEGATIVE_COLOR = "var(--color-destructive)";
 
 /** Auto-detect the value color when the caller did not pin one. */
 function resolveStatColor(
@@ -64,55 +65,30 @@ export const StatCard = memo(function StatCard({
     formatted =
       percentPoints == null
         ? UNAVAILABLE_STAT_TEXT
-        : `${percentPoints.toFixed(2)}%`;
+        : `${fixedOrExponential(percentPoints, 2)}%`;
   } else if (format === "none") {
     formatted = unavailable ? UNAVAILABLE_STAT_TEXT : String(value);
   } else {
     formatted = formatStatCardValue(value, format);
   }
 
+  const unknownHint = unavailable && !subtitle ? "unknown" : undefined;
+
   return (
-    <div
-      style={{
-        background: "var(--color-surface)",
-        border: "1px solid var(--color-border)",
-        borderRadius: "8px",
-        padding: "16px",
-      }}
-    >
-      <div
-        style={{
-          fontSize: "0.75rem",
-          textTransform: "uppercase",
-          color: "var(--color-text-muted)",
-          letterSpacing: "0.5px",
-          marginBottom: "4px",
-        }}
-      >
+    <div className="flex min-w-0 flex-col gap-1 rounded-md border border-border bg-card p-3.5">
+      <div className="truncate text-[10px] font-medium uppercase tracking-widest text-muted-foreground">
         {label}
       </div>
       <div
-        title={title}
-        style={{
-          fontSize: "1.25rem",
-          fontWeight: 700,
-          fontVariantNumeric: "tabular-nums",
-          color: resolveStatColor(color, format, numVal, finite),
-        }}
+        title={title ?? (unavailable ? "Unknown: not measured for this run" : undefined)}
+        className="truncate font-mono text-xl font-semibold tabular-nums tracking-tight"
+        style={{ color: resolveStatColor(color, format, numVal, finite) }}
       >
         {formatted}
       </div>
-      {subtitle && (
-        <div
-          style={{
-            color: "var(--color-text-muted)",
-            fontSize: "0.7rem",
-            marginTop: "2px",
-          }}
-        >
-          {subtitle}
-        </div>
-      )}
+      {subtitle || unknownHint ? (
+        <div className="truncate text-[11px] text-muted-foreground">{subtitle ?? unknownHint}</div>
+      ) : null}
     </div>
   );
 });

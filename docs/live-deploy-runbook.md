@@ -605,6 +605,31 @@ the daemon warns once per row at startup and never dispatches them.
 operator sets the flag per deployment — there is no way to distinguish a
 pre-existing ACTIVE row from a new one, so the flag gates all of them.
 
+**Pausing and resuming.** A paused internal deployment can be set back to
+`ACTIVE` through `PUT /api/live/deployments/{id}/status` unless the daemon could
+never trade it (#785): the endpoint asks
+`live_runner/internal_strategy_runner.py::internal_runner_untradeable_reason`
+about the ACTIVE row the write would create (the opt-in and strategy
+resolution are checked) and refuses with `409` carrying that reason when it
+names a blocker. This covers only permanent blockers: the runner can still
+refuse entries of a resumed deployment, for example for a timeframe the broker
+does not serve, and logs why. The row then passes the same gates as the
+create-and-arm flow: the one deployment validator
+(`live_runner/deployment_validation.py::validate_deployment`), the fresh
+broker demo re-verification
+(`viewer/live_control.py::reverify_account_against_broker`) and the
+promotion/real-money gate
+(`viewer/live_control.py::promotion_gate_refusal`), on top of the confirmation
+and unresolved broker-order-id conflict checks (#126).
+
+Only a `PAUSED` deployment resumes; a `STOPPED` one is refused with `409`,
+because the daemon may still be cancelling its orders and flattening. The checks
+wait for the broker, so the row is compared once more in the transaction that
+writes `ACTIVE`
+(`live_runner/deployments_store.py::update_live_deployment_status`, `expected`):
+a stop, pause, re-point or entry halt that landed in the meantime stays in force
+and the resume gets a `409`.
+
 **Risk policy (maintainer decision 2026-11-22).**
 
 - An entry with **no take-profit level** is allowed: it is stamped
@@ -1354,6 +1379,35 @@ only in force where the ledger is. It follows `runner/approval_gate.py` and
 reuses its hashing and atomic-write helpers. A missing, unreadable or malformed
 ledger, a missing strategy file or unreadable `STRATEGY_META`, an unknown
 processor: all mean `experimental`, and the deployment is refused on real money.
+
+### Restart the daemon after changing promoted code (#736)
+
+The ledger describes files on disk; the daemon runs what it loaded. It records
+the hash of every repository module as it imports it
+(`shared/loaded_code.py::install`), and refuses an **entry** whose promoted
+files it is running as other bytes, with:
+
+```text
+Promotion gate refused ...: this process loaded a different version of
+processor.py than the promoted file on disk; restart the daemon to trade the
+promoted code.
+```
+
+- Restart the daemon (`sudo systemctl restart trading-daemon.service`). The
+  daemon never re-imports a repository module by itself; only strategy files are
+  re-read, see below.
+- Exits are never refused.
+- A module the daemon has not imported yet is no conflict: it is read from disk
+  when first needed.
+- A strategy file is different: the internal runner re-reads it when its mtime
+  changes, so a changed and re-promoted strategy is traded without a restart
+  once the reload succeeded. A failed reload refuses entries until one succeeds.
+  A change that keeps the mtime refuses until the file is loaded again, by a
+  restart or for another deployment of the same strategy. Modules a strategy
+  imports are not part of its promotion and are not checked; restart after
+  changing them.
+- The viewer and preflight judge the files on disk only. A passing viewer
+  check does not say the running daemon has loaded that code.
 
 ### The evidence files are re-hashed on every check (#260)
 
@@ -2215,6 +2269,14 @@ Bars are keyed by canonical pair (`BTC/USD`) in every spelling (`BTCUSD`, `btc-u
 - Every PnL reader treats a `sent_bad`/`absent`/`derived_unavailable` (or non-positive) price as unknown: API rows carry `actual_price: null` and `slippage: null`, and live stats report `total_pnl: null`, `pnl_complete: false` and `price_unknown_count`; the frontend shows "incomplete" instead of a number.
 - `live_executions.pip_value` (nullable) is the account-currency value of one `filled_qty` unit per 1.0 price move, taken where a cTrader fill is booked (Alpaca leaves it `NULL`: shares in a USD account are 1.0) (`live_runner/base_adapter.py::BaseLiveAdapter._ledger_pip_value_for_fill`). The viewer multiplies each closing fill's price move by it. Booking never waits for the broker: it takes the adapter's last value (looked up again in the background once it is older than five minutes, so for a symbol quoted in another currency the stored rate can lag by the time since the last lookup), and stores `NULL` if there is none yet, for example for the first fill after a daemon restart. The process remembers the rows it inserted that way and writes the value into them once a lookup for the symbol succeeds, so for a deal recovered after downtime the rate can be hours younger than the fill (longer if lookups keep failing); that is accepted. At most 1000 rows per symbol are remembered; the oldest are dropped beyond that (logged as `Too many unvalued fills`) and stay `NULL`. The memory is the adapter's: a daemon restart, or the daemon replacing the adapter (changed credentials, no deployment left to dispatch, a terminal auth failure), before the write leaves those rows `NULL` for good. Older `NULL` rows are never filled. When such a row closes a position, the account's Total PnL and net PnL show as unknown ("incomplete" on the Live Hub) with the reason "closing fill(s) have no stored pip value"; trade counts and win rate stay. On every broker except Alpaca a closing fill with `NULL` makes `total_pnl` and `net_pnl` null with `pip_value_complete: false`; win/loss counts stay. An account the registry cannot name is treated the same way. Rows booked before the column existed are not backfilled, so a cTrader account with older closes shows unknown money. The column is additive: an older daemon keeps writing and leaves it `NULL`.
 - The same rule now covers every numeric field the viewer publishes (G22, #626): positions carry `qty`/`entry_price`/`current_price: null` and trades carry `theoretical_price`/`filled_qty: null` when the stored value is missing, non-finite or unusable — a `NaN` can no longer reach `JSONResponse` as a 500. Live stats publish `win_rate`, `current_balance`, `current_equity`, `max_drawdown` and `max_drawdown_pct` as `null` (with a `missing_reasons` entry) when there are zero closed round trips or no balance snapshots yet, instead of a measured-looking `0`. Consumers must treat these fields as nullable; a `null` renders "—", never `$0.00` or `0.0%`.
+
+## Per-trade realized PnL and slippage on the Live pages (#799)
+
+The Live Detail and Live Viewer **Realized P&L** column shows the **realized PnL of the round trip** a fill closed, not a per-fill price difference. It is computed once on the server by the same average-cost walk as the stats endpoint (`viewer/live_stats.py::calculate_realized_live_pnl`) and attached per row by `viewer/http_helpers.py::_live_trades_payload` as `realized_pnl`, `realized_pnl_missing_reason` (`price`, `pip_value` or `position`) and `realized_outcome` (`win`, `loss` or `breakeven`). Whenever the stats endpoint reports a `total_pnl`, the per-trade `realized_pnl` values sum to it for the same rows (the endpoint rounds its total to two decimals). From a fill with an unknown price or unreadable size onwards, every fill of that position shows the `price` reason, because what it closes is unknown. On a broker whose accounts can hedge (cTrader, `shared/broker_facts.py::BrokerFacts` `accounts_can_hedge`) a fill belongs to the broker position it moved (`live_executions.broker_position_id`), in the stats endpoint too: several lots of one deployment keep separate round trips, and deployments sharing one position on a netted account share its round trip. Where a fill has no stored id, `viewer/live_position_books.py::assign_position_books` finds the position from the entry a close names or from the deployment's only open position; older entries nothing names are read at average cost per deployment and symbol. There, a close that still matches no open quantity is never read as an opening: it and the later fills of that position show the `position` reason (`price` where the price is unknown too), and the account's realized totals and win/loss counts are unknown. On a netted broker (Alpaca) all fills of a symbol share the account's one position, and a close without a known opening still counts as one. Partial closes, adds and reversals realize only the closed quantity proportionally. Broker-side closes (stop/target/manual at the broker) are closing rows in the trades payload and carry their realized PnL; their `theoretical_price` stays unusable (0.0), so they show no signal entry price and no slippage.
+
+- Opening and adding fills closed nothing: their P&L cell is an em dash, never `$0.00`. When the figure cannot be computed (missing fill price or missing required pip value) the cell is an em dash with the reason in the tooltip; `frontend/src/lib/livePositionMath.ts::fillRealizedPnl` maps the server fields and never guesses. `signal_metadata.pnl` has an unknown unit and is no longer shown as PnL.
+- Slippage has its own **Slippage P&L** column (`frontend/src/lib/livePositionMath.ts::fillSlippagePnl`, carried by `frontend/src/lib/liveTradeRows.ts::toLiveFillRows` for the fills table on Live Detail and Live Viewer). It is money in the account currency in our favour: positive means the fill was **better** than the signal price (buy filled below / sell filled above), negative means worse. It is an em dash when the signal price or the required pip value is missing.
+- The fallback stats when the stats endpoint is unavailable (`frontend/src/lib/livePositionMath.ts::summarizeFillRealizedPnl`, used by Live Hub and Live Detail fallbacks) count **closed round trips** as the stats endpoint does (closing fills that won or lost), not fills: trade count is wins + losses and win rate is wins / (wins + losses), unknown ("no closed round trips") when there are none.
 
 ## Signal Bot Health Check (#158)
 
