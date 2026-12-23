@@ -490,6 +490,31 @@ inside the warm-up span is a hard error (`ValueError`), never a silent
 no-gate. Engines agree on the boundary semantics (pinned by cross-engine
 conformance tests).
 
+**Trading start (#748, native).** With `warmup_start` set, the trading start
+is `start_date` in UTC (a date-only value means 00:00).
+
+- **Strategies are told.** `generate_signals` reads it with
+  `shared/trading_start.py::trading_start` (stored in `df.attrs`, not in
+  `parameters`, so parameter hashes and fingerprints do not change). A strategy
+  with its own position state must not enter on a bar earlier than it, or a
+  simulated warm-up position blocks the first real entry. Indicators may use
+  every bar. `None` means no restriction: a run without `warmup_start`, and
+  live evaluation (`live_runner/internal_strategy_runner.py`), which acts only
+  on newly closed bars and so never suppresses a signal by trading start.
+- **Safety net.** `runner/engine_pkg/trading_engine.py::TradeEngine` never
+  turns an entry signal (market, limit or stop) on an earlier bar into a
+  position or resting order. If there were any, it logs one WARNING per engine
+  run (one per symbol) with the count and sets
+  `stats["warmup_entries_dropped"]`, summed across symbols; the key is absent
+  otherwise. A count is expected for a stateless strategy.
+- **Boundary.** The first bar that may signal is the first bar at or after the
+  trading start; a market entry on it fills at the following bar's open. A
+  signal on the last warm-up bar is dropped, although it would fill inside the
+  window. An MT5 EA with a new-bar check differs here: on the first tick of
+  the first tester bar it acts on the last warm-up bar and can fill on that
+  bar, one bar earlier than native. Record this as a parity deviation if it
+  shows.
+
 **Signal exit fill convention (owner decision 2026-11-13; supersedes
 A-M1/D4 "Fill-zum-Trigger-Close").** A signal exit (not a protective level
 exit) fills at the **next bar's open**, exactly like an entry: a signal on bar
