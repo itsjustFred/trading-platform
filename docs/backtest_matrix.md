@@ -147,8 +147,8 @@ new one in the per-strategy overview
 (`runner/backtest_matrix.py::build_strategy_overview`).
 
 The Matrix page reads `frontend/public/matrix-grid-overview.json`. Build it from
-an output directory that holds a `matrix_run_report.json` (the queue runner
-writes one):
+a matrix output directory; without a `matrix_run_report.json` in it, every
+strategy directory with a `grid_summary.json` counts as finished:
 
 ```bash
 python scripts/generate_matrix_grid_overview.py --base <output dir> --out <file>

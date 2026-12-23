@@ -209,10 +209,42 @@ def build_summary(rows):
     }
 
 
+def load_report(base: Path) -> dict[str, Any]:
+    """The run report of ``base``, or one derived from its strategy directories.
+
+    ``runner.cli matrix`` writes no ``matrix_run_report.json``; each strategy
+    directory with a ``grid_summary.json`` is then a finished strategy.
+    """
+    path = base / 'matrix_run_report.json'
+    if path.exists():
+        with path.open('r', encoding='utf-8') as fh:
+            return json.load(fh)
+    items = []
+    for summary_path in sorted(base.glob('*/grid_summary.json')):
+        with summary_path.open('r', encoding='utf-8') as fh:
+            runs = [run for run in json.load(fh).get('runs', []) if isinstance(run, dict)]
+        good = sum(run.get('status') in {'ok', 'skipped_existing'} for run in runs)
+        finished = max((run.get('finished_at') or '' for run in runs), default='') or None
+        items.append({
+            'strategy': summary_path.parent.name,
+            'status': 'done',
+            'ok': good,
+            'failed': len(runs) - good,
+            'skipped_existing': sum(run.get('status') == 'skipped_existing' for run in runs),
+            'requested': len(runs),
+            'trades': good,
+            'completed_at': finished,
+            'updated_at': finished,
+        })
+    if not items:
+        raise SystemExit(f'{base} holds neither a matrix_run_report.json nor a */grid_summary.json')
+    updated_at = max((item['updated_at'] or '' for item in items), default='') or None
+    return {'strategies': items, 'started_at': None, 'updated_at': updated_at}
+
+
 def build_overview(base: Path) -> dict[str, Any]:
     """The overview payload for the matrix output directory ``base``."""
-    with (base / 'matrix_run_report.json').open('r', encoding='utf-8') as fh:
-        report = json.load(fh)
+    report = load_report(base)
 
     symbols_seen: set[str] = set()
     strategy_summaries = {}
