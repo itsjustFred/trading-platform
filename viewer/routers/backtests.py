@@ -1305,7 +1305,10 @@ def _grid_strategy_payload(strategy_id: str, trades_limit: int) -> dict[str, Any
     payload["counts"] = {
         **dict(payload.get("counts") or {}),
         "rows": len(payload["rows"]),
-        "ok_rows": sum(1 for row in payload["rows"] if row.get("status") == "ok"),
+        # A cell reused by a resumed run is a good result too.
+        "ok_rows": sum(
+            1 for row in payload["rows"] if row.get("status") in {"ok", "skipped_existing"}
+        ),
         "failed_rows": sum(1 for row in payload["rows"] if row.get("status") == "failed"),
         "symbols": sorted({str(row.get("symbol") or "") for row in payload["rows"] if row.get("symbol")}),
     }
