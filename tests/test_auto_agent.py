@@ -183,6 +183,35 @@ def test_run_auto_agent_refuses_a_removed_engine(tmp_path, monkeypatch, engine):
     assert llm_calls == []
 
 
+@pytest.mark.parametrize("engine", ["", "  ", "native2"])
+def test_run_auto_agent_refuses_anything_that_is_not_native(tmp_path, monkeypatch, engine):
+    """#766: only ``None`` means "not requested"; blank is not a synonym."""
+    _setup_agent(monkeypatch, tmp_path)
+    llm_calls = _install_fake_provider(monkeypatch, [])
+
+    with pytest.raises(ValueError, match="Unsupported engine"):
+        auto_agent.run_auto_agent(
+            "strategy.entry('Long', strategy.long)",
+            requested_engine=engine,
+            log=lambda *args, **kwargs: None,
+        )
+
+    assert llm_calls == []
+
+
+def test_run_auto_agent_accepts_any_spelling_of_native(tmp_path, monkeypatch):
+    """#766: the gate normalizes case and whitespace like ``get_engine``."""
+    _setup_agent(monkeypatch, tmp_path)
+    _install_fake_provider(monkeypatch, [STEP_ONE_MARKDOWN, STEP_TWO_META, STEP_THREE_CODE])
+
+    result = auto_agent.run_auto_agent(
+        "strategy.entry('Long', strategy.long)",
+        strategy_name="Demo Agent",
+        requested_engine=" Native ",
+        log=lambda *args, **kwargs: None,
+    )
+
+    assert result["engine"] == "native"
 
 
 def test_run_auto_agent_sets_timeout_and_logs_for_long_code(tmp_path, monkeypatch):
