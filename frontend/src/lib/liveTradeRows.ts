@@ -1,5 +1,13 @@
+/**
+ * Row model of the live fill tables (account page and live viewer).
+ *
+ * `/live/trades/{id}` returns one row per fill, not one per closed trade: the
+ * signal's price and the price the broker filled it at. The difference is
+ * slippage, not a P&L, and an entry fill is not an exit. The P&L is the one the
+ * server computed for the round trip a fill closed (#799); `signal_metadata.pnl`
+ * has an unknown unit and is never shown. A broker-side close has no signal price.
+ */
 import type { LiveTradeSlippage } from "../api/types.ts";
-import type { TradeTableRow } from "../components/TradeTable.tsx";
 import {
   fillPriceIsUsable,
   fillRealizedPnl,
@@ -9,61 +17,65 @@ import {
 } from "./livePositionMath.ts";
 import { stringifyUnknownValue } from "./unknownValue.ts";
 
-function asFinite(value: unknown, fallback: number): number {
-  if (typeof value === "number" && Number.isFinite(value)) return value;
-  if (typeof value === "string") {
-    const numeric = Number(value);
-    if (Number.isFinite(numeric)) return numeric;
-  }
-  return fallback;
+export interface LiveFillRow {
+  id: string;
+  time: string;
+  symbol: string;
+  side: "BUY" | "SELL";
+  /** null: the broker did not state a usable fill size (G22). */
+  size: number | null;
+  signalPrice: number | null;
+  fillPrice: number | null;
+  /** Cost against the signal price in basis points; positive is worse for either side. */
+  slippageBps: number | null;
+  /** The same slippage as money in the account currency; positive is in our favour. */
+  slippagePnl: number | null;
+  /** Realized P&L of the round trip this fill closed; null on an opening fill or when unknown. */
+  pnl: number | null;
+  /** What is missing when the P&L of a closing fill is unknown. */
+  pnlMissingReason: string | null;
+  /** null: the fee is not known yet. */
+  commission: number | null;
+  reason: string | null;
 }
 
-function stringifyUnknownMetadata(value: unknown): string {
-  return stringifyUnknownValue(value).trim();
-}
-
-/**
- * Live Detail trade rows (#799): the P&L column shows the server-computed
- * realized PnL of the round trip each fill closed, slippage has its own
- * column, and `signal_metadata.pnl` (unknown unit) is never shown as PnL.
- */
-export function buildLiveDetailTradeRows(
-  rows: readonly LiveTradeSlippage[],
+export function toLiveFillRows(
+  trades: readonly LiveTradeSlippage[],
   pipValueRequired: boolean,
-): TradeTableRow[] {
-  return rows.map((row, index) => {
-    const metadata = (row.signal_metadata ?? {}) as Record<string, unknown>;
+): LiveFillRow[] {
+  return trades.map((row, index) => {
+    const side = String(row.action || "").toLowerCase() === "sell" ? "SELL" : "BUY";
+    // A stored 0.0, or a price whose verdict does not vouch for it, is not a price (#124, G22).
+    const signalPrice = signalPriceIsUsable(row.theoretical_price) ? row.theoretical_price : null;
+    const fillPrice = fillPriceIsUsable(row) ? row.actual_price : null;
+    const metadata = row.signal_metadata ?? {};
+    const reason =
+      row.exit_reason ||
+      stringifyUnknownValue(
+        metadata.exit_reason ?? metadata.reason ?? metadata.broker_close_reason,
+      ).trim();
     const realized = fillRealizedPnl(row);
-    const durationFromMeta = stringifyUnknownMetadata(
-      metadata.duration ?? metadata.holding_time ?? metadata.bars_held,
-    );
     return {
       id: row.execution_id || row.signal_id || `${row.symbol}-${row.execution_time}-${index}`,
       time: row.execution_timestamp || row.signal_timestamp || "",
       symbol: row.symbol,
-      side: String(row.action || "").toUpperCase() || "BUY",
-      size: Number.isFinite(row.position_size) ? row.position_size : row.filled_qty,
-      entryPrice: signalPriceIsUsable(row.theoretical_price)
-        ? asFinite(row.theoretical_price, 0)
-        : null,
-      exitPrice: fillPriceIsUsable(row) ? asFinite(row.actual_price, 0) : null,
+      side,
+      size:
+        typeof row.filled_qty === "number" && Number.isFinite(row.filled_qty)
+          ? row.filled_qty
+          : null,
+      signalPrice,
+      fillPrice,
+      slippageBps:
+        signalPrice === null || fillPrice === null
+          ? null
+          : (((fillPrice - signalPrice) * (side === "SELL" ? -1 : 1)) / signalPrice) * 10_000,
+      slippagePnl: fillSlippagePnl(row, pipValueRequired),
       pnl: realized.pnl,
       pnlMissingReason:
-        realized.unknownReason === null
-          ? null
-          : pnlUnknownReasonLabel(realized.unknownReason),
-      // A round trip's P&L percent is not computed by the server; the signal
-      // metadata percentage has an unknown unit and is not shown (#799).
-      pnlPct: null,
-      slippage: fillSlippagePnl(row, pipValueRequired),
-      exitReason:
-        row.exit_reason ||
-        stringifyUnknownMetadata(
-          metadata.exit_reason ??
-            metadata.reason ??
-            metadata.broker_close_reason,
-        ),
-      duration: durationFromMeta || null,
+        realized.unknownReason === null ? null : pnlUnknownReasonLabel(realized.unknownReason),
+      commission: row.commission ?? null,
+      reason: reason || null,
     };
   });
 }

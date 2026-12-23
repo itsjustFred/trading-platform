@@ -692,6 +692,50 @@ def test_pending_fill_landing_on_its_stop_is_skipped_not_sized() -> None:
     pending_stats = result.stats["pending_entry_orders"]
     assert pending_stats["filled"] == 0
     assert pending_stats["skipped"] == 1
+    # #801: the flat-stop refusal is visibly marked in the result.
+    assert result.stats[contract.REJECTED_SIGNALS_KEY] == {
+        "count": 1,
+        "entries": [
+            {
+                "time": data.iloc[1]["timestamp"].isoformat(),
+                "symbol": "TEST",
+                "reason": "stop_equals_entry",
+            }
+        ],
+    }
+
+
+def test_pending_creation_with_stop_equal_to_level_is_refused_and_others_fill() -> None:
+    # #801: a pending order whose stop equals its sizing entry (the pending
+    # level) is refused at creation; the rest of the run continues.
+    bars = [
+        *_flat_bars(2),
+        *_flat_bars(1),
+        (100.0, 100.2, 98.5, 100.0),  # bar 3: touches the 99 limit
+        *_flat_bars(2),
+    ]
+    data = _frame(bars)
+    result = _run(
+        data,
+        {
+            0: {"entry_order_type": "limit", "entry_price": 99.0, "sl_price": 99.0},
+            2: {"entry_order_type": "limit", "entry_price": 99.0, "sl_price": 90.0},
+        },
+    )
+
+    assert len(result.trades) == 1
+    assert result.trades[0].entry_price == pytest.approx(99.0)
+    assert result.stats["pending_entry_orders"]["filled"] == 1
+    assert result.stats[contract.REJECTED_SIGNALS_KEY] == {
+        "count": 1,
+        "entries": [
+            {
+                "time": data.iloc[0]["timestamp"].isoformat(),
+                "symbol": "TEST",
+                "reason": "stop_equals_entry",
+            }
+        ],
+    }
 
 
 # ─── Reporting ────────────────────────────────────────────────────────────────

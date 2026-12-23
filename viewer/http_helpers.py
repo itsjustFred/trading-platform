@@ -3696,6 +3696,16 @@ def _build_portfolio_components(source_components: list[dict[str, Any]]) -> list
             )
         )
 
+        # Optional: computed at create time from the daily return streams
+        # (``viewer/routers/portfolios.py::_component_correlations_to_portfolio``);
+        # absent on older portfolios, where it stays unknown instead of 0.
+        raw_correlation = raw_component.get(
+            "correlation_to_portfolio", settings.get("correlation_to_portfolio")
+        )
+        correlation_to_portfolio = (
+            _safe_float(raw_correlation, math.nan) if raw_correlation is not None else math.nan
+        )
+
         component_payload = PortfolioComponentModel(
             strategy_name=strategy_name,
             symbol=symbol,
@@ -3718,6 +3728,9 @@ def _build_portfolio_components(source_components: list[dict[str, Any]]) -> list
                 "wins": wins,
                 "legacy_risk_per_trade_pct": legacy_risk_per_trade_pct,
                 "legacy_max_positions": legacy_max_positions,
+                "correlation_to_portfolio": (
+                    correlation_to_portfolio if math.isfinite(correlation_to_portfolio) else None
+                ),
             }
         )
         components.append(component_payload)
@@ -3843,6 +3856,52 @@ def _compute_strategy_contributions(
         )
     return strategy_contributions
 
+def _known_trade_pnls(trades: list[dict[str, Any]]) -> list[float] | None:
+    """Every trade's P&L, or ``None`` when one is missing or not a finite number.
+
+    A row without a P&L is not a flat trade; a rate over the rest would look
+    measured while it leaves trades out.
+    """
+    pnls: list[float] = []
+    for trade in trades:
+        pnl = _optional_float(trade.get("pnl"))
+        if pnl is None:
+            return None
+        pnls.append(pnl)
+    return pnls
+
+
+def _portfolio_trade_win_rate(trades: list[dict[str, Any]]) -> float | None:
+    """Share of the combined trades with a positive (weighted) P&L, as a fraction.
+
+    The combined stats are computed from the equity curve alone
+    (``compute_stats(trades=[])``), which reports a measured ``0.0`` win rate
+    for every portfolio; the trades are what the win rate is about. ``None``
+    when there are no trades or one of them has no known P&L.
+    """
+    pnls = _known_trade_pnls(trades)
+    if not pnls:
+        return None
+    return round(sum(1 for pnl in pnls if pnl > 0) / len(pnls), 4)
+
+
+def _portfolio_trade_profit_factor(trades: list[dict[str, Any]]) -> float | None:
+    """Gross profit over gross loss of the combined (weighted) trades.
+
+    Like the win rate, the equity-only ``compute_stats`` reports ``0.0`` for
+    every portfolio. ``None`` when there are no trades, no losing trade (the
+    ratio is undefined, not zero) or a trade without a known P&L.
+    """
+    pnls = _known_trade_pnls(trades)
+    if not pnls:
+        return None
+    gross_loss = -sum(pnl for pnl in pnls if pnl < 0)
+    if gross_loss <= 0:
+        return None
+    gross_profit = sum(pnl for pnl in pnls if pnl > 0)
+    return round(gross_profit / gross_loss, 4)
+
+
 def _normalize_portfolio_payload(payload: dict[str, Any]) -> dict[str, Any]:
     normalized = dict(payload)
 
@@ -3889,6 +3948,15 @@ def _normalize_portfolio_payload(payload: dict[str, Any]) -> dict[str, Any]:
         normalized["combined_stats"] = {
             **combined_stats,
             **derived_stats,
+        }
+
+    if normalized_trades and isinstance(normalized.get("combined_stats"), dict):
+        # Portfolios stored before these came from the combined trades carry a
+        # measured-looking 0.0 for both; the trades are what they describe.
+        normalized["combined_stats"] = {
+            **normalized["combined_stats"],
+            "win_rate": _portfolio_trade_win_rate(normalized_trades),
+            "profit_factor": _portfolio_trade_profit_factor(normalized_trades),
         }
 
     return normalized
