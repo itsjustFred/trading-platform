@@ -38,6 +38,7 @@ from shared.models import (
     Trade,
     TradeExit,
 )
+from tests.conftest import REAL_THREAD
 from tests.helpers import deterministic_ohlcv_frame, two_sided_ohlcv_frame
 
 sys.path.insert(0, str(Path(__file__).parent.parent))
@@ -1844,6 +1845,24 @@ def test_data_download_coalesces_identical_active_request(viewer_client, monkeyp
     }
 
 
+def test_viewer_client_refuses_a_download_the_test_did_not_replace(viewer_client, monkeypatch):
+    commands: list[object] = []
+    monkeypatch.setattr(
+        viewer.core.subprocess, "Popen", lambda cmd, *_a, **_kw: commands.append(cmd)
+    )
+    payload = {
+        "source": "yfinance",
+        "symbols": "AAPL",
+        "timeframes": "m1",
+        "start": "2026-01-01",
+        "end": "2026-01-02",
+    }
+
+    with pytest.raises(AssertionError, match="real viewer data task"):
+        viewer_client.post("/api/data/download", json=payload)
+    assert commands == []
+
+
 def test_data_download_does_not_apply_recovery_metadata_to_coalesced_registration(
     viewer_client, monkeypatch
 ):
@@ -1856,6 +1875,7 @@ def test_data_download_does_not_apply_recovery_metadata_to_coalesced_registratio
             # Recovery metadata is tested without launching a worker thread.
             pass
 
+    monkeypatch.setattr(viewer.core.threading, "Thread", _NoStartThread)
     recovery_task_ids: list[str] = []
     monkeypatch.setattr(
         viewer.http_helpers,
@@ -2592,6 +2612,7 @@ def test_data_download_discards_persisted_record_for_coalesced_request(
             # Persistence behavior is tested without launching a worker thread.
             pass
 
+    monkeypatch.setattr(viewer.core.threading, "Thread", _NoStartThread)
     monkeypatch.setattr(
         viewer.http_helpers,
         "_persist_task_snapshot",
@@ -3920,6 +3941,8 @@ def test_start_data_task_writes_task_logs_and_refreshes_catalog(
     def fake_info(message: str, *args, **kwargs) -> None:
         routed_logs.append(message % args if args else message)
 
+    # The command below only prints two lines.
+    monkeypatch.setattr(viewer.core.threading, "Thread", REAL_THREAD)
     monkeypatch.setattr(viewer.core, "_refresh_catalog", fake_refresh)
     monkeypatch.setattr(viewer.core.logger, "info", fake_info)
 
