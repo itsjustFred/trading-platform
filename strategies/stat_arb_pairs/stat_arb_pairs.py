@@ -20,7 +20,7 @@ from shared.trading_start import first_entry_bar
 
 STRATEGY_META = {
     "name": "Single-Leg Z-Score Mean Reversion",
-    "version": "1.3.0",
+    "version": "1.3.1",
     "source_url": "https://github.com/desenyon/quantconnect-strategies/blob/main/statistical_arbitrage_pairs.py",
     "notes": (
         "- KEIN Pairs-Trading: der Z-Score wird auf den kumulierten Log-"

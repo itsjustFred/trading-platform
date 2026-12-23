@@ -34,7 +34,7 @@ from shared.trading_start import first_entry_bar
 
 STRATEGY_META = {
     "name": "US100 Intraday Scalper",
-    "version": "1.3.0",
+    "version": "1.3.1",
     "source_url": "https://discord.com/channels/1230977283888648315/1453162378509418657/1453162378509418657",
     "notes": (
         "Long-only NQ scalper ported from 'us100 intrayday scalper "

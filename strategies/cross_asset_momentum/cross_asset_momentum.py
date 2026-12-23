@@ -34,7 +34,7 @@ The source is a MULTI-ASSET system; this adapter runs one symbol:
 
 STRATEGY_META = {
     "name": "Cross-Asset Momentum",
-    "version": "1.2.0",
+    "version": "1.2.1",
     "source_url": "https://github.com/desenyon/quantconnect-strategies/blob/main/cross_asset_momentum.py",
     "notes": (
         "Single-symbol proxy of a multi-asset system. Source-exact: "

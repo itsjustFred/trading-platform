@@ -32,6 +32,11 @@ Rules (identical to the original)
   ``max_position_exposure_pct=0.5`` with the risk leg above the cap so the cap
   binds — ``0.5 * equity / fill_price``.
 * Zero commission: quantities, PnL and final equity are compared exactly.
+
+Version
+-------
+1.0.1: a warm-up entry before the trading start no longer starts the entry
+spacing (#849). Runs without a warm-up are unchanged.
 """
 
 from __future__ import annotations
@@ -43,7 +48,7 @@ from shared.trading_start import first_entry_bar
 
 STRATEGY_META = {
     "name": "ref_bracket_short",
-    "version": "1.0",
+    "version": "1.0.1",
     "parameters": {
         "n1": 10,
         "n2": 20,

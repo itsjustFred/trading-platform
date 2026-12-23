@@ -13,7 +13,7 @@ from shared.trading_start import first_entry_bar
 
 STRATEGY_META = {
     "name": "QG-30Min ES Breakout Strategy",
-    "version": "1.1.0",
+    "version": "1.1.1",
     "source_url": "https://discord.com/channels/1230977283888648315/1387506825603059762/1387506825603059762",
     "notes": (
         "- Original nutzt Stop-Orders (`strategy.entry(..., stop=...)`).\n"

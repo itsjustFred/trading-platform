@@ -46,7 +46,7 @@ from shared.trading_start import first_entry_bar
 
 STRATEGY_META = {
     "name": "donchian_breakout_atr",
-    "version": "1.0.0",
+    "version": "1.0.1",
     "source_url": "mt5/DonchianBreakoutATR.mq5",
     "notes": (
         "MT5 parity port of DonchianBreakoutATR.mq5: N-bar Donchian breakout "

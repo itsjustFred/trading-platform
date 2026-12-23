@@ -15,7 +15,7 @@ Meta/tags below describe the implemented single-instrument behavior.
 
 STRATEGY_META = {
     "name": "Volatility-Regime Long (single instrument)",
-    "version": "1.2.0",
+    "version": "1.2.1",
     "source_url": "https://github.com/desenyon/quantconnect-strategies/blob/main/risk_parity_strategy.py",
     "notes": (
         "- Implementiert NICHT die Multi-Asset-Risk-Parity-Allokation des "

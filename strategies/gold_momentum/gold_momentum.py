@@ -37,7 +37,7 @@ and regime multipliers; none of that is single-symbol-expressible:
 
 STRATEGY_META = {
     "name": "Gold Momentum",
-    "version": "1.2.0",
+    "version": "1.2.1",
     "source_url": "https://github.com/desenyon/quantconnect-strategies/blob/main/gold_momentum_strategy.py",
     "notes": (
         "Single-symbol proxy of desenyon's GoldMomentumStrategy. "

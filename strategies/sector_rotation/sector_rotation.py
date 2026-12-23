@@ -34,7 +34,7 @@ symbol:
 
 STRATEGY_META = {
     "name": "Sector Rotation",
-    "version": "1.2.0",
+    "version": "1.2.1",
     "source_url": "https://github.com/desenyon/quantconnect-strategies/blob/main/sector_rotation_strategy.py",
     "notes": (
         "Single-symbol proxy of a multi-sector rotation system. "

@@ -39,7 +39,7 @@ adapter runs one symbol, long-only:
 
 STRATEGY_META = {
     "name": "Short Term Reversal",
-    "version": "1.2.0",
+    "version": "1.2.1",
     "source_url": "https://github.com/desenyon/quantconnect-strategies/blob/main/short_term_reversal_strategy.py",
     "notes": (
         "Single-symbol long-only proxy of a cross-sectional long/short "

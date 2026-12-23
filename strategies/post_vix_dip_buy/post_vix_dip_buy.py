@@ -43,7 +43,7 @@ vectorbt notes:
 
 STRATEGY_META = {
     "name": "Post VIX Dip Buy",
-    "version": "1.2.0",
+    "version": "1.2.1",
     "source_url": "https://discord.com/channels/1230977283888648315/1458625986039119982/1458626059988762696",
     "notes": (
         "- Source: post vix dip buy pine.txt (VIX chg%>=10 & VIX>=19 & SPX chg%<=-1%, "

@@ -29,7 +29,7 @@ not an unambiguous boolean or a known true/false token — while
 
 STRATEGY_META = {
     "name": "Custom Swings + Supertrend",
-    "version": "1.1.0",
+    "version": "1.1.1",
     "tags": {
         "type": ["trend-following"],
         "source": "Pine Script v5 — DTFX Structure Swings + Supertrend Strategie",

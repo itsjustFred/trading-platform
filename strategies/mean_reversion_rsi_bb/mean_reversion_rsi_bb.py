@@ -30,7 +30,7 @@ from shared.trading_start import first_entry_bar
 
 STRATEGY_META = {
     "name": "Overnight Gap Mean Reversion (Daily Proxy)",
-    "version": "2.0.0",
+    "version": "2.0.1",
     "source_url": "https://github.com/alexisbouley2/quantconnect/tree/main/strategies/overnight_gap_mean_reverse",
     "notes": (
         "Daily-expressible proxy of overnight_gap_mean_reverse "

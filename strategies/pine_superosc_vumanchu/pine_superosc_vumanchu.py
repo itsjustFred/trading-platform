@@ -7,7 +7,7 @@ Buys when SuperTrend oscillator is bullish AND WaveTrend crosses up from oversol
 
 STRATEGY_META = {
     "name": "SuperOSC + VuManChu",
-    "version": "1.0.0",
+    "version": "1.0.1",
     "tags": {
         "type": ["momentum", "mean-reversion"],
         "source": "indikatoren-repo",

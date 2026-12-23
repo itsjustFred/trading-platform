@@ -3,6 +3,7 @@
 ## Quelle
 - Original: `overnight_gap_mean_reverse` (`algorithm.py` + `variants/variant_1.py`) aus `alexisbouley2/quantconnect`
   (`https://github.com/alexisbouley2/quantconnect/tree/main/strategies/overnight_gap_mean_reverse`)
+- Version: 2.0.1 (ein Entry aus dem Warm-up vor dem Trading-Start oeffnet keine simulierte Position mehr, #849)
 - Konvertiert: 2026-09-09 (Rewrite; ersetzt die vorherige generische BB/RSI-Implementierung,
   die diesem Source-Eintrag faelschlicherweise zugeordnet war)
 

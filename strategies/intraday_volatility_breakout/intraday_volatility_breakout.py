@@ -43,7 +43,7 @@ logger = logging.getLogger(__name__)
 
 STRATEGY_META = {
     "name": "intraday_volatility_breakout",
-    "version": "1.2.0",
+    "version": "1.2.1",
     "engine": "native",
     "parameters": {
         "atr_period": 5,

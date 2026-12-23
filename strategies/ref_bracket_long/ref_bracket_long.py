@@ -42,6 +42,11 @@ Execution semantics
   the stop order ahead of the target in its queue; the platform's contract
   declares stop-first).
 * Zero commission, so quantities, PnL and final equity are compared exactly.
+
+Version
+-------
+1.0.1: a warm-up entry before the trading start no longer starts the entry
+spacing (#849). Runs without a warm-up are unchanged.
 """
 
 from __future__ import annotations
@@ -53,7 +58,7 @@ from shared.trading_start import first_entry_bar
 
 STRATEGY_META = {
     "name": "ref_bracket_long",
-    "version": "1.0",
+    "version": "1.0.1",
     "parameters": {
         "n1": 10,
         "n2": 20,

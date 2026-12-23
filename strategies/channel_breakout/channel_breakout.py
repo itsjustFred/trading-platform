@@ -48,7 +48,7 @@ logger = logging.getLogger(__name__)
 
 STRATEGY_META = {
     "name": "Intraday Channel Breakout",
-    "version": "1.2.0",
+    "version": "1.2.1",
     "source_url": "https://discord.com/channels/1230977283888648315/1383712509831155782/1388096847498707044",
     "notes": (
         "- Source: Intraday Channel Breakout nt8.txt (Length=5, EMA200 filter ON, "

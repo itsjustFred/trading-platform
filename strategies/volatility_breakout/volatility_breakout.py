@@ -46,7 +46,7 @@ Notes on fidelity:
 
 STRATEGY_META = {
     "name": "Volatility Breakout",
-    "version": "1.2.0",
+    "version": "1.2.1",
     "source_url": "https://discord.com/channels/1230977283888648315/1342609786633584670/1433816630118449322",
     "notes": (
         "- Source: optimized_version_vola_breackout nt8.txt (daily ATR(5)[1], "
