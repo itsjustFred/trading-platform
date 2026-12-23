@@ -137,6 +137,11 @@ POSITION_READ_IN_FLIGHT_MAX_PASSES = 3
 #: bounded by the cTrader adapter's own 60 s negative cache, so one page per
 #: window is the honest cadence.
 POSITION_SKIP_RELOG_SECONDS = 60.0
+
+#: Shortest gap between two pages for a pass that crashed as a whole (#304). While
+#: every pass crashes no drift is found, so this must page, but not on each pass.
+ITERATION_FAILED_PAGE_GAP_SECONDS = 3600.0
+ITERATION_FAILED_ALERT = "broker_reconciliation_iteration_failed"
 #: A ``position_without_ledger_lot`` whose broker open time is younger than
 #: this is not paged yet (#662): a pass can see a new position before its fill
 #: is booked. A one-off follow-up re-checks the account when the grace ends.
@@ -3350,10 +3355,11 @@ async def run_broker_reconciliation_loop(
         except asyncio.CancelledError:
             raise
         except Exception as exc:  # except-kind: loop-survival
-            logger.warning(
-                "Broker reconciliation iteration failed",
-                extra={"data": {"error": str(exc)}},
-            )
+            data = {"error": str(exc)}
+            # Not tied to one account: the pass died before or between them.
+            if manager._page_due(ITERATION_FAILED_ALERT, "", ITERATION_FAILED_PAGE_GAP_SECONDS):
+                data["alert"] = ITERATION_FAILED_ALERT
+            logger.warning("Broker reconciliation iteration failed", extra={"data": data})
             interval = DEFAULT_RECONCILIATION_INTERVAL_SECONDS
         await manager.wait_for_next_pass(
             interval, current_deployments, active_adapters
