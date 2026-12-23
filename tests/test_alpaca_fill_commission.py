@@ -56,6 +56,19 @@ OTHER_DEPLOYMENT = "dep-alpaca-124-b"
 # ── fixtures ────────────────────────────────────────────────────────────────────────────────────
 
 
+@pytest.fixture(autouse=True)
+def _registered_alpaca_account(monkeypatch):
+    """These payload tests are about an Alpaca account. An account the registry
+    cannot name needs stored pip values (#784), so register the broker."""
+    from live_runner import accounts_store
+
+    monkeypatch.setattr(
+        accounts_store,
+        "get_live_account",
+        lambda _account_id: SimpleNamespace(broker="alpaca"),
+    )
+
+
 @pytest.fixture
 def db(isolated_db):
     database, _engine, _data_dir = isolated_db

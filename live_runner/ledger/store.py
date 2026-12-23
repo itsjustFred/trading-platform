@@ -37,6 +37,12 @@ from sqlalchemy import (
     func,
     or_,
 )
+from sqlalchemy import (
+    select as sa_select,
+)
+from sqlalchemy.engine import (
+    Row,
+)
 from sqlalchemy.exc import (
     IntegrityError,
 )
@@ -44,6 +50,7 @@ from sqlmodel import (
     Session,
     col,
     select,
+    update,
 )
 from sqlmodel.sql.expression import (
     Select,
@@ -54,6 +61,8 @@ from live_runner.control_state import (
     _pause_live_deployment_for_conflict,
     record_live_control_audit,
 )
+from live_runner.fill_deviation import report_fill_deviation
+from live_runner.pending_entries import pending_entry_spec
 from shared.alpaca_symbols import (
     crypto_pair_key,
 )
@@ -83,10 +92,10 @@ from shared.logging import get_logger
 from shared.models import (
     PRICE_DERIVED,
     PRICE_DERIVED_UNAVAILABLE,
-    LiveBalanceRecord,
     LiveExecution,
     LiveSignal,
     execution_price_is_usable,
+    usable_pip_value,
 )
 from shared.money import known_commission
 
@@ -479,6 +488,39 @@ def _log_dedupe_key_owned_by_other_signal(
     )
 
 
+def _report_booked_fill_deviation(
+    *, signal_id: str, actual_price: float | None, price_verdict: str | None
+) -> None:
+    """Compare a stored fill with its expected price and page on a large gap (#304).
+
+    The fill is committed by now. Nothing here may raise, or the caller would
+    take a stored fill for a failed write. It reads through its own session, so a
+    failed read cannot leave the caller's session in a broken transaction.
+    """
+    try:
+        with get_session() as session:
+            signal = session.get(LiveSignalModel, signal_id)
+        if signal is None:
+            return
+        # A resting entry's level is rounded onto the broker's tick before it is
+        # submitted; the signal's own price is not.
+        pending = pending_entry_spec(signal.metadata_json)
+        expected_price = signal.theoretical_price if pending is None else pending.level
+        report_fill_deviation(
+            deployment_id=str(signal.deployment_id),
+            symbol=str(signal.symbol or ""),
+            action=str(signal.action or ""),
+            signal_id=signal_id,
+            expected_price=expected_price,
+            actual_price=actual_price,
+            price_verdict=price_verdict,
+        )
+    except Exception as exc:  # except-kind: loop-survival - fill is stored, only the alert is lost
+        logger.error(
+            "Fill deviation check failed for signal %s: %s", signal_id, exc, exc_info=True
+        )
+
+
 def _insert_live_execution_locked(session: Session, record: LiveExecutionModel) -> bool:
     """Insert-or-skip one execution under a write lock (C1: single path).
 
@@ -500,6 +542,10 @@ def _insert_live_execution_locked(session: Session, record: LiveExecutionModel) 
             "Skipping duplicate live execution (dedupe_key=%s)", record.dedupe_key
         )
         return False
+    # Read before the commit expires the row's attributes.
+    signal_id = str(record.signal_id)
+    actual_price = record.actual_price
+    price_verdict = record.actual_price_observed
     session.add(record)
     try:
         session.commit()
@@ -523,6 +569,9 @@ def _insert_live_execution_locked(session: Session, record: LiveExecutionModel) 
             record.dedupe_key,
         )
         return False
+    _report_booked_fill_deviation(
+        signal_id=signal_id, actual_price=actual_price, price_verdict=price_verdict
+    )
     return True
 
 
@@ -722,6 +771,30 @@ def save_live_execution_up_to_cumulative(
         except Exception:  # except-kind: propagate - rollback then re-raise; nothing is swallowed
             session.rollback()
             raise
+
+
+def fill_missing_live_execution_pip_values(
+    execution_ids: Sequence[str], pip_value: float
+) -> int:
+    """Set ``pip_value`` on those of ``execution_ids`` that have none (#784).
+
+    Never overwrites a value. Returns how many rows were filled.
+    """
+    value = usable_pip_value(pip_value)
+    if value is None:
+        raise ValueError(f"pip_value must be a finite positive number, got {pip_value!r}")
+    init_db()
+    with get_session() as session:
+        result = session.exec(
+            update(LiveExecutionModel)
+            .where(
+                col(LiveExecutionModel.id).in_(list(execution_ids)),
+                col(LiveExecutionModel.pip_value).is_(None),
+            )
+            .values(pip_value=value)
+        )
+        session.commit()
+        return int(result.rowcount)
 
 
 #: A derived remainder price must lie within this fraction of the order's own ``filled_avg_price``
@@ -1186,6 +1259,8 @@ def record_live_broker_side_close_fill(
     cumulative_avg_price: float | None = None,
     order_type: str | None = None,
     requested_qty: float | None = None,
+    pip_value: float | None = None,
+    execution_id: UUID | None = None,
 ) -> float:
     """Record a broker-side close against the parent signal's deployment ledger (#144).
 
@@ -1463,7 +1538,10 @@ def record_live_broker_side_close_fill(
                 dedupe_key=dedupe_key,
                 order_type=order_type,
                 requested_qty=requested_qty,
+                pip_value=pip_value,
             )
+            if execution_id is not None:
+                execution.id = execution_id
             record = LiveExecutionModel.from_live_execution(execution)
             if not record.dedupe_key:
                 # A caller that supplied no key still gets the auto-derived one (C1/#127)
@@ -1699,6 +1777,11 @@ def _requested_signal_qty(metadata: Mapping[str, Any]) -> float | None:
     Same source as the unfilled-exit listing: ``explicit_qty`` wins over the
     sizing stamp's ``qty``. Non-finite and unparseable values are ``None`` —
     callers decide whether that fails open or closed.
+
+    Both adapters overwrite the two keys with the quantity they put on the wire
+    (after the leverage clamp and the broker's quantity grid) *before* the row
+    is saved and the request sent (#578), so an ambiguous submit or a crash in
+    between leaves the right figure on a row that still has nothing filled.
     """
     try:
         requested = abs(float(metadata.get("explicit_qty", metadata.get("qty"))))
@@ -2518,30 +2601,37 @@ def list_live_account_order_expectations(account_id: str) -> list[dict[str, Any]
         raise ValueError("An account id is required for order expectations")
     init_db()
     with get_session() as session:
-        rows = session.exec(
-            select(  # type: ignore[call-overload]  # sqlmodel types select() up to 4 columns
-                col(LiveSignalModel.id),
-                col(LiveSignalModel.deployment_id),
-                col(LiveSignalModel.symbol),
-                col(LiveSignalModel.action),
-                col(LiveSignalModel.broker_order_id),
-                col(LiveSignalModel.metadata_json),
-                col(LiveSignalModel.timestamp),
-                func.coalesce(func.sum(col(LiveExecutionModel.filled_qty)), 0.0),
-            )
-            .join(LiveDeploymentModel, LiveDeploymentModel.id == LiveSignalModel.deployment_id)
-            .outerjoin(LiveExecutionModel, LiveExecutionModel.signal_id == LiveSignalModel.id)
-            .where(LiveDeploymentModel.account_id == normalized_account_id)
-            .group_by(
-                LiveSignalModel.id,
-                LiveSignalModel.deployment_id,
-                LiveSignalModel.symbol,
-                LiveSignalModel.action,
-                LiveSignalModel.broker_order_id,
-                LiveSignalModel.metadata_json,
-                LiveSignalModel.timestamp,
-            )
-        ).all()
+        return live_account_order_expectation_rows(session, normalized_account_id)
+
+
+def live_account_order_expectation_rows(
+    session: Session, account_id: str
+) -> list[dict[str, Any]]:
+    """``list_live_account_order_expectations`` inside the caller's transaction."""
+    rows = session.exec(
+        select(  # type: ignore[call-overload]  # sqlmodel types select() up to 4 columns
+            col(LiveSignalModel.id),
+            col(LiveSignalModel.deployment_id),
+            col(LiveSignalModel.symbol),
+            col(LiveSignalModel.action),
+            col(LiveSignalModel.broker_order_id),
+            col(LiveSignalModel.metadata_json),
+            col(LiveSignalModel.timestamp),
+            func.coalesce(func.sum(col(LiveExecutionModel.filled_qty)), 0.0),
+        )
+        .join(LiveDeploymentModel, LiveDeploymentModel.id == LiveSignalModel.deployment_id)
+        .outerjoin(LiveExecutionModel, LiveExecutionModel.signal_id == LiveSignalModel.id)
+        .where(LiveDeploymentModel.account_id == account_id)
+        .group_by(
+            LiveSignalModel.id,
+            LiveSignalModel.deployment_id,
+            LiveSignalModel.symbol,
+            LiveSignalModel.action,
+            LiveSignalModel.broker_order_id,
+            LiveSignalModel.metadata_json,
+            LiveSignalModel.timestamp,
+        )
+    ).all()
     return [
         {
             "signal_id": str(signal_id),
@@ -3040,6 +3130,28 @@ def clear_live_signal_metadata_key(signal_id: str, key: str) -> bool:
     return True
 
 
+def stamp_live_pending_entry_ended(signal_id: str, ended_at: datetime) -> bool:
+    """Record that the broker reported a pending entry's order as over (#579).
+
+    The first stamp wins. Returns whether the row carries one afterwards.
+    """
+    from live_runner.pending_entries import PENDING_ENTRY_ENDED_AT_KEY
+
+    init_db()
+    with get_session() as session:
+        session.connection().exec_driver_sql(_SQLITE_BEGIN_IMMEDIATE)
+        record = session.get(LiveSignalModel, str(signal_id or "").strip())
+        if record is None:
+            return False
+        metadata = dict(record.metadata_json or {})
+        if PENDING_ENTRY_ENDED_AT_KEY not in metadata:
+            metadata[PENDING_ENTRY_ENDED_AT_KEY] = ended_at.isoformat()
+            record.metadata_json = metadata
+            session.add(record)
+            session.commit()
+    return True
+
+
 def set_live_signal_broker_order_id(
     signal_id: str,
     broker_order_id: str,
@@ -3281,6 +3393,35 @@ def list_live_signal_broker_order_conflicts(limit: int | None = 200) -> list[dic
             }
         )
     return conflicts
+
+
+def conflicting_broker_order_ids_of_deployment(
+    session: Session, deployment_id: str
+) -> tuple[str, ...]:
+    """One deployment's unresolved conflicting broker order ids, sorted.
+
+    Reads in the caller's transaction, so a write that depends on the answer can hold
+    the write lock around both.
+    """
+    metadata_rows = session.exec(
+        select(LiveSignalModel.metadata_json)
+        .where(LiveSignalModel.deployment_id == deployment_id)
+        .where(
+            func.json_array_length(
+                LiveSignalModel.metadata_json, f"$.{BROKER_ORDER_CONFLICTS_KEY}"
+            )
+            > 0
+        )
+    ).all()
+    return tuple(
+        sorted(
+            {
+                conflicting_id
+                for metadata in metadata_rows
+                for conflicting_id in _conflicting_broker_order_ids(metadata or {})
+            }
+        )
+    )
 
 
 def resolve_live_signal_broker_order_conflicts(signal_id: str) -> list[str]:
@@ -4246,6 +4387,7 @@ def _serialize_live_signal_execution_rows(rows: Iterable[Any]) -> list[dict[str,
                     else None
                 ),
                 "order_type": execution.order_type,
+                "pip_value": usable_pip_value(execution.pip_value),
                 **_commission_fields(execution),
                 "signal_timestamp": signal.timestamp,
                 "execution_timestamp": execution.timestamp,
@@ -4254,6 +4396,7 @@ def _serialize_live_signal_execution_rows(rows: Iterable[Any]) -> list[dict[str,
                 "order_submitted_at": signal.order_submitted_at,
                 "broker_ack_at": signal.broker_ack_at,
                 "broker_order_id": execution.broker_order_id,
+                "broker_position_id": execution.broker_position_id,
                 "signal_metadata": signal.metadata_json or {},
             }
         )
@@ -4262,16 +4405,21 @@ def _serialize_live_signal_execution_rows(rows: Iterable[Any]) -> list[dict[str,
 
 def load_live_account_stats_inputs(
     account_id: str,
-) -> tuple[list[LiveBalanceRecord], list[dict[str, Any]]]:
+) -> tuple[Sequence[Row[tuple[float, float]]], list[dict[str, Any]]]:
+    """``(balance, equity)`` rows oldest first, plus the account's executions.
+
+    The stats walk reads only those two columns, over a history of well over
+    100k rows per account (#786).
+    """
     normalized_account_id = str(account_id or "").strip()
     if not normalized_account_id:
         return [], []
 
     init_db()
     with get_session() as session:
-        balance_rows = session.exec(
-            select(LiveBalanceModel)
-            .where(LiveBalanceModel.account_id == normalized_account_id)
+        balance_rows = session.connection().execute(
+            sa_select(col(LiveBalanceModel.balance), col(LiveBalanceModel.equity))
+            .where(col(LiveBalanceModel.account_id) == normalized_account_id)
             .order_by(col(LiveBalanceModel.timestamp).asc(), col(LiveBalanceModel.id).asc())
         ).all()
 
@@ -4306,7 +4454,7 @@ def load_live_account_stats_inputs(
             ).all()
 
     return (
-        [row.to_live_balance() for row in balance_rows],
+        balance_rows,
         _serialize_live_signal_execution_rows(execution_rows),
     )
 

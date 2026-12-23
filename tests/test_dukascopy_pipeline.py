@@ -734,13 +734,13 @@ def test_upload_orders_manifest_last_and_verifies_sizes(tmp_path):
     _make_dataset(root)
     client = FakeR2()
     uploaded = upload.upload_dataset(root, client=client)
-    assert client.puts == ["EURUSD/EURUSD_M1.parquet", "manifest.json"]
+    assert client.puts == ["dukascopy/EURUSD/EURUSD_M1.parquet", "dukascopy/manifest.json"]
     assert client.heads == [
-        "EURUSD/EURUSD_M1.parquet",
-        "EURUSD/EURUSD_M1.parquet",
-        "manifest.json",
+        "dukascopy/EURUSD/EURUSD_M1.parquet",
+        "dukascopy/EURUSD/EURUSD_M1.parquet",
+        "dukascopy/manifest.json",
     ]
-    assert uploaded == ["EURUSD/EURUSD_M1.parquet", "manifest.json"]
+    assert uploaded == ["dukascopy/EURUSD/EURUSD_M1.parquet", "dukascopy/manifest.json"]
 
 
 def test_upload_size_mismatch_raises(tmp_path):
@@ -1481,10 +1481,10 @@ def test_upload_decides_from_manifest_not_publish_list(tmp_path):
     _seed_dataset(root)
     client = FakeR2()
     # Simulate the earlier failure: remote has only an old manifest.
-    client.sizes["manifest.json"] = 1
+    client.sizes["dukascopy/manifest.json"] = 1
     uploaded = upload.upload_dataset(root, client=client)
-    assert client.puts == ["EURUSD/EURUSD_M1.parquet", "manifest.json"]
-    assert uploaded[-1] == "manifest.json"
+    assert client.puts == ["dukascopy/EURUSD/EURUSD_M1.parquet", "dukascopy/manifest.json"]
+    assert uploaded[-1] == "dukascopy/manifest.json"
 
 
 def test_upload_is_idempotent_and_skips_matching_sizes(tmp_path):
@@ -1497,7 +1497,7 @@ def test_upload_is_idempotent_and_skips_matching_sizes(tmp_path):
     upload.upload_dataset(root, client=client)
     # Data file size and ETag already match -> only the manifest commit
     # point re-PUTs.
-    assert client.puts == ["manifest.json"]
+    assert client.puts == ["dukascopy/manifest.json"]
 
 
 def test_upload_reuploads_same_size_rewritten_file(tmp_path):
@@ -1518,8 +1518,8 @@ def test_upload_reuploads_same_size_rewritten_file(tmp_path):
     assert parquet.stat().st_size == size_before
 
     uploaded = upload.upload_dataset(root, client=client)
-    assert "EURUSD/EURUSD_M1.parquet" in client.puts
-    assert uploaded[0] == "EURUSD/EURUSD_M1.parquet"
+    assert "dukascopy/EURUSD/EURUSD_M1.parquet" in client.puts
+    assert uploaded[0] == "dukascopy/EURUSD/EURUSD_M1.parquet"
 
 
 def test_upload_reuploads_when_remote_etag_is_not_single_part_md5(tmp_path):
@@ -1530,17 +1530,17 @@ def test_upload_reuploads_when_remote_etag_is_not_single_part_md5(tmp_path):
     # Remote holds the same bytes but reports a multipart ETag.
     parquet = root / "EURUSD" / "EURUSD_M1.parquet"
     data = parquet.read_bytes()
-    client.sizes["EURUSD/EURUSD_M1.parquet"] = len(data)
-    client.etags["EURUSD/EURUSD_M1.parquet"] = (
+    client.sizes["dukascopy/EURUSD/EURUSD_M1.parquet"] = len(data)
+    client.etags["dukascopy/EURUSD/EURUSD_M1.parquet"] = (
         hashlib.md5(data, usedforsecurity=False).hexdigest() + "-2"
     )
 
     upload.upload_dataset(root, client=client)
     # The unverifiable object was re-PUT; the rerun now skips it.
-    assert client.puts.count("EURUSD/EURUSD_M1.parquet") == 1
+    assert client.puts.count("dukascopy/EURUSD/EURUSD_M1.parquet") == 1
     client.puts.clear()
     upload.upload_dataset(root, client=client)
-    assert "EURUSD/EURUSD_M1.parquet" not in client.puts
+    assert "dukascopy/EURUSD/EURUSD_M1.parquet" not in client.puts
 
 
 def test_upload_never_sends_manifest_before_data(tmp_path):
@@ -1549,7 +1549,7 @@ def test_upload_never_sends_manifest_before_data(tmp_path):
 
     class FailingPut(FakeR2):
         def put_file(self, local_path: Path, key: str) -> int:
-            if key != "manifest.json":
+            if key != "dukascopy/manifest.json":
                 raise RuntimeError("boom")
             return super().put_file(local_path, key)
 

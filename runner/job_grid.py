@@ -6,7 +6,9 @@ the adapter between the two worlds: it expresses ONE symbol×timeframe cell
 as a single-job :class:`runner.job.JobSpec` and runs it through
 :func:`runner.job.run_job`, so a grid cell gets the same manifest pinning,
 ``fills: bid_ask`` enforcement, parameter resolution and canonical-stats
-pipeline as every other platform backtest.
+pipeline as every other platform backtest. Cells that stay on the legacy
+path get the same stats post-processing (:func:`legacy_cell_stats`), so
+every cell reports one convention (#596).
 
 A cell is only expressible as a job spec when ALL of these hold; otherwise
 ``cell_job_spec`` returns ``None`` and the caller keeps its legacy direct
@@ -32,12 +34,14 @@ would abort the whole grid on the first bad cell.
 
 from __future__ import annotations
 
+import json
 import logging
 import tempfile
-from datetime import date
+from datetime import date, datetime, timezone
 from pathlib import Path
 from typing import Any
 
+from runner.daily_equity import DAILY_EQUITY_META_KEYS, attach_daily_equity
 from runner.engines._shared import frame_has_ask_side
 from runner.engines.contract import resolve_intrabar_timeframe
 from runner.engines.rules import BacktestRuleSet
@@ -45,12 +49,23 @@ from runner.job import (
     JobResult,
     JobSpec,
     JobSpecError,
+    annotate_job_result,
+    job_engine_request,
     manifest_sha256,
+    resolve_strategy_path,
     run_job,
 )
+from runner.run_request import build_engine_run
+from runner.stats import merge_canonical_stats
 from shared import ohlcv_store
 from shared.constants import DATA_DIR, normalize_timeframe
-from shared.models import STORE_TIMEFRAMES
+from shared.models import (
+    STORE_TIMEFRAMES,
+    BacktestMeta,
+    BacktestResult,
+    EquityPoint,
+    Trade,
+)
 from shared.strategy_registry import (
     DEFAULT_STRATEGIES_DIR,
     StrategyEntry,
@@ -468,18 +483,73 @@ def probe_cell_job_spec(
         return None, "spec_invalid"
 
 
-def cell_stats(job_result: JobResult) -> dict[str, Any]:
-    """The stats dict a grid/matrix cell reports for a routed ``JobResult``.
+#: Stats keys that are not cell metrics: the per-day series (kept on the
+#: artifact), the job path's fill record, and the engine's pre-canonical
+#: ``sharpe`` spelling, which must not shadow the canonical ``sharpe_ratio``.
+_NON_CELL_STATS = frozenset({"daily_returns", "price_basis", "sharpe"})
 
-    This is the SINGLE decision point for the cell stats convention:
-    cells report the engine's own stats — identical to what the legacy
-    direct ``engine.run`` path returned — never the canonical merge
-    ``run_job`` adds on top. ``runner.backtest_grid`` does not consume
-    this (it re-persists the full artifact instead). #596 revisits the
-    convention; changing it must happen here, once — the three cell
-    runners are kept in sync by nothing else.
+
+def _cell_payload_stats(stats: dict[str, Any]) -> dict[str, Any]:
+    return {key: value for key, value in stats.items() if key not in _NON_CELL_STATS}
+
+
+def cell_stats(job_result: JobResult) -> dict[str, Any]:
+    """The stats a grid/matrix cell reports for a routed ``JobResult``."""
+    return _cell_payload_stats(job_result.stats)
+
+
+def stamp_venue_context(
+    result: BacktestResult,
+    *,
+    data_root: str | Path,
+    symbol: str,
+    timeframe: str,
+) -> None:
+    """Record on a direct ``engine.run`` result the venue inputs stats read.
+
+    ``run_job`` writes these on a routed cell; without them
+    ``runner.stats.book_asset_class`` cannot reach the manifest and the cell
+    would annualise by symbol shape. ``data_source`` is the source of the
+    dataset the unfiltered store lookup selects, i.e. the one the engine read.
     """
-    return dict(job_result.engine_stats or {})
+    root = Path(data_root) if str(data_root or "").strip() else DATA_DIR
+    entry = ohlcv_store.find_dataset(root, symbol, timeframe)
+    data = result.meta.data if isinstance(result.meta.data, dict) else {}
+    result.meta.data = {
+        **data,
+        "execution_context": {
+            **(data.get("execution_context") or {}),
+            "data_dir": str(root),
+            "data_source": str(entry.source) if entry is not None else "",
+            "symbols": [symbol],
+            "timeframe": timeframe,
+        },
+    }
+
+
+def legacy_cell_stats(
+    result: Any,
+    *,
+    data_root: str | Path,
+    symbol: str,
+    timeframe: str,
+    start: str,
+    end: str,
+) -> dict[str, Any]:
+    """The stats a cell reports for a direct ``engine.run`` result.
+
+    Same post-processing as ``run_job``, so a cell's metrics do not depend
+    on the path it took. A duck-typed result that is not a
+    ``BacktestResult`` carries nothing to compute from and keeps its own.
+    """
+    if not isinstance(result, BacktestResult):
+        return dict(result.stats or {})
+    stamp_venue_context(
+        result, data_root=data_root, symbol=symbol, timeframe=timeframe
+    )
+    attach_daily_equity(result, start=start, end=end)
+    merge_canonical_stats(result)
+    return _cell_payload_stats(result.stats)
 
 
 def run_cell_job(
@@ -498,10 +568,8 @@ def run_cell_job(
     notice. Callers with no store knob pass their runner's store
     explicitly (``DATA_DIR`` today).
 
-    Callers consume ``JobResult.engine_stats``/``trade_count`` for cell
-    payloads (``engine_stats`` is the engine's own stats dict, identical to
-    what the legacy direct ``engine.run`` path returns) and
-    ``JobResult.stats`` only where canonical metrics are wanted. The
+    Callers consume :func:`cell_stats` and ``JobResult.trade_count`` for
+    cell payloads. The
     ``JobResult`` artifact paths (``result_path``, ``stats_path``,
     ``trades_path``) point into the temporary directory, which is deleted
     before this function returns. Callers that need the persisted
@@ -518,6 +586,103 @@ def run_cell_job(
             data_dir=data_root,
             strategies_dir=strategies_root,
         )
+
+
+#: ``meta.data`` key of a result rebuilt from a ``backtest-job`` artifact. Holds
+#: the run, its commit and, as ``missing``, what a local result has and this one
+#: does not. Its stats must never be recomputed from its equity curve.
+COLLECTED_KEY = "collected_from_actions"
+
+
+def collected_columns(rows: list[dict[str, Any]]) -> list[str]:
+    """The extra CSV column of a grid with collected cells; none for a local one."""
+    return [COLLECTED_KEY] if any(row.get(COLLECTED_KEY) for row in rows) else []
+
+
+#: Plain names are ``meta.data`` keys unless they name another result field.
+_ALWAYS_MISSING = (
+    "bar_level_equity_curve",
+    "stats.pending_entry_orders",
+    "slippage",
+    "datasets",
+    "total_bars",
+    "indicators",
+    "drawings",
+    "shared_equity",
+    "equity_curve_basis",
+    *DAILY_EQUITY_META_KEYS,
+)
+
+
+def load_collected_result(
+    job_dir: Path, *, data_root: str | Path, origin: dict[str, Any]
+) -> BacktestResult:
+    """Rebuild a ``BacktestResult`` from a downloaded, verified job directory.
+
+    ``scripts/ci/sanitize_backtest_results.py`` keeps the trades, the scalar
+    stats and, for intraday jobs, the daily series. The meta block is built
+    here from the job spec. The equity curve is the daily one, so the stats
+    must be used as they are and never recomputed from it. ``origin`` names the
+    run and is stored under ``COLLECTED_KEY`` with the list of missing parts.
+    """
+    job = JobSpec.model_validate_json((job_dir / "job.json").read_text(encoding="utf-8"))
+    payload = json.loads((job_dir / "result.json").read_text(encoding="utf-8"))
+    root = Path(data_root) if str(data_root or "").strip() else DATA_DIR
+    strategy_path = resolve_strategy_path(job.strategy)
+    entry = find_strategy_entry(job.strategy)
+    engine, config = build_engine_run(
+        job_engine_request(job, strategy_path=strategy_path, data_root=root)
+    )
+    daily_curve = payload.get("daily_equity_curve") or []
+    # The configured rules, as the engine publishes them; the optimizer and the
+    # viewer's re-run read them. The limits it resolved are not in the artifact.
+    rules = job.rules.model_dump(exclude_none=True) if job.rules is not None else {}
+    missing = [
+        *_ALWAYS_MISSING,
+        *([] if "daily_returns" in payload["stats"] else ["stats.daily_returns"]),
+        *([] if daily_curve else ["daily_equity_curve"]),
+        *(["rules"] if rules else []),
+    ]
+    result = BacktestResult(
+        meta=BacktestMeta(
+            id=job_dir.name,
+            created_at=datetime.now(timezone.utc).isoformat(),
+            engine=engine.name,
+            strategies=[entry.display_name if entry else job.strategy],
+            backtest_start=config.start_date,
+            backtest_end=config.end_date,
+            duration_days=(
+                date.fromisoformat(config.end_date) - date.fromisoformat(config.start_date)
+            ).days,
+            data={
+                "timeframes": list(job.timeframes),
+                "symbols": list(job.symbols),
+                "universe": "",
+                "source": job.data.source,
+                "slippage": {"models": {}, "note": "not part of the Actions artifact"},
+                COLLECTED_KEY: {**origin, "missing": missing},
+                **({"rules_config": rules} if rules else {}),
+                **({"daily_equity_curve": daily_curve} if daily_curve else {}),
+            },
+            initial_capital=config.initial_capital,
+            risk_per_trade_pct=config.risk_per_trade_pct,
+            max_position_exposure_pct=config.max_position_exposure_pct,
+            max_leverage=config.max_leverage,
+            modeling_resolution=config.modeling_resolution,
+            signal_exit_fill=config.signal_exit_fill,
+            allow_fallback_stop=config.allow_fallback_stop,
+            reject_missing_stop=config.reject_missing_stop,
+            require_explicit_column_roles=config.require_explicit_column_roles,
+            parameters=dict(config.parameters),
+        ),
+        trades=[Trade.from_dict(trade) for trade in payload["trades"]],
+        equity_curve=[EquityPoint.from_dict(point) for point in daily_curve],
+        stats=payload["stats"],
+    )
+    annotate_job_result(
+        result, job, config, root, engine.name, strategy_path, DEFAULT_STRATEGIES_DIR
+    )
+    return result
 
 
 def log_pin_fallback(

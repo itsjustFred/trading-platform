@@ -766,6 +766,7 @@ def _portfolio_payload_to_model(payload: dict[str, Any]) -> PortfolioModel:
             "trade_count": int(_vh._safe_float(component.get("trade_count"), 0)),
             "win_rate": _vh._safe_float(component.get("win_rate"), 0.0),
             "wins": int(_vh._safe_float(component.get("wins"), 0)),
+            "correlation_to_portfolio": component.get("correlation_to_portfolio"),
         }
         components.append(
             _vh.PortfolioComponentModel(
@@ -1153,6 +1154,40 @@ def _build_portfolio_components_from_backtests(
         )
     return components, component_returns, all_trades_timed
 
+def _component_correlations_to_portfolio(
+    component_returns: list[pd.Series],
+) -> dict[str, float | None]:
+    """Correlation of each component's daily returns to the combined portfolio.
+
+    Built from the same weighted daily return streams the combined equity sums,
+    so it reflects each component's volatility (the pairwise
+    ``correlation_matrix`` alone cannot). A stream without variance has an
+    undefined correlation and maps to ``None``, never to ``0``.
+
+    Streams are aligned the way the combined equity is (``fillna(0.0)``): a
+    component without a bar on a day contributes a 0 return to the portfolio
+    that day, so its correlation is taken against that same stream rather
+    than over the overlap only.
+    """
+    if not component_returns:
+        return {}
+    combined_df = pd.concat(component_returns, axis=1).fillna(0.0)
+    portfolio_returns = combined_df.sum(axis=1)
+    correlations: dict[str, float | None] = {}
+    for column in combined_df.columns:
+        value = combined_df[column].corr(portfolio_returns)
+        correlations[str(column)] = (
+            round(float(value), 4) if value is not None and math.isfinite(float(value)) else None
+        )
+    return correlations
+
+
+# Shared with the read path (``_normalize_portfolio_payload``), which applies
+# them to portfolios stored before the combined stats came from the trades.
+_portfolio_trade_win_rate = _vh._portfolio_trade_win_rate
+_portfolio_trade_profit_factor = _vh._portfolio_trade_profit_factor
+
+
 def _portfolio_combined_metrics(
     component_returns: list[pd.Series],
     *,
@@ -1242,6 +1277,13 @@ async def create_portfolio(payload: CreatePortfolioRequest) -> dict[str, Any]:
         now=now,
     )
 
+    correlations_to_portfolio = _component_correlations_to_portfolio(component_returns)
+    for component in components:
+        component["correlation_to_portfolio"] = correlations_to_portfolio.get(
+            str(component.get("component_id") or "")
+        )
+    trade_win_rate = _portfolio_trade_win_rate(all_trades_timed)
+
     portfolio_id = _portfolio_identifier(name, now=now)
     # Resolve and containment-check the output path before any DB write, so
     # an id that cannot map inside PORTFOLIOS_DIR fails before half-applying
@@ -1269,8 +1311,10 @@ async def create_portfolio(payload: CreatePortfolioRequest) -> dict[str, Any]:
             cagr=_vh.resolve_defined_stat(stats_result, "cagr", 0),
             max_drawdown=_vh.resolve_defined_stat(stats_result, "max_drawdown_pct", 0),
             net_profit=stats_result.get("total_pnl", 0),
-            win_rate=stats_result.get("win_rate", 0),
-            profit_factor=stats_result.get("profit_factor", 0),
+            win_rate=(
+                trade_win_rate if trade_win_rate is not None else stats_result.get("win_rate", 0)
+            ),
+            profit_factor=_portfolio_trade_profit_factor(all_trades_timed),
             calmar=_vh.resolve_defined_stat(stats_result, "calmar_ratio", 0),
             total_return=stats_result.get("total_return", 0),
             max_drawdown_duration=stats_result.get("max_drawdown_duration", 0),
@@ -1305,6 +1349,7 @@ async def create_portfolio(payload: CreatePortfolioRequest) -> dict[str, Any]:
                 "trade_count": int(_vh._safe_float(component.get("trade_count"), 0)),
                 "win_rate": _vh._safe_float(component.get("win_rate"), 0.0),
                 "wins": int(_vh._safe_float(component.get("wins"), 0)),
+                "correlation_to_portfolio": component.get("correlation_to_portfolio"),
             },
             backtest_id=str(component.get("backtest_id") or "") or None,
         )

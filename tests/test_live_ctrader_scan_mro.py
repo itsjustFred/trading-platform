@@ -32,17 +32,23 @@ _HOST_MEMBER_STUBS = frozenset(
     }
 )
 
+#: Stubs whose definition lives on the shared base adapter (#784).
+_BASE_MEMBER_STUBS = frozenset(
+    {"_ledger_pip_value_for_fill", "_remember_unvalued_ledger_row"}
+)
+
 
 def test_no_scan_stub_resolves_from_the_mixin() -> None:
-    for name in sorted(_HOST_MEMBER_STUBS):
+    homes = dict.fromkeys(_HOST_MEMBER_STUBS, "live_runner.ctrader_adapter")
+    homes.update(dict.fromkeys(_BASE_MEMBER_STUBS, "live_runner.base_adapter"))
+    for name, home in sorted(homes.items()):
         mixin_member = getattr(CTraderBrokerCloseScan, name, None)
         assert mixin_member is not None, f"{name} stub missing from the mixin"
         resolved = getattr(CTraderLiveAdapter, name)
         assert resolved is not mixin_member, (
             f"CTraderLiveAdapter.{name} resolves to the mixin typing stub; "
-            "the adapter's own definition is gone"
+            f"the definition in {home} is gone"
         )
-        assert resolved.__module__ == "live_runner.ctrader_adapter", (
-            f"CTraderLiveAdapter.{name} resolves outside the adapter "
-            f"({resolved.__module__})"
+        assert resolved.__module__ == home, (
+            f"CTraderLiveAdapter.{name} resolves to {resolved.__module__}, not {home}"
         )

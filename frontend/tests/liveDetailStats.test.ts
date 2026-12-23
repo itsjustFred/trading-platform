@@ -48,6 +48,7 @@ function fill(
   action: "BUY" | "SELL",
   qty: number,
   price: number,
+  overrides: Partial<LiveTradeSlippage> = {},
 ): LiveTradeSlippage {
   return {
     signal_id: `s-${id}`,
@@ -68,11 +69,21 @@ function fill(
     execution_time: Number(id),
     broker_order_id: `bo-${id}`,
     signal_metadata: {},
+    realized_pnl: null,
+    realized_pnl_missing_reason: null,
+    realized_outcome: null,
+    ...overrides,
   };
 }
 
 function closedRoundTrip(): LiveTradeSlippage[] {
-  return [fill("1", "BUY", 1, 1.1), fill("2", "SELL", 1, 1.2)];
+  return [
+    fill("1", "BUY", 1, 1.1),
+    fill("2", "SELL", 1, 1.2, {
+      realized_pnl: 0.1,
+      realized_outcome: "win",
+    }),
+  ];
 }
 
 test("normalizeLiveDetailStats keeps measured balance and equity", () => {
@@ -86,16 +97,14 @@ test("normalizeLiveDetailStats falls back to balances, null when none", () => {
   const withBalances = normalizeLiveDetailStats(
     statsPayload({ current_balance: null, current_equity: null }),
     [balanceRecord(9000, 9100)],
-    [],
-  );
+    []);
   assert.equal(withBalances.currentBalance, 9000);
   assert.equal(withBalances.currentEquity, 9100);
 
   const noBalances = normalizeLiveDetailStats(
     statsPayload({ current_balance: null, current_equity: null }),
     [],
-    [],
-  );
+    []);
   assert.equal(noBalances.currentBalance, null);
   assert.equal(noBalances.currentEquity, null);
 });
@@ -107,8 +116,7 @@ test("buildFallbackLiveDetailStats never invents a zero balance", () => {
 
   const withBalances = buildFallbackLiveDetailStats(
     [balanceRecord(5000, 5050)],
-    closedRoundTrip(),
-  );
+    closedRoundTrip());
   assert.equal(withBalances.currentBalance, 5000);
   assert.equal(withBalances.currentEquity, 5050);
 });
@@ -118,4 +126,41 @@ test("buildFallbackLiveDetailStats marks net pnl unknown without commissions", (
 
   assert.equal(stats.netPnl.value, null);
   assert.match(stats.netPnl.missingReason ?? "", /commission/);
+});
+
+test("the fallback win rate counts closed round trips, not fills", () => {
+  const stats = buildFallbackLiveDetailStats([], closedRoundTrip());
+
+  assert.equal(stats.totalTrades.value, 1);
+  assert.equal(stats.winningTrades.value, 1);
+  assert.equal(stats.losingTrades.value, 0);
+  assert.equal(stats.winRate.value, 100);
+  assert.equal(stats.totalPnl.value, 0.1);
+});
+
+test("the fallback win rate is none when there are no closed round trips", () => {
+  const stats = buildFallbackLiveDetailStats([], [fill("1", "BUY", 1, 1.1)]);
+
+  assert.equal(stats.totalTrades.value, 0);
+  assert.equal(stats.winRate.value, null);
+  assert.match(stats.winRate.missingReason ?? "", /no closed round trips/);
+});
+
+test("a fallback closing fill without a pip value keeps the win rate and marks PnL unknown (#784)", () => {
+  const stats = buildFallbackLiveDetailStats(
+    [],
+    [
+      fill("1", "BUY", 1, 1.1),
+      fill("2", "SELL", 1, 1.2, {
+        realized_pnl: null,
+        realized_pnl_missing_reason: "pip_value",
+        realized_outcome: "win",
+      }),
+    ],
+  );
+
+  assert.equal(stats.totalPnl.value, null);
+  assert.match(stats.totalPnl.missingReason ?? "", /pip value/);
+  assert.equal(stats.winRate.value, 100);
+  assert.equal(stats.totalTrades.value, 1);
 });

@@ -568,6 +568,23 @@ PENDING_ENTRY_ORDERS_KEY = "pending_entry_orders"
 PENDING_ENTRY_FILL_BAR_FALLBACK_KEY = "pending_entry_fill_bar_fallback"
 PENDING_ENTRY_STAT_KEYS = ("filled", "expired", "cancelled", "skipped")
 
+#: Entry signals on warm-up bars (before the trading start, #748) that
+#: ``TradeEngine`` did not trade; ``NativeAdapter`` sums it across symbols.
+#: Present only when greater than 0.
+WARMUP_ENTRIES_DROPPED_KEY = "warmup_entries_dropped"
+
+#: ``TradeEngine`` publishes the entries it refused because the sizing stop
+#: equals the entry price (#801) on ``result.stats`` as
+#: ``{"count": n, "entries": [{"time", "symbol", "reason"}, ...]}``;
+#: ``count`` is the full number of refusals, ``entries`` keeps at most the
+#: first :data:`REJECTED_SIGNALS_MAX_ENTRIES`; ``NativeAdapter`` merges the
+#: entries across symbols (same cap) and sums ``count``. Present only when
+#: at least one refusal happened, so runs without one keep byte-identical
+#: stats.
+REJECTED_SIGNALS_KEY = "rejected_signals"
+REJECTED_SIGNAL_REASON_STOP_EQUALS_ENTRY = "stop_equals_entry"
+REJECTED_SIGNALS_MAX_ENTRIES = 1000
+
 #: ``TradeEngine`` publishes the number of entries the ``broker_volume``
 #: rule refused (#431, ``rules.broker_volume.mode == "refuse"``) on
 #: ``result.stats``; ``NativeAdapter`` sums it across symbols like the
@@ -583,6 +600,12 @@ BROKER_VOLUME_REFUSALS_KEY = "broker_volume_refusals"
 #: Single-symbol ruled runs do NOT publish it (the replay only runs for
 #: ``len(symbols) > 1``) — consumers must ``.get()`` it.
 BROKER_VOLUME_DROPPED_KEY = "broker_volume_dropped"
+
+#: The same count for the strategy's own ``lot_step`` grid (#746): trades the
+#: shared-equity replay left with less than one step. Present only on
+#: multi-symbol runs where at least one trade carries a ``lot_step`` stamp in
+#: its meta, whichever sizing path set it.
+LOT_STEP_DROPPED_KEY = "lot_step_dropped"
 
 #: ``TradeEngine`` publishes the number of NEW breaker latches and the
 #: number of entry signals the ``rules.loss_breaker`` breaker refused

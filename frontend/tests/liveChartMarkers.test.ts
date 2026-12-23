@@ -61,7 +61,7 @@ test("parameter field ids stay non-empty for degenerate names", () => {
 test("optimize modal labels reference the per-parameter id helper, not static ids", async () => {
   const modal = stripComments(
     await readFile(
-      new URL("../src/components/OptimizeModal.tsx", import.meta.url),
+      new URL("../src/features/optimizations/ParameterRangesSection.tsx", import.meta.url),
       "utf8",
     ),
   );
@@ -69,25 +69,4 @@ test("optimize modal labels reference the per-parameter id helper, not static id
   assert.doesNotMatch(modal, /htmlFor="optimize-(categories|min|max|step)"/);
   assert.match(modal, /parameterFieldId\(name\)/);
   assert.match(modal, /htmlFor=\{[`]\$\{fieldId\}-min[`]\}/);
-});
-
-test("live viewer exit markers resolve time from the execution timestamp", async () => {
-  const viewer = stripComments(
-    await readFile(
-      new URL("../src/pages/LiveViewer.tsx", import.meta.url),
-      "utf8",
-    ),
-  );
-  // The row builder lives in src/lib/liveViewerTrades.ts (extracted so the
-  // P&L gating is unit-testable); the marker consumer stays in the page.
-  const tradesLib = stripComments(
-    await readFile(
-      new URL("../src/lib/liveViewerTrades.ts", import.meta.url),
-      "utf8",
-    ),
-  );
-
-  assert.match(tradesLib, /exitTimeUnix:\s*asFinite\(row\.execution_time, 0\)/);
-  assert.match(viewer, /toChartTime\(trade\.exitTimeUnix\)/);
-  assert.doesNotMatch(viewer, /signalTimeUnix/);
 });

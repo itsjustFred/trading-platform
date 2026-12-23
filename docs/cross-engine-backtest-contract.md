@@ -490,6 +490,34 @@ inside the warm-up span is a hard error (`ValueError`), never a silent
 no-gate. Engines agree on the boundary semantics (pinned by cross-engine
 conformance tests).
 
+**Trading start (#748, native).** With `warmup_start` set, the trading start
+is `start_date` in UTC (a date-only value means 00:00).
+
+- **Strategies are told.** `generate_signals` reads it with
+  `shared/trading_start.py::trading_start` (stored in `df.attrs`, not in
+  `parameters`, so parameter hashes and fingerprints do not change). A strategy
+  with its own position state must not enter on a bar earlier than it, or a
+  simulated warm-up position blocks the first real entry. In a bar loop use
+  `shared/trading_start.py::first_entry_bar`. The strategies in `strategies/`
+  this applies to do so, pinned by
+  `tests/test_trading_start_strategies.py::test_a_warmup_entry_never_hides_a_window_entry`.
+  Indicators may use every bar. `None` means no restriction: a run without `warmup_start`, and
+  live evaluation (`live_runner/internal_strategy_runner.py`), which acts only
+  on newly closed bars and so never suppresses a signal by trading start.
+- **Safety net.** `runner/engine_pkg/trading_engine.py::TradeEngine` never
+  turns an entry signal (market, limit or stop) on an earlier bar into a
+  position or resting order. If there were any, it logs one WARNING per engine
+  run (one per symbol) with the count and sets
+  `stats["warmup_entries_dropped"]`, summed across symbols; the key is absent
+  otherwise. A count is expected for a stateless strategy.
+- **Boundary.** The first bar that may signal is the first bar at or after the
+  trading start; a market entry on it fills at the following bar's open. A
+  signal on the last warm-up bar is dropped, although it would fill inside the
+  window. An MT5 EA with a new-bar check differs here: on the first tick of
+  the first tester bar it acts on the last warm-up bar and can fill on that
+  bar, one bar earlier than native. Record this as a parity deviation if it
+  shows.
+
 **Signal exit fill convention (owner decision 2026-11-13; supersedes
 A-M1/D4 "Fill-zum-Trigger-Close").** A signal exit (not a protective level
 exit) fills at the **next bar's open**, exactly like an entry: a signal on bar
@@ -706,7 +734,10 @@ Implementation:
   `qty = (equity × risk_per_trade_pct) / |entry − stop|`, capped by the
   max-position notional (`equity × max_position_pct`) and the max-leverage
   notional (`equity × max_leverage`). When the risk target cannot be met
-  inside the caps, the position is filled up to the cap (never beyond) —
+  inside the caps, the position is filled up to the cap (never beyond). The
+  native engine floors the size at the fill (#746), to the `volume_step` of a
+  `rules.broker_volume` rule or else to a declared `lot_step`; see
+  `docs/sizing-semantics.md`.
   vectorbt records the decision in `trade.meta["risk_math"]`
   (`sizing_mode`, `risk_target_usd`, `stop_distance`, `required_notional`,
   `final_notional`, `capped_by_max_position`, `capped_by_max_leverage`).
@@ -720,6 +751,25 @@ Implementation:
   margin open positions already use — and clamps the quantity (floored to
   `lot_step` when the leverage cap binds) instead of refusing; an unknown
   broker maximum means 1x.
+- **Stop equal to entry (zero risk distance, #801):** `RiskEngine` keeps
+  raising `ValueError("entry_price and stop_loss must differ for risk
+  sizing")` for live and direct callers. In a native backtest run, only
+  that one entry is refused and the run continues; every other sizing
+  error still fails the run. The guard covers MARKET and pending
+  (stop/limit) order creation and the fill-time re-size; the shared-equity
+  replay never sizes through the risk engine. With fixed risk, an explicit
+  positive `stop_distance` sizes the entry instead, so it is not refused.
+  Each refusal is recorded on
+  `result.stats["rejected_signals"]` as
+  `{"count": N, "entries": [{"time", "symbol", "reason":
+  "stop_equals_entry"}]}` — published only when `N > 0`, so runs without
+  such a signal stay byte-identical — and the engine logs one WARNING per
+  run with the count (not one per signal). `count` is always the full
+  number of refusals; `entries` stores at most the first 1000 entries per
+  run (also after `NativeAdapter` merges symbols, which sums the counts
+  and keeps at most 1000 entries in total) so a long 1m run cannot bloat
+  the stored stats. The backtest detail page shows one notice when
+  `count > 0`, with the first 10 entries expandable.
 - **`entry` is the price the order actually fills at**, for every order type
   (MARKET: the next bar's open on the order's side — the ask open for a
   LONG on a two-sided frame, #472; LIMIT: its limit price;
@@ -1005,7 +1055,8 @@ parity Sharpes; the trade list remains the primary parity evidence.
 Engine-specific extras ride on top of the canonical set (never replacing
 it): native additionally publishes `stats["pending_entry_orders"]` with
 `filled` / `expired` / `cancelled` counts for pending stop/limit entries
-(§1, #525).
+(§1, #525), and `stats["rejected_signals"]` when at least one entry was
+refused because its sizing stop equalled its entry price (§4, #801).
 
 ## 7. `total_bars`
 
@@ -1054,6 +1105,18 @@ python -m scripts.fetch_differential_slice
 
 * `DIFFERENTIAL_REAL_SLICE_CSV` overrides that path (CI points it at a path it
   restores from `actions/cache`, keyed on the fetch script and `data_tools/`).
+* `--raw-cache-dir` opts into keeping the raw daily `.bi5` files between runs
+  (`scripts/fetch_differential_slice.py::main`,
+  `data_tools/differential_slice.py::fetch_slice_frame`): a valid stored day
+  is read before any network request and a successful, non-empty, parseable
+  response is written atomically; a corrupt stored day is ignored and fetched
+  again, and failed or empty answers are never stored. A stored day that does
+  not give all its bars is removed, so the next attempt or run loads it again
+  (`data_tools/differential_slice.py::_discard_incomplete_days`). CI restores and saves
+  that directory under a key that depends only on symbol, side and window
+  (never on `data_tools` code), with a unique run suffix plus restore-keys so
+  partial progress accumulates across failed runs while a complete slice can
+  still be rebuilt from stored trading days when every request is rate-limited.
 * `REQUIRE_REAL_DATA_SLICE=1` turns a missing slice into a test failure. On pull
   requests CI sets it only after the fetch step succeeds, so a Dukascopy
   download failure warns and skips the real-data scenarios instead of failing
