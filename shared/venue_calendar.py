@@ -358,7 +358,59 @@ class FxWeekCalendar(VenueCalendar):
 
 
 #: Closure groups of :func:`fx_week_closure_dates`.
-ClosureGroup = Literal["fx", "us_holidays", "eu_index", "ice_brent"]
+ClosureGroup = Literal[
+    "fx", "us_holidays", "eu_index", "ice_brent", "xetra", "lse", "eurex"
+]
+
+#: Closures of European index CFDs beyond the ``eu_index`` rule, per exchange
+#: and year as ``MM-DD``. A date is listed only if BOTH sides name it:
+#:
+#: * the exchange was closed. ``xetra``: Deutsche Boerse's yearly "Trading
+#:   calendar" for Xetra (Whit Monday and 3 October are holidays in some years
+#:   only). ``eurex``: Eurex' "Holiday regulations" (EURO STOXX 50 futures).
+#:   ``lse``: the bank holidays of England and Wales (gov.uk).
+#: * the published Dukascopy H1 bars (DAX, FTSE100, EURO50; 2015 to
+#:   18 December 2026) hold no bar for that New York trading date.
+#:
+#: The feed traded through many exchange holidays, and differently each year, so
+#: no rule replaces the table. A year that is not listed gets no extra closure.
+#: ``tests/test_venue_calendar.py`` derives the table again from both sides.
+_EXCHANGE_CLOSURES: Mapping[str, Mapping[int, str]] = {
+    "xetra": {
+        2015: "04-06 12-24 12-31",
+        2016: "03-28 10-03 12-26",
+        2017: "04-17 05-01 06-05 10-03",
+        2018: "04-02 10-03 12-24 12-26 12-31",
+        2021: "12-24",
+        2022: "12-26",
+        2023: "04-10 12-26",
+    },
+    "lse": {
+        2015: "04-06 12-28",
+        2016: "03-28 05-30 12-26 12-27",
+        2017: "01-02 04-17 05-29 08-28",
+        2018: "04-02 08-27 12-26",
+        2019: "05-27",
+        2020: "08-31 12-28",
+        2021: "04-05 05-03 05-31",
+        2022: "04-18 12-26",
+        2023: "04-10 05-08 05-29",
+    },
+    "eurex": {
+        2015: "04-06 12-24 12-31",
+        2016: "03-28 12-26",
+        2017: "04-17 05-01 12-26",
+        2018: "04-02 05-01 12-31",
+        2019: "04-22 12-24 12-31",
+        2020: "04-13 05-01",
+        2021: "12-24",
+        2022: "12-26",
+        2023: "04-10 05-01 12-26",
+        2024: "04-01 05-01 12-24 12-26 12-31",
+        2025: "04-21 05-01 12-24 12-26 12-31",
+        2026: "04-06 05-01",
+    },
+}
 
 
 @lru_cache(maxsize=256)
@@ -396,7 +448,9 @@ def fx_week_closure_dates(
       short session while WTI was closed.
     - ``"eu_index"``: 25 December, 1 January and Good Friday. The days around
       them (24, 26 and 31 December, 2 January, Easter Monday) are closed in
-      some years and traded in others, so they are never excused.
+      some years and traded in others, so this group never excuses them.
+    - ``"xetra"`` (DAX), ``"lse"`` (FTSE 100), ``"eurex"`` (EURO STOXX 50): the
+      ``eu_index`` days plus the dates of ``_EXCHANGE_CLOSURES``.
 
     Early closes (24 December, 31 December, Thanksgiving, ...) are not listed:
     the venue trades on those days, so a series without them has a hole.
@@ -414,7 +468,11 @@ def fx_week_closure_dates(
         if group == "fx":
             continue
         found |= _good_friday(year)
-        if group == "eu_index":
+        if group in ("eu_index", "xetra", "lse", "eurex"):
+            found |= {
+                dt.date.fromisoformat(f"{year}-{day}")
+                for day in _EXCHANGE_CLOSURES.get(group, {}).get(year, "").split()
+            }
             continue
         if christmas.weekday() == 5 and group != "ice_brent":
             found.add(dt.date(year, 12, 24))
@@ -1200,13 +1258,15 @@ def dukascopy_asset_class(symbol: str) -> str:
     return _config_asset_class(symbol)
 
 
-#: European index CFDs, under every spelling the pipeline uses.
-_EU_INDEX_SYMBOLS = frozenset(
-    {
-        "DAX", "EURO50", "FTSE100",
-        "DEUIDXEUR", "EUSIDXEUR", "GBRIDXGBP", "FRAIDXEUR", "ESPIDXEUR", "CHEIDXCHF",
-    }
-)
+#: European index CFDs, under every spelling the pipeline uses, with their
+#: closure group. France, Spain and Switzerland have no stored bars, so only
+#: the common ``eu_index`` days apply.
+_EU_INDEX_SYMBOLS: Mapping[str, ClosureGroup] = {
+    "DAX": "xetra", "DEUIDXEUR": "xetra",
+    "FTSE100": "lse", "GBRIDXGBP": "lse",
+    "EURO50": "eurex", "EUSIDXEUR": "eurex",
+    "FRAIDXEUR": "eu_index", "ESPIDXEUR": "eu_index", "CHEIDXCHF": "eu_index",
+}
 
 #: US index CFDs, under every spelling the pipeline uses.
 _US_INDEX_SYMBOLS = frozenset(
@@ -1243,7 +1303,7 @@ def closure_group(symbol: str, asset_classes: Iterable[str]) -> ClosureGroup | N
     if classes <= INDEX_ASSET_CLASSES:
         name = symbol.strip().upper()
         if name in _EU_INDEX_SYMBOLS:
-            return "eu_index"
+            return _EU_INDEX_SYMBOLS[name]
         if name in _US_INDEX_SYMBOLS:
             return "us_holidays"
     if classes <= ENERGY_ASSET_CLASSES:

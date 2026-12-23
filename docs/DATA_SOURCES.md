@@ -226,13 +226,34 @@ list of its group explains it (`shared/venue_calendar.py::closure_group`,
 | `fx` | forex | 25 December, 1 January |
 | `us_holidays` | metals, US indices, CRUDE (WTI) | 25 December, 1 January, Good Friday; a Sunday holiday moves to Monday, and Christmas on a Saturday moves to Friday 24 December |
 | `ice_brent` | BRENT | the same, but Friday 24 December stays a trading day |
-| `eu_index` | European indices | 25 December, 1 January, Good Friday |
+| `xetra` | DAX | 25 December, 1 January, Good Friday, plus the listed dates of the Xetra calendar |
+| `lse` | FTSE100 | the same three, plus the listed bank holidays of England and Wales |
+| `eurex` | EURO50 | the same three, plus the listed dates of the Eurex calendar |
+| `eu_index` | other European indices | 25 December, 1 January, Good Friday |
 
 At most 12 hours of trading time may be missing beside the closure; daily bars
 may miss no trading day at all. Early closes (24 December unless listed above,
 31 December, Thanksgiving) are trading days and excuse nothing. Every other symbol, gas and
 diesel included, has no list and its gaps are refused. A list needs both the
 exchange's holiday rule and the published bars behind it.
+
+The European CFDs trade through many exchange holidays, and differently each
+year. `shared/venue_calendar.py::_EXCHANGE_CLOSURES` therefore lists their extra
+closures per exchange and year (2015 to 2026). A date is on it only if the
+exchange was closed **and** the published H1 bars hold no bar for that New York
+trading date. A year that is not listed gets only the three common days, so
+extend the list from both sources when a new year is stored.
+
+Not covered for these symbols:
+
+- EURO50 on 19 July 2024 has no bars although the exchange was open: refused.
+  The same holds for FTSE100 on 2 January 2025, but that hole is shorter than
+  the 3-day threshold, so it is not refused.
+- FTSE100 and EURO50 gaps that start with an early close before Christmas or New
+  Year (such as FTSE100 on 24 December 2020) leave 13 to 19 open hours on
+  intraday bars: refused.
+- DAX on `1d` is refused, because its files mix an equity source with the CFD
+  source.
 
 ## Dolthub
 
