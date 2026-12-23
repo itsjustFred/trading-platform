@@ -1,3 +1,5 @@
+import csv
+import json
 from pathlib import Path
 
 import pytest
@@ -498,6 +500,59 @@ def test_matrix_summary_counts_reused_unpinned_cells(tmp_path, monkeypatch):
     assert summary["pin_fallback_cells"] == 0
     assert summary["spec_inexpressible_cells"] == 0
     assert summary["subprocess_unpinned_cells"] == 0
+
+
+@pytest.mark.parametrize("status", ["ok", "skipped_existing"])
+def test_daily_equity_covers_computed_and_reused_cells(monkeypatch, tmp_path, status):
+    """A resumed matrix must not drop its reused cells from the daily file.
+
+    The sleeve allocator reads ``matrix_daily_equity.csv``: a file with only the
+    cells computed in the last run looks complete and is not.
+    """
+    strategies_dir = tmp_path / "strategies"
+    _write_strategy(strategies_dir / "alpha", "alpha")
+
+    def fake_grid(**kwargs):
+        runs = []
+        for symbol, cell_status in (("AAPL", status), ("MSFT", "failed")):
+            output = kwargs["output_dir"] / f"{symbol}.trades.json"
+            output.write_text(
+                json.dumps(
+                    {
+                        "stats": {
+                            "daily_returns": [
+                                {"date": "2024-01-02", "equity": 101_000.0, "return": 0.01}
+                            ]
+                        }
+                    }
+                ),
+                encoding="utf-8",
+            )
+            runs.append(
+                {
+                    "symbol": symbol,
+                    "timeframe": "1h",
+                    "status": cell_status,
+                    "output": str(output),
+                }
+            )
+        return {"ok": 0, "failed": 1, "skipped_existing": 0, "runs": runs}
+
+    monkeypatch.setattr("runner.backtest_matrix.run_backtest_grid", fake_grid)
+
+    summary = run_backtest_matrix(
+        strategies_dir=strategies_dir,
+        symbols=["AAPL", "MSFT"],
+        timeframes=["1h"],
+        output_dir=tmp_path / "out",
+    )
+
+    with (tmp_path / "out" / "matrix_daily_equity.csv").open(encoding="utf-8") as f:
+        rows = list(csv.DictReader(f))
+    assert [(row["strategy"], row["symbol"], row["equity"]) for row in rows] == [
+        ("alpha", "AAPL", "101000")
+    ]
+    assert summary["daily_equity_rows"] == 1
 
 
 # ─── #431: per-run rule sets ────────────────────────────────────────────────

@@ -193,6 +193,27 @@ routes to the same pipeline command.
   dates for the three instruments it covers and is used only to warn when
   a requested start precedes known coverage.
 
+### Holiday closures in the coverage gate
+
+A backtest stops when an OHLCV series has an internal gap over the threshold
+(`data_tools/auto_download.py::analyze_ohlcv_coverage`). For a CFD that trades
+around the clock on weekdays, a gap is accepted (and logged) only if the closure
+list of its group explains it (`shared/venue_calendar.py::closure_group`,
+`shared/venue_calendar.py::fx_week_closure_dates`):
+
+| Group | Symbols | Closed on |
+|---|---|---|
+| `fx` | forex | 25 December, 1 January |
+| `us_holidays` | metals, US indices, CRUDE (WTI) | 25 December, 1 January, Good Friday; a Sunday holiday moves to Monday, and Christmas on a Saturday moves to Friday 24 December |
+| `ice_brent` | BRENT | the same, but Friday 24 December stays a trading day |
+| `eu_index` | European indices | 25 December, 1 January, Good Friday |
+
+At most 12 hours of trading time may be missing beside the closure; daily bars
+may miss no trading day at all. Early closes (24 December unless listed above,
+31 December, Thanksgiving) are trading days and excuse nothing. Every other symbol, gas and
+diesel included, has no list and its gaps are refused. A list needs both the
+exchange's holiday rule and the published bars behind it.
+
 ## Dolthub
 
 Files:

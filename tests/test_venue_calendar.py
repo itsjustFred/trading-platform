@@ -1119,6 +1119,7 @@ def _closures(first: str, last: str, group: str) -> list[str]:
         ("fx", ["2023-12-25", "2024-01-01"]),
         ("us_holidays", ["2023-12-25", "2024-01-01", "2024-03-29"]),
         ("eu_index", ["2023-12-25", "2024-01-01", "2024-03-29"]),
+        ("ice_brent", ["2023-12-25", "2024-01-01", "2024-03-29"]),
     ],
 )
 def test_each_group_closes_only_on_the_days_it_really_closes(group, expected):
@@ -1138,6 +1139,15 @@ def test_metals_and_us_indices_close_on_the_observed_weekday():
     assert _closures("2022-12-01", "2023-01-31", "fx") == []
 
 
+def test_brent_moves_a_sunday_holiday_to_monday_but_not_a_saturday_one():
+    """ICE closed on 26 December 2022 and 2 January 2023; on Friday 24 December
+    2021 Brent traded until 13:00 London time."""
+    assert _closures("2022-12-01", "2023-01-31", "ice_brent") == [
+        "2022-12-26", "2023-01-02",
+    ]
+    assert _closures("2021-12-01", "2022-01-31", "ice_brent") == []
+
+
 @pytest.mark.parametrize(
     ("symbol", "classes", "group"),
     [
@@ -1150,7 +1160,15 @@ def test_metals_and_us_indices_close_on_the_observed_weekday():
         # Tokyo trades on 25 December and Good Friday.
         ("JPNIDXJPY", {"indices"}, None),
         ("NEWINDEX", {"index"}, None),
-        ("BRENT", {"energy"}, None),
+        ("CRUDE", {"energy"}, "us_holidays"),
+        ("USOIL", {"energy"}, "us_holidays"),
+        ("LIGHTCMDUSD", {"energy"}, "us_holidays"),
+        ("brent", {"energy"}, "ice_brent"),
+        ("UKOIL", {"energy"}, "ice_brent"),
+        ("BRENTCMDUSD", {"energy"}, "ice_brent"),
+        # Gas and diesel have no measured closure list.
+        ("GASCMDUSD", {"energy"}, None),
+        ("BRENT", {"energy", "indices"}, None),
         ("EURUSD", {"forex", "indices"}, None),
         ("EURUSD", set(), None),
     ],
@@ -1159,7 +1177,7 @@ def test_closure_group(symbol, classes, group):
     assert venue_calendar.closure_group(symbol, classes) == group
 
 
-@pytest.mark.parametrize("group", ["fx", "us_holidays", "eu_index"])
+@pytest.mark.parametrize("group", ["fx", "us_holidays", "eu_index", "ice_brent"])
 def test_fx_holiday_calendar_removes_the_closure_days_open_time(group):
     calendar = venue_calendar.FxHolidayCalendar(group)
     plain = venue_calendar.FxWeekCalendar()
