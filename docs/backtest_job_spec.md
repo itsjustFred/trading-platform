@@ -370,7 +370,11 @@ refused (`runner/job.py::JobSpec._loss_breaker_needs_one_account`, message
 its one-symbol jobs would each measure the breaker against the full
 `initial_capital`, and a portfolio built from them
 (`runner/portfolio_optimizer.py::optimize_portfolio_job_specs`) would
-never see the account trip. A bare multi-symbol `TradeEngine`
+never see the account trip. That function refuses the rule for the same
+reason when its specs add up to more than one job, for example one
+single-symbol spec per symbol (message
+`runner/engines/contract.py::LOSS_BREAKER_PORTFOLIO_JOB_SET_MESSAGE`).
+A bare multi-symbol `TradeEngine`
 constructed without the adapter is refused too
 (`runner/engine_pkg/trading_engine.py::TradeEngine._resolve_loss_breaker_rule`,
 message `runner/engines/contract.py::LOSS_BREAKER_SINGLE_SYMBOL_MESSAGE`)

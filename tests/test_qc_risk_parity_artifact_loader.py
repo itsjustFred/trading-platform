@@ -5,17 +5,15 @@ import pytest
 
 from scripts.regenerate_qc_risk_parity_artifact import _load_local_prices
 from scripts.run_risk_parity_backtest import TICKERS
-from shared import ohlcv_store
+from tests.helpers import write_ohlcv
 
 
 def _write_local_prices(tmp_path: Path, timestamps, base_for) -> None:
     for idx, ticker in enumerate(TICKERS):
         base = base_for(idx)
-        ohlcv_store.write_frame(
+        write_ohlcv(
             tmp_path,
-            "yfinance",
             ticker,
-            "1d",
             pd.DataFrame(
                 {
                     "timestamp": timestamps,
@@ -26,8 +24,9 @@ def _write_local_prices(tmp_path: Path, timestamps, base_for) -> None:
                     "volume": [1000] * len(base),
                 }
             ),
+            timeframe="1d",
+            source="yfinance",
             asset_class="equity",
-            region="US",
         )
 
 

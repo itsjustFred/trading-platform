@@ -1142,6 +1142,36 @@ async def account_deployment_trading_pnls(
     return pnls
 
 
+def _entry_breaker_limits(
+    deployment: LiveDeploymentConfig, env_values: Mapping[str, str] | None = None
+) -> tuple[LossBreakerLimits, LossBreakerLimits]:
+    """The ``(account, deployment)`` limits an entry is judged by, or a refusal."""
+    try:
+        account_limits = account_loss_breaker_limits(
+            deployment.account_id, env_values=env_values
+        )
+        deployment_limits = deployment_loss_breaker_limits(
+            deployment, env_values=env_values
+        )
+    except ValueError as exc:
+        # A malformed LOSS_BREAKER_* value or deployment setting is a
+        # configuration error, not a breach - but it must still refuse
+        # distinctly ("loss breaker configuration invalid"), never fall into
+        # the generic refusal handler where it reads as an unrelated failure.
+        raise LossBreakerBreachError(
+            f"Refusing a live entry: the loss breaker configuration for "
+            f"'{deployment.account_id}' is invalid ({exc}); fix the "
+            "LOSS_BREAKER_* settings or the deployment's loss_breaker_* "
+            "settings - an unverifiable configuration is never 'all clear'.",
+            scope=account_loss_breaker_scope(deployment.account_id),
+            kind="config_invalid",
+            account_id=deployment.account_id,
+            deployment_id=str(deployment.id),
+            state_unreadable=True,
+        ) from exc
+    return account_limits, deployment_limits
+
+
 def refuse_entry_if_loss_breaker_tripped(
     deployment: LiveDeploymentConfig,
     *,
@@ -1166,29 +1196,9 @@ def refuse_entry_if_loss_breaker_tripped(
     """
     observed_at = now or datetime.now(timezone.utc)
     equity_value = float(equity)
-    try:
-        account_limits = account_loss_breaker_limits(
-            deployment.account_id, env_values=env_values
-        )
-        deployment_limits = deployment_loss_breaker_limits(
-            deployment, env_values=env_values
-        )
-    except ValueError as exc:
-        # A malformed LOSS_BREAKER_* value or deployment setting is a
-        # configuration error, not a breach - but it must still refuse
-        # distinctly ("loss breaker configuration invalid"), never fall into
-        # the generic refusal handler where it reads as an unrelated failure.
-        raise LossBreakerBreachError(
-            f"Refusing a live entry: the loss breaker configuration for "
-            f"'{deployment.account_id}' is invalid ({exc}); fix the "
-            "LOSS_BREAKER_* settings or the deployment's loss_breaker_* "
-            "settings - an unverifiable configuration is never 'all clear'.",
-            scope=account_loss_breaker_scope(deployment.account_id),
-            kind="config_invalid",
-            account_id=deployment.account_id,
-            deployment_id=str(deployment.id),
-            state_unreadable=True,
-        ) from exc
+    account_limits, deployment_limits = _entry_breaker_limits(
+        deployment, env_values
+    )
     if not (account_limits.enabled or deployment_limits.enabled):
         # Both scopes disabled: the breaker measures nothing, so it must not
         # demand an equity read it would never use - the caller skips the
@@ -1252,6 +1262,72 @@ def refuse_entry_if_loss_breaker_tripped(
             deployment_pnls=deployment_pnls,
         ),
     )
+
+
+def refuse_entry_if_loss_breaker_latched(deployment: LiveDeploymentConfig) -> None:
+    """Refuse an entry whose breaker latched after its gate ran (#605).
+
+    :func:`refuse_entry_if_loss_breaker_tripped` runs before sizing; the
+    balance poll trips the breaker on its own task, without the account order
+    lock, so a trip can land while the entry still awaits the broker. The
+    poll's cancel sweep retires only orders it can already list, so the entry
+    must not go out. Reads the persisted latches only - no broker call, no
+    observation - and judges each scope by its own switch like the gate. A
+    failed read refuses; a scope without a row was never observed, so nothing
+    can have latched it.
+    """
+    account_id = deployment.account_id
+    deployment_id = str(deployment.id)
+    account_limits, deployment_limits = _entry_breaker_limits(deployment)
+    for scope, limits in (
+        (account_loss_breaker_scope(account_id), account_limits),
+        (deployment_loss_breaker_scope(deployment_id), deployment_limits),
+    ):
+        if not limits.enabled:
+            continue
+        try:
+            record = get_live_loss_breaker_state(scope)
+        except Exception as exc:  # except-kind: money-decision
+            logger.exception(
+                "Loss breaker latch is unreadable at submission; refusing the entry",
+                extra={
+                    "data": {
+                        "alert": "loss_breaker_state_unreadable",
+                        "scope": scope,
+                        "account_id": account_id,
+                        "deployment_id": deployment_id,
+                        "error": repr(exc),
+                    }
+                },
+            )
+            raise LossBreakerBreachError(
+                f"Refusing a live entry: the loss breaker latch for {scope} could "
+                f"not be read at submission ({exc!r}); an unreadable state is "
+                "never 'all clear'.",
+                scope=scope,
+                account_id=account_id,
+                deployment_id=deployment_id,
+                state_unreadable=True,
+            ) from exc
+        if record is None:
+            continue
+        kinds = [
+            kind
+            for kind, latched in (
+                ("daily", record.daily_breached),
+                ("drawdown", record.drawdown_breached),
+            )
+            if latched
+        ]
+        if kinds:
+            raise LossBreakerBreachError(
+                f"Refusing a live entry: the {'+'.join(kinds)} loss breaker on "
+                f"{scope} tripped while the entry was being prepared.",
+                scope=scope,
+                kind="+".join(kinds),
+                account_id=account_id,
+                deployment_id=deployment_id,
+            )
 
 
 def observe_account_loss_breaker_equity(
