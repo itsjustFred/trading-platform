@@ -303,7 +303,7 @@ CASES: dict[str, dict[str, Any]] = {
         ),
         "refusal": "'trailing_percent' is only valid with trailing_mode 'percent'",
         # #800: refused where a deployment is written, never for a stored row -
-        # see test_a_stored_row_with_a_refused_processor_config_keeps_trading.
+        # see test_a_stored_row_with_a_refused_processor_config_is_reported_not_quarantined.
         "entries": {
             "api_create",
             "api_reassign",

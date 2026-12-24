@@ -7,15 +7,19 @@ loaded from YAML or picked up by the daemon (e.g. the StockKit route check ran
 on create but not on account re-point).
 
 :func:`validate_deployment` is the one composition of the account- and
-env-dependent rules. The four entry points call only it - the ones that write or
-declare a deployment through :func:`validate_deployment_write`, which adds the
-one rule a stored row is not held to (#800):
+env-dependent rules. Creating, re-pointing and declaring a deployment go through
+:func:`validate_deployment_write`, which adds the one rule a stored row is not
+held to (#800):
 
 * create — ``viewer.main``'s deployment endpoints and the DB write itself,
   ``live_runner.deployments_store.create_live_deployment``;
 * account re-point — the viewer endpoint and ``update_live_deployment_account``;
-* YAML/config load — ``live_runner.config_parser.parse_live_deployments_config``;
-* daemon load — ``live_runner.daemon._load_db_accounts_and_deployments``.
+* YAML/config load — ``live_runner.config_parser.parse_live_deployments_config``.
+
+A row that is already stored is judged by :func:`validate_deployment` alone:
+
+* daemon load — ``live_runner.daemon._load_db_accounts_and_deployments``;
+* resume — the viewer's status endpoint.
 
 It raises ``ValueError`` on the first broken rule, with the same refusal texts
 the individual validators already produced.
