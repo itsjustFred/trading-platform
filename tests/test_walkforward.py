@@ -761,6 +761,35 @@ def test_a_ruined_fold_leaves_no_aggregate_sharpe_but_keeps_the_drawdown(
         assert summary["worst_oos_drawdown"] == 1.0
 
 
+def test_a_walkforward_with_a_ruined_fold_reports_no_sharpe(tmp_path: Path) -> None:
+    """The flag comes from the stats a real run stores on its folds."""
+    days = pd.bdate_range("2024-01-01T23:00:00", "2024-08-31", tz="UTC", normalize=False)
+    ruin = pd.Timestamp("2024-05-15T23:00:00", tz="UTC")
+    points = [
+        (day, 0.0 if day == ruin else 100_000.0 * (1.002 if index % 2 else 1.0))
+        for index, day in enumerate(days)
+    ]
+    result = wf_module.run_walkforward(
+        strategy="strategies/example.py",
+        engine=_CurveEngine(points),
+        symbols=["SPY"],
+        timeframe="1d",
+        start="2024-01-01",
+        end="2024-08-31",
+        train_months=2,
+        test_months=2,
+        step_months=2,
+        output_dir=tmp_path / "walkforward_results",
+    )
+
+    # Out-of-sample windows: March-April, May-June, July-August.
+    assert [fold["oos_stats"]["ruined"] for fold in result["folds"]] == [False, True, False]
+    summary = result["summary"]
+    assert summary["mean_fold_oos_sharpe"] is not None
+    assert (summary["aggregate_oos_sharpe"], summary["avg_oos_sharpe"]) == (None, None)
+    assert summary["aggregate_oos_max_drawdown"] == 1.0
+
+
 def test_a_ruined_fold_with_too_few_days_still_withholds_the_aggregate() -> None:
     """An account that is gone after three days is no lack of data (#282)."""
     healthy = _recorded_fold([0.01, -0.005, 0.02])
