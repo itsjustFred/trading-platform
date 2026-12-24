@@ -904,6 +904,15 @@ class EntryGate:
         it became (pending keys stripped at assembly) and the substitution
         is recorded, matching how the engine treats an already-crossed
         level. A marketable LIMIT is left alone — it simply fills.
+
+        Accepted race (#605): the decision reads one quote and is not
+        repeated, so the price can move before the order reaches the broker.
+        Substituted, then the price moves back: the entry fills at market
+        beside a level that is no longer crossed; the deviation gate that
+        runs next bounds that quote against the entry, and the order carries
+        its SL/TP. Not substituted, then the price crosses: the broker gets a
+        stop beyond the market and triggers or rejects it. A re-check would
+        only shorten the window, never close it.
         """
         if pending.order_type != "stop":
             return

@@ -4200,6 +4200,67 @@ def test_the_net_floor_recovery_is_logged_beside_a_position_finding(
     assert "Broker reconciliation recovered" in lines
 
 
+@pytest.mark.parametrize("last_lookup_hangs", [False, True])
+def test_a_slow_terminal_order_sweep_leaves_the_position_phase_its_full_budget(
+    isolated_db, tmp_path, monkeypatch, last_lookup_hangs
+) -> None:
+    """The per-position phase does not pay for the terminal-order sweep (#631).
+
+    The sweep uses up its whole 60 s, either on slow answers or on a lookup that
+    hangs. The account type then needs 50 s of the per-position phase's own 60 s,
+    so it is readable only if that window starts after the sweep. The seconds
+    pass on the loop's clock, not in real time.
+    """
+    import live_runner.broker_reconciliation as recon
+
+    monkeypatch.setattr(recon, "ORDER_STATE_LOOKUP_PHASE_TIMEOUT_SECONDS", 60.0)
+    monkeypatch.setattr(recon, "POSITION_RESOLVER_PHASE_TIMEOUT_SECONDS", 60.0)
+    monkeypatch.setattr(recon, "BROKER_READ_TIMEOUT_SECONDS", 60.0)
+
+    database, _engine, _data_dir = isolated_db
+    _seed_db(database)
+    for index in range(3):
+        _unfilled_signal(DEPLOYMENT_ID, broker_order_id=f"ord-{index}")
+
+    calls: list[str] = []
+    skipped_seconds = 0.0
+
+    class SlowSweepAdapter(FakeHedgedAdapter):
+        async def get_order_state(self, order_id: str, *, client_order_id: str = ""):
+            nonlocal skipped_seconds
+            calls.append(order_id)
+            skipped_seconds += 40.0
+            if last_lookup_hangs and len(calls) == 2:
+                await asyncio.Event().wait()
+            return "terminal"
+
+        async def account_type(self) -> str | None:
+            nonlocal skipped_seconds
+            calls.append("account_type")
+            skipped_seconds += 50.0
+            await asyncio.sleep(0)
+            return "hedged"
+
+    manager = _manager(tmp_path, [])
+
+    async def run_pass() -> AccountReconciliationReport:
+        loop = asyncio.get_running_loop()
+        real_time = loop.time
+        monkeypatch.setattr(loop, "time", lambda: real_time() + skipped_seconds)
+        reports = await manager.reconcile_once(
+            [_deployment()], {ACCOUNT_ID: SlowSweepAdapter()}
+        )
+        return reports[ACCOUNT_ID]
+
+    report = asyncio.run(run_pass())
+
+    # Two of the three lookups used the sweep up; the account type came after.
+    assert len(calls) == 3
+    assert calls[-1] == "account_type"
+    assert report.position_check_verified is True
+    assert report.position_findings == ()
+
+
 def test_the_phase_deadline_stops_the_resolver_lookups(
     isolated_db, tmp_path, monkeypatch
 ) -> None:
