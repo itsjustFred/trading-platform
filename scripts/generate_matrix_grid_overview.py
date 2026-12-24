@@ -38,6 +38,10 @@ def parse_minutes(started_at, finished_at):
         return None
 
 
+#: Statuses of a cell that has numbers; one reused by a resumed run does too.
+RESULT_STATUSES = frozenset({'ok', 'skipped_existing'})
+
+
 def stored_psr(output_path: str) -> float | None:
     """The run's own PSR (engine stats, from the equity curve), or None without one."""
     try:
@@ -177,7 +181,7 @@ def load_report(base: Path) -> dict[str, Any]:
     for summary_path in sorted(base.glob('*/grid_summary.json')):
         with summary_path.open('r', encoding='utf-8') as fh:
             runs = [run for run in json.load(fh).get('runs', []) if isinstance(run, dict)]
-        good = sum(run.get('status') in {'ok', 'skipped_existing'} for run in runs)
+        good = sum(run.get('status') in RESULT_STATUSES for run in runs)
         started.extend(run['started_at'] for run in runs if run.get('started_at'))
         finished = max((run.get('finished_at') or '' for run in runs), default='') or None
         items.append({
@@ -254,7 +258,10 @@ def build_overview(base: Path) -> dict[str, Any]:
             tf = run.get('timeframe') or ''
             symbols_seen.add(symbol)
             duration = parse_minutes(run.get('started_at'), run.get('finished_at'))
-            psr = stored_psr(run.get('output') or '')
+            # A failed re-run leaves the previous run's artifact in place; its
+            # numbers are not this cell's.
+            artifact = (run.get('output') or '') if run.get('status') in RESULT_STATUSES else ''
+            psr = stored_psr(artifact)
             # grid_summary.json rows carry the canonical ``sharpe_ratio`` spelling
             # (runner/backtest_grid.py::read_backtest_stats); ``sharpe`` is only a
             # legacy fallback for artifacts written before the rename.
@@ -270,7 +277,7 @@ def build_overview(base: Path) -> dict[str, Any]:
                 'run_id': run.get('run_id'),
                 'backtest_id': backtest_id,
                 'output': run.get('output'),
-                'trade_data_available': bool(run.get('trade_data_available', True) and run.get('output')),
+                'trade_data_available': bool(run.get('trade_data_available', True) and artifact),
                 'started_at': run.get('started_at'),
                 'finished_at': run.get('finished_at'),
                 'duration_minutes': round(duration, 2) if duration is not None else None,
@@ -281,7 +288,7 @@ def build_overview(base: Path) -> dict[str, Any]:
                     and math.isfinite(run['total_trades'])
                     else None
                 ),
-                'rejected_signals': rejected_signal_count(run.get('output') or ''),
+                'rejected_signals': rejected_signal_count(artifact),
                 'total_pnl': safe_round(as_float(run.get('total_pnl'), None), 2),
                 # None, not 0: a failed cell never measured these, and a stored 0
                 # would print "+0.00%" beside the cell's other em-dashes (G22).
@@ -328,7 +335,7 @@ def build_overview(base: Path) -> dict[str, Any]:
             'strategies_blocked': len(blocked),
             'rows': len(rows),
             # A cell reused by a resumed run is a good result too.
-            'ok_rows': sum(1 for r in rows if r.get('status') in {'ok', 'skipped_existing'}),
+            'ok_rows': sum(1 for r in rows if r.get('status') in RESULT_STATUSES),
             'failed_rows': sum(1 for r in rows if r.get('status') == 'failed'),
             'symbols': sorted(symbols_seen),
         },

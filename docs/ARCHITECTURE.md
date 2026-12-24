@@ -71,7 +71,9 @@ Live signals flow the other direction: `signal_bots/`/`live_runner/signal_source
 strategies/<slug>/<slug>.py   (+ optional README.md)
 ```
 
-The folder name is the stable slug; backtests store it in `meta.strategies`.
+The folder name is the stable slug. A native backtest stores the strategy's display
+name in `meta.strategies` (`runner/engine_pkg/result.py`); the slug and the source
+hash of a grid cell are in its identity (`runner/grid_identity.py::cell_identity`).
 LLM-generated strategy code is untrusted until a human approves it: drafts are
 statically screened (`runner/codegen_safety.py`), marked, and only runnable
 after a SHA256-bound approval (`runner/approval_gate.py`,
