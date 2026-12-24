@@ -9282,7 +9282,11 @@ def test_dead_unfilled_entries_do_not_occupy_an_account_cap_slot(isolated_db):
 def _seed_order(
     deployment, minute, *, order_id, fills=(), requested=1.0, fill_order_id=None
 ) -> str:
-    """One persisted cTrader signal with ``fills`` booked against its order."""
+    """One persisted cTrader signal with ``fills`` booked against its order.
+
+    ``requested`` is the volume every fill states, or one value per fill.
+    """
+    volumes = requested if isinstance(requested, tuple) else (requested,) * len(fills)
     timestamp = datetime(2026, 7, 15, 10, minute, tzinfo=timezone.utc)
     signal = LiveSignal(
         deployment_id=str(deployment.id),
@@ -9294,7 +9298,7 @@ def _seed_order(
     save_live_signal(signal)
     if order_id is not None:
         set_live_signal_broker_order_id(str(signal.id), order_id)
-    for index, qty in enumerate(fills):
+    for index, (qty, volume) in enumerate(zip(fills, volumes, strict=True)):
         save_live_execution(
             LiveExecution(
                 signal_id=signal.id,
@@ -9304,7 +9308,7 @@ def _seed_order(
                 timestamp=timestamp,
                 broker_order_id=fill_order_id or order_id,
                 dedupe_key=f"ctrader:deal:{minute}-{index}",
-                requested_qty=requested,
+                requested_qty=volume,
             )
         )
     return str(signal.id)
@@ -9333,6 +9337,9 @@ def test_ctrader_reconnect_asks_the_broker_only_about_orders_that_can_still_miss
     # Filled under another order id: says nothing about order 107.
     _seed_order(deployment, 7, order_id="107", fills=(1.0,), fill_order_id="999")
 
+    # One of the two fills does not say how much was ordered.
+    _seed_order(deployment, 8, order_id="108", fills=(0.5, 0.5), requested=(1.0, None))
+
     requested_order_ids: list[int] = []
 
     async def _details(*, order_id, **_kwargs):
@@ -9346,7 +9353,7 @@ def test_ctrader_reconnect_asks_the_broker_only_about_orders_that_can_still_miss
 
     asyncio.run(adapter.reconcile_executions(max_signals=2))
 
-    assert requested_order_ids == [107, 106, 105, 104, 103]
+    assert requested_order_ids == [108, 107, 106, 105, 104, 103]
 
 
 def test_fully_filled_signals_are_scoped_to_the_account(isolated_db):
