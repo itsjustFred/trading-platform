@@ -2,7 +2,6 @@ import assert from "node:assert/strict";
 import test from "node:test";
 
 import type {
-  BacktestMetadataItem,
   BacktestSummary,
   OptimizationSummary,
   StrategyMeta,
@@ -14,7 +13,6 @@ import {
   filterStrategies,
   sortStrategyBacktests,
   sortStrategies,
-  strategyBacktestIds,
   strategyBestSharpe,
   strategyLabels,
 } from "../src/lib/strategyList.ts";
@@ -56,28 +54,6 @@ function backtest(overrides: Partial<BacktestSummary> = {}): BacktestSummary {
     trade_count: 10,
     total_pnl: 100,
     win_rate: 50,
-    created_at: "2024-02-01T00:00:00Z",
-    ...overrides,
-  };
-}
-
-function metadata(overrides: Partial<BacktestMetadataItem> = {}): BacktestMetadataItem {
-  return {
-    id: "bt-1",
-    strategy_name: "Trend Following",
-    strategy_slug: "trend",
-    symbols: ["EURUSD"],
-    timeframe: "1h",
-    total_return: 0.12,
-    sharpe_ratio: 1.25,
-    psr: 0.91,
-    p_value: 0.02,
-    cagr: 0.08,
-    max_drawdown: 0.15,
-    trade_count: 10,
-    win_rate: 0.5,
-    start_date: "2020-01-01",
-    end_date: "2021-01-01",
     created_at: "2024-02-01T00:00:00Z",
     ...overrides,
   };
@@ -199,28 +175,43 @@ test("strategyBestSharpe prefers a measured payload value and uses the index oth
   assert.equal(strategyBestSharpe(strategy({ best_sharpe: Number.NaN }), index), 3);
 });
 
-test("buildStrategyBacktestRows joins metadata by id and keeps unknowns null", () => {
-  const rows = buildStrategyBacktestRows(
-    { slug: "trend", backtests: [backtest(), backtest({ id: "bt-2", symbols: ["GBPUSD"], timeframes: ["4h"] })] },
-    [metadata()],
+test("buildStrategyBacktestRows takes id and metrics from the payload and keeps unknowns null", () => {
+  // Two runs alike in period, timeframe, symbol and trade count: the old join mixed them up (#754).
+  const rows = buildStrategyBacktestRows({
+    slug: "trend",
+    backtests: [
+      backtest({
+        id: "trend_1",
+        run_id: "native-trend-1",
+        sharpe_ratio: 1.25,
+        psr: 0.91,
+        p_value: 0.02,
+        total_return: 0.12,
+        max_drawdown: 0.15,
+      }),
+      backtest({ id: "trend_2", run_id: "native-trend-2", sharpe_ratio: null, psr: null }),
+      backtest({ id: "trend_3", run_id: null }),
+    ],
+  });
+  assert.deepEqual(
+    rows.map((row) => row.id),
+    ["native-trend-1", "native-trend-2", "trend_3"],
   );
-  assert.equal(rows.length, 2);
-  assert.equal(rows[0]?.sharpe, 1.25);
-  assert.equal(rows[0]?.psr, 0.91);
-  assert.equal(rows[0]?.pValue, 0.02);
-  assert.equal(rows[0]?.totalReturn, 0.12);
-  assert.equal(rows[0]?.maxDrawdown, 0.15);
-  assert.equal(rows[1]?.sharpe, null);
-  assert.equal(rows[1]?.psr, null);
-  assert.equal(rows[1]?.pValue, null);
-  assert.equal(rows[1]?.totalReturn, null);
-  assert.equal(rows[1]?.maxDrawdown, null);
+  assert.deepEqual(
+    rows.map((row) => [row.sharpe, row.psr, row.pValue, row.totalReturn, row.maxDrawdown]),
+    [
+      [1.25, 0.91, 0.02, 0.12, 0.15],
+      [null, null, null, null, null],
+      [null, null, null, null, null],
+    ],
+  );
   assert.equal(rows[0]?.tradeCount, 10);
 });
 
 test("sortStrategyBacktests keeps unmeasured metrics last in both directions", () => {
   const rows: StrategyBacktestRow[] = [
     {
+      key: "a",
       id: "a",
       title: "A",
       notes: "",
@@ -239,6 +230,7 @@ test("sortStrategyBacktests keeps unmeasured metrics last in both directions", (
       maxDrawdown: 0.2,
     },
     {
+      key: "b",
       id: "b",
       title: "B",
       notes: "",
@@ -274,6 +266,7 @@ test("sortStrategyBacktests keeps unmeasured metrics last in both directions", (
 test("buildStrategyMatrix keeps the best Sharpe per cell and marks missing cells", () => {
   const rows: StrategyBacktestRow[] = [
     {
+      key: "bt-a",
       id: "bt-a",
       title: "A",
       notes: "",
@@ -292,6 +285,7 @@ test("buildStrategyMatrix keeps the best Sharpe per cell and marks missing cells
       maxDrawdown: null,
     },
     {
+      key: "bt-b",
       id: "bt-b",
       title: "B",
       notes: "",
@@ -310,6 +304,7 @@ test("buildStrategyMatrix keeps the best Sharpe per cell and marks missing cells
       maxDrawdown: null,
     },
     {
+      key: "bt-c",
       id: "bt-c",
       title: "C",
       notes: "",
@@ -347,36 +342,36 @@ test("filterOptimizationsForStrategy keeps only optimizations on the strategy's 
     ["opt-1"],
   );
 });
-test("optimizations on the canonical metadata id are found from the legacy strategy-detail id", () => {
-  const detail = {
+test("optimizations are found by the run id of the strategy's backtests", () => {
+  const rows = buildStrategyBacktestRows({
     slug: "donchian",
-    name: "Donchian",
     backtests: [
-      {
-        id: "donchian_20261220_221211",
-        title: "Donchian",
-        strategy_slug: "donchian",
-        engine: "native",
-        symbols: ["EURUSD"],
-        timeframes: ["1d"],
-        backtest_start: "2020-01-01",
-        backtest_end: "2024-01-01",
-        trade_count: 46,
-        created_at: "2026-12-20T22:12:11Z",
-      },
+      backtest({ id: "donchian_20261220_221211", run_id: "native-donchian-20261220-221210" }),
     ],
-  } as unknown as Parameters<typeof buildStrategyBacktestRows>[0];
-  const metadata = [
-    { id: "native-donchian-20261220-221210", strategy_slug: "donchian", strategy_name: "Donchian", symbols: ["EURUSD"], timeframe: "1d", start_date: "2020-01-01", end_date: "2024-01-01", trade_count: 46 },
-  ] as unknown as Parameters<typeof buildStrategyBacktestRows>[1];
-  const rows = buildStrategyBacktestRows(detail, metadata);
-  assert.equal(rows[0]?.metadataId, "native-donchian-20261220-221210");
+  });
   const optimizations = [
     { id: "opt-1", base_backtest_id: "native-donchian-20261220-221210" },
     { id: "opt-2", base_backtest_id: "other" },
   ] as unknown as OptimizationSummary[];
   assert.deepEqual(
-    filterOptimizationsForStrategy(optimizations, strategyBacktestIds(rows)).map((o) => o.id),
+    filterOptimizationsForStrategy(optimizations, rows.map((row) => row.id)).map((o) => o.id),
     ["opt-1"],
+  );
+});
+
+test("two artifacts of one run stay two rows with their own keys and the same link id", () => {
+  const rows = buildStrategyBacktestRows({
+    slug: "trend",
+    backtests: [
+      backtest({ id: "trend_1", run_id: "native-trend-1" }),
+      backtest({ id: "trend_1_copy", run_id: "native-trend-1" }),
+    ],
+  });
+  assert.deepEqual(
+    rows.map((row) => [row.key, row.id]),
+    [
+      ["trend_1", "native-trend-1"],
+      ["trend_1_copy", "native-trend-1"],
+    ],
   );
 });

@@ -5573,7 +5573,8 @@
       "description": "Validation Error"
      }
     },
-    "summary": "Get Live Quotes"
+    "summary": "Get Live Quotes",
+    "description": "Newest bars of a symbol, from the broker stream or else from stored OHLCV.\n\n``source`` is ``live_stream`` or ``stored``, ``last_bar_at`` the open time\nof the newest bar, and ``stale`` whether that bar is old for its\n``timeframe``, which is also true while the market is closed."
    }
   },
   "/api/live/reconciliation": {
