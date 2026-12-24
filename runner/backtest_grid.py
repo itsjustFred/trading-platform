@@ -44,9 +44,11 @@ from runner.engines.rules import (
 )
 from runner.grid_identity import (
     GRID_IDENTITY_KEY,
+    UNRESOLVED_IMPORTS_KEY,
     cell_identity,
     identity_from_result_meta,
     identity_matches,
+    strategy_imports,
 )
 from runner.job import JobSpec, JobSpecError, ManifestMismatchError, run_job
 from runner.job_grid import (
@@ -64,7 +66,7 @@ from runner.run_request import (
 )
 from runner.slippage import assert_slippage_supported, engine_supports_slippage
 from runner.stats import merge_canonical_stats
-from shared import backtest_store, ohlcv_store
+from shared import backtest_store, loaded_code, ohlcv_store
 from shared.constants import DATA_DIR, GRID_TIMEFRAME_ALIASES, normalize_timeframe
 from shared.logging import ensure_log_dir, get_logger
 from shared.models import BacktestResult, StrategyType
@@ -346,7 +348,11 @@ def _failed_cell(
 
 
 def _cell_identity(
-    request: "CellRequest", resolved_start: str, resolved_end: str
+    request: "CellRequest",
+    resolved_start: str,
+    resolved_end: str,
+    *,
+    imports: Mapping[str, Any] | None = None,
 ) -> dict[str, Any]:
     """The identity of a cell: its request plus the data behind it.
 
@@ -374,6 +380,7 @@ def _cell_identity(
         )
         or "",
         rules=request.rules,
+        imports=imports,
     )
 
 
@@ -836,7 +843,12 @@ def _finalize_cell_artifact(
         backtest_result.indicators = []
     # Stamp the identity AFTER the run (and after any auto-download above) so
     # it describes the data this artifact was actually computed from.
-    identity = _cell_identity(request, start_date, end_date)
+    identity = _cell_identity(
+        request,
+        start_date,
+        end_date,
+        imports=strategy_imports(request.strategy, executed_here=True),
+    )
     meta_data = (
         backtest_result.meta.data
         if isinstance(backtest_result.meta.data, dict)
@@ -1183,6 +1195,7 @@ def run_one_backtest(
         rules=request.rules,
     )
     result["cmd"] = " ".join(cmd)
+    imports = strategy_imports(strategy)
 
     env = build_backtest_child_env()
     try:
@@ -1208,7 +1221,9 @@ def run_one_backtest(
             # ``spec_inexpressible``, which stays meaningful as "the spec
             # could not express this cell"); the grid summary counts it
             # and a later --resume rebuilds the marker from the artifact.
-            identity = _cell_identity(request, resolved_start, resolved_end)
+            if strategy_imports(strategy) != imports:
+                imports = {UNRESOLVED_IMPORTS_KEY: "an imported module changed during the run"}
+            identity = _cell_identity(request, resolved_start, resolved_end, imports=imports)
             sqlite_persisted = _stamp_cell_identity(
                 path,
                 identity,
@@ -1421,6 +1436,9 @@ def run_backtest_grid(
 
     output_dir = output_dir or DEFAULT_OUTPUT_DIR
     output_dir.mkdir(parents=True, exist_ok=True)
+    # Before the first cell: the identity compares the modules a cell ran with
+    # the files on disk (#848).
+    loaded_code.install()
     params = dict(params or {})
     # #130: an engine outside the slippage scope must refuse a declared
     # model up front rather than run every cell gross while the user
