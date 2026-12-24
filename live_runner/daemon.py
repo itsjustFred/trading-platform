@@ -117,6 +117,7 @@ from live_runner.deployment_policy import (
 from live_runner.deployment_validation import (
     validate_deployment,
     validate_live_deployment_trailing_mode,
+    validate_signal_processor_config,
 )
 from live_runner.deployments_store import (
     LIVE_DISPATCH_ENTRY_STATUSES,
@@ -6920,6 +6921,42 @@ def _alert_quarantined_deployments(
         del alerted[deployment_id]
 
 
+def _warn_refused_processor_config(deployment: LiveDeploymentConfig) -> None:
+    """Log a stored config the row's signal processor refuses, once per reason.
+
+    Creating or re-pointing such a deployment is refused (#800). A stored row
+    is only reported: nothing in the live path reads the setting, so stopping
+    its entries for it would halt a deployment that trades correctly.
+    """
+    warned = current_runtime().processor_config_warned
+    deployment_id = str(deployment.id)
+    try:
+        validate_signal_processor_config(
+            deployment, context=f"live deployment '{deployment.strategy_name}'"
+        )
+    except Exception as exc:  # except-kind: loop-survival
+        reason = str(exc) or type(exc).__name__
+        if warned.get(deployment_id) == reason:
+            return
+        warned[deployment_id] = reason
+        logger.warning(
+            "Stored live deployment has an invalid signal processor config: %s. "
+            "The live path does not read it, so the deployment keeps trading, but "
+            "it cannot be re-pointed until the config is fixed.",
+            reason,
+            extra={
+                "data": {
+                    "deployment_id": deployment_id,
+                    "account_id": deployment.account_id,
+                    "strategy_name": deployment.strategy_name,
+                    "reason": reason,
+                }
+            },
+        )
+    else:
+        warned.pop(deployment_id, None)
+
+
 async def _load_db_accounts_and_deployments(
     *,
     accounts_env_values: Mapping[str, str] | None = None,
@@ -6982,6 +7019,7 @@ async def _load_db_accounts_and_deployments(
                 )
             quarantined[str(deployment.id)] = reason
             continue
+        _warn_refused_processor_config(deployment)
     # Rebuild the quarantine registry atomically on the runtime: no await
     # between the clear and the update, so the entry gate never reads a
     # half-built map.
