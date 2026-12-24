@@ -262,6 +262,8 @@ test("a loading or failed stats read keeps the row and an enabled stop button", 
     const stop = /<button[^>]*aria-label="Set status STOPPED"[^>]*>/.exec(hub)?.[0] ?? "";
     assert.ok(stop);
     assert.doesNotMatch(stop, /disabled=""/);
+    // The table can be wider than the page: the controls must not scroll out of view.
+    assert.match(hub, /<td[^>]*sticky right-0[^>]*><div[^>]*>(?:(?!<td).)*Set status STOPPED/);
   }
 });
 

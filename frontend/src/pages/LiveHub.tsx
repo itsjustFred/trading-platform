@@ -424,7 +424,8 @@ export function LiveHubPage() {
               ))}
             </section>
 
-            <div className="grid grid-cols-1 gap-3 xl:grid-cols-[minmax(0,1fr)_340px]">
+            {/* Beside the fills only where the deployment table still fits next to them. */}
+            <div className="grid grid-cols-1 gap-3 min-[1720px]:grid-cols-[minmax(0,1fr)_340px]">
               <DeploymentsTable
                 deployments={cards}
                 accounts={accounts}

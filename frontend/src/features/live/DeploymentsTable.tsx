@@ -38,6 +38,9 @@ export type DeploymentAction = (
   event: MouseEvent<HTMLButtonElement>,
 ) => void;
 
+/** Keeps the controls in view when the table is wider than the page and scrolls. */
+const PINNED_RIGHT = "sticky right-0 border-l border-border/60 bg-card";
+
 const PROBLEM_LABEL: Record<DeploymentProblem["key"], string> = {
   entries_halted: "ENTRIES HALTED",
   conflict_halt: "HALTED BY CONFLICT",
@@ -158,7 +161,7 @@ export function DeploymentsTable({
               <Th>Status</Th>
               <Th>Problems</Th>
               <DeploymentStatsHeaders />
-              <Th align="right">Actions</Th>
+              <Th align="right" className={PINNED_RIGHT}>Actions</Th>
             </Tr>
           </THead>
           <tbody>
@@ -220,7 +223,7 @@ export function DeploymentsTable({
                     )}
                   </Td>
                   <DeploymentStatsCells state={statsOf(deployment)} />
-                  <Td align="right">
+                  <Td align="right" className={PINNED_RIGHT}>
                     <div className="flex items-center justify-end gap-1">
                       {deployment.status === "PAUSED" && deployment.signal_source !== "discord" && (
                         <IconAction
