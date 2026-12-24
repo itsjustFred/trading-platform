@@ -77,12 +77,14 @@ ALPACA_OVERRIDES = frozenset(
         "listen_executions",
         "pending_entry_order_types",
         "position_qty_tolerance",
+        "resize_protective_stop",
         "round_pending_entry_level",
         "round_stop_price",
         "submit_order",
         "supports_cancel_orders",
         "supports_flatten",
         "supports_market_data_timeframe",
+        "supports_protective_stop_resize",
         "supports_stop_amendment",
         "working_order_ids",
     }
@@ -154,7 +156,8 @@ CTRADER_OVERRIDES = frozenset(
 
 #: Members cTrader deliberately INHERITS: it cannot amend broker-side stops
 #: (``supports_stop_amendment`` stays ``False`` and the amendment/listing
-#: methods keep their ``NotImplementedError`` defaults), stop prices need no
+#: methods keep their ``NotImplementedError`` defaults, and so does the #258
+#: resize of a stop that covers more than the position holds), stop prices need no
 #: rounding hook, ``backfill_commissions`` is a no-op, and the order-lock
 #: members keep the base implementation. ``reports_late_pending_fills`` has no
 #: effect here: the broker itself enforces the expiry.
@@ -167,7 +170,9 @@ CTRADER_INHERITED = frozenset(
         "order_placement_account_id",
         "order_placement_lock",
         "reports_late_pending_fills",
+        "resize_protective_stop",
         "round_stop_price",
+        "supports_protective_stop_resize",
         "supports_stop_amendment",
     }
 )
@@ -241,6 +246,7 @@ def test_real_adapter_member_matches_the_declared_default_matrix(
         lambda a: a.list_reconciliation_orders(),
         lambda a: a.get_order_state("ord-1"),
         lambda a: a.amend_protective_stop(_STOP, 90.0),
+        lambda a: a.resize_protective_stop(_STOP),
         lambda a: a.flatten_symbols(["AAPL"]),
     ],
     ids=[
@@ -254,6 +260,7 @@ def test_real_adapter_member_matches_the_declared_default_matrix(
         "list_reconciliation_orders",
         "get_order_state",
         "amend_protective_stop",
+        "resize_protective_stop",
         "flatten_symbols",
     ],
 )
@@ -287,6 +294,7 @@ def test_base_default_queries_return_cannot_say_values() -> None:
 
     assert adapter.supports_market_data_timeframe("1m") is False
     assert adapter.supports_stop_amendment is False
+    assert adapter.supports_protective_stop_resize is False
     assert asyncio.run(adapter.account_type()) is None
     assert asyncio.run(adapter.resolve_exit_position_target("AAPL", "sig-1")) is None
     assert asyncio.run(adapter.get_max_leverage("AAPL")) is None
@@ -426,3 +434,49 @@ def test_pending_rounding_rule_flags_an_identity_hook() -> None:
     assert _declared_pending_types(_UnroundedPending) == {"stop"}
     assert _keeps_identity_rounding(_UnroundedPending)
     assert not _keeps_identity_rounding(AlpacaLiveAdapter)
+
+
+def _declares_stop_resize(adapter_cls: type[BaseLiveAdapter]) -> bool:
+    prop = inspect.getattr_static(adapter_cls, "supports_protective_stop_resize")
+    return prop.fget(object.__new__(adapter_cls)) is True
+
+
+def _implements_stop_resize(adapter_cls: type[BaseLiveAdapter]) -> bool:
+    return inspect.getattr_static(
+        adapter_cls, "resize_protective_stop"
+    ) is not inspect.getattr_static(BaseLiveAdapter, "resize_protective_stop")
+
+
+@pytest.mark.parametrize(
+    "adapter_cls", _live_runner_adapter_classes(), ids=lambda c: c.__name__
+)
+def test_the_stop_resize_flag_matches_the_implementation(
+    adapter_cls: type[BaseLiveAdapter],
+) -> None:
+    """The trailing pass reads only the flag (#762): an implementation without
+    it is silently never called, a flag without one raises on every pass."""
+    assert _declares_stop_resize(adapter_cls) == _implements_stop_resize(adapter_cls)
+
+
+def test_stop_resize_rule_flags_a_forgotten_capability_flag() -> None:
+    """The rule above has teeth: an override without the flag trips it."""
+
+    class _ForgottenFlag(FakeLiveAdapter):
+        supports_protective_stop_resize = (
+            BaseLiveAdapter.supports_protective_stop_resize
+        )
+
+        async def resize_protective_stop(self, stop: ProtectiveStop) -> bool:
+            return True
+
+    assert _implements_stop_resize(_ForgottenFlag)
+    assert not _declares_stop_resize(_ForgottenFlag)
+
+
+def test_the_base_adapter_refuses_a_resize_it_does_not_implement() -> None:
+    """A flag without an implementation must fail loudly, not report False."""
+    stop = ProtectiveStop(
+        order_id="s-1", symbol="NVDA", side="sell", stop_price=1.0, qty=1.0
+    )
+    with pytest.raises(NotImplementedError):
+        asyncio.run(BaseLiveAdapter.resize_protective_stop(FakeLiveAdapter(), stop))
