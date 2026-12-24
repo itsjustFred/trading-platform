@@ -2,12 +2,15 @@
 
 import ast
 import math
+from dataclasses import fields
 from datetime import datetime, timedelta, timezone
 
 import pytest
 
 from runner import stats as stats_module
 from runner.stats import (
+    STAT_SAMPLE_VALIDITY,
+    StatSampleValidity,
     _daily_returns,
     _daily_returns_from_equity_curve,
     _daily_returns_series_from_equity_curve,
@@ -22,7 +25,14 @@ from runner.stats import (
     compute_stats_for_result,
     merge_canonical_stats,
 )
-from shared.models import BacktestMeta, BacktestResult, EquityPoint, Trade, TradeExit
+from shared.models import (
+    BacktestMeta,
+    BacktestResult,
+    BacktestStats,
+    EquityPoint,
+    Trade,
+    TradeExit,
+)
 
 # `compute_stats` publishes `cagr` rounded to six decimal places
 # (runner/stats.py: `cagr=round(float(cagr), 6)`), so an exact comparison against
@@ -1864,3 +1874,74 @@ def test_a_result_without_dated_returns_has_none(points):
     from runner.stats import daily_returns_for_result
 
     assert daily_returns_for_result(_result_with_curve(points)) is None
+
+
+# ─── #695: every published metric declares whether a short sample can carry it ───
+
+_CURVE = _equity_curve_from_returns([0.012, -0.008, 0.004, -0.011, 0.006, 0.002])
+
+#: One input per branch of ``compute_stats``: a key published on one path only
+#: still has to be declared.
+_CLASSIFICATION_INPUTS = {
+    "empty": {"trades": []},
+    "trades_and_curve": {
+        "trades": [_trade(100, holding_bars=3), _trade(-50, holding_bars=2)],
+        "equity_curve": _CURVE,
+    },
+    "trades_only": {"trades": [_trade(100), _trade(-50)]},
+    "curve_only": {"trades": [], "equity_curve": _CURVE},
+    "one_point_curve": {"trades": [], "equity_curve": _CURVE[:1]},
+    "ruined": {
+        "trades": [_trade(-100_000)],
+        "equity_curve": _equity_curve_from_returns([0.01, -1.0]),
+    },
+    "no_readable_clock": {
+        "trades": [],
+        "equity_curve": [
+            EquityPoint(time=f"bar-{index}", equity=point.equity)
+            for index, point in enumerate(_CURVE)
+        ],
+    },
+}
+
+
+@pytest.mark.parametrize("name", _CLASSIFICATION_INPUTS)
+def test_every_emitted_stat_declares_its_sample_validity(name):
+    emitted = set(compute_stats(**_CLASSIFICATION_INPUTS[name]))
+
+    assert emitted - STAT_SAMPLE_VALIDITY.keys() == set(), (
+        "compute_stats publishes keys without a declared sample validity; add "
+        "them to runner/stats.py::STAT_SAMPLE_VALIDITY and decide whether an "
+        "undersized out-of-sample holdout may show them"
+    )
+
+
+def test_every_backtest_stats_field_declares_its_sample_validity():
+    """Also covers a field ``to_dict`` publishes only conditionally."""
+    names = {field.name for field in fields(BacktestStats)} - {"extras"}
+
+    assert names - STAT_SAMPLE_VALIDITY.keys() == set()
+
+
+def test_no_sample_validity_is_declared_for_a_stat_nobody_emits():
+    emitted = set().union(
+        *(compute_stats(**kwargs) for kwargs in _CLASSIFICATION_INPUTS.values())
+    )
+
+    assert STAT_SAMPLE_VALIDITY.keys() - emitted == set()
+
+
+def test_the_open_withholding_decision_covers_exactly_these_stats():
+    """#695 decision 1: sample-size dependent, but still published today."""
+    undecided = {
+        key
+        for key, validity in STAT_SAMPLE_VALIDITY.items()
+        if validity is StatSampleValidity.SAMPLE_SIZE_DEPENDENT_UNDECIDED
+    }
+
+    assert undecided == {
+        "p_value",
+        "max_drawdown_realized_pct",
+        "cagr",
+        "max_drawdown_duration",
+    }
