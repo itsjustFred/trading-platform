@@ -7,7 +7,7 @@ import json
 import math
 from datetime import datetime, timezone
 from pathlib import Path
-from statistics import mean, pstdev
+from statistics import mean
 from typing import Any
 
 DEFAULT_BASE = Path('/mnt/block-volume-data/backtests/matrix_runner_v2')
@@ -38,66 +38,18 @@ def parse_minutes(started_at, finished_at):
         return None
 
 
-def normal_cdf(x):
-    sign = 1 if x >= 0 else -1
-    ax = abs(x) / math.sqrt(2)
-    t = 1 / (1 + 0.3275911 * ax)
-    erf = 1 - (((((1.061405429 * t - 1.453152027) * t) + 1.421413741) * t - 0.284496736) * t + 0.254829592) * math.exp(-ax * ax)
-    return 0.5 * (1 + sign * erf)
-
-
-def compute_psr_from_trades(output_path: str, capital: float | None) -> float | None:
-    path = Path(output_path)
-    if not path.exists():
-        return None
+def stored_psr(output_path: str) -> float | None:
+    """The run's own PSR (engine stats, from the equity curve), or None without one."""
     try:
-        with path.open('r', encoding='utf-8') as fh:
+        with Path(output_path).open('r', encoding='utf-8') as fh:
             payload = json.load(fh)
     except Exception:
         return None
-    if not isinstance(payload, dict):
+    stats = payload.get('stats') if isinstance(payload, dict) else None
+    if not isinstance(stats, dict):
         return None
-    # The run's own PSR (computed by the engine stats from the equity curve)
-    # is the number the backtest page shows; the per-trade estimate below
-    # annualises trade returns with a daily sqrt(252) and saturates near 1.0,
-    # so it is only a fallback for artifacts written without a PSR.
-    stats = payload.get('stats')
-    if isinstance(stats, dict):
-        undefined = stats.get('undefined_metrics')
-        if 'psr' in stats or (isinstance(undefined, list) and 'psr' in undefined):
-            # The engine either measured PSR or declared it undefined; an
-            # estimate must not replace a declared "unknown".
-            own_psr = as_float(stats.get('psr'), None)
-            return own_psr if own_psr is not None and 0.0 <= own_psr <= 1.0 else None
-    trades = payload.get('trades')
-    if not isinstance(trades, list):
-        return None
-    meta_value = payload.get('meta')
-    meta = meta_value if isinstance(meta_value, dict) else {}
-    base_capital = as_float(meta.get('initial_capital'), None) or as_float(capital, 100000.0) or 1.0
-    returns = []
-    for trade in trades:
-        if not isinstance(trade, dict):
-            continue
-        pnl = as_float(trade.get('pnl'), None)
-        if pnl is None:
-            continue
-        returns.append(pnl / base_capital)
-    n = len(returns)
-    if n < 3:
-        return None
-    avg = mean(returns)
-    std = pstdev(returns)
-    if std == 0 or not math.isfinite(std):
-        return None
-    sharpe = avg / std * math.sqrt(252)
-    skew = sum(((r - avg) / std) ** 3 for r in returns) / n
-    kurt = sum(((r - avg) / std) ** 4 for r in returns) / n
-    variance = (1 - skew * sharpe + ((kurt - 1) * sharpe * sharpe) / 4) / n
-    if variance <= 0 or not math.isfinite(variance):
-        return None
-    psr = normal_cdf(sharpe / math.sqrt(variance))
-    return psr if math.isfinite(psr) else None
+    psr = as_float(stats.get('psr'), None)
+    return psr if psr is not None and 0.0 <= psr <= 1.0 else None
 
 
 def rejected_signal_count(output_path: str) -> int | None:
@@ -294,7 +246,6 @@ def build_overview(base: Path) -> dict[str, Any]:
             continue
         with summary_path.open('r', encoding='utf-8') as fh:
             grid = json.load(fh)
-        capital = as_float(grid.get('capital'), 100000.0)
         strategy_rows = []
         for run in grid.get('runs', []):
             if not isinstance(run, dict):
@@ -303,7 +254,7 @@ def build_overview(base: Path) -> dict[str, Any]:
             tf = run.get('timeframe') or ''
             symbols_seen.add(symbol)
             duration = parse_minutes(run.get('started_at'), run.get('finished_at'))
-            psr = compute_psr_from_trades(run.get('output') or '', capital)
+            psr = stored_psr(run.get('output') or '')
             # grid_summary.json rows carry the canonical ``sharpe_ratio`` spelling
             # (runner/backtest_grid.py::read_backtest_stats); ``sharpe`` is only a
             # legacy fallback for artifacts written before the rename.
