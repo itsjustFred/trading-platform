@@ -1013,7 +1013,9 @@ class FakeAlpacaTradingClient:
             _release_legs(order)
         else:
             order.status = OrderStatus.PARTIALLY_FILLED
-        if _text(order.status) == "filled":
+        # A partial fill of a target cancels its stop too: seen three times on
+        # paper on 2026-12-24 (#920). A stop's own partial fill was not probed.
+        if _text(order.status) == "filled" or "stop" not in _text(order.order_type):
             siblings = self._cancel_oco_siblings(order)
             return [self._trade_update(order, qty, price), *siblings]
         return [self._trade_update(order, qty, price)]
