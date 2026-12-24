@@ -35,7 +35,7 @@ from __future__ import annotations
 import hashlib
 import json
 from pathlib import Path
-from typing import Any, Iterable, Mapping, Sequence
+from typing import Any, Iterable, Literal, Mapping, Sequence
 
 from data_tools.file_fingerprint import file_fingerprint
 from runner.engines.rules import RuleSetInput, canonical_rule_set
@@ -65,10 +65,15 @@ ACCOUNTING_VERSION = 5
 #: Where the identity lives inside a persisted ``BacktestResult``.
 GRID_IDENTITY_KEY = "grid_identity"
 
+#: How a recorded accounting version relates to :data:`ACCOUNTING_VERSION`.
+AccountingVersionStatus = Literal["current", "older", "unknown"]
+
 __all__ = [
     "ACCOUNTING_VERSION",
     "GRID_IDENTITY_KEY",
     "GRID_IDENTITY_VERSION",
+    "AccountingVersionStatus",
+    "accounting_version_state",
     "cell_identity",
     "data_fingerprint",
     "data_root_for",
@@ -353,6 +358,30 @@ def data_staleness_reason(identity: Any) -> str | None:
     if data.get("fingerprint") != fingerprint_of(files):
         return "the recorded data fingerprint does not match its own file list"
     return None
+
+
+def accounting_version_state(identity: Any) -> tuple[AccountingVersionStatus, int | None]:
+    """Whether a recorded identity's numbers come from today's accounting.
+
+    Returns ``(status, recorded version)``. This is a label, not a refusal: a
+    result under older accounting is still a correct answer to the rules of its
+    time, so a reader keeps serving it but must not present it as current
+    (:func:`data_staleness_reason` stays the refusal, for data that is gone).
+
+    Only the exact current integer is ``"current"``. A version that is missing,
+    malformed, recorded in another identity shape, or newer than this code
+    knows is ``"unknown"``: calling it older would be a guess, and calling it
+    current would be the failure this label exists to prevent.
+    """
+    if not isinstance(identity, dict) or identity.get("version") != GRID_IDENTITY_VERSION:
+        return "unknown", None
+    config = identity.get("config")
+    recorded = config.get("accounting_version") if isinstance(config, dict) else None
+    if not isinstance(recorded, int) or isinstance(recorded, bool) or recorded < 1:
+        return "unknown", None
+    if recorded == ACCOUNTING_VERSION:
+        return "current", recorded
+    return ("older" if recorded < ACCOUNTING_VERSION else "unknown"), recorded
 
 
 def iter_row_identities(rows: Sequence[Mapping[str, Any]]) -> list[tuple[Mapping[str, Any], str]]:

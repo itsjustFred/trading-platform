@@ -2022,6 +2022,149 @@
     ],
     "title": "VerificationEvidenceSummary",
     "type": "object"
+   },
+   "AccountingVersionInfo": {
+    "description": "Whether a result was computed under the accounting the viewer runs now (#887).",
+    "properties": {
+     "current_version": {
+      "title": "Current Version",
+      "type": "integer"
+     },
+     "status": {
+      "enum": [
+       "current",
+       "older",
+       "unknown"
+      ],
+      "title": "Status",
+      "type": "string"
+     },
+     "version": {
+      "anyOf": [
+       {
+        "type": "integer"
+       },
+       {
+        "type": "null"
+       }
+      ],
+      "title": "Version"
+     }
+    },
+    "required": [
+     "status",
+     "version",
+     "current_version"
+    ],
+    "title": "AccountingVersionInfo",
+    "type": "object"
+   },
+   "BacktestsCompareResponse": {
+    "additionalProperties": true,
+    "properties": {
+     "backtest1": {
+      "$ref": "#/components/schemas/ComparedBacktest"
+     },
+     "backtest2": {
+      "$ref": "#/components/schemas/ComparedBacktest"
+     },
+     "ids": {
+      "items": {
+       "type": "string"
+      },
+      "title": "Ids",
+      "type": "array"
+     }
+    },
+    "required": [
+     "ids",
+     "backtest1",
+     "backtest2"
+    ],
+    "title": "BacktestsCompareResponse",
+    "type": "object"
+   },
+   "CombinedCompareResponse": {
+    "additionalProperties": true,
+    "properties": {
+     "strategies": {
+      "items": {
+       "$ref": "#/components/schemas/ComparedBacktest"
+      },
+      "title": "Strategies",
+      "type": "array"
+     }
+    },
+    "required": [
+     "strategies"
+    ],
+    "title": "CombinedCompareResponse",
+    "type": "object"
+   },
+   "ComparedBacktest": {
+    "additionalProperties": true,
+    "properties": {
+     "accounting": {
+      "$ref": "#/components/schemas/AccountingVersionInfo"
+     }
+    },
+    "required": [
+     "accounting"
+    ],
+    "title": "ComparedBacktest",
+    "type": "object"
+   },
+   "GridResultRow": {
+    "additionalProperties": true,
+    "properties": {
+     "accounting": {
+      "anyOf": [
+       {
+        "$ref": "#/components/schemas/AccountingVersionInfo"
+       },
+       {
+        "type": "null"
+       }
+      ]
+     }
+    },
+    "required": [
+     "accounting"
+    ],
+    "title": "GridResultRow",
+    "type": "object"
+   },
+   "MatrixGridResponse": {
+    "additionalProperties": true,
+    "properties": {
+     "rows": {
+      "items": {
+       "$ref": "#/components/schemas/GridResultRow"
+      },
+      "title": "Rows",
+      "type": "array"
+     }
+    },
+    "required": [
+     "rows"
+    ],
+    "title": "MatrixGridResponse",
+    "type": "object"
+   },
+   "MatrixSummaryResponse": {
+    "additionalProperties": true,
+    "properties": {
+     "runs": {
+      "default": [],
+      "items": {
+       "$ref": "#/components/schemas/GridResultRow"
+      },
+      "title": "Runs",
+      "type": "array"
+     }
+    },
+    "title": "MatrixSummaryResponse",
+    "type": "object"
    }
   }
  },
@@ -2979,9 +3122,7 @@
       "content": {
        "application/json": {
         "schema": {
-         "additionalProperties": true,
-         "title": "Response Compare Two Backtests Api Backtests Compare Get",
-         "type": "object"
+         "$ref": "#/components/schemas/BacktestsCompareResponse"
         }
        }
       },
@@ -3208,9 +3349,7 @@
       "content": {
        "application/json": {
         "schema": {
-         "additionalProperties": true,
-         "title": "Response Get Backtest Matrix Summary Api Backtests Matrix Summary Get",
-         "type": "object"
+         "$ref": "#/components/schemas/MatrixSummaryResponse"
         }
        }
       },
@@ -3930,9 +4069,7 @@
       "content": {
        "application/json": {
         "schema": {
-         "additionalProperties": true,
-         "title": "Response Compare Backtests Endpoint Api Compare Get",
-         "type": "object"
+         "$ref": "#/components/schemas/CombinedCompareResponse"
         }
        }
       },
@@ -4837,9 +4974,7 @@
       "content": {
        "application/json": {
         "schema": {
-         "additionalProperties": true,
-         "title": "Response Get Grid Strategy Detail Api Grid  Strategy Id  Get",
-         "type": "object"
+         "$ref": "#/components/schemas/MatrixGridResponse"
         }
        }
       },
