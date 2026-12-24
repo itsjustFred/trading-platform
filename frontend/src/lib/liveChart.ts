@@ -3,14 +3,17 @@
  * broker filled, stop and target lines only while the entry is not closed, and
  * how old the loaded bars are. Kept free of the chart library so it is testable.
  */
-import type { LiveQuoteBar, LiveSignalLog, LiveTradeSlippage } from "../api/types.ts";
+import type {
+  LiveQuoteBar,
+  LiveQuoteResponse,
+  LiveSignalLog,
+  LiveTradeSlippage,
+} from "../api/types.ts";
 import { resolveExitChartTime } from "./liveChartTime.ts";
 import { fillPriceIsUsable, signalPriceIsUsable } from "./livePositionMath.ts";
+import { formatRelativeTime } from "./taskView.ts";
 
 const BROKER_CLOSE_SOURCE = "broker_close";
-/** Bars older than this many intervals are not a live chart. */
-const STALE_AFTER_INTERVALS = 3;
-const MIN_STALE_SECONDS = 15 * 60;
 
 export interface LiveChartMarker {
   id: string;
@@ -106,17 +109,13 @@ export function signalsWithOpenLevels(signals: readonly LiveSignalLog[]): LiveSi
 
 export interface LiveBarsWindow {
   firstTime: number;
-  /** Open time of the newest bar, Unix seconds. */
-  lastTime: number;
   /** End of the newest bar: a marker after it has no candle to sit on. */
   endTime: number;
-  stale: boolean;
 }
 
 /** The time range the loaded bars cover, or null without bars. */
 export function liveBarsWindow(
   bars: readonly Pick<LiveQuoteBar, "time">[],
-  nowSeconds: number,
 ): LiveBarsWindow | null {
   const times = bars.map((bar) => bar.time).filter((time) => Number.isFinite(time) && time > 0);
   const firstTime = times.at(0);
@@ -129,13 +128,23 @@ export function liveBarsWindow(
     if (step > 0) interval = Math.min(interval, step);
   }
   if (!Number.isFinite(interval)) interval = 60;
-  const endTime = lastTime + interval;
-  return {
-    firstTime,
-    lastTime,
-    endTime,
-    stale: nowSeconds - endTime > Math.max(MIN_STALE_SECONDS, STALE_AFTER_INTERVALS * interval),
-  };
+  return { firstTime, endTime: lastTime + interval };
+}
+
+/**
+ * What follows the time of the last bar under the chart. The server judges the
+ * age; a closed market is stale too, so this states the age and no fault.
+ */
+export function liveBarsNote(
+  quote: Pick<LiveQuoteResponse, "source" | "stale" | "last_bar_at">,
+): string {
+  const age = quote.stale ? ` · ${formatRelativeTime(quote.last_bar_at)}` : "";
+  return `${age}${quote.source === "stored" ? " · stored bars, not live prices" : ""}`;
+}
+
+/** Bars that are not live prices must stand out; an old streamed bar is just a closed market. */
+export function liveBarsNoteClass(quote: Pick<LiveQuoteResponse, "source">): string {
+  return quote.source === "stored" ? "text-warning" : "text-muted-foreground";
 }
 
 /** Markers the loaded bars can carry; the chart would pin any other one to the first or last bar. */

@@ -11,9 +11,26 @@ from fastapi import APIRouter, HTTPException
 from signal_bots.registry import list_signal_processor_options
 from viewer import http_helpers as _vh
 from viewer.http_helpers import logger
+from viewer.routers.backtests import _backtest_all_item_from_meta
 
 router = APIRouter()
 
+_LIST_METRICS = ("sharpe_ratio", "psr", "p_value", "total_return", "max_drawdown")
+
+def _strategy_detail_payload(entry: _vh.StrategyEntry) -> dict[str, Any]:
+    """Strategy payload whose backtests carry the id and metrics of `/api/backtests/all`.
+
+    ``id`` stays the artifact name for older clients; ``run_id`` is the id the
+    list uses. A run the list does not have gets null for both id and metrics.
+    """
+    payload = _vh.legacy_viewer._strategy_payload(entry)
+    listed = {str(meta.get("id") or ""): meta for meta in _vh._snapshot_backtest_meta_cache()}
+    for backtest in payload["backtests"]:
+        meta = listed.get(backtest["run_id"] or "")
+        item = _backtest_all_item_from_meta(meta) if meta is not None else {}
+        backtest["run_id"] = item.get("id")
+        backtest.update({metric: item.get(metric) for metric in _LIST_METRICS})
+    return payload
 
 
 @router.get("/api/strategies")
@@ -97,7 +114,7 @@ async def get_strategy(name: str) -> dict[str, Any]:
     if entry is None:
         raise HTTPException(status_code=404, detail=f"Strategy '{name}' not found")
     try:
-        return _vh.legacy_viewer._strategy_payload(entry)
+        return _strategy_detail_payload(entry)
     except Exception as exc:
         logger.exception("Failed to build strategy payload for %s: %s", name, exc)
         raise HTTPException(status_code=500, detail=_vh._internal_error_detail(exc, "strategy payload")) from exc
@@ -119,7 +136,7 @@ async def rename_strategy(name: str, payload: _vh.NameUpdateRequest) -> dict[str
             raise HTTPException(
                 status_code=500, detail=f"Strategy '{name}' could not be reloaded after rename"
             )
-        return _vh.legacy_viewer._strategy_payload(refreshed)
+        return _strategy_detail_payload(refreshed)
     except HTTPException:
         raise
     except Exception as exc:

@@ -18,6 +18,8 @@ import {
   type MetricValue,
 } from "../lib/metricValue";
 import {
+  liveBarsNote,
+  liveBarsNoteClass,
   liveBarsWindow,
   liveChartMarkers,
   markersInWindow,
@@ -292,7 +294,7 @@ export function LiveViewerPage() {
   const equity = headerEquity(balance, openPositions.unrealizedPnl, openPositions.count);
   const realizedPnl = realizedPnlMetric(statsQuery.data, statsQuery.isError);
 
-  const barsWindow = useMemo(() => liveBarsWindow(chartBars, Date.now() / 1000), [chartBars]);
+  const barsWindow = useMemo(() => liveBarsWindow(chartBars), [chartBars]);
   const allMarkers = useMemo(
     () =>
       liveChartMarkers(
@@ -433,10 +435,10 @@ export function LiveViewerPage() {
                 signals={selectedSignals}
                 markers={markers}
               />
-              {barsWindow ? (
-                <p className={`pt-2 text-xs ${barsWindow.stale ? "text-warning" : "text-muted-foreground"}`}>
-                  Last bar {formatLiveTime(new Date(barsWindow.lastTime * 1000).toISOString())} UTC
-                  {barsWindow.stale ? " · stored bars, not live prices" : ""}
+              {quotePayload && barsWindow ? (
+                <p className={`pt-2 text-xs ${liveBarsNoteClass(quotePayload)}`}>
+                  Last bar {formatLiveTime(quotePayload.last_bar_at)} UTC
+                  {liveBarsNote(quotePayload)}
                   {hiddenMarkers > 0
                     ? ` · ${countNoun(hiddenMarkers, "signal or fill", "signals or fills")} outside these bars, see the tables below`
                     : ""}
