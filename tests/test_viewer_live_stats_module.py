@@ -55,7 +55,7 @@ def test_partial_fills_realize_weighted_average_pnl_as_one_trade(monkeypatch):
         _row("AAPL", "sell", 110.0, 1.5, 10),
     ]
     monkeypatch.setattr(
-        live_stats, "load_live_account_stats_inputs", lambda _account_id: ([], rows)
+        live_stats, "load_live_account_stats_inputs", lambda _account_id: (None, rows)
     )
 
     total_pnl, wins, losses = live_stats.calculate_realized_live_pnl(rows, pip_value_required=False)
@@ -82,16 +82,16 @@ def test_closed_round_trip_commission_releases_average_entry_fee_rate():
 def test_live_account_stats_payload_uses_each_accounts_inputs(monkeypatch):
     def _load(account_id: str):
         if account_id == "acc-win":
-            return [], [
+            return None, [
                 _row("AAPL", "buy", 100.0, 1.0, 0),
                 _row("AAPL", "sell", 110.0, 1.0, 5),
             ]
         if account_id == "acc-loss":
-            return [], [
+            return None, [
                 _row("MSFT", "buy", 200.0, 1.0, 0),
                 _row("MSFT", "sell", 190.0, 1.0, 5),
             ]
-        return [], []
+        return None, []
 
     monkeypatch.setattr(live_stats, "load_live_account_stats_inputs", _load)
 
@@ -115,7 +115,7 @@ def test_unpriced_fill_marks_realized_stats_incomplete(monkeypatch):
         _row("AAPL", "sell", 0.0, 1.0, 5, observed="derived_unavailable"),
     ]
     monkeypatch.setattr(
-        live_stats, "load_live_account_stats_inputs", lambda _account_id: ([], rows)
+        live_stats, "load_live_account_stats_inputs", lambda _account_id: (None, rows)
     )
 
     payload = live_stats.live_account_stats_payload("acc-unpriced")
@@ -264,7 +264,7 @@ def test_unknown_commission_on_open_leg_keeps_net_pnl_complete(monkeypatch):
         _row("MSFT", "sell", 60.0, 1.0, 5, commission=0.0),
     ]
     monkeypatch.setattr(
-        live_stats, "load_live_account_stats_inputs", lambda _account_id: ([], rows)
+        live_stats, "load_live_account_stats_inputs", lambda _account_id: (None, rows)
     )
 
     payload = live_stats.live_account_stats_payload("acc-malformed")
@@ -285,7 +285,7 @@ def test_unknown_commission_on_closed_leg_marks_net_pnl_incomplete(monkeypatch):
         _row("AAPL", "sell", 110.0, 1.0, 5, commission="garbage"),
     ]
     monkeypatch.setattr(
-        live_stats, "load_live_account_stats_inputs", lambda _account_id: ([], rows)
+        live_stats, "load_live_account_stats_inputs", lambda _account_id: (None, rows)
     )
 
     payload = live_stats.live_account_stats_payload("acc-bad-fee")
@@ -302,7 +302,7 @@ def test_missing_reasons_explain_every_null_stat(monkeypatch):
         _row("AAPL", "sell", 0.0, 1.0, 5, observed="derived_unavailable"),
     ]
     monkeypatch.setattr(
-        live_stats, "load_live_account_stats_inputs", lambda _account_id: ([], rows)
+        live_stats, "load_live_account_stats_inputs", lambda _account_id: (None, rows)
     )
 
     payload = live_stats.live_account_stats_payload("acc-reasons")
@@ -366,7 +366,7 @@ def test_corrupt_quantity_marks_pnl_incomplete(monkeypatch):
         _row("AAPL", "sell", 110.0, 1.0, 5),
     ]
     monkeypatch.setattr(
-        live_stats, "load_live_account_stats_inputs", lambda _account_id: ([], rows)
+        live_stats, "load_live_account_stats_inputs", lambda _account_id: (None, rows)
     )
 
     payload = live_stats.live_account_stats_payload("acc-bad-qty")
@@ -416,7 +416,7 @@ def test_rejected_commission_warnings_are_capped():
 def test_zero_closed_round_trips_keeps_win_rate_unknown(monkeypatch):
     """Zero closed round trips is a measured count, not a measured 0% (G22)."""
     monkeypatch.setattr(
-        live_stats, "load_live_account_stats_inputs", lambda _account_id: ([], [])
+        live_stats, "load_live_account_stats_inputs", lambda _account_id: (None, [])
     )
 
     payload = live_stats.live_account_stats_payload("acc-flat")
@@ -436,7 +436,7 @@ def test_no_balance_snapshots_keep_equity_figures_unknown(monkeypatch):
         _row("AAPL", "sell", 110.0, 1.0, 5),
     ]
     monkeypatch.setattr(
-        live_stats, "load_live_account_stats_inputs", lambda _account_id: ([], rows)
+        live_stats, "load_live_account_stats_inputs", lambda _account_id: (None, rows)
     )
 
     payload = live_stats.live_account_stats_payload("acc-no-balances")
@@ -458,7 +458,7 @@ def test_bool_quantity_marks_pnl_incomplete(monkeypatch):
         _row("AAPL", "sell", 110.0, 1.0, 5),
     ]
     monkeypatch.setattr(
-        live_stats, "load_live_account_stats_inputs", lambda _account_id: ([], rows)
+        live_stats, "load_live_account_stats_inputs", lambda _account_id: (None, rows)
     )
 
     payload = live_stats.live_account_stats_payload("acc-bool-qty")
@@ -479,7 +479,7 @@ def test_bool_quantity_marks_pnl_incomplete(monkeypatch):
 
 def _ctrader_payload(monkeypatch, rows):
     monkeypatch.setattr(
-        live_stats, "load_live_account_stats_inputs", lambda _account_id: ([], rows)
+        live_stats, "load_live_account_stats_inputs", lambda _account_id: (None, rows)
     )
     monkeypatch.setattr(
         live_stats,
@@ -579,7 +579,7 @@ def test_alpaca_account_without_pip_value_is_unchanged(monkeypatch):
         _row("AAPL", "sell", 110.0, 1.0, 5),
     ]
     monkeypatch.setattr(
-        live_stats, "load_live_account_stats_inputs", lambda _account_id: ([], rows)
+        live_stats, "load_live_account_stats_inputs", lambda _account_id: (None, rows)
     )
     monkeypatch.setattr(
         live_stats, "get_live_account_broker", lambda _account_id: "alpaca"
@@ -628,7 +628,7 @@ def test_failed_account_lookup_leaves_money_unknown(monkeypatch, failure):
         _row("US500", "sell", 5010.0, 2.0, 5),
     ]
     monkeypatch.setattr(
-        live_stats, "load_live_account_stats_inputs", lambda _account_id: ([], rows)
+        live_stats, "load_live_account_stats_inputs", lambda _account_id: (None, rows)
     )
 
     payload = live_stats.live_account_stats_payload("acc-gone")

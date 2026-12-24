@@ -10,7 +10,7 @@ from typing import Any
 # Module-level name binding on purpose: tests monkeypatch
 # ``live_stats.load_live_account_stats_inputs``; inlining the call through
 # the ledger store would silently detach the seam.
-from live_runner.ledger.store import load_live_account_stats_inputs
+from live_runner.ledger.store import LiveBalanceSummary, load_live_account_stats_inputs
 from shared.broker_facts import find_broker_facts
 from shared.logging import get_logger
 from shared.models import execution_price_is_usable, usable_pip_value
@@ -583,7 +583,7 @@ def get_live_account_broker(account_id: str) -> str | None:
 
 def _live_account_stats_payload_from_inputs(
     account_id: str,
-    balances: list[Any],
+    balance_summary: LiveBalanceSummary | None,
     execution_rows: list[dict[str, Any]],
     *,
     pip_value_required: bool,
@@ -636,22 +636,6 @@ def _live_account_stats_payload_from_inputs(
     # fill's price is unknown: report them as unknown, never as a measured win or loss.
     trade_counts = win_loss_fields(wins, losses, complete=pnl_complete)
 
-    max_drawdown = 0.0
-    max_drawdown_pct = 0.0
-    peak_balance = 0.0
-    current_balance = 0.0
-    current_equity = 0.0
-    for record in balances:
-        balance_value = float(record.balance)
-        equity_value = float(record.equity)
-        current_balance = balance_value
-        current_equity = equity_value
-        peak_balance = max(peak_balance, balance_value)
-        if peak_balance > 0:
-            max_drawdown = max(max_drawdown, peak_balance - balance_value)
-            drawdown = ((peak_balance - balance_value) / peak_balance) * 100.0
-            max_drawdown_pct = max(max_drawdown_pct, drawdown)
-
     # Every null stat carries its reason so the client can show "unknown,
     # because …" instead of a bare dash or, worse, a coerced zero (G22).
     missing_reasons = live_missing_reasons(
@@ -664,7 +648,7 @@ def _live_account_stats_payload_from_inputs(
         commission_corrupt_count=commission_corrupt_count,
         closed_commission_known=closed_commission is not None,
         total_trades=wins + losses,
-        has_balances=bool(balances),
+        has_balances=balance_summary is not None,
         pip_value_complete=pip_value_complete,
         pip_value_missing_count=pip_value_missing_count,
     )
@@ -695,20 +679,22 @@ def _live_account_stats_payload_from_inputs(
         # `commission_unknown_count` still reports it.
         "net_pnl_complete": net_pnl is not None,
         # No balance snapshots means equity/drawdown were never measured —
-        # publish null, not the 0.0 the empty walk would fabricate (G22).
-        "max_drawdown": round(max_drawdown, 2) if balances else None,
-        "max_drawdown_pct": round(max_drawdown_pct, 2) if balances else None,
-        "current_balance": round(current_balance, 2) if balances else None,
-        "current_equity": round(current_equity, 2) if balances else None,
+        # publish null, not 0.0 (G22).
+        "max_drawdown": round(balance_summary.max_drawdown, 2) if balance_summary else None,
+        "max_drawdown_pct": (
+            round(balance_summary.max_drawdown_pct, 2) if balance_summary else None
+        ),
+        "current_balance": round(balance_summary.balance, 2) if balance_summary else None,
+        "current_equity": round(balance_summary.equity, 2) if balance_summary else None,
     }
 
 
 def live_account_stats_payload(account_id: str) -> dict[str, Any]:
-    balances, execution_rows = load_live_account_stats_inputs(account_id)
+    balance_summary, execution_rows = load_live_account_stats_inputs(account_id)
     broker = get_live_account_broker(account_id)
     return _live_account_stats_payload_from_inputs(
         account_id,
-        balances,
+        balance_summary,
         execution_rows,
         pip_value_required=pip_value_required_for_broker(broker),
         per_deployment=deployment_books_for_broker(broker),

@@ -83,7 +83,7 @@ def _payload(monkeypatch, rows, *, broker: str = "alpaca") -> dict[str, Any]:
 
 def _stats(monkeypatch, rows, *, broker: str = "alpaca") -> dict[str, Any]:
     monkeypatch.setattr(
-        live_stats, "load_live_account_stats_inputs", lambda _account: ([], rows)
+        live_stats, "load_live_account_stats_inputs", lambda _account: (None, rows)
     )
     monkeypatch.setattr(live_stats, "get_live_account_broker", lambda _account: broker)
     return live_stats.live_account_stats_payload(ACCOUNT)

@@ -125,25 +125,17 @@ def test_sub_threshold_residual_flip_via_opposite_fill():
 
 def test_stats_endpoint_payload_uses_flat_threshold_math(monkeypatch):
     """End-to-end: /api/live/stats must reflect dust-flat close semantics."""
-    import uuid
-    from datetime import datetime, timezone
 
     from fastapi.testclient import TestClient
 
     import viewer.live_stats as live_stats_module
     import viewer.main as viewer_main_module
-    from shared.models import LiveBalanceRecord
+    from live_runner.ledger.store import LiveBalanceSummary
 
     account_id = "acc-flat"
-    balances = [
-        LiveBalanceRecord(
-            id=uuid.uuid4(),
-            account_id=account_id,
-            timestamp=datetime(2026, 1, 1, 10, 0, tzinfo=timezone.utc),
-            balance=1000.0,
-            equity=1000.0,
-        ),
-    ]
+    balance_summary = LiveBalanceSummary(
+        balance=1000.0, equity=1000.0, max_drawdown=0.0, max_drawdown_pct=0.0
+    )
     execution_rows = [
         _row("AAPL", "buy", 100.0, 1.0, 1),
         _row("AAPL", "sell", 110.0, 1.0 + 1e-9, 2),
@@ -151,7 +143,7 @@ def test_stats_endpoint_payload_uses_flat_threshold_math(monkeypatch):
     monkeypatch.setattr(
         live_stats_module,
         "load_live_account_stats_inputs",
-        lambda _account_id: (balances, execution_rows),
+        lambda _account_id: (balance_summary, execution_rows),
     )
 
     client = TestClient(viewer_main_module.app)

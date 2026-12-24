@@ -8,6 +8,7 @@ balances and dashboard requests.
 from __future__ import annotations
 
 import random
+import sqlite3
 from datetime import datetime, timedelta, timezone
 from typing import Any
 from uuid import UUID
@@ -21,7 +22,7 @@ from sqlmodel import Session, col, select
 import viewer.live_stats as live_stats
 import viewer.main as viewer_main_module
 from live_runner.accounts_store import list_live_balances, save_live_balance
-from live_runner.ledger.store import load_live_account_stats_inputs
+from live_runner.ledger.store import LiveBalanceSummary, load_live_account_stats_inputs
 from shared.db import core as db_core
 from shared.db.live_models import LiveBalanceModel
 from shared.models import LiveBalanceRecord
@@ -44,6 +45,8 @@ def _history(account_id: str, shape: str) -> list[LiveBalanceRecord]:
             when = start + timedelta(seconds=30 * index, microseconds=rng.randrange(1_000_000))
         if shape == "non_positive":
             value = rng.uniform(-500.0, 500.0) if index > 20 else 0.0
+        elif shape == "never_positive":
+            value = rng.uniform(-500.0, 0.0)
         elif shape == "monotonic_up":
             value += rng.uniform(0.0, 5.0)
         else:
@@ -79,6 +82,24 @@ def _full_records(account_id: str) -> list[LiveBalanceRecord]:
     return [row.to_live_balance() for row in rows]
 
 
+def _walked_summary(rows: list[LiveBalanceRecord]) -> LiveBalanceSummary | None:
+    """The previous computation: one Python step per snapshot, oldest first."""
+    if not rows:
+        return None
+    peak = max_drawdown = max_drawdown_pct = 0.0
+    for row in rows:
+        peak = max(peak, row.balance)
+        if peak > 0:
+            max_drawdown = max(max_drawdown, peak - row.balance)
+            max_drawdown_pct = max(max_drawdown_pct, (peak - row.balance) / peak * 100.0)
+    return LiveBalanceSummary(
+        balance=rows[-1].balance,
+        equity=rows[-1].equity,
+        max_drawdown=max_drawdown,
+        max_drawdown_pct=max_drawdown_pct,
+    )
+
+
 SHAPES = [
     "empty",
     "one_row",
@@ -86,6 +107,7 @@ SHAPES = [
     "gaps",
     "tied_timestamps",
     "non_positive",
+    "never_positive",
     "monotonic_up",
 ]
 
@@ -100,8 +122,9 @@ def test_stats_and_balance_payloads_match_the_full_record_read(isolated_db, monk
     reference_rows = _full_records("acct")
     execution_rows = load_live_account_stats_inputs("acct")[1]
     assert stats == live_stats._live_account_stats_payload_from_inputs(
-        "acct", reference_rows, execution_rows, pip_value_required=False
+        "acct", _walked_summary(reference_rows), execution_rows, pip_value_required=False
     )
+    assert load_live_account_stats_inputs("acct")[0] == _walked_summary(reference_rows)
     import viewer.routers.live as live_router
 
     monkeypatch.setattr(live_router, "list_live_balances", _full_records)
@@ -119,31 +142,37 @@ def test_balance_reads_build_no_orm_objects(isolated_db):
     event.listen(LiveBalanceModel, "load", _count)
     try:
         assert len(list_live_balances("acct")) == 400
-        assert len(load_live_account_stats_inputs("acct")[0]) == 400
+        assert load_live_account_stats_inputs("acct")[0] is not None
     finally:
         event.remove(LiveBalanceModel, "load", _count)
     assert loaded == []
 
 
-def test_stats_read_only_balance_and_equity(isolated_db):
-    _seed(_history("acct", "walk"))
-    statements: list[str] = []
+def test_stats_fetch_the_same_number_of_rows_for_any_history(isolated_db):
+    """SQLite takes the interpreter lock once per fetched row, so the history must not be
+    fetched: 140,000 rows took 20 s next to one busy thread (#786)."""
+    _seed(_history("acct", "walk") + _history("short", "one_row"))
+    db_core.get_engine().dispose()
+    fetched: list[Any] = []
 
-    def _record(_conn, _cursor, statement, _params, _context, _many) -> None:
-        if "FROM live_balances" in statement:
-            statements.append(statement)
+    def _count_rows(connection: Any, _record: Any) -> None:
+        def _row(cursor: sqlite3.Cursor, row: tuple[Any, ...]) -> tuple[Any, ...]:
+            fetched.append(row)
+            return row
 
-    event.listen(db_core.get_engine(), "before_cursor_execute", _record)
+        connection.row_factory = _row
+
+    event.listen(db_core.get_engine(), "connect", _count_rows)
     try:
+        load_live_account_stats_inputs("short")
+        short = len(fetched)
         load_live_account_stats_inputs("acct")
     finally:
-        event.remove(db_core.get_engine(), "before_cursor_execute", _record)
+        event.remove(db_core.get_engine(), "connect", _count_rows)
+        db_core.get_engine().dispose()
 
-    assert len(statements) == 1
-    selected = statements[0].split("FROM")[0]
-    assert "balance" in selected and "equity" in selected
-    assert "timestamp" not in selected and "account_id" not in selected
-
+    assert short > 0
+    assert len(fetched) - short == short
 
 def test_balance_ids_are_canonical_uuid_strings(isolated_db):
     record = _history("acct", "one_row")[0]
@@ -186,3 +215,25 @@ def test_an_existing_database_gets_the_account_history_index(isolated_db):
     plan = _balance_plan()
     assert BALANCE_INDEX in plan
     assert "TEMP B-TREE" not in plan
+
+
+def test_drawdown_is_measured_from_the_running_peak(isolated_db):
+    start = datetime(2026, 1, 1, tzinfo=timezone.utc)
+    _seed(
+        [
+            LiveBalanceRecord(
+                account_id="acct",
+                timestamp=start + timedelta(minutes=minute),
+                balance=balance,
+                equity=balance + 10.0,
+            )
+            for minute, balance in enumerate([1000.0, 1100.0, 880.0, 2200.0, 1950.0])
+        ]
+    )
+
+    # 1100 -> 880 is the larger fall in percent, 2200 -> 1950 the larger one in money.
+    summary = load_live_account_stats_inputs("acct")[0]
+    assert summary is not None
+    assert (summary.balance, summary.equity) == (1950.0, 1960.0)
+    assert summary.max_drawdown == 250.0
+    assert summary.max_drawdown_pct == pytest.approx(20.0)

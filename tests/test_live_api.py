@@ -20,6 +20,7 @@ import viewer.routers.verification
 import viewer.routers.ws
 from live_runner.accounts_store import ensure_live_account
 from live_runner.broker_order_conflicts import CONFLICT_SCAN_LIMIT
+from live_runner.ledger.store import LiveBalanceSummary
 from shared.db import core as _db_core
 from shared.db import models as _db_models
 from shared.db.live_models import LiveAccountModel
@@ -58,6 +59,9 @@ def test_live_endpoints_return_expected_payloads(monkeypatch, isolated_db):
             signal_config={},
         )
     ]
+    balance_summary = LiveBalanceSummary(
+        balance=10_000.0, equity=10_010.0, max_drawdown=0.0, max_drawdown_pct=0.0
+    )
     balance = LiveBalanceRecord(
         id=uuid4(),
         account_id=account_id,
@@ -115,7 +119,7 @@ def test_live_endpoints_return_expected_payloads(monkeypatch, isolated_db):
         viewer.live_stats,
         "load_live_account_stats_inputs",
         lambda _account_id: (
-            [balance] if _account_id == account_id else [],
+            balance_summary if _account_id == account_id else None,
             [execution_row] if _account_id == account_id else [],
         ),
     )
@@ -139,7 +143,7 @@ def test_live_endpoints_return_expected_payloads(monkeypatch, isolated_db):
         viewer.live_stats,
         "load_live_account_stats_inputs",
         lambda _account_id: (
-            [balance],
+            balance_summary,
             [
                 {
                     "signal_id": signal_id,
@@ -1371,7 +1375,7 @@ def test_live_stats_endpoint_returns_defaults_for_missing_data(monkeypatch):
     monkeypatch.setattr(
         viewer.live_stats,
         "load_live_account_stats_inputs",
-        lambda _account_id: ([], []),
+        lambda _account_id: (None, []),
     )
 
     client = TestClient(viewer_main_module.app)
@@ -1405,36 +1409,9 @@ def test_live_stats_endpoint_uses_realized_pnl_and_balance_drawdown(monkeypatch)
     )
 
     account_id = "acc-1"
-    balances = [
-        LiveBalanceRecord(
-            id=uuid4(),
-            account_id=account_id,
-            timestamp=datetime(2026, 1, 1, 10, 0, tzinfo=timezone.utc),
-            balance=1000.0,
-            equity=1000.0,
-        ),
-        LiveBalanceRecord(
-            id=uuid4(),
-            account_id=account_id,
-            timestamp=datetime(2026, 1, 1, 11, 0, tzinfo=timezone.utc),
-            balance=1100.0,
-            equity=1110.0,
-        ),
-        LiveBalanceRecord(
-            id=uuid4(),
-            account_id=account_id,
-            timestamp=datetime(2026, 1, 1, 12, 0, tzinfo=timezone.utc),
-            balance=880.0,
-            equity=900.0,
-        ),
-        LiveBalanceRecord(
-            id=uuid4(),
-            account_id=account_id,
-            timestamp=datetime(2026, 1, 1, 13, 0, tzinfo=timezone.utc),
-            balance=950.0,
-            equity=960.0,
-        ),
-    ]
+    balance_summary = LiveBalanceSummary(
+        balance=950.0, equity=960.0, max_drawdown=220.0, max_drawdown_pct=20.0
+    )
 
     execution_rows = [
         {
@@ -1476,7 +1453,7 @@ def test_live_stats_endpoint_uses_realized_pnl_and_balance_drawdown(monkeypatch)
     monkeypatch.setattr(
         viewer.live_stats,
         "load_live_account_stats_inputs",
-        lambda _account_id: (balances, execution_rows),
+        lambda _account_id: (balance_summary, execution_rows),
     )
 
     client = TestClient(viewer_main_module.app)
