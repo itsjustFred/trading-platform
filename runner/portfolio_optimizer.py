@@ -486,11 +486,18 @@ def _period_percentage_returns(equity_matrix: np.ndarray) -> np.ndarray:
 
 
 def _compute_correlation_matrix(returns: np.ndarray) -> np.ndarray:
-    """Compute correlation matrix of strategy returns."""
+    """Compute correlation matrix of strategy returns.
+
+    A component without variance (no trade in the window) correlates with
+    nothing, but its diagonal stays 1: a 0 there would turn the diversification
+    penalty into a bonus for holding it.
+    """
     if returns.shape[0] < 2 or returns.shape[1] < 2:
         return np.eye(returns.shape[1])
-    corr = np.corrcoef(returns.T)
-    return np.nan_to_num(corr, nan=0.0)
+    with np.errstate(divide="ignore", invalid="ignore"):
+        corr = np.nan_to_num(np.corrcoef(returns.T), nan=0.0)
+    np.fill_diagonal(corr, 1.0)
+    return corr
 
 
 def _portfolio_sharpe_from_weights(
