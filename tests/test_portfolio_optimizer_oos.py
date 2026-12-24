@@ -1,6 +1,9 @@
 """Tests for portfolio optimizer OOS (Out-of-Sample) validation feature."""
 
+import warnings
+
 import numpy as np
+import optuna
 import pytest
 
 import shared.backtest_store as _backtest_store
@@ -509,6 +512,34 @@ def test_compute_correlation_matrix_multiple_strategies() -> None:
     # Diagonal should be 1.0 (use np.isclose for floating point)
     assert np.isclose(corr[0, 0], 1.0)
     assert np.isclose(corr[1, 1], 1.0)
+
+
+def test_a_flat_component_correlates_with_itself_and_with_nothing_else() -> None:
+    """A component without a trade has no defined correlation; its own diagonal is still 1."""
+    returns = np.array([[0.0, 0.02, 0.01], [0.0, 0.01, 0.02], [0.0, 0.03, 0.01]])
+
+    with warnings.catch_warnings():
+        warnings.simplefilter("error")
+        corr = _compute_correlation_matrix(returns)
+
+    assert np.array_equal(np.diag(corr), np.ones(3))
+    assert corr[0, 1] == corr[0, 2] == corr[1, 0] == corr[2, 0] == 0.0
+    assert corr[1, 2] == pytest.approx(np.corrcoef(returns[:, 1], returns[:, 2])[0, 1])
+
+
+def test_the_weight_search_gives_a_flat_component_no_bonus() -> None:
+    """Holding a component that never traded must not outrank a profitable one."""
+    moves = [0.010, -0.006, 0.004, -0.007] * 10
+    winner = 100_000.0 * np.cumprod([1.0, *(1.0 + move for move in moves)])
+    matrix = np.column_stack([np.full(len(winner), 100_000.0), winner])
+    objective = _build_objective(["flat", "winner"], matrix, _period_percentage_returns(matrix))
+
+    def score(flat: float, traded: float) -> float:
+        trial = optuna.trial.FixedTrial({"weight_0": flat, "weight_1": traded})
+        return -objective(trial)
+
+    assert score(1.0, 0.0) == 0.0
+    assert score(0.0, 1.0) > 0.0
 
 
 def test_portfolio_sharpe_from_weights_empty() -> None:
