@@ -49,6 +49,7 @@ from runner.grid_identity import (
     identity_from_result_meta,
     identity_matches,
     strategy_imports,
+    strategy_source_sha256,
 )
 from runner.job import JobSpec, JobSpecError, ManifestMismatchError, run_job
 from runner.job_grid import (
@@ -382,6 +383,27 @@ def _cell_identity(
         rules=request.rules,
         imports=imports,
     )
+
+
+def _executed_code(
+    request: "CellRequest", source_before: str | None, imports: Mapping[str, Any]
+) -> dict[str, Any]:
+    """The identity entries for the code of a finished cell (#911).
+
+    ``source_before`` is the strategy file's hash from before the run. A file
+    that differs since then leaves open which version ran: it gets no hash, so
+    the cell is stored but never reused.
+    """
+    source = strategy_source_sha256(request.strategy)
+    if source != source_before:
+        logger.warning(
+            "backtest_grid: %s changed while its cell %s %s ran; the next --resume recomputes it",
+            request.strategy,
+            request.symbol,
+            request.timeframe,
+        )
+        source = None
+    return {**imports, "strategy_sha256": source}
 
 
 def _stamp_cell_identity(
@@ -831,6 +853,7 @@ def _finalize_cell_artifact(
     *,
     start_date: str,
     end_date: str,
+    source_before: str | None,
 ) -> tuple[dict[str, Any], bool]:
     """Stamp identity/provenance, attach equity and stats, persist the artifact.
 
@@ -847,7 +870,9 @@ def _finalize_cell_artifact(
         request,
         start_date,
         end_date,
-        imports=strategy_imports(request.strategy, executed_here=True),
+        imports=_executed_code(
+            request, source_before, strategy_imports(request.strategy, executed_here=True)
+        ),
     )
     meta_data = (
         backtest_result.meta.data
@@ -980,6 +1005,7 @@ def _run_backtest_in_process_body(
     """
     routing = {} if routing is None else routing
     strategy = request.strategy
+    source_before = strategy_source_sha256(strategy)
     require_generated_strategy_approval(strategy)
     symbol = request.symbol
     timeframe = request.timeframe
@@ -1052,6 +1078,7 @@ def _run_backtest_in_process_body(
         routing,
         start_date=start_date,
         end_date=end_date,
+        source_before=source_before,
     )
 
     return {
@@ -1195,6 +1222,7 @@ def run_one_backtest(
         rules=request.rules,
     )
     result["cmd"] = " ".join(cmd)
+    source_before = strategy_source_sha256(strategy)
     imports = strategy_imports(strategy)
 
     env = build_backtest_child_env()
@@ -1223,7 +1251,12 @@ def run_one_backtest(
             # and a later --resume rebuilds the marker from the artifact.
             if strategy_imports(strategy) != imports:
                 imports = {UNRESOLVED_IMPORTS_KEY: "an imported module changed during the run"}
-            identity = _cell_identity(request, resolved_start, resolved_end, imports=imports)
+            identity = _cell_identity(
+                request,
+                resolved_start,
+                resolved_end,
+                imports=_executed_code(request, source_before, imports),
+            )
             sqlite_persisted = _stamp_cell_identity(
                 path,
                 identity,

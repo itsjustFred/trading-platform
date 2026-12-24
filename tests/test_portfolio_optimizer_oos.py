@@ -8,6 +8,7 @@ import pytest
 
 import shared.backtest_store as _backtest_store
 from runner.portfolio_optimizer import (
+    OOS_RISK_METRIC_KEYS,
     StrategyEquityPoint,
     _align_equity_curves,
     _build_objective,
@@ -30,8 +31,10 @@ from runner.portfolio_optimizer import (
     _weighted_correlation_penalty,
     daily_observation_count,
     optimize_portfolio_allocation,
+    withhold_oos_risk_metrics,
 )
-from shared.models import BacktestMeta, BacktestResult, EquityPoint
+from runner.stats import compute_stats
+from shared.models import BacktestMeta, BacktestResult, EquityPoint, Trade, TradeExit
 
 
 def test_normalize_equity_matrix_uses_each_strategy_baseline() -> None:
@@ -1560,3 +1563,52 @@ def test_unparseable_equity_point_error_names_the_backtest() -> None:
 
     with pytest.raises(ValueError, match="bt-bad-point"):
         _equity_points_from_result(result)
+
+
+def test_withheld_oos_keys_are_exactly_the_decided_ones() -> None:
+    """Spelled out, not derived: changing what an undersized holdout hides is a decision (#695)."""
+    assert OOS_RISK_METRIC_KEYS == {
+        "sharpe_ratio",
+        "sortino_ratio",
+        "calmar_ratio",
+        "max_drawdown_pct",
+        "psr",
+        "sharpe",
+        "sortino",
+        "calmar",
+        "max_drawdown",
+        "deflated_sharpe_ratio",
+    }
+
+
+def test_withholding_keeps_every_other_computed_stat_unchanged() -> None:
+    trade = Trade(
+        id=1,
+        symbol="X",
+        direction="LONG",
+        entry_time="2024-01-02T00:00:00Z",
+        entry_price=100.0,
+        quantity=10,
+        exits=[TradeExit(time="2024-01-04T00:00:00Z", price=95.0, quantity=10)],
+        pnl=-50.0,
+        holding_bars=2,
+    )
+    # Eleven daily returns: ``compute_stats`` leaves ``psr`` out below ten.
+    days = (2, 3, 4, 5, 8, 9, 10, 11, 12, 16, 17, 18)
+    steps = (0, 200, -50, 100, -100, 300, 250, 400, 150, 350, 300, 450)
+    curve = [
+        EquityPoint(time=f"2024-01-{day:02d}T00:00:00Z", equity=100_000.0 + step)
+        for day, step in zip(days, steps, strict=True)
+    ]
+    stats = compute_stats([trade], equity_curve=curve)
+
+    kept = withhold_oos_risk_metrics(stats)
+
+    assert stats.keys() - kept.keys() == {
+        "sharpe_ratio",
+        "sortino_ratio",
+        "calmar_ratio",
+        "max_drawdown_pct",
+        "psr",
+    }
+    assert kept == {key: stats[key] for key in kept}

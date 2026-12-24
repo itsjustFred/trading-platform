@@ -133,8 +133,9 @@ the module. Three details:
   entry either and are recomputed once on the next `--resume`.
 - When the imports cannot be resolved (a syntax error in a module, a relative import
   above the repository, a file beside the strategy imported by its bare name), the
-  cell is always recomputed. The same holds for a cell during whose run an imported
-  module changed: it is stored, but the next `--resume` recomputes it.
+  cell is always recomputed. The same holds for a cell during whose run the strategy
+  file (#911) or an imported module changed: it is stored, but the next `--resume`
+  recomputes it.
 - Only `import` statements are seen. A module loaded with `importlib`, or a file the
   strategy finds through `__file__`, is not covered. Engine code is covered by the
   two versions above, not by its content. Use a fresh output directory after
@@ -190,6 +191,9 @@ python scripts/generate_matrix_grid_overview.py --base <output dir> --out <file>
 ```
 
 Without `--out` it writes into the checkout the script lives in.
+
+The PSR column is the one stored in the cell's artifact. A cell whose artifact has
+none shows "—"; it is not estimated from the trades (#282).
 
 ## Normal single backtests
 

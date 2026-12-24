@@ -14,8 +14,10 @@ import datetime as dt
 import logging
 import math
 from collections.abc import Mapping, Sequence
+from enum import Enum
 from functools import lru_cache
 from pathlib import Path
+from types import MappingProxyType
 from typing import Any
 
 import pandas as pd
@@ -47,6 +49,9 @@ DEFAULT_RISK_FREE_RATE = 0.0
 #: of the grid identity (``runner.grid_identity``), so an artifact computed
 #: under another convention is never reused or ranked against a current one.
 #:
+#: Portfolio optimizations and walk-forward reports carry it too (#282). Nothing
+#: refuses an old one there; a report without it was computed under older rules.
+#:
 #: 1 (implicit): in-process grid cells annualised by symbol shape.
 #: 2: every cell uses the canonical stats with the manifest asset class (#596).
 STATS_CONVENTION_VERSION = 2
@@ -58,6 +63,65 @@ STATS_CONVENTION_VERSION = 2
 #: the other ways a frequency can be unknown.
 UNKNOWN_RETURN_FREQUENCY = "unknown"
 UNPARSEABLE_EQUITY_TIMESTAMPS = "unparseable_equity_timestamps"
+
+
+class StatSampleValidity(Enum):
+    """Whether a statistic still means something on a short sample (#133, #695)."""
+
+    #: Describes what happened in the run (counts, PnL, returns) or how it was
+    #: measured. True for any sample length, so it is never withheld.
+    FACTUAL = "factual"
+    #: An estimate that is noise on too few daily observations. Withheld from an
+    #: undersized out-of-sample holdout.
+    SAMPLE_SIZE_DEPENDENT = "sample_size_dependent"
+    #: Sample-size dependent too, but currently NOT withheld: withholding it
+    #: changes what the optimizer and walk-forward store. Decision open in #695.
+    SAMPLE_SIZE_DEPENDENT_UNDECIDED = "sample_size_dependent_undecided"
+
+
+#: Sample validity of every key ``compute_stats`` emits, ``extras`` included. A
+#: new metric needs an entry here; ``tests/test_stats.py`` fails without one.
+#: ``runner/portfolio_optimizer.py::OOS_RISK_METRIC_KEYS`` is derived from it.
+STAT_SAMPLE_VALIDITY: Mapping[str, StatSampleValidity] = MappingProxyType(
+    {
+        "sharpe_ratio": StatSampleValidity.SAMPLE_SIZE_DEPENDENT,
+        "sortino_ratio": StatSampleValidity.SAMPLE_SIZE_DEPENDENT,
+        "calmar_ratio": StatSampleValidity.SAMPLE_SIZE_DEPENDENT,
+        "max_drawdown_pct": StatSampleValidity.SAMPLE_SIZE_DEPENDENT,
+        "psr": StatSampleValidity.SAMPLE_SIZE_DEPENDENT,
+        # t-test on the same daily returns as the Sharpe ratio.
+        "p_value": StatSampleValidity.SAMPLE_SIZE_DEPENDENT_UNDECIDED,
+        # Balance counterpart of the withheld ``max_drawdown_pct``.
+        "max_drawdown_realized_pct": StatSampleValidity.SAMPLE_SIZE_DEPENDENT_UNDECIDED,
+        # Extrapolates a few days to a year; numerator of ``calmar_ratio``.
+        "cagr": StatSampleValidity.SAMPLE_SIZE_DEPENDENT_UNDECIDED,
+        "max_drawdown_duration": StatSampleValidity.SAMPLE_SIZE_DEPENDENT_UNDECIDED,
+        # Trade figures. ``win_rate`` and ``profit_factor`` are thin on few
+        # TRADES, which a minimum of daily observations does not measure;
+        # ``total_trades`` is published next to them.
+        "total_trades": StatSampleValidity.FACTUAL,
+        "winners": StatSampleValidity.FACTUAL,
+        "losers": StatSampleValidity.FACTUAL,
+        "win_rate": StatSampleValidity.FACTUAL,
+        "profit_factor": StatSampleValidity.FACTUAL,
+        "total_pnl": StatSampleValidity.FACTUAL,
+        "avg_winner": StatSampleValidity.FACTUAL,
+        "avg_loser": StatSampleValidity.FACTUAL,
+        "max_consecutive_wins": StatSampleValidity.FACTUAL,
+        "max_consecutive_losses": StatSampleValidity.FACTUAL,
+        "avg_holding_bars": StatSampleValidity.FACTUAL,
+        # Not annualised: the return the account really made.
+        "total_return": StatSampleValidity.FACTUAL,
+        # How the run was measured.
+        "risk_free_rate": StatSampleValidity.FACTUAL,
+        "undefined_metrics": StatSampleValidity.FACTUAL,
+        "equity_return_frequency": StatSampleValidity.FACTUAL,
+        "equity_return_periods_per_year": StatSampleValidity.FACTUAL,
+        "duplicate_equity_timestamps": StatSampleValidity.FACTUAL,
+        "ruined": StatSampleValidity.FACTUAL,
+        "ruin_time": StatSampleValidity.FACTUAL,
+    }
+)
 
 try:
     import quantstats as qs
@@ -809,6 +873,50 @@ def _equity_to_returns_series(equity_curve: list[EquityPoint]) -> pd.Series | No
     return returns.replace([math.inf, -math.inf], pd.NA).dropna()
 
 
+def daily_returns_from_equity_series(
+    series: pd.Series, trading_dates: set[dt.date] | None
+) -> pd.Series:
+    """Daily returns of a time-sorted equity series on ``trading_dates``.
+
+    The rules are those of ``_daily_returns_series_from_equity_curve``. Callers
+    that evaluate many curves over the same timestamps (the portfolio weight
+    search) use it directly instead of parsing the timestamps every time.
+    """
+    series = series.groupby(level=0).last()
+    daily_equity = series.resample("D").last().ffill()
+    if trading_dates is not None:
+        last_observed_day = daily_equity.index[-1]
+        keep = [
+            timestamp.date() in trading_dates or timestamp == last_observed_day
+            for timestamp in daily_equity.index
+        ]
+        daily_equity = daily_equity.loc[keep]
+    previous = daily_equity.shift(1)
+    # The curve's first observation is the OPENING equity of its first day,
+    # and therefore the base of that day's return. Resampling to the last
+    # observation of each day drops it whenever the same day also carries a
+    # close (the daily build writes an inception point at 00:00 and a close
+    # at 23:59:59.999999), which silently deleted the first day's return:
+    # three trading days produced two returns, and the one that vanished was
+    # the first — so a first-day loss never reached Sharpe or Sortino and
+    # both came out too high. Only a day that actually has a later
+    # observation gets this base; a day with a single point has no return to
+    # measure and must not be given a synthetic flat one.
+    first_day = series.index[0].normalize()
+    observations_on_first_day = int((series.index.normalize() == first_day).sum())
+    if daily_equity.index[0] == first_day:
+        if observations_on_first_day >= 2:
+            previous.iloc[0] = float(series.iloc[0])
+    else:
+        # The first kept day is not the curve's first day (leading
+        # venue-closed days were filtered out): measure its return from
+        # the curve's opening equity so P&L accrued before it is not lost.
+        previous.iloc[0] = float(series.iloc[0])
+    returns = (daily_equity - previous) / previous
+    returns.loc[previous <= 0] = pd.NA
+    return returns.replace([math.inf, -math.inf], pd.NA).dropna()
+
+
 def _daily_returns_series_from_equity_curve(
     equity_curve: list[EquityPoint],
     *,
@@ -842,39 +950,7 @@ def _daily_returns_series_from_equity_curve(
             [point.time for point in equity_curve], utc=True, format="ISO8601"
         )
         series = pd.Series(equities, index=timestamps, dtype=float).sort_index(kind="stable")
-        series = series.groupby(level=0).last()
-        daily_equity = series.resample("D").last().ffill()
-        if trading_dates is not None:
-            last_observed_day = daily_equity.index[-1]
-            keep = [
-                timestamp.date() in trading_dates or timestamp == last_observed_day
-                for timestamp in daily_equity.index
-            ]
-            daily_equity = daily_equity.loc[keep]
-        previous = daily_equity.shift(1)
-        # The curve's first observation is the OPENING equity of its first day,
-        # and therefore the base of that day's return. Resampling to the last
-        # observation of each day drops it whenever the same day also carries a
-        # close (the daily build writes an inception point at 00:00 and a close
-        # at 23:59:59.999999), which silently deleted the first day's return:
-        # three trading days produced two returns, and the one that vanished was
-        # the first — so a first-day loss never reached Sharpe or Sortino and
-        # both came out too high. Only a day that actually has a later
-        # observation gets this base; a day with a single point has no return to
-        # measure and must not be given a synthetic flat one.
-        first_day = series.index[0].normalize()
-        observations_on_first_day = int((series.index.normalize() == first_day).sum())
-        if daily_equity.index[0] == first_day:
-            if observations_on_first_day >= 2:
-                previous.iloc[0] = float(series.iloc[0])
-        else:
-            # The first kept day is not the curve's first day (leading
-            # venue-closed days were filtered out): measure its return from
-            # the curve's opening equity so P&L accrued before it is not lost.
-            previous.iloc[0] = float(series.iloc[0])
-        returns = (daily_equity - previous) / previous
-        returns.loc[previous <= 0] = pd.NA
-        returns = returns.replace([math.inf, -math.inf], pd.NA).dropna()
+        returns = daily_returns_from_equity_series(series, trading_dates)
         return returns if not returns.empty else None
     except Exception:  # except-kind: best-effort - falls back to the raw equity returns below
         logger.debug("Could not build daily returns series from equity curve", exc_info=True)
@@ -1053,6 +1129,26 @@ def _resolve_return_convention(
                     trading_dates.add(day)
                 day += dt.timedelta(days=1)
     return periods, trading_dates
+
+
+def portfolio_return_convention(
+    equity_curve: list[EquityPoint], venues: Sequence[Mapping[str, Any]]
+) -> tuple[float, set[dt.date] | None]:
+    """The convention of one backtest that trades the symbols of every component.
+
+    ``venues`` holds one ``_result_venue_context`` per component. As for the
+    symbols of a single book (``_resolve_return_convention``), a day counts when
+    any component trades, and 365 applies only when all of them are 24/7 (#282).
+    """
+    conventions = [
+        _resolve_return_convention(equity_curve=equity_curve, **venue) for venue in venues
+    ]
+    trading_dates: set[dt.date] = set()
+    for _periods, dates in conventions:
+        if dates is None:
+            return DAILY_RETURN_PERIODS_PER_YEAR, None
+        trading_dates |= dates
+    return min(periods for periods, _dates in conventions), trading_dates
 
 
 def net_trade_pnl(trade: Trade) -> float:
