@@ -123,6 +123,23 @@ def released_stop_qty(marker: Mapping[str, Any]) -> float:
     return sum(stops) or _positive(marker.get("position_qty")) or 0.0
 
 
+def marker_levels_are_single(marker: Mapping[str, Any]) -> bool:
+    """Whether the marker's own levels name every kind of protection it recorded.
+
+    A kind whose orders sat at different prices leaves its level empty.
+    """
+    level_of = {"stop": "stop_price", "tp": "take_profit_price"}
+    rows = marker.get("protection")
+    kinds = [
+        row.get("kind")
+        for row in (rows if isinstance(rows, list) else [])
+        if isinstance(row, Mapping)
+    ]
+    return all(
+        kind in level_of and _positive(marker.get(level_of[kind])) is not None for kind in kinds
+    )
+
+
 def exit_shortfall(
     marker: Mapping[str, Any], stops: Sequence[RefusedStop], *, exit_filled: float
 ) -> float:

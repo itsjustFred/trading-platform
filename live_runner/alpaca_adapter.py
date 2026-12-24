@@ -128,6 +128,7 @@ from live_runner.refused_stops import (
     StopPlacementFailure,
     add_refused_stop,
     exit_shortfall,
+    marker_levels_are_single,
     parse_refused_stops,
     reduce_closed_stops,
     refusal_says_through_market,
@@ -5428,6 +5429,7 @@ class AlpacaLiveAdapter(BaseLiveAdapter):
         if candidates and uncovered > self.position_qty_tolerance(symbol):
             return await self._top_up_exit_protection(
                 client,
+                row,
                 marker,
                 symbol=symbol,
                 side=side,
@@ -6405,6 +6407,7 @@ class AlpacaLiveAdapter(BaseLiveAdapter):
     async def _top_up_exit_protection(
         self,
         client: Any,
+        row: Mapping[str, Any],
         marker: Mapping[str, Any],
         *,
         symbol: str,
@@ -6414,6 +6417,10 @@ class AlpacaLiveAdapter(BaseLiveAdapter):
         signal_id: str,
     ) -> str:
         """Close a protection quantity gap left by an under-filled exit.
+
+        Every marker a real exit writes lists its protection per candidate;
+        its scalar levels are the ones all candidates share. They are used
+        when they name every recorded kind and the exit explains the gap.
 
         The re-place after a partial exit covers only the planned remainder;
         if the exit then expires or fills short, the difference is naked.
@@ -6446,13 +6453,22 @@ class AlpacaLiveAdapter(BaseLiveAdapter):
             for item in (marker.get("protection") or [])
             if isinstance(item, Mapping)
         ]
-        if recorded_items:
+        problem = ""
+        if recorded_items and not marker_levels_are_single(marker):
+            problem = "the recorded protection is per-candidate (ambiguous levels)"
+        elif recorded_items:
+            _settled, exit_filled = await self._marker_exit_outcome(client, row)
+            unsold = float(marker.get("exit_qty") or 0.0) - exit_filled
+            if uncovered - unsold > self.position_qty_tolerance(symbol):
+                # Bare shares the exit does not explain can be a sibling's.
+                problem = f"the exit left only {max(unsold, 0.0):.8g} shares unsold"
+        if problem:
             logger.error(
                 "ALERT: Alpaca exit re-protection for %s under-filled and "
-                "the recorded protection is per-candidate (ambiguous "
-                "levels); %.8g shares are unprotected - reconcile manually. "
+                "%s; %.8g shares are unprotected - reconcile manually. "
                 "The marker stays pending",
                 symbol,
+                problem,
                 uncovered,
                 extra={
                     "data": {
