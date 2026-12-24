@@ -8,6 +8,7 @@ the regression surface is the fallback script
 `scripts/run_risk_parity_backtest.py`.
 """
 
+import warnings
 from pathlib import Path
 
 import numpy as np
@@ -87,6 +88,26 @@ def test_detect_correlation_regime():
     crisis_returns = np.hstack([historical, recent_crisis])
     regime = detect_correlation_regime(crisis_returns)
     assert regime in ("elevated", "crisis")
+
+
+@pytest.mark.parametrize("flat_from", [0, 60], ids=["always flat", "halted in the recent window"])
+def test_a_flat_asset_does_not_switch_off_the_correlation_regime(flat_from):
+    historical = _factor_returns(5, 60, beta=0.5, noise=0.008)
+    recent_crisis = _factor_returns(5, 30, beta=0.95, noise=0.002)
+    moving = np.hstack([historical, recent_crisis])
+    halted = np.random.default_rng(5).normal(0, 0.01, 90)
+    halted[flat_from:] = 0.0
+
+    assert detect_correlation_regime(moving) == "crisis"
+    assert detect_correlation_regime(np.vstack([moving, halted])) == "crisis"
+
+
+def test_the_correlation_regime_needs_two_moving_assets():
+    lone = np.vstack([np.zeros(90), np.random.default_rng(5).normal(0, 0.01, 90)])
+
+    with warnings.catch_warnings():
+        warnings.simplefilter("error")
+        assert detect_correlation_regime(lone) == "normal"
 
 
 def test_adjust_for_regime_reduces_equity_in_crisis():
