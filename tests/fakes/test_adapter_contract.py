@@ -97,6 +97,7 @@ ALPACA_OVERRIDES = frozenset(
 #: only the cTrader adapter can name a deployment's own positions.
 #: ``cancel_orders_by_symbol`` keeps its default too: the scoped sweep falls
 #: back to the per-symbol ``cancel_orders`` this adapter does implement.
+#: ``reports_late_pending_fills`` is off by default; the daemon sets it (#580).
 ALPACA_INHERITED = frozenset(
     {
         "account_type",
@@ -106,6 +107,7 @@ ALPACA_INHERITED = frozenset(
         "is_demo",
         "order_placement_account_id",
         "order_placement_lock",
+        "reports_late_pending_fills",
         "resolve_exit_position_target",
         "resolve_owned_positions",
     }
@@ -154,7 +156,8 @@ CTRADER_OVERRIDES = frozenset(
 #: (``supports_stop_amendment`` stays ``False`` and the amendment/listing
 #: methods keep their ``NotImplementedError`` defaults), stop prices need no
 #: rounding hook, ``backfill_commissions`` is a no-op, and the order-lock
-#: members keep the base implementation.
+#: members keep the base implementation. ``reports_late_pending_fills`` has no
+#: effect here: the broker itself enforces the expiry.
 CTRADER_INHERITED = frozenset(
     {
         "amend_protective_stop",
@@ -163,6 +166,7 @@ CTRADER_INHERITED = frozenset(
         "list_protective_stops",
         "order_placement_account_id",
         "order_placement_lock",
+        "reports_late_pending_fills",
         "round_stop_price",
         "supports_stop_amendment",
     }

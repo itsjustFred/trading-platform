@@ -8,6 +8,7 @@ import {
   type RankingMetric,
 } from "../../lib/matrixGrid";
 import type { MatrixGridRow } from "../../api/types";
+import { AccountingBadge } from "../../components/AccountingVersion";
 import { TONE_TEXT } from "../../ui/tone";
 
 const TITLES: Record<RankingMetric, string> = {
@@ -35,6 +36,7 @@ function RankingCard({ metric, rows }: Readonly<{ metric: RankingMetric; rows: M
                 <div className="font-mono text-[10px] text-muted-foreground">
                   {row.symbol} · {row.timeframe} · {formatGridNumber(row.total_trades, 0)} trades
                 </div>
+                <AccountingBadge accounting={row.accounting} className="mt-0.5" />
               </div>
               <div className={`font-mono text-sm font-semibold tabular-nums ${TONE_TEXT[tone]}`}>
                 {formatRanking(metric, value)}

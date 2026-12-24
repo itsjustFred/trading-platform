@@ -3194,6 +3194,24 @@ def stamp_live_pending_entry_ended(signal_id: str, ended_at: datetime) -> bool:
     """
     from live_runner.pending_entries import PENDING_ENTRY_ENDED_AT_KEY
 
+    return _stamp_live_signal_metadata_once(
+        signal_id, PENDING_ENTRY_ENDED_AT_KEY, ended_at
+    )
+
+
+def stamp_live_pending_entry_late_fill_alerted(
+    signal_id: str, alerted_at: datetime
+) -> bool:
+    """Record that a pending entry's late fill was alerted (#580); first stamp wins."""
+    from live_runner.pending_entries import PENDING_ENTRY_LATE_FILL_ALERTED_AT_KEY
+
+    return _stamp_live_signal_metadata_once(
+        signal_id, PENDING_ENTRY_LATE_FILL_ALERTED_AT_KEY, alerted_at
+    )
+
+
+def _stamp_live_signal_metadata_once(signal_id: str, key: str, moment: datetime) -> bool:
+    """Write ``moment`` under ``key`` unless the row has one. ``False``: no such row."""
     init_db()
     with get_session() as session:
         session.connection().exec_driver_sql(_SQLITE_BEGIN_IMMEDIATE)
@@ -3201,12 +3219,54 @@ def stamp_live_pending_entry_ended(signal_id: str, ended_at: datetime) -> bool:
         if record is None:
             return False
         metadata = dict(record.metadata_json or {})
-        if PENDING_ENTRY_ENDED_AT_KEY not in metadata:
-            metadata[PENDING_ENTRY_ENDED_AT_KEY] = ended_at.isoformat()
+        if key not in metadata:
+            metadata[key] = moment.isoformat()
             record.metadata_json = metadata
             session.add(record)
             session.commit()
     return True
+
+
+@dataclass(frozen=True)
+class LiveReconciledEntryFill:
+    """A signal and the latest of its fills that Alpaca reconciliation booked (#580).
+
+    ``last_reconciled_fill_at`` is ``None`` when every booked fill came from the
+    trade stream. The broker states no time per recovered fill, so it is the
+    order's fill time, or its last change when it had none.
+    """
+
+    deployment_id: str
+    symbol: str
+    metadata: dict[str, Any]
+    last_reconciled_fill_at: datetime | None
+
+
+def get_live_reconciled_entry_fill(signal_id: str) -> LiveReconciledEntryFill | None:
+    """The signal's :class:`LiveReconciledEntryFill`, or ``None`` when unknown."""
+    normalized_signal_id = str(signal_id or "").strip()
+    init_db()
+    with get_session() as session:
+        record = session.get(LiveSignalModel, normalized_signal_id)
+        if record is None:
+            return None
+        # The key ``AlpacaLiveAdapter._reconcile_signal_fill`` books under.
+        booked_at = session.exec(
+            select(func.max(LiveExecutionModel.timestamp))
+            .where(LiveExecutionModel.signal_id == normalized_signal_id)
+            .where(col(LiveExecutionModel.dedupe_key).like("alpaca:order:%:reconciled:%"))
+        ).one()
+        entry = LiveReconciledEntryFill(
+            deployment_id=str(record.deployment_id),
+            symbol=str(record.symbol),
+            metadata=dict(record.metadata_json or {}),
+            last_reconciled_fill_at=(
+                booked_at.replace(tzinfo=timezone.utc)
+                if booked_at is not None and booked_at.tzinfo is None
+                else booked_at
+            ),
+        )
+    return entry
 
 
 def set_live_signal_broker_order_id(
