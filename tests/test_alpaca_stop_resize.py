@@ -385,19 +385,148 @@ def test_the_resize_defers_while_the_stop_is_through_the_market(monkeypatch) -> 
     assert client.submitted == []
 
 
-def test_a_structural_quote_gap_defers_the_resize_and_warns_once(
-    monkeypatch, caplog
-) -> None:
-    """Crypto: the quote the checks need never comes, so the operator is told once."""
+_CRYPTO = "BTCUSD"
+
+
+class _CryptoClient(_FakeTradingClient):
+    """Alpaca takes ``stop_limit`` but no plain ``stop`` order for crypto."""
+
+    refuse: Exception | None = None
+    lose_response = False
+
+    def __init__(self, **kwargs) -> None:
+        super().__init__(**kwargs)
+        #: Every order sent, refused ones included.
+        self.sent: list[str] = []
+
+    def submit_order(self, order_data):
+        self.sent.append(type(order_data).__name__)
+        if type(order_data).__name__ == "StopOrderRequest":
+            raise RuntimeError("422: invalid order type for crypto order")
+        if self.refuse is not None:
+            raise self.refuse
+        order = super().submit_order(order_data)
+        # The shared double books it as a plain limit order without its ids.
+        booked = self.orders[-1]
+        booked.order_type = "stop_limit"
+        booked.stop_price = float(order_data.stop_price)
+        booked.limit_price = float(order_data.limit_price)
+        booked.client_order_id = order_data.client_order_id
+        if self.lose_response:
+            raise TimeoutError("read timed out")
+        return order
+
+
+def _crypto_stop(
+    monkeypatch,
+    *,
+    order_type: str = "stop_limit",
+    limit_price: float | None = 89_000.0,
+    **ledger,
+):
+    """A stop-limit over 1.35 BTC while 0.5 are held, and no quote feed."""
+    entry_id = str(uuid4())
+    order = _FakeOrder(
+        "crypto-stop-1",
+        _CRYPTO,
+        "sell",
+        order_type=order_type,
+        qty=1.35,
+        stop_price=90_000.0,
+        limit_price=limit_price,
+        client_order_id=f"{entry_id}-reprotect-{uuid4()}",
+    )
+    client = _CryptoClient(positions=[_FakePosition(_CRYPTO, 0.5)], orders=[order])
+    audits, adapter = _patch_heal_ledger(
+        monkeypatch, ledger_qty=0.5, entry_signal_id=entry_id, symbol=_CRYPTO, **ledger
+    )
+    adapter._trading_client = client
+
+    async def _quote(_symbol):
+        raise RuntimeError("get_quote is stock-only")
+
+    monkeypatch.setattr(adapter, "get_quote", _quote)
+    stop = ProtectiveStop(
+        order_id=order.id, symbol=_CRYPTO, side="sell", stop_price=90_000.0, qty=1.35
+    )
+    return client, adapter, audits, stop
+
+
+def _assert_same_stop_over_the_held_quantity(request) -> None:
+    assert type(request).__name__ == "StopLimitOrderRequest"
+    assert float(request.qty) == 0.5
+    assert float(request.stop_price) == 90_000.0
+    assert float(request.limit_price) == 89_000.0
+    assert _tif_text(request) == "gtc"
+
+
+def test_a_crypto_stop_is_resized_without_a_quote(monkeypatch, caplog) -> None:
+    """#764: only the quantity changes, so there is no price to check."""
+    client, adapter, audits, stop = _crypto_stop(monkeypatch)
+
+    with caplog.at_level(logging.INFO):
+        assert _resize(adapter, stop) is True
+
+    assert client.cancelled == ["crypto-stop-1"]
+    assert len(client.submitted) == 1
+    _assert_same_stop_over_the_held_quantity(client.submitted[0])
+    assert [row["detail"].get("outcome") for row in audits][-1] == "stop_resized_to_position"
+    assert not [record for record in caplog.records if record.levelno >= logging.WARNING]
+
+
+def test_a_stock_stop_is_not_resized_without_a_quote(monkeypatch) -> None:
     client, adapter, _audits, _entry_id, stop = _oversized_bracket(monkeypatch)
 
     async def _quote(_symbol):
-        return 0.0, 0.0, "get_quote is stock-only"
+        raise RuntimeError("feed down")
+
+    monkeypatch.setattr(adapter, "get_quote", _quote)
+
+    assert _resize(adapter, stop) is False
+    assert client.cancelled == []
+    assert client.submitted == []
+
+
+def test_a_crypto_resize_keeps_every_other_check(monkeypatch) -> None:
+    """A closed or unknown session, and a usable quote through the stop, still defer."""
+    client, adapter, _audits, stop = _crypto_stop(monkeypatch, market_state="unknown")
+    assert _resize(adapter, stop) is False
+
+    monkeypatch.setattr(adapter, "_heal_market_state", lambda _symbol: "open")
+
+    async def _quote(_symbol):
+        return 89_500.0, 89_501.0, None
 
     monkeypatch.setattr(adapter, "_heal_usable_quote", _quote)
-    monkeypatch.setattr(adapter, "_heal_quote_gap_is_structural", lambda _symbol: True)
+    assert _resize(adapter, stop) is False
+    assert client.cancelled == []
+
+
+def test_an_aged_crypto_replacement_still_needs_a_quote(monkeypatch) -> None:
+    client, adapter, _audits, _stop = _crypto_stop(monkeypatch)
+
+    async def _replace() -> bool:
+        return await adapter._replace_expiring_stop(
+            client, _CRYPTO, (0.5, "sell"), [(None, client.orders[0])]
+        )
+
+    assert asyncio.run(_replace()) is False
+    assert client.cancelled == []
+
+
+@pytest.mark.parametrize(
+    "order_type", ["stop_limit", "stop"], ids=["unreadable_limit", "plain_stop"]
+)
+def test_a_crypto_stop_that_cannot_be_reproduced_is_left_and_warned_once(
+    monkeypatch, caplog, order_type
+) -> None:
+    """Alpaca takes only ``stop_limit`` for crypto: without a limit price the
+    replacement would be refused after the old stop is gone."""
+    client, adapter, _audits, stop = _crypto_stop(
+        monkeypatch, order_type=order_type, limit_price=None
+    )
     # An earlier aged-replace warning for the same order must not swallow it.
-    adapter._heal_replace_quote_warned.add("bracket-stop-1")
+    adapter._heal_replace_quote_warned.add("crypto-stop-1")
 
     with caplog.at_level(logging.INFO):
         assert _resize(adapter, stop) is False
@@ -411,6 +540,48 @@ def test_a_structural_quote_gap_defers_the_resize_and_warns_once(
         if record.levelno == logging.WARNING and "resized by hand" in record.getMessage()
     ]
     assert len(warnings) == 1
+
+
+def test_a_refused_crypto_replacement_alerts_and_is_healed(monkeypatch, caplog) -> None:
+    """Nothing is sold; the next maintenance pass puts the stop-limit back."""
+    client, adapter, audits, stop = _crypto_stop(monkeypatch)
+    old = client.orders[0]
+    client.refuse = RuntimeError("422: stop price must be less than current price")
+
+    with caplog.at_level(logging.INFO):
+        assert _resize(adapter, stop) is False
+
+    assert client.submitted == []
+    assert "place_failed" in _alert_reasons(audits)
+    assert any(record.levelno == logging.CRITICAL for record in caplog.records)
+
+    client.refuse = None
+    client.parents.append(old)
+    _maintain(adapter)
+    assert len(client.submitted) == 1
+    _assert_same_stop_over_the_held_quantity(client.submitted[0])
+
+
+def test_a_crypto_replacement_with_an_unknown_outcome_gets_no_second_stop(
+    monkeypatch,
+) -> None:
+    client, adapter, audits, stop = _crypto_stop(monkeypatch)
+    old = client.orders[0]
+    client.lose_response = True
+
+    assert _resize(adapter, stop) is False
+    assert "place_failed" in _alert_reasons(audits)
+
+    # The maintenance pass sees the old stop as lost and the accepted one resting.
+    client.lose_response = False
+    client.parents.append(old)
+    _maintain(adapter)
+    assert client.sent == ["StopLimitOrderRequest"]
+
+    # Without the accepted order the same pass does place one, so it was looking.
+    client.orders.clear()
+    _maintain(adapter)
+    assert client.sent == ["StopLimitOrderRequest"] * 2
 
 
 def test_an_unknown_replace_purpose_is_refused(monkeypatch) -> None:
