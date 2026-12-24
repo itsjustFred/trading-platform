@@ -639,6 +639,11 @@ class BaseLiveAdapter(ABC):
     _connected: bool | None = None
     _authenticated: bool | None = None
 
+    #: Whether connecting reports pending entries that filled after their expiry
+    #: (#580). Only the daemon sets it. Preflight and the smoke scripts connect
+    #: too, but have no alert channel, so they must not use up the one alert.
+    reports_late_pending_fills: bool = False
+
     @property
     def order_placement_account_id(self) -> str:
         """The ``live_accounts.id`` whose broker book this adapter mutates.

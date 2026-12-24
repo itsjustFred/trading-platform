@@ -82,6 +82,7 @@ from live_runner.control_state import (
     record_live_control_audit,
 )
 from live_runner.exit_signals import floor_exit_qty_to_step
+from live_runner.late_pending_fills import report_late_pending_fill
 from live_runner.ledger import writer as ledger_writer
 from live_runner.ledger.store import (
     BROKER_CLOSE_REASON_ALPACA_LEG,
@@ -503,6 +504,31 @@ def _order_type(order: Any) -> str:
         raw = _order_attr(order, "type", "")
     text = str(getattr(raw, "value", raw) or "").strip().lower()
     return text.rsplit(".", 1)[-1]
+
+
+def _late_fill_position_note(order: Any) -> str:
+    """What the entry order itself proves about its position's protection (#580)."""
+    legs = _order_legs(order)
+    if any((_order_filled_qty(leg) or 0.0) > 0.0 for leg in legs):
+        return (
+            "A protective leg of the order has filled since, so the position may "
+            "already be closed."
+        )
+    if _order_status(order) != "filled":
+        return (
+            "The entry is only partly filled and the position is kept. Alpaca "
+            "activates the order's stop only once it fills completely, so check "
+            "the protection."
+        )
+    if any(
+        "stop" in _order_type(leg) and _order_status(leg) in _ALPACA_WORKING_ORDER_STATUSES
+        for leg in legs
+    ):
+        return "The position is kept with its stop."
+    return (
+        "There is no working stop on the entry order; if the position is still "
+        "open, check its protection."
+    )
 
 
 def _flatten_marker_key(symbol: str) -> str:
@@ -2729,6 +2755,14 @@ class AlpacaLiveAdapter(BaseLiveAdapter):
                         },
                     )
                     recovered += 1
+        if self.reports_late_pending_fills and broker_filled_qty > 0:
+            await report_late_pending_fill(
+                signal_id,
+                fill_unbooked=parent_fill_unrecoverable,
+                filled_at=_broker_fill_timestamp(getattr(order, "filled_at", None)),
+                updated_at=_broker_fill_timestamp(getattr(order, "updated_at", None)),
+                position_note=_late_fill_position_note(order),
+            )
         if not parent_fill_unrecoverable:
             for leg in _order_legs(order):
                 if await self._reconcile_bracket_leg_fill(signal_id, leg):

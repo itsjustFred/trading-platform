@@ -55,6 +55,7 @@ from live_runner import daemon
 from live_runner.deployment_validation import DeploymentValidationError
 from live_runner.pending_entries import (
     PENDING_ENTRY_ENDED_AT_KEY,
+    PENDING_ENTRY_LATE_FILL_ALERTED_AT_KEY,
     PENDING_ENTRY_LEVEL_KEY,
     PENDING_ENTRY_METADATA_KEYS,
     PendingEntrySpec,
@@ -1027,6 +1028,8 @@ class EntryGate:
         # Likewise the stamp that ends a pending entry's expectation: only the
         # broker's proof (#579) or an operator's acknowledgement (#835) sets it.
         final_metadata.pop(PENDING_ENTRY_ENDED_AT_KEY, None)
+        # And the late-fill alert's own mark: forged, it would silence it (#580).
+        final_metadata.pop(PENDING_ENTRY_LATE_FILL_ALERTED_AT_KEY, None)
         substitution = self._pending_market_substitution
         if substitution is not None:
             # The order goes out as the market entry it already is: strip
