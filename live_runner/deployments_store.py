@@ -32,7 +32,7 @@ from sqlmodel import (
     select,
 )
 
-from live_runner.deployment_validation import validate_deployment
+from live_runner.deployment_validation import validate_deployment_write
 from shared.constants import (
     normalize_symbols,
 )
@@ -237,7 +237,7 @@ def create_live_deployment(deployment: LiveDeploymentConfig) -> LiveDeploymentCo
     init_db()
     with get_session() as session:
         account = session.get(LiveAccountModel, deployment.account_id)
-        validate_deployment(deployment, account, accounts_env_values=route_env)
+        validate_deployment_write(deployment, account, accounts_env_values=route_env)
         deployment_status = _validated_write_status(deployment)
         signal_source_type, signal_source = _resolve_deployment_signal_source(deployment)
         signal_source_id = str(deployment.signal_source_id or "").strip()
@@ -725,7 +725,7 @@ def update_live_deployment_account(
             # only the trailing check ran here, so a deployment that create
             # would refuse could still be moved onto another account.
             re_pointed = record.to_live_deployment()
-            validate_deployment(
+            validate_deployment_write(
                 re_pointed, account, accounts_env_values=_stockkit_route_env()
             )
             _validated_write_status(re_pointed)

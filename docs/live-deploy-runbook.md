@@ -278,6 +278,19 @@ retirement WARNING. That is safe because nothing can dispatch their entries — 
 ingestion was removed — so the settings validators that quarantine entries have nothing to protect.
 Their STOP/PAUSE enforcement, exits and reconciliation work like any other row's.
 
+**Signal processor config (#800).** A `signal_config.signal_processor_config` that the deployment's
+own signal processor refuses, for example `trailing_percent` together with `trailing_mode: none`, is
+refused at create, re-point and YAML load
+(`live_runner/deployment_validation.py::validate_deployment_write`). A stored row is not
+quarantined for it, because no live order code reads the setting: it can still be paused and
+resumed, and the daemon logs one WARNING per row and reason
+(`live_runner/daemon.py::_warn_refused_processor_config`). Not quarantined does not mean that it
+trades: the internal strategy runner skips every deployment that names a signal processor, with a
+valid config too, and reports that as an ERROR
+(`live_runner/internal_strategy_runner.py::InternalStrategyRunner.run_once`). Without an explicit `trailing_mode` in the
+override, the processor is built to find its default mode, so a refused config quarantines the row
+there as before.
+
 ## Live Trailing Stops
 
 Per-broker facts (supported modes and timeframes): `shared/broker_facts.py::BROKER_FACTS`,
@@ -312,7 +325,9 @@ opt-in is refused the same way. There is no path where the mode is silently igno
   the deployment actually runs (bot config merged with the deployment's
   `signal_processor_config`, exactly as the daemon builds it) and ask it for the mode
   (`live_runner/deployment_validation.py::validate_live_deployment_trailing_mode`). A deployment that sets
-  the override explicitly is covered by the check above and is not built twice.
+  the override explicitly is covered by the check above; whether the processor accepts the rest of
+  the override is checked when the deployment is written (see "Deployment validation and
+  quarantine").
 - Signal time: the signal-processor gate and the order-preparation gate both check the mode
   against the adapter that would submit the order (broker table and the adapter's own
   `supports_stop_amendment` flag). A refused signal is not traded; a requested trail is never
