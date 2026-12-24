@@ -10,13 +10,6 @@ from shared.strategy_registry import DEFAULT_STRATEGIES_DIR, iter_strategy_files
 REPO_ROOT = Path(__file__).resolve().parent.parent
 STRATEGIES_DIR = DEFAULT_STRATEGIES_DIR
 
-def _write_ohlcv(data_root: Path, symbol: str, timeframe: str, frame: pd.DataFrame) -> None:
-    from shared import ohlcv_store
-
-    ohlcv_store.write_frame(
-        data_root, "test_source", symbol, timeframe, frame, asset_class="equities"
-    )
-
 def _load_module(path: Path):
     spec = importlib.util.spec_from_file_location(path.stem, str(path))
     module = importlib.util.module_from_spec(spec)
