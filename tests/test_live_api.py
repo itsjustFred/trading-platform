@@ -6,6 +6,8 @@ from pathlib import Path
 from types import SimpleNamespace
 from uuid import uuid4
 
+import pandas as pd
+import pytest
 from fastapi.testclient import TestClient
 
 import shared.backtest_store as _backtest_store
@@ -4021,3 +4023,78 @@ def test_live_dashboard_keeps_unknown_equity_unknown(monkeypatch):
     assert payload["capital"]["total_equity"] is None
     assert payload["active_strategies"][0]["capital_allocation"] is None
     assert payload["active_strategies"][0]["account_equity"] is None
+
+
+def _quote_bar(moment: datetime) -> dict:
+    return {
+        "symbol": "EURUSD",
+        "timestamp": moment.isoformat(),
+        "time": moment.timestamp(),
+        "open": 1.1,
+        "high": 1.2,
+        "low": 1.0,
+        "close": 1.15,
+        "volume": 5.0,
+    }
+
+
+def _quotes_client(monkeypatch, stream_bars: list[dict]) -> TestClient:
+    import viewer.main as viewer_main_module
+
+    class _FakeMarketDataService:
+        async def get_quote_payload(self, symbol: str):
+            latest = stream_bars[-1] if stream_bars else None
+            return {"symbol": symbol.upper(), "latest": latest, "bars": stream_bars}
+
+    monkeypatch.setattr(viewer.http_helpers, "_live_market_data_service", _FakeMarketDataService())
+    return TestClient(viewer_main_module.app)
+
+
+@pytest.mark.parametrize(("age", "stale"), [(timedelta(minutes=2), False), (timedelta(days=3), True)])
+def test_live_quotes_name_the_live_stream_and_judge_its_age(monkeypatch, age, stale):
+    moment = datetime.now(timezone.utc) - age
+    client = _quotes_client(monkeypatch, [_quote_bar(moment)])
+
+    payload = client.get("/api/live/quotes/EURUSD").json()
+
+    assert payload["source"] == "live_stream"
+    assert payload["timeframe"] == "1m"
+    assert payload["last_bar_at"] == moment.isoformat()
+    assert payload["stale"] is stale
+    assert payload["latest"]["close"] == 1.15
+
+
+@pytest.mark.parametrize(("age", "stale"), [(timedelta(hours=2), False), (timedelta(days=3), True)])
+def test_live_quotes_fallback_is_labelled_stored(monkeypatch, age, stale):
+    """Stored OHLCV was served as if it were a live quote (#754)."""
+    moment = datetime.now(timezone.utc) - age
+    frame = pd.DataFrame([{**_quote_bar(moment), "timestamp": moment}])
+    monkeypatch.setattr(
+        viewer.http_helpers.legacy_viewer,
+        "_load_ohlcv_df",
+        lambda _symbol, timeframe: frame if timeframe == "1h" else None,
+    )
+    client = _quotes_client(monkeypatch, [])
+
+    payload = client.get("/api/live/quotes/EURUSD").json()
+
+    assert payload["source"] == "stored"
+    assert payload["timeframe"] == "1h"
+    assert pd.Timestamp(payload["last_bar_at"]) == pd.Timestamp(moment)
+    assert payload["stale"] is stale
+
+
+@pytest.mark.parametrize(
+    ("timeframe", "limit"),
+    [
+        ("1m", timedelta(minutes=16)),  # the 15 minute floor after the bar closed
+        ("1h", timedelta(hours=4)),  # the bar itself plus three more
+        ("1d", timedelta(days=4)),
+    ],
+)
+def test_quote_staleness_follows_the_timeframe(timeframe, limit):
+    from viewer.routers.live import _quote_is_stale
+
+    now = datetime(2026, 1, 9, tzinfo=timezone.utc)
+    assert _quote_is_stale((now - limit).timestamp(), timeframe, now=now) is False
+    assert _quote_is_stale((now - limit).timestamp() - 1, timeframe, now=now) is True
