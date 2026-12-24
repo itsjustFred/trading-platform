@@ -190,6 +190,11 @@ def test_native_normaliser_accepts_the_mapped_values(ea_input: EaInput) -> None:
     is shown by agreement with the code, which also catches two swapped entries.
     """
     normalise = _normaliser(ea_input)
+    natives = {member: normalise(str(code)) for member, code in ea_input.members.items()}
+    assert len(set(natives.values())) == len(natives), (
+        f"{ea_input.strategy}: the native normaliser reads two {ea_input.name} codes "
+        f"as the same value: {natives}"
+    )
     enum_map = mt5_parity._SETFILE_ENUM_VALUES.get(ea_input.name, {})
     for member, code in ea_input.members.items():
         native = normalise(str(code))
