@@ -18,6 +18,7 @@ from typing import Any
 from uuid import uuid4
 
 import pytest
+from alpaca.common.exceptions import APIError
 
 import live_runner.daemon as daemon
 from live_runner import alpaca_adapter as alpaca_module
@@ -4956,8 +4957,6 @@ def test_definite_broker_rejection_does_not_claim_unknown_outcome(
 ) -> None:
     """An alpaca-py APIError is the broker answering 'no': no unknown-outcome
     warning, but the protection is still restored."""
-    from alpaca.common.exceptions import APIError
-
     client = _FakeTradingClient(
         orders=_filled_bracket(),
         positions=[_FakePosition("AAPL", 10.0)],
@@ -12600,8 +12599,6 @@ def test_heal_close_lookup_404_is_place_failed(monkeypatch) -> None:
     """C7: a 404 from the client-order-id lookup is a PROVEN absence - the
     submit really did not land - so the reason is ``heal_close_place_failed``,
     not ``heal_close_outcome_unknown``."""
-    from alpaca.common.exceptions import APIError
-
     client, adapter, audits, _entry_id = _through_market_close_setup(
         monkeypatch
     )
@@ -15366,3 +15363,132 @@ def test_stream_watchdog_alert_reports_an_unreadable_filled_qty_as_unknown(
     # and the alert says the quantity is unknown rather than reporting a fabricated 0.0.
     assert len(alerts) == 1
     assert alerts[0].__dict__["data"]["filled_qty"] is None
+
+
+# ── Reused client order ids (#814, #832) ────────────────────────────────────
+#
+# Alpaca answers 422 / 40010001 "client_order_id must be unique" for an id any
+# earlier order carries, also when that order is canceled (paper probe
+# 2026-12-24, see #814).
+
+
+def _enforce_unique_client_order_ids(client: _FakeTradingClient) -> dict[str, _FakeOrder]:
+    """Make ``client`` refuse a used id like the broker; returns the id book."""
+    book: dict[str, _FakeOrder] = {}
+    accept = client.submit_order
+
+    def submit_order(order_data=None):
+        coid = order_data.client_order_id
+        if coid in book:
+            raise _duplicate_id_error()
+        order = accept(order_data=order_data)
+        book[coid] = order
+        return order
+
+    def get_order_by_client_id(client_id):
+        if client_id not in book:
+            raise APIError(json.dumps({"code": 40410000, "message": "order not found"}))
+        return book[client_id]
+
+    client.submit_order = submit_order
+    client.get_order_by_client_id = get_order_by_client_id
+    return book
+
+
+def _duplicate_id_error() -> APIError:
+    return APIError(json.dumps({"code": 40010001, "message": "client_order_id must be unique"}))
+
+
+def _lost_stop_with_used_heal_id(monkeypatch, status: str):
+    """A lost stop whose first heal carried ``{entry}-reprotect-{leg}`` and is ``status``."""
+    entry_id = str(uuid4())
+    parent, leg = _expired_entry_parent(entry_signal_id=entry_id)
+    leg.id = str(uuid4())
+    client = _naked_position_client(parents=[parent], orders=[])
+    book = _enforce_unique_client_order_ids(client)
+    plain_id = f"{entry_id}-reprotect-{leg.id}"
+    book[plain_id] = _FakeOrder(
+        "first-heal", "NVDA", "sell", order_type="stop", qty=135.0, status=status
+    )
+    audits, adapter = _patch_heal_ledger(
+        monkeypatch, ledger_qty=135.0, entry_signal_id=entry_id
+    )
+    adapter._trading_client = client
+    return client, adapter, audits, plain_id, leg.id
+
+
+@pytest.mark.parametrize("status", ["canceled", "expired", "rejected", "replaced"])
+def test_a_second_heal_of_a_lost_stop_gets_its_own_order_id(monkeypatch, status) -> None:
+    """#814: the id of the dead first heal is refused; the position must not stay bare."""
+    client, adapter, audits, plain_id, leg_id = _lost_stop_with_used_heal_id(monkeypatch, status)
+
+    _run_heal(adapter)
+
+    assert len(client.submitted) == 1
+    coid = client.submitted[0].client_order_id
+    assert coid.startswith(f"{plain_id}-try-") and len(coid) <= 128
+    assert adapter._heal_reprotect_leg_tag(coid) == leg_id
+    outcomes = [row.get("detail", {}).get("outcome") for row in audits]
+    assert "stop_replaced" in outcomes and "place_failed" not in outcomes
+
+
+@pytest.mark.parametrize("status", ["new", "held", "done_for_day", "partially_filled", "filled"])
+def test_a_heal_id_a_live_order_carries_is_never_sent_again(monkeypatch, status) -> None:
+    """A lost response to the first try: its stop works or sold, a second would double it."""
+    client, adapter, _audits, _plain_id, _leg_id = _lost_stop_with_used_heal_id(
+        monkeypatch, status
+    )
+
+    _run_heal(adapter)
+
+    assert client.submitted == []
+
+
+def test_an_unreadable_first_heal_is_not_doubled(monkeypatch) -> None:
+    client, adapter, _audits, _plain_id, _leg_id = _lost_stop_with_used_heal_id(
+        monkeypatch, "canceled"
+    )
+
+    def unreadable(_client_id):
+        raise TimeoutError("read timed out")
+
+    client.get_order_by_client_id = unreadable
+
+    _run_heal(adapter)
+
+    assert client.submitted == []
+
+
+def test_the_top_up_of_an_underfilled_exit_gets_its_own_order_id(monkeypatch) -> None:
+    """#832: the first stop of the same exit already carries the plain id."""
+    entry_id = str(uuid4())
+    client = _FakeTradingClient(
+        orders=[
+            _working_oco(qty=6.0),
+            _FakeOrder(
+                id="exit-1", symbol="AAPL", side="sell", order_type="market", qty=4.0,
+                status="expired",
+            ),
+        ],
+        positions=[_FakePosition("AAPL", 10.0)],
+    )
+    book = _enforce_unique_client_order_ids(client)
+    plain_id = f"{entry_id}-reprotect-sig-1"
+    book[plain_id] = client.orders[0]
+    adapter = _adapter(client)
+    _patch_pending_reprotections(
+        monkeypatch,
+        [
+            _reprotect_row(
+                {"side": "sell", "stop_price": 190.0, "entry_signal_id": entry_id},
+                broker_order_id="exit-1",
+            )
+        ],
+    )
+    cleared = _patch_marker_clears(monkeypatch)
+
+    asyncio.run(adapter._recover_exit_reprotections())
+
+    assert [float(order.qty) for order in client.submitted] == [4.0]
+    assert client.submitted[0].client_order_id.startswith(f"{plain_id}-try-")
+    assert cleared == ["sig-1"]

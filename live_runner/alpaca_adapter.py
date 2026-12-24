@@ -1094,6 +1094,21 @@ _WORKING_STOP_PROTECTION_LABELS = {
 _ALPACA_CLIENT_ORDER_ID_MAX = 128
 
 
+#: Ends the client order id of a repeated protective order: the plain id is used up.
+_REPROTECT_ATTEMPT_SUFFIX = re.compile(r"-try-[0-9a-f]{8}$")
+
+
+def _with_attempt_suffix(client_order_id: str) -> str:
+    """``client_order_id`` made unique; only its tail is cut to fit Alpaca's cap."""
+    suffix = f"-try-{uuid4().hex[:8]}"
+    return client_order_id[: _ALPACA_CLIENT_ORDER_ID_MAX - len(suffix)] + suffix
+
+
+def _is_duplicate_client_order_id(exc: BaseException) -> bool:
+    """Alpaca's 422 for an id any earlier order carries, a canceled one included (#814)."""
+    return _is_definite_broker_rejection(exc) and "client_order_id must be unique" in str(exc)
+
+
 def _reprotect_entry_candidate(client_order_id: str) -> str | None:
     """The UUID a ``-reprotect`` client order id leads with, or ``None``.
 
@@ -4231,7 +4246,12 @@ class AlpacaLiveAdapter(BaseLiveAdapter):
         )
 
     def _exit_protection_request(
-        self, plan: Mapping[str, Any], qty: float, *, signal_id: str | None
+        self,
+        plan: Mapping[str, Any],
+        qty: float,
+        *,
+        signal_id: str | None,
+        repeated: bool = False,
     ) -> Any | None:
         """The order re-protecting ``qty`` shares at the plan's recorded levels.
 
@@ -4264,6 +4284,8 @@ class AlpacaLiveAdapter(BaseLiveAdapter):
             client_order_id = f"{entry_signal_id}{_REPROTECT_CLIENT_ORDER_MARKER}"
         else:
             client_order_id = None
+        if repeated and client_order_id is not None:
+            client_order_id = _with_attempt_suffix(client_order_id)
         if stop_price is not None and take_profit_price is not None:
             stop_loss_kwargs: dict[str, Any] = {"stop_price": stop_price}
             if plan.get("stop_limit_price") is not None:
@@ -4342,6 +4364,7 @@ class AlpacaLiveAdapter(BaseLiveAdapter):
         reason: str,
         failures: list[StopPlacementFailure] | None = None,
         quiet: bool = False,
+        repeated: bool = False,
     ) -> bool:
         """Place the recorded SL/TP for ``qty`` shares; ``True`` when complete.
 
@@ -4354,11 +4377,15 @@ class AlpacaLiveAdapter(BaseLiveAdapter):
         A stop that did not go back is appended to ``failures`` (#770).
         ``quiet`` logs a failure at WARNING: a repeated try of a stop whose
         loss was already alerted must not page again.
+        ``repeated`` marks a further order for the same exit: the first one has
+        used up the plain client order id, and Alpaca refuses it again (#832).
         """
         critical = logger.warning if quiet else logger.critical
         if _is_flat(qty):
             return True
-        request = self._exit_protection_request(plan, qty, signal_id=signal_id)
+        request = self._exit_protection_request(
+            plan, qty, signal_id=signal_id, repeated=repeated
+        )
         if request is None:
             logger.error(
                 "Alpaca exit re-protection for %s has no recorded levels "
@@ -5984,8 +6011,8 @@ class AlpacaLiveAdapter(BaseLiveAdapter):
                     "entry_signal_id": marker.get("entry_signal_id"),
                 },
                 qty=stop.qty,
-                # The first try may have used up the plain id.
-                signal_id=f"{signal_id}-{uuid4().hex[:8]}",
+                signal_id=signal_id,
+                repeated=True,
                 reason="refused stop retry",
                 failures=failures,
                 quiet=quiet,
@@ -6397,6 +6424,7 @@ class AlpacaLiveAdapter(BaseLiveAdapter):
             signal_id=signal_id,
             reason="exit under-fill top-up",
             failures=failures,
+            repeated=True,
         )
         if placed:
             await _clear_exit_reprotection_marker(
@@ -10605,6 +10633,32 @@ class AlpacaLiveAdapter(BaseLiveAdapter):
         )
         return None
 
+    async def _submit_heal_order(self, client: Any, request: Any) -> Any:
+        """Submit ``request``; a second heal of the same stop gets a fresh id (#814).
+
+        The plain id names the healed order, so it is used up once that heal's
+        own order died. It is replaced only when the broker shows that order
+        dead: a live or filled one means an earlier response was lost, and a
+        second stop would double it.
+        """
+        try:
+            return await asyncio.to_thread(client.submit_order, order_data=request)
+        except Exception as exc:  # except-kind: money-decision
+            if not _is_duplicate_client_order_id(exc):
+                raise
+            try:
+                earlier = await asyncio.to_thread(
+                    client.get_order_by_client_id, request.client_order_id
+                )
+            except Exception:  # except-kind: money-decision
+                raise exc from None
+            if _order_status(earlier) not in {"canceled", "expired", "rejected", "replaced"}:
+                raise
+        fresh = request.model_copy(
+            update={"client_order_id": _with_attempt_suffix(request.client_order_id)}
+        )
+        return await asyncio.to_thread(client.submit_order, order_data=fresh)
+
     async def _submit_reprotect_stop(
         self,
         client: Any,
@@ -10628,7 +10682,7 @@ class AlpacaLiveAdapter(BaseLiveAdapter):
         """
         _qty, side = position
         try:
-            order = await asyncio.to_thread(client.submit_order, order_data=request)
+            order = await self._submit_heal_order(client, request)
         except Exception as exc:  # except-kind: money-decision
             await self._expired_stop_heal_alert(
                 symbol,
@@ -11190,7 +11244,7 @@ class AlpacaLiveAdapter(BaseLiveAdapter):
         _head, _sep, tail = client_order_id.partition(
             _REPROTECT_CLIENT_ORDER_MARKER
         )
-        tag = tail.lstrip("-").strip()
+        tag = _REPROTECT_ATTEMPT_SUFFIX.sub("", tail).lstrip("-").strip()
         return tag or None
 
     def _collapse_superseded_heal_candidates(
