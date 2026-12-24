@@ -29,7 +29,7 @@ from live_runner.account_order_lock import (
     AccountOrderLockTimeoutError,
     account_order_placement,
 )
-from live_runner.accounts_env import parse_bool_env, resolve_env_value
+from live_runner.accounts_env import resolve_env_value
 from live_runner.accounts_store import (
     get_live_adapter_state,
     set_live_adapter_state,
@@ -62,10 +62,10 @@ from live_runner.base_adapter import (
     LiveQuote,
     ProtectiveStop,
     coerce_positive_live_qty,
-    is_unbounded_tp,
     live_quote_time_rule,
     order_not_submitted,
     protective_stop_is_oversized,
+    round_pending_level_to_tick,
     validate_live_quote_prices,
 )
 from live_runner.brokers.alpaca import (
@@ -82,7 +82,8 @@ from live_runner.control_state import (
     list_live_control_audit,
     record_live_control_audit,
 )
-from live_runner.exit_signals import ExitBelowStepError
+from live_runner.exit_signals import floor_exit_qty_to_step
+from live_runner.late_pending_fills import report_late_pending_fill
 from live_runner.ledger import writer as ledger_writer
 from live_runner.ledger.store import (
     BROKER_CLOSE_REASON_ALPACA_LEG,
@@ -122,6 +123,7 @@ from live_runner.symbol_class import (
     canonical_crypto_symbol,
     classify_symbol,
 )
+from risk.models import is_unbounded_tp
 from risk.signal_levels import (
     SL_METADATA_KEYS,
     TP_METADATA_KEYS,
@@ -133,6 +135,7 @@ from shared.alpaca_symbols import (
     crypto_pair_key,
     split_crypto_pair,
 )
+from shared.booleans import parse_bool_env
 from shared.constants import DATA_DIR
 from shared.fill_keys import canonical_utc_timestamp
 from shared.logging import get_logger
@@ -259,6 +262,11 @@ _GONE_WITHOUT_EXECUTING = frozenset({"canceled", "expired", "rejected"})
 _ALPACA_TICK_AT_OR_ABOVE_ONE = Decimal("0.01")
 _ALPACA_TICK_BELOW_ONE = Decimal("0.0001")
 
+
+def _alpaca_tick(price: float | Decimal) -> Decimal:
+    """Alpaca's price increment at ``price``."""
+    return _ALPACA_TICK_AT_OR_ABOVE_ONE if price >= 1 else _ALPACA_TICK_BELOW_ONE
+
 #: ``AlpacaLiveAdapter._earliest_crypto_fill_at`` before its one-time FILL-history scan ran.
 _CRYPTO_FILL_SCAN_PENDING = object()
 
@@ -337,7 +345,7 @@ def _round_bracket_price_toward_entry(price: float, *, entry_price: float) -> fl
     beyond the level the signal asked for.
     """
     value = Decimal(repr(float(price)))
-    tick = _ALPACA_TICK_AT_OR_ABOVE_ONE if value >= 1 else _ALPACA_TICK_BELOW_ONE
+    tick = _alpaca_tick(value)
     rounding = ROUND_CEILING if float(price) < float(entry_price) else ROUND_FLOOR
     return float(value.quantize(tick, rounding=rounding))
 
@@ -510,6 +518,31 @@ def _order_type(order: Any) -> str:
         raw = _order_attr(order, "type", "")
     text = str(getattr(raw, "value", raw) or "").strip().lower()
     return text.rsplit(".", 1)[-1]
+
+
+def _late_fill_position_note(order: Any) -> str:
+    """What the entry order itself proves about its position's protection (#580)."""
+    legs = _order_legs(order)
+    if any((_order_filled_qty(leg) or 0.0) > 0.0 for leg in legs):
+        return (
+            "A protective leg of the order has filled since, so the position may "
+            "already be closed."
+        )
+    if _order_status(order) != "filled":
+        return (
+            "The entry is only partly filled and the position is kept. Alpaca "
+            "activates the order's stop only once it fills completely, so check "
+            "the protection."
+        )
+    if any(
+        "stop" in _order_type(leg) and _order_status(leg) in _ALPACA_WORKING_ORDER_STATUSES
+        for leg in legs
+    ):
+        return "The position is kept with its stop."
+    return (
+        "There is no working stop on the entry order; if the position is still "
+        "open, check its protection."
+    )
 
 
 def _flatten_marker_key(symbol: str) -> str:
@@ -2736,6 +2769,14 @@ class AlpacaLiveAdapter(BaseLiveAdapter):
                         },
                     )
                     recovered += 1
+        if self.reports_late_pending_fills and broker_filled_qty > 0:
+            await report_late_pending_fill(
+                signal_id,
+                fill_unbooked=parent_fill_unrecoverable,
+                filled_at=_broker_fill_timestamp(getattr(order, "filled_at", None)),
+                updated_at=_broker_fill_timestamp(getattr(order, "updated_at", None)),
+                position_note=_late_fill_position_note(order),
+            )
         if not parent_fill_unrecoverable:
             for leg in _order_legs(order):
                 if await self._reconcile_bracket_leg_fill(signal_id, leg):
@@ -3376,11 +3417,15 @@ class AlpacaLiveAdapter(BaseLiveAdapter):
         Runs before the signal row is persisted (B-8), so a refusal here never
         leaves a persisted signal without a broker order. The persisted
         metadata carries exactly the qty and SL/TP that are submitted.
-        Exit-only orders are simple orders and pass through unchanged.
+        Exit-only orders are simple orders: only their qty is stamped, because
+        ``_require_exit_position`` may have capped or floored it and a row
+        asking for more than was sent reads as unfilled forever (#578).
         """
         metadata = dict(signal.metadata or {})
         if str(metadata.get("risk_sizing_mode") or "") == EXIT_ONLY_RISK_SIZING_MODE:
-            return signal, qty
+            metadata["qty"] = qty
+            metadata["explicit_qty"] = qty
+            return signal.model_copy(update={"metadata": metadata}), qty
         kind = classify_alpaca_symbol(signal.symbol)
         if kind == "crypto":
             raise ValueError(
@@ -3672,25 +3717,9 @@ class AlpacaLiveAdapter(BaseLiveAdapter):
                 },
             )
             qty = position_qty
-        return self._floor_exit_qty(symbol, qty)
-
-    def _floor_exit_qty(self, symbol: str, qty: float) -> float:
-        """An exit qty rounded DOWN to Alpaca's quantity step (#121 review).
-
-        A partial of a fractional position (1/3 of 0.5 = 0.1666...) has more
-        decimals than Alpaca accepts; rounding it to nearest could close more
-        than asked. Raises :class:`ExitBelowStepError` below one step.
-        """
-        step = self.exit_qty_step(symbol)
-        floored = floor_qty_to_step(qty, step)
-        if floored <= 0.0:
-            raise ExitBelowStepError(
-                f"Alpaca exit for {symbol} ignored: the requested qty {qty:g} is below "
-                f"the quantity step {step:g}.",
-                requested_qty=qty,
-                qty_step=step,
-            )
-        return floored
+        # A partial of a fractional position (1/3 of 0.5 = 0.1666...) has more
+        # decimals than Alpaca accepts.
+        return floor_exit_qty_to_step(symbol, qty=qty, step=self.exit_qty_step(symbol))
 
     # ── Exit on a protected position (#145) ─────────────────────────────────
     #
@@ -5660,11 +5689,6 @@ class AlpacaLiveAdapter(BaseLiveAdapter):
                         "protection",
                     )
                 }
-                # The persisted qty is the one submitted (the plan may have
-                # floored it to whole shares), same invariant bracket entries
-                # keep through _normalize_bracket_entry.
-                metadata["qty"] = float(qty)
-                metadata["explicit_qty"] = float(qty)
                 signal = signal.model_copy(update={"metadata": metadata})
 
             order_side, time_in_force, market_request_cls = (
@@ -6191,31 +6215,11 @@ class AlpacaLiveAdapter(BaseLiveAdapter):
     ) -> float:
         """Round a pending level onto Alpaca's tick, non-aggressively (#527).
 
-        Same tick grid the bracket legs use: $0.01 at or above $1, $0.0001
-        below. A buy limit rounds DOWN and a sell limit UP (the only pending
-        type this adapter accepts); the stop directions are included for
-        completeness — buy stop UP, sell stop DOWN.
-
-        A non-finite level fails closed with a ``ValueError``: ``Decimal``
-        would raise ``InvalidOperation`` on NaN/inf, an unhandled decimal
-        error rather than a named refusal, and a resting trigger that is not
-        a real price can never fire honestly (#562 code-review).
+        Same tick grid the bracket legs use (``_alpaca_tick``).
         """
-        if not math.isfinite(level):
-            raise ValueError(
-                f"pending entry level must be finite to round onto the tick, "
-                f"got {level!r}"
-            )
-        value = Decimal(repr(float(level)))
-        tick = _ALPACA_TICK_AT_OR_ABOVE_ONE if value >= 1 else _ALPACA_TICK_BELOW_ONE
-        buy = str(action).strip().lower() == "buy"
-        is_stop = str(order_type).strip().lower() == "stop"
-        # Non-aggressive: limits never pay/receive better than asked, stops
-        # never trigger earlier than asked.
-        rounding = (
-            ROUND_CEILING if buy == is_stop else ROUND_FLOOR
+        return round_pending_level_to_tick(
+            level, _alpaca_tick, order_type=order_type, action=action
         )
-        return float(value.quantize(tick, rounding=rounding))
 
     async def _require_trading_client(self) -> Any:
         if not self._connected or self._trading_client is None:
@@ -11475,7 +11479,7 @@ class AlpacaLiveAdapter(BaseLiveAdapter):
             raise ValueError(
                 f"Invalid stop price for {stop.symbol}: {price!r}; refusing to amend."
             )
-        tick = _ALPACA_TICK_AT_OR_ABOVE_ONE if value >= 1.0 else _ALPACA_TICK_BELOW_ONE
+        tick = _alpaca_tick(value)
         # Away from the market: never tighter than the computed stop.
         rounding = ROUND_FLOOR if stop.side == "sell" else ROUND_CEILING
         # Float noise is removed first (101.96999999999998 is 101.97): flooring

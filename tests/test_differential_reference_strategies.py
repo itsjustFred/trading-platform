@@ -74,6 +74,7 @@ from data_tools.differential_slice import (
 from runner.engines.base import BacktestConfig
 from runner.engines.native_adapter import NativeAdapter
 from tests.builders import make_backtest_config
+from tests.helpers import write_ohlcv
 from tests.helpers.differential_slice import violations, write_slice_like
 
 pytestmark = pytest.mark.filterwarnings("ignore::DeprecationWarning")
@@ -387,15 +388,6 @@ def ref_execute(frame: pd.DataFrame, sig: Signals, cfg: RefConfig) -> list[RefTr
 
 # ──────────────────────────── engine plumbing & compare ────────────────────────
 
-def _write(
-    data_dir: Path, frame: pd.DataFrame, *, symbol="SYN", timeframe="1d", cls="equities"
-) -> None:
-    from shared import ohlcv_store
-
-    ohlcv_store.write_frame(
-        data_dir, "test_source", symbol, timeframe, frame, asset_class=cls
-    )
-
 def _config(
     data_dir: Path,
     *,
@@ -542,11 +534,14 @@ def lists(frame: pd.DataFrame):
 
 def run_native(tmp_path: Path, frame, strategy: str, params: dict, **cfg_kwargs):
     data_dir = tmp_path / "native"
-    _write(
+    asset_class = cfg_kwargs.pop("cls", "equities")
+    write_ohlcv(
         data_dir,
+        "SYN",
         frame,
         timeframe=cfg_kwargs.get("timeframe", "1d"),
-        cls=cfg_kwargs.pop("cls", "equities"),
+        source="test_source",
+        asset_class=asset_class,
     )
     return NativeAdapter().run(_config(data_dir, params=params, **cfg_kwargs), strategy)
 

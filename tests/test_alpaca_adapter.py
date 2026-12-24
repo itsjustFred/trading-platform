@@ -32,7 +32,7 @@ from live_runner.alpaca_adapter import (
 from live_runner.base_adapter import ProtectiveStop, is_order_not_submitted
 from live_runner.runtime import current_runtime
 from live_runner.shutdown import ShutdownCoordinator
-from shared.models import LiveSignal
+from shared.models import LiveAccountConfig, LiveSignal
 from shared.money import MoneyParseError
 
 
@@ -14265,6 +14265,109 @@ def test_shutdown_requested_mid_cancel_still_reprotects_the_fill(
     assert client.cancelled, "the parent cancel went out"
     assert [float(o.qty) for o in client.submitted] == [40.0]
     assert not [r for r in caplog.records if r.levelname == "CRITICAL"]
+
+
+def test_shutdown_mid_cancel_reprotects_through_the_daemon_built_adapter(
+    monkeypatch, caplog: Any
+) -> None:
+    """#605 item 5: the same promise for the adapter the DAEMON builds and
+    binds - a shutdown gate attached in ``_ensure_adapter_for_active_account``
+    must not refuse the OCO once the parent cancel removed the legs."""
+    coordinator = ShutdownCoordinator(force_exit_fn=lambda code: None)
+    current_runtime().active_shutdown = coordinator
+    entry_id = str(uuid4())
+    parent = _pending_bracket_parent(filled=40.0, client_order_id=entry_id)
+    client = _SigtermDuringCancelClient(
+        orders=[parent],
+        positions=[_FakePosition("NVDA", 40.0)],
+        faithful_leg_nesting=True,
+    )
+    client.coordinator = coordinator
+
+    async def _connect(self: AlpacaLiveAdapter) -> None:
+        self._connected = True
+        self._trading_client = client
+
+    monkeypatch.setattr(AlpacaLiveAdapter, "connect", _connect)
+    account = LiveAccountConfig(id="alpaca-gate", broker="alpaca", name="gate")
+    active: dict[str, Any] = {}
+
+    async def _sweep() -> None:
+        coordinator.bind(asyncio.get_running_loop())
+        await daemon._ensure_adapter_for_active_account(
+            account.id,
+            {account.id: account},
+            active,
+            accounts_env_values={
+                "ALPACA_API_KEY": "key",
+                "ALPACA_SECRET_KEY": "secret",
+                "ALPACA_PAPER": "true",
+            },
+        )
+        async with daemon._broker_mutation() as admitted:
+            assert admitted
+            await active[account.id].cancel_orders({entry_id}, symbol="NVDA")
+
+    with caplog.at_level("WARNING"):
+        asyncio.run(_sweep())
+
+    assert isinstance(active[account.id], AlpacaLiveAdapter)
+    assert coordinator.requested
+    assert client.cancelled, "the parent cancel went out"
+    assert [float(o.qty) for o in client.submitted] == [40.0]
+    assert not [r for r in caplog.records if r.levelname == "CRITICAL"]
+
+
+@pytest.mark.parametrize(
+    ("side", "exit_side", "stop_price", "take_profit_price"),
+    [("buy", "sell", 144.89, 160.0), ("sell", "buy", 155.0, 140.0)],
+)
+def test_stopped_sweep_reprotects_a_partly_filled_market_parent(
+    monkeypatch, side: str, exit_side: str, stop_price: float, take_profit_price: float
+) -> None:
+    """#605 item 6: the scoped STOPPED sweep names every order the deployment
+    ever sent, so it also cancels a partly filled MARKET bracket parent. Its
+    fill gets the OCO too, and that OCO only ever reduces: opposite side,
+    never more than the filled quantity."""
+    entry_id = str(uuid4())
+    parent = _pending_bracket_parent(
+        filled=40.0,
+        client_order_id=entry_id,
+        side=side,
+        stop_price=stop_price,
+        take_profit_price=take_profit_price,
+    )
+    parent.order_type = "market"
+    parent.limit_price = None
+    parent.status = "partially_filled"
+    client = _FakeTradingClient(
+        orders=[parent],
+        positions=[_FakePosition("NVDA", 40.0 if side == "buy" else -40.0)],
+        faithful_leg_nesting=True,
+    )
+
+    monkeypatch.setattr(
+        daemon,
+        "list_live_deployment_order_refs_by_symbol",
+        lambda _deployment_id: ({"NVDA": {entry_id}}, set()),
+    )
+
+    outcome = asyncio.run(
+        daemon._cancel_stopped_deployment_orders(
+            SimpleNamespace(id="dep-stopped", account_id="acct-stopped"),  # type: ignore[arg-type]
+            _adapter(client),
+        )
+    )
+
+    assert client.cancelled == [parent.id]
+    assert outcome.completed == 1
+    assert len(client.submitted) == 1
+    request = client.submitted[0]
+    assert _class_text(request) == "oco"
+    assert _side_text(request) == exit_side
+    assert request.qty == pytest.approx(40.0)
+    assert request.stop_loss.stop_price == pytest.approx(stop_price)
+    assert request.take_profit.limit_price == pytest.approx(take_profit_price)
 
 
 def test_pending_bracket_legs_round_toward_the_resting_trigger() -> None:

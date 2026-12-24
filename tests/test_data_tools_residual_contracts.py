@@ -41,14 +41,12 @@ def test_dataset_component_rejects_unsafe_values(component: str) -> None:
 def test_validation_uses_custom_ohlcv_root_for_relative_inference(
     tmp_path: Path, monkeypatch: pytest.MonkeyPatch
 ) -> None:
-    from shared import ohlcv_store
+    from tests.helpers import write_ohlcv
 
     data_root = tmp_path / "custom"
-    ohlcv_store.write_frame(
+    write_ohlcv(
         data_root,
-        "source",
         "AAPL",
-        "1d",
         pd.DataFrame(
             {
                 "timestamp": pd.date_range("2024-01-01", periods=2, freq="D", tz="UTC"),
@@ -59,6 +57,8 @@ def test_validation_uses_custom_ohlcv_root_for_relative_inference(
                 "volume": [10.0, 11.0],
             }
         ),
+        timeframe="1d",
+        source="source",
         asset_class="equity",
     )
 

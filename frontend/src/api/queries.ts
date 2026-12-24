@@ -6,9 +6,12 @@ import {
 } from "@tanstack/react-query";
 
 import {
+  getBacktestsAll,
   getLivePositions,
   getLiveQuote,
   getLiveSignalLog,
+  getLiveSignalRejections,
+  getOptimizations,
   getServiceLogs,
   getServices,
   getStrategies,
@@ -16,11 +19,15 @@ import {
   getSymbols,
   updateServiceStatus,
 } from "./client";
+import { BACKTEST_METADATA_QUERY_KEY } from "./queryKeys";
 import type {
+  BacktestMetadataItem,
   LivePositionsResponse,
   LiveQuoteResponse,
   LiveSignalLogResponse,
+  LiveSignalRejectionsResponse,
   LogContent,
+  OptimizationSummary,
   Service,
   ServiceStatus,
   ServiceType,
@@ -111,6 +118,21 @@ export function useLiveSignalLog(
   });
 }
 
+export function useLiveSignalRejections(
+  accountId: string,
+  limit = 100,
+  options?: Omit<UseQueryOptions<LiveSignalRejectionsResponse, Error>, "queryKey" | "queryFn">,
+) {
+  return useQuery({
+    queryKey: ["live-signal-rejections", accountId, limit],
+    queryFn: () => getLiveSignalRejections(accountId, limit),
+    enabled: Boolean(accountId) && (options?.enabled ?? true),
+    refetchInterval: 30_000,
+    staleTime: 30_000,
+    ...options,
+  });
+}
+
 export function useServices(
   type?: ServiceType,
   options?: Omit<UseQueryOptions<Service[], Error>, "queryKey" | "queryFn">,
@@ -146,5 +168,27 @@ export function useUpdateServiceStatus() {
     onSuccess: () => {
       void queryClient.invalidateQueries({ queryKey: ["services"] });
     },
+  });
+}
+
+/** Unpaged backtest metadata with measured metrics; the strategy detail enriches from it. */
+export function useBacktestsAll(
+  options?: Omit<UseQueryOptions<BacktestMetadataItem[], Error>, "queryKey" | "queryFn">,
+) {
+  return useQuery({
+    queryKey: BACKTEST_METADATA_QUERY_KEY,
+    queryFn: () => getBacktestsAll(),
+    ...options,
+  });
+}
+
+export function useOptimizations(
+  options?: Omit<UseQueryOptions<OptimizationSummary[], Error>, "queryKey" | "queryFn">,
+) {
+  return useQuery({
+    queryKey: ["optimizations"],
+    queryFn: getOptimizations,
+    staleTime: 300_000,
+    ...options,
   });
 }

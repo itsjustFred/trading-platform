@@ -41,6 +41,7 @@ const navigate = (...args) => {
 };
 const location = { pathname: "/portfolios" };
 const params = {};
+const setSearchParams = () => {};
 export function Link({ to, children, ...rest }) {
   return createElement("a", { href: typeof to === "string" ? to : "#", ...rest }, children);
 }
@@ -53,6 +54,9 @@ export function useLocation() {
 export function useParams() {
   return params;
 }
+export function useSearchParams() {
+  return [new URLSearchParams(), setSearchParams];
+}
 `;
 
 const API_FUNCTIONS = [
@@ -62,6 +66,7 @@ const API_FUNCTIONS = [
   "deletePortfoliosBulk",
   "getPortfolioDuplicates",
   "getPortfolios",
+  "getBacktestsAll",
   "getSignalProcessors",
   "getStrategies",
   "getSymbols",
@@ -171,6 +176,8 @@ function defaultResponder(call: { fn: string; args?: unknown }) {
   switch (call.fn) {
     case "getPortfolios":
       return [PORTFOLIO];
+    case "getBacktestsAll":
+      return [];
     case "getStrategies":
       return [];
     case "getSymbols":

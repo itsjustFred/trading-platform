@@ -16,7 +16,7 @@ import pytest
 
 import data_tools.catalog_builder as catalog_builder
 from data_tools.catalog_builder import build_catalog
-from shared import ohlcv_store
+from tests.helpers import write_ohlcv
 
 
 def _bars_frame(periods: int = 5) -> pd.DataFrame:
@@ -40,8 +40,13 @@ def _write_unmanifested_bars(path: Path, periods: int = 5) -> None:
 class TestAtomicCatalogWrite:
     def test_catalog_output_write_is_atomic(self, tmp_path, monkeypatch):
         """A crash while serializing must not truncate an existing catalog.json."""
-        ohlcv_store.write_frame(
-            tmp_path, "test_source", "AAPL", "1h", _bars_frame(), asset_class="equity"
+        write_ohlcv(
+            tmp_path,
+            "AAPL",
+            _bars_frame(),
+            timeframe="1h",
+            source="test_source",
+            asset_class="equity",
         )
 
         first = build_catalog(tmp_path)
@@ -100,8 +105,8 @@ class TestManifestDrivenCatalog:
         assert catalog["ohlcv"] == []
 
     def test_manifest_declared_dataset_is_listed(self, tmp_path):
-        ohlcv_store.write_frame(
-            tmp_path, "dolthub", "AAPL", "1d", _bars_frame(), asset_class="equity"
+        write_ohlcv(
+            tmp_path, "AAPL", _bars_frame(), timeframe="1d", source="dolthub", asset_class="equity"
         )
 
         catalog = build_catalog(tmp_path)

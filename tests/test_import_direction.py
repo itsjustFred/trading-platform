@@ -15,7 +15,6 @@ side effects.
 from __future__ import annotations
 
 import ast
-import functools
 import os
 from pathlib import Path
 
@@ -33,8 +32,8 @@ REPO_ROOT = Path(__file__).resolve().parents[1]
 #   risk         risk engine and models, built on shared
 #   data_tools   market-data download/catalog/resample, built on shared
 #   signal_bots  signal ingestion producing risk.models.TradeSignal; consumed
-#                by runner (signal replay), scheduler (health checks) and
-#                live_runner (daemon registry). Scheduled for removal.
+#                by scheduler (health checks) and live_runner (daemon
+#                registry). Scheduled for removal.
 #   runner       backtest engines and execution on risk + data_tools;
 #                live_runner reuses the engine for internal strategies
 #   validation   post-hoc comparison/validation statistics on runner.stats;
@@ -57,35 +56,6 @@ LAYERS: dict[str, int] = {
     "viewer": 9,
     "scripts": 10,
 }
-
-# Known upward edges that already exist on main, as (importer module,
-# imported module) pairs. Each entry is a real violation kept only so this test
-# can land green; the list must only shrink — when an edge is removed from the
-# code, remove it here too (test_allowlist_edges_still_exist enforces that).
-# Edges inside ``if TYPE_CHECKING:`` and function-level imports count: they
-# still couple the packages. A pair covers every import line between those two
-# modules, so a *new* importer->importee module pair is always caught.
-ALLOWED_UPWARD_EDGES: frozenset[tuple[str, str]] = frozenset(
-    {
-        # shared/venue_calendar.py resolves Dukascopy symbol shapes through a
-        # lazy, failure-tolerant import of the downloader's SYMBOL_CONFIG.
-        ("shared.venue_calendar", "data_tools.dukascopy.native"),
-        # shared/strategy_registry.py lazy-imports the approval gate so listing
-        # strategies never executes the gate.
-        ("shared.strategy_registry", "runner.approval_gate"),
-        # shared/trailing.py lazy-imports the bot registry; the processors
-        # import shared.trailing, so a module-level import would be a cycle.
-        ("shared.trailing", "signal_bots.registry"),
-        # data_tools/downloaders/alpaca_dl.py reads the paper-trading flag via
-        # a lazy import of the accounts-env parser.
-        ("data_tools.downloaders.alpaca_dl", "live_runner.accounts_env"),
-        # runner/promotion_cli.py lazy-imports the promotion flow.
-        ("runner.promotion_cli", "live_runner.promotion"),
-        # signal_bots is scheduled for removal; rocketfuel's processor still
-        # imports the adapter's unbounded-TP policy constant.
-        ("signal_bots.rocketfuel.processor", "live_runner.base_adapter"),
-    }
-)
 
 # Top-level directories that contain .py files but are deliberately not part
 # of the layered package graph: the test suite itself, and tools/ — CI/dev
@@ -170,14 +140,12 @@ def _dynamic_import_target(node: ast.AST) -> str | None:
     return None
 
 
-@functools.lru_cache(maxsize=1)
 def _cross_package_edges() -> tuple[tuple[str, str, Path, int], ...]:
     """All (importer module, imported module, file, line) edges between
     different top-level packages. Static ``import`` statements and dynamic
     ``import_module``/``__import__`` calls with a literal module name both
     count; a file that does not parse fails the guard rather than being
-    silently skipped. Cached: the AST scan costs several seconds and both
-    guard tests need the same result."""
+    silently skipped."""
     modules = _repo_modules()
     edges: set[tuple[str, str, Path, int]] = set()
     for module, path in modules.items():
@@ -222,11 +190,11 @@ def _is_upward(edge: tuple[str, str, Path, int]) -> bool:
     return LAYERS[src.split(".")[0]] < LAYERS[dst.split(".")[0]]
 
 
-def test_no_new_upward_import_edges() -> None:
+def test_no_upward_import_edges() -> None:
     violations = [
         edge
         for edge in _cross_package_edges()
-        if _is_upward(edge) and (edge[0], edge[1]) not in ALLOWED_UPWARD_EDGES
+        if _is_upward(edge)
     ]
     if violations:
         lines = [
@@ -234,7 +202,7 @@ def test_no_new_upward_import_edges() -> None:
             for src, dst, path, lineno in violations
         ]
         pytest.fail(
-            "New import edge(s) go against the package layer order "
+            "Import edge(s) go against the package layer order "
             f"({', '.join(f'{name}={layer}' for name, layer in LAYERS.items())}). "
             "Lower layers must not import higher layers; move the shared code "
             "down or invert the dependency instead:\n" + "\n".join(lines)
@@ -256,15 +224,3 @@ def test_layers_cover_all_top_level_packages() -> None:
     }
     missing = set(LAYERS) - top_level_dirs
     assert not missing, f"LAYERS entries without a top-level directory: {sorted(missing)}"
-
-
-def test_allowlist_edges_still_exist() -> None:
-    edges = _cross_package_edges()
-    edge_pairs = {(src, dst) for src, dst, _, _ in edges}
-    stale = []
-    for src, dst in sorted(ALLOWED_UPWARD_EDGES):
-        if (src, dst) not in edge_pairs:
-            stale.append(f"{src} -> {dst}: edge no longer exists; remove it")
-        elif not _is_upward((src, dst, REPO_ROOT, 0)):
-            stale.append(f"{src} -> {dst}: no longer upward; remove it")
-    assert not stale, "Allowlist entries are stale:\n" + "\n".join(stale)

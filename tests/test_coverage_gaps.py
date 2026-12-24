@@ -2272,3 +2272,580 @@ def test_the_report_path_must_stay_inside_the_data_directory(tmp_path):
     for escaping in ("../outside.json", "/etc/passwd", "nested/../../outside.json"):
         with pytest.raises(ValueError, match="inside the data directory"):
             _report_path(escaping, root)
+
+
+# ── 24x5 CFD holiday closures (#751) ─────────────────────────────────────────
+#
+# The internal-gap gate used to excuse holes only on the US equity calendar,
+# so every multi-year intraday run over a 24x5 CFD venue failed on ordinary
+# market closures: EURUSD 1h over New Year 2024, NAS100 4h over Christmas
+# 2020, USTEC 15m over Good Friday 2018. A gap on those venues is now excused
+# only when the open time it spans — the FX-week grid minus the holidays its
+# group really closes on (``shared.venue_calendar.fx_week_closure_dates``) — leaves at most a small unexplained remainder. A
+# real hole that merely touches a holiday still fails, because it leaves a
+# trading day of unexplained open time behind.
+
+
+def _cfd_report(tmp_path, source, symbol, timeframe, stamps, asset_class):
+    root = tmp_path / "data"
+    _write_series(root, source, symbol, timeframe, stamps, asset_class=asset_class)
+    return analyze_ohlcv_coverage(
+        root,
+        DataRequirement(
+            symbol=symbol,
+            timeframe=timeframe,
+            start=str(stamps[0])[:10],
+            end=str(stamps[-1])[:10],
+        ),
+    )
+
+
+def test_fx_new_year_closure_gap_warns_rather_than_fails(tmp_path):
+    """The reported case: EURUSD 1h, 2023-12-29 21:00 -> 2024-01-01 22:00.
+
+    The hole is the weekend plus New Year's Day — about 3.04 days, just over
+    the fail threshold — and must stay a warning, not a coverage failure.
+    """
+    stamps = [
+        "2023-12-29T19:00:00Z",
+        "2023-12-29T20:00:00Z",
+        "2023-12-29T21:00:00Z",
+        "2024-01-01T22:00:00Z",
+        "2024-01-01T23:00:00Z",
+        "2024-01-02T00:00:00Z",
+    ]
+    report = _cfd_report(
+        tmp_path, "dukascopy", "EURUSD", "1h", stamps, "forex"
+    )
+
+    assert report["gaps"] and report["gaps"][0]["gap_days"] > 3.0
+    assert report["status"] == "warning", (
+        f"a New Year closure must not fail coverage: {report}"
+    )
+    assert report["failed_downloads"] == []
+
+
+def test_index_christmas_closure_gap_warns_rather_than_fails(tmp_path):
+    """The reported case: NAS100 4h, 2020-12-24 16:00 -> 2020-12-27 20:00."""
+    stamps = [
+        "2020-12-24T12:00:00Z",
+        "2020-12-24T16:00:00Z",
+        "2020-12-27T20:00:00Z",
+        "2020-12-28T00:00:00Z",
+    ]
+    report = _cfd_report(
+        tmp_path, "dukascopy", "NAS100", "4h", stamps, "indices"
+    )
+
+    assert report["gaps"] and report["gaps"][0]["gap_days"] > 3.0
+    assert report["status"] == "warning", (
+        f"a Christmas closure must not fail coverage: {report}"
+    )
+    assert report["failed_downloads"] == []
+
+
+def test_ustec_easter_closure_gap_warns_rather_than_fails(tmp_path):
+    """The reported case: USTEC 15m, 2018-03-29 19:45 -> 2018-04-02 06:00.
+
+    Good Friday 2018-03-30 plus the weekend. The nine hours to Monday 06:00
+    are open time, but stay inside the budget.
+    """
+    stamps = [
+        "2018-03-29T19:30:00Z",
+        "2018-03-29T19:45:00Z",
+        "2018-04-02T06:00:00Z",
+        "2018-04-02T06:15:00Z",
+    ]
+    report = _cfd_report(
+        tmp_path, "dukascopy", "USTEC", "15m", stamps, "indices"
+    )
+
+    assert report["gaps"] and report["gaps"][0]["gap_days"] > 3.0
+    assert report["status"] == "warning", (
+        f"a Good Friday closure must not fail coverage: {report}"
+    )
+    assert report["failed_downloads"] == []
+
+
+def test_metals_easter_closure_gap_warns_rather_than_fails(tmp_path):
+    """XAUUSD 15m over the same 2018 Easter weekend."""
+    stamps = [
+        "2018-03-29T19:30:00Z",
+        "2018-03-29T19:45:00Z",
+        "2018-04-02T06:00:00Z",
+        "2018-04-02T06:15:00Z",
+    ]
+    report = _cfd_report(
+        tmp_path, "dukascopy", "XAUUSD", "15m", stamps, "metals"
+    )
+
+    assert report["gaps"] and report["gaps"][0]["gap_days"] > 3.0
+    assert report["status"] == "warning", (
+        f"a metals Easter closure must not fail coverage: {report}"
+    )
+    assert report["failed_downloads"] == []
+
+
+def test_a_real_hole_next_to_a_holiday_still_fails(tmp_path):
+    """The hole starts on the same New Year weekend but runs through
+    2024-01-03, a full trading day the venue was open. Only the closure
+    time itself may be subtracted — the extra trading day must fail."""
+    stamps = [
+        "2023-12-29T19:00:00Z",
+        "2023-12-29T20:00:00Z",
+        "2023-12-29T21:00:00Z",
+        "2024-01-03T22:00:00Z",
+        "2024-01-03T23:00:00Z",
+        "2024-01-04T00:00:00Z",
+    ]
+    report = _cfd_report(
+        tmp_path, "dukascopy", "EURUSD", "1h", stamps, "forex"
+    )
+
+    assert report["status"] == "failed", (
+        f"a hole containing a live trading day must fail even beside a "
+        f"holiday: {report}"
+    )
+    assert report["failed_downloads"]
+
+
+@pytest.mark.parametrize(
+    ("resumes", "status"),
+    [("2024-01-02T09:00:00Z", "warning"), ("2024-01-02T10:00:00Z", "failed")],
+)
+def test_twelve_open_hours_beside_the_closure_are_the_limit(tmp_path, resumes, status):
+    """One open hour on Friday plus the hours after the closure ends on
+    2024-01-01 at 22:00 UTC: 12 are excused, 13 are a data hole."""
+    after = pd.date_range(resumes, periods=3, freq="h").strftime("%Y-%m-%dT%H:%M:%SZ")
+    stamps = ["2023-12-29T20:00:00Z", "2023-12-29T21:00:00Z", *after]
+    report = _cfd_report(
+        tmp_path, "dukascopy", "EURUSD", "1h", stamps, "forex"
+    )
+
+    assert report["status"] == status, report
+
+
+def test_a_hole_wider_than_the_closure_still_fails(tmp_path):
+    """Same New Year shape, but the series stays dead through 2024-01-05 —
+    two extra trading days beyond every modeled closure."""
+    stamps = [
+        "2023-12-29T19:00:00Z",
+        "2023-12-29T20:00:00Z",
+        "2023-12-29T21:00:00Z",
+        "2024-01-05T22:00:00Z",
+        "2024-01-05T23:00:00Z",
+        "2024-01-06T00:00:00Z",
+    ]
+    report = _cfd_report(
+        tmp_path, "dukascopy", "EURUSD", "1h", stamps, "forex"
+    )
+
+    assert report["status"] == "failed", report
+    assert report["failed_downloads"]
+
+
+def test_daily_fx_new_year_gap_warns_rather_than_fails(tmp_path):
+    """Daily bars label by trading date: Fri 2023-12-29 -> Tue 2024-01-02
+    misses only the weekend and New Year's Day."""
+    stamps = [
+        "2023-12-28T00:00:00Z",
+        "2023-12-29T00:00:00Z",
+        "2024-01-02T00:00:00Z",
+        "2024-01-03T00:00:00Z",
+    ]
+    report = _cfd_report(
+        tmp_path, "dukascopy", "EURUSD", "1d", stamps, "forex"
+    )
+
+    assert report["gaps"] and report["gaps"][0]["gap_days"] > 3.0
+    assert report["status"] == "warning", (
+        f"a daily New Year closure must not fail coverage: {report}"
+    )
+    assert report["failed_downloads"] == []
+
+
+def test_daily_hole_with_a_live_trading_day_still_fails(tmp_path):
+    """The same daily series dead through 2024-01-04 misses Jan 2 and Jan 3,
+    both live trading days — the closure excuse must not reach them."""
+    stamps = [
+        "2023-12-28T00:00:00Z",
+        "2023-12-29T00:00:00Z",
+        "2024-01-04T00:00:00Z",
+        "2024-01-05T00:00:00Z",
+    ]
+    report = _cfd_report(
+        tmp_path, "dukascopy", "EURUSD", "1d", stamps, "forex"
+    )
+
+    assert report["status"] == "failed", report
+    assert report["failed_downloads"]
+
+
+def test_crypto_and_unlisted_energy_get_no_holiday_excuse(tmp_path):
+    """Crypto is continuous, and an energy CFD other than WTI and Brent has no
+    measured closure list, so the identical New Year hole must still fail for
+    them."""
+    stamps = [
+        "2023-12-29T19:00:00Z",
+        "2023-12-29T20:00:00Z",
+        "2023-12-29T21:00:00Z",
+        "2024-01-01T22:00:00Z",
+        "2024-01-01T23:00:00Z",
+        "2024-01-02T00:00:00Z",
+    ]
+    for symbol, asset_class in (("BTCUSD", "crypto"), ("GASCMDUSD", "energy")):
+        report = _cfd_report(
+            tmp_path, "test", symbol, "1h", stamps, asset_class
+        )
+        assert report["status"] == "failed", (
+            f"{symbol} ({asset_class}) has no modeled holiday closure; a "
+            f"3-day hole must fail: {report}"
+        )
+        assert report["failed_downloads"]
+
+
+def test_a_24x5_gap_without_exact_instants_is_never_excused(tmp_path):
+    """Fails closed like the US path: a gap report with no ``start_ts`` /
+    ``end_ts`` cannot be measured against the closure grid, so it is a data
+    hole, not market behaviour."""
+    from data_tools.auto_download import _gap_is_market_closure
+
+    empty = tmp_path / "no_dataset"
+    gap = {
+        "start": "2023-12-29",
+        "end": "2024-01-01",
+        "gap_seconds": 262_800.0,
+        "gap_days": 3.04,
+    }
+    assert not _gap_is_market_closure(
+        gap, timeframe="1h", symbol="EURUSD", data_dir=empty
+    )
+
+
+@pytest.mark.parametrize(
+    ("symbol", "group"),
+    [("EURUSD", "fx"), ("XAUUSD", "us_holidays"), ("BTCUSD", None), ("NOTASYMBOL", None)],
+)
+def test_without_metadata_the_dukascopy_class_picks_the_closure_calendar(
+    tmp_path, symbol, group
+):
+    """A segment without a manifest falls back to Dukascopy's SYMBOL_CONFIG."""
+    calendar = auto_download._closure_calendar(symbol, "1h", tmp_path)
+    assert (calendar.group if calendar else None) == group
+
+
+def test_one_dataset_outside_the_24x5_classes_gets_no_holiday_excuse(tmp_path):
+    """Every contributing dataset must follow the modeled closures."""
+    for source, asset_class in (("dukascopy", "forex"), ("test", "energy")):
+        stamps = pd.date_range("2024-01-03", periods=3, freq="h", tz="UTC")
+        _write_series(tmp_path, source, "EURUSD", "1h", stamps, asset_class=asset_class)
+        expected = source == "dukascopy"
+        calendar = auto_download._closure_calendar("EURUSD", "1h", tmp_path)
+        assert (calendar is not None) is expected
+
+
+@pytest.mark.parametrize(
+    ("symbol", "asset_class", "last_bar", "next_bar"),
+    [
+        # Good Friday and Easter Monday are full FX trading days.
+        ("EURUSD", "forex", "2024-03-28T20:00:00Z", "2024-04-02T07:00:00Z"),
+        # So are 24 and 26 December ...
+        ("EURUSD", "forex", "2024-12-23T21:00:00Z", "2024-12-27T08:00:00Z"),
+        # ... and 31 December and 2 January.
+        ("EURUSD", "forex", "2024-12-30T21:00:00Z", "2025-01-03T08:00:00Z"),
+        # Metals and US indices close on Good Friday, not on Easter Monday.
+        ("XAUUSD", "metals", "2024-03-28T20:00:00Z", "2024-04-02T07:00:00Z"),
+        ("NAS100", "indices", "2024-03-28T20:00:00Z", "2024-04-02T07:00:00Z"),
+        # The DAX and the FTSE traded on Easter Monday and 2 January 2024, and
+        # the DAX on 24, 26 and 31 December 2024.
+        ("DAX", "indices", "2024-03-28T20:00:00Z", "2024-04-02T07:00:00Z"),
+        ("FTSE100", "indices", "2024-03-28T20:00:00Z", "2024-04-02T07:00:00Z"),
+        ("DAX", "indices", "2023-12-29T20:00:00Z", "2024-01-03T07:00:00Z"),
+        ("DAX", "indices", "2024-12-23T21:00:00Z", "2024-12-27T08:00:00Z"),
+        ("DAX", "indices", "2024-12-30T21:00:00Z", "2025-01-03T08:00:00Z"),
+    ],
+)
+def test_a_hole_over_days_the_venue_trades_fails(
+    tmp_path, symbol, asset_class, last_bar, next_bar
+):
+    before = pd.date_range(end=last_bar, periods=3, freq="h")
+    after = pd.date_range(next_bar, periods=3, freq="h")
+    stamps = [f"{t:%Y-%m-%dT%H:%M:%SZ}" for t in before.append(after)]
+    report = _cfd_report(tmp_path, "dukascopy", symbol, "1h", stamps, asset_class)
+
+    assert report["status"] == "failed", report
+
+
+def test_a_daily_fx_hole_over_easter_fails(tmp_path):
+    stamps = [
+        "2024-03-27T00:00:00Z", "2024-03-28T00:00:00Z",
+        "2024-04-02T00:00:00Z", "2024-04-03T00:00:00Z",
+    ]
+    report = _cfd_report(tmp_path, "dukascopy", "EURUSD", "1d", stamps, "forex")
+
+    assert report["status"] == "failed", report
+
+
+def test_the_dax_closes_on_good_friday(tmp_path):
+    """The published gap of 2024: the DAX traded again on Easter Monday."""
+    stamps = [
+        "2024-03-28T19:00:00Z", "2024-03-28T20:00:00Z",
+        "2024-03-31T23:00:00Z", "2024-04-01T00:00:00Z",
+    ]
+    report = _cfd_report(tmp_path, "dukascopy", "DAX", "1h", stamps, "indices")
+
+    assert report["status"] == "warning", report
+
+
+def test_an_excused_gap_is_logged(tmp_path, caplog, monkeypatch):
+    """The backtest gate drops everything that is not a failure."""
+    monkeypatch.setattr(auto_download.logger, "propagate", True)
+    stamps = ["2023-12-29T20:00:00Z", "2023-12-29T21:00:00Z", "2024-01-01T22:00:00Z"]
+    root = tmp_path / "data"
+    _write_series(root, "dukascopy", "EURUSD", "1h", stamps, asset_class="forex")
+    requirement = DataRequirement(
+        symbol="EURUSD", timeframe="1h", start="2023-12-29", end="2024-01-01"
+    )
+
+    auto_download._fail_on_internal_gaps(root, [requirement])
+
+    [message] = [m for m in caplog.messages if "accepted as a market closure" in m]
+    assert "EURUSD 1h" in message
+    assert "2023-12-29" in message
+
+
+# ── Energy: WTI (CRUDE) and Brent (#751) ─────────────────────────────────────
+
+
+def _energy_status(tmp_path, symbol, timeframe, last_bar, next_bar):
+    freq = {"15m": "15min", "1h": "h", "4h": "4h", "1d": "D"}[timeframe]
+    before = pd.date_range(end=last_bar, periods=2, freq=freq)
+    after = pd.date_range(next_bar, periods=2, freq=freq)
+    stamps = [f"{t:%Y-%m-%dT%H:%M:%SZ}" for t in before.append(after)]
+    report = _cfd_report(tmp_path, "dukascopy", symbol, timeframe, stamps, "energy")
+    assert max(gap["gap_days"] for gap in report["gaps"]) > 3.0
+    return report["status"]
+
+
+@pytest.mark.parametrize(
+    ("symbol", "timeframe", "last_bar", "next_bar"),
+    [
+        # Published gaps of the Dukascopy series, one per closure rule.
+        ("CRUDE", "1h", "2023-12-22T21:00:00Z", "2023-12-25T23:00:00Z"),
+        ("CRUDE", "1h", "2023-12-29T21:00:00Z", "2024-01-01T23:00:00Z"),
+        ("CRUDE", "1h", "2024-03-28T20:00:00Z", "2024-03-31T22:00:00Z"),
+        ("CRUDE", "1h", "2021-12-23T21:00:00Z", "2021-12-26T23:00:00Z"),
+        ("CRUDE", "15m", "2022-12-23T21:45:00Z", "2022-12-26T23:00:00Z"),
+        ("CRUDE", "1h", "2022-12-30T21:00:00Z", "2023-01-02T23:00:00Z"),
+        ("CRUDE", "1d", "2016-12-23T00:00:00Z", "2016-12-27T00:00:00Z"),
+        ("BRENT", "1h", "2023-12-22T19:00:00Z", "2023-12-26T01:00:00Z"),
+        ("BRENT", "1h", "2023-12-29T19:00:00Z", "2024-01-02T01:00:00Z"),
+        ("BRENT", "15m", "2024-03-28T20:45:00Z", "2024-04-01T00:00:00Z"),
+        ("BRENT", "1h", "2022-12-23T19:00:00Z", "2022-12-27T01:00:00Z"),
+        ("BRENT", "1h", "2022-12-30T19:00:00Z", "2023-01-03T01:00:00Z"),
+        ("BRENT", "1d", "2024-03-28T00:00:00Z", "2024-04-01T00:00:00Z"),
+        # An early close (24 December 2020, last bar 18:00) before the closure:
+        # the hours lost to it stay within the 12 open hours.
+        ("CRUDE", "4h", "2020-12-24T16:00:00Z", "2020-12-27T20:00:00Z"),
+        ("BRENT", "1h", "2020-12-24T18:00:00Z", "2020-12-28T01:00:00Z"),
+    ],
+)
+def test_energy_holiday_closures_warn_rather_than_fail(
+    tmp_path, symbol, timeframe, last_bar, next_bar
+):
+    assert _energy_status(tmp_path, symbol, timeframe, last_bar, next_bar) == "warning"
+
+
+@pytest.mark.parametrize(
+    ("symbol", "timeframe", "last_bar", "next_bar"),
+    [
+        # A trading day lost right after or right before a closure.
+        ("CRUDE", "1h", "2023-12-29T21:00:00Z", "2024-01-02T23:00:00Z"),
+        ("BRENT", "1h", "2023-12-29T19:00:00Z", "2024-01-03T01:00:00Z"),
+        ("CRUDE", "1h", "2024-03-27T20:00:00Z", "2024-03-31T22:00:00Z"),
+        ("BRENT", "1h", "2024-03-27T20:00:00Z", "2024-04-01T00:00:00Z"),
+        # Easter Monday and 26 December are ordinary trading days.
+        ("CRUDE", "1h", "2024-03-28T20:00:00Z", "2024-04-01T22:00:00Z"),
+        ("BRENT", "1h", "2024-03-28T20:00:00Z", "2024-04-02T00:00:00Z"),
+        ("BRENT", "1d", "2024-03-28T00:00:00Z", "2024-04-02T00:00:00Z"),
+        ("BRENT", "1h", "2024-12-24T18:00:00Z", "2024-12-27T19:00:00Z"),
+        # An early close does not excuse its day: 24 December 2020 traded until
+        # 18:00, so a series without any bar of that day has a hole.
+        ("CRUDE", "1h", "2020-12-23T21:00:00Z", "2020-12-27T23:00:00Z"),
+        ("BRENT", "1h", "2020-12-23T21:00:00Z", "2020-12-28T01:00:00Z"),
+        ("BRENT", "1d", "2020-12-23T00:00:00Z", "2020-12-28T00:00:00Z"),
+        # Brent traded a short session on Friday 24 December 2021, when WTI
+        # was closed for the observed Christmas holiday.
+        ("BRENT", "1h", "2021-12-23T21:00:00Z", "2021-12-27T01:00:00Z"),
+        ("BRENT", "1d", "2021-12-23T00:00:00Z", "2021-12-27T00:00:00Z"),
+        # The early close on the Friday after Thanksgiving 2025.
+        ("CRUDE", "1h", "2025-11-27T19:00:00Z", "2025-11-30T23:00:00Z"),
+        # An ordinary week without any holiday.
+        ("CRUDE", "1h", "2024-06-06T20:00:00Z", "2024-06-09T22:00:00Z"),
+    ],
+)
+def test_a_real_energy_hole_beside_a_holiday_still_fails(
+    tmp_path, symbol, timeframe, last_bar, next_bar
+):
+    assert _energy_status(tmp_path, symbol, timeframe, last_bar, next_bar) == "failed"
+
+
+# ── European indices: closures per exchange and year (#877) ──────────────────
+
+
+def _index_status(tmp_path, symbol, timeframe, last_bar, next_bar):
+    minutes = {"1m": "1min", "5m": "5min", "15m": "15min"}
+    freq = {**minutes, "1h": "h", "4h": "4h", "1d": "D"}[timeframe]
+    before = pd.date_range(end=last_bar, periods=2, freq=freq)
+    after = pd.date_range(next_bar, periods=2, freq=freq)
+    stamps = [f"{t:%Y-%m-%dT%H:%M:%SZ}" for t in before.append(after)]
+    report = _cfd_report(tmp_path, "dukascopy", symbol, timeframe, stamps, "indices")
+    assert max(gap["gap_days"] for gap in report["gaps"]) > 3.0
+    return report["status"]
+
+
+@pytest.mark.parametrize(
+    ("symbol", "timeframe", "last_bar", "next_bar"),
+    [
+        # Published gaps of the Dukascopy series.
+        ("DAX", "1h", "2016-09-30T20:00:00Z", "2016-10-04T06:00:00Z"),
+        ("DAX", "1h", "2017-06-02T19:00:00Z", "2017-06-06T06:00:00Z"),
+        ("DAX", "1h", "2018-12-21T21:00:00Z", "2018-12-27T07:00:00Z"),
+        ("DAX", "1h", "2023-12-22T20:00:00Z", "2023-12-26T23:00:00Z"),
+        ("FTSE100", "1h", "2017-08-25T20:00:00Z", "2017-08-29T06:00:00Z"),
+        ("FTSE100", "1h", "2023-05-05T19:00:00Z", "2023-05-08T22:00:00Z"),
+        ("FTSE100", "1d", "2016-12-23T00:00:00Z", "2016-12-28T00:00:00Z"),
+        ("EURO50", "1h", "2015-12-23T20:00:00Z", "2015-12-28T07:00:00Z"),
+        ("EURO50", "4h", "2026-04-30T16:00:00Z", "2026-05-04T04:00:00Z"),
+        ("EURO50", "1d", "2025-12-23T00:00:00Z", "2025-12-29T00:00:00Z"),
+    ],
+)
+def test_european_index_closures_warn_rather_than_fail(
+    tmp_path, symbol, timeframe, last_bar, next_bar
+):
+    assert _index_status(tmp_path, symbol, timeframe, last_bar, next_bar) == "warning"
+
+
+@pytest.mark.parametrize(
+    ("symbol", "timeframe", "last_bar", "next_bar"),
+    [
+        # No bars, but the exchange was open.
+        ("EURO50", "1h", "2024-07-18T19:00:00Z", "2024-07-22T06:00:00Z"),
+        ("EURO50", "1d", "2024-07-18T00:00:00Z", "2024-07-22T00:00:00Z"),
+        ("FTSE100", "1h", "2024-12-31T20:00:00Z", "2025-01-03T21:00:00Z"),
+        # A holiday of the exchange on which the CFD traded.
+        ("DAX", "1h", "2024-03-28T20:00:00Z", "2024-04-01T22:00:00Z"),
+        ("EURO50", "1h", "2018-12-21T21:00:00Z", "2018-12-27T07:00:00Z"),
+        # Closed on another exchange only.
+        ("DAX", "1h", "2017-08-25T20:00:00Z", "2017-08-29T06:00:00Z"),
+        ("FTSE100", "1h", "2017-04-28T19:00:00Z", "2017-05-02T06:00:00Z"),
+        # A year without evidence.
+        ("EURO50", "1h", "2027-03-25T19:00:00Z", "2027-03-30T06:00:00Z"),
+        # Eurex was closed all day, the CFD traded until 18:15.
+        ("EURO50", "1h", "2020-12-24T18:00:00Z", "2020-12-28T07:00:00Z"),
+        ("EURO50", "1m", "2020-12-24T18:14:00Z", "2020-12-28T07:00:00Z"),
+        # London closed at 12:30, but the bars of 2015 stop at 12:00.
+        ("FTSE100", "1m", "2015-12-24T12:00:00Z", "2015-12-29T07:00:00Z"),
+        ("FTSE100", "5m", "2015-12-24T12:00:00Z", "2015-12-29T07:00:00Z"),
+        ("FTSE100", "15m", "2015-12-24T12:00:00Z", "2015-12-29T07:00:00Z"),
+        ("FTSE100", "15m", "2015-12-31T12:00:00Z", "2016-01-04T07:00:00Z"),
+    ],
+)
+def test_a_european_index_gap_only_one_side_supports_fails(
+    tmp_path, symbol, timeframe, last_bar, next_bar
+):
+    assert _index_status(tmp_path, symbol, timeframe, last_bar, next_bar) == "failed"
+
+
+@pytest.mark.parametrize(
+    ("timeframe", "last_bar", "next_bar"),
+    [
+        # Published FTSE100 gaps that start with a London half day.
+        ("1h", "2015-12-24T12:00:00Z", "2015-12-29T07:00:00Z"),
+        ("4h", "2015-12-24T12:00:00Z", "2015-12-29T04:00:00Z"),
+        ("1h", "2015-12-31T12:00:00Z", "2016-01-04T07:00:00Z"),
+        ("4h", "2015-12-31T12:00:00Z", "2016-01-04T04:00:00Z"),
+        ("1m", "2016-12-23T12:30:00Z", "2016-12-28T07:00:00Z"),
+        ("15m", "2016-12-23T12:30:00Z", "2016-12-28T07:00:00Z"),
+        ("4h", "2016-12-23T12:00:00Z", "2016-12-28T04:00:00Z"),
+        ("1m", "2020-12-24T12:49:00Z", "2020-12-29T01:00:00Z"),
+        ("5m", "2020-12-24T12:45:00Z", "2020-12-29T01:00:00Z"),
+        ("1h", "2020-12-24T12:00:00Z", "2020-12-29T01:00:00Z"),
+        ("1m", "2020-12-31T12:49:00Z", "2021-01-04T01:00:00Z"),
+        ("1h", "2020-12-31T12:00:00Z", "2021-01-04T01:00:00Z"),
+    ],
+)
+def test_a_london_half_day_before_a_closure_warns(
+    tmp_path, timeframe, last_bar, next_bar
+):
+    assert _index_status(tmp_path, "FTSE100", timeframe, last_bar, next_bar) == "warning"
+
+
+@pytest.mark.parametrize(
+    ("symbol", "timeframe", "last_bar", "next_bar"),
+    [
+        # The last bar before the early close is missing.
+        ("FTSE100", "1m", "2020-12-24T12:48:00Z", "2020-12-29T01:00:00Z"),
+        ("FTSE100", "5m", "2020-12-24T12:40:00Z", "2020-12-29T01:00:00Z"),
+        ("FTSE100", "1h", "2020-12-24T11:00:00Z", "2020-12-29T01:00:00Z"),
+        ("FTSE100", "1h", "2015-12-31T11:00:00Z", "2016-01-04T07:00:00Z"),
+        ("FTSE100", "4h", "2016-12-23T08:00:00Z", "2016-12-28T04:00:00Z"),
+        # The series traded on after the early close, so the day was no half day.
+        ("FTSE100", "1m", "2016-12-23T12:31:00Z", "2016-12-28T07:00:00Z"),
+        ("FTSE100", "1m", "2020-12-24T12:50:00Z", "2020-12-29T01:00:00Z"),
+        # The whole half day is missing.
+        ("FTSE100", "1h", "2020-12-23T20:00:00Z", "2020-12-29T01:00:00Z"),
+        # The trading day after the closure is missing.
+        ("FTSE100", "1h", "2020-12-24T12:00:00Z", "2020-12-30T00:00:00Z"),
+        # The same hours on another exchange, and on a day that is not listed.
+        ("DAX", "1h", "2020-12-24T12:00:00Z", "2020-12-29T01:00:00Z"),
+        ("FTSE100", "1h", "2020-12-18T12:00:00Z", "2020-12-22T01:00:00Z"),
+        # A half day of a year without evidence.
+        ("FTSE100", "1h", "2026-12-24T12:00:00Z", "2026-12-29T07:00:00Z"),
+    ],
+)
+def test_a_half_day_excuses_no_bar_before_its_close_and_no_other_day(
+    tmp_path, symbol, timeframe, last_bar, next_bar
+):
+    assert _index_status(tmp_path, symbol, timeframe, last_bar, next_bar) == "failed"
+
+
+# These spellings carry an asset class without any stored metadata.
+@pytest.mark.parametrize("symbol", ["DEUIDXEUR", "GBRIDXGBP", "EUSIDXEUR"])
+@pytest.mark.parametrize(
+    ("timeframe", "hours"),
+    [("1h", 23), ("1h", 14), ("1d", 23)],
+)
+def test_a_trading_day_lost_near_a_closure_is_never_excused(symbol, timeframe, hours):
+    """Remove every trading day near a closure, one at a time.
+
+    ``hours`` is the length of the feed's day: around the clock (17:00 to
+    16:00 New York) or the 14-hour session before the night session existed.
+    """
+    from data_tools.auto_download import _gap_is_market_closure
+    from shared.venue_calendar import closure_group, fx_week_closure_dates
+
+    group = closure_group(symbol, {"indices"})
+    closed = fx_week_closure_dates(date(2015, 1, 2), date(2026, 12, 18), group)
+    weekdays = [d.date() for d in pd.bdate_range("2014-12-15", "2027-01-15")]
+    trading = [day for day in weekdays if day not in closed]
+
+    def excused(before: date, after: date) -> bool:
+        gap: dict[str, object] = {"start": str(before), "end": str(after)}
+        if timeframe == "1h":
+            # First bar of a 23-hour day: 17:00 New York on the evening before.
+            shift = -7 if hours == 23 else 2
+            first = pd.Timestamp(after) + pd.Timedelta(hours=shift)
+            last = pd.Timestamp(before) + pd.Timedelta(hours=shift + hours - 1)
+            gap["start_ts"] = last.tz_localize("America/New_York").isoformat()
+            gap["end_ts"] = first.tz_localize("America/New_York").isoformat()
+        return _gap_is_market_closure(gap, timeframe=timeframe, symbol=symbol)
+
+    removed = 0
+    for day in sorted(closed):
+        after = next(i for i, d in enumerate(trading) if d > day)
+        assert excused(trading[after - 1], trading[after]), day
+        for i in range(after - 3, after + 3):
+            assert not excused(trading[i - 1], trading[i + 1]), (day, trading[i])
+            removed += 1
+    assert removed == 6 * len(closed) > 200

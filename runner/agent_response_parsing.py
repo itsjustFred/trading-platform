@@ -171,22 +171,6 @@ def slugify(raw_value: str) -> str:
     return slug or "auto_strategy"
 
 
-def extract_engine(markdown_doc: str, *, requested_engine: str | None) -> str:
-    if requested_engine:
-        return requested_engine.strip().lower()
-
-    section_match = re.search(
-        r"##\s*Framework-Empfehlung(.*?)(?:\n##|\Z)",
-        markdown_doc,
-        flags=re.IGNORECASE | re.DOTALL,
-    )
-    haystack = section_match.group(1) if section_match else markdown_doc
-    engine_match = re.search(r"\b(native|pynecore|lean)\b", haystack, flags=re.IGNORECASE)
-    if not engine_match:
-        return "native"
-    return engine_match.group(1).lower()
-
-
 def assemble_strategy_module(meta_source: str, python_body: str) -> str:
     body = _strip_top_level_assignment(python_body.strip(), "STRATEGY_META")
     if not body:

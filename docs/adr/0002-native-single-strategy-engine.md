@@ -41,12 +41,17 @@ the one validated against MT5.
 3. **LEAN becomes import-only**: `LeanAdapter.import_result`, the converters
    and the QC importer stay as oracles; the LEAN subprocess run path is
    removed in phase L.
+   *(Superseded 2026-12-11: `runner/converters/` and the LEAN import path are
+   deleted; only the QC/MT5 importers under `validation/importers/` remain. See
+   the #318 status update at the end.)*
 4. **The vectorbt "D2 strict" stop-entry fill semantics are dropped.** Native
    keeps the MT5-aligned next-open behaviour; the stop-level fill used by
    `us100_scalper` does not survive as a native option.
 5. **Signal replay moves out of `runner/engines/`** so it no longer counts as
    a strategy engine under the contract (it serves live signal bots, not
    strategy files).
+   *(Superseded 2026-12-11: signal replay is deleted, not moved. See the #318
+   status update at the end.)*
 6. **A vectorized pre-screen is acceptable only if the final ranking is
    recomputed in native.** A screening-only fast pass may exist, but reported
    results must come from the native engine.
@@ -65,6 +70,8 @@ optimizer's vectorbt-only base-backtest gate is gone. `pynecore` and the LEAN
 live/external signals — it does not serve strategy backtests. This executes
 phase M's default flips and the vectorbt half of phase L; the pynecore/LEAN
 removal and the signal-replay move remain open.
+*(Superseded 2026-12-11: all of these are removed, signal replay included. See
+the #318 status update at the end.)*
 
 ## Status update (#525, maintainer decision on #511)
 
@@ -139,3 +146,23 @@ entries remain a separate follow-up (cTrader/Alpaca paths unchanged).
   to native + replay in phase L).
 - `docs/mt5-backtest-alignment-plan.md` — native is the MT5 alignment engine.
 - Related: #317 (numba idea for native speed).
+
+## Status update (#318, 2026-12-11): done
+
+Phase L is complete: `vectorbt`, `pynecore`, the LEAN run path and the
+signal-replay adapter are all removed, along with `runner/converters/`
+(the LEAN and StockKit result importers) and the two pynecore demo
+strategies. `native` is the only selectable engine
+(`VALID_ENGINES == ("native",)`); stored artifacts carrying the removed
+engine names still deserialize for the viewer, optimizer and validation
+consumers. The QC/MT5 importers under `validation/importers/` and the
+parity goldens are unchanged oracles.
+
+This **supersedes** earlier decisions recorded above: Decision 3 kept the
+`runner/converters/` LEAN/StockKit importers as oracles — they are removed
+too (only the `validation/importers/` QC/MT5 importers remain); Decision 5
+moved signal replay out of `runner/engines/` — it is deleted outright
+instead, along with its viewer routes and CLI paths; and the #484 status
+note that "signal replay stays" no longer holds. The 2026-12-11 #318
+maintainer decision extends native-only to every non-native engine and
+product path.

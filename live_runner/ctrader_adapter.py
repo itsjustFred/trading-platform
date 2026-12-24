@@ -12,7 +12,7 @@ from collections import deque
 from collections.abc import Collection, Iterable, Iterator, Mapping
 from contextlib import contextmanager
 from datetime import datetime, timedelta, timezone
-from decimal import ROUND_CEILING, ROUND_FLOOR, Decimal
+from decimal import Decimal
 from pathlib import Path
 from typing import Any
 from uuid import UUID, uuid4
@@ -22,7 +22,6 @@ import pandas as pd
 from live_runner import ctrader_payload as _payload
 from live_runner.accounts_env import (
     DEFAULT_ACCOUNTS_ENV,
-    parse_bool_env,
     resolve_env_value,
 )
 from live_runner.accounts_env import (
@@ -50,10 +49,10 @@ from live_runner.base_adapter import (
     OwnedPositionsResolution,
     coerce_positive_live_qty,
     commission_from_signed_cash_flow,
-    is_unbounded_tp,
     money_digits_from_trader,
     money_scale,
     order_not_submitted,
+    round_pending_level_to_tick,
     validate_live_quote_prices,
 )
 from live_runner.brokers.ctrader import (
@@ -67,7 +66,7 @@ from live_runner.deployments_store import (
     get_live_deployment,
     list_live_deployments_for_account,
 )
-from live_runner.exit_signals import ExitBelowStepError
+from live_runner.exit_signals import floor_exit_qty_to_step
 from live_runner.ledger import writer as ledger_writer
 from live_runner.ledger.store import (
     find_live_signal_id_by_broker_order_id,
@@ -93,6 +92,8 @@ from live_runner.reconciliation.ctrader_scan import (
     BROKER_CLOSE_RECONCILE_OPEN_MARGIN_MS,
     CTraderBrokerCloseScan,
 )
+from live_runner.token_refresh_budget import TokenRefreshBudget
+from risk.models import is_unbounded_tp
 from risk.signal_levels import (
     SL_METADATA_KEYS,
     TP_METADATA_KEYS,
@@ -100,6 +101,7 @@ from risk.signal_levels import (
 )
 from shared import venue_calendar
 from shared.alpaca_symbols import crypto_pair_key
+from shared.booleans import parse_bool_env
 from shared.constants import DATA_DIR
 from shared.logging import get_logger
 from shared.lot_grid import STEP_NOISE, floor_qty_to_step
@@ -799,30 +801,6 @@ _INDEX_SYMBOLS = frozenset(
     }
 )
 
-#: Crypto bases that form 6-letter pairs (BTCUSD, ETHUSD, ...). Their lotSize
-#: varies per coin and broker (BTC 1, altcoins differ), so no static fallback
-#: is safe — they are UNKNOWN by design (broker props or no trade). Without
-#: this guard they would fall into the currency-code FX branch at up to
-#: 100000x the intended size.
-_CRYPTO_BASES = frozenset(
-    {
-        "BTC", "ETH", "XRP", "LTC", "BCH", "DOT", "LINK", "XLM", "ADA",
-        "DOGE", "SOL", "AVAX", "MATIC", "TRX", "ETC", "FIL", "ATOM",
-        "NEAR", "ARB", "OP", "INJ", "SUI", "UNI", "APT", "HBAR", "VET",
-        "ALGO", "SAND", "MANA", "XTZ", "EOS", "AAVE", "SNX", "ZEC",
-        "DASH", "XMR", "BNB",
-    }
-)
-
-_FX_CURRENCY_CODES = frozenset(
-    {
-        "AUD", "BRL", "CAD", "CHF", "CNH", "CNY", "CZK", "DKK", "EUR",
-        "GBP", "HKD", "HUF", "IDR", "ILS", "INR", "JPY", "KRW", "MXN",
-        "MYR", "NOK", "NZD", "PHP", "PLN", "RON", "RUB", "SAR", "SEK",
-        "SGD", "THB", "TRY", "USD", "ZAR",
-    }
-)
-
 
 def _fallback_scale_class(symbol: str) -> str | None:
     """Classify *symbol* into a fallback scale class, or None when unknown."""
@@ -834,9 +812,13 @@ def _fallback_scale_class(symbol: str) -> str | None:
     if upper.startswith("XAG"):
         return "xag"
     if len(upper) == 6 and upper.isalpha():
-        if upper[:3] in _CRYPTO_BASES:
+        # A crypto pair's lotSize varies per coin and broker (BTC 1, altcoins
+        # differ), so no static fallback is safe: UNKNOWN by design (broker
+        # props or no trade), never the FX branch at up to 100000x the size.
+        if upper[:3] in venue_calendar.CRYPTO_BASES:
             return None
-        if upper[:3] not in _FX_CURRENCY_CODES or upper[3:] not in _FX_CURRENCY_CODES:
+        codes = venue_calendar.FX_CURRENCY_CODES
+        if upper[:3] not in codes or upper[3:] not in codes:
             return None
         if upper.endswith("JPY"):
             return "jpy"
@@ -1630,6 +1612,9 @@ class CTraderLiveAdapter(BaseLiveAdapter, CTraderBrokerCloseScan):
         self._authenticated = False
         self._connect_lock = asyncio.Lock()
         self._refresh_lock = asyncio.Lock()
+        #: Checked right before a refresh is sent. The daemon replaces it with
+        #: the account's own, which outlives this adapter.
+        self.token_refresh_budget = TokenRefreshBudget()
         # The access token the CURRENT session authenticated with ("" when no
         # session is authenticated). ``ProtoOAAccountsTokenInvalidatedEvent``
         # names accounts, not tokens, so the invalidation handler compares
@@ -2183,6 +2168,15 @@ class CTraderLiveAdapter(BaseLiveAdapter, CTraderBrokerCloseScan):
             if self.refresh_token != refresh_token_before_lock and self.access_token:
                 return True
 
+            if not self.token_refresh_budget.available():
+                self.token_refresh_budget.restart_quiet_period()
+                logger.warning(
+                    "cTrader still refuses the account after a token refresh; "
+                    "not rotating the shared tokens again",
+                    extra={"data": {"account_id": self.ctid_trader_account_id}},
+                )
+                return False
+
             refresh_req = self._ProtoOARefreshTokenReq()
             refresh_req.refreshToken = self.refresh_token
             try:
@@ -2219,6 +2213,8 @@ class CTraderLiveAdapter(BaseLiveAdapter, CTraderBrokerCloseScan):
                     extra={"data": {"account_id": self.ctid_trader_account_id}},
                 )
                 return False
+            # Before the write: the broker has rotated the pair either way.
+            self.token_refresh_budget.spend(refresh_token)
             try:
                 _write_env_keys(
                     self.accounts_env_path,
@@ -2430,7 +2426,7 @@ class CTraderLiveAdapter(BaseLiveAdapter, CTraderBrokerCloseScan):
                 error_code=error_code,
             )
             logger.warning(
-                "Account %s not authorized for token, skipping",
+                "Account %s not authorized for token",
                 self.ctid_trader_account_id,
                 extra={
                     "data": {
@@ -2858,7 +2854,11 @@ class CTraderLiveAdapter(BaseLiveAdapter, CTraderBrokerCloseScan):
             return
         await self._send_application_auth()
         await self._send_account_auth_with_recovery()
-        await self._load_symbols_into_cache()
+        try:
+            await self._load_symbols_into_cache()
+        except CTraderApiError as exc:
+            self._raise_terminal_auth_from_api_error(exc)
+            raise
 
     async def _send_application_auth(self) -> None:
         app_auth_req = self._ProtoOAApplicationAuthReq()
@@ -2875,7 +2875,7 @@ class CTraderLiveAdapter(BaseLiveAdapter, CTraderBrokerCloseScan):
         try:
             account_auth_res = await self._send_account_auth_request(timeout_seconds=15)
         except CTraderApiError as exc:
-            await self._recover_account_auth_failure(exc)
+            await self._recover_account_auth_failure(exc, failed_access_token=auth_token)
         else:
             if not isinstance(account_auth_res, self._ProtoOAAccountAuthRes):
                 raise RuntimeError(
@@ -2883,7 +2883,9 @@ class CTraderLiveAdapter(BaseLiveAdapter, CTraderBrokerCloseScan):
                 )
             self._note_session_access_token(auth_token)
 
-    async def _recover_account_auth_failure(self, exc: CTraderApiError) -> None:
+    async def _recover_account_auth_failure(
+        self, exc: CTraderApiError, *, failed_access_token: str
+    ) -> None:
         error_code = _normalize_error_code(exc.error_code)
         error_text = str(exc)
         if _is_already_logged_in_error(error_code, error_text):
@@ -2894,7 +2896,11 @@ class CTraderLiveAdapter(BaseLiveAdapter, CTraderBrokerCloseScan):
             return
         if not _is_terminal_auth_error(error_code, error_text):
             raise exc
-        if not await self._rotate_token_pair_and_reauthenticate():
+        # Naming the refused token matters when another request rotated the pair
+        # meanwhile: the new pair answers this refusal without a second refresh.
+        if not await self._rotate_token_pair_and_reauthenticate(
+            failed_access_token=failed_access_token
+        ):
             reason = exc.description or error_text or _CTRADER_AUTH_FAILURE_FALLBACK
             self._mark_terminal_auth_failure(reason, error_code=error_code)
             raise CTraderAuthTerminalError(reason, error_code=error_code) from exc
@@ -3560,14 +3566,7 @@ class CTraderLiveAdapter(BaseLiveAdapter, CTraderBrokerCloseScan):
         when less than one step remains.
         """
         step_qty = float(max(int(scale.step_volume), 1)) / float(scale.volume_per_qty)
-        floored_qty = floor_qty_to_step(qty, step_qty)
-        if floored_qty <= 0.0:
-            raise ExitBelowStepError(
-                f"cTrader exit for {symbol} ignored: the requested qty {qty:g} is below "
-                f"the volume step ({step_qty:g} qty = {scale.step_volume} volume units).",
-                requested_qty=qty,
-                qty_step=step_qty,
-            )
+        floored_qty = floor_exit_qty_to_step(symbol, qty=qty, step=step_qty)
         # A whole number of steps: round() on a float returns an int, and this
         # only removes float noise.
         return round(floored_qty * float(scale.volume_per_qty))
@@ -3773,7 +3772,8 @@ class CTraderLiveAdapter(BaseLiveAdapter, CTraderBrokerCloseScan):
     ) -> None:
         if _NOT_AUTHORIZED_MARKER in reason.lower():
             logger.warning(
-                "Account %s not authorized for token, skipping",
+                "Account %s not authorized for token; "
+                "the account is blocked and retried with a backoff",
                 self.ctid_trader_account_id,
                 extra={
                     "data": {
@@ -3787,7 +3787,7 @@ class CTraderLiveAdapter(BaseLiveAdapter, CTraderBrokerCloseScan):
         else:
             logger.warning(
                 "cTrader auth failed for account; "
-                "skipping retries until credentials are updated",
+                "the account is blocked and retried with a backoff",
                 extra={
                     "data": {
                         "account_id": self.ctid_trader_account_id,
@@ -4405,7 +4405,19 @@ class CTraderLiveAdapter(BaseLiveAdapter, CTraderBrokerCloseScan):
             # The position this fill belongs to (#422): on a hedging book it is
             # the entry->position record the exit resolver prefers.
             broker_position_id=_deal_position_id_or_none(deal),
+            # #784: best-effort cached value; NULL when the lookup has not
+            # resolved yet - the viewer reports the money as unknown.
+            pip_value=self._ledger_pip_value_for_fill(deal_symbol),
         )
+
+    def _remember_if_unvalued(
+        self, execution: LiveExecution, deal: Any, *, broker_order_id: str, order: Any | None
+    ) -> None:
+        """Queue a recovered deal booked without a pip value for the backfill (#784)."""
+        if execution.pip_value is not None:
+            return
+        symbol = self._reconciled_deal_symbol(deal, broker_order_id=broker_order_id, order=order)
+        self._remember_unvalued_ledger_row(symbol or "", execution.id)
 
     async def _persist_recovered_deals(
         self,
@@ -4466,6 +4478,10 @@ class CTraderLiveAdapter(BaseLiveAdapter, CTraderBrokerCloseScan):
                 )
             ).stored
             if persisted:
+                self._remember_if_unvalued(
+                    execution, deal, broker_order_id=broker_order_id, order=details_order
+                )
+            if persisted:
                 recovered += 1
                 logger.info(
                     "Reconciled missed cTrader fill",
@@ -4481,6 +4497,7 @@ class CTraderLiveAdapter(BaseLiveAdapter, CTraderBrokerCloseScan):
         return recovered
 
     async def disconnect(self) -> None:
+        self._cancel_ledger_pip_value_tasks()
         client = self._client
         loop = self._loop
         self._client = None
@@ -5740,6 +5757,9 @@ class CTraderLiveAdapter(BaseLiveAdapter, CTraderBrokerCloseScan):
         value = units_per_qty * rate
         if not math.isfinite(value) or value <= 0:
             raise ValueError(f"cTrader pip value for {upper!r} is not positive: {value!r}")
+        # #784: every resolved value also warms the ledger cache the fill
+        # booking path reads, so entries sized here stamp their executions.
+        self._note_pip_value_for_ledger(upper, value)
         return LivePipValue(
             value=value,
             units_per_qty=units_per_qty,
@@ -6198,30 +6218,15 @@ class CTraderLiveAdapter(BaseLiveAdapter, CTraderBrokerCloseScan):
         """Round a pending trigger price onto the symbol's price grid (#527).
 
         The grid is ``10 ** -price_digits`` — the same precision the symbol
-        scale already enforces on quotes (``_format_price``). Non-aggressive:
-        a buy stop rounds UP, a buy limit DOWN, a sell stop DOWN, a sell
-        limit UP, so rounding never makes the resting order fill earlier or
-        on better terms than the strategy asked.
-
-        A non-finite level fails closed with a ``ValueError``: ``Decimal``
-        would raise ``InvalidOperation`` on NaN/inf, an unhandled decimal
-        error rather than a named refusal, and a resting trigger that is not
-        a real price can never fire honestly (#562 code-review).
+        scale already enforces on quotes (``_format_price``).
         """
-        if not math.isfinite(level):
-            raise ValueError(
-                f"pending entry level must be finite to round onto the tick, "
-                f"got {level!r}"
-            )
-        digits = int(self._scale_for(symbol).price_digits)
-        tick = Decimal(1).scaleb(-max(0, digits))
-        value = Decimal(repr(float(level)))
-        buy = str(action).strip().lower() == "buy"
-        is_stop = str(order_type).strip().lower() == "stop"
-        # Non-aggressive: buy stop / sell limit round up, buy limit / sell
-        # stop round down — never earlier or better than the strategy asked.
-        rounding = ROUND_CEILING if buy == is_stop else ROUND_FLOOR
-        return float(value.quantize(tick, rounding=rounding))
+        def tick_at(_price: Decimal) -> Decimal:
+            digits = int(self._scale_for(symbol).price_digits)
+            return Decimal(1).scaleb(-max(0, digits))
+
+        return round_pending_level_to_tick(
+            level, tick_at, order_type=order_type, action=action
+        )
 
     async def _reconcile_state(self) -> Any:
         """The account's current orders and positions, from one call.
@@ -7891,6 +7896,9 @@ class CTraderLiveAdapter(BaseLiveAdapter, CTraderBrokerCloseScan):
         }
         if position_id > 0:
             row["position_id"] = position_id
+        # Reconciliation waits before paging for a seconds-old position (#662).
+        if open_ms is not None:
+            row["open_ms"] = open_ms
         return {
             "row": row,
             "symbol": normalized_symbol,
@@ -8108,6 +8116,9 @@ class CTraderLiveAdapter(BaseLiveAdapter, CTraderBrokerCloseScan):
             broker_position_id=_deal_position_id_or_none(deal),
             order_type=self._order_type_name(order),
             requested_qty=self._requested_order_qty(order, fill_symbol),
+            # #784: best-effort cached value; NULL when the lookup has not
+            # resolved yet - the viewer reports the money as unknown.
+            pip_value=self._ledger_pip_value_for_fill(fill_symbol),
         )
         # P1's amendment semantics, not a second insert: the same key with a *larger*
         # quantity amends the stored row, the same quantity is a redelivery, and nothing is
@@ -8125,6 +8136,8 @@ class CTraderLiveAdapter(BaseLiveAdapter, CTraderBrokerCloseScan):
                 account_id=self.account_config_id,
             )
         ).stored
+        if persisted and execution.pip_value is None:
+            self._remember_unvalued_ledger_row(fill_symbol, execution.id)
         if not persisted:
             # Either a redelivery of a fill already stored, or - when deals arrive out of order -
             # a fill the broker's cumulative cap has no room for yet (a later deal with a larger

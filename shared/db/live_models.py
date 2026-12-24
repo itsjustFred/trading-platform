@@ -24,6 +24,7 @@ from sqlalchemy import (
     JSON,
     Boolean,
     Column,
+    Index,
     String,
     Text,
     UniqueConstraint,
@@ -57,6 +58,7 @@ from shared.models import (
     LiveKillSwitchState,
     LiveLossBreakerRecord,
     LiveSignal,
+    usable_pip_value,
     validate_commission_cost,
 )
 
@@ -242,25 +244,6 @@ class LiveSignalModel(SQLModel, table=True):
             metadata_json=metadata,
         )
 
-    def to_live_signal(self) -> LiveSignal:
-        return LiveSignal(
-            id=self.id,
-            deployment_id=self.deployment_id,
-            symbol=self.symbol,
-            action=self.action,
-            theoretical_price=self.theoretical_price,
-            timestamp=self.timestamp,
-            metadata={
-                **(self.metadata_json or {}),
-                "source": self.source or "internal",
-                **(
-                    {"discord_message_id": self.discord_message_id}
-                    if self.discord_message_id
-                    else {}
-                ),
-            },
-        )
-
 
 class LiveExecutionModel(SQLModel, table=True):
     __tablename__ = "live_executions"
@@ -298,6 +281,11 @@ class LiveExecutionModel(SQLModel, table=True):
     # state them - never an invented value.
     order_type: str | None = Field(default=None, nullable=True)
     requested_qty: float | None = Field(default=None, nullable=True)
+    # Account-currency value of one `filled_qty` unit per 1.0 price move (#784).
+    # Same contract as the evidence columns above: nullable with no default -
+    # NULL is "no trusted value" (pre-#784 rows, failed best-effort lookup),
+    # never an implied 1.0 on a broker whose qty unit is not one.
+    pip_value: float | None = Field(default=None, nullable=True)
 
     @classmethod
     def from_live_execution(cls, execution: LiveExecution) -> "LiveExecutionModel":
@@ -326,6 +314,7 @@ class LiveExecutionModel(SQLModel, table=True):
                 if execution.requested_qty is not None
                 else None
             ),
+            pip_value=usable_pip_value(execution.pip_value),
         )
 
     def to_live_execution(self) -> LiveExecution:
@@ -353,6 +342,9 @@ class LiveExecutionModel(SQLModel, table=True):
             actual_price_observed=self.actual_price_observed,
             order_type=self.order_type,
             requested_qty=self.requested_qty,
+            # A corrupt stored scale reads as unknown: unlike commission it
+            # only drives display money, so it must not block rehydration.
+            pip_value=usable_pip_value(self.pip_value),
         )
 
 
@@ -417,6 +409,12 @@ class LiveSignalRejectionModel(SQLModel, table=True):
 
 class LiveBalanceModel(SQLModel, table=True):
     __tablename__ = "live_balances"
+    # Every history read filters on the account and orders by (timestamp, id).
+    # Also created on existing databases by
+    # ``shared.db.core._add_live_balances_history_index``.
+    __table_args__ = (
+        Index("ix_live_balances_account_timestamp", "account_id", "timestamp", "id"),
+    )
 
     id: str = Field(primary_key=True)
     account_id: str = Field(index=True)
@@ -467,22 +465,6 @@ class LiveLossBreakerStateModel(SQLModel, table=True):
         default=None, sa_column=Column(JSON, nullable=True)
     )
     updated_at: datetime = Field(default_factory=_utcnow_naive)
-
-    @classmethod
-    def from_record(cls, record: LiveLossBreakerRecord) -> "LiveLossBreakerStateModel":
-        return cls(
-            scope=record.scope,
-            account_id=record.account_id,
-            utc_day=record.utc_day,
-            day_start_equity=record.day_start_equity,
-            peak_equity=record.peak_equity,
-            daily_breached=record.daily_breached,
-            drawdown_breached=record.drawdown_breached,
-            last_equity=record.last_equity,
-            last_observed_at=record.last_observed_at,
-            equity_anchor=record.equity_anchor,
-            breach_detail_json=record.breach_detail,
-        )
 
     def to_record(self) -> LiveLossBreakerRecord:
         return LiveLossBreakerRecord(

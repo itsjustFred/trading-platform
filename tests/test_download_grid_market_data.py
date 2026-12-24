@@ -3,7 +3,6 @@
 from __future__ import annotations
 
 import tempfile
-import time
 from pathlib import Path
 
 import pandas as pd
@@ -75,22 +74,59 @@ def test_valid_timeframes():
     assert SUPPORTED_TIMEFRAMES == expected
 
 
-def test_symbol_asset_class():
-    """Test asset class detection."""
-    from data_tools.download_grid_market_data import symbol_asset_class
+@pytest.mark.parametrize(
+    ("symbol", "expected"),
+    [
+        ("XAUUSD", "metals"),
+        ("US500", "indices"),
+        ("USTEC", "indices"),
+        ("US100", "indices"),
+        ("USOIL", "energy"),
+        ("UKOIL", "energy"),
+        ("SP500", "indices"),
+        ("NAS100", "indices"),
+        ("CRUDE", "energy"),
+        ("BRENT", "energy"),
+        ("USATECHIDXUSD", "indices"),
+        ("EURUSD", "forex"),
+        ("BTCUSD", "crypto"),
+        ("AUSIDXAUD", "indices"),
+    ],
+)
+def test_download_symbol_records_the_pipeline_asset_class(
+    monkeypatch, tmp_path, symbol, expected
+):
+    """The asset class the alias copy is registered under is the one the
+    pipeline files the canonical dataset under - aliases (#488), crypto and
+    Dukascopy index codes included."""
+    import data_tools.download_grid_market_data as dl
+    from data_tools.dukascopy import pipeline as dukascopy_pipeline
 
-    assert symbol_asset_class("XAUUSD") == "metals"
-    assert symbol_asset_class("US500") == "indices"
-    assert symbol_asset_class("USTEC") == "indices"
-    assert symbol_asset_class("USOIL") == "energy"
-    assert symbol_asset_class("UKOIL") == "energy"
-    # Dukascopy-pipeline canonical spellings classify the same (#488).
-    assert symbol_asset_class("SP500") == "indices"
-    assert symbol_asset_class("NAS100") == "indices"
-    assert symbol_asset_class("CRUDE") == "energy"
-    assert symbol_asset_class("BRENT") == "energy"
-    assert symbol_asset_class("EURUSD") == "forex"
-    assert symbol_asset_class("UNKNOWN") == "forex"
+    monkeypatch.setattr(
+        dukascopy_pipeline,
+        "update_dataset",
+        lambda data_root, **_kwargs: dukascopy_pipeline.UpdateReport(root=data_root),
+    )
+    materialized: list[str] = []
+
+    def fake_materialize(output_dir, **kwargs):
+        materialized.append(kwargs["asset_class"])
+        return tmp_path / "dummy.parquet"
+
+    monkeypatch.setattr(dl, "_materialize_timeframe", fake_materialize)
+
+    result = dl.download_symbol(
+        requested_symbol=symbol,
+        canonical_symbol=symbol,
+        timeframes=["1h"],
+        output_dir=tmp_path,
+        start="2024-01-01",
+        end="2024-01-02",
+        force=False,
+    )
+
+    assert result["asset_class"] == expected
+    assert materialized == [expected]
 
 
 def test_download_symbol_invalid_timeframes(monkeypatch, tmp_path):
@@ -258,19 +294,6 @@ def test_download_symbol_rejects_unserved_symbol(tmp_path):
     assert "does not serve" in result["error"]
 
 
-def test_symbol_asset_class_canonicalizes_aliases():
-    """Alias spellings the store table does not list must still classify via
-    the pipeline's canonical_symbol() (#488)."""
-    from data_tools.download_grid_market_data import symbol_asset_class
-
-    assert symbol_asset_class("US100") == "indices"
-    assert symbol_asset_class("USTEC") == "indices"
-    assert symbol_asset_class("US500") == "indices"
-    assert symbol_asset_class("USOIL") == "energy"
-    assert symbol_asset_class("UKOIL") == "energy"
-    assert symbol_asset_class("USATECHIDXUSD") == "indices"
-
-
 def test_only_pipeline_writes_dukascopy_store():
     """Sole-writer guard (#488): no module outside ``data_tools/dukascopy``
     may drive ``DukascopyDownloader`` — the store-writing downloader — into
@@ -389,10 +412,9 @@ def test_ensure_alias_copy_refreshes_when_canonical_is_newer(tmp_path):
     first = ensure_alias_copy(canonical, "SP500", "1m", "indices", tmp_path)
     assert first.exists()
 
-    # Touch the alias so it is newer than the canonical file, then update the
+    # Age the alias so the rewritten canonical file is the newer one, and update the
     # canonical file with the SAME size to prove size equality is not used.
     os.utime(first, ns=(0, 0))
-    time.sleep(0.01)
     pd.DataFrame({"timestamp": [1, 2], "close": [1.0, 2.0]}).to_parquet(canonical, index=False)
     # Force equal sizes: pad the alias content check by rewriting canonical to
     # match its previous byte size is not needed — mtime alone must trigger.
@@ -409,10 +431,11 @@ def test_ensure_alias_copy_skips_copy_when_alias_up_to_date(tmp_path):
     pd.DataFrame({"timestamp": [1], "close": [1.0]}).to_parquet(canonical, index=False)
 
     first = ensure_alias_copy(canonical, "SP500", "1m", "indices", tmp_path)
-    before = first.stat().st_mtime_ns
-    time.sleep(0.01)
-    # Rewriting canonical with identical content but older mtime must not re-copy.
+    # Identical content under a different canonical mtime must not re-copy. The alias
+    # gets an mtime no copy could give it: neither the canonical file's nor the clock's.
     import os
+    before = 1_000_000_000_000_000_000
+    os.utime(first, ns=(before, before))
     os.utime(canonical, ns=(0, 0))
 
     second = ensure_alias_copy(canonical, "SP500", "1m", "indices", tmp_path)

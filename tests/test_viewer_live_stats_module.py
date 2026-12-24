@@ -3,12 +3,26 @@
 from __future__ import annotations
 
 from datetime import datetime, timezone
+from types import SimpleNamespace
 from typing import Any
 
 import pytest
 
 import viewer.live_stats as live_stats
 from live_runner.ledger.store import load_live_account_stats_inputs
+
+
+@pytest.fixture(autouse=True)
+def _registered_alpaca_account(monkeypatch):
+    """These payload tests are about an Alpaca account. An account the registry
+    cannot name needs stored pip values (#784), so register the broker."""
+    from live_runner import accounts_store
+
+    monkeypatch.setattr(
+        accounts_store,
+        "get_live_account",
+        lambda _account_id: SimpleNamespace(broker="alpaca"),
+    )
 
 
 def _row(
@@ -20,6 +34,7 @@ def _row(
     *,
     commission: float | None = 0.0,
     observed: str | None = "observed",
+    pip_value: float | None = None,
 ) -> dict[str, Any]:
     return {
         "symbol": symbol,
@@ -28,6 +43,7 @@ def _row(
         "actual_price_observed": observed,
         "filled_qty": qty,
         "commission": commission,
+        "pip_value": pip_value,
         "execution_timestamp": datetime(2026, 1, 1, 10, minute, tzinfo=timezone.utc),
     }
 
@@ -42,7 +58,7 @@ def test_partial_fills_realize_weighted_average_pnl_as_one_trade(monkeypatch):
         live_stats, "load_live_account_stats_inputs", lambda _account_id: ([], rows)
     )
 
-    total_pnl, wins, losses = live_stats.calculate_realized_live_pnl(rows)
+    total_pnl, wins, losses = live_stats.calculate_realized_live_pnl(rows, pip_value_required=False)
     payload = live_stats.live_account_stats_payload("acc-partial")
 
     assert total_pnl == pytest.approx(12.5)
@@ -129,7 +145,7 @@ def test_position_at_flat_threshold_still_realizes_pnl():
         _row("AAPL", "sell", 200.0, qty, 5),
     ]
 
-    total_pnl, wins, losses = live_stats.calculate_realized_live_pnl(rows)
+    total_pnl, wins, losses = live_stats.calculate_realized_live_pnl(rows, pip_value_required=False)
 
     assert total_pnl == pytest.approx((200.0 - 100.0) * qty)
     assert (wins, losses) == (1, 0)
@@ -144,7 +160,7 @@ def test_pnl_and_commission_walks_agree_on_shared_fixture():
         _row("AAPL", "buy", 500.0, 2.0, 15, commission=2.0),
     ]
 
-    total_pnl, wins, losses = live_stats.calculate_realized_live_pnl(rows)
+    total_pnl, wins, losses = live_stats.calculate_realized_live_pnl(rows, pip_value_required=False)
     closed_commission = live_stats.closed_round_trip_commission(rows)
 
     assert total_pnl == pytest.approx(700.0)
@@ -160,7 +176,7 @@ def test_dust_close_resets_both_walks_consistently():
         _row("AAPL", "sell", 300.0, 1.0, 15, commission=3.0),
     ]
 
-    total_pnl, wins, losses = live_stats.calculate_realized_live_pnl(rows)
+    total_pnl, wins, losses = live_stats.calculate_realized_live_pnl(rows, pip_value_required=False)
     closed_commission = live_stats.closed_round_trip_commission(rows)
 
     assert total_pnl == pytest.approx(150.0)
@@ -175,7 +191,7 @@ def test_equal_timestamps_order_fills_by_execution_id():
         {**_row("AAPL", "sell", 200.0, 1.0, 0), "execution_id": "a"},
     ]
 
-    total_pnl, wins, losses = live_stats.calculate_realized_live_pnl(rows)
+    total_pnl, wins, losses = live_stats.calculate_realized_live_pnl(rows, pip_value_required=False)
 
     # execution_id order (a, y, z) opens a short at 200, closes it at 300 for
     # a 100 loss, then opens a long at 100 — input order would net 0 instead.
@@ -203,7 +219,7 @@ def test_position_fills_with_zero_qty_or_price_are_skipped():
         _row("AAPL", "sell", 200.0, 1.0, 5),
     ]
 
-    total_pnl, wins, losses = live_stats.calculate_realized_live_pnl(rows)
+    total_pnl, wins, losses = live_stats.calculate_realized_live_pnl(rows, pip_value_required=False)
     closed_commission = live_stats.closed_round_trip_commission(rows)
 
     assert total_pnl == pytest.approx(100.0)
@@ -449,3 +465,201 @@ def test_bool_quantity_marks_pnl_incomplete(monkeypatch):
 
     assert payload["price_unknown_count"] == 1
     assert payload["pnl_complete"] is False
+
+
+# ── #784: account-currency value per qty unit per 1.0 price move ──────────────
+#
+# cTrader `filled_qty` is in 0.01-lot units, not account-currency units, so
+# `(price - avg) * qty` is wrong by the symbol's contract size and quote
+# conversion. Each execution stores the broker-resolved `pip_value` (the
+# `LivePipValue.value` the risk engine sizes with); the viewer multiplies by
+# it. A cTrader row without one (every pre-#784 row, or a failed best-effort
+# lookup) makes the money figures UNKNOWN - never a wrong number, never 0.
+
+
+def _ctrader_payload(monkeypatch, rows):
+    monkeypatch.setattr(
+        live_stats, "load_live_account_stats_inputs", lambda _account_id: ([], rows)
+    )
+    monkeypatch.setattr(
+        live_stats,
+        "get_live_account_broker",
+        lambda _account_id: "ctrader",
+    )
+    return live_stats.live_account_stats_payload("acc-ctrader")
+
+
+def test_ctrader_fx_pip_value_scales_realized_pnl(monkeypatch):
+    """EURUSD: one qty unit is 1,000 EUR, so a 0.001 move on 2 units is 2 USD,
+    not 0.002 - the stored pip_value carries the contract size AND the
+    quote->account conversion (#784)."""
+    rows = [
+        _row("EURUSD", "buy", 1.1000, 2.0, 0, pip_value=1000.0),
+        _row("EURUSD", "sell", 1.1010, 2.0, 5, pip_value=1000.0),
+    ]
+    payload = _ctrader_payload(monkeypatch, rows)
+
+    # (1.1010 - 1.1000) * 2.0 * 1000.0 = 2.0 account-currency units.
+    assert payload["total_pnl"] == pytest.approx(2.0)
+    assert payload["net_pnl"] == pytest.approx(2.0)
+    assert payload["pip_value_complete"] is True
+    assert payload["total_trades"] == 1
+
+
+def test_ctrader_index_contract_size_pip_value(monkeypatch):
+    """An index qty unit is a fraction of a contract: pip_value 0.01 means a
+    10-point move on 2 units is 0.20, not 20 (#784)."""
+    rows = [
+        _row("US500", "buy", 5000.0, 2.0, 0, pip_value=0.01),
+        _row("US500", "sell", 5010.0, 2.0, 5, pip_value=0.01),
+    ]
+    payload = _ctrader_payload(monkeypatch, rows)
+
+    assert payload["total_pnl"] == pytest.approx(0.20)
+    assert payload["pip_value_complete"] is True
+
+
+def test_ctrader_missing_pip_value_is_unknown_never_wrong(monkeypatch):
+    """Every pre-#784 cTrader row has pip_value NULL: the money figures are
+    unknown with a reason, while win/loss counts (sign-only) still report."""
+    rows = [
+        _row("EURUSD", "buy", 1.1000, 2.0, 0),
+        _row("EURUSD", "sell", 1.1010, 2.0, 5),
+    ]
+    payload = _ctrader_payload(monkeypatch, rows)
+
+    assert payload["total_pnl"] is None
+    assert payload["net_pnl"] is None
+    assert payload["net_pnl_complete"] is False
+    assert payload["pip_value_complete"] is False
+    assert payload["pip_value_missing_count"] == 1
+    assert "pip value" in payload["missing_reasons"]["total_pnl"]
+    # Win/loss is a sign, and a positive pip value never flips it: the counts
+    # stay measured even though the money is unknown (#784).
+    assert payload["total_trades"] == 1
+    assert payload["winning_trades"] == 1
+    assert payload["win_rate"] == 100.0
+
+
+def test_mixed_old_and_new_ctrader_rows_stay_unknown(monkeypatch):
+    """One closed round trip valued, one not: the total cannot be exact, so it
+    is unknown rather than a partial sum that looks complete."""
+    rows = [
+        _row("EURUSD", "buy", 1.1000, 1.0, 0, pip_value=1000.0),
+        _row("EURUSD", "sell", 1.1010, 1.0, 5, pip_value=1000.0),
+        _row("US500", "buy", 5000.0, 1.0, 10),
+        _row("US500", "sell", 5010.0, 1.0, 15),
+    ]
+    payload = _ctrader_payload(monkeypatch, rows)
+
+    assert payload["total_pnl"] is None
+    assert payload["pip_value_missing_count"] == 1
+    assert payload["total_trades"] == 2
+    assert payload["winning_trades"] == 2
+
+
+def test_ctrader_partial_closes_each_use_their_fill_pip_value(monkeypatch):
+    rows = [
+        _row("EURUSD", "buy", 1.1000, 2.0, 0, pip_value=1000.0),
+        _row("EURUSD", "sell", 1.1010, 1.0, 5, pip_value=1000.0),
+        _row("EURUSD", "sell", 1.1020, 1.0, 10, pip_value=2000.0),
+    ]
+    payload = _ctrader_payload(monkeypatch, rows)
+
+    # Close 1: (0.001) * 1 * 1000 = 1.0; close 2: (0.002) * 1 * 2000 = 4.0.
+    assert payload["total_pnl"] == pytest.approx(5.0)
+    assert payload["total_trades"] == 2
+
+
+def test_alpaca_account_without_pip_value_is_unchanged(monkeypatch):
+    """Alpaca qty is shares in a USD account: pip value 1.0, and rows written
+    before the column existed keep their old numbers (#784)."""
+    rows = [
+        _row("AAPL", "buy", 100.0, 1.0, 0),
+        _row("AAPL", "sell", 110.0, 1.0, 5),
+    ]
+    monkeypatch.setattr(
+        live_stats, "load_live_account_stats_inputs", lambda _account_id: ([], rows)
+    )
+    monkeypatch.setattr(
+        live_stats, "get_live_account_broker", lambda _account_id: "alpaca"
+    )
+
+    payload = live_stats.live_account_stats_payload("acc-alpaca")
+
+    assert payload["total_pnl"] == pytest.approx(10.0)
+    assert payload["net_pnl"] == pytest.approx(10.0)
+    assert payload["pip_value_complete"] is True
+
+
+@pytest.mark.parametrize("broker", [None, "", "somebroker"])
+def test_unknown_broker_requires_a_pip_value(broker):
+    """Only a broker known to have a unit scale may skip the stored value: an
+    account the registry cannot name might be cTrader (#784)."""
+    assert live_stats.pip_value_required_for_broker(broker) is True
+
+
+def test_known_brokers_pip_value_requirement():
+    assert live_stats.pip_value_required_for_broker("alpaca") is False
+    assert live_stats.pip_value_required_for_broker(" Alpaca ") is False
+    assert live_stats.pip_value_required_for_broker("ctrader") is True
+
+
+def test_known_brokers_position_books():
+    assert live_stats.deployment_books_for_broker("alpaca") is False
+    assert live_stats.deployment_books_for_broker("ctrader") is True
+    assert live_stats.deployment_books_for_broker(None) is True
+
+
+@pytest.mark.parametrize("failure", ["raises", "missing"])
+def test_failed_account_lookup_leaves_money_unknown(monkeypatch, failure):
+    """A registry read that errors or finds no account must not show cTrader
+    money at scale 1.0 (#784)."""
+    from live_runner import accounts_store
+
+    def _lookup(_account_id):
+        if failure == "raises":
+            raise RuntimeError("database is locked")
+        return None
+
+    monkeypatch.setattr(accounts_store, "get_live_account", _lookup)
+    rows = [
+        _row("US500", "buy", 5000.0, 2.0, 0),
+        _row("US500", "sell", 5010.0, 2.0, 5),
+    ]
+    monkeypatch.setattr(
+        live_stats, "load_live_account_stats_inputs", lambda _account_id: ([], rows)
+    )
+
+    payload = live_stats.live_account_stats_payload("acc-gone")
+
+    assert payload["total_pnl"] is None
+    assert payload["pip_value_complete"] is False
+
+
+def test_realized_pnl_scales_by_stored_pip_value():
+    result = live_stats.calculate_realized_live_pnl(
+        [
+            _row("EURUSD", "buy", 1.1000, 2.0, 0, pip_value=1000.0),
+            _row("EURUSD", "sell", 1.1010, 2.0, 5, pip_value=1000.0),
+        ],
+        pip_value_required=True,
+    )
+
+    assert result.total_pnl == pytest.approx(2.0)
+    assert result.pip_value_missing_count == 0
+
+
+def test_realized_pnl_flags_missing_pip_value_when_required():
+    result = live_stats.calculate_realized_live_pnl(
+        [
+            _row("EURUSD", "buy", 1.1000, 2.0, 0),
+            _row("EURUSD", "sell", 1.1010, 2.0, 5),
+        ],
+        pip_value_required=True,
+    )
+
+    assert result.total_pnl is None
+    assert result.pip_value_missing_count == 1
+    # The sign survives a missing positive scale, so counts still report.
+    assert (result.wins, result.losses) == (1, 0)

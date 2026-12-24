@@ -83,13 +83,13 @@ jobs:
     environment: cloudflare_r2
     timeout-minutes: 120
     steps:
-      - uses: actions/checkout@v4
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
 
-      - uses: actions/setup-python@v5
+      - uses: actions/setup-python@6d4fd22b20465ccc0f7354476588e8df7c9ca0e0 # v7.1.0
         with:
           python-version: "3.12"
 
-      - uses: astral-sh/setup-uv@68559e99cc807c1eb7e9238fd43a15bba460eec2 # v10.3.3
+      - uses: astral-sh/setup-uv@36300bab3f61b84e19f32b6bd26b7897f3c7e951 # v10.4.2
         with:
           version: "0.10.4"
           enable-cache: true
@@ -150,7 +150,7 @@ jobs:
       # number to pin deliberately and invalidate the cache on upgrade.
       - name: Restore cached MT5 terminal
         id: terminal-cache
-        uses: actions/cache@v4
+        uses: actions/cache@55cc8345863c7cc4c66a329aec7e433d2d1c52a9 # v6.1.0
         with:
           path: ${{ runner.temp }}\mt5-terminal.zip
           key: mt5-terminal-${{ runner.os }}-v2-${{ vars.MT5_TERMINAL_BUILD }}
@@ -253,23 +253,28 @@ jobs:
           $ErrorActionPreference = 'Stop'
           $manifest = Get-Content parity/mt5/data/symbols.json -Raw | ConvertFrom-Json
           $filesDir = Join-Path $env:MT5_HOME 'MQL5\Files\mt5_ci'
-          New-Item -ItemType Directory -Force -Path $filesDir | Out-Null
-          $statusPath = Join-Path $env:MT5_HOME 'MQL5\Files\mt5_ci_import_status.txt'
+          # Start empty: no params or status file of an earlier import may
+          # be left for the script or the check below.
+          if (Test-Path $filesDir) { Remove-Item -Path $filesDir -Recurse -Force }
+          $importsDir = Join-Path $filesDir 'imports'
+          $statusDir = Join-Path $filesDir 'status'
+          New-Item -ItemType Directory -Force -Path $importsDir, $statusDir | Out-Null
           foreach ($sym in $manifest.symbols) {
-            Write-Host "importing custom symbol $($sym.custom_symbol) from $($sym.csv)"
             Copy-Item -Path "parity/mt5/data/$($sym.csv)" -Destination (Join-Path $filesDir $sym.csv) -Force
-            Copy-Item -Path "parity/mt5/data/imports/$($sym.params)" -Destination (Join-Path $env:MT5_HOME 'MQL5\Files\mt5_ci_import.txt') -Force
-            Remove-Item -Path $statusPath -Force -ErrorAction SilentlyContinue
-            $iniPath = Join-Path $env:RUNNER_TEMP 'import.ini'
-            [System.IO.File]::WriteAllText($iniPath, "[StartUp]`r`nScript=mt5_ci\ImportCustomSymbol`r`n", [System.Text.ASCIIEncoding]::new())
-            $proc = Start-Process -FilePath (Join-Path $env:MT5_HOME 'terminal64.exe') -PassThru -ArgumentList @('/portable', "/config:`"$iniPath`"")
-            if (-not $proc.WaitForExit(300000)) { $proc.Kill(); Start-Sleep -Seconds 2; throw "import terminal timed out for $($sym.custom_symbol)" }
-            if (-not (Test-Path $statusPath)) { throw "import script wrote no status for $($sym.custom_symbol)" }
-            $status = (Get-Content -Path $statusPath -Raw).Trim()
-            Write-Host "import status: $status"
-            Copy-Item -Path $statusPath -Destination (Join-Path $env:GITHUB_WORKSPACE "mt5_ci_import_status_$($sym.custom_symbol).txt") -Force
-            if ($status -notmatch '^OK ') { throw "custom symbol import failed for $($sym.custom_symbol): $status" }
+            Copy-Item -Path "parity/mt5/data/imports/$($sym.params)" -Destination (Join-Path $importsDir $sym.params) -Force
           }
+          # One terminal launch imports every symbol (#729).
+          $iniPath = Join-Path $env:RUNNER_TEMP 'import.ini'
+          [System.IO.File]::WriteAllText($iniPath, "[StartUp]`r`nScript=mt5_ci\ImportCustomSymbol`r`n", [System.Text.ASCIIEncoding]::new())
+          $proc = Start-Process -FilePath (Join-Path $env:MT5_HOME 'terminal64.exe') -PassThru -ArgumentList @('/portable', "/config:`"$iniPath`"")
+          # 5 minutes per symbol, plus the script's final flush delay.
+          $finished = $proc.WaitForExit(300000 * @($manifest.symbols).Count + 5000)
+          if (-not $finished) { $proc.Kill(); Start-Sleep -Seconds 2 }
+          # Runs after a timeout too, to name the symbols that did not finish.
+          python -m tools.mt5_ci.check_import_status --manifest parity/mt5/data/symbols.json --status-dir $statusDir --root "$env:GITHUB_WORKSPACE" --root "$env:MT5_HOME"
+          $checkExit = $LASTEXITCODE
+          if (-not $finished) { throw 'import terminal timed out' }
+          if ($checkExit -ne 0) { throw "custom symbol import failed ($checkExit)" }
 
       - name: Optional setfile conversion
         run: |
@@ -301,16 +306,22 @@ jobs:
             $to = $run.to -replace '-', '.'
             $reportName = "mt5_ci_${env:STRATEGY}_${idx}_$($custom.ToLower())"
             $expert = "$env:STRATEGY\$env:EA_NAME.ex5"
-            # The tester refuses a bare [Tester] ini: "tester not started
-            # because the account is not specified". It only checks that an
-            # account is *configured* — authorization fails (Invalid account)
-            # yet the test runs on the emulated Deposit/Currency/Leverage
-            # account and local symbol history. Placeholders, no real account.
+            # The tester only starts with a configured account: without
+            # Login, Password and Server in [Common] it stops with "tester
+            # not started because the account is not specified". None of the
+            # three has to be real. The server name is unknown to the
+            # terminal on purpose, so it has nowhere to sign in; a real name
+            # makes it try the placeholder login there on every run. The
+            # journal line "terminal is not synchronized with the trade
+            # server" is expected, and the terminal still waits about 45
+            # seconds before the test starts. The test uses the Deposit,
+            # Currency and Leverage below and the local custom symbols
+            # (#760, checked on build 6416).
             $iniLines = @(
               '[Common]',
               "Login=$env:TESTER_LOGIN",
               'Password=placeholder',
-              'Server=MetaQuotes-Demo',
+              'Server=Offline',
               '[Tester]',
               "Expert=$expert",
               "Symbol=$custom",
@@ -366,7 +377,9 @@ jobs:
             if ($trace) { Copy-Item -Path $trace.FullName -Destination (Join-Path $runDir 'te_trace.csv') -Force }
             $artifactRuns += [ordered]@{ index=[int]$run.index; symbol=$run.symbol; tf=$run.tf; from=$run.from; to=$run.to; trades="run_$idx/te_trades.csv"; report="run_$idx/report.html" }
           }
-          $manifest = [ordered]@{ strategy=$env:STRATEGY; runs=$artifactRuns }
+          # The compare job refuses artifacts whose OHLCV manifest hashes differ.
+          $exported = Get-Content parity/mt5/data/symbols.json -Raw | ConvertFrom-Json
+          $manifest = [ordered]@{ strategy=$env:STRATEGY; ohlcv_manifest_sha=$exported.ohlcv_manifest_sha; runs=$artifactRuns }
           $manifest | ConvertTo-Json -Depth 6 | Set-Content -Path 'parity/mt5/artifact/manifest.json' -Encoding utf8
 
       - name: Collect MT5 tester and journal logs
@@ -387,7 +400,7 @@ jobs:
 
       - name: Upload MT5 trades/reports
         if: always()
-        uses: actions/upload-artifact@ea165f8d65b6e75b540449e92b4886f43607fa02 # v4.6.2
+        uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7.0.2
         with:
           name: parity-mt5-${{ inputs.strategy }}
           path: parity/mt5/artifact

@@ -2,6 +2,7 @@
 
 from __future__ import annotations
 
+import _thread
 import json
 import logging
 import os
@@ -38,6 +39,7 @@ from shared.models import (
     Trade,
     TradeExit,
 )
+from tests.conftest import REAL_THREAD
 from tests.helpers import deterministic_ohlcv_frame, two_sided_ohlcv_frame
 
 sys.path.insert(0, str(Path(__file__).parent.parent))
@@ -51,24 +53,6 @@ def _wait_for_viewer_task(viewer_app_module, task_id: str, *, timeout: float = 5
     thread.join(timeout=timeout)
     assert not thread.is_alive(), f"task {task_id} worker did not finish"
     return viewer.http_helpers.DATA_TASKS[task_id]
-
-
-def _tiny_replay_ohlcv_df() -> pd.DataFrame:
-    """Three-bar 1h frame shared by the stubbed signal-replay tests."""
-    return pd.DataFrame(
-        {
-            "timestamp": [
-                "2024-01-01T12:00:00+00:00",
-                "2024-01-01T13:00:00+00:00",
-                "2024-01-01T14:00:00+00:00",
-            ],
-            "open": [100.0, 101.0, 102.0],
-            "high": [101.0, 102.0, 103.0],
-            "low": [99.0, 100.0, 101.0],
-            "close": [100.5, 101.5, 102.5],
-            "volume": [1000, 1100, 1200],
-        }
-    )
 
 
 def _write_store_ohlcv(
@@ -90,26 +74,6 @@ def _write_store_ohlcv(
         frame,
         asset_class=asset_class,
         segment=segment,
-    )
-
-
-def _completed_signal_replay_result(result_id: str, source: str) -> BacktestResult:
-    """Minimal completed replay result shared by the stubbed-adapter tests."""
-    return BacktestResult(
-        meta=BacktestMeta(
-            id=result_id,
-            created_at="2026-03-12T12:00:00Z",
-            engine="signal-replay",
-            strategies=["Signal Replay"],
-            backtest_start="2024-01-01",
-            backtest_end="2024-01-02",
-            data={"symbols": ["AAPL"], "timeframes": ["1h"], "source": source},
-            initial_capital=100000.0,
-            tags=["signal-replay"],
-            notes="Signal Replay",
-        ),
-        trades=[],
-        equity_curve=[],
     )
 
 
@@ -173,6 +137,23 @@ def test_get_dukascopy_genesis(viewer_client, tmp_path):
             "h4": {"available": True, "start": "2003-05-04"},
         },
     }
+
+
+def test_grid_endpoint_counts_a_reused_cell_as_ok(viewer_client, monkeypatch, tmp_path):
+    """A resumed matrix showed its reused cells as neither ok nor failed (#872)."""
+    rows = [
+        {"strategy": "s", "symbol": symbol, "timeframe": "1h", "status": status}
+        for symbol, status in (("A", "ok"), ("B", "skipped_existing"), ("C", "failed"), ("D", ["ok"]))
+    ]
+    overview_path = tmp_path / "matrix-grid-overview.json"
+    overview_path.write_text(json.dumps({"rows": rows}), encoding="utf-8")
+    monkeypatch.setattr(viewer.routers.backtests, "MATRIX_GRID_OVERVIEW_PATH", overview_path)
+
+    resp = viewer_client.get("/api/grid/all")
+
+    assert resp.status_code == 200
+    counts = resp.json()["counts"]
+    assert (counts["rows"], counts["ok_rows"], counts["failed_rows"]) == (4, 2, 1)
 
 
 def test_grid_strategy_endpoint_returns_rows_and_trade_samples(
@@ -1865,6 +1846,51 @@ def test_data_download_coalesces_identical_active_request(viewer_client, monkeyp
     }
 
 
+@pytest.mark.parametrize(("source", "symbol"), [("yfinance", "AAPL"), ("dukascopy", "EURUSD")])
+def test_viewer_client_refuses_a_download_the_test_did_not_replace(
+    viewer_client, monkeypatch, source, symbol
+):
+    commands: list[object] = []
+    monkeypatch.setattr(
+        viewer.core.subprocess, "Popen", lambda cmd, *_a, **_kw: commands.append(cmd)
+    )
+    payload = {
+        "source": source,
+        "symbols": symbol,
+        "timeframes": "m1",
+        "start": "2026-01-01",
+        "end": "2026-01-02",
+    }
+
+    with pytest.raises(AssertionError, match="real viewer data task"):
+        viewer_client.post("/api/data/download", json=payload)
+    assert commands == []
+
+
+@pytest.mark.usefixtures("viewer_client")
+def test_viewer_client_leaves_other_threads_alone():
+    """The standard library initialises its own thread classes through ``threading.Thread``."""
+    timer_ran = threading.Event()
+    timer = threading.Timer(0, timer_ran.set)
+    timer.start()
+    timer.join(timeout=5)
+    assert timer_ran.is_set()
+
+    # A thread ``threading`` did not start gets a stand-in from ``current_thread()``.
+    names: list[str] = []
+    done = threading.Event()
+
+    def foreign() -> None:
+        try:
+            names.append(threading.current_thread().name)
+        finally:
+            done.set()
+
+    _thread.start_new_thread(foreign, ())
+    assert done.wait(timeout=5)
+    assert names and names[0].startswith("Dummy-")
+
+
 def test_data_download_does_not_apply_recovery_metadata_to_coalesced_registration(
     viewer_client, monkeypatch
 ):
@@ -1877,6 +1903,7 @@ def test_data_download_does_not_apply_recovery_metadata_to_coalesced_registratio
             # Recovery metadata is tested without launching a worker thread.
             pass
 
+    monkeypatch.setattr(viewer.core.threading, "Thread", _NoStartThread)
     recovery_task_ids: list[str] = []
     monkeypatch.setattr(
         viewer.http_helpers,
@@ -2613,6 +2640,7 @@ def test_data_download_discards_persisted_record_for_coalesced_request(
             # Persistence behavior is tested without launching a worker thread.
             pass
 
+    monkeypatch.setattr(viewer.core.threading, "Thread", _NoStartThread)
     monkeypatch.setattr(
         viewer.http_helpers,
         "_persist_task_snapshot",
@@ -3941,6 +3969,8 @@ def test_start_data_task_writes_task_logs_and_refreshes_catalog(
     def fake_info(message: str, *args, **kwargs) -> None:
         routed_logs.append(message % args if args else message)
 
+    # The command below only prints two lines.
+    monkeypatch.setattr(viewer.core.threading, "Thread", REAL_THREAD)
     monkeypatch.setattr(viewer.core, "_refresh_catalog", fake_refresh)
     monkeypatch.setattr(viewer.core.logger, "info", fake_info)
 
@@ -4179,6 +4209,76 @@ def test_backtest_run_registers_task_manager_progress(viewer_client, monkeypatch
     assert "Processing trades..." in log_text
     assert "Saving results..." in log_text
     assert "Completed - " in log_text
+
+
+def test_backtest_run_rejects_non_native_engine(viewer_client, monkeypatch, tmp_path):
+    """#318: ``native`` is the only backtest engine — the run endpoint must
+    refuse anything else at the API edge instead of queueing a 202 task
+    whose child process can only fail."""
+    strategies_dir = tmp_path / "strategies"
+    strategies_dir.mkdir(parents=True, exist_ok=True)
+    (strategies_dir / "demo_strategy.py").write_text(
+        "class DemoStrategy:\n    pass\n", encoding="utf-8"
+    )
+    monkeypatch.setattr(viewer.http_helpers, "STRATEGIES_DIR", strategies_dir)
+    monkeypatch.setattr(viewer.core, "STRATEGIES_DIR", viewer.http_helpers.STRATEGIES_DIR)
+
+    response = viewer_client.post(
+        "/api/backtests/run",
+        json={
+            "strategy": "demo_strategy.py",
+            "engine": "unknown_engine",
+            "symbols": ["AAPL"],
+            "timeframe": "1d",
+            "capital": 100000,
+        },
+    )
+
+    assert response.status_code == 400
+    assert "native" in response.json().get("detail", "")
+
+
+def test_backtest_run_normalizes_mixed_case_engine(viewer_client, monkeypatch, tmp_path):
+    """#318: the edge guard and the child's ``get_engine`` must see the same
+    spelling — ``engine="NATIVE"`` is normalized once, not passed through to
+    fail engine lookup in the queued child."""
+    import viewer.main as viewer_app_module
+
+    strat_dir = tmp_path / "strats"
+    strat_dir.mkdir(parents=True, exist_ok=True)
+    demo_py = strat_dir / "demo_strategy.py"
+    demo_py.write_text("class DemoStrategy:\n    pass\n", encoding="utf-8")
+    monkeypatch.setattr(viewer.http_helpers, "STRATEGIES_DIR", strat_dir)
+    monkeypatch.setattr(viewer.core, "STRATEGIES_DIR", strat_dir)
+    monkeypatch.setattr(viewer.http_helpers, "_dolthub_pull", lambda: None)
+    monkeypatch.setattr(
+        viewer.http_helpers, "_ensure_backtest_data_availability", lambda **_kw: []
+    )
+
+    captured_cmd: list[str] = []
+
+    def fake_popen(cmd, *args, **kwargs):
+        captured_cmd.extend(cmd)
+        return _ImmediateExitProc([])
+
+    monkeypatch.setattr(viewer.http_helpers.subprocess, "Popen", fake_popen)
+
+    response = viewer_client.post(
+        "/api/backtests/run",
+        json={
+            "strategy": "demo_strategy.py",
+            "engine": "NATIVE",
+            "symbols": ["AAPL"],
+            "timeframe": "1d",
+            "capital": 100000,
+        },
+    )
+
+    assert response.status_code == 202
+    task_id = response.json()["task_id"]
+    _wait_for_viewer_task(viewer_app_module, task_id)
+    engine_flag = captured_cmd[captured_cmd.index("--engine") + 1]
+    assert engine_flag == "native"
 
 
 def _viewer_backtest_dispatch_setup(
@@ -5086,489 +5186,6 @@ def test_backtest_run_rejects_native_use_trailing_sl(viewer_client, monkeypatch,
     assert viewer.http_helpers.DATA_TASKS == {}
 
 
-def test_backtest_run_signals_registers_task_manager_progress(viewer_client, monkeypatch, tmp_path):
-    import viewer.main as viewer_app_module
-
-    replay_query_args: dict[str, object] = {}
-    adapter_init_kwargs: dict[str, object] = {}
-    adapter_run_kwargs: dict[str, object] = {}
-
-    monkeypatch.setattr(
-        viewer.http_helpers,
-        "list_live_deployments",
-        lambda: [
-            SimpleNamespace(
-                id="dep-1",
-                # A stored discord row: replay-from-archive still reads these.
-                signal_source="discord",
-                account_id="acct-1",
-            )
-        ],
-    )
-
-    def _fake_replay_query(**kwargs):
-        replay_query_args.update(kwargs)
-        return [
-            {
-                "signal_id": "sig-1",
-                "deployment_id": "dep-1",
-                "symbol": "AAPL",
-                "action": "buy",
-                "source": "discord",
-                "timestamp": datetime(2024, 1, 1, 12, 0, tzinfo=timezone.utc),
-                "entry_price": 100.0,
-                "stop_loss": 98.0,
-                "take_profit": 104.0,
-                "timeframe": "1h",
-                "metadata": {"source": "discord"},
-            }
-        ]
-
-    monkeypatch.setattr(viewer.routers.backtests, "list_live_signals_for_replay", _fake_replay_query)
-    monkeypatch.setattr(viewer.http_helpers, "_ensure_backtest_data_availability", lambda **_kwargs: [])
-    monkeypatch.setattr(viewer.http_helpers, "_upsert_backtest_meta_cache", lambda _backtest_id: None)
-
-    monkeypatch.setattr(
-        viewer.core,
-        "_load_ohlcv_df",
-        lambda symbol, timeframe: _tiny_replay_ohlcv_df(),
-    )
-
-    class _FakeSignalReplayAdapter:
-        def __init__(self, *args, **kwargs):
-            self.args = args
-            self.kwargs = kwargs
-            adapter_init_kwargs.update(kwargs)
-
-        def run(self, **kwargs):
-            adapter_run_kwargs.update(kwargs)
-            progress_callback = kwargs.get("progress_callback")
-            if callable(progress_callback):
-                progress_callback(50.0, "halfway")
-                progress_callback(100.0, "done")
-            return _completed_signal_replay_result("signal-replay-unit", "discord")
-
-    monkeypatch.setattr(viewer.routers.backtests, "SignalReplayAdapter", _FakeSignalReplayAdapter)
-
-    response = viewer_client.post(
-        "/api/backtests/run-signals",
-        json={
-            "signal_source": "discord",
-            "signal_processor": "ramjet",
-            "account_id": "acct-1",
-            "start_date": "2024-01-01",
-            "end_date": "2024-01-02",
-            "timeframe": "1h",
-            "auto_download": False,
-            "fees_zero": True,
-        },
-    )
-
-    assert response.status_code == 202
-    payload = response.json()
-    assert payload["task_id"] == payload["job_id"]
-    assert payload["status"] == "queued"
-    task_id = payload["task_id"]
-
-    task = _wait_for_viewer_task(viewer_app_module, task_id)
-    assert task["kind"] == "backtest"
-    assert task["status"] == "completed"
-    assert task["result"]["backtest_id"] == "signal-replay-unit"
-    assert task["result"]["trade_count"] == 0
-    assert task["progress"] == 100.0
-
-    assert replay_query_args["deployment_ids"] == ["dep-1"]
-    assert replay_query_args["source"] == "discord"
-    assert replay_query_args["limit"] == 20000
-    assert adapter_init_kwargs["signal_processor_name"] == "ramjet"
-    # #361: the declared fee params reach the adapter — before the fix the
-    # adapter got none and run() died on the #84 fail-closed fee check.
-    assert adapter_init_kwargs["fee_params"] == {"fees": "zero"}
-    # ...and the cost model is recorded where the saved result and the task
-    # record can see it: run() metadata lands in BacktestMeta.parameters,
-    # restart_config keeps it for the task lifecycle.
-    assert adapter_run_kwargs["metadata"]["fee_params"] == {"fees": "zero"}
-    task_record = viewer.http_helpers.DATA_TASKS[task_id]
-    assert task_record["restart_config"]["fee_params"] == {"fees": "zero"}
-
-
-def test_backtest_run_from_signals_csv_forwards_to_replay(viewer_client, monkeypatch, tmp_path):
-
-    csv_path = tmp_path / "ohlcv" / "signals.csv"
-    csv_path.parent.mkdir(parents=True, exist_ok=True)
-    csv_path.write_text(
-        "\n".join(
-            [
-                "Symbol;Signal Price;Datum;Zeit;Signal Type",
-                "AAPL;173,79;2026-02-23;09:32:00-05:00;BUY",
-                "TSLA;250,10;2026-02-23;10:07:00-05:00;SELL",
-            ]
-        ),
-        encoding="utf-8",
-    )
-    captured: dict[str, object] = {}
-
-    async def _fake_run_backtest_signals(payload):
-        captured["payload"] = payload
-        return {"task_id": "sigcsv01", "job_id": "sigcsv01", "status": "queued"}
-
-    monkeypatch.setattr(viewer.routers.backtests, "run_backtest_signals", _fake_run_backtest_signals)
-
-    response = viewer_client.post(
-        "/api/backtests/run-from-signals",
-        json={
-            "signal_source": "csv",
-            "filepath": str(csv_path),
-            "signal_processor": "ramjet",
-            "start_date": "2026-02-23",
-            "end_date": "2026-02-24",
-            "auto_download": True,
-            "fees_zero": True,
-        },
-    )
-
-    assert response.status_code == 202
-    payload = response.json()
-    assert payload["status"] == "queued"
-    forwarded = captured["payload"]
-    assert forwarded is not None
-    assert forwarded.timeframe == "1m"
-    assert forwarded.signal_processor == "ramjet"
-    assert forwarded.signal_source is None
-    assert forwarded.fees_zero is True
-    assert len(forwarded.signals) == 2
-    assert str(forwarded.signals[0].source).startswith("csv:")
-
-
-def test_backtest_run_from_signals_csv_date_only_end_is_inclusive(viewer_client, monkeypatch, tmp_path):
-
-    csv_path = tmp_path / "ohlcv" / "signals.csv"
-    csv_path.parent.mkdir(parents=True, exist_ok=True)
-    csv_path.write_text(
-        "\n".join(
-            [
-                "Symbol;Signal Price;Datum;Zeit;Signal Type",
-                "AAPL;173,79;2026-02-23;09:32:00-05:00;BUY",
-            ]
-        ),
-        encoding="utf-8",
-    )
-    captured: dict[str, object] = {}
-
-    async def _fake_run_backtest_signals(payload):
-        captured["payload"] = payload
-        return {"task_id": "sigcsv02", "job_id": "sigcsv02", "status": "queued"}
-
-    monkeypatch.setattr(viewer.routers.backtests, "run_backtest_signals", _fake_run_backtest_signals)
-
-    response = viewer_client.post(
-        "/api/backtests/run-from-signals",
-        json={
-            "signal_source": "csv",
-            "filepath": str(csv_path),
-            "signal_processor": "ramjet",
-            "start_date": "2026-02-23",
-            "end_date": "2026-02-23",
-            "fees_zero": True,
-        },
-    )
-
-    assert response.status_code == 202
-    forwarded = captured["payload"]
-    assert forwarded is not None
-    assert forwarded.fees_zero is True
-    assert len(forwarded.signals) == 1
-    assert forwarded.signals[0].symbol == "AAPL"
-
-
-def test_backtest_run_signals_requires_an_explicit_fee_declaration(viewer_client):
-    """#361/#84: without fee fields the request is a 400 at the boundary —
-    before the fix the task was accepted and died in the worker on the
-    adapter's fail-closed ``resolve_fee_model`` check."""
-    response = viewer_client.post(
-        "/api/backtests/run-signals",
-        json={
-            "signals": [
-                {
-                    "timestamp": "2024-01-01T12:00:00Z",
-                    "symbol": "AAPL",
-                    "action": "buy",
-                    "entry_price": 100.0,
-                }
-            ],
-            "start_date": "2024-01-01",
-            "end_date": "2024-01-02",
-        },
-    )
-
-    assert response.status_code == 400
-    assert "fee" in str(response.json()["detail"]).lower()
-
-
-def test_backtest_run_signals_rejects_conflicting_fee_flags(viewer_client):
-    response = viewer_client.post(
-        "/api/backtests/run-signals",
-        json={
-            "signals": [
-                {
-                    "timestamp": "2024-01-01T12:00:00Z",
-                    "symbol": "AAPL",
-                    "action": "buy",
-                    "entry_price": 100.0,
-                }
-            ],
-            "start_date": "2024-01-01",
-            "end_date": "2024-01-02",
-            "fees_zero": True,
-            "fee_rate": 0.001,
-        },
-    )
-
-    assert response.status_code == 400
-    assert "conflict" in str(response.json()["detail"]).lower()
-
-
-def test_backtest_run_from_signals_requires_an_explicit_fee_declaration(viewer_client):
-    """The discord-history branch forwards to run-signals, so the same
-    fail-closed fee check applies before any signal gathering."""
-    response = viewer_client.post(
-        "/api/backtests/run-from-signals",
-        json={
-            "signal_source": "discord-history",
-            "start_date": "2024-01-01",
-            "end_date": "2024-01-02",
-        },
-    )
-
-    assert response.status_code == 400
-    assert "fee" in str(response.json()["detail"]).lower()
-
-
-def test_signal_replay_fee_params_map_cli_style_flags():
-
-    payload = viewer.routers.backtests.BacktestRunSignalsRequest(
-        start_date="2024-01-01",
-        end_date="2024-01-02",
-        fee_rate=0.001,
-        fee_flat_per_trade=2.0,
-    )
-    assert viewer.routers.backtests._validated_signal_replay_fee_params(payload) == {
-        "fee_rate": 0.001,
-        "fee_flat_per_trade": 2.0,
-    }
-
-    payload = viewer.routers.backtests.BacktestRunSignalsRequest(
-        start_date="2024-01-01",
-        end_date="2024-01-02",
-        fee_rate=0.001,
-    )
-    assert viewer.routers.backtests._validated_signal_replay_fee_params(payload) == {
-        "fee_rate": 0.001
-    }
-
-    # fee_rate=0.0 is a declared (zero-rate) cost model, not "missing": the
-    # `is not None` check must keep it.
-    payload = viewer.routers.backtests.BacktestRunSignalsRequest(
-        start_date="2024-01-01",
-        end_date="2024-01-02",
-        fee_rate=0.0,
-    )
-    assert viewer.routers.backtests._validated_signal_replay_fee_params(payload) == {
-        "fee_rate": 0.0
-    }
-
-
-@pytest.mark.parametrize(
-    "fee_json",
-    [
-        '"fee_rate": -0.001',
-        '"fee_rate": NaN',
-        '"fee_rate": Infinity',
-        '"fee_flat_per_trade": -1.0',
-        '"fee_flat_per_trade": NaN',
-        '"fee_rate": true',
-        '"fee_rate": false',
-        '"fee_flat_per_trade": true',
-        '"fee_flat_per_trade": false',
-    ],
-)
-def test_backtest_run_signals_rejects_negative_or_nonfinite_fee_params(
-    viewer_client, fee_json
-):
-    """#361: negative, NaN, infinite or boolean fee declarations must be a 400 —
-    ``NotionalFeeModel``/``resolve_fee_model`` reject them, and the boundary
-    mirrors that validation instead of letting a bad request become a
-    zero-cost run or non-finite fees. NaN/Infinity are sent as raw JSON:
-    httpx's ``json=`` refuses to emit them, but Python's ``json.loads`` (and
-    so the API) accepts the literals."""
-    body = (
-        '{"signals": [{"timestamp": "2024-01-01T12:00:00Z", "symbol": "AAPL",'
-        ' "action": "buy", "entry_price": 100.0}],'
-        ' "start_date": "2024-01-01", "end_date": "2024-01-02", '
-        + fee_json
-        + "}"
-    )
-    response = viewer_client.post(
-        "/api/backtests/run-signals",
-        content=body,
-        headers={"Content-Type": "application/json"},
-    )
-
-    assert response.status_code == 400
-    assert "non-negative" in str(response.json()["detail"])
-
-
-def test_backtest_run_from_signals_discord_forwards_fee_fields(viewer_client, monkeypatch):
-    """The discord-history branch forwards the fee declaration to run-signals."""
-
-    captured: dict[str, object] = {}
-
-    async def _fake_run_backtest_signals(payload):
-        captured["payload"] = payload
-        return {"task_id": "sigdisc1", "job_id": "sigdisc1", "status": "queued"}
-
-    monkeypatch.setattr(viewer.routers.backtests, "run_backtest_signals", _fake_run_backtest_signals)
-
-    response = viewer_client.post(
-        "/api/backtests/run-from-signals",
-        json={
-            "signal_source": "discord-history",
-            "start_date": "2024-01-01",
-            "end_date": "2024-01-02",
-            "fee_rate": 0.001,
-            "fee_flat_per_trade": 2.0,
-        },
-    )
-
-    assert response.status_code == 202
-    forwarded = captured["payload"]
-    assert forwarded.fee_rate == 0.001
-    assert forwarded.fee_flat_per_trade == 2.0
-    assert forwarded.fees_zero is False
-
-
-def test_backtest_run_from_signals_csv_forwards_fee_rate(viewer_client, monkeypatch, tmp_path):
-    """The csv branch forwards fee_rate/fee_flat_per_trade, not only fees_zero."""
-
-    csv_path = tmp_path / "ohlcv" / "signals.csv"
-    csv_path.parent.mkdir(parents=True, exist_ok=True)
-    csv_path.write_text(
-        "\n".join(
-            [
-                "Symbol;Signal Price;Datum;Zeit;Signal Type",
-                "AAPL;173,79;2026-02-23;09:32:00-05:00;BUY",
-            ]
-        ),
-        encoding="utf-8",
-    )
-    captured: dict[str, object] = {}
-
-    async def _fake_run_backtest_signals(payload):
-        captured["payload"] = payload
-        return {"task_id": "sigcsv03", "job_id": "sigcsv03", "status": "queued"}
-
-    monkeypatch.setattr(viewer.routers.backtests, "run_backtest_signals", _fake_run_backtest_signals)
-
-    response = viewer_client.post(
-        "/api/backtests/run-from-signals",
-        json={
-            "signal_source": "csv",
-            "filepath": str(csv_path),
-            "start_date": "2026-02-23",
-            "end_date": "2026-02-24",
-            "fee_rate": 0.001,
-            "fee_flat_per_trade": 1.5,
-        },
-    )
-
-    assert response.status_code == 202
-    forwarded = captured["payload"]
-    assert forwarded.fee_rate == 0.001
-    assert forwarded.fee_flat_per_trade == 1.5
-    assert forwarded.fees_zero is False
-
-
-def test_backtest_run_from_signals_rejects_conflicting_fee_flags(viewer_client):
-    """fees_zero + fee_rate through run-from-signals is the same 400 conflict
-    the CLI enforces — the discord branch forwards before any signal gather."""
-    response = viewer_client.post(
-        "/api/backtests/run-from-signals",
-        json={
-            "signal_source": "discord-history",
-            "start_date": "2024-01-01",
-            "end_date": "2024-01-02",
-            "fees_zero": True,
-            "fee_rate": 0.001,
-        },
-    )
-
-    assert response.status_code == 400
-    assert "conflict" in str(response.json()["detail"]).lower()
-
-
-def test_backtest_run_signals_real_adapter_records_fees(viewer_client, tmp_path):
-    """#361 regression guard with the REAL ``SignalReplayAdapter``: the stubbed
-    tests are exactly why the missing fee wiring went unnoticed, so this runs
-    a fee_rate replay end to end through the endpoint on a tiny OHLCV fixture
-    and asserts the task completes with non-zero fees in the saved result."""
-
-    periods = 72
-    base = 100.0
-    frame = pd.DataFrame(
-        {
-            "timestamp": pd.date_range(
-                "2024-01-01T00:00:00Z", periods=periods, freq="1h", tz="UTC"
-            ),
-            "open": [base + i * 0.05 for i in range(periods)],
-            "high": [base + 0.4 + i * 0.05 for i in range(periods)],
-            "low": [base - 0.4 + i * 0.05 for i in range(periods)],
-            "close": [base + 0.2 + i * 0.05 for i in range(periods)],
-            "volume": [1000] * periods,
-        }
-    )
-    _write_store_ohlcv(tmp_path, "test_source", "AAPL", "1h", frame)
-
-    response = viewer_client.post(
-        "/api/backtests/run-signals",
-        json={
-            "signals": [
-                {
-                    "timestamp": "2024-01-01T10:00:00Z",
-                    "symbol": "AAPL",
-                    "action": "buy",
-                    "entry_price": 100.0,
-                    "stop_loss": 95.0,
-                    "take_profit": 200.0,
-                    "timeframe": "1h",
-                }
-            ],
-            "start_date": "2024-01-01",
-            "end_date": "2024-01-04",
-            "timeframe": "1h",
-            "auto_download": False,
-            "fee_rate": 0.001,
-        },
-    )
-
-    assert response.status_code == 202
-    task_id = response.json()["task_id"]
-    for _ in range(100):
-        task = viewer.http_helpers.DATA_TASKS[task_id]
-        if task["status"] in {"completed", "failed"}:
-            break
-        time.sleep(0.05)
-
-    task = viewer.http_helpers.DATA_TASKS[task_id]
-    assert task["status"] == "completed", task.get("error")
-    output_path = Path(task["result"]["output_path"])
-    saved = json.loads(output_path.read_text(encoding="utf-8"))
-    # The declared cost model is recorded in the saved result's parameters...
-    assert saved["meta"]["parameters"]["fee_params"] == {"fee_rate": 0.001}
-    # ...and the run actually priced costs: not a silent zero-fee replay.
-    assert saved["trades"], "expected the replay to open a trade"
-    assert all((t.get("fees") or 0.0) > 0 for t in saved["trades"])
-
-
 def test_thread_bound_task_log_handler_emits_without_shadowing_handle(viewer_client, tmp_path):
 
     task_id = "optulog1"
@@ -6007,6 +5624,59 @@ def test_backtest_capm_endpoint_returns_regression_payload(viewer_client, tmp_pa
     assert len(payload["scatter_data"]) == len(market_returns)
     assert payload["regression_line"]["slope"] == pytest.approx(beta, rel=1e-6)
     assert payload["regression_line"]["intercept"] == pytest.approx(alpha_daily, rel=1e-6)
+
+
+def test_backtest_capm_endpoint_returns_null_for_unmeasured_metrics(
+    viewer_client, tmp_path
+):
+    backtests_dir = tmp_path / "backtests"
+    backtests_dir.mkdir(parents=True, exist_ok=True)
+
+    # A flat benchmark has zero return variance, so linregress cannot measure
+    # beta/alpha/R²/p-value (they come back NaN). The API must report them as
+    # null rather than coercing them into 0/0/0/1, which look measured.
+    flat_benchmark = pd.DataFrame(
+        {
+            "timestamp": pd.date_range("2024-01-01T00:00:00Z", periods=8, freq="D"),
+            "open": [100.0] * 8,
+            "high": [100.0] * 8,
+            "low": [100.0] * 8,
+            "close": [100.0] * 8,
+            "volume": [1000] * 8,
+        }
+    )
+    _write_store_ohlcv(tmp_path, "test_source", "FLAT", "1d", flat_benchmark)
+
+    result = BacktestResult(
+        meta=BacktestMeta(
+            id="capm-unmeasured",
+            created_at="2026-03-18T19:00:00Z",
+            engine="vectorbt",
+            strategies=["CAPM Unmeasured"],
+            backtest_start="2024-01-01",
+            backtest_end="2024-01-08",
+            initial_capital=100000.0,
+            duration_days=7,
+            data={"symbols": ["AAPL"], "timeframes": ["1d"], "source": "test_source"},
+        ),
+        trades=[],
+        equity_curve=_equity_curve_from_returns(
+            [0.004, -0.003, 0.002, 0.005, -0.001, 0.003, -0.002]
+        ),
+    )
+    result.save(backtests_dir / "capm-unmeasured.trades.json")
+
+    resp = viewer_client.get("/api/backtest/capm-unmeasured/capm?benchmark=FLAT")
+
+    assert resp.status_code == 200
+    payload = resp.json()
+    assert payload["benchmark_symbol"] == "FLAT"
+    assert payload["alpha"] is None
+    assert payload["beta"] is None
+    assert payload["r_squared"] is None
+    assert payload["p_value"] is None
+    assert payload["regression_line"] is None
+    assert len(payload["scatter_data"]) == 7
 
 
 def test_backtest_capm_endpoint_uses_first_symbol_when_benchmark_missing(viewer_client, tmp_path):
@@ -7189,6 +6859,104 @@ def test_create_portfolio_applies_component_weight_to_trade_fields(viewer_client
     assert trade["net_pnl"] == pytest.approx(22.5, abs=1e-6)
     assert trade["pnl"] == pytest.approx(22.5, abs=1e-6)
     assert trade["fees"] == pytest.approx(2.5, abs=1e-6)
+
+
+@pytest.mark.parametrize(
+    ("trade_pnls", "expected_win_rate", "expected_profit_factor"),
+    [
+        pytest.param((50.0, -20.0), 0.5, 2.5, id="one-win-one-loss"),
+        # All-losing trades report a measured 0.0, not the persisted 0.9.
+        pytest.param((-50.0, -20.0), 0.0, 0.0, id="all-losing"),
+        # No losing trade: the ratio is undefined, never a made-up number.
+        pytest.param((50.0, 20.0), 1.0, None, id="all-winning"),
+    ],
+)
+def test_create_portfolio_win_rate_comes_from_the_combined_trades(
+    viewer_client, tmp_path, trade_pnls, expected_win_rate, expected_profit_factor
+):
+    backtests_dir = tmp_path / "backtests"
+    backtests_dir.mkdir(parents=True, exist_ok=True)
+
+    def _trade(trade_id: int, entry: str, exit_time: str, pnl: float) -> Trade:
+        exit_price = 100.0 + pnl / 10.0
+        return Trade(
+            id=trade_id,
+            symbol="AAPL",
+            direction="LONG",
+            entry_time=entry,
+            entry_price=100.0,
+            quantity=10.0,
+            exits=[TradeExit(time=exit_time, price=exit_price, quantity=10.0, pnl=pnl)],
+            pnl=pnl,
+            fees=0.0,
+        )
+
+    result = BacktestResult(
+        meta=BacktestMeta(
+            id="portfolio-win-rate-source",
+            created_at="2026-03-10T12:00:00Z",
+            engine="vectorbt",
+            strategies=["Win Rate Strategy"],
+            backtest_start="2024-01-01",
+            backtest_end="2024-01-31",
+            initial_capital=100000.0,
+            data={"symbols": ["AAPL"], "timeframes": ["1d"], "source": "test_source"},
+        ),
+        trades=[
+            _trade(1, "2024-01-02T00:00:00+00:00", "2024-01-03T00:00:00+00:00", trade_pnls[0]),
+            _trade(2, "2024-01-04T00:00:00+00:00", "2024-01-05T00:00:00+00:00", trade_pnls[1]),
+        ],
+        # Persisted stats disagree on purpose: the portfolio must not copy them.
+        stats={"win_rate": 0.9},
+        equity_curve=_equity_curve_from_returns([0.010, -0.004, 0.009, 0.014]),
+    )
+    result.save(backtests_dir / "portfolio-win-rate-source.trades.json")
+
+    response = viewer_client.post(
+        "/api/portfolios",
+        json={
+            "name": "Win Rate Basket",
+            "account_capital": 100000,
+            "components": [
+                {
+                    "strategy_name": "Win Rate Strategy",
+                    "symbol": "AAPL",
+                    "timeframe": "1d",
+                    "weight": 1.0,
+                    "risk_config": {},
+                    "settings": {},
+                    "backtest_id": "portfolio-win-rate-source",
+                }
+            ],
+        },
+    )
+
+    assert response.status_code == 201
+    created = response.json()
+    assert created["combined_stats"]["win_rate"] == pytest.approx(expected_win_rate)
+    # Profit factor comes from the same combined trades (the equity-only stats
+    # reported 0.0 for every portfolio).
+    if expected_profit_factor is None:
+        assert created["combined_stats"]["profit_factor"] is None
+    else:
+        assert created["combined_stats"]["profit_factor"] == pytest.approx(expected_profit_factor)
+    # A lone component is the whole portfolio: correlation 1, stored and re-read.
+    assert created["components"][0]["correlation_to_portfolio"] == pytest.approx(1.0)
+    detail = viewer_client.get(f"/api/portfolios/{created['id']}")
+    assert detail.status_code == 200
+    assert detail.json()["components"][0]["correlation_to_portfolio"] == pytest.approx(1.0)
+    # A rename re-saves the DB record from the JSON file; the computed
+    # correlation must survive into the record, which is read back alone once
+    # the JSON file is gone.
+    renamed = viewer_client.patch(f"/api/portfolios/{created['id']}", json={"name": "Renamed Basket"})
+    assert renamed.status_code == 200
+    json_path = tmp_path / "portfolios" / f"{created['id']}.json"
+    assert json_path.exists()
+    json_path.unlink()
+    after_rename = viewer_client.get(f"/api/portfolios/{created['id']}")
+    assert after_rename.status_code == 200
+    assert after_rename.json()["name"] == "Renamed Basket"
+    assert after_rename.json()["components"][0]["correlation_to_portfolio"] == pytest.approx(1.0)
 
 
 def test_portfolio_trade_pnl_survives_payload_normalization(viewer_client, monkeypatch):
@@ -8919,6 +8687,16 @@ def test_agent_convert_endpoint_rejects_copilot_cli_provider(viewer_client):
     assert "Unsupported provider" in str(resp.json().get("detail"))
 
 
+def test_agent_convert_endpoint_rejects_removed_engine(viewer_client):
+    """#318: a removed engine is refused at the edge with a 400, not queued
+    as a 202 task that can only fail in the background."""
+    body = {"code": "//@version=5\nstrategy('x')", "engine": "pynecore"}
+    resp = viewer_client.post("/api/agent/convert", json=body)
+
+    assert resp.status_code == 400
+    assert "native" in str(resp.json().get("detail"))
+
+
 def test_equity_endpoint_rebuilds_curve_from_trades(viewer_client, tmp_path):
     backtests_dir = tmp_path / "backtests"
     backtests_dir.mkdir(parents=True, exist_ok=True)
@@ -9596,6 +9374,27 @@ def test_backtest_recovery_builds_request_from_typed_spec(monkeypatch):
     assert request.engine == "native"
     assert request.symbols == ["AAPL"]
     assert persisted[0]["status"] == "completed"
+
+
+def test_backtest_recovery_names_the_removed_engine():
+    """#318: a stored spec for a removed engine fails resume with a specific
+    refusal, not the generic 'invalid recovery backtest configuration'."""
+    from viewer.tasks import recovery
+
+    spec = {
+        "version": 1,
+        "kind": "backtest",
+        "operation": "run",
+        "parameters": {
+            "strategy": "demo",
+            "engine": "lean",
+            "symbols": ["AAPL"],
+            "timeframe": "1d",
+        },
+    }
+
+    with pytest.raises(ValueError, match="was removed"):
+        recovery.backtest_request_from_recovery_spec(spec)
 
 
 def test_internal_error_detail_is_generic_and_redacted():
@@ -10340,6 +10139,91 @@ def test_live_websocket_payload_redacts_nested_secrets_and_unknown_objects():
     assert safe["data"]["safe"] == "visible"
 
 
+def test_strategy_detail_backtests_carry_the_run_id_and_list_metrics(
+    viewer_client, monkeypatch, tmp_path
+):
+    """The artifact name is not the run id; the id and metrics are the list's (#754)."""
+    import viewer.state as viewer_state_module
+
+    strategy_dir = tmp_path / "strategies" / "demo"
+    strategy_dir.mkdir(parents=True)
+    strategy_dir.joinpath("demo.py").write_text(
+        'STRATEGY_META = {"name": "Demo Strategy", "version": "1.0.0"}\n\n'
+        "def generate_signals(df, params):\n"
+        '    return df["close"] > 1, df["close"] < 1, {}\n',
+        encoding="utf-8",
+    )
+    monkeypatch.setattr(viewer.http_helpers, "STRATEGIES_DIR", tmp_path / "strategies")
+    artifacts = tmp_path / "artifacts"
+    artifacts.mkdir()
+    # Same period, symbol, timeframe and trade count: only the id tells them apart.
+    artifact_meta = {
+        "strategies": ["demo"],
+        "backtest_start": "2020-01-01",
+        "backtest_end": "2024-01-01",
+        "data": {"symbols": ["EURUSD"], "timeframes": ["1h"]},
+    }
+    list_row = {
+        "strategy_name": "demo",
+        "start_date": "2020-01-01",
+        "end_date": "2024-01-01",
+        "symbols": ["EURUSD"],
+        "timeframe": "1h",
+        "trade_count": 2,
+    }
+    for stem, run_id in [
+        ("demo_1", "native-demo-1"),
+        ("demo_2", "native-demo-2"),
+        ("demo_3", "native-demo-3"),
+    ]:
+        artifacts.joinpath(f"{stem}.trades.json").write_text(
+            json.dumps(
+                {"meta": {"id": run_id, **artifact_meta}, "trades": [{"pnl": 5.0}, {"pnl": -2.0}]}
+            ),
+            encoding="utf-8",
+        )
+    monkeypatch.setattr(viewer.http_helpers.legacy_viewer, "BACKTESTS_DIR", artifacts)
+    measured = {
+        "sharpe_ratio": 1.25,
+        "psr": 0.91,
+        "p_value": 0.02,
+        "total_return": 0.12,
+        "max_drawdown": -0.15,
+    }
+    other = {"sharpe_ratio": -0.31, "psr": float("nan"), "p_value": 0.61, "total_return": -0.04}
+    monkeypatch.setattr(
+        viewer.http_helpers,
+        "list_backtest_metadata_rows",
+        lambda: [
+            {"id": "native-demo-1", **list_row, **measured},
+            {"id": "native-demo-2", **list_row, **other},
+        ],
+    )
+    with viewer_state_module._BACKTEST_META_CACHE_LOCK:
+        viewer_state_module._BACKTEST_META_CACHE.clear()
+
+    listed = {row["id"]: row for row in viewer_client.get("/api/backtests/all").json()}
+    detail = viewer_client.get("/api/strategies/demo").json()
+
+    rows = {row["id"]: row for row in detail["backtests"]}
+    assert {key: row["run_id"] for key, row in rows.items()} == {
+        "demo_1": "native-demo-1",
+        "demo_2": "native-demo-2",
+        "demo_3": None,  # not in the list, so there is no list id to join on
+    }
+    for field in ("backtest_start", "backtest_end", "symbols", "timeframes", "trade_count"):
+        assert rows["demo_1"][field] == rows["demo_2"][field] == rows["demo_3"][field]
+        assert rows["demo_1"][field]
+    assert rows["demo_1"]["sharpe_ratio"] == 1.25
+    assert rows["demo_2"]["sharpe_ratio"] == -0.31
+    assert rows["demo_2"]["psr"] is None  # listed, but not measured
+    assert rows["demo_2"]["max_drawdown"] is None
+    for metric in measured:
+        assert rows["demo_1"][metric] == listed["native-demo-1"][metric]
+        assert rows["demo_2"][metric] == listed["native-demo-2"][metric]
+        assert rows["demo_3"][metric] is None
+
+
 def test_strategy_detail_accepts_relative_file_path_identifier(
     viewer_client, monkeypatch, tmp_path
 ):
@@ -10637,113 +10521,6 @@ def test_deduplicate_portfolios_recheck_error_skips_item_and_reports_rest(
     assert payload["skipped_ids"] == ["c"]
     assert payload["items"][1] == {"id": "c", "status": "skipped", "reason": "recheck_failed"}
     assert "c" in alive
-
-
-def _stub_signal_replay_pipeline(viewer_app_module, monkeypatch, adapter_init_kwargs):
-    """Shared stubs for run-signals tests: capture adapter kwargs, return a
-    minimal completed BacktestResult from the fake adapter."""
-    monkeypatch.setattr(
-        viewer.http_helpers, "_ensure_backtest_data_availability", lambda **_kwargs: []
-    )
-    monkeypatch.setattr(viewer.http_helpers, "_upsert_backtest_meta_cache", lambda _backtest_id: None)
-    monkeypatch.setattr(
-        viewer.core,
-        "_load_ohlcv_df",
-        lambda symbol, timeframe: _tiny_replay_ohlcv_df(),
-    )
-
-    class _FakeSignalReplayAdapter:
-        def __init__(self, *args, **kwargs):
-            adapter_init_kwargs.update(kwargs)
-
-        def run(self, **kwargs):
-            return _completed_signal_replay_result("signal-replay-leverage", "manual")
-
-    monkeypatch.setattr(viewer.routers.backtests, "SignalReplayAdapter", _FakeSignalReplayAdapter)
-
-
-def _leverage_replay_payload(**overrides):
-    payload = {
-        "signals": [
-            {
-                "timestamp": "2024-01-01T12:00:00Z",
-                "symbol": "AAPL",
-                "action": "buy",
-                "entry_price": 100.0,
-                "stop_loss": 98.0,
-                "take_profit": 104.0,
-                "timeframe": "1h",
-            }
-        ],
-        "start_date": "2024-01-01",
-        "end_date": "2024-01-02",
-        "timeframe": "1h",
-        "auto_download": False,
-        "fees_zero": True,
-    }
-    payload.update(overrides)
-    return payload
-
-
-def test_backtest_run_signals_forwards_leverage_declarations(viewer_client, monkeypatch):
-    """#240: max_notional_per_trade / max_leverage on /api/backtests/run-signals
-    reach the SignalReplayAdapter (RiskConfig cap + max_leverage kwarg) and
-    the task's restart_config."""
-    import viewer.main as viewer_app_module
-
-    adapter_init_kwargs: dict[str, object] = {}
-    _stub_signal_replay_pipeline(viewer_app_module, monkeypatch, adapter_init_kwargs)
-
-    response = viewer_client.post(
-        "/api/backtests/run-signals",
-        json=_leverage_replay_payload(max_notional_per_trade=5.0, max_leverage=3.0),
-    )
-
-    assert response.status_code == 202
-    task_id = response.json()["task_id"]
-    task = _wait_for_viewer_task(viewer_app_module, task_id)
-    assert task["status"] == "completed"
-
-    assert adapter_init_kwargs["max_leverage"] == 3.0
-    assert adapter_init_kwargs["risk_config"].max_notional_per_trade == 5.0
-    restart_config = viewer.http_helpers.DATA_TASKS[task_id]["restart_config"]
-    assert restart_config["max_notional_per_trade"] == 5.0
-    assert restart_config["max_leverage"] == 3.0
-
-
-@pytest.mark.parametrize(
-    ("field", "value"),
-    [
-        ("max_notional_per_trade", 0.0),
-        ("max_notional_per_trade", -1.0),
-        ("max_leverage", 0.0),
-        ("max_leverage", -2.5),
-    ],
-)
-def test_backtest_run_signals_rejects_nonpositive_leverage_fields(
-    viewer_client, field, value
-):
-    """#240: leverage declarations are validated at the boundary — a
-    non-positive or non-finite value is a 400, never a silently ignored
-    field."""
-    response = viewer_client.post(
-        "/api/backtests/run-signals",
-        json=_leverage_replay_payload(**{field: value}),
-    )
-    assert response.status_code == 400, response.text
-
-
-def test_backtest_run_signals_rejects_nonfinite_leverage_field(viewer_client):
-    """#240: a NaN leverage declaration parses as a float but fails the
-    finite check — still a 400."""
-    body = json.dumps(_leverage_replay_payload(max_leverage=0.0))
-    body = body.replace('"max_leverage": 0.0', '"max_leverage": NaN')
-    response = viewer_client.post(
-        "/api/backtests/run-signals",
-        content=body,
-        headers={"Content-Type": "application/json"},
-    )
-    assert response.status_code == 400, response.text
 
 
 def test_backtest_run_accepts_position_pct_above_one(viewer_client, monkeypatch, tmp_path):
@@ -11208,3 +10985,59 @@ class TestViewerSummaryIOPattern:
         assert summary["rows"] == 2
         assert summary["start"] is None
         assert summary["end"] is None
+
+
+def test_grid_endpoints_build_their_payload_off_the_event_loop(viewer_client, monkeypatch):
+    """The overview check reads every grid artifact (tens of seconds on a real
+    matrix); run on the event loop it froze every other API request."""
+    import asyncio
+
+    seen: list[bool] = []
+
+    def _in_loop() -> bool:
+        try:
+            asyncio.get_running_loop()
+        except RuntimeError:
+            return False
+        return True
+
+    def fake_overview() -> dict:
+        seen.append(_in_loop())
+        return {"rows": [], "strategy_summaries": [], "blocked_strategies": [], "counts": {}}
+
+    def fake_summary() -> dict:
+        seen.append(_in_loop())
+        return {"runs": []}
+
+    monkeypatch.setattr(viewer.routers.backtests, "_load_matrix_grid_overview_payload", fake_overview)
+    monkeypatch.setattr(viewer.routers.backtests, "_matrix_summary_payload", fake_summary)
+
+    assert viewer_client.get("/api/grid/all").status_code == 200
+    assert viewer_client.get("/api/backtests/matrix/summary").status_code == 200
+    assert seen == [False, False]
+
+
+def test_stale_grid_findings_reread_an_artifact_only_when_it_changes(monkeypatch, tmp_path):
+    artifact = tmp_path / "grid_example_sma_spy_1d.trades.json"
+    artifact.write_text('{"meta": {"data": {}}}', encoding="utf-8")
+    calls: list[str] = []
+    real_read_identity = viewer.routers.backtests.read_identity
+
+    def counting_read_identity(path):
+        calls.append(str(path))
+        return real_read_identity(path)
+
+    monkeypatch.setattr(viewer.routers.backtests, "read_identity", counting_read_identity)
+    rows = [{"strategy": "example_sma", "symbol": "SPY", "timeframe": "1d", "status": "ok", "output": str(artifact)}]
+
+    first = viewer.routers.backtests._stale_grid_findings(rows, source="test")
+    second = viewer.routers.backtests._stale_grid_findings(rows, source="test")
+
+    assert first == second
+    assert first[0]["reason"] == "artifact carries no grid identity"
+    assert len(calls) == 1
+
+    artifact.write_text('{"meta": {"data": {"changed": true}}}', encoding="utf-8")
+    viewer.routers.backtests._stale_grid_findings(rows, source="test")
+
+    assert len(calls) == 2

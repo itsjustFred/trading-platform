@@ -22,6 +22,28 @@ const CURRENCY_DIGITS = {
   maximumFractionDigits: 0,
 } as const;
 
+/**
+ * `value` rounded to the displayed precision, with negative zero folded to 0.
+ * Sign decisions must use this, not the raw value: -0.4 at 0 digits is "-0"
+ * and -0.001 at 2 digits is "-0.00" if the sign is taken before rounding.
+ */
+function roundForDisplay(value: number, digits: number): number {
+  const rounded = Number(value.toFixed(digits));
+  return rounded === 0 ? 0 : rounded;
+}
+
+/** Above this magnitude a fixed-point percent becomes an unreadable digit run. */
+const EXPONENT_THRESHOLD = 1e6;
+
+/**
+ * `value` with `digits` decimals, or in exponent notation (`3.10e+23`) once
+ * its magnitude reaches a million, so a degenerate result (CAGR of a one-trade
+ * run) stays readable instead of printing two dozen digits.
+ */
+export function fixedOrExponential(value: number, digits: number): string {
+  return Math.abs(value) >= EXPONENT_THRESHOLD ? value.toExponential(2) : value.toFixed(digits);
+}
+
 function toNumber(value: string | number): number {
   return typeof value === "number" ? value : Number.parseFloat(String(value));
 }
@@ -59,11 +81,12 @@ export function formatStatCardValue(
   const numVal = toNumber(value as string | number);
 
   if (format === "currency") {
-    const magnitude = Math.abs(numVal).toLocaleString("en-US", CURRENCY_DIGITS);
-    return numVal >= 0 ? `$${magnitude}` : `-$${magnitude}`;
+    const rounded = roundForDisplay(numVal, CURRENCY_DIGITS.maximumFractionDigits);
+    const magnitude = Math.abs(rounded).toLocaleString("en-US", CURRENCY_DIGITS);
+    return rounded >= 0 ? `$${magnitude}` : `-$${magnitude}`;
   }
   if (format === "percent") {
-    return `${numVal.toFixed(2)}%`;
+    return `${fixedOrExponential(numVal, 2)}%`;
   }
   if (format === "number") {
     return numVal.toLocaleString("en-US", { maximumFractionDigits: 2 });
@@ -111,19 +134,29 @@ const PSR_TONES = {
   low: "#f85149",
 } as const;
 
+export type PsrLevel = "high" | "mid" | "low";
+
 /**
- * Tier color for a Probability of Sharpe Ratio value (0..1), or `undefined`
- * when it cannot be computed - same contract as `sharpeTone`.
+ * Tier of a Probability of Sharpe Ratio value (0..1), or `undefined` when it
+ * cannot be computed - same contract as `sharpeLevel`. Token-neutral: callers
+ * that need a colour map the level to their own palette.
  */
-export function psrTone(
+export function psrLevel(
   psr: number | string | null | undefined,
-): string | undefined {
+): PsrLevel | undefined {
   if (isUnavailableStatValue(psr)) return undefined;
   const value = Number(psr);
   if (!Number.isFinite(value)) return undefined;
-  if (value >= 0.95) return PSR_TONES.high;
-  if (value >= 0.5) return PSR_TONES.mid;
-  return PSR_TONES.low;
+  if (value >= 0.95) return "high";
+  if (value >= 0.5) return "mid";
+  return "low";
+}
+
+export function psrTone(
+  psr: number | string | null | undefined,
+): string | undefined {
+  const level = psrLevel(psr);
+  return level === undefined ? undefined : PSR_TONES[level];
 }
 
 const SHARPE_TONES = {
@@ -165,18 +198,31 @@ export function formatRatioStat(
  * helper, so a *negative* Sharpe showed amber on the portfolio page and red on the
  * backtest page: the same metric, two screens, two answers.
  */
-export function sharpeTone(
+export type SharpeLevel = "strong" | "weak" | "negative";
+
+/**
+ * Tier of a Sharpe ratio, or `undefined` when it cannot be computed. The
+ * thresholds live here; `sharpeTone` and token-based callers both read them.
+ */
+export function sharpeLevel(
   sharpe: number | string | null | undefined,
-): string | undefined {
+): SharpeLevel | undefined {
   if (isUnavailableStatValue(sharpe)) return undefined;
   const value = Number(sharpe);
   // A string label such as "n/a" is not empty, so the guard above lets it
   // through, and every comparison against NaN is false - which would fall
   // through to the negative tone and paint an unparseable value red.
   if (!Number.isFinite(value)) return undefined;
-  if (value > 1) return SHARPE_TONES.strong;
-  if (value > 0) return SHARPE_TONES.weak;
-  return SHARPE_TONES.negative;
+  if (value > 1) return "strong";
+  if (value > 0) return "weak";
+  return "negative";
+}
+
+export function sharpeTone(
+  sharpe: number | string | null | undefined,
+): string | undefined {
+  const level = sharpeLevel(sharpe);
+  return level === undefined ? undefined : SHARPE_TONES[level];
 }
 
 /** "+"/"-" prefix for signed USD values (no prefix at zero). */
@@ -198,8 +244,9 @@ export function formatSignedUsd(
   if (!Number.isFinite(numVal)) {
     return UNAVAILABLE_STAT_TEXT;
   }
-  const sign = signedUsdPrefix(numVal);
-  return `${sign}$${Math.abs(numVal).toLocaleString("en-US", {
+  const rounded = roundForDisplay(numVal, 2);
+  const sign = signedUsdPrefix(rounded);
+  return `${sign}$${Math.abs(rounded).toLocaleString("en-US", {
     minimumFractionDigits: 2,
     maximumFractionDigits: 2,
   })}`;
@@ -220,7 +267,8 @@ export function formatUsd(
   if (!Number.isFinite(numVal)) {
     return UNAVAILABLE_STAT_TEXT;
   }
-  return `$${numVal.toLocaleString("en-US", {
+  const rounded = roundForDisplay(numVal, digits);
+  return `${rounded < 0 ? "-" : ""}$${Math.abs(rounded).toLocaleString("en-US", {
     minimumFractionDigits: digits,
     maximumFractionDigits: digits,
   })}`;
@@ -255,7 +303,7 @@ export function formatSignedPercent(
   if (isUnavailableStatValue(value)) {
     return UNAVAILABLE_STAT_TEXT;
   }
-  const numVal = Number(value);
+  const numVal = roundForDisplay(Number(value), digits);
   if (!Number.isFinite(numVal)) {
     return UNAVAILABLE_STAT_TEXT;
   }

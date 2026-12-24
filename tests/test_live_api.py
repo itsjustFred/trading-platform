@@ -3,8 +3,11 @@ from __future__ import annotations
 import sys
 from datetime import datetime, timedelta, timezone
 from pathlib import Path
+from types import SimpleNamespace
 from uuid import uuid4
 
+import pandas as pd
+import pytest
 from fastapi.testclient import TestClient
 
 import shared.backtest_store as _backtest_store
@@ -297,7 +300,7 @@ def test_live_deployments_crud_endpoints(monkeypatch, isolated_db):
     monkeypatch.setattr(
         viewer.routers.live,
         "update_live_deployment_status",
-        lambda _deployment_id, _status: LiveDeploymentConfig(
+        lambda _deployment_id, _status, *, expected=None: LiveDeploymentConfig(
             id=_deployment_id,
             strategy_name=created_deployment["strategy_name"],
             account_id=created_deployment["account_id"],
@@ -716,11 +719,11 @@ def test_arming_a_deployment_with_an_unresolved_conflict_is_refused(
             "confirmation": {"confirmed_deployment_id": deployment_id},
         },
     )
-    # The conflict gate is cleared, so the refusal now comes from the next gate:
-    # an internal deployment has no viewer arm path (arming internal deployments
-    # is a separate follow-up), which proves the conflict check no longer fires.
-    assert resumed.status_code == 409, resumed.text
-    assert "internal" in resumed.json()["detail"]
+    # The conflict gate is cleared, so the same write now arms this tradeable,
+    # broker-confirmed internal deployment; the conflict check no longer fires.
+    assert resumed.status_code == 200, resumed.text
+    assert resumed.json()["status"] == "ACTIVE"
+    assert database_module.get_live_deployment(deployment_id).status == "ACTIVE"
 
 
 def test_resolving_on_a_missing_deployment_is_a_404_and_is_audited(
@@ -1392,6 +1395,14 @@ def test_live_stats_endpoint_returns_defaults_for_missing_data(monkeypatch):
 
 def test_live_stats_endpoint_uses_realized_pnl_and_balance_drawdown(monkeypatch):
     import viewer.main as viewer_main_module
+    from live_runner import accounts_store
+
+    # An account the registry cannot name needs stored pip values (#784).
+    monkeypatch.setattr(
+        accounts_store,
+        "get_live_account",
+        lambda _account_id: SimpleNamespace(broker="alpaca"),
+    )
 
     account_id = "acc-1"
     balances = [
@@ -2249,14 +2260,10 @@ def test_arming_an_internal_source_deployment_is_refused_by_the_api(
 ):
     """End-to-end, through the real endpoint.
 
-    The database gate already refuses this, but a refusal the operator sees as a
-    bare 400 after a pointless broker round-trip is not a control they can act
-    on. This asserts the API names the real reason, and that the refusal is
-    audited like every other refused live control.
-
-    Also asserts the broker is never contacted: no account verification can make
-    a deployment without an evaluator capable of trading, so spending a
-    round-trip on it would only hide the actual cause.
+    An internal deployment the daemon would never trade (here: no
+    ``settings.internal_runner_enabled`` opt-in) is refused with the internal
+    strategy runner's own reason, audited like every other refused live
+    control, and without a pointless broker round-trip.
     """
     database_module, _engine, _data_dir = isolated_db_sandbox
     database_module.ensure_live_account("acc-int", "ctrader", is_demo=True)
@@ -2302,8 +2309,7 @@ def test_arming_an_internal_source_deployment_is_refused_by_the_api(
 
     assert response.status_code == 409
     detail = response.json()["detail"]
-    assert "internal" in detail
-    assert "no live evaluator" in detail
+    assert "internal_runner_enabled" in detail
     # The broker was never contacted: the refusal is not a broker problem.
     assert broker_calls == []
     # And the row is untouched.
@@ -3106,7 +3112,7 @@ def test_a_live_control_audit_row_records_who_asked(monkeypatch, isolated_db):
     monkeypatch.setattr(
         viewer.routers.live,
         "update_live_deployment_status",
-        lambda _deployment_id, _status: _deployment_config(_deployment_id, "PAUSED"),
+        lambda _deployment_id, _status, *, expected=None: _deployment_config(_deployment_id, "PAUSED"),
     )
 
     client = TestClient(viewer_main_module.app)
@@ -3519,6 +3525,121 @@ def test_an_acknowledged_expired_lease_allows_the_repoint_and_is_audited(
     ]
     assert entries, "the accepted risk must be audited"
     assert entries[0]["detail"].get("unreconciled_submissions_acknowledged") == 1
+    assert entries[0]["detail"]["pending_orders_recorded_as_ended"] == []
+
+
+def test_an_open_pending_entry_blocks_the_repoint_until_acknowledged(
+    isolated_db_sandbox, monkeypatch
+):
+    """The order may still rest at the old broker, which only a human can check (#835)."""
+    from datetime import datetime, timezone
+
+    from live_runner.control_state import list_live_control_audit
+    from live_runner.ledger.store import save_live_signal
+    from tests.builders import make_live_signal
+
+    database_module, _engine, _data_dir = isolated_db_sandbox
+    did, client, _viewer_main_module = _repoint_fixture(database_module)
+    save_live_signal(
+        make_live_signal(
+            deployment_id=did,
+            symbol="EURUSD",
+            action="buy",
+            theoretical_price=1.1,
+            timestamp=datetime.now(timezone.utc),
+            metadata={
+                "broker_order_id": "ord-pending",
+                "qty": 1000.0,
+                "pending_entry_order_type": "limit",
+                "pending_entry_level": 1.1,
+            },
+        )
+    )
+
+    async def _verified(_account_id: str) -> bool:
+        return True
+
+    monkeypatch.setattr(
+        viewer.routers.live, "_reverify_account_against_broker", _verified
+    )
+    url = f"/api/live/deployments/{did}/account"
+    body = {"account_id": "acc-new", "confirmation": {"confirmed_deployment_id": did}}
+
+    refused = client.put(url, json=body)
+
+    assert refused.status_code == 400, refused.text
+    assert "ord-pending" in refused.json()["detail"]
+    assert database_module.get_live_deployment(did).account_id == "acc-old"
+
+    allowed = client.put(
+        url, json={**body, "acknowledge_unreconciled_submissions": True}
+    )
+
+    assert allowed.status_code == 200, allowed.text
+    assert database_module.get_live_deployment(did).account_id == "acc-new"
+    (audited,) = [
+        entry
+        for entry in list_live_control_audit()
+        if entry.get("target_id") == did and entry.get("succeeded")
+    ]
+    assert audited["detail"]["pending_orders_recorded_as_ended"] == ["ord-pending"]
+
+
+def test_a_refused_repoint_names_every_open_order_and_the_way_out(
+    isolated_db_sandbox, monkeypatch
+):
+    """One acknowledgement covers them all, so none may be cut off the answer (#835)."""
+    import uuid
+    from datetime import datetime, timezone
+
+    from live_runner.control_state import list_live_control_audit
+    from live_runner.ledger.store import save_live_signal
+    from tests.builders import make_live_signal
+
+    database_module, _engine, _data_dir = isolated_db_sandbox
+    did, client, _viewer_main_module = _repoint_fixture(database_module, status="ACTIVE")
+    order_ids = [str(uuid.uuid4()) for _ in range(6)]
+    for minutes, order_id in enumerate(order_ids):
+        save_live_signal(
+            make_live_signal(
+                deployment_id=did,
+                symbol="EURUSD",
+                action="buy",
+                theoretical_price=1.1,
+                timestamp=datetime.now(timezone.utc) - timedelta(minutes=minutes),
+                metadata={
+                    "broker_order_id": order_id,
+                    "qty": 1000.0,
+                    "pending_entry_order_type": "limit",
+                    "pending_entry_level": 1.1,
+                },
+            )
+        )
+    _expire_a_submission_lease(database_module, did)
+
+    async def _verified(_account_id: str) -> bool:
+        return True
+
+    monkeypatch.setattr(
+        viewer.routers.live, "_reverify_account_against_broker", _verified
+    )
+
+    refused = client.put(
+        f"/api/live/deployments/{did}/account",
+        json={"account_id": "acc-new", "confirmation": {"confirmed_deployment_id": did}},
+    )
+
+    assert refused.status_code == 400, refused.text
+    (audited,) = [
+        entry
+        for entry in list_live_control_audit()
+        if entry.get("target_id") == did
+        and entry.get("action") == "deployment.account"
+    ]
+    for text in (refused.json()["detail"], audited["detail"]["reason"]):
+        assert "1 submission lease" in text
+        assert "acknowledge_unreconciled_submissions=true" in text
+        assert [order_id for order_id in order_ids if order_id not in text] == []
 
 
 
@@ -3902,3 +4023,78 @@ def test_live_dashboard_keeps_unknown_equity_unknown(monkeypatch):
     assert payload["capital"]["total_equity"] is None
     assert payload["active_strategies"][0]["capital_allocation"] is None
     assert payload["active_strategies"][0]["account_equity"] is None
+
+
+def _quote_bar(moment: datetime) -> dict:
+    return {
+        "symbol": "EURUSD",
+        "timestamp": moment.isoformat(),
+        "time": moment.timestamp(),
+        "open": 1.1,
+        "high": 1.2,
+        "low": 1.0,
+        "close": 1.15,
+        "volume": 5.0,
+    }
+
+
+def _quotes_client(monkeypatch, stream_bars: list[dict]) -> TestClient:
+    import viewer.main as viewer_main_module
+
+    class _FakeMarketDataService:
+        async def get_quote_payload(self, symbol: str):
+            latest = stream_bars[-1] if stream_bars else None
+            return {"symbol": symbol.upper(), "latest": latest, "bars": stream_bars}
+
+    monkeypatch.setattr(viewer.http_helpers, "_live_market_data_service", _FakeMarketDataService())
+    return TestClient(viewer_main_module.app)
+
+
+@pytest.mark.parametrize(("age", "stale"), [(timedelta(minutes=2), False), (timedelta(days=3), True)])
+def test_live_quotes_name_the_live_stream_and_judge_its_age(monkeypatch, age, stale):
+    moment = datetime.now(timezone.utc) - age
+    client = _quotes_client(monkeypatch, [_quote_bar(moment)])
+
+    payload = client.get("/api/live/quotes/EURUSD").json()
+
+    assert payload["source"] == "live_stream"
+    assert payload["timeframe"] == "1m"
+    assert payload["last_bar_at"] == moment.isoformat()
+    assert payload["stale"] is stale
+    assert payload["latest"]["close"] == 1.15
+
+
+@pytest.mark.parametrize(("age", "stale"), [(timedelta(hours=2), False), (timedelta(days=3), True)])
+def test_live_quotes_fallback_is_labelled_stored(monkeypatch, age, stale):
+    """Stored OHLCV was served as if it were a live quote (#754)."""
+    moment = datetime.now(timezone.utc) - age
+    frame = pd.DataFrame([{**_quote_bar(moment), "timestamp": moment}])
+    monkeypatch.setattr(
+        viewer.http_helpers.legacy_viewer,
+        "_load_ohlcv_df",
+        lambda _symbol, timeframe: frame if timeframe == "1h" else None,
+    )
+    client = _quotes_client(monkeypatch, [])
+
+    payload = client.get("/api/live/quotes/EURUSD").json()
+
+    assert payload["source"] == "stored"
+    assert payload["timeframe"] == "1h"
+    assert pd.Timestamp(payload["last_bar_at"]) == pd.Timestamp(moment)
+    assert payload["stale"] is stale
+
+
+@pytest.mark.parametrize(
+    ("timeframe", "limit"),
+    [
+        ("1m", timedelta(minutes=16)),  # the 15 minute floor after the bar closed
+        ("1h", timedelta(hours=4)),  # the bar itself plus three more
+        ("1d", timedelta(days=4)),
+    ],
+)
+def test_quote_staleness_follows_the_timeframe(timeframe, limit):
+    from viewer.routers.live import _quote_is_stale
+
+    now = datetime(2026, 1, 9, tzinfo=timezone.utc)
+    assert _quote_is_stale((now - limit).timestamp(), timeframe, now=now) is False
+    assert _quote_is_stale((now - limit).timestamp() - 1, timeframe, now=now) is True

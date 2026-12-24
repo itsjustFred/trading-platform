@@ -4,15 +4,13 @@ Split out of ``shared/database.py`` by owner (S01).
 """
 from __future__ import annotations
 
-from collections.abc import (
-    Mapping,
-)
 from dataclasses import (
     dataclass,
 )
 from datetime import (
     datetime,
     timedelta,
+    timezone,
 )
 from typing import (
     Any,
@@ -29,10 +27,12 @@ from sqlalchemy.exc import (
     IntegrityError,
 )
 from sqlmodel import (
+    Session,
     col,
     select,
 )
 
+from live_runner.deployment_validation import validate_deployment_write
 from shared.constants import (
     normalize_symbols,
 )
@@ -55,9 +55,6 @@ from shared.deployment_source import (
 from shared.logging import get_logger
 from shared.models import (
     LiveDeploymentConfig,
-)
-from shared.trailing import (
-    validate_live_deployment_trailing_mode,
 )
 
 logger = get_logger("database")
@@ -95,14 +92,6 @@ ENTRIES_HALT_ACTOR = "broker_reconciliation"
 
 
 
-def _deployment_trailing_timeframe(deployment: Any) -> str:
-    """The timeframe a deployment signals on (signal_config override, else its own)."""
-    return deployment.signal_timeframe
-
-
-
-
-
 def list_live_deployments() -> list[LiveDeploymentConfig]:
     init_db()
     with get_session() as session:
@@ -128,6 +117,65 @@ def get_live_deployment(deployment_id: str) -> LiveDeploymentConfig | None:
 
 
 
+
+
+@dataclass(frozen=True)
+class LiveDeploymentSnapshot:
+    """A deployment as it was read, plus what else a check of it relied on.
+
+    ``updated_at`` catches what the fields cannot: a row stopped and paused again in
+    the meantime reads the same, but somebody has decided about it since. The account
+    and the unresolved broker order id conflicts live in other tables, so changing
+    them leaves the deployment row untouched.
+    """
+
+    deployment: LiveDeploymentConfig
+    updated_at: datetime
+    account_identity: tuple[str | None, ...]
+    conflicting_broker_order_ids: tuple[str, ...]
+
+
+def get_live_deployment_snapshot(deployment_id: str) -> LiveDeploymentSnapshot | None:
+    """Read a deployment for a check whose result a later write depends on."""
+    init_db()
+    with get_session() as session:
+        record = session.get(LiveDeploymentModel, deployment_id)
+        return None if record is None else _live_deployment_snapshot(session, record)
+
+
+def _live_deployment_snapshot(
+    session: Session, record: LiveDeploymentModel
+) -> LiveDeploymentSnapshot:
+    from live_runner.ledger.store import conflicting_broker_order_ids_of_deployment
+
+    account = session.get(LiveAccountModel, record.account_id)
+    return LiveDeploymentSnapshot(
+        deployment=record.to_live_deployment(),
+        updated_at=record.updated_at,
+        # The plain columns: a stored row the config model refuses must not turn a
+        # comparison into an error.
+        account_identity=(
+            ()
+            if account is None
+            else (account.broker, account.name, account.ctid, account.broker_login)
+        ),
+        conflicting_broker_order_ids=conflicting_broker_order_ids_of_deployment(
+            session, record.id
+        ),
+    )
+
+
+class LiveDeploymentChangedError(RuntimeError):
+    """Raised when a deployment is no longer the row the caller's checks were about."""
+
+    def __init__(self, deployment_id: str, current: LiveDeploymentConfig) -> None:
+        super().__init__(
+            f"Deployment {deployment_id}, its account or its broker order conflicts "
+            f"was changed while its resume was being checked (it is now "
+            f"{current.status}); nothing was written. Reload it and resume it again "
+            "if that is still intended."
+        )
+        self.current = current
 
 
 def _resolve_deployment_signal_source(deployment: LiveDeploymentConfig) -> tuple[str, str]:
@@ -168,129 +216,29 @@ def _stockkit_route_env() -> dict[str, str]:
 
 
 
-def _validate_deployment_settings_rules(
-    deployment: LiveDeploymentConfig,
-    *,
-    account_id: str | None = None,
-    env_values: Mapping[str, str] | None = None,
-) -> None:
-    """The deployment-validity rules that need no account row.
+def _validated_write_status(deployment: LiveDeploymentConfig) -> str:
+    """The status a deployment write persists, refused unless it is a known one.
 
-    G05: create and account re-point run these before the account lookup,
-    exactly where create has always run them - a malformed settings value is
-    refused before an unknown account is even looked up.
-
-    ``account_id`` overrides which account's env-scoped limits apply: on a
-    re-point the deployment still carries its source ``account_id`` until the
-    write lands, but the breaker limits that will govern it are the target's.
-    ``env_values`` is the caller's accounts-env view so the loss-breaker
-    lookup does not re-read the file the route check already loaded.
+    Defensive only: ``LiveDeploymentConfig.status`` is a ``Literal`` the model
+    already enforces, so this cannot fire for a model-validated row. It stays at
+    the write boundary - the last check before a status is persisted (G05
+    review N1).
     """
-    from live_runner.broker_reconciliation import validate_broker_reconciliation_settings
-    from live_runner.loss_breaker import deployment_loss_breaker_limits
-    from live_runner.pre_submit_caps import validate_pre_submit_cap_settings
-    from risk.live import (
-        deployment_position_limits,
-        entry_gate_settings,
-        warn_when_deployment_cap_resolves_to_the_account_cap,
-    )
-
-    # Entry-gate settings (#125) are refused at creation, not first at
-    # dispatch: a value such as max_entry_deviation_sl_fraction=25 would
-    # otherwise sit in the database until the first signal is rejected.
-    entry_gate_settings(deployment.settings)
-    # Same for the position caps (#422): a malformed max_positions or
-    # max_deployment_positions must not sit in the database until the first
-    # entry is refused by it.
-    deployment_position_limits(deployment.settings)
-    warn_when_deployment_cap_resolves_to_the_account_cap(deployment.settings)
-    # Same for the broker-reconciliation settings (#303): a typo'd boolean
-    # or out-of-range interval is refused here, not silently defaulted later.
-    validate_broker_reconciliation_settings(deployment.settings)
-    # Same for the pre-submit hard caps (#302): a malformed cap must not sit
-    # in the database until the first order is refused by it.
-    validate_pre_submit_cap_settings(deployment.settings)
-    # Loss breaker settings (#301) get the same treatment: a malformed
-    # threshold would otherwise refuse every entry at dispatch.
-    deployment_loss_breaker_limits(
-        deployment, env_values=env_values, account_id=account_id
-    )
-
-
-
-
-
-def _validate_deployment_write_rules(
-    deployment: LiveDeploymentConfig,
-    account: LiveAccountModel,
-    route_env: Mapping[str, str],
-) -> None:
-    """The deployment-validity rules that need the account row.
-
-    G05: create and account re-point run this after
-    :func:`_validate_deployment_settings_rules`, in the same order, so a
-    deployment that one write path accepts the other cannot refuse for.
-    ``live_runner.deployment_validation.validate_deployment`` composes the
-    same rule functions for the non-DB entry points (YAML load, daemon load,
-    the viewer endpoints); this layer cannot import it (``shared`` must not
-    depend on ``live_runner``), so the rule *functions* are the shared
-    vocabulary and these two helpers are their DB-write composition.
-    """
-    from live_runner.stockkit_routing import validate_stockkit_deployment_route
-
-    # Validate routing against the account's broker-reported identity, not
-    # the local account id, which is a different identifier space. The
-    # accounts-env is supplied so route resolution follows the configured
-    # account labels rather than a hardcoded table.
-    validate_stockkit_deployment_route(
-        deployment,
-        account_broker_login=account.broker_login or account.ctid or "",
-        accounts_env_values=route_env,
-    )
-    # #150/#167 fail closed: live trailing support is per broker, and this
-    # is where the deployment's broker is first known. Both the mode the
-    # deployment sets explicitly and the one its signal processor emits by
-    # default are checked (the bot's own config is where #150's defect came
-    # from), so a deployment that could never run its trail is refused here
-    # instead of signal by signal.
-    validate_live_deployment_trailing_mode(
-        deployment,
-        context=f"live deployment '{deployment.strategy_name}'",
-        broker=account.broker,
-        timeframe=_deployment_trailing_timeframe(deployment),
-    )
-    # Defensive only: ``LiveDeploymentConfig.status`` is a ``Literal`` the
-    # model already enforces, so this cannot fire for a model-validated row.
-    # It stays as the single copy at the write boundary - the last check
-    # before a status is persisted (G05 review N1).
     deployment_status = str(deployment.status or "ACTIVE").upper()
     if deployment_status not in {"ACTIVE", "PAUSED", "STOPPED"}:
         raise ValueError(f"Invalid deployment status '{deployment.status}'")
-    if not normalize_symbols(deployment.symbols):
-        raise ValueError(
-            f"Live deployment '{deployment.strategy_name}' has no symbols configured"
-        )
-    if not str(deployment.timeframe or "").strip():
-        raise ValueError(
-            f"Live deployment '{deployment.strategy_name}' has no timeframe configured"
-        )
-
-
-
+    return deployment_status
 
 
 def create_live_deployment(deployment: LiveDeploymentConfig) -> LiveDeploymentConfig:
-    # One accounts-env read feeds both rule layers: the loss-breaker env
-    # lookup and the StockKit route resolution see the same values.
+    # One accounts-env read feeds every rule: the loss-breaker env lookup and
+    # the StockKit route resolution see the same values.
     route_env = _stockkit_route_env()
-    _validate_deployment_settings_rules(deployment, env_values=route_env)
     init_db()
     with get_session() as session:
         account = session.get(LiveAccountModel, deployment.account_id)
-        if account is None:
-            raise ValueError(f"Unknown live account '{deployment.account_id}'")
-        _validate_deployment_write_rules(deployment, account, route_env)
-        deployment_status = str(deployment.status or "ACTIVE").upper()
+        validate_deployment_write(deployment, account, accounts_env_values=route_env)
+        deployment_status = _validated_write_status(deployment)
         signal_source_type, signal_source = _resolve_deployment_signal_source(deployment)
         signal_source_id = str(deployment.signal_source_id or "").strip()
         symbol_filter = normalize_symbols(deployment.symbol_filter)
@@ -335,16 +283,33 @@ def _apply_live_deployment_status_row(row: LiveDeploymentModel, status: str) -> 
 
 
 def update_live_deployment_status(
-    deployment_id: str, status: str, *, release_entries_halt: bool = True
+    deployment_id: str,
+    status: str,
+    *,
+    release_entries_halt: bool = True,
+    expected: LiveDeploymentSnapshot | None = None,
 ) -> LiveDeploymentConfig | None:
+    """Write a deployment's status; ``None`` when the deployment does not exist.
+
+    With ``expected`` the write happens only while the row is still the one that was
+    read: resuming waits for the broker between its checks and this write, and a stop,
+    re-point or entry halt that lands in between must win
+    (:class:`LiveDeploymentChangedError`).
+    """
     next_status = str(status or "").upper()
     if next_status not in {"ACTIVE", "PAUSED", "STOPPED"}:
         raise ValueError(f"Invalid live deployment status '{status}'")
     init_db()
     with get_session() as session:
+        if expected is not None:
+            # Take the write lock before the comparison, so no other writer can get
+            # between it and the commit. Leaving the session rolls it back.
+            session.connection().exec_driver_sql(_SQLITE_BEGIN_IMMEDIATE)
         record = session.get(LiveDeploymentModel, deployment_id)
         if record is None:
             return None
+        if expected is not None and _live_deployment_snapshot(session, record) != expected:
+            raise LiveDeploymentChangedError(deployment_id, record.to_live_deployment())
         if next_status == "ACTIVE" and release_entries_halt:
             # Resuming is the operator's explicit "trade again": it also
             # releases a broker-reconciliation entry halt. A still-mismatched
@@ -363,6 +328,32 @@ def update_live_deployment_status(
         session.commit()
         session.refresh(record)
     return record.to_live_deployment()
+
+
+
+
+
+def pause_active_live_deployment(deployment_id: str) -> LiveDeploymentSnapshot | None:
+    """Pause a deployment only if it is ACTIVE, and return the row as this left it.
+
+    ``None`` means nothing was written. For a caller that borrows the pause and may
+    have to undo it (the delete endpoint): handing the snapshot back as ``expected``
+    restores ACTIVE only while nobody has decided about the deployment since. Check,
+    write and snapshot share one write lock, so no other writer's change can slip in
+    unnoticed. An entry halt stays in place.
+    """
+    init_db()
+    with get_session() as session:
+        session.connection().exec_driver_sql(_SQLITE_BEGIN_IMMEDIATE)
+        record = session.get(LiveDeploymentModel, deployment_id)
+        if record is None or str(record.status or "").strip().upper() != "ACTIVE":
+            return None
+        _apply_live_deployment_status_row(record, "PAUSED")
+        session.add(record)
+        session.flush()
+        snapshot = _live_deployment_snapshot(session, record)
+        session.commit()
+    return snapshot
 
 
 
@@ -625,11 +616,50 @@ class LiveDeploymentInUseError(RuntimeError):
 
 
 
+class UnresolvedOldAccountOrdersError(ValueError):
+    """A move is refused because orders may still exist at the old account.
+
+    The operator acknowledges exactly what this message lists, so a caller must
+    pass it on in full (the viewer cuts other errors short).
+    """
+
+
+def _open_pending_entries(
+    session: Session, record: LiveDeploymentModel
+) -> list[dict[str, Any]]:
+    from live_runner.broker_reconciliation import open_pending_entries
+    from live_runner.ledger.store import live_account_order_expectation_rows
+
+    return open_pending_entries(
+        live_account_order_expectation_rows(session, record.account_id),
+        record.id,
+        now=datetime.now(timezone.utc),
+    )
+
+
+def _record_pending_entries_ended(
+    session: Session, entries: list[dict[str, Any]]
+) -> None:
+    """Stop expecting ``entries`` to rest, on the operator's word (#835)."""
+    from live_runner.pending_entries import PENDING_ENTRY_ENDED_AT_KEY
+
+    ended_at = datetime.now(timezone.utc).isoformat()
+    for entry in entries:
+        signal = session.get(LiveSignalModel, entry["signal_id"])
+        if signal is not None:
+            signal.metadata_json = {
+                **(signal.metadata_json or {}),
+                PENDING_ENTRY_ENDED_AT_KEY: ended_at,
+            }
+            session.add(signal)
+
+
 def update_live_deployment_account(
     deployment_id: str,
     account_id: str,
     *,
     acknowledge_unreconciled: bool = False,
+    ended_pending_orders: list[str] | None = None,
 ) -> LiveDeploymentConfig | None:
     """Re-point a deployment at a different broker account.
 
@@ -645,7 +675,15 @@ def update_live_deployment_account(
       outcome was never observed, so whether that order reached the old account is
       unknown. The operator can verify the old account and retry with
       ``acknowledge_unreconciled=True``; the acknowledgement is audited by the
-      caller.
+      caller;
+    * a pending entry that may still rest at the old broker blocks it as well
+      (#835): its signal moves along, so reconciliation would look for the order
+      at the new broker and halt entries there. The same acknowledgement moves
+      the deployment and records the entry as ended. It covers both cases, so
+      one refusal names both.
+
+    ``ended_pending_orders`` receives the broker order ids this move recorded as
+    ended, for the caller's audit.
 
     Returns None when the deployment does not exist.
 
@@ -687,14 +725,10 @@ def update_live_deployment_account(
             # only the trailing check ran here, so a deployment that create
             # would refuse could still be moved onto another account.
             re_pointed = record.to_live_deployment()
-            route_env = _stockkit_route_env()
-            # ``re_pointed.account_id`` is still the source account until the
-            # write below lands, so the account-scoped env limits are resolved
-            # against the target explicitly.
-            _validate_deployment_settings_rules(
-                re_pointed, account_id=normalized_account, env_values=route_env
+            validate_deployment_write(
+                re_pointed, account, accounts_env_values=_stockkit_route_env()
             )
-            _validate_deployment_write_rules(re_pointed, account, route_env)
+            _validated_write_status(re_pointed)
 
             current_status = str(record.status or "").strip().upper()
             if current_status == "ACTIVE":
@@ -722,12 +756,29 @@ def update_live_deployment_account(
                     "Refusing to re-point a deployment with in-flight submissions; "
                     "drain them first"
                 )
-            if expired > 0 and not acknowledge_unreconciled:
-                raise ValueError(
-                    f"Refusing to re-point: {expired} submission lease(s) expired "
-                    "without being released, so whether those orders reached the "
-                    "old account is unknown. Verify the old account, then retry "
-                    "with acknowledge_unreconciled=true"
+            open_entries = (
+                _open_pending_entries(session, record)
+                if normalized_account != record.account_id
+                else []
+            )
+            open_orders = [entry["broker_order_id"] for entry in open_entries]
+            unresolved = []
+            if expired > 0:
+                unresolved.append(
+                    f"{expired} submission lease(s) expired without being released, "
+                    "so whether those orders reached the old account is unknown"
+                )
+            if open_orders:
+                unresolved.append(
+                    f"{len(open_orders)} pending entry order(s) may still rest at "
+                    f"the old account ({', '.join(open_orders)})"
+                )
+            if unresolved and not acknowledge_unreconciled:
+                raise UnresolvedOldAccountOrdersError(
+                    "Refusing to re-point: orders may still exist at the old "
+                    "account. Cancel what still rests and close what filled there, "
+                    "then retry with acknowledge_unreconciled_submissions=true. "
+                    f"Unresolved: {'; '.join(unresolved)}"
                 )
             if expired > 0:
                 # The operator confirmed the old account was checked, so the
@@ -743,6 +794,8 @@ def update_live_deployment_account(
                     )
                 )
 
+            _record_pending_entries_ended(session, open_entries)
+
             record.account_id = normalized_account
             record.updated_at = _utcnow_naive()
             session.add(record)
@@ -751,6 +804,8 @@ def update_live_deployment_account(
         except Exception:  # except-kind: propagate - rollback then re-raise; nothing is swallowed
             session.rollback()
             raise
+    if ended_pending_orders is not None:
+        ended_pending_orders.extend(open_orders)
     return record.to_live_deployment()
 
 

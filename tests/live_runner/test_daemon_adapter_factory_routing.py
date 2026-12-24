@@ -88,6 +88,8 @@ def test_alpaca_paper_mode_comes_from_the_credential_mapping(
     # never reach the live endpoint and a live one must never be paper.
     assert adapter.paper is expected_paper
     assert adapter.account_id == ACCOUNT_ID
+    # Off by default; without it the daemon never reports a late fill (#580).
+    assert adapter.reports_late_pending_fills is True
 
 
 def testalpaca_credential_blocks_route_by_the_account_that_configured_them() -> None:

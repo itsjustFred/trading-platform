@@ -314,6 +314,7 @@ def run_regression(
     importer_class: type | None = None,
     current_data: ValidationReference | None = None,
     config: RegressionConfig | None = None,
+    golden_reference: ValidationReference | None = None,
 ) -> RegressionResult:
     """Run a full regression comparing a golden file against current output.
 
@@ -329,6 +330,11 @@ def run_regression(
         over *importer_class*.
     config:
         Optional ``RegressionConfig`` with tolerances and output mode.
+    golden_reference:
+        Optional already-parsed golden ``ValidationReference``.  When given,
+        the file at *golden_path* is not read again — callers that already
+        loaded the golden (e.g. for a pre-flight gate) pass it here so the
+        guard and the consumer share one read.
 
     Returns
     -------
@@ -337,11 +343,14 @@ def run_regression(
     """
     cfg = config if config is not None else RegressionConfig()
     golden_path = Path(golden_path)
-    if not golden_path.exists():
-        raise FileNotFoundError(f"Golden file not found: {golden_path}")
 
-    golden_text = golden_path.read_text(encoding="utf-8")
-    golden_ref = ValidationReference.model_validate_json(golden_text)
+    if golden_reference is not None:
+        golden_ref = golden_reference
+    else:
+        if not golden_path.exists():
+            raise FileNotFoundError(f"Golden file not found: {golden_path}")
+        golden_text = golden_path.read_text(encoding="utf-8")
+        golden_ref = ValidationReference.model_validate_json(golden_text)
 
     if current_data is not None:
         current_ref = current_data

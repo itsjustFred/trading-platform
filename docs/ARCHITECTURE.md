@@ -8,8 +8,8 @@ Map of the top-level packages. Detail lives in the linked docs; decisions in
 - `runner/` — backtesting. `runner/engine.py` + `runner/engine_pkg/` is the
   native event-based engine (`TradeEngine`); `runner/engines/` holds the
   engine adapters (`native_adapter.py` is the single strategy engine going
-  per the native-single-strategy-engine ADR / #318 and #484; `pynecore`, `lean` and
-  `signal_replay` adapters are frozen). Also the CLI (`cli.py`), grid/matrix
+  per the native-single-strategy-engine ADR / #318 and #484 — the only
+  engine after #318 removed every other adapter). Also the CLI (`cli.py`), grid/matrix
   runners, optimizer, walk-forward and `stats.py`. Contracts:
   `docs/cross-engine-backtest-contract.md`, `docs/sizing-semantics.md`,
   `docs/cleanup-16d1-money-path-semantics.md`.
@@ -39,7 +39,7 @@ Map of the top-level packages. Detail lives in the linked docs; decisions in
   `docs/live-deploy-runbook.md`, `docs/live-go-live-checklist.md`.
 - `viewer/` — FastAPI backend (`main.py` app/bootstrap + `core.py`, with
   `routers/` APIRouter modules per URL area, shared helpers in
-  `http_helpers.py`, and focused modules such as `live_stats.py`,
+  `http_helpers.py`, and focused modules such as `live_stats.py`, `live_deployment_stats.py`,
   `live_control.py`, `state.py`, `utils.py` and `tasks/`) serving the API,
   WebSocket task/live streams, and the built frontend.
 - `frontend/` — React + TypeScript + Vite SPA (`src/`).
@@ -68,22 +68,26 @@ Live signals flow the other direction: `signal_bots/`/`live_runner/signal_source
 ## Strategy layout
 
 ```text
-strategies/<slug>/<slug>.py   (+ optional README.md, helper context files)
+strategies/<slug>/<slug>.py   (+ optional README.md)
 ```
 
-The folder name is the stable slug; backtests store it in `meta.strategies`.
-Helper context files beside the main module may only import a fixed whitelist
-(`pandas`, `numpy`, `math`, `statistics`, `decimal`, `datetime`, `typing`,
-`collections`, `itertools`, `functools`, `dataclasses`, `__future__`) and
-define `build_trade_context` / `build_drawings` — they are compiled inside the
-runner process, so the whitelist in
-`runner/engines/pynecore_adapter.py` (`HELPER_ALLOWED_IMPORT_ROOTS`) is a
-security gate, not a style rule.
+The folder name is the stable slug. A native backtest stores the strategy's display
+name in `meta.strategies` (`runner/engine_pkg/result.py`); the slug and the source
+hash of a grid cell are in its identity (`runner/grid_identity.py::cell_identity`).
 LLM-generated strategy code is untrusted until a human approves it: drafts are
 statically screened (`runner/codegen_safety.py`), marked, and only runnable
 after a SHA256-bound approval (`runner/approval_gate.py`,
 `POST /api/strategies/{file}/approve`) — any change to the file after approval
-invalidates it. Any new execution route for generated
+invalidates it. Loaders go through
+`runner/approval_gate.py::execute_strategy_module`: the file is read once, that
+snapshot is screened and hashed, and the same bytes are compiled in memory, so
+neither a swap after the check nor a `__pycache__` entry can change the code that
+runs. The native engine and the live runner take the `STRATEGY_META` parameter
+defaults from that snapshot too. Parameters a caller resolved earlier (CLI, job
+spec) are inputs of the run: they are recorded with it, the approval does not
+cover them.
+The module is registered in `sys.modules` under a name that is unique per file.
+Any new execution route for generated
 strategy files MUST call `runner.approval_gate.require_generated_strategy_approval`
 (or `runner.auto_agent.run_validated_backtest`) before importing or executing
 the module. Engine adapters and grid entry points re-check the approval as a

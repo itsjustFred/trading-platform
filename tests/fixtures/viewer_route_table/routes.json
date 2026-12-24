@@ -340,22 +340,6 @@
   "APIRoute"
  ],
  [
-  "/api/backtests/run-signals",
-  [
-   "POST"
-  ],
-  "run_backtest_signals",
-  "APIRoute"
- ],
- [
-  "/api/backtests/run-from-signals",
-  [
-   "POST"
-  ],
-  "run_backtest_from_signals",
-  "APIRoute"
- ],
- [
   "/api/backtests/run/{job_id}/status",
   [
    "GET"
@@ -676,6 +660,14 @@
   "APIRoute"
  ],
  [
+  "/api/live/rejections",
+  [
+   "GET"
+  ],
+  "get_live_signal_rejections",
+  "APIRoute"
+ ],
+ [
   "/api/live/balances/{account_id}",
   [
    "GET"
@@ -705,6 +697,14 @@
    "GET"
   ],
   "get_live_stats",
+  "APIRoute"
+ ],
+ [
+  "/api/live/deployment-stats/{account_id}",
+  [
+   "GET"
+  ],
+  "get_live_deployment_stats",
   "APIRoute"
  ],
  [

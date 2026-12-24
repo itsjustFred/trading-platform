@@ -32,10 +32,18 @@ from runner.job_trials import RoutingLedger, route_window_config
 from runner.portfolio_optimizer import (
     MIN_OOS_DAILY_OBSERVATIONS,
     optimize_portfolio_allocation,
+    withhold_oos_risk_metrics,
 )
 from runner.run_request import EngineRunRequest, check_engine_applies_rules
 from runner.slippage import assert_slippage_supported
-from runner.stats import merge_canonical_stats
+from runner.stats import (
+    DEFAULT_RISK_FREE_RATE,
+    STATS_CONVENTION_VERSION,
+    _sharpe_manual,
+    daily_returns_for_result,
+    merge_canonical_stats,
+    record_data_dir,
+)
 from shared.atomic_io import write_text_atomically
 from shared.constants import DATA_DIR, normalize_timeframe
 
@@ -153,8 +161,8 @@ def _run_fold_backtest(
     # range form) and built by ``runner.job.job_engine_request``; a fold the
     # spec cannot express keeps the legacy ``EngineRunRequest`` build and is
     # marked on ``ledger``. ``signal_exit_fill`` stays unset so the shared
-    # builder declares the engine default — the legacy close fill on the
-    # frozen engines, next_open on native.
+    # builder declares the engine default (``next_open`` on native, the only
+    # engine since #318).
     config = route_window_config(
         EngineRunRequest(
             engine_name=str(getattr(engine, "name", "") or "native"),
@@ -180,12 +188,19 @@ def _run_fold_backtest(
     if errors:
         raise ValueError("; ".join(errors))
     result = engine.run(config, strategy)
+    record_data_dir(result, config.data_dir)
     if not result.equity_curve:
         attach_daily_equity(result, start=start, end=end)
     # Freshly computed canonical stats win over stale engine-provided stats.
     merge_canonical_stats(result)
     stats = dict(result.stats)
     stats["_equity_curve"] = [point.to_dict() for point in result.equity_curve]
+    daily_returns = daily_returns_for_result(result)
+    if daily_returns is not None:
+        stats["_daily_returns"] = [
+            {"time": day.date().isoformat(), "return": float(value)}
+            for day, value in daily_returns.items()
+        ]
     return stats
 
 
@@ -202,9 +217,11 @@ def _summary_from_folds(folds: list[dict[str, Any]]) -> dict[str, Any]:
     ]
     profitable = [value for value in oos_sharpes if value > 0]
     aggregate_sharpe, aggregate_drawdown = _aggregate_oos_metrics(folds)
+    # The mean of the folds stands in when there are too few returns to pool. It
+    # skips a ruined fold, so it must not replace a Sharpe withheld for ruin.
     canonical_sharpe = (
         aggregate_sharpe
-        if aggregate_sharpe is not None
+        if aggregate_sharpe is not None or _any_fold_ruined(folds)
         else (sum(oos_sharpes) / len(oos_sharpes) if oos_sharpes else None)
     )
     return {
@@ -275,8 +292,45 @@ def _gap_contains_only_weekend(start: pd.Timestamp, end: pd.Timestamp) -> bool:
     return True
 
 
+def _returns_from_curve(curve: list[dict[str, Any]], periods: float | None) -> list[float]:
+    """Daily returns of a fold that recorded none of its own.
+
+    Its trading days are unknown, so a move across a missing weekday is left out.
+    """
+    daily_equity = _daily_close_series(curve)
+    if periods is not None and periods >= 365.0 and not daily_equity.empty:
+        # A book that counts every calendar day: a day without a bar is a
+        # flat day, as in the fold's own stats, not a day to leave out.
+        daily_equity = daily_equity.asfreq("D").ffill()
+    returns: list[float] = []
+    for previous_timestamp, timestamp in zip(
+        daily_equity.index[:-1], daily_equity.index[1:], strict=False
+    ):
+        gap_days = (timestamp.normalize() - previous_timestamp.normalize()).days
+        if gap_days > 1 and not _gap_contains_only_weekend(previous_timestamp, timestamp):
+            continue
+        start = float(daily_equity.loc[previous_timestamp])
+        end = float(daily_equity.loc[timestamp])
+        if start > 0 and math.isfinite(start) and math.isfinite(end):
+            returns.append(float(end / start - 1.0))
+    return returns
+
+
+def _any_fold_ruined(folds: list[dict[str, Any]]) -> bool:
+    """Whether an out-of-sample account hit zero, however few days it lasted."""
+    return any((fold.get("oos_stats") or {}).get("ruined") is True for fold in folds)
+
+
 def _aggregate_oos_metrics(folds: list[dict[str, Any]]) -> tuple[float | None, float | None]:
+    """Sharpe and drawdown of the folds' daily returns, one after the other.
+
+    A fold brings the returns its own Sharpe was measured on
+    (``oos_daily_returns``), and the aggregate uses the same Sharpe definition,
+    so the aggregate of a single fold is that fold's Sharpe (#282). As soon as
+    one fold ended in ruin there is no Sharpe, only the drawdown.
+    """
     return_values: list[float] = []
+    fold_periods: set[float | None] = set()
     max_drawdown = 0.0
     for fold in folds:
         if fold.get("oos_status") == "insufficient_oos_bars":
@@ -286,34 +340,36 @@ def _aggregate_oos_metrics(folds: list[dict[str, Any]]) -> tuple[float | None, f
         curve = fold.get("oos_equity_curve")
         if not curve:
             continue
-        daily_equity = _daily_close_series(curve)
-        fold_returns: list[float] = []
-        for previous_timestamp, timestamp in zip(
-            daily_equity.index[:-1], daily_equity.index[1:], strict=False
-        ):
-            gap_days = (timestamp.normalize() - previous_timestamp.normalize()).days
-            if gap_days > 1 and not _gap_contains_only_weekend(
-                previous_timestamp, timestamp
-            ):
-                continue
-            start = float(daily_equity.loc[previous_timestamp])
-            end = float(daily_equity.loc[timestamp])
-            if start > 0 and math.isfinite(start) and math.isfinite(end):
-                fold_returns.append(float(end / start - 1.0))
+        fold_stats = fold.get("oos_stats") or {}
+        periods = _float_or_none(fold_stats.get("equity_return_periods_per_year"))
+        recorded = fold.get("oos_daily_returns")
+        fold_returns = (
+            [float(point["return"]) for point in recorded]
+            if recorded is not None
+            else _returns_from_curve(curve, periods)
+        )
         return_values.extend(fold_returns)
+        if fold_returns:
+            fold_periods.add(periods)
         running = 1.0
         peak = 1.0
         for value in fold_returns:
             running *= 1.0 + value
             peak = max(peak, running)
             max_drawdown = max(max_drawdown, (peak - running) / peak)
+    if _any_fold_ruined(folds):
+        return None, max_drawdown if return_values else None
     if len(return_values) < 2:
         return None, None
-    mean = sum(return_values) / len(return_values)
-    variance = sum((value - mean) ** 2 for value in return_values) / len(return_values)
-    std = math.sqrt(variance)
-    sharpe = mean / std * math.sqrt(252.0) if std > 0 else 0.0
-    return sharpe, max_drawdown
+    # The factor the folds' own Sharpe used: 365 for a 24/7 book, otherwise 252.
+    # Folds that disagree or carry no usable value get 252, the smaller of the two.
+    shared_periods = fold_periods.pop() if len(fold_periods) == 1 else None
+    periods_per_year = shared_periods if shared_periods and shared_periods > 0 else 252.0
+    sharpe = _sharpe_manual(
+        return_values, DEFAULT_RISK_FREE_RATE, periods_per_year=periods_per_year
+    )
+    # Constant returns have no Sharpe, in the aggregate as in a fold.
+    return (sharpe if math.isfinite(sharpe) else None), max_drawdown
 
 
 def _write_payload(payload: dict[str, Any], output_dir: str | Path | None = None) -> Path:
@@ -400,6 +456,12 @@ def _run_portfolio_walkforward(
                 "oos_sharpe": result.get("oos_sharpe"),
                 "oos_max_drawdown": result.get("oos_max_drawdown"),
                 "oos_equity_curve": result.get("oos_equity_curve", []),
+                "oos_daily_returns": result.get("oos_daily_returns"),
+                "oos_stats": {
+                    "equity_return_periods_per_year": result.get(
+                        "equity_return_periods_per_year"
+                    )
+                },
                 "oos_status": result.get("oos_status"),
                 "oos_daily_observations": result.get("oos_daily_observations"),
             }
@@ -407,6 +469,7 @@ def _run_portfolio_walkforward(
 
     payload = {
         "mode": "portfolio",
+        "stats_convention_version": STATS_CONVENTION_VERSION,
         "backtest_ids": backtest_ids,
         "config": {
             "start": start,
@@ -525,7 +588,7 @@ def run_walkforward(
     # #130: an engine outside the slippage scope must refuse a declared
     # model rather than run every fold gross while the user believes it
     # applied.
-    assert_slippage_supported(engine.name, parameters)
+    assert_slippage_supported(engine, parameters)
     effective_step_months = test_months if step_months is None else step_months
     windows = _build_windows(
         start=start,
@@ -567,7 +630,9 @@ def run_walkforward(
             start=window["test_start"], end=window["test_end"], **fold_kwargs
         )
         oos_curve = test_stats.pop("_equity_curve", [])
+        oos_daily_returns = test_stats.pop("_daily_returns", None)
         train_stats.pop("_equity_curve", None)
+        train_stats.pop("_daily_returns", None)
         # #133: OOS statistics need a minimum number of DAILY observations —
         # raw intraday bars on the same day are one observation. Below the
         # minimum the fold is flagged and its derived metrics withheld.
@@ -585,21 +650,7 @@ def run_walkforward(
             fold_oos_drawdown = None
             # The raw stats still carry the same risk-adjusted metrics; an
             # undersized holdout must not leak them through oos_stats either.
-            stored_oos_stats = {
-                key: value
-                for key, value in test_stats.items()
-                if key
-                not in {
-                    "sharpe_ratio",
-                    "sharpe",
-                    "sortino_ratio",
-                    "sortino",
-                    "calmar_ratio",
-                    "calmar",
-                    "max_drawdown_pct",
-                    "max_drawdown",
-                }
-            }
+            stored_oos_stats = withhold_oos_risk_metrics(test_stats)
         folds.append(
             {
                 "fold": index,
@@ -610,6 +661,8 @@ def run_walkforward(
                 "is_stats": train_stats,
                 "oos_stats": stored_oos_stats,
                 "oos_equity_curve": oos_curve,
+                # The returns ``oos_sharpe`` was measured on; the aggregate pools them.
+                "oos_daily_returns": oos_daily_returns,
                 "oos_status": oos_status,
                 "oos_daily_observations": oos_daily_observations,
             }
@@ -617,6 +670,7 @@ def run_walkforward(
 
     payload = {
         "mode": "strategy",
+        "stats_convention_version": STATS_CONVENTION_VERSION,
         "strategy": strategy,
         "engine": engine.name,
         "symbols": symbols,

@@ -8,7 +8,8 @@ serve one whose identity is absent or different.
 
 The identity has two halves, because they fail independently:
 
-* **config** — engine, strategy source bytes, symbol, timeframe, resolved
+* **config** — engine, strategy source bytes, the repository modules the
+  strategy imports, symbol, timeframe, resolved
   window, capital, every risk/modelling knob and the strategy parameters. A
   strategy file edited after the fact changes this half even when no flag
   changed, which is the whole point: the artifact's numbers were produced by
@@ -35,12 +36,18 @@ from __future__ import annotations
 import hashlib
 import json
 from pathlib import Path
-from typing import Any, Iterable, Mapping, Sequence
+from typing import Any, Iterable, Literal, Mapping
 
 from data_tools.file_fingerprint import file_fingerprint
 from runner.engines.rules import RuleSetInput, canonical_rule_set
-from shared import ohlcv_store
+from runner.stats import STATS_CONVENTION_VERSION
+from shared import loaded_code, ohlcv_store
 from shared.constants import DATA_DIR
+from shared.import_closure import (
+    ImportClosureError,
+    refuse_bare_folder_imports,
+    repository_import_closure,
+)
 
 #: Bumped whenever the identity payload changes shape. An artifact stamped with
 #: another version cannot be compared field-by-field, so it is refused.
@@ -54,16 +61,33 @@ GRID_IDENTITY_VERSION = 1
 #:
 #: 2: net-of-fees window accounting, calendar-consistent daily returns on both
 #:    daily-equity paths, ratios undefined on an unreadable clock (#107/#113).
+#: 3: percent-risk sizes are floored to the declared ``lot_step`` (#746).
+#: 4: the shared-equity replay floors ``broker_volume`` sizes once (#806).
+#: 5: a next-open signal exit on bid/ask data no longer pays the fallback bps
+#:    on top of the quoted spread (#884).
 #: Unversioned (pre-#113) artifacts carry no value and therefore never match.
-ACCOUNTING_VERSION = 2
+ACCOUNTING_VERSION = 5
 
 #: Where the identity lives inside a persisted ``BacktestResult``.
 GRID_IDENTITY_KEY = "grid_identity"
+
+#: How a recorded accounting version relates to :data:`ACCOUNTING_VERSION`.
+AccountingVersionStatus = Literal["current", "older", "unknown"]
+
+#: Config keys for the repository modules a strategy imports (#848): path to
+#: SHA256, or the reason why they are unknown. A strategy that imports none has
+#: neither key, so its fingerprint is the one from before the keys existed.
+IMPORTED_MODULES_KEY = "imported_modules_sha256"
+UNRESOLVED_IMPORTS_KEY = "imported_modules_unresolved"
 
 __all__ = [
     "ACCOUNTING_VERSION",
     "GRID_IDENTITY_KEY",
     "GRID_IDENTITY_VERSION",
+    "IMPORTED_MODULES_KEY",
+    "UNRESOLVED_IMPORTS_KEY",
+    "AccountingVersionStatus",
+    "accounting_version_state",
     "cell_identity",
     "data_fingerprint",
     "data_root_for",
@@ -72,6 +96,7 @@ __all__ = [
     "identity_from_result_meta",
     "identity_matches",
     "read_identity",
+    "strategy_imports",
     "strategy_source_sha256",
 ]
 
@@ -96,6 +121,36 @@ def strategy_source_sha256(strategy_path: str | Path) -> str | None:
         return hashlib.sha256(Path(strategy_path).read_bytes()).hexdigest()
     except OSError:
         return None
+
+
+def strategy_imports(strategy_path: str | Path, *, executed_here: bool = False) -> dict[str, Any]:
+    """The identity's config entries for the repository modules a strategy imports.
+
+    Resolved from disk on every call, so an edit during a grid is seen; only the
+    parsed imports are cached, by content.
+
+    ``executed_here`` describes a cell this process has just run. An imported
+    module stays loaded, so a file that changed since is not what the cell ran.
+    """
+    path = Path(strategy_path)
+    if strategy_source_sha256(path) is None:
+        # Already refused through ``strategy_sha256``.
+        return {}
+    root = loaded_code.REPOSITORY_ROOT
+    try:
+        closure = repository_import_closure(path, repo_root=root, start_packages=False)
+        refuse_bare_folder_imports(path, closure, repo_root=root)
+    except (ImportClosureError, OSError) as exc:
+        return {UNRESOLVED_IMPORTS_KEY: str(exc)}
+    if not closure:
+        return {}
+    if executed_here:
+        on_disk = {root / relative: digest for relative, digest in closure.items()}
+        stale = sorted(file.name for file in loaded_code.stale_files(on_disk))
+        if stale:
+            reason = f"the cell ran another version of {', '.join(stale)} than the file on disk"
+            return {UNRESOLVED_IMPORTS_KEY: reason}
+    return {IMPORTED_MODULES_KEY: closure}
 
 
 def data_root_for(data_dir: str = "") -> Path:
@@ -172,6 +227,7 @@ def cell_identity(
     data_dir: str = "",
     intrabar_timeframe: str = "",
     rules: RuleSetInput = None,
+    imports: Mapping[str, Any] | None = None,
 ) -> dict[str, Any]:
     """Build the identity of one grid cell.
 
@@ -187,9 +243,14 @@ def cell_identity(
     fingerprint stays byte-identical to the one written before rules joined
     the identity, so existing artifacts keep matching without a
     ``GRID_IDENTITY_VERSION`` bump.
+
+    ``imports`` is the :func:`strategy_imports` of the run, for a caller that
+    knows more about it than the files on disk say now. It may also replace
+    ``strategy_sha256``, for the same reason (#911).
     """
     config = {
         "accounting_version": ACCOUNTING_VERSION,
+        "stats_convention_version": STATS_CONVENTION_VERSION,
         "engine": str(engine or "").strip().lower(),
         "strategy_slug": Path(str(strategy)).stem,
         "strategy_sha256": strategy_source_sha256(strategy),
@@ -214,6 +275,7 @@ def cell_identity(
     canonical_rules = canonical_rule_set(rules)
     if canonical_rules is not None:
         config["rules"] = _canonical(canonical_rules)
+    config.update(strategy_imports(strategy) if imports is None else imports)
     data = data_fingerprint(
         _candidate_frames(
             symbol=symbol,
@@ -266,6 +328,18 @@ def read_identity(path: str | Path) -> dict[str, Any] | None:
     return identity if isinstance(identity, dict) else None
 
 
+def _changed_config_entry(key: str, stored: Any, current: Any) -> str:
+    """Name a changed config key, and for the imported modules which of them."""
+    if key != IMPORTED_MODULES_KEY or not (isinstance(stored, dict) and isinstance(current, dict)):
+        return key
+    modules = sorted(
+        module
+        for module in set(stored) | set(current)
+        if stored.get(module) != current.get(module)
+    )
+    return f"{key} ({', '.join(modules)})"
+
+
 def identity_matches(stored: Any, current: Mapping[str, Any]) -> tuple[bool, str]:
     """Whether a persisted identity still answers the current request.
 
@@ -289,9 +363,13 @@ def identity_matches(stored: Any, current: Mapping[str, Any]) -> tuple[bool, str
     current_config = current.get("config")
     if not isinstance(stored_config, dict) or not isinstance(current_config, dict):
         return False, "grid identity carries no comparable config"
+    for config in (stored_config, current_config):
+        if UNRESOLVED_IMPORTS_KEY in config:
+            # Two unknown sets of modules compare equal, but unknown is not unchanged.
+            return False, f"the strategy's imports are unknown: {config[UNRESOLVED_IMPORTS_KEY]}"
     if stored_config != current_config:
         changed = sorted(
-            key
+            _changed_config_entry(key, stored_config.get(key), current_config.get(key))
             for key in set(stored_config) | set(current_config)
             if stored_config.get(key) != current_config.get(key)
         )
@@ -317,6 +395,10 @@ def data_staleness_reason(identity: Any) -> str | None:
         return "artifact carries no grid identity"
     if identity.get("version") != GRID_IDENTITY_VERSION:
         return f"grid identity version {identity.get('version')!r} is not {GRID_IDENTITY_VERSION}"
+    config = identity.get("config")
+    convention = config.get("stats_convention_version") if isinstance(config, dict) else None
+    if convention != STATS_CONVENTION_VERSION:
+        return f"stats convention version {convention!r} is not {STATS_CONVENTION_VERSION}"
     data = identity.get("data")
     if not isinstance(data, dict):
         return "the recorded data half could not be established"
@@ -345,20 +427,25 @@ def data_staleness_reason(identity: Any) -> str | None:
     return None
 
 
-def iter_row_identities(rows: Sequence[Mapping[str, Any]]) -> list[tuple[Mapping[str, Any], str]]:
-    """Pair every row that names an artifact with that artifact's staleness.
+def accounting_version_state(identity: Any) -> tuple[AccountingVersionStatus, int | None]:
+    """Whether a recorded identity's numbers come from today's accounting.
 
-    A row without an ``output`` path has no artifact to verify and is not
-    reported; rows whose artifact is missing or unreadable ARE reported,
-    because "I cannot check it" is exactly the case that must not be served.
+    Returns ``(status, recorded version)``. This is a label, not a refusal: a
+    result under older accounting is still a correct answer to the rules of its
+    time, so a reader keeps serving it but must not present it as current
+    (:func:`data_staleness_reason` stays the refusal, for data that is gone).
+
+    Only the exact current integer is ``"current"``. A version that is missing,
+    malformed, recorded in another identity shape, or newer than this code
+    knows is ``"unknown"``: calling it older would be a guess, and calling it
+    current would be the failure this label exists to prevent.
     """
-    findings: list[tuple[Mapping[str, Any], str]] = []
-    for row in rows:
-        output = str(row.get("output") or "").strip()
-        if not output:
-            continue
-        if not Path(output).exists():
-            findings.append((row, f"artifact is gone: {output}"))
-            continue
-        findings.append((row, data_staleness_reason(read_identity(output)) or ""))
-    return [(row, reason) for row, reason in findings if reason]
+    if not isinstance(identity, dict) or identity.get("version") != GRID_IDENTITY_VERSION:
+        return "unknown", None
+    config = identity.get("config")
+    recorded = config.get("accounting_version") if isinstance(config, dict) else None
+    if not isinstance(recorded, int) or isinstance(recorded, bool) or recorded < 1:
+        return "unknown", None
+    if recorded == ACCOUNTING_VERSION:
+        return "current", recorded
+    return ("older" if recorded < ACCOUNTING_VERSION else "unknown"), recorded

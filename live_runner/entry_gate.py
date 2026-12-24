@@ -54,11 +54,14 @@ from typing import TYPE_CHECKING, Any, ClassVar
 from live_runner import daemon
 from live_runner.deployment_validation import DeploymentValidationError
 from live_runner.pending_entries import (
+    PENDING_ENTRY_ENDED_AT_KEY,
+    PENDING_ENTRY_LATE_FILL_ALERTED_AT_KEY,
     PENDING_ENTRY_LEVEL_KEY,
     PENDING_ENTRY_METADATA_KEYS,
     PendingEntrySpec,
     superseded_pending_signal_ids,
 )
+from risk.models import TAKE_PROFIT_POLICY_METADATA_KEY
 
 if TYPE_CHECKING:
     from live_runner.base_adapter import BaseLiveAdapter
@@ -299,6 +302,8 @@ class EntryGate:
             real_money=daemon.is_real_money(
                 daemon._adapter_is_demo(self.adapter)
             ),
+            # This process runs the code it is about to trade (#736).
+            check_loaded_code=True,
         )
 
     # ── broker-read steps (reads + dependent checks, original order) ────────
@@ -344,10 +349,45 @@ class EntryGate:
         )
         return {**pending_entries, own_id: kept}
 
+    def _refuse_unmeasurable_position_caps(self) -> None:
+        # #610 fail closed: an adapter without ``get_positions`` yields no
+        # position count, so a configured cap would never bind. A read that
+        # fails needs no check here: it raises and refuses on its own.
+        if daemon.adapter_implements(
+            self.adapter, daemon.BaseLiveAdapter.get_positions
+        ):
+            return
+        caps = daemon.configured_position_caps(self.deployment.settings)
+        if not caps:
+            return
+        reason = (
+            f"Refusing live entry for {self.signal.symbol!r}: "
+            f"{type(self.adapter).__name__} cannot report positions, so the "
+            f"configured position cap(s) {', '.join(caps)} cannot be checked "
+            f"(account '{self.deployment.account_id}', deployment "
+            f"'{self.deployment.id}')"
+        )
+        daemon.logger.error(
+            "ALERT: the broker adapter cannot report positions; refusing the "
+            "entry signal because a configured position cap cannot be checked",
+            extra={
+                "data": {
+                    "alert": "entry_refused_positions_unmeasurable",
+                    "account_id": self.deployment.account_id,
+                    "deployment_id": str(self.deployment.id),
+                    "signal_symbol": self.signal.symbol,
+                    "position_caps": caps,
+                    "reason": reason,
+                }
+            },
+        )
+        raise daemon.UnmeasurablePositionsError(reason)
+
     async def _step_broker_exposure(self) -> None:
         # Feed broker truth into sizing so max_positions / max_total_exposure
         # actually bind. An unreadable broker position quantity fails closed
         # (#263): the entry is refused rather than sized as if flat.
+        self._refuse_unmeasurable_position_caps()
         try:
             # #562: the account's working pending entries are read ONCE,
             # before any position read, and shared with the deployment count
@@ -866,6 +906,15 @@ class EntryGate:
         it became (pending keys stripped at assembly) and the substitution
         is recorded, matching how the engine treats an already-crossed
         level. A marketable LIMIT is left alone — it simply fills.
+
+        Accepted race (#605): the decision reads one quote and is not
+        repeated, so the price can move before the order reaches the broker.
+        Substituted, then the price moves back: the entry fills at market
+        beside a level that is no longer crossed; the deviation gate that
+        runs next bounds that quote against the entry, and the order carries
+        its SL/TP. Not substituted, then the price crosses: the broker gets a
+        stop beyond the market and triggers or rejects it. A re-check would
+        only shorten the window, never close it.
         """
         if pending.order_type != "stop":
             return
@@ -911,8 +960,8 @@ class EntryGate:
                     "data": {
                         "deployment_id": str(self.deployment.id),
                         "symbol": self.signal.symbol,
-                        "take_profit_policy": self._metadata.get(
-                            "take_profit_policy"
+                        TAKE_PROFIT_POLICY_METADATA_KEY: self._metadata.get(
+                            TAKE_PROFIT_POLICY_METADATA_KEY
                         ),
                     }
                 },
@@ -977,6 +1026,11 @@ class EntryGate:
         # only on exits (#145): a payload value on an entry must never reach
         # persistence (#350 review).
         final_metadata.pop(daemon.EXIT_REPROTECTION_METADATA_KEY, None)
+        # Likewise the stamp that ends a pending entry's expectation: only the
+        # broker's proof (#579) or an operator's acknowledgement (#835) sets it.
+        final_metadata.pop(PENDING_ENTRY_ENDED_AT_KEY, None)
+        # And the late-fill alert's own mark: forged, it would silence it (#580).
+        final_metadata.pop(PENDING_ENTRY_LATE_FILL_ALERTED_AT_KEY, None)
         substitution = self._pending_market_substitution
         if substitution is not None:
             # The order goes out as the market entry it already is: strip

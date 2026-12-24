@@ -24,7 +24,6 @@ import pandas as pd
 from data_tools.path_safety import validate_dataset_component
 from shared import ohlcv_store
 
-logging.basicConfig(level=logging.INFO, format="%(levelname)s  %(message)s")
 logger = logging.getLogger(__name__)
 
 # Map our timeframe names to pandas offset aliases
@@ -507,6 +506,7 @@ def update_catalog(data_dir: Path | None = None):
 
 
 def main(argv: list[str] | None = None) -> None:
+    logging.basicConfig(level=logging.INFO, format="%(levelname)s  %(message)s")
     parser = argparse.ArgumentParser(description="Resample OHLCV data to higher timeframes")
     parser.add_argument("--source", type=str, help="Source parquet file path")
     parser.add_argument(

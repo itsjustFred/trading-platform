@@ -24,14 +24,13 @@ _UTC_SUFFIX_Z = "Z"
 _UTC_SUFFIX_OFFSET = "+00:00"
 
 
-def _normalize_timestamp(ts: str) -> datetime:
+def parse_utc_timestamp(ts: str) -> datetime:
     """Parse an ISO-8601 timestamp and return a timezone-aware UTC datetime.
 
     Strings ending in ``Z`` are treated as UTC.  Naive strings are assumed
     to be UTC.  All return values are converted to UTC so that timestamps
     from different time zones can be compared.
     """
-    # datetime.fromisoformat does not understand "Z" in Python < 3.11
     normalized = ts.replace(_UTC_SUFFIX_Z, _UTC_SUFFIX_OFFSET)
     dt = datetime.fromisoformat(normalized)
     if dt.tzinfo is None:
@@ -109,7 +108,7 @@ def _exit_timestamp(trade: Trade) -> datetime | None:
     """Normalized final-exit time, or None for an open trade without exits (#138)."""
     if not trade.exits:
         return None
-    return _normalize_timestamp(trade.last_exit_time)
+    return parse_utc_timestamp(trade.last_exit_time)
 
 
 def _canonical_key(data: dict[str, Any]) -> tuple[Any, ...]:
@@ -307,7 +306,7 @@ class TradeMatcher:
         ref_data = [
             {
                 "trade": t,
-                "entry": _normalize_timestamp(t.entry_time),
+                "entry": parse_utc_timestamp(t.entry_time),
                 "exit": _exit_timestamp(t),
             }
             for t in reference_trades
@@ -315,7 +314,7 @@ class TradeMatcher:
         act_data = [
             {
                 "trade": t,
-                "entry": _normalize_timestamp(t.entry_time),
+                "entry": parse_utc_timestamp(t.entry_time),
                 "exit": _exit_timestamp(t),
             }
             for t in actual_trades

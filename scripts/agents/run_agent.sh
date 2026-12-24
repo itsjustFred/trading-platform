@@ -9,7 +9,7 @@
 #
 # Environment (set by the calling workflow/job):
 #   MODEL, VARIANT, OPENCODE_VERSION, SKILL_PATH, SKILL_SOURCE (via GITHUB_ENV),
-#   PR_NUMBER, BASE_SHA, HEAD_SHA, RUNNER_TEMP, GITHUB_OUTPUT,
+#   PR_NUMBER, BASE_SHA (the base branch's tip), HEAD_SHA, RUNNER_TEMP, GITHUB_OUTPUT,
 #   GITHUB_STEP_SUMMARY, NVIDIA_API_KEY, OPENCODE_DISABLE_PROJECT_CONFIG.
 set -euo pipefail
 
@@ -73,6 +73,41 @@ if [[ -n "${MODEL:-}" && "${MODEL%%/*}" == "nvidia" && -z "${NVIDIA_API_KEY:-}" 
   exit 1
 fi
 out="$RUNNER_TEMP/$stage/comment.md"
+
+# BASE_SHA is the base branch's tip. The skills tell the agent to diff
+# `<base>...<head>`, but a model also compares the two directly, and against the
+# tip every commit main gained since the branch point then looks like a deletion
+# by the PR (false BLOCKERs on PRs #859 and #865). So the agent is given the
+# merge base instead: from there both spellings show the same diff. BASE_SHA
+# itself stays the tip - the trusted scripts and skill come from it, and the
+# comment footer and the commit status name it.
+# There is no fallback to the tip: without a trustworthy merge base the step
+# fails before the agent runs. A shallow history is refused even if git finds a
+# common commit in it, because the cut can hide the real merge base behind an
+# older one (the workflows check out with fetch-depth: 0).
+if [[ "$(git rev-parse --is-shallow-repository)" != "false" ]]; then
+  echo "::error::The checkout is shallow, so the merge base of base ${BASE_SHA} and head ${HEAD_SHA} cannot be trusted; the ${agent_noun} did not run."
+  exit 1
+fi
+if ! diff_base=$(git merge-base "$BASE_SHA" "$HEAD_SHA") || [[ -z "$diff_base" ]]; then
+  echo "::error::Found no merge base of base ${BASE_SHA} and head ${HEAD_SHA} (unrelated histories or an unreadable commit); the ${agent_noun} did not run."
+  exit 1
+fi
+echo "::notice::Diff base ${diff_base}: the merge base of base tip ${BASE_SHA} and head ${HEAD_SHA}."
+# The agent reads this copy of the metadata; its `base` must not offer the tip as
+# a second base. The uploaded artifact keeps the original.
+meta="$RUNNER_TEMP/$stage/meta.json"
+jq --arg base "$diff_base" 'if has("base") then .base = $base else . end' "$meta" > "$meta.tmp"
+mv "$meta.tmp" "$meta"
+# The repo rules must be the tip's, which the agent can no longer name, so they are
+# handed over as a file. As in select_skill.sh, only an empty listing means the
+# base has none; any other git failure stops the step.
+base_rules="none on the base branch"
+rules_listing=$(git ls-tree "$BASE_SHA" -- AGENTS.md)
+if [[ -n "$rules_listing" ]]; then
+  base_rules="$RUNNER_TEMP/$stage/base-AGENTS.md"
+  git show "${BASE_SHA}:AGENTS.md" > "$base_rules"
+fi
 # Whose rules ran is the one thing the report itself cannot show, and it is the
 # fallback's whole point: while the base branch has no skill, the PR's own copy
 # runs. Name it in the log and in the comment footer (below), so a verdict
@@ -158,13 +193,13 @@ report_quota_skip() {
 }
 case "$stage" in
   review)
-    prompt="Review PR #${PR_NUMBER}. Base ${BASE_SHA}, head ${HEAD_SHA}. PR metadata: $RUNNER_TEMP/review/meta.json. Review rules loaded from: ${SKILL_SOURCE}."
+    prompt="Review PR #${PR_NUMBER}. Diff base ${diff_base}, head ${HEAD_SHA}. PR metadata: $RUNNER_TEMP/review/meta.json. Base-branch AGENTS.md: ${base_rules}. Review rules loaded from: ${SKILL_SOURCE}."
     ;;
   mutation)
-    prompt="Mutation-test PR #${PR_NUMBER}. Base ${BASE_SHA}, head ${HEAD_SHA}. PR metadata: $RUNNER_TEMP/mutation/meta.json. Scope file: $RUNNER_TEMP/mutation/scope.txt. Rules loaded from: ${SKILL_SOURCE}."
+    prompt="Mutation-test PR #${PR_NUMBER}. Diff base ${diff_base}, head ${HEAD_SHA}. PR metadata: $RUNNER_TEMP/mutation/meta.json. Scope file: $RUNNER_TEMP/mutation/scope.txt. Base-branch AGENTS.md: ${base_rules}. Rules loaded from: ${SKILL_SOURCE}."
     ;;
   premortem)
-    prompt="Pre-mortem PR #${PR_NUMBER}. Base ${BASE_SHA}, head ${HEAD_SHA}. PR metadata: $RUNNER_TEMP/premortem/meta.json. Rules loaded from: ${SKILL_SOURCE}."
+    prompt="Pre-mortem PR #${PR_NUMBER}. Diff base ${diff_base}, head ${HEAD_SHA}. PR metadata: $RUNNER_TEMP/premortem/meta.json. Base-branch AGENTS.md: ${base_rules}. Rules loaded from: ${SKILL_SOURCE}."
     ;;
   *)
     echo "::error::run_agent.sh: unknown stage '$stage'"
@@ -173,8 +208,9 @@ case "$stage" in
 esac
 echo "::notice::${notice_label} from: ${SKILL_SOURCE}."
 # Captured through a variable, never a file the agent can reach, and
-# stderr to a file so a failed run's reason stays greppable below.
-if ! raw=$(opencode run --standalone --archived --agent "$agent_id" \
+# stderr to a file so a failed run's reason stays greppable below. The
+# agent's shell inherits the environment, so BASE_SHA is the diff base there.
+if ! raw=$(BASE_SHA="$diff_base" opencode run --standalone --archived --agent "$agent_id" \
   "$prompt" 2> "$out.stderr"); then
   note_exhausted_retries "$out.stderr"
   drop_retry_lines "$out.stderr"
@@ -263,9 +299,14 @@ echo "::notice::The ${report_noun} report is ${kept} of the agent's ${total} byt
 # all three stages share; a sign-off note the model put on its own line
 # after the verdict is tolerated there.
 if ! verdict=$(python3 "$PARSE_VERDICT" verdict --stage "$stage" "$out" 2> /dev/null); then
-  # Same zero-exit cap as above: a report that starts but never reaches
-  # a valid verdict can still be the quota signature, on either stream.
-  if has_quota_signature "$out.raw" "$out.stderr.final"; then
+  # A report that has its verdict line but goes on after it was not cut off by
+  # a cap: it is refused below for its shape. Its text and the tool log may
+  # well mention "quota", and the skip would tell the reader to re-run a
+  # review that did run.
+  # Otherwise the same zero-exit cap as above: a report that starts but never
+  # reaches a verdict can still be the quota signature, on either stream.
+  if ! grep -qE '^\**Verdict:' "$out" \
+    && has_quota_signature "$out.raw" "$out.stderr.final"; then
     echo "::group::Agent output (last 4000 bytes)"
     tail -c 4000 "$out.raw"
     echo "::endgroup::"

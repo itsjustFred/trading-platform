@@ -926,8 +926,11 @@ class _RecordingDecision:
     def __init__(self) -> None:
         self.refusals: list[str] = []
 
-    def refused(self, reason: str, *, detail: str = "") -> None:
+    def refused(self, reason: str, *, detail: str = "", **_record: Any) -> None:
         self.refusals.append(reason)
+
+    def traded(self, *_a: Any, **_k: Any) -> None:
+        """An order that went out is no refusal."""
 
 
 @pytest.mark.parametrize(
@@ -1188,6 +1191,27 @@ def test_gate_allows_pending_entry_when_adapter_supports(account) -> None:
     assert metadata["pending_entry_order_type"] == "stop"
     assert metadata["pending_entry_level"] == pytest.approx(105.0)
     assert metadata["entry_price"] == pytest.approx(105.0)
+
+
+@pytest.mark.parametrize(
+    "key", ["pending_entry_ended_at", "pending_entry_late_fill_alerted_at"]
+)
+def test_gate_drops_a_forged_pending_entry_stamp(account, key: str) -> None:
+    """Only the platform may write them. A payload carrying one would hide a
+    vanished order (#579) or silence the late-fill alert (#580) for good."""
+    deployment = _deployment()
+    adapter = _Adapter()
+    adapter._pending_entry_order_types = frozenset({"stop", "limit"})
+    signal = _pending_entry_signal(
+        deployment, extra_metadata={key: "2026-01-01T00:00:00+00:00"}
+    )
+
+    decision = asyncio.run(EntryGate(adapter, deployment, signal).check())
+
+    assert isinstance(decision, Allow)
+    assert decision.prepared_signal is not None
+    assert decision.prepared_signal.metadata["pending_entry_order_type"] == "stop"
+    assert key not in decision.prepared_signal.metadata
 
 
 def test_gate_rejects_pending_entry_when_adapter_lacks_capability(account) -> None:
@@ -2119,3 +2143,204 @@ def test_pending_guard_refuses_levels_equal_to_resting_level(
 
     with pytest.raises(ValueError, match="wrong side"):
         gate._step_stop_loss_take_profit_guard()
+
+
+# ── #605 item 3: no placement between the breaker trip and its cancel sweep ──
+
+
+def _trip_account_breaker() -> None:
+    """What the concurrent balance poll writes: the ACCOUNT daily latch."""
+    from live_runner.control_state import latch_live_loss_breaker_breach
+    from live_runner.loss_breaker import account_loss_breaker_scope
+
+    assert latch_live_loss_breaker_breach(
+        account_loss_breaker_scope(ACCOUNT),
+        "daily",
+        {"reason": "test"},
+        datetime.now(timezone.utc),
+    )
+
+
+def _run_pending_submit(
+    isolated_db_sandbox, monkeypatch, pre_submit, *, settings=None
+):
+    database, _engine, _data_dir = isolated_db_sandbox
+    deployment = _seed_deployment(database, status="ACTIVE", settings=settings)
+    # Every adapter this path builds accepts a resting stop.
+    monkeypatch.setattr(
+        _Adapter,
+        "_pending_entry_order_types",
+        frozenset({"stop", "limit"}),
+        raising=False,
+    )
+    recorder = _RecordingDecision()
+    outcome, events, adapter = _leased_run(
+        monkeypatch,
+        deployment=deployment,
+        live_signal=_pending_entry_signal(deployment),
+        is_exit=False,
+        use_real_claim=False,
+        on_claim=None,
+        patch_exit_ledger=False,
+        adapter_positions=None,
+        decision=recorder,
+        pre_submit=pre_submit,
+    )
+    return outcome, events, adapter, recorder
+
+
+@pytest.mark.parametrize("trip_at", ["caps", "supersede_hook"])
+def test_breaker_trip_after_the_gate_refuses_the_pending_entry(
+    isolated_db_sandbox, monkeypatch, trip_at
+) -> None:
+    """The balance poll trips the breaker on its own task, without the order
+    lock, while an entry that already passed the gate awaits the broker. The
+    poll's sweep only cancels what it can list, so the order must not go out."""
+
+    async def _pre_submit() -> bool:
+        if trip_at == "supersede_hook":
+            _trip_account_breaker()
+        return True
+
+    if trip_at == "caps":
+        real_caps = daemon.enforce_pre_submit_caps
+
+        async def _caps(*args: Any, **kwargs: Any) -> Any:
+            _trip_account_breaker()
+            return await real_caps(*args, **kwargs)
+
+        monkeypatch.setattr(daemon, "enforce_pre_submit_caps", _caps)
+
+    outcome, events, adapter, recorder = _run_pending_submit(
+        isolated_db_sandbox, monkeypatch, _pre_submit
+    )
+
+    assert adapter.submitted == []
+    assert outcome == "refused"
+    assert events == ["claimed", "released"]
+    assert recorder.refusals == ["loss_breaker_refused"]
+
+
+def test_unreadable_breaker_state_at_submit_refuses_the_pending_entry(
+    isolated_db_sandbox, monkeypatch, caplog
+) -> None:
+    """Fail closed: a latch that cannot be read is never "all clear"."""
+    from live_runner import loss_breaker
+
+    async def _pre_submit() -> bool:
+        def _boom(scope: str) -> None:
+            raise RuntimeError("database is locked")
+
+        monkeypatch.setattr(loss_breaker, "get_live_loss_breaker_state", _boom)
+        return True
+
+    with caplog.at_level(logging.WARNING):
+        outcome, events, adapter, _ = _run_pending_submit(
+            isolated_db_sandbox, monkeypatch, _pre_submit
+        )
+
+    assert adapter.submitted == []
+    assert (outcome, events) == ("refused", ["claimed", "released"])
+    assert any(
+        r.levelname == "ERROR"
+        and (getattr(r, "data", None) or {}).get("alert")
+        == "loss_breaker_state_unreadable"
+        for r in caplog.records
+    )
+
+
+@pytest.mark.parametrize(
+    "resolver", ["account_loss_breaker_limits", "deployment_loss_breaker_limits"]
+)
+def test_breaker_config_broken_during_submit_refuses_as_config_invalid(
+    isolated_db_sandbox, monkeypatch, caplog, resolver
+) -> None:
+    """A setting that became malformed after the gate still refuses, reported
+    like the gate reports it: a configuration error, not unreadable state."""
+    from live_runner import loss_breaker
+
+    recorded: list[LossBreakerBreachError] = []
+    monkeypatch.setattr(
+        daemon,
+        "_record_loss_breaker_refusal",
+        lambda _decision, exc: recorded.append(exc),
+    )
+
+    async def _pre_submit() -> bool:
+        def _malformed(*_a: Any, **_k: Any) -> LossBreakerLimits:
+            raise ValueError("LOSS_BREAKER_DAILY_LOSS_FRACTION is not a number")
+
+        monkeypatch.setattr(loss_breaker, resolver, _malformed)
+        return True
+
+    with caplog.at_level(logging.WARNING):
+        outcome, events, adapter, _ = _run_pending_submit(
+            isolated_db_sandbox, monkeypatch, _pre_submit
+        )
+
+    assert adapter.submitted == []
+    assert (outcome, events) == ("refused", ["claimed", "released"])
+    assert [(e.kind, e.state_unreadable) for e in recorded] == [("config_invalid", True)]
+    alerts = [
+        (getattr(r, "data", None) or {}).get("alert")
+        for r in caplog.records
+    ]
+    assert "loss_breaker_state_unreadable" not in alerts
+    assert alerts.count("entry_refused_loss_breaker_state_unreadable") == 1
+
+
+def test_untripped_breaker_still_submits_the_pending_entry(
+    isolated_db_sandbox, monkeypatch
+) -> None:
+    async def _pre_submit() -> bool:
+        return True
+
+    outcome, _events, adapter, recorder = _run_pending_submit(
+        isolated_db_sandbox, monkeypatch, _pre_submit
+    )
+
+    assert outcome == "submitted"
+    assert len(adapter.submitted) == 1
+    assert recorder.refusals == []
+
+
+def test_latch_recheck_judges_each_scope_by_its_own_switch(
+    isolated_db_sandbox, monkeypatch
+) -> None:
+    """Same rule as the gate: a latched scope whose breaker is disabled does
+    not refuse; an enabled deployment scope refuses only its own deployment."""
+    from live_runner import loss_breaker
+    from live_runner.control_state import (
+        latch_live_loss_breaker_breach,
+        observe_live_loss_breaker,
+    )
+
+    now = datetime.now(timezone.utc)
+    first, second = _deployment(), _deployment()
+    scopes = [
+        loss_breaker.account_loss_breaker_scope(ACCOUNT),
+        loss_breaker.deployment_loss_breaker_scope(str(first.id)),
+        loss_breaker.deployment_loss_breaker_scope(str(second.id)),
+    ]
+    for scope in scopes:
+        observe_live_loss_breaker(scope, ACCOUNT, 100_000.0, now)
+
+    def _limits(enabled: bool) -> LossBreakerLimits:
+        return LossBreakerLimits(
+            enabled=enabled, daily_loss_fraction=0.05, max_drawdown_fraction=0.2
+        )
+
+    latch_live_loss_breaker_breach(scopes[0], "daily", {}, now)
+    latch_live_loss_breaker_breach(scopes[1], "drawdown", {}, now)
+    monkeypatch.setattr(
+        loss_breaker, "account_loss_breaker_limits", lambda *_a, **_k: _limits(False)
+    )
+    monkeypatch.setattr(
+        loss_breaker, "deployment_loss_breaker_limits", lambda *_a, **_k: _limits(True)
+    )
+
+    loss_breaker.refuse_entry_if_loss_breaker_latched(second)
+    with pytest.raises(LossBreakerBreachError) as excinfo:
+        loss_breaker.refuse_entry_if_loss_breaker_latched(first)
+    assert excinfo.value.scope == scopes[1]
+    assert excinfo.value.kind == "drawdown"

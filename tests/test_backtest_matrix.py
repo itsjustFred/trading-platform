@@ -1,3 +1,5 @@
+import csv
+import json
 from pathlib import Path
 
 import pytest
@@ -149,9 +151,9 @@ def test_matrix_rejects_declared_slippage_before_any_cell_runs(
         "{'name': 'native_alpha', 'engine': 'native'}",
     )
     _write_strategy_with_meta(
-        strategies_dir / "frozen_beta",
-        "frozen_beta",
-        "{'name': 'frozen_beta', 'engine': 'pynecore'}",
+        strategies_dir / "legacy_beta",
+        "legacy_beta",
+        "{'name': 'legacy_beta', 'engine': 'legacy_engine'}",
     )
     calls = []
 
@@ -171,7 +173,7 @@ def test_matrix_rejects_declared_slippage_before_any_cell_runs(
 
     with pytest.raises(ValueError, match="does not model slippage"):
         run_backtest_matrix(
-            strategy_identifiers=["native_alpha", "frozen_beta"],
+            strategy_identifiers=["native_alpha", "legacy_beta"],
             strategies_dir=strategies_dir,
             symbols=["XAUUSD"],
             timeframes=["1h"],
@@ -394,8 +396,8 @@ def test_matrix_summary_counts_reused_unpinned_cells(tmp_path, monkeypatch):
     import pandas as pd
 
     import runner.backtest_grid as bg
-    from shared import ohlcv_store
     from shared.models import BacktestMeta, BacktestResult
+    from tests.helpers import write_ohlcv
 
     strategies_dir = tmp_path / "strategies"
     _write_strategy(strategies_dir / "demo", "demo")
@@ -403,11 +405,9 @@ def test_matrix_summary_counts_reused_unpinned_cells(tmp_path, monkeypatch):
 
     data_dir = tmp_path / "data"
     closes = [float(index + 1) for index in range(5)]
-    ohlcv_store.write_frame(
+    write_ohlcv(
         data_dir,
-        "testsrc",
         "AAPL",
-        "1d",
         pd.DataFrame(
             {
                 "timestamp": pd.date_range(
@@ -420,8 +420,9 @@ def test_matrix_summary_counts_reused_unpinned_cells(tmp_path, monkeypatch):
                 "volume": [1.0] * 5,
             }
         ),
+        timeframe="1d",
+        source="testsrc",
         asset_class="equity",
-        region="US",
     )
 
     output_dir = tmp_path / "matrix_out"
@@ -500,6 +501,59 @@ def test_matrix_summary_counts_reused_unpinned_cells(tmp_path, monkeypatch):
     assert summary["subprocess_unpinned_cells"] == 0
 
 
+@pytest.mark.parametrize("status", ["ok", "skipped_existing"])
+def test_daily_equity_covers_computed_and_reused_cells(monkeypatch, tmp_path, status):
+    """A resumed matrix must not drop its reused cells from the daily file.
+
+    The sleeve allocator reads ``matrix_daily_equity.csv``: a file with only the
+    cells computed in the last run looks complete and is not.
+    """
+    strategies_dir = tmp_path / "strategies"
+    _write_strategy(strategies_dir / "alpha", "alpha")
+
+    def fake_grid(**kwargs):
+        runs = []
+        for symbol, cell_status in (("AAPL", status), ("MSFT", "failed")):
+            output = kwargs["output_dir"] / f"{symbol}.trades.json"
+            output.write_text(
+                json.dumps(
+                    {
+                        "stats": {
+                            "daily_returns": [
+                                {"date": "2024-01-02", "equity": 101_000.0, "return": 0.01}
+                            ]
+                        }
+                    }
+                ),
+                encoding="utf-8",
+            )
+            runs.append(
+                {
+                    "symbol": symbol,
+                    "timeframe": "1h",
+                    "status": cell_status,
+                    "output": str(output),
+                }
+            )
+        return {"ok": 0, "failed": 1, "skipped_existing": 0, "runs": runs}
+
+    monkeypatch.setattr("runner.backtest_matrix.run_backtest_grid", fake_grid)
+
+    summary = run_backtest_matrix(
+        strategies_dir=strategies_dir,
+        symbols=["AAPL", "MSFT"],
+        timeframes=["1h"],
+        output_dir=tmp_path / "out",
+    )
+
+    with (tmp_path / "out" / "matrix_daily_equity.csv").open(encoding="utf-8") as f:
+        rows = list(csv.DictReader(f))
+    assert [(row["strategy"], row["symbol"], row["equity"]) for row in rows] == [
+        ("alpha", "AAPL", "101000")
+    ]
+    assert summary["daily_equity_rows"] == 1
+
+
 # ─── #431: per-run rule sets ────────────────────────────────────────────────
 
 _MATRIX_RULES = {"loss_breaker": {"max_drawdown_fraction": 0.1}}
@@ -570,11 +624,11 @@ def test_matrix_refuses_rules_a_strategy_engine_cannot_apply_before_any_cell(
         strategies_dir / "native_one", "native_one", "{'name': 'n', 'engine': 'native'}"
     )
     _write_strategy_with_meta(
-        strategies_dir / "pine_one", "pine_one", "{'name': 'p', 'engine': 'pynecore'}"
+        strategies_dir / "pine_one", "pine_one", "{'name': 'p', 'engine': 'rule_free_engine'}"
     )
 
     class _RuleFreeEngine:
-        name = "pynecore"
+        name = "rule_free_engine"
 
     import runner.backtest_matrix as matrix_module
 
@@ -582,12 +636,12 @@ def test_matrix_refuses_rules_a_strategy_engine_cannot_apply_before_any_cell(
     monkeypatch.setattr(
         matrix_module,
         "get_engine",
-        lambda name: _RuleFreeEngine() if name == "pynecore" else real_get_engine(name),
+        lambda name: _RuleFreeEngine() if name == "rule_free_engine" else real_get_engine(name),
     )
     calls: list = []
     monkeypatch.setattr("runner.backtest_matrix.run_backtest_grid", _empty_grid(calls))
 
-    with pytest.raises(ValueError, match="'pynecore' does not apply backtest rules"):
+    with pytest.raises(ValueError, match="'rule_free_engine' does not apply backtest rules"):
         run_backtest_matrix(
             strategies_dir=strategies_dir,
             symbols=["EURUSD"],

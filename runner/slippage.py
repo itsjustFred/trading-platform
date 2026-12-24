@@ -2,16 +2,15 @@
 
 Maintainer decision (2026-11-21, issue #130): slippage is applied to the
 FILL PRICE in the adverse direction — never a separate cost line — and is
-scoped to the native engine and signal replay (the engines #318 keeps;
-LEAN stays import-only).
+scoped to the native engine — the only engine since #318 removed every
+other adapter.
 
 - FX/CFD asset classes: the spread comes from bid/ask bar data where
   available (MT5-tester-like: buys pay the ask, sells receive the bid).
-  Since #472 the native engine already prices those sides into the fill
+  Since #472 the engine already prices those sides into the fill
   itself on two-sided frames, so this model stands down there
-  (``fill_side="ask"``); on one-sided frames — and for signal replay,
-  which has no ask-side fills — it still lifts buys by the quoted spread
-  or falls back to a configured fixed-bps cost.
+  (``fill_side="ask"``); on one-sided frames it still lifts buys by the
+  quoted spread or falls back to a configured fixed-bps cost.
 - Stocks/crypto: a configurable fixed bps default per asset class.
 - ``slippage: "none"`` is the explicit parity opt-out: on single-price
   frames it reproduces the pre-#130 gross-fill behaviour bit-for-bit.
@@ -37,20 +36,23 @@ from __future__ import annotations
 
 import math
 from dataclasses import dataclass
-from typing import Any, Protocol
+from typing import TYPE_CHECKING, Any, Protocol
 
 from runner.engines._shared import bar_spread_units
 from shared import venue_calendar
 
+if TYPE_CHECKING:
+    from runner.engines.base import EngineAdapter
+
 __all__ = [
     "BarSpreadSlippage",
     "FixedBpsSlippage",
-    "SLIPPAGE_CAPABLE_ENGINES",
     "SLIPPAGE_COST_PARAM_KEYS",
     "SLIPPAGE_TUNING_PARAM_KEYS",
     "SlippageModel",
     "ZeroSlippage",
     "assert_slippage_supported",
+    "engine_supports_slippage",
     "resolve_slippage_model",
     "slippage_declared",
     "DEFAULT_SLIPPAGE_BPS",
@@ -181,11 +183,25 @@ SLIPPAGE_COST_PARAM_KEYS = (
     *SLIPPAGE_TUNING_PARAM_KEYS,
 )
 
-#: Engines that apply a fill-price slippage model (#130 scope: the native
-#: engine and signal replay — the engines #318 keeps). Every other engine
-#: must reject an explicit slippage declaration instead of running gross
-#: while the user believes slippage was applied.
-SLIPPAGE_CAPABLE_ENGINES = frozenset({"native", "signal_replay", "signal-replay"})
+
+def engine_supports_slippage(engine: EngineAdapter | str) -> bool:
+    """Whether the engine declares that it prices slippage into its fills.
+
+    Reads ``EngineAdapter.supports_slippage`` from the concrete class's own
+    body, the way ``build_backtest_config`` resolves
+    ``default_signal_exit_fill``: an adapter that declares nothing, or only
+    inherits the declaration, counts as not supporting slippage (#766). A
+    name is resolved through ``get_engine``; an unknown one supports nothing.
+    """
+    if isinstance(engine, str):
+        # Deferred: the native adapter's engine imports this module.
+        from runner.engines.registry import get_engine
+
+        try:
+            engine = get_engine(engine)
+        except ValueError:
+            return False
+    return type(engine).__dict__.get("supports_slippage") is True
 
 
 def _normalize_asset_class(asset_class: Any) -> str:
@@ -666,22 +682,24 @@ def slippage_declared(params: dict[str, Any] | None) -> bool:
     return _slippage_params_declare_cost(dict(params or {}))
 
 
-def assert_slippage_supported(engine_name: str, params: dict[str, Any] | None) -> None:
+def assert_slippage_supported(
+    engine: EngineAdapter | str, params: dict[str, Any] | None
+) -> None:
     """Fail closed when an engine cannot honour a declared slippage model.
 
-    #130 scopes fill-price slippage to the native engine and signal replay.
-    pynecore (and LEAN, which is import-only per #318) have no
-    slippage code path, so a declared model there would be silently
-    ignored — the run must refuse instead. ``slippage="none"`` declarations
-    are allowed everywhere: they assert the gross behaviour the engine
-    already has.
+    #130 scopes fill-price slippage to the native engine — the only engine
+    with a slippage code path, so a declared model on anything else would
+    be silently ignored — the run must refuse instead. ``slippage="none"``
+    declarations are allowed everywhere: they assert the gross behaviour
+    the engine already has.
     """
-    if str(engine_name) in SLIPPAGE_CAPABLE_ENGINES:
+    if engine_supports_slippage(engine):
         return
     if slippage_declared(params):
+        engine_name = engine if isinstance(engine, str) else getattr(engine, "name", engine)
         raise ValueError(
             f"engine '{engine_name}' does not model slippage (#130 scope: "
-            "native + signal replay); the declared slippage params would be "
+            "native); the declared slippage params would be "
             "silently ignored. Re-run with --engine native or drop the "
             "slippage flags."
         )

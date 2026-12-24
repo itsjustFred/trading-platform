@@ -3625,13 +3625,16 @@ def test_ctrader_get_positions_qty_matches_volume_contract():
 
     positions = asyncio.run(adapter.get_positions())
 
+    # The broker's own open time (#662): reconciliation reads it from the row.
+    open_ms = broker.positions[800001].proto.tradeData.openTimestamp
+    assert open_ms > 0
     assert positions == [
         {"symbol": "EURUSD", "qty": pytest.approx(2500.0), "entry_price": pytest.approx(1.1),
          "current_price": 0.0, "unrealized_pnl": 0.0, "take_profit": 1.2,
-         "position_id": 800001},
+         "position_id": 800001, "open_ms": open_ms},
         {"symbol": "EURUSD", "qty": pytest.approx(-1000.0), "entry_price": pytest.approx(1.1),
          "current_price": 0.0, "unrealized_pnl": 0.0, "take_profit": None,
-         "position_id": 800002},
+         "position_id": 800002, "open_ms": open_ms},
     ]
 
 
@@ -7625,7 +7628,7 @@ def test_ctrader_unbounded_tp_leaves_relative_take_profit_unset_on_the_wire() ->
 
 def test_is_unbounded_tp_rejects_non_dict_metadata() -> None:
     """C1: the unbounded-TP guard never blows up on malformed metadata."""
-    from live_runner.base_adapter import UNBOUNDED_TP_POLICY, is_unbounded_tp
+    from risk.models import UNBOUNDED_TP_POLICY, is_unbounded_tp
 
     assert is_unbounded_tp(None) is False
     assert is_unbounded_tp("unbounded_exit_on_opposite_signal") is False
@@ -8932,7 +8935,12 @@ def test_alpaca_exit_only_entry_passes_through_normalization_unchanged(monkeypat
     request = client.submission_requests[0]
     assert float(request.qty) == 3.9
     assert getattr(request, "stop_loss", None) is None
-    assert saved[0].metadata == {"risk_sizing_mode": EXIT_ONLY_RISK_SIZING_MODE}
+    # No bracket levels and no whole-share floor; only the submitted qty is stamped (#578).
+    assert saved[0].metadata == {
+        "risk_sizing_mode": EXIT_ONLY_RISK_SIZING_MODE,
+        "qty": 3.9,
+        "explicit_qty": 3.9,
+    }
 
 
 def _record_ledger_alerts(monkeypatch) -> list:

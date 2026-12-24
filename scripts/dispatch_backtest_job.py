@@ -73,7 +73,12 @@ import pyarrow as pa  # noqa: E402
 import pyarrow.parquet as pq  # noqa: E402
 
 import shared  # noqa: F401,E402
-from runner.job import JobSpec, JobSpecError, expand_jobs  # noqa: E402
+from runner.job import (  # noqa: E402
+    JobSpec,
+    JobSpecError,
+    expand_jobs,
+    resolve_strategy_path,
+)
 from scripts.ci import backtest_job_inputs as _inputs  # noqa: E402
 
 WORKFLOW = "backtest-job.yml"
@@ -560,6 +565,28 @@ def _verify_job_contents(directory: Path, entry: dict) -> None:
             f"{trade_count} but {name}/trades.parquet holds {rows} rows — "
             "refusing to keep a truncated or mismatched trades file"
         )
+    _verify_result_json(directory, stats_json, trade_count)
+
+
+def _verify_result_json(directory: Path, stats: dict, trade_count: int) -> None:
+    """``result.json`` must repeat the verified stats and number of trades.
+
+    ``runner/job_grid.py::load_collected_result`` publishes a grid cell from it.
+    """
+    name = f"{directory.name}/{_RESULT_JSON_NAME}"
+    payload = json.loads((directory / _RESULT_JSON_NAME).read_text(encoding="utf-8"))
+    # BacktestResult.to_dict leaves empty stats out.
+    if _canonical_json(payload.get("stats", {})) != _canonical_json(stats):
+        raise JobSpecError(
+            f"downloaded {name} has stats that differ from stats.json — "
+            "refusing to keep results that contradict each other"
+        )
+    trades = payload.get("trades")
+    if not isinstance(trades, list) or len(trades) != trade_count:
+        raise JobSpecError(
+            f"downloaded {name} does not hold the {trade_count} trades of "
+            "trades.parquet — refusing to keep results that contradict each other"
+        )
 
 
 def _read_summary(root: Path) -> object:
@@ -627,6 +654,20 @@ def _default_out(spec_input: str) -> Path:
         digest = hashlib.sha256(spec_input.strip().encode()).hexdigest()[:8]
         name = f"inline-spec-{digest}"
     return _constants.DATA_DIR / "backtest_jobs" / name
+
+
+def _check_strategy(spec: JobSpec) -> None:
+    """Refuse a strategy whose own data reads the runner cannot serve.
+
+    A strategy this checkout does not know may exist on ``--ref``; the workflow
+    makes the same check there.
+    """
+    try:
+        strategy_path = resolve_strategy_path(spec.strategy)
+    except JobSpecError as exc:
+        print(f"warning: strategy not checked here, only on the runner: {exc}", file=sys.stderr)
+        return
+    _inputs.require_only_bars(strategy_path)
 
 
 def _build_parser() -> argparse.ArgumentParser:
@@ -719,6 +760,7 @@ def main(argv: list[str] | None = None) -> int:
             return 1
     try:
         spec, spec_path = _inputs.resolve_spec_input(args.spec)
+        _check_strategy(spec)
     except JobSpecError as exc:
         print(f"error: invalid job spec: {exc}", file=sys.stderr)
         return 1

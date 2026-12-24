@@ -24,20 +24,23 @@ import datetime as dt
 import json
 import logging
 import math
-import re
 from dataclasses import dataclass
+from functools import lru_cache
 from pathlib import Path
-from typing import Any, Iterable, Mapping, Sequence
+from typing import Any, Iterable, Literal, Mapping, Sequence
 from zoneinfo import ZoneInfo
 
 import pandas as pd
+from pandas.tseries.holiday import GoodFriday
 
 from shared import market_calendar
+from shared.alpaca_symbols import ALPACA_CRYPTO_BASES, US_EQUITY_TICKER_RE, split_crypto_pair
+from shared.dukascopy_symbols import SYMBOL_CONFIG
+from shared.timestamps import as_utc_timestamp
 
 logger = logging.getLogger(__name__)
 
 UTC = dt.timezone.utc
-SECONDS_PER_WEEK = 7 * 24 * 60 * 60
 
 
 @dataclass(frozen=True)
@@ -71,7 +74,7 @@ class VenueCalendar:
         raise NotImplementedError
 
     def is_trading_instant(self, ts: pd.Timestamp) -> bool:
-        ts = _as_utc(ts)
+        ts = as_utc_timestamp(ts)
         # trading_intervals() returns [] for an empty [start, end) range, so a
         # point query needs a small window around the instant. Two microseconds
         # is enough: every implementation clips intervals to [start, end) and
@@ -86,8 +89,8 @@ class VenueCalendar:
     def trading_minutes_between(
         self, start: pd.Timestamp, end: pd.Timestamp
     ) -> float:
-        start = _as_utc(start)
-        end = _as_utc(end)
+        start = as_utc_timestamp(start)
+        end = as_utc_timestamp(end)
         if end <= start:
             return 0.0
         total = 0.0
@@ -112,8 +115,8 @@ class VenueCalendar:
         dates, matching the stamped-date convention used by the repo's daily
         series.
         """
-        start = _as_utc(start)
-        end = _as_utc(end)
+        start = as_utc_timestamp(start)
+        end = as_utc_timestamp(end)
         if end < start or step_minutes <= 0:
             return 0
         if step_minutes >= 10080.0:
@@ -190,8 +193,8 @@ class VenueCalendar:
 
     def daily_bar_dates(self, start: pd.Timestamp, end: pd.Timestamp) -> set[dt.date]:
         """Trading dates that own a daily bar inside ``[start, end]``."""
-        start = _as_utc(start)
-        end = _as_utc(end)
+        start = as_utc_timestamp(start)
+        end = as_utc_timestamp(end)
         dates: set[dt.date] = set()
         probe = start.normalize()
         while probe <= end.normalize():
@@ -208,7 +211,7 @@ class VenueCalendar:
 
     def daily_bar_date(self, ts: pd.Timestamp) -> dt.date | None:
         """The daily-bar identity of a bar stamped ``ts`` (``None`` = surplus)."""
-        return _as_utc(ts).date()
+        return as_utc_timestamp(ts).date()
 
     grid_anchor: str = "utc"
 
@@ -224,7 +227,7 @@ class VenueCalendar:
 
     def covers_instant(self, ts: pd.Timestamp) -> bool:
         """Whether this calendar is authoritative at ``ts``."""
-        return self.covers_window(_as_utc(ts), _as_utc(ts))
+        return self.covers_window(as_utc_timestamp(ts), as_utc_timestamp(ts))
 
     def session_state(self, now: pd.Timestamp) -> str:
         """``open``/``closed``/``unknown`` for live staleness checks.
@@ -233,7 +236,7 @@ class VenueCalendar:
         a session cache whose fetched range does not reach it); callers must
         treat it like an unresolved venue, never like ``closed``.
         """
-        now = _as_utc(now)
+        now = as_utc_timestamp(now)
         if not self.covers_instant(now):
             return "unknown"
         return "open" if self.is_trading_instant(now) else "closed"
@@ -253,8 +256,8 @@ class ContinuousCalendar(VenueCalendar):
     def trading_intervals(
         self, start: pd.Timestamp, end: pd.Timestamp
     ) -> list[TradingInterval]:
-        start = _as_utc(start)
-        end = _as_utc(end)
+        start = as_utc_timestamp(start)
+        end = as_utc_timestamp(end)
         if end <= start:
             return []
         return [TradingInterval(start, end)]
@@ -272,8 +275,8 @@ class FxWeekCalendar(VenueCalendar):
     def trading_intervals(
         self, start: pd.Timestamp, end: pd.Timestamp
     ) -> list[TradingInterval]:
-        start = _as_utc(start)
-        end = _as_utc(end)
+        start = as_utc_timestamp(start)
+        end = as_utc_timestamp(end)
         if end <= start:
             return []
         intervals: list[TradingInterval] = []
@@ -301,8 +304,8 @@ class FxWeekCalendar(VenueCalendar):
         # the 24h ending at 17:00 ET and is labelled by that close's NY date,
         # giving exactly five bars per week (Mon-Fri).  Sunday 17:00 ET opens
         # the week; the partial Sunday UTC session is NOT a sixth bar.
-        start = _as_utc(start)
-        end = _as_utc(end)
+        start = as_utc_timestamp(start)
+        end = as_utc_timestamp(end)
         dates: set[dt.date] = set()
         first = start.tz_convert(self.zone).date() - dt.timedelta(days=2)
         last = end.tz_convert(self.zone).date() + dt.timedelta(days=2)
@@ -327,7 +330,7 @@ class FxWeekCalendar(VenueCalendar):
         return dates
 
     def daily_bar_date(self, ts: pd.Timestamp) -> dt.date | None:
-        ts = _as_utc(ts)
+        ts = as_utc_timestamp(ts)
         local = ts.tz_convert(self.zone)
         # The trading week runs Sunday 17:00 -> Friday 17:00 ET.  Check this
         # week's Sunday and the previous one (``ts`` may precede this Sunday's
@@ -355,6 +358,307 @@ class FxWeekCalendar(VenueCalendar):
         return None
 
 
+#: Closure groups of :func:`fx_week_closure_dates`.
+ClosureGroup = Literal[
+    "fx", "us_holidays", "eu_index", "ice_brent", "xetra", "lse", "eurex"
+]
+
+#: Closures of European index CFDs beyond the ``eu_index`` rule, per exchange
+#: and year as ``MM-DD``. A date is listed only if BOTH sides name it:
+#:
+#: * the exchange was closed. ``xetra``: Deutsche Boerse's yearly "Trading
+#:   calendar" for Xetra (Whit Monday and 3 October are holidays in some years
+#:   only). ``eurex``: Eurex' "Holiday regulations" (EURO STOXX 50 futures).
+#:   ``lse``: the bank holidays of England and Wales (gov.uk).
+#: * the published Dukascopy H1 bars (DAX, FTSE100, EURO50; 2015 to
+#:   18 December 2026) hold no bar for that New York trading date.
+#:
+#: The feed traded through many exchange holidays, and differently each year, so
+#: no rule replaces the table. A year that is not listed gets no extra closure.
+#: ``tests/test_venue_calendar.py`` derives the table again from both sides.
+_EXCHANGE_CLOSURES: Mapping[str, Mapping[int, str]] = {
+    "xetra": {
+        2015: "04-06 12-24 12-31",
+        2016: "03-28 10-03 12-26",
+        2017: "04-17 05-01 06-05 10-03",
+        2018: "04-02 10-03 12-24 12-26 12-31",
+        2021: "12-24",
+        2022: "12-26",
+        2023: "04-10 12-26",
+    },
+    "lse": {
+        2015: "04-06 12-28",
+        2016: "03-28 05-30 12-26 12-27",
+        2017: "01-02 04-17 05-29 08-28",
+        2018: "04-02 08-27 12-26",
+        2019: "05-27",
+        2020: "08-31 12-28",
+        2021: "04-05 05-03 05-31",
+        2022: "04-18 12-26",
+        2023: "04-10 05-08 05-29",
+    },
+    "eurex": {
+        2015: "04-06 12-24 12-31",
+        2016: "03-28 12-26",
+        2017: "04-17 05-01 12-26",
+        2018: "04-02 05-01 12-31",
+        2019: "04-22 12-24 12-31",
+        2020: "04-13 05-01",
+        2021: "12-24",
+        2022: "12-26",
+        2023: "04-10 05-01 12-26",
+        2024: "04-01 05-01 12-24 12-26 12-31",
+        2025: "04-21 05-01 12-24 12-26 12-31",
+        2026: "04-06 05-01",
+    },
+}
+
+
+#: Half days per exchange: the moment (UTC) from which BOTH sides name the rest
+#: of the trading day closed, i.e. the later of
+#:
+#: * the exchange's early close. ``lse``: 12:30 London time on the last business
+#:   day before Christmas and before New Year.
+#: * the end of the published Dukascopy M1 bars. They stop at 12:00 in 2015
+#:   (before the close, so 12:30 counts), 12:31 in 2016 and 12:50 in 2020.
+#:
+#: Only days whose gap the coverage gate would otherwise refuse are listed.
+#: ``eurex`` has none: on 24 December 2020 it was closed all day while the CFD
+#: traded until 18:15, so the two sides disagree.
+_EARLY_CLOSES: Mapping[str, tuple[pd.Timestamp, ...]] = {
+    "lse": (
+        pd.Timestamp("2015-12-24T12:30Z"),
+        pd.Timestamp("2015-12-31T12:30Z"),
+        pd.Timestamp("2016-12-23T12:31Z"),
+        pd.Timestamp("2020-12-24T12:50Z"),
+        pd.Timestamp("2020-12-31T12:50Z"),
+    ),
+}
+
+
+@lru_cache(maxsize=256)
+def _good_friday(year: int) -> frozenset[dt.date]:
+    """Good Friday of ``year``. Cached: the pandas rule takes milliseconds and
+    the file validator asks once per gap."""
+    # Naive bounds by necessity: `Holiday.dates` is a naive-datetime API,
+    # the same constraint `shared.market_calendar.holidays` documents.
+    return frozenset(
+        moment.date()
+        for moment in GoodFriday.dates(
+            dt.datetime(year, 1, 1),  # noqa: DTZ001
+            dt.datetime(year, 12, 31),  # noqa: DTZ001
+        )
+    )
+
+
+@lru_cache(maxsize=32)
+def fx_week_closure_dates(
+    first: dt.date, last: dt.date, group: ClosureGroup
+) -> frozenset[dt.date]:
+    """Weekdays on which a 24x5 CFD ``group`` is closed for a holiday.
+
+    Counted in the hourly Dukascopy bars of the store (2016-2025, per New York
+    trading date). A day belongs to a group only if the group really closes on
+    it; a day that always trades would excuse a real data hole.
+
+    - ``"fx"``: 25 December and 1 January. All other days, Good Friday and
+      Easter Monday included, have 23-24 bars every year.
+    - ``"us_holidays"`` (metals, US indices, WTI): these two days, their
+      observed weekday when they fall on a weekend (Friday 24 or Monday
+      26 December, Monday 2 January), and Good Friday.
+    - ``"ice_brent"`` (Brent): the same days without Friday 24 December. ICE
+      moves a Sunday holiday to Monday, but on 24 December 2021 Brent traded a
+      short session while WTI was closed.
+    - ``"eu_index"``: 25 December, 1 January and Good Friday. The days around
+      them (24, 26 and 31 December, 2 January, Easter Monday) are closed in
+      some years and traded in others, so this group never excuses them.
+    - ``"xetra"`` (DAX), ``"lse"`` (FTSE 100), ``"eurex"`` (EURO STOXX 50): the
+      ``eu_index`` days plus the dates of ``_EXCHANGE_CLOSURES``.
+
+    Early closes (24 December, 31 December, Thanksgiving, ...) are not listed:
+    the venue trades on those days, so a series without them has a hole. The
+    coverage gate asks ``FxHolidayCalendar.early_close_interval`` for them.
+
+    Good Friday comes from ``pandas``' rule, so no table is kept by hand. Only
+    weekdays are returned: a weekend needs no subtraction.
+    """
+    if last < first:
+        return frozenset()
+    found: set[dt.date] = set()
+    for year in range(first.year - 1, last.year + 2):
+        christmas = dt.date(year, 12, 25)
+        new_year = dt.date(year, 1, 1)
+        found |= {christmas, new_year}
+        if group == "fx":
+            continue
+        found |= _good_friday(year)
+        if group in ("eu_index", "xetra", "lse", "eurex"):
+            found |= {
+                dt.date.fromisoformat(f"{year}-{day}")
+                for day in _EXCHANGE_CLOSURES.get(group, {}).get(year, "").split()
+            }
+            continue
+        if christmas.weekday() == 5 and group != "ice_brent":
+            found.add(dt.date(year, 12, 24))
+        if christmas.weekday() == 6:
+            found.add(dt.date(year, 12, 26))
+        if new_year.weekday() == 6:
+            found.add(dt.date(year, 1, 2))
+    return frozenset(day for day in found if first <= day <= last and day.weekday() < 5)
+
+
+def _subtract_intervals(
+    base: list[TradingInterval], cuts: list[TradingInterval]
+) -> list[TradingInterval]:
+    """``base`` without the time covered by ``cuts``, sorted by open."""
+    if not cuts:
+        return base
+    pieces: list[TradingInterval] = []
+    for iv in base:
+        spans = [(iv.open, iv.close)]
+        for cut in cuts:
+            nxt: list[tuple[pd.Timestamp, pd.Timestamp]] = []
+            for lo, hi in spans:
+                if cut.close <= lo or cut.open >= hi:
+                    nxt.append((lo, hi))
+                    continue
+                if lo < cut.open:
+                    nxt.append((lo, cut.open))
+                if hi > cut.close:
+                    nxt.append((cut.close, hi))
+            spans = nxt
+        pieces.extend(TradingInterval(lo, hi) for lo, hi in spans if hi > lo)
+    pieces.sort(key=lambda iv: iv.open)
+    return pieces
+
+
+class FxHolidayCalendar(FxWeekCalendar):
+    """``FxWeekCalendar`` minus the modeled 24x5 CFD holiday closures.
+
+    Every closure date removes the daily-bar window it labels —
+    ``[D-1 17:00, D 17:00)`` America/New_York, the same grid
+    ``FxWeekCalendar.daily_bar_dates`` uses — so a Christmas or New Year week
+    reads as a run of missing daily bars rather than a partial-day hole.
+
+    This calendar exists for the data coverage checks
+    (``data_tools.auto_download``). ``resolve_venue_calendar`` deliberately
+    keeps returning the plain ``FxWeekCalendar``: some feeds trade for a few
+    hours on a closure day, and session/staleness checks must not call them
+    closed.
+    """
+
+    def __init__(self, group: ClosureGroup) -> None:
+        super().__init__()
+        self.group: ClosureGroup = group
+        self.name = f"fx-24x5-holidays-{group}"
+
+    def closure_intervals(
+        self, start: pd.Timestamp, end: pd.Timestamp
+    ) -> list[TradingInterval]:
+        """The closures around ``[start, end]``, not clipped to it."""
+        first = as_utc_timestamp(start).tz_convert(self.zone).date() - dt.timedelta(days=2)
+        last = as_utc_timestamp(end).tz_convert(self.zone).date() + dt.timedelta(days=2)
+        intervals: list[TradingInterval] = []
+        for day in sorted(fx_week_closure_dates(first, last, self.group)):
+            open_local = dt.datetime.combine(
+                day - dt.timedelta(days=1), dt.time(17, 0), tzinfo=self.zone
+            )
+            close_local = dt.datetime.combine(day, dt.time(17, 0), tzinfo=self.zone)
+            intervals.append(
+                TradingInterval(
+                    pd.Timestamp(open_local.astimezone(UTC)),
+                    pd.Timestamp(close_local.astimezone(UTC)),
+                )
+            )
+        return intervals
+
+    def early_close_interval(
+        self, last_bar: pd.Timestamp, bar_length: pd.Timedelta
+    ) -> TradingInterval | None:
+        """The closed rest of a half day whose last bar opens at ``last_bar``.
+
+        ``None`` unless that bar is the one that reaches the early close: a series
+        that stops before it has a hole, and one that trades after it contradicts
+        the half day. Neither must be hidden.
+        """
+        last_bar = as_utc_timestamp(last_bar)
+        for close in _EARLY_CLOSES.get(self.group, ()):
+            day_end = pd.Timestamp(
+                dt.datetime.combine(close.date(), dt.time(17, 0), tzinfo=self.zone)
+            ).tz_convert(UTC)
+            if close - bar_length <= last_bar < close:
+                return TradingInterval(close, day_end)
+        return None
+
+    def trading_intervals(
+        self, start: pd.Timestamp, end: pd.Timestamp
+    ) -> list[TradingInterval]:
+        return _subtract_intervals(
+            super().trading_intervals(start, end), self.closure_intervals(start, end)
+        )
+
+    def daily_bar_dates(self, start: pd.Timestamp, end: pd.Timestamp) -> set[dt.date]:
+        return super().daily_bar_dates(start, end) - self.closure_dates(start, end)
+
+    def daily_bar_date(self, ts: pd.Timestamp) -> dt.date | None:
+        day = super().daily_bar_date(ts)
+        return None if day in self.closure_dates(ts, ts) else day
+
+    def closure_dates(self, start: pd.Timestamp, end: pd.Timestamp) -> frozenset[dt.date]:
+        """The closure dates of the group around ``[start, end]``."""
+        first = as_utc_timestamp(start).date() - dt.timedelta(days=2)
+        last = as_utc_timestamp(end).date() + dt.timedelta(days=2)
+        return fx_week_closure_dates(first, last, self.group)
+
+
+#: Open time a daily window may keep and still count as closed, in minutes. The
+#: published gold schedule opens at 18:01 on Sunday but at 18:00 on other days,
+#: so its daily windows overlap the next session by one minute.
+_DAILY_WINDOW_SKEW_MINUTES = 5.0
+
+
+class ClosedVenueCalendar(VenueCalendar):
+    """A broker schedule minus the holiday closures of a 24x5 CFD group.
+
+    The schedule keeps deciding the week, the daily break and the daily
+    rollover; ``closures`` only takes its holidays out.
+    """
+
+    def __init__(self, venue: BrokerScheduleCalendar, closures: FxHolidayCalendar) -> None:
+        self.venue = venue
+        self.closures = closures
+        self.name = f"{venue.name}-holidays-{closures.group}"
+        self.source = venue.source
+        self.grid_anchor = venue.grid_anchor
+
+    def trading_intervals(
+        self, start: pd.Timestamp, end: pd.Timestamp
+    ) -> list[TradingInterval]:
+        return _subtract_intervals(
+            self.venue.trading_intervals(start, end),
+            self.closures.closure_intervals(start, end),
+        )
+
+    def daily_bar_dates(self, start: pd.Timestamp, end: pd.Timestamp) -> set[dt.date]:
+        return {
+            day
+            for day in self.venue.daily_bar_dates(start, end)
+            if self._owes_daily_bar(day)
+        }
+
+    def daily_bar_date(self, ts: pd.Timestamp) -> dt.date | None:
+        day = self.venue.daily_bar_date(ts)
+        return day if day is not None and self._owes_daily_bar(day) else None
+
+    def _owes_daily_bar(self, day: dt.date) -> bool:
+        # A closure runs 17:00-17:00 New York. A venue with another rollover
+        # can stay open for part of its day and then still owes the bar.
+        return (
+            self.trading_minutes_between(*self.venue.daily_window(day))
+            > _DAILY_WINDOW_SKEW_MINUTES
+        )
+
+
 class NyseCalendar(VenueCalendar):
     """US equity regular sessions via shared.market_calendar."""
 
@@ -366,8 +670,8 @@ class NyseCalendar(VenueCalendar):
     def trading_intervals(
         self, start: pd.Timestamp, end: pd.Timestamp
     ) -> list[TradingInterval]:
-        start = _as_utc(start)
-        end = _as_utc(end)
+        start = as_utc_timestamp(start)
+        end = as_utc_timestamp(end)
         if end <= start:
             return []
         first_day = start.tz_convert(market_calendar.US_EASTERN).date() - dt.timedelta(days=1)
@@ -438,8 +742,8 @@ class ExchangeSessionCalendar(VenueCalendar):
             )
 
     def covers_window(self, start: pd.Timestamp, end: pd.Timestamp) -> bool:
-        start = _as_utc(start)
-        end = _as_utc(end)
+        start = as_utc_timestamp(start)
+        end = as_utc_timestamp(end)
         # A window is covered only when ONE fetched range contains it whole;
         # spanning two disjoint ranges proves nothing about the gap between.
         return any(
@@ -449,8 +753,8 @@ class ExchangeSessionCalendar(VenueCalendar):
     def trading_intervals(
         self, start: pd.Timestamp, end: pd.Timestamp
     ) -> list[TradingInterval]:
-        start = _as_utc(start)
-        end = _as_utc(end)
+        start = as_utc_timestamp(start)
+        end = as_utc_timestamp(end)
         if end <= start or not self.sessions:
             return []
         first_day = start.tz_convert(self.zone).date() - dt.timedelta(days=1)
@@ -663,8 +967,8 @@ class BrokerScheduleCalendar(VenueCalendar):
     def trading_intervals(
         self, start: pd.Timestamp, end: pd.Timestamp
     ) -> list[TradingInterval]:
-        start = _as_utc(start)
-        end = _as_utc(end)
+        start = as_utc_timestamp(start)
+        end = as_utc_timestamp(end)
         if end <= start or not self.intervals:
             return []
         holidays = self._holiday_blocks(start, end)
@@ -723,7 +1027,7 @@ class BrokerScheduleCalendar(VenueCalendar):
         seconds = first_open % 86_400
         return dt.time(seconds // 3600, (seconds % 3600) // 60, seconds % 60)
 
-    def _daily_window(self, day: dt.date) -> tuple[pd.Timestamp, pd.Timestamp]:
+    def daily_window(self, day: dt.date) -> tuple[pd.Timestamp, pd.Timestamp]:
         """``(open, close)`` UTC instants of the daily bar labelled ``day``."""
         close_local = dt.datetime.combine(day, self._daily_anchor(), tzinfo=self.zone)
         open_local = close_local - dt.timedelta(days=1)
@@ -733,14 +1037,14 @@ class BrokerScheduleCalendar(VenueCalendar):
         )
 
     def daily_bar_dates(self, start: pd.Timestamp, end: pd.Timestamp) -> set[dt.date]:
-        start = _as_utc(start)
-        end = _as_utc(end)
+        start = as_utc_timestamp(start)
+        end = as_utc_timestamp(end)
         dates: set[dt.date] = set()
         first_day = start.tz_convert(self.zone).date() - dt.timedelta(days=2)
         last_day = end.tz_convert(self.zone).date() + dt.timedelta(days=2)
         day = first_day
         while day <= last_day:
-            lo, hi = self._daily_window(day)
+            lo, hi = self.daily_window(day)
             # A daily bar can only exist once its window has closed inside
             # the segment; a window still open at ``end`` is not expected.
             if hi <= end and hi > start:
@@ -752,7 +1056,7 @@ class BrokerScheduleCalendar(VenueCalendar):
         return dates
 
     def daily_bar_date(self, ts: pd.Timestamp) -> dt.date | None:
-        ts = _as_utc(ts)
+        ts = as_utc_timestamp(ts)
         local_day = ts.tz_convert(self.zone).date()
         for day in (
             local_day - dt.timedelta(days=2),
@@ -761,7 +1065,7 @@ class BrokerScheduleCalendar(VenueCalendar):
             local_day + dt.timedelta(days=1),
             local_day + dt.timedelta(days=2),
         ):
-            lo, hi = self._daily_window(day)
+            lo, hi = self.daily_window(day)
             # Half-open [lo, hi): daily bars are stamped at their OPEN, so a
             # stamp exactly on the rollover belongs to the window starting
             # there. A stamp inside a window with no trading at all is
@@ -819,6 +1123,8 @@ def us_holiday_tolerant_calendar(
     calendar: VenueCalendar,
     start: pd.Timestamp,
     end: pd.Timestamp,
+    *,
+    exclude: frozenset[dt.date] = frozenset(),
 ) -> VenueCalendar:
     """Calendar treating plausible US-market closure dates as closed.
 
@@ -830,24 +1136,18 @@ def us_holiday_tolerant_calendar(
     metals/index/energy CFDs largely follow it, and for FX it is a documented
     over-approximation (a real one-day hole on e.g. July 4 would be excused;
     multi-day holes still fail). Every other calendar type is returned
-    unchanged.
+    unchanged. ``exclude`` names dates the caller models itself, with exact
+    closing times instead of a whole local day.
     """
     if not isinstance(calendar, BrokerScheduleCalendar):
         return calendar
-    first = _as_utc(start).date() - dt.timedelta(days=1)
-    last = _as_utc(end).date() + dt.timedelta(days=1)
-    plausible = market_calendar.holidays(first, last)
+    first = as_utc_timestamp(start).date() - dt.timedelta(days=1)
+    last = as_utc_timestamp(end).date() + dt.timedelta(days=1)
+    plausible = market_calendar.holidays(first, last) - exclude
     if not plausible:
         return calendar
     tolerant = calendar.with_extra_closures(plausible)
     return tolerant
-
-
-def _as_utc(ts: pd.Timestamp) -> pd.Timestamp:
-    ts = pd.Timestamp(ts)
-    if ts.tzinfo is None:
-        return ts.tz_localize(UTC)
-    return ts.tz_convert(UTC)
 
 
 def _normalise_holidays(raw: Iterable[Any]) -> list[dict[str, Any]]:
@@ -912,6 +1212,7 @@ CRYPTO_ASSET_CLASSES = frozenset({"crypto", "cryptocurrency"})
 METALS_ASSET_CLASSES = frozenset({"metals", "metal", "xau", "xag", "xpt", "xpd"})
 INDEX_ASSET_CLASSES = frozenset({"index", "indices", "idx"})
 FUTURES_ASSET_CLASSES = frozenset({"futures", "future"})
+ENERGY_ASSET_CLASSES = frozenset({"energy"})
 US_EQUITY_ASSET_CLASSES = frozenset(
     {"equity", "equities", "stock", "stocks", "etf", "etfs"}
 )
@@ -924,13 +1225,13 @@ BROKER_CFD_ASSET_CLASSES = frozenset(
     METALS_ASSET_CLASSES
     | INDEX_ASSET_CLASSES
     | FUTURES_ASSET_CLASSES
-    | {"energy", "volatility", "commodity", "commodities"}
+    | ENERGY_ASSET_CLASSES
+    | {"volatility", "commodity", "commodities"}
 )
 
-#: ISO-4217-style currency codes for strict FX pair shapes.  Mirrors the
-#: cTrader fallback table in ``live_runner/ctrader_adapter.py``; a six-letter
-#: symbol is FX only when BOTH halves are currency codes, so ``NVIDIA`` or
-#: ``GOLD`` can never pass.
+#: ISO-4217-style currency codes for strict FX pair shapes, also the cTrader
+#: adapter's fallback scale table; a six-letter symbol is FX only when BOTH
+#: halves are currency codes, so ``NVIDIA`` or ``GOLD`` can never pass.
 FX_CURRENCY_CODES = frozenset(
     {
         "AUD", "BRL", "CAD", "CHF", "CNH", "CNY", "CZK", "DKK", "EUR",
@@ -940,55 +1241,92 @@ FX_CURRENCY_CODES = frozenset(
     }
 )
 
-#: Known crypto bases for strict crypto-pair shapes: the union of the Alpaca
-#: allowlist (``live_runner/symbol_class.py``) and the cTrader fallback bases.
-#: ``split_crypto_pair`` alone accepts ANY ``XXX/USD`` shape, which would
-#: classify ``EUR/USD`` and ``XAUUSD`` as crypto.
-CRYPTO_BASES = frozenset(
+#: Crypto bases cTrader brokers list as six-letter pairs (``BTCUSD``, ``ETHUSD``).
+CTRADER_CRYPTO_BASES = frozenset(
     {
-        "AAVE", "ADA", "ALGO", "APT", "ARB", "ATOM", "AVAX", "BAT", "BCH",
-        "BNB", "BTC", "CRV", "DASH", "DOGE", "DOT", "EOS", "ETC", "ETH",
-        "FIL", "GRT", "HBAR", "INJ", "LTC", "LINK", "MANA", "MATIC", "MKR",
-        "NEAR", "OP", "PEPE", "SHIB", "SNX", "SOL", "SUI", "SUSHI", "SAND",
-        "TRUMP", "TRX", "UNI", "USDT", "VET", "XLM", "XMR", "XRP", "XTZ",
-        "YFI", "ZEC",
+        "BTC", "ETH", "XRP", "LTC", "BCH", "DOT", "LINK", "XLM", "ADA",
+        "DOGE", "SOL", "AVAX", "MATIC", "TRX", "ETC", "FIL", "ATOM",
+        "NEAR", "ARB", "OP", "INJ", "SUI", "UNI", "APT", "HBAR", "VET",
+        "ALGO", "SAND", "MANA", "XTZ", "EOS", "AAVE", "SNX", "ZEC",
+        "DASH", "XMR", "BNB",
     }
 )
 
-_US_EQUITY_TICKER_RE = re.compile(r"^[A-Z]{1,5}(?:[.\-][A-Z]{1,2})?$")
-
-
-def _dukascopy_symbol_config() -> Mapping[str, Any]:
-    """``SYMBOL_CONFIG`` from the Dukascopy downloader, or ``{}`` on failure.
-
-    The import is lazy and failures are logged rather than swallowed: a
-    missing config degrades symbol-shape resolution to the strict heuristics
-    below instead of silently changing the venue.
-    """
-    try:
-        from data_tools.dukascopy.native import SYMBOL_CONFIG
-    except Exception:
-        logger.warning(
-            "dukascopy SYMBOL_CONFIG unavailable; venue resolution uses "
-            "symbol-shape heuristics only",
-            exc_info=True,
-        )
-        return {}
-    return SYMBOL_CONFIG
+#: Known crypto bases for strict crypto-pair shapes: every base a broker adapter
+#: trades, plus ``USDT``. ``split_crypto_pair`` alone accepts ANY ``XXX/USD``
+#: shape, which would classify ``EUR/USD`` and ``XAUUSD`` as crypto.
+CRYPTO_BASES = ALPACA_CRYPTO_BASES | CTRADER_CRYPTO_BASES | {"USDT"}
 
 
 def _config_asset_class(symbol: str) -> str:
     """Declared asset class for ``symbol`` in Dukascopy's SYMBOL_CONFIG."""
-    config = _dukascopy_symbol_config()
-    entry = config.get(symbol) or config.get(symbol.replace("/", ""))
-    if not isinstance(entry, Mapping):
-        return ""
-    return str(entry.get("asset_class") or "").strip().lower()
+    entry = SYMBOL_CONFIG.get(symbol) or SYMBOL_CONFIG.get(symbol.replace("/", ""))
+    return entry["asset_class"] if entry else ""
+
+
+def dukascopy_asset_class(symbol: str) -> str:
+    """Public wrapper for the Dukascopy SYMBOL_CONFIG asset class."""
+    return _config_asset_class(symbol)
+
+
+#: European index CFDs, under every spelling the pipeline uses, with their
+#: closure group. France, Spain and Switzerland have no stored bars, so only
+#: the common ``eu_index`` days apply.
+_EU_INDEX_SYMBOLS: Mapping[str, ClosureGroup] = {
+    "DAX": "xetra", "DEUIDXEUR": "xetra",
+    "FTSE100": "lse", "GBRIDXGBP": "lse",
+    "EURO50": "eurex", "EUSIDXEUR": "eurex",
+    "FRAIDXEUR": "eu_index", "ESPIDXEUR": "eu_index", "CHEIDXCHF": "eu_index",
+}
+
+#: US index CFDs, under every spelling the pipeline uses.
+_US_INDEX_SYMBOLS = frozenset(
+    {
+        "NAS100", "US100", "USTEC", "USATECHIDXUSD",
+        "SP500", "US500", "USA500IDXUSD",
+        "US30", "USA30IDXUSD",
+    }
+)
+
+
+#: WTI crude oil CFDs (NYMEX hours), under every spelling the pipeline uses.
+_WTI_SYMBOLS = frozenset({"CRUDE", "USOIL", "LIGHTCMDUSD"})
+
+#: Brent crude oil CFDs (ICE hours), under every spelling the pipeline uses.
+_BRENT_SYMBOLS = frozenset({"BRENT", "UKOIL", "BRENTCMDUSD"})
+
+
+def closure_group(symbol: str, asset_classes: Iterable[str]) -> ClosureGroup | None:
+    """Which closure list applies to a 24x5 CFD, or ``None`` if none does.
+
+    An index gets a list only if it is known to be a European or a US one. Any
+    other index is refused rather than excused: Tokyo, for example, trades on
+    25 December and Good Friday. Energy works the same way: only WTI and Brent
+    have a list, gas and diesel do not.
+    """
+    classes = frozenset(asset_classes)
+    if not classes:
+        return None
+    if classes <= FOREX_ASSET_CLASSES:
+        return "fx"
+    if classes <= METALS_ASSET_CLASSES:
+        return "us_holidays"
+    if classes <= INDEX_ASSET_CLASSES:
+        name = symbol.strip().upper()
+        if name in _EU_INDEX_SYMBOLS:
+            return _EU_INDEX_SYMBOLS[name]
+        if name in _US_INDEX_SYMBOLS:
+            return "us_holidays"
+    if classes <= ENERGY_ASSET_CLASSES:
+        name = symbol.strip().upper()
+        if name in _WTI_SYMBOLS:
+            return "us_holidays"
+        if name in _BRENT_SYMBOLS:
+            return "ice_brent"
+    return None
 
 
 def _is_crypto_symbol(symbol: str) -> bool:
-    from shared.alpaca_symbols import split_crypto_pair
-
     pair = split_crypto_pair(symbol)
     return pair is not None and pair[0] in CRYPTO_BASES
 
@@ -1010,7 +1348,7 @@ def is_fx_pair(symbol: str) -> bool:
 
 
 def _is_us_equity_symbol(symbol: str) -> bool:
-    return _US_EQUITY_TICKER_RE.fullmatch(str(symbol or "").strip().upper()) is not None
+    return US_EQUITY_TICKER_RE.fullmatch(str(symbol or "").strip().upper()) is not None
 
 
 #: Only broker sources with a cache writer may appear in cache paths; the
