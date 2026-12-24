@@ -151,8 +151,6 @@ def test_a_partial_target_fill_makes_the_next_tick_act(
     monkeypatch, event, order_type, due
 ) -> None:
     _, adapter, _, entry_id, _ = _bare_remainder(monkeypatch)
-    adapter._expired_stop_heal_last_run = 1.0
-
     async def _booked(*_args, **_kwargs) -> None:
         return None
 
@@ -162,4 +160,100 @@ def test_a_partial_target_fill_makes_the_next_tick_act(
     monkeypatch.setattr(adapter, "_trade_update_fill_order", lambda _d: (event, order, "x"))
     monkeypatch.setattr(adapter, "_parent_signal_id_for_broker_order", lambda _i: entry_id)
     asyncio.run(adapter._on_trade_update(SimpleNamespace()))
-    assert (adapter._expired_stop_heal_last_run == float("-inf")) is due
+    assert adapter._partial_target_pending is due
+
+
+def test_a_slow_cancel_does_not_delay_the_close(monkeypatch) -> None:
+    """The close waits for the target to leave the book instead of giving up."""
+    client, adapter, _, _, target = _bare_remainder(
+        monkeypatch, quote_bid=140.0, quote_ask=140.2
+    )
+    reads = 0
+    real_book = adapter._working_book_on_symbol
+
+    async def _book(*args):
+        nonlocal reads
+        if client.cancelled:
+            reads += 1
+            if reads < 3:
+                return [target]
+        return await real_book(*args)
+
+    monkeypatch.setattr(adapter, "_working_book_on_symbol", _book)
+    _run_heal(adapter)
+    assert [float(request.qty) for request in client.submitted] == [HELD]
+
+
+@pytest.mark.parametrize(("qty", "alerted"), [(HELD, False), (10.0, True)])
+def test_nothing_is_placed_beside_a_stop_that_is_done_for_the_day(
+    monkeypatch, caplog, qty, alerted
+) -> None:
+    client, adapter, _, _, _ = _bare_remainder(monkeypatch)
+    client.parents.append(
+        _FakeOrder(
+            "resumes-1", SYMBOL, "sell", order_type="stop", qty=qty, stop_price=141.0,
+            status="done_for_day",
+        )
+    )
+    with caplog.at_level("ERROR"):
+        _run_heal(adapter)
+    assert client.cancelled == []
+    assert client.submitted == []
+    assert ("stop_already_working" in _reasons(caplog)) is alerted
+
+
+def test_a_small_stop_of_another_bracket_does_not_hide_the_bare_shares(
+    monkeypatch, caplog
+) -> None:
+    client, adapter, _, entry_id, _ = _bare_remainder(monkeypatch)
+    client.orders.append(
+        _FakeOrder(
+            "other-1", SYMBOL, "sell", order_type="stop", qty=10.0, stop_price=141.0,
+            client_order_id=f"{entry_id}-reprotect-other",
+        )
+    )
+    with caplog.at_level("ERROR"):
+        _run_heal(adapter)
+    assert client.cancelled == []
+    assert "partial_target_uncovered" in _reasons(caplog)
+
+
+@pytest.mark.parametrize("status", ["new", "done_for_day"])
+def test_the_target_counts_by_its_fill_not_by_its_status(monkeypatch, status) -> None:
+    client, adapter, _, _, target = _bare_remainder(monkeypatch)
+    target.status = status
+    _run_heal(adapter)
+    assert client.cancelled == ["target-1"]
+    (request,) = client.submitted
+    assert float(request.qty) == HELD
+    assert float(request.take_profit.limit_price) == 160.0
+
+
+def test_a_small_attributed_stop_done_for_the_day_does_not_hide_the_bare_shares(
+    monkeypatch, caplog
+) -> None:
+    client, adapter, _, entry_id, _ = _bare_remainder(monkeypatch)
+    client.parents.append(
+        _FakeOrder(
+            "resumes-1", SYMBOL, "sell", order_type="stop", qty=10.0, stop_price=141.0,
+            status="done_for_day", client_order_id=f"{entry_id}-reprotect-other",
+        )
+    )
+    with caplog.at_level("ERROR"):
+        _run_heal(adapter)
+    assert client.cancelled == []
+    assert "partial_target_uncovered" in _reasons(caplog)
+
+
+def test_a_blocked_remainder_is_tried_again_on_the_next_tick(monkeypatch) -> None:
+    """The ledger can lag the fill; five minutes without a stop is too long."""
+    client, adapter, _, _, _ = _bare_remainder(monkeypatch, ledger_qty=ENTRY_QTY)
+    _run_heal(adapter)
+    assert client.submitted == []
+    monkeypatch.setattr(
+        "live_runner.alpaca_adapter.get_account_net_filled_qty_by_deployment",
+        lambda _account, _symbol: {"dep-1": HELD},
+    )
+    asyncio.run(adapter.maintain_protective_stops())
+    assert [float(request.qty) for request in client.submitted] == [HELD]
+    assert adapter._partial_target_pending is False

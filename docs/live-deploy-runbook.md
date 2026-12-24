@@ -426,7 +426,9 @@ opt-in is refused the same way. There is no path where the mode is silently igno
   held shares at the recorded levels, or closes them at market when the stop is already through it
   (`live_runner/alpaca_adapter.py::_partly_filled_target`; audit outcome
   `oco_replaced_after_partial_take_profit`, alert `expired_entry_stop_reprotect`). Until that tick,
-  about a minute, the shares have no stop. The resize: `live_runner/trailing_stops.py::LiveTrailingStopManager._resize_stop`
+  about a minute, the shares have no stop; a blocked attempt is repeated every tick. When another
+  bracket's stop or one that is `done_for_day` stands in the way, nothing is placed and an ERROR
+  (`partial_target_uncovered` or `stop_already_working`) asks for a stop by hand. The resize: `live_runner/trailing_stops.py::LiveTrailingStopManager._resize_stop`
   calls `live_runner/alpaca_adapter.py::AlpacaLiveAdapter.resize_protective_stop` under the
   shutdown drain guard, which runs the protective-stop maintenance's aged-stop replacement
   (`live_runner/alpaca_adapter.py::AlpacaLiveAdapter._replace_expiring_stop`) on that one stop.
