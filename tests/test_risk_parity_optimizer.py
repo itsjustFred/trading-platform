@@ -66,3 +66,16 @@ def test_candidate_universes_are_deterministic_and_deduped() -> None:
         ["SPY", "GLD"],
         ["TLT", "GLD"],
     ]
+
+
+def test_a_flat_asset_does_not_turn_the_correlation_penalty_into_a_bonus() -> None:
+    """A halted series has no correlation; its diagonal is still 1, so the average is 0."""
+    returns = np.array([[0.0, 0.01], [0.0, -0.02], [0.0, 0.015], [0.0, 0.004]])
+
+    selection = score_risk_parity_universe(["HALTED", "SPY"], returns)
+
+    assert selection.avg_abs_correlation == 0.0
+    risk_error = sum((value - 0.5) ** 2 for value in selection.risk_contributions.values())
+    assert selection.score == pytest.approx(
+        0.35 * selection.diversification_ratio - 2.0 * risk_error
+    )
