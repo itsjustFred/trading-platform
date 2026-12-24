@@ -196,9 +196,10 @@ def calculate_risk_parity_weights(
 def detect_correlation_regime(returns_matrix: np.ndarray) -> str:
     """Classify correlation regime based on recent vs historical avg correlation.
 
-    An asset that does not move in one of the two windows has no correlation
-    there. It is left out of both averages: its NaN would make every comparison
-    false and report ``normal`` in a crisis (#918).
+    An asset without a defined correlation in one of the two windows (it did not
+    move in the recent one, or a return is missing) is left out of both averages:
+    its NaN would make every comparison false and report ``normal`` in a crisis
+    (#918).
     """
     with np.errstate(divide="ignore", invalid="ignore"):
         corr_recent = np.atleast_2d(np.corrcoef(returns_matrix[:, -30:]))

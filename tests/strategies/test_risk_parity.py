@@ -102,6 +102,17 @@ def test_a_flat_asset_does_not_switch_off_the_correlation_regime(flat_from):
     assert detect_correlation_regime(np.vstack([moving, halted])) == "crisis"
 
 
+def test_an_asset_with_a_missing_old_return_does_not_switch_off_the_regime():
+    """Complete in the recent window, but without a correlation over the whole one."""
+    historical = _factor_returns(5, 60, beta=0.5, noise=0.008)
+    recent_crisis = _factor_returns(5, 30, beta=0.95, noise=0.002)
+    moving = np.hstack([historical, recent_crisis])
+    listed_later = np.random.default_rng(5).normal(0, 0.01, 90)
+    listed_later[0] = np.nan
+
+    assert detect_correlation_regime(np.vstack([moving, listed_later])) == "crisis"
+
+
 def test_the_correlation_regime_needs_two_moving_assets():
     lone = np.vstack([np.zeros(90), np.random.default_rng(5).normal(0, 0.01, 90)])
 

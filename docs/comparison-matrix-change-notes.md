@@ -285,9 +285,9 @@ shape is covered by unit tests instead of by this matrix.
 
 - Changed behavior, protected files:
   - `scripts/run_risk_parity_backtest.py::detect_correlation_regime`: an asset
-    without any price change in the recent (30 bars) or the full window is left
-    out of both correlation averages. Before, its undefined correlation made
-    both averages NaN and the regime always `normal`. With fewer than two moving
+    without any price change in the recent window (30 bars), or with a missing
+    return in either window, is left out of both correlation averages. Before,
+    its undefined correlation made an average NaN and the regime always `normal`. With fewer than two moving
     assets the regime stays `normal`.
   - Focused tests: `tests/strategies/test_risk_parity.py`.
 - Why: one halted asset switched the crisis detection off.
