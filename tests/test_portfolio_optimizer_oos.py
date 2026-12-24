@@ -705,6 +705,42 @@ def test_load_strategy_equity_reads_sqlite_first(isolated_db_sandbox) -> None:
     assert points[0].time == 1704067200
 
 
+@pytest.mark.parametrize("window", [{}, {"start_date": "2024-01-05"}])
+def test_optimize_portfolio_allocation_refuses_a_stored_loss_breaker_run(
+    isolated_db_sandbox, window
+) -> None:
+    """#658: the stored curve was gated on its own, the combined account never is."""
+    import runner.portfolio_optimizer as po_module
+
+    symbol_limits = {"enabled": True, "daily_loss_fraction": 0.05}
+    for backtest_id, rules in (
+        ("plain", {"trailing": {"SYM": {}}}),
+        ("gated", {"loss_breaker": {"SYM": symbol_limits}}),
+    ):
+        _backtest_store.save_result_to_sqlite(
+            BacktestResult(
+                meta=BacktestMeta(
+                    id=backtest_id,
+                    created_at="2026-01-01T00:00:00+00:00",
+                    engine="native",
+                    strategies=[backtest_id],
+                    backtest_start="2024-01-01",
+                    backtest_end="2024-01-28",
+                    data={"symbols": ["SYM"], "timeframes": ["1d"], "rules": rules},
+                ),
+                trades=[],
+                equity_curve=[
+                    EquityPoint(time=f"2024-01-{day:02d}T00:00:00+00:00", equity=1000.0 + day)
+                    for day in range(1, 29)
+                ],
+            )
+        )
+
+    assert po_module._load_strategy_equity("plain")
+    with pytest.raises(ValueError, match=r"'gated' ran with rules\.loss_breaker"):
+        po_module.optimize_portfolio_allocation(["plain", "gated"], n_trials=1, **window)
+
+
 def _job_spec(index: int):
     from runner.job import JobSpec
 
