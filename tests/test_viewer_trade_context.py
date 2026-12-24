@@ -8,9 +8,11 @@ out-of-window indicator point must be dropped instead of raising NameError.
 from __future__ import annotations
 
 import pandas as pd
+import pytest
 
 import viewer.http_helpers
 import viewer.routers.backtests
+from shared.indicators import ema
 from shared.models import BacktestMeta, BacktestResult, IndicatorSeries, Trade, TradeExit
 
 
@@ -126,3 +128,47 @@ def test_trade_context_endpoint_still_serves_symbol_and_totals(viewer_client, mo
     assert payload["total_trades"] == 1
     assert payload["trade"]["nr"] == 1
     assert payload["drawings"] == []
+
+
+def test_trade_context_indicators_use_the_whole_history(monkeypatch):
+    """The line of a long average must be the strategy's, not one started just before the window."""
+    bars = 3_000
+    close = pd.Series([100.0 + (i % 700) * 0.1 for i in range(bars)])
+    frame = pd.DataFrame(
+        {
+            "timestamp": pd.date_range("2021-01-01", periods=bars, freq="h", tz="UTC"),
+            "open": close,
+            "high": close + 1.0,
+            "low": close - 1.0,
+            "close": close,
+            "volume": 1000.0,
+        }
+    )
+    entry_time = frame["timestamp"].iloc[2_500]
+    trade = _trade()
+    trade.entry_time = entry_time.isoformat()
+    result = _result()
+    result.trades = [trade]
+    result.indicators = []
+    routes = viewer.routers.backtests
+    monkeypatch.setattr(viewer.http_helpers, "_load_result", lambda _backtest_id: result)
+    monkeypatch.setattr(
+        routes, "_load_symbol_ohlcv_with_details", lambda *_args, **_kwargs: (frame, None)
+    )
+    monkeypatch.setattr(
+        routes, "_detect_indicators_for_result", lambda _result: [{"kind": "EMA", "period": 200}]
+    )
+
+    payload = routes._trade_context_payload("trade-context-demo", 1)
+
+    shown = [row["time"] for row in payload["ohlcv"]]
+    expected = {
+        stamp.timestamp(): value
+        for stamp, value in zip(
+            frame["timestamp"], ema(close, 200, seed="first", min_periods=200), strict=True
+        )
+    }
+    (line,) = payload["indicators"]
+    assert [point["time"] for point in line["data"]] == shown
+    for point in line["data"]:
+        assert point["value"] == pytest.approx(expected[point["time"]], abs=1e-5)

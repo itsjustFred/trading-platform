@@ -24,16 +24,15 @@ from runner.grid_identity import (
     strategy_source_sha256,
 )
 from shared import ohlcv_store
+from tests.helpers import write_ohlcv
 
 
 def _write_frame(data_dir: Path, source: str, *, periods: int = 5) -> Path:
-    """One AAPL/1d dataset under ``data_dir`` via the manifest store."""
+    """One AAPL/1d dataset under ``data_dir`` via the shared fixture helper."""
     closes = [float(index + 1) for index in range(periods)]
-    return ohlcv_store.write_frame(
+    return write_ohlcv(
         data_dir,
-        source,
         "AAPL",
-        "1d",
         pd.DataFrame(
             {
                 "timestamp": pd.date_range(
@@ -46,8 +45,9 @@ def _write_frame(data_dir: Path, source: str, *, periods: int = 5) -> Path:
                 "volume": [1.0] * periods,
             }
         ),
+        timeframe="1d",
+        source=source,
         asset_class="equity",
-        region="US",
     )
 
 

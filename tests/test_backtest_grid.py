@@ -11,6 +11,7 @@ from runner.backtest_grid import (
     run_backtest_grid,
     run_one_backtest,
 )
+from tests.helpers import write_ohlcv
 
 
 def test_parse_and_normalize_grid_inputs():
@@ -739,17 +740,13 @@ def test_grid_tasks_carry_keep_indicators(tmp_path, monkeypatch):
 
 
 def _write_frame(data_dir, source: str = "yfinance", *, periods: int = 5):
-    """One AAPL/1d dataset under ``data_dir`` via the manifest store."""
+    """One AAPL/1d dataset under ``data_dir`` via the shared fixture helper."""
     import pandas as pd
 
-    from shared import ohlcv_store
-
     closes = [float(index + 1) for index in range(periods)]
-    return ohlcv_store.write_frame(
+    return write_ohlcv(
         data_dir,
-        source,
         "AAPL",
-        "1d",
         pd.DataFrame(
             {
                 "timestamp": pd.date_range(
@@ -762,8 +759,9 @@ def _write_frame(data_dir, source: str = "yfinance", *, periods: int = 5):
                 "volume": [1.0] * periods,
             }
         ),
+        timeframe="1d",
+        source=source,
         asset_class="equity",
-        region="US",
     )
 
 
