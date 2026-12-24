@@ -3382,8 +3382,9 @@ class CTraderLiveAdapter(BaseLiveAdapter, CTraderBrokerCloseScan):
         if order is None:
             return None
         trade_data = getattr(order, "tradeData", None)
-        # Informational only (never sizes or caps anything): an unreadable requested volume is
-        # the same "unknown" as an absent one, and ``None`` says so without inventing a size.
+        # Never sizes or caps anything, but decides whether a reconnect still asks the broker about
+        # the order (``list_fully_filled_live_signal_ids``): an unreadable requested volume is the
+        # same "unknown" as an absent one, and ``None`` keeps the order in that pass.
         volume = _payload.read_usable_float(getattr(trade_data, "volume", None))
         if volume is None:
             return None
