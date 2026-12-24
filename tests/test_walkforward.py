@@ -520,7 +520,7 @@ def test_aggregate_oos_metrics_skips_returns_across_missing_days() -> None:
         [{"oos_equity_curve": curve}]
     )
 
-    assert sharpe == pytest.approx(0.0)
+    assert sharpe is None  # two equal returns: no dispersion, no Sharpe (#282)
     assert drawdown == pytest.approx(0.0)
 
 
@@ -535,7 +535,7 @@ def test_aggregate_oos_metrics_keeps_returns_across_weekends() -> None:
         [{"oos_equity_curve": curve}]
     )
 
-    assert sharpe == pytest.approx(0.0)
+    assert sharpe is None  # two equal returns: no dispersion, no Sharpe (#282)
     assert drawdown == pytest.approx(0.0)
 
 
@@ -588,7 +588,7 @@ def test_aggregate_oos_metrics_uses_daily_closes_and_epoch_seconds() -> None:
     ]
     returns = [110.0 / 100.0 - 1.0, 120.0 / 110.0 - 1.0, 121.0 / 120.0 - 1.0]
     mean = sum(returns) / len(returns)
-    std = math.sqrt(sum((value - mean) ** 2 for value in returns) / len(returns))
+    std = math.sqrt(sum((value - mean) ** 2 for value in returns) / (len(returns) - 1))
     expected = mean / std * math.sqrt(252.0)
 
     sharpe, drawdown = wf_module._aggregate_oos_metrics(
@@ -693,15 +693,87 @@ def test_a_skipped_fold_does_not_decide_the_annualisation() -> None:
 
 
 @pytest.mark.parametrize("periods", [252.0, 365.0])
-def test_a_flat_aggregate_curve_has_a_zero_sharpe(periods: float) -> None:
-    """No variance means no Sharpe to divide by, not a crash."""
+def test_a_flat_aggregate_curve_has_no_sharpe(periods: float) -> None:
+    """No variance means no Sharpe, as in the fold itself (#282); the drawdown is a real 0."""
     fold = {
         "oos_equity_curve": [
             {"time": day, "equity": 100.0} for day in ("2020-01-06", "2020-01-07", "2020-01-08")
         ],
         "oos_stats": {"equity_return_periods_per_year": periods},
     }
-    assert wf_module._aggregate_oos_metrics([fold, fold]) == (0.0, 0.0)
+    assert wf_module._aggregate_oos_metrics([fold, fold]) == (None, 0.0)
+
+
+def test_constant_recorded_returns_have_no_aggregate_sharpe() -> None:
+    fold = {
+        "oos_equity_curve": _AGGREGATE_CURVE,
+        "oos_daily_returns": [
+            {"time": f"2024-01-{day:02d}", "return": 0.001} for day in range(2, 6)
+        ],
+        "oos_stats": {"equity_return_periods_per_year": 252.0},
+    }
+    assert wf_module._aggregate_oos_metrics([fold]) == (None, 0.0)
+
+
+def _recorded_fold(returns: list[float], **fields: Any) -> dict[str, Any]:
+    return {
+        "oos_status": "available",
+        "oos_sharpe": 1.5,
+        "oos_max_drawdown": -0.02,
+        "oos_equity_curve": _AGGREGATE_CURVE,
+        "oos_daily_returns": [
+            {"time": f"2024-01-{day:02d}", "return": value}
+            for day, value in enumerate(returns, start=2)
+        ],
+        "oos_stats": {"equity_return_periods_per_year": 252.0},
+        **fields,
+    }
+
+
+@pytest.mark.parametrize(
+    "ruin_returns",
+    [
+        [0.01, -0.5, -1.0],
+        [-1.0],  # Ruined on its first day: a single return.
+    ],
+)
+def test_a_ruined_fold_leaves_no_aggregate_sharpe_but_keeps_the_drawdown(
+    ruin_returns: list[float],
+) -> None:
+    """A mean over the surviving folds would hide the ruin (#282)."""
+    healthy = _recorded_fold([0.01, -0.005, 0.02])
+    ruined = _recorded_fold(
+        ruin_returns,
+        oos_sharpe=None,
+        oos_max_drawdown=-1.0,
+        oos_stats={"equity_return_periods_per_year": 252.0, "ruined": True},
+    )
+
+    for folds in ([healthy, ruined], [ruined]):
+        summary = wf_module._summary_from_folds(folds)
+
+        assert summary["aggregate_oos_sharpe"] is None
+        assert summary["avg_oos_sharpe"] is None
+        assert summary["aggregate_oos_max_drawdown"] == 1.0
+        assert summary["worst_oos_drawdown"] == 1.0
+
+
+def test_a_ruined_fold_with_too_few_days_still_withholds_the_aggregate() -> None:
+    """An account that is gone after three days is no lack of data (#282)."""
+    healthy = _recorded_fold([0.01, -0.005, 0.02])
+    ruined = _recorded_fold(
+        [-0.5, -1.0],
+        oos_status="insufficient_oos_bars",
+        oos_sharpe=None,
+        oos_max_drawdown=None,
+        oos_stats={"ruined": True},
+    )
+
+    summary = wf_module._summary_from_folds([healthy, ruined])
+
+    assert summary["avg_oos_sharpe"] is None
+    # The undersized fold's own drawdown stays withheld (#133).
+    assert summary["aggregate_oos_max_drawdown"] == pytest.approx(0.005)
 
 
 @pytest.mark.parametrize(("symbol", "periods"), [("BTCUSD", 365.0), ("SPY", 252.0)])

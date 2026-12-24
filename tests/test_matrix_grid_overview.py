@@ -209,21 +209,18 @@ def test_psr_is_the_runs_own_psr_when_the_artifact_has_one(tmp_path: Path) -> No
         encoding="utf-8",
     )
 
-    assert module.compute_psr_from_trades(str(artifact), 100000.0) == 0.9185
+    assert module.stored_psr(str(artifact)) == 0.9185
 
 
-def test_psr_falls_back_to_the_trade_estimate_for_artifacts_without_one(tmp_path: Path) -> None:
+def test_an_artifact_without_a_psr_has_none(tmp_path: Path) -> None:
+    """Its trades are no substitute: an estimate from them is another metric (#282)."""
     module = _load_generator()
     artifact = tmp_path / "legacy.trades.json"
-    artifact.write_text(
-        json.dumps({"meta": {}, "trades": [{"pnl": p} for p in (500.0, -200.0, 800.0, -100.0)]}),
-        encoding="utf-8",
-    )
+    trades = [{"pnl": p} for p in (500.0, -200.0, 800.0, -100.0)]
 
-    estimate = module.compute_psr_from_trades(str(artifact), 100000.0)
-
-    assert estimate is not None
-    assert 0.0 <= estimate <= 1.0
+    for payload in ({"meta": {}, "trades": trades}, {"trades": trades, "stats": {"sharpe": 1.0}}):
+        artifact.write_text(json.dumps(payload), encoding="utf-8")
+        assert module.stored_psr(str(artifact)) is None
 
 
 def test_a_psr_the_engine_declared_undefined_stays_unknown(tmp_path: Path) -> None:
@@ -237,8 +234,8 @@ def test_a_psr_the_engine_declared_undefined_stays_unknown(tmp_path: Path) -> No
     out_of_range = tmp_path / "corrupt.trades.json"
     out_of_range.write_text(json.dumps({"meta": {}, "trades": trades, "stats": {"psr": 42}}), encoding="utf-8")
 
-    assert module.compute_psr_from_trades(str(declared_null), 100000.0) is None
-    assert module.compute_psr_from_trades(str(out_of_range), 100000.0) is None
+    assert module.stored_psr(str(declared_null)) is None
+    assert module.stored_psr(str(out_of_range)) is None
 
 
 def test_a_malformed_artifact_has_no_psr_instead_of_breaking_the_overview(tmp_path: Path) -> None:
@@ -246,7 +243,7 @@ def test_a_malformed_artifact_has_no_psr_instead_of_breaking_the_overview(tmp_pa
     artifact = tmp_path / "malformed.trades.json"
     artifact.write_text("[]", encoding="utf-8")
 
-    assert module.compute_psr_from_trades(str(artifact), 100000.0) is None
+    assert module.stored_psr(str(artifact)) is None
 
 
 def test_rejected_signal_count_separates_none_from_unknown(tmp_path: Path) -> None:
