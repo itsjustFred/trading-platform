@@ -16,11 +16,11 @@ from scripts.analyze_mt5_parity import (
     _timestamp_only_overlap_count,
     _top_session_minutes,
     _trade_return_frame,
-    _utc_timestamp,
     _year_counts,
 )
 from shared.broker_clock import BROKER_CLOCKS, DUKASCOPY_MT5_FOREX, DUKASCOPY_MT5_INDEX
 from shared.models import Trade, TradeExit
+from shared.timestamps import as_utc_timestamp
 from validation.importers.mt5_html import MT5HTMLImporter
 
 
@@ -69,7 +69,7 @@ class _Reference:
 
 
 def test_utc_timestamp_normalizes_equivalent_iso_spellings():
-    assert _utc_timestamp("2024-01-01T10:00:00Z") == _utc_timestamp(
+    assert as_utc_timestamp("2024-01-01T10:00:00Z") == as_utc_timestamp(
         "2024-01-01T10:00:00+00:00"
     )
 

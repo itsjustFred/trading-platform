@@ -35,7 +35,7 @@ from __future__ import annotations
 import hashlib
 import json
 from pathlib import Path
-from typing import Any, Iterable, Mapping, Sequence
+from typing import Any, Iterable, Mapping
 
 from data_tools.file_fingerprint import file_fingerprint
 from runner.engines.rules import RuleSetInput, canonical_rule_set
@@ -354,21 +354,3 @@ def data_staleness_reason(identity: Any) -> str | None:
         return "the recorded data fingerprint does not match its own file list"
     return None
 
-
-def iter_row_identities(rows: Sequence[Mapping[str, Any]]) -> list[tuple[Mapping[str, Any], str]]:
-    """Pair every row that names an artifact with that artifact's staleness.
-
-    A row without an ``output`` path has no artifact to verify and is not
-    reported; rows whose artifact is missing or unreadable ARE reported,
-    because "I cannot check it" is exactly the case that must not be served.
-    """
-    findings: list[tuple[Mapping[str, Any], str]] = []
-    for row in rows:
-        output = str(row.get("output") or "").strip()
-        if not output:
-            continue
-        if not Path(output).exists():
-            findings.append((row, f"artifact is gone: {output}"))
-            continue
-        findings.append((row, data_staleness_reason(read_identity(output)) or ""))
-    return [(row, reason) for row, reason in findings if reason]

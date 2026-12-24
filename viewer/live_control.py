@@ -33,7 +33,7 @@ from live_runner.deployments_store import (
     LIVE_SUBMISSION_DRAIN_BUDGET_SECONDS,
 )
 from live_runner.kill_switch import kill_switch_payload
-from live_runner.promotion import enforce_promotion_gate, is_real_money
+from runner.promotion_enforcement import enforce_promotion_gate, is_real_money
 from runner.promotion_gate import StrategyNotPromotedError
 from shared.db.core import (
     utcnow_naive,

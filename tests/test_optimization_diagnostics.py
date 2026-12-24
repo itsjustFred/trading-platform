@@ -1676,10 +1676,10 @@ def test_deflated_sharpe_ratio_matches_the_formula_written_out():
 
 def test_deflated_sharpe_ratio_single_trial_is_the_plain_psr():
     """Without selection the hurdle is zero, whatever the trial variance."""
-    from runner.stats import _psr_formula
+    from runner.stats import psr_formula
 
     result = deflated_sharpe_ratio(sr=0.08, t=120, skew=0.3, kurt=3.6, n=1, var_sr=0.5)
-    assert result == pytest.approx(_psr_formula(0.08, 0.0, 120, 0.3, 3.6))
+    assert result == pytest.approx(psr_formula(0.08, 0.0, 120, 0.3, 3.6))
 
 
 def test_deflated_sharpe_ratio_zero_trial_variance_has_no_hurdle():

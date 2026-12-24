@@ -42,24 +42,6 @@ LOG_TIMESTAMP_FORMAT = "%Y-%m-%d %H:%M:%S"
 MAX_BYTES = 10 * 1024 * 1024
 BACKUP_COUNT = 5
 _REDACTED = "[Filtered]"
-_SENSITIVE_MARKERS = (
-    "api_key",
-    "apikey",
-    "app_secret",
-    "authorization",
-    "broker_login",
-    "cookie",
-    "credential",
-    "dsn",
-    "github_token",
-    "password",
-    "private_key",
-    "refresh_token",
-    "secret",
-    "session",
-    "token",
-    "webhook",
-)
 _SENSITIVE_KEY_PARTS = (
     "apikey",
     "appsecret",

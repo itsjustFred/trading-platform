@@ -8,30 +8,14 @@ from __future__ import annotations
 
 import math
 from dataclasses import dataclass, field
-from datetime import datetime, timezone
 from typing import Any
 
 from shared.models import Trade
-from validation.comparison.matcher import MatchKey
+from validation.comparison.matcher import MatchKey, parse_utc_timestamp
 from validation.comparison.tolerances import finite_tolerance, relative_difference
-
-
-def _normalize_timestamp(ts: str) -> datetime:
-    """Parse an ISO-8601 timestamp and return a timezone-aware UTC datetime."""
-    normalized = ts.replace("Z", "+00:00")
-    dt = datetime.fromisoformat(normalized)
-    if dt.tzinfo is None:
-        dt = dt.replace(tzinfo=timezone.utc)
-    return dt.astimezone(timezone.utc)
-
 
 _MATCH_SUFFIX = " (match)"
 _MISMATCH_SUFFIX = " (mismatch)"
-
-
-def _pct_diff(a: float, b: float) -> float:
-    """Return relative drift using the expected value as the denominator."""
-    return relative_difference(a, b)
 
 
 def _abs_diff(a: float, b: float) -> float:
@@ -40,7 +24,7 @@ def _abs_diff(a: float, b: float) -> float:
 
 def _time_diff_seconds(a: str, b: str) -> float:
     """Absolute difference between two ISO-8601 timestamps in seconds."""
-    return abs((_normalize_timestamp(a) - _normalize_timestamp(b)).total_seconds())
+    return abs((parse_utc_timestamp(a) - parse_utc_timestamp(b)).total_seconds())
 
 
 @dataclass
@@ -124,10 +108,8 @@ class TradeComparator:
 
         field_results: dict[str, FieldComparisonResult] = {}
 
-        # direction
         field_results["direction"] = self._compare_direction(ref.direction, act.direction)
 
-        # times
         field_results["entry_time"] = self._compare_time(
             ref.entry_time, act.entry_time, self.config.entry_time_seconds, "entry_time"
         )
@@ -138,7 +120,6 @@ class TradeComparator:
             "exit_time",
         )
 
-        # prices
         field_results["entry_price"] = self._compare_pct(
             ref.entry_price,
             act.entry_price,
@@ -157,7 +138,6 @@ class TradeComparator:
             ref.quantity, act.quantity, self.config.volume_pct, "volume"
         )
 
-        # position_size
         field_results["position_size"] = self._compare_optional_pct(
             ref.position_size,
             act.position_size,
@@ -165,7 +145,6 @@ class TradeComparator:
             "position_size",
         )
 
-        # pnl
         field_results["pnl"] = self._compare_pnl(
             ref.pnl, act.pnl, self.config.pnl_pct, self.config.pnl_abs
         )
@@ -181,7 +160,6 @@ class TradeComparator:
             sl_ref, sl_act, self.config.sl_price_pct, "stop_loss"
         )
 
-        # take_profit
         tp_ref = self._resolve_stop_level(ref, "take_profit", ("take_profit", "tp_price"))
         tp_act = self._resolve_stop_level(act, "take_profit", ("take_profit", "tp_price"))
         field_results["take_profit"] = self._compare_optional_pct(
@@ -260,7 +238,7 @@ class TradeComparator:
     def _compare_pct(
         self, expected: float, actual: float, tolerance: float, field_name: str
     ) -> FieldComparisonResult:
-        diff = _pct_diff(expected, actual)
+        diff = relative_difference(expected, actual)
         passed = diff <= tolerance
         return FieldComparisonResult(
             field=field_name,
@@ -344,7 +322,7 @@ class TradeComparator:
         tolerance_pct: float,
         tolerance_abs: float,
     ) -> FieldComparisonResult:
-        diff_pct = _pct_diff(expected, actual)
+        diff_pct = relative_difference(expected, actual)
         diff_abs = _abs_diff(expected, actual)
         # Both bands must hold (DV-B35): a relative diff of 1.0 (one side
         # exactly zero) is never rescued by the absolute band and vice versa.
