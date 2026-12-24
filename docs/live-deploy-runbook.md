@@ -208,6 +208,25 @@ marks that `WARNING` with `alert=broker_reconciliation_iteration_failed`, at mos
 restart starts the count again). Drift the passes do find
 already pages (see the broker reconciliation section).
 
+**6. An Alpaca pending entry that filled after its expiry pages at daemon start.** Only the
+running daemon enforces `pending_entry_expiry_time` on Alpaca, so an entry can fill after it while
+the daemon is down. When the daemon connects, `live_runner/late_pending_fills.py::report_late_pending_fill`
+compares the broker's fill time with the stored expiry for every fill that reconciliation had to
+recover, partial fills included, and logs a `WARNING` with one of these markers:
+
+| Marker | Meaning |
+| --- | --- |
+| `pending_entry_filled_after_expiry` | the broker's fill time is at or after the expiry |
+| `pending_entry_fill_time_unknown` | the fill time or the expiry is missing or unreadable, so the fill may have been late |
+| `late_pending_fill_check_failed` | the check itself failed; reconciliation went on and the next daemon start checks again |
+
+The alert names the deployment, symbol, expiry and fill time, and what the entry order shows about
+its stop. It closes, cancels and places nothing: decide yourself whether to keep the position. Each
+order alerts once (`pending_entry_late_fill_alerted_at` in the signal metadata). The first start
+with this check also reports older late fills that reconciliation recovered, so the position may be
+closed by then. Fills recovered by a preflight run are reported at the next daemon start, because
+preflight has no alert channel. cTrader enforces the expiry at the broker and is not checked.
+
 **Operator steps.** Set `OPS_ALERT_WEBHOOK_URL`, then install and arm the units - this script
 writes `/etc/systemd/system` and is never run by tests or CI:
 
@@ -259,6 +278,19 @@ retirement WARNING. That is safe because nothing can dispatch their entries — 
 ingestion was removed — so the settings validators that quarantine entries have nothing to protect.
 Their STOP/PAUSE enforcement, exits and reconciliation work like any other row's.
 
+**Signal processor config (#800).** A `signal_config.signal_processor_config` that the deployment's
+own signal processor refuses, for example `trailing_percent` together with `trailing_mode: none`, is
+refused at create, re-point and YAML load
+(`live_runner/deployment_validation.py::validate_deployment_write`). A stored row is not
+quarantined for it, because no live order code reads the setting: it can still be paused and
+resumed, and the daemon logs one WARNING per row and reason
+(`live_runner/daemon.py::_warn_refused_processor_config`). Not quarantined does not mean that it
+trades: the internal strategy runner skips every deployment that names a signal processor, with a
+valid config too, and reports that as an ERROR
+(`live_runner/internal_strategy_runner.py::InternalStrategyRunner.run_once`). Without an explicit `trailing_mode` in the
+override, the processor is built to find its default mode, so a refused config quarantines the row
+there as before.
+
 ## Live Trailing Stops
 
 Per-broker facts (supported modes and timeframes): `shared/broker_facts.py::BROKER_FACTS`,
@@ -293,7 +325,9 @@ opt-in is refused the same way. There is no path where the mode is silently igno
   the deployment actually runs (bot config merged with the deployment's
   `signal_processor_config`, exactly as the daemon builds it) and ask it for the mode
   (`live_runner/deployment_validation.py::validate_live_deployment_trailing_mode`). A deployment that sets
-  the override explicitly is covered by the check above and is not built twice.
+  the override explicitly is covered by the check above; whether the processor accepts the rest of
+  the override is checked when the deployment is written (see "Deployment validation and
+  quarantine").
 - Signal time: the signal-processor gate and the order-preparation gate both check the mode
   against the adapter that would submit the order (broker table and the adapter's own
   `supports_stop_amendment` flag). A refused signal is not traded; a requested trail is never

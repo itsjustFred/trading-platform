@@ -269,7 +269,13 @@ there should emit
 `pending_entry_expiry_time` instead), and cTrader's relative SL/TP
 distances anchor at the fill, so the absolute levels can sit up to ~1 tick
 tighter than the strategy's while the risk distance is preserved or
-shrunk, never exceeded. An `exits` signal retires resting pendings created on earlier bars
+shrunk, never exceeded. On Alpaca the expiry holds only while the daemon runs
+(#580): the entry rests good-till-cancelled, because Alpaca has no expiry
+instant for it and a `day` order would also end the stop attached to it. An
+entry can therefore fill after its expiry while the daemon is down, which the
+engine never does. The next daemon start reports such a fill
+(`live_runner/late_pending_fills.py::report_late_pending_fill`) but does not
+prevent or close it. An `exits` signal retires resting pendings created on earlier bars
 via the same unfilled-entry cancel path as #382. Restart-safe: pending
 entries persist as ordinary unfilled `live_signals` rows, so the working-
 order narrowing, open-entry caps and kill-switch sweeps cover them — an
