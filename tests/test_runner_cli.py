@@ -8,6 +8,7 @@ import pytest
 
 import runner.cli as runner_cli
 from shared.models import BacktestMeta, BacktestResult, EquityPoint, Trade, TradeExit
+from tests.helpers import write_ohlcv
 
 
 class _DummyEngine:
@@ -657,15 +658,11 @@ def test_detect_date_range_rejects_disjoint_symbol_ranges(tmp_path):
     import pandas as pd
     import pytest
 
-    from shared import ohlcv_store
-
     for symbol, month in (("AAA", "2020-01"), ("BBB", "2024-06")):
         stamps = pd.date_range(f"{month}-01", periods=5, freq="D", tz="UTC")
-        ohlcv_store.write_frame(
+        write_ohlcv(
             tmp_path,
-            "test",
             symbol,
-            "1d",
             pd.DataFrame(
                 {
                     "timestamp": stamps,
@@ -676,6 +673,8 @@ def test_detect_date_range_rejects_disjoint_symbol_ranges(tmp_path):
                     "volume": [1.0] * 5,
                 }
             ),
+            timeframe="1d",
+            source="test",
             asset_class="equities",
         )
 
@@ -692,16 +691,12 @@ def test_detect_date_range_allows_single_day_overlap(tmp_path):
     """
     import pandas as pd
 
-    from shared import ohlcv_store
-
     # AAA covers Jan 1-5, BBB covers Jan 5-9: the intersection is Jan 5 only.
     for symbol, start in (("AAA", "2020-01-01"), ("BBB", "2020-01-05")):
         stamps = pd.date_range(start, periods=5, freq="D", tz="UTC")
-        ohlcv_store.write_frame(
+        write_ohlcv(
             tmp_path,
-            "test",
             symbol,
-            "1d",
             pd.DataFrame(
                 {
                     "timestamp": stamps,
@@ -712,6 +707,8 @@ def test_detect_date_range_allows_single_day_overlap(tmp_path):
                     "volume": [1.0] * 5,
                 }
             ),
+            timeframe="1d",
+            source="test",
             asset_class="equities",
         )
 
@@ -755,15 +752,11 @@ def test_detect_date_range_falls_back_to_any_stored_timeframe(tmp_path):
     otherwise fabricate nothing and fail loudly)."""
     import pandas as pd
 
-    from shared import ohlcv_store
-
     data_dir = tmp_path / "data"
     stamps = pd.date_range("2024-03-01", periods=10, freq="D", tz="UTC")
-    ohlcv_store.write_frame(
+    write_ohlcv(
         data_dir,
-        "test",
         "AAA",
-        "1d",
         pd.DataFrame(
             {
                 "timestamp": stamps,
@@ -774,6 +767,8 @@ def test_detect_date_range_falls_back_to_any_stored_timeframe(tmp_path):
                 "volume": [1.0] * 10,
             }
         ),
+        timeframe="1d",
+        source="test",
         asset_class="equities",
     )
 
