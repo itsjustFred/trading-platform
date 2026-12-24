@@ -1318,3 +1318,30 @@ def test_years_without_evidence_get_only_the_common_closures(group):
     """The bars end on 18 December 2026; nothing after that is guessed."""
     for first, last in (("2012-01-01", "2014-12-31"), ("2026-12-19", "2035-12-31")):
         assert set(_closures(first, last, group)) == _only_eu_rule(first, last)
+
+
+#: End of the last FTSE100 M1 bar (UTC) on the half days whose gap the coverage
+#: gate refused, from the published bars.
+_LAST_BAR_ENDS = {
+    "2015-12-24": "12:01",
+    "2015-12-31": "12:01",
+    "2016-12-23": "12:31",
+    "2020-12-24": "12:50",
+    "2020-12-31": "12:50",
+}
+
+
+def test_early_closes_are_the_later_of_exchange_close_and_last_bar():
+    """London closes at 12:30 on its last business day before Christmas and
+    New Year. A 12:30 bar is the closing tick, so it does not move the close."""
+    expected = set()
+    for day, end in _LAST_BAR_ENDS.items():
+        half_day = date.fromisoformat(day)
+        holidays = (date(half_day.year, 12, 25), date(half_day.year + 1, 1, 1))
+        holiday = min(day for day in holidays if day > half_day)
+        # No business day lies between the half day and the holiday.
+        assert len(pd.bdate_range(half_day, holiday, inclusive="neither")) == 0
+        close = "12:30" if end <= "12:31" else end
+        expected.add(pd.Timestamp(f"{day}T{close}", tz="UTC"))
+    assert venue_calendar._EARLY_CLOSES.keys() == {"lse"}
+    assert set(venue_calendar._EARLY_CLOSES["lse"]) == expected

@@ -2694,7 +2694,8 @@ def test_a_real_energy_hole_beside_a_holiday_still_fails(
 
 
 def _index_status(tmp_path, symbol, timeframe, last_bar, next_bar):
-    freq = {"15m": "15min", "1h": "h", "4h": "4h", "1d": "D"}[timeframe]
+    minutes = {"1m": "1min", "5m": "5min", "15m": "15min"}
+    freq = {**minutes, "1h": "h", "4h": "4h", "1d": "D"}[timeframe]
     before = pd.date_range(end=last_bar, periods=2, freq=freq)
     after = pd.date_range(next_bar, periods=2, freq=freq)
     stamps = [f"{t:%Y-%m-%dT%H:%M:%SZ}" for t in before.append(after)]
@@ -2740,11 +2741,67 @@ def test_european_index_closures_warn_rather_than_fail(
         ("FTSE100", "1h", "2017-04-28T19:00:00Z", "2017-05-02T06:00:00Z"),
         # A year without evidence.
         ("EURO50", "1h", "2027-03-25T19:00:00Z", "2027-03-30T06:00:00Z"),
-        # An early close leaves more than the 12 open hours.
-        ("FTSE100", "1h", "2020-12-24T12:00:00Z", "2020-12-29T01:00:00Z"),
+        # Eurex was closed all day, the CFD traded until 18:15.
+        ("EURO50", "1h", "2020-12-24T18:00:00Z", "2020-12-28T07:00:00Z"),
+        ("EURO50", "1m", "2020-12-24T18:14:00Z", "2020-12-28T07:00:00Z"),
+        # London closed at 12:30, but the bars of 2015 stop at 12:00.
+        ("FTSE100", "1m", "2015-12-24T12:00:00Z", "2015-12-29T07:00:00Z"),
+        ("FTSE100", "5m", "2015-12-24T12:00:00Z", "2015-12-29T07:00:00Z"),
+        ("FTSE100", "15m", "2015-12-24T12:00:00Z", "2015-12-29T07:00:00Z"),
+        ("FTSE100", "15m", "2015-12-31T12:00:00Z", "2016-01-04T07:00:00Z"),
     ],
 )
 def test_a_european_index_gap_only_one_side_supports_fails(
+    tmp_path, symbol, timeframe, last_bar, next_bar
+):
+    assert _index_status(tmp_path, symbol, timeframe, last_bar, next_bar) == "failed"
+
+
+@pytest.mark.parametrize(
+    ("timeframe", "last_bar", "next_bar"),
+    [
+        # Published FTSE100 gaps that start with a London half day.
+        ("1h", "2015-12-24T12:00:00Z", "2015-12-29T07:00:00Z"),
+        ("4h", "2015-12-24T12:00:00Z", "2015-12-29T04:00:00Z"),
+        ("1h", "2015-12-31T12:00:00Z", "2016-01-04T07:00:00Z"),
+        ("4h", "2015-12-31T12:00:00Z", "2016-01-04T04:00:00Z"),
+        ("1m", "2016-12-23T12:30:00Z", "2016-12-28T07:00:00Z"),
+        ("15m", "2016-12-23T12:30:00Z", "2016-12-28T07:00:00Z"),
+        ("4h", "2016-12-23T12:00:00Z", "2016-12-28T04:00:00Z"),
+        ("1m", "2020-12-24T12:49:00Z", "2020-12-29T01:00:00Z"),
+        ("5m", "2020-12-24T12:45:00Z", "2020-12-29T01:00:00Z"),
+        ("1h", "2020-12-24T12:00:00Z", "2020-12-29T01:00:00Z"),
+        ("1m", "2020-12-31T12:49:00Z", "2021-01-04T01:00:00Z"),
+        ("1h", "2020-12-31T12:00:00Z", "2021-01-04T01:00:00Z"),
+    ],
+)
+def test_a_london_half_day_before_a_closure_warns(
+    tmp_path, timeframe, last_bar, next_bar
+):
+    assert _index_status(tmp_path, "FTSE100", timeframe, last_bar, next_bar) == "warning"
+
+
+@pytest.mark.parametrize(
+    ("symbol", "timeframe", "last_bar", "next_bar"),
+    [
+        # The last bar before the early close is missing.
+        ("FTSE100", "1m", "2020-12-24T12:48:00Z", "2020-12-29T01:00:00Z"),
+        ("FTSE100", "5m", "2020-12-24T12:40:00Z", "2020-12-29T01:00:00Z"),
+        ("FTSE100", "1h", "2020-12-24T11:00:00Z", "2020-12-29T01:00:00Z"),
+        ("FTSE100", "1h", "2015-12-31T11:00:00Z", "2016-01-04T07:00:00Z"),
+        ("FTSE100", "4h", "2016-12-23T08:00:00Z", "2016-12-28T04:00:00Z"),
+        # The whole half day is missing.
+        ("FTSE100", "1h", "2020-12-23T20:00:00Z", "2020-12-29T01:00:00Z"),
+        # The trading day after the closure is missing.
+        ("FTSE100", "1h", "2020-12-24T12:00:00Z", "2020-12-30T00:00:00Z"),
+        # The same hours on another exchange, and on a day that is not listed.
+        ("DAX", "1h", "2020-12-24T12:00:00Z", "2020-12-29T01:00:00Z"),
+        ("FTSE100", "1h", "2020-12-18T12:00:00Z", "2020-12-22T01:00:00Z"),
+        # A half day of a year without evidence.
+        ("FTSE100", "1h", "2026-12-24T12:00:00Z", "2026-12-29T07:00:00Z"),
+    ],
+)
+def test_a_half_day_excuses_no_bar_before_its_close_and_no_other_day(
     tmp_path, symbol, timeframe, last_bar, next_bar
 ):
     assert _index_status(tmp_path, symbol, timeframe, last_bar, next_bar) == "failed"
