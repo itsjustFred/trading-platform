@@ -912,8 +912,8 @@ after 14 days. If a run was not downloaded by then, `--resume` dispatches its ce
 again.
 
 **Same code.** The engine (`runner/`, `shared/`, `risk/`, `data_tools/`, `uv.lock`),
-the strategy's folder and the workflow code that fetches the data and rewrites the
-artifact must be equal on `--ref` and in this checkout, without untracked files.
+the strategy's folder, the modules it imports from other strategies and the workflow
+code that fetches the data and rewrites the artifact must be equal on `--ref` and in this checkout, without untracked files.
 Otherwise the dispatch is refused. Push your branch and pass it as `--ref` to test
 local changes. `state.json` keeps the commit of every run, and the same check runs
 against that commit each time a verified job is reused and again when its cell is
