@@ -15492,3 +15492,37 @@ def test_the_top_up_of_an_underfilled_exit_gets_its_own_order_id(monkeypatch) ->
     assert [float(order.qty) for order in client.submitted] == [4.0]
     assert client.submitted[0].client_order_id.startswith(f"{plain_id}-try-")
     assert cleared == ["sig-1"]
+
+
+@pytest.mark.parametrize(
+    ("status", "placed"), [("canceled", True), ("new", False), ("filled", False)]
+)
+def test_an_exits_first_stop_reuses_an_id_only_after_its_order_died(
+    monkeypatch, status, placed
+) -> None:
+    """A replayed marker (restart recovery) sends the id the exit already used."""
+    entry_id = str(uuid4())
+    client = _FakeTradingClient(positions=[_FakePosition("AAPL", 10.0)])
+    book = _enforce_unique_client_order_ids(client)
+    plain_id = f"{entry_id}-reprotect-sig-1"
+    book[plain_id] = _FakeOrder(
+        "earlier", "AAPL", "sell", order_type="stop", qty=10.0, status=status
+    )
+    adapter = _adapter(client)
+    plan = {
+        "symbol": "AAPL",
+        "side": "sell",
+        "stop_price": 190.0,
+        "entry_signal_id": entry_id,
+    }
+
+    result = asyncio.run(
+        adapter._place_exit_protection(
+            client, plan, qty=10.0, signal_id="sig-1", reason="restart recovery"
+        )
+    )
+
+    assert result is placed
+    assert [order.client_order_id.startswith(f"{plain_id}-try-") for order in client.submitted] == (
+        [True] if placed else []
+    )

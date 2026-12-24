@@ -4396,7 +4396,7 @@ class AlpacaLiveAdapter(BaseLiveAdapter):
             )
             return False
         try:
-            order = await asyncio.to_thread(client.submit_order, order_data=request)
+            order = await self._submit_protective_order(client, request)
         except Exception as exc:  # except-kind: money-decision
             self._note_stop_failure(failures, plan, qty, error=exc)
             if plan.get("stop_price") is not None:
@@ -10633,13 +10633,13 @@ class AlpacaLiveAdapter(BaseLiveAdapter):
         )
         return None
 
-    async def _submit_heal_order(self, client: Any, request: Any) -> Any:
-        """Submit ``request``; a second heal of the same stop gets a fresh id (#814).
+    async def _submit_protective_order(self, client: Any, request: Any) -> Any:
+        """Submit ``request``, with a fresh id when its own is used up (#814).
 
-        The plain id names the healed order, so it is used up once that heal's
-        own order died. It is replaced only when the broker shows that order
-        dead: a live or filled one means an earlier response was lost, and a
-        second stop would double it.
+        The plain id names what the order protects, so a second heal or a
+        replayed marker sends it again. It is replaced only when the broker
+        shows the earlier order dead: a live or filled one means an earlier
+        response was lost, and a second stop would double it.
         """
         try:
             return await asyncio.to_thread(client.submit_order, order_data=request)
@@ -10682,7 +10682,7 @@ class AlpacaLiveAdapter(BaseLiveAdapter):
         """
         _qty, side = position
         try:
-            order = await self._submit_heal_order(client, request)
+            order = await self._submit_protective_order(client, request)
         except Exception as exc:  # except-kind: money-decision
             await self._expired_stop_heal_alert(
                 symbol,
