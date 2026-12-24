@@ -266,8 +266,12 @@ def _load_strategy_equity(
         ) from exc
     if result is None:
         raise ValueError(f"Unknown backtest id {backtest_id!r}: no stored result")
-    # The engines publish this key only for a run that configured the rule.
-    if "loss_breaker" in (result.meta.data.get("rules") or {}):
+    # The engines publish the rule as resolved (``rules``) and as configured
+    # (``rules_config``), both only for a run that used it.
+    if any(
+        "loss_breaker" in (result.meta.data.get(key) or {})
+        for key in ("rules", "rules_config")
+    ):
         raise ValueError(
             f"Backtest {backtest_id!r} ran with rules.loss_breaker: it measured the "
             "breaker on its own curve against the full initial_capital, so losses "

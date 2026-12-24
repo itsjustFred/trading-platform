@@ -706,16 +706,23 @@ def test_load_strategy_equity_reads_sqlite_first(isolated_db_sandbox) -> None:
 
 
 @pytest.mark.parametrize("window", [{}, {"start_date": "2024-01-05"}])
+@pytest.mark.parametrize(
+    "gated_meta",
+    [
+        {"rules": {"loss_breaker": {"SYM": {"enabled": True, "daily_loss_fraction": 0.05}}}},
+        {"rules_config": {"loss_breaker": {"daily_loss_fraction": 0.05}}},
+    ],
+    ids=["resolved-rule", "configured-rule"],
+)
 def test_optimize_portfolio_allocation_refuses_a_stored_loss_breaker_run(
-    isolated_db_sandbox, window
+    isolated_db_sandbox, gated_meta, window
 ) -> None:
     """#658: the stored curve was gated on its own, the combined account never is."""
     import runner.portfolio_optimizer as po_module
 
-    symbol_limits = {"enabled": True, "daily_loss_fraction": 0.05}
-    for backtest_id, rules in (
-        ("plain", {"trailing": {"SYM": {}}}),
-        ("gated", {"loss_breaker": {"SYM": symbol_limits}}),
+    for backtest_id, rules_meta in (
+        ("plain", {"rules": {"broker_volume": {"SYM": {}}}, "rules_config": {"broker_volume": {}}}),
+        ("gated", gated_meta),
     ):
         _backtest_store.save_result_to_sqlite(
             BacktestResult(
@@ -726,7 +733,7 @@ def test_optimize_portfolio_allocation_refuses_a_stored_loss_breaker_run(
                     strategies=[backtest_id],
                     backtest_start="2024-01-01",
                     backtest_end="2024-01-28",
-                    data={"symbols": ["SYM"], "timeframes": ["1d"], "rules": rules},
+                    data={"symbols": ["SYM"], "timeframes": ["1d"], **rules_meta},
                 ),
                 trades=[],
                 equity_curve=[
