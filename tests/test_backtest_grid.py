@@ -1192,6 +1192,42 @@ def test_in_process_cell_is_not_stamped_with_code_it_did_not_run(
     assert _cell_record(request)["status"] == ("pending" if edited else "skipped_existing")
 
 
+@pytest.mark.parametrize("edited", [False, True])
+@pytest.mark.parametrize("route", ["in_process", "subprocess"])
+def test_a_cell_whose_strategy_was_edited_during_the_run_is_not_reused(
+    monkeypatch, tmp_path, route, edited
+):
+    """#911: the numbers come from the old file, the identity named the new one."""
+    strategy_files = []
+
+    def during_run():
+        [strategy] = tmp_path.rglob("demo.py")
+        strategy_files.append(strategy)
+        if edited:
+            strategy.write_text(f"{_DEMO_SOURCE}# edited\n", encoding="utf-8")
+
+    if route == "in_process":
+        request, artifact, result = _run_in_process_with_fake_engine(
+            monkeypatch,
+            tmp_path,
+            requested="native",
+            reported="native",
+            during_run=during_run,
+        )
+    else:
+        request, artifact, result = _run_subprocess_cell(
+            monkeypatch, tmp_path, source=_DEMO_SOURCE, during_run=during_run
+        )
+
+    assert strategy_files == [bg.Path(request.strategy)]
+    assert result["status"] == "ok"
+    config = json.loads(artifact.read_text(encoding="utf-8"))["meta"]["data"]["grid_identity"][
+        "config"
+    ]
+    assert (config["strategy_sha256"] is None) is edited
+    assert _cell_record(request)["status"] == ("pending" if edited else "skipped_existing")
+
+
 def test_a_grid_records_loaded_code_before_its_first_cell(monkeypatch, tmp_path):
     """#848: without the record an imported module cannot be proven current."""
     from shared import loaded_code
