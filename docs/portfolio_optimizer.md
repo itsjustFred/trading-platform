@@ -65,6 +65,15 @@ Artefakt fehlt. Siehe `docs/backtest_job_spec.md` "Job sets".
 
 - **JSON Output:** Ergebnisse werden nach `DATA_DIR/optimizations/portfolio_*.json` geschrieben (default: `data/optimizations/`).
 - **Metrics:** In-Sample Sharpe, OOS Sharpe bei `--test-months`, PSR-ready Korrelationsmatrix, Max Drawdown.
+- **Sharpe-Definition (#282):** `sharpe`, `oos_sharpe` und das Optimierungsziel sind der Sharpe, den ein
+  einzelner Backtest mit dieser Equity-Kurve hätte (`runner/stats.py::portfolio_return_convention`):
+  Tagesrenditen, Stichproben-Standardabweichung, 365 Perioden pro Jahr, wenn alle Komponenten rund um
+  die Uhr handeln, sonst 252. Intraday-Kurven werden zuerst auf Tage reduziert. In einem gemischten Buch
+  zählt ein Tag, sobald eine Komponente handelt; die Kurve enthält aber nur die gemeinsamen Zeitpunkte,
+  das Wochenende von Krypto + Aktien zählt also als zwei Tage ohne Bewegung.
+  `null` bedeutet: nicht definiert (konstante Renditen).
+- **Alte Ergebnisse:** Eine Datei ohne `stats_convention_version` wurde mit der gemessenen Punktdichte
+  annualisiert (#353). Ihr Sharpe ist mit neuen nicht vergleichbar und wird nicht umgerechnet.
 - **API:** Viewer-Endpunkte können die JSON-Dateien bzw. persistierte Backtest/Grid-Daten weiterverarbeiten.
 
 ## OOS Validation
