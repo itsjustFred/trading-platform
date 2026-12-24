@@ -4400,7 +4400,10 @@ def latest_live_signal_times(
             sa_select(col(LiveSignalModel.deployment_id), func.max(col(LiveSignalModel.timestamp)))
             .where(
                 col(LiveSignalModel.deployment_id).in_(ids),
-                col(LiveSignalModel.source) != BROKER_CLOSE_SIGNAL_SOURCE,
+                or_(
+                    col(LiveSignalModel.source).is_(None),
+                    col(LiveSignalModel.source) != BROKER_CLOSE_SIGNAL_SOURCE,
+                ),
             )
             .group_by(col(LiveSignalModel.deployment_id))
         ).all()

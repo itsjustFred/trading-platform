@@ -13,7 +13,7 @@ from uuid import NAMESPACE_OID, uuid5
 
 import pytest
 from fastapi.testclient import TestClient
-from sqlalchemy import event
+from sqlalchemy import event, text
 from sqlmodel import Session
 
 import viewer.main as viewer_main_module
@@ -31,7 +31,13 @@ ACCOUNT = "acct-demo"
 START = datetime(2026, 1, 1, 10, 0, tzinfo=timezone.utc)
 
 
+#: Signals of old rows can carry these instead of a deployment's id.
+_LEGACY_IDS = {ACCOUNT, "strategy-a"}
+
+
 def _uuid(name: str) -> str:
+    if name in _LEGACY_IDS:
+        return name
     return str(uuid5(NAMESPACE_OID, name))
 
 
@@ -379,3 +385,75 @@ def test_the_balance_history_is_not_read(isolated_db):
     assert any("live_executions" in statement for statement in statements)
     assert not [s for s in statements if LiveBalanceModel.__tablename__ in s]
     assert not [s for s in statements if not s.lstrip().upper().startswith(("SELECT", "PRAGMA"))]
+
+
+@pytest.mark.parametrize("legacy_id", sorted(_LEGACY_IDS))
+def test_closes_under_a_legacy_id_are_counted_apart(isolated_db, legacy_id):
+    """A strategy name can be shared, so its rows are not guessed onto a deployment."""
+    ledger = _Ledger("alpaca", ["a"])
+    ledger.deployment(legacy_id, "other-account")
+    ledger.fill(legacy_id, "buy", 100.0)
+    ledger.fill(legacy_id, "sell", 107.0)
+    # A breakeven close is a close, though it is neither won nor lost.
+    ledger.fill(legacy_id, "buy", 100.0)
+    ledger.fill(legacy_id, "sell", 100.0)
+
+    payload = _payload()
+    assert _account()["total_pnl"] == 7.0
+    assert payload["unattributed"]["unlisted_deployment_closes"] == 2
+    assert _by_id(payload)["a"]["total_pnl"] == 0.0
+
+
+def test_an_account_without_deployments_still_reports_its_closes(isolated_db):
+    ledger = _Ledger("alpaca", [])
+    ledger.deployment(ACCOUNT, "other-account")
+    ledger.fill(ACCOUNT, "buy", 100.0)
+    ledger.fill(ACCOUNT, "sell", 107.0)
+
+    payload = _payload()
+    assert _account()["total_pnl"] == 7.0
+    assert payload["deployments"] == []
+    assert payload["unattributed"]["unlisted_deployment_closes"] == 1
+
+
+def test_a_signal_without_a_stored_source_counts_as_a_signal(isolated_db):
+    """Only a schema older than the column's NOT NULL can hold such a row."""
+    ledger = _Ledger("alpaca", ["a"])
+    ledger.signal("a", minute=5)
+    with db_core.get_engine().begin() as connection:
+        connection.execute(text("PRAGMA writable_schema = ON"))
+        connection.execute(
+            text(
+                "UPDATE sqlite_master SET sql = replace(sql, "
+                "'source VARCHAR DEFAULT ''internal'' NOT NULL', 'source VARCHAR') "
+                "WHERE name = 'live_signals'"
+            )
+        )
+        connection.execute(text("PRAGMA writable_schema = RESET"))
+        connection.execute(text("UPDATE live_signals SET source = NULL"))
+
+    assert _by_id(_payload())["a"]["last_signal_at"] == "2026-01-01T10:05:00+00:00"
+
+
+def test_a_ctrader_close_without_a_position_id(isolated_db):
+    """It belongs to its deployment's only open position; with two open nobody can tell."""
+    ledger = _Ledger("ctrader", ["a", "b"])
+    ledger.fill("a", "buy", 1.10, position=1, pip_value=1000.0)
+    ledger.fill("b", "buy", 1.10, position=2, pip_value=1000.0)
+    ledger.fill("b", "buy", 1.12, position=3, pip_value=1000.0)
+    ledger.fill("a", "sell", 1.11, source="broker_close", pip_value=1000.0)
+    ledger.fill("b", "sell", 1.13, source="broker_close", pip_value=1000.0)
+
+    items = _by_id(_payload())
+    assert items["a"]["total_pnl"] == pytest.approx(10.0)
+    _assert_unknown(items["b"], "cannot be matched")
+
+
+def test_an_unpriced_fill_of_an_uncertain_position_names_the_price(isolated_db):
+    ledger = _Ledger("ctrader", ["old", "new"])
+    ledger.fill("old", "buy", 1.10, pip_value=1000.0)
+    ledger.fill("new", "sell", 0.0, position=7, observed="absent")
+
+    items = _by_id(_payload())
+    _assert_unknown(items["new"], "1 fill(s) have an unknown price")
+    _assert_unknown(items["old"], "cannot be matched")

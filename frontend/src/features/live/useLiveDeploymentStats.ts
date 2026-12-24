@@ -1,12 +1,13 @@
-import { useQueries } from "@tanstack/react-query";
+import { useQueries, useQueryClient } from "@tanstack/react-query";
 
 import { getLiveDeploymentStats } from "../../api/client";
-import type { LiveDeploymentConfig } from "../../api/types";
+import type { LiveDeploymentConfig, LiveDeploymentStatsResponse } from "../../api/types";
 import { createSerialQueue, type DeploymentStatsLookup } from "../../lib/liveDeploymentStats";
 
 const DEPLOYMENT_STATS_POLL_MS = 60_000;
 
-const inSequence = createSerialQueue();
+/** A read that takes longer than the poll interval has failed. */
+const inSequence = createSerialQueue(DEPLOYMENT_STATS_POLL_MS);
 
 /**
  * Realized figures and last signal of `deployments`, one request per account. They load
@@ -14,13 +15,24 @@ const inSequence = createSerialQueue();
  * controls untouched.
  */
 export function useLiveDeploymentStats(
-  deployments: readonly Pick<LiveDeploymentConfig, "account_id">[],
+  deployments: readonly Pick<LiveDeploymentConfig, "id" | "account_id">[],
 ): DeploymentStatsLookup {
+  const queryClient = useQueryClient();
   const accountIds = [...new Set(deployments.map((deployment) => deployment.account_id))];
   const queries = useQueries({
     queries: accountIds.map((accountId) => ({
-      queryKey: ["live-deployment-stats", accountId],
-      queryFn: () => inSequence(() => getLiveDeploymentStats(accountId)),
+      // With the deployments in the key, a new one is read at once, not at the next poll.
+      queryKey: ["live-deployment-stats", accountId, deploymentIdsOf(deployments, accountId)],
+      queryFn: ({ signal }: { signal: AbortSignal }) =>
+        inSequence((limited) => getLiveDeploymentStats(accountId, limited), signal),
+      // The other rows keep their figures until that answer is there.
+      placeholderData: () =>
+        queryClient
+          .getQueryCache()
+          .findAll({ queryKey: ["live-deployment-stats", accountId] })
+          .sort((a, b) => b.state.dataUpdatedAt - a.state.dataUpdatedAt)[0]?.state.data as
+          | LiveDeploymentStatsResponse
+          | undefined,
       retry: false,
       refetchInterval: DEPLOYMENT_STATS_POLL_MS,
       staleTime: DEPLOYMENT_STATS_POLL_MS,
@@ -34,4 +46,14 @@ export function useLiveDeploymentStats(
     // A deployment newer than the last answer is still to be read.
     return stats ? { status: "ready", stats } : { status: "loading" };
   };
+}
+
+function deploymentIdsOf(
+  deployments: readonly Pick<LiveDeploymentConfig, "id" | "account_id">[],
+  accountId: string,
+): string[] {
+  return deployments
+    .filter((deployment) => deployment.account_id === accountId)
+    .map((deployment) => deployment.id)
+    .sort();
 }

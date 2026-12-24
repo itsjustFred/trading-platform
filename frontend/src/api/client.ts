@@ -321,9 +321,10 @@ export const getLiveStats = async (accountId: string) => {
     `/live/stats/${encodeURIComponent(accountId)}`,
   );
 };
-export const getLiveDeploymentStats = (accountId: string) =>
+export const getLiveDeploymentStats = (accountId: string, signal: AbortSignal) =>
   fetchJSON<LiveDeploymentStatsResponse>(
     `/live/deployment-stats/${encodeURIComponent(accountId)}`,
+    { signal },
   );
 /**
  * Balance history of one account. `maxPoints` asks the server for a min/max

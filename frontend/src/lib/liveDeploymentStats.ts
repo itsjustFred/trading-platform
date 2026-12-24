@@ -42,11 +42,17 @@ export function deploymentFigures(state: DeploymentStatsState): DeploymentFigure
 /**
  * Runs tasks one after the other. A browser opens at most six HTTP/1.1 connections per
  * host: one stats read per account at once would make a Stop request wait behind them.
+ *
+ * A task gets a signal that aborts after `timeoutMs` or with `cancelled`, so a hung read
+ * cannot hold up the ones behind it.
  */
-export function createSerialQueue(): <T>(task: () => Promise<T>) => Promise<T> {
+export function createSerialQueue(timeoutMs: number) {
   let last: Promise<unknown> = Promise.resolve();
-  return (task) => {
-    const result = last.then(task);
+  return <T>(task: (signal: AbortSignal) => Promise<T>, cancelled: AbortSignal): Promise<T> => {
+    const result = last.then(() => {
+      cancelled.throwIfAborted();
+      return task(AbortSignal.any([cancelled, AbortSignal.timeout(timeoutMs)]));
+    });
     last = result.catch(() => undefined);
     return result;
   };

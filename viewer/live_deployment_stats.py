@@ -38,6 +38,8 @@ class _DeploymentFigures:
     total_pnl: float = 0.0
     wins: int = 0
     losses: int = 0
+    #: Closes booked here, the breakeven ones included.
+    closes: int = 0
     pip_value_missing: int = 0
     shared_closes: int = 0
     unpriced: set[int] = field(default_factory=set)
@@ -45,6 +47,7 @@ class _DeploymentFigures:
     unmatched_position: bool = False
 
     def book(self, realized: live_stats.FillRealizedPnl) -> None:
+        self.closes += 1
         self.wins += realized.outcome == "win"
         self.losses += realized.outcome == "loss"
         if realized.realized_pnl is None:
@@ -165,7 +168,7 @@ def _deployment_payload(
 
 def _unlisted_closes(attribution: _Attribution, listed: Iterable[str]) -> int:
     return sum(
-        figures.wins + figures.losses
+        figures.closes
         for deployment_id, figures in attribution.figures.items()
         if deployment_id not in set(listed)
     )
@@ -176,11 +179,10 @@ def live_deployment_stats_payload(account_id: str) -> dict[str, Any]:
     deployments = list_live_deployments_for_account(account_id)
     ids = [str(deployment.id) for deployment in deployments]
     names = [str(deployment.strategy_name or "") for deployment in deployments]
-    # The same fills the account stats read, so both walks see the same positions.
+    # The same fills the account stats read, so both walks see the same positions. The
+    # account id itself is read without any deployment, too: old rows can carry it.
     rows = live_stats.in_execution_order(
         list_live_signal_executions_for_deployments([account_id, *ids, *names])
-        if ids
-        else []
     )
     broker = live_stats.get_live_account_broker(account_id) if rows else None
     per_deployment = live_stats.deployment_books_for_broker(broker)

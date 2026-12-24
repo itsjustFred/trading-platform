@@ -2,7 +2,7 @@ import assert from "node:assert/strict";
 import path from "node:path";
 import test from "node:test";
 
-import { createElement, type ComponentType } from "react";
+import { act, createElement, type ComponentType } from "react";
 import { renderToStaticMarkup } from "react-dom/server";
 
 import type { LiveAccount, LiveDeploymentConfig, LiveDeploymentStats } from "../src/api/types.ts";
@@ -18,6 +18,7 @@ import { formatLivePrice } from "../src/features/live/liveFormat.ts";
 import { createSerialQueue, type DeploymentStatsState } from "../src/lib/liveDeploymentStats.ts";
 import { buildLiveHubFallbackStats } from "../src/lib/liveHubStats.ts";
 import { bundleComponent, frontendRoot } from "./componentBundle.ts";
+import { installJsdom } from "./killSwitchTestEnv.ts";
 
 const LINK_SHIM = `
   import { createElement } from "react";
@@ -268,7 +269,7 @@ test("a loading or failed stats read keeps the row and an enabled stop button", 
 });
 
 test("stats reads run one at a time and a failed one does not block the next", async () => {
-  const inSequence = createSerialQueue();
+  const inSequence = createSerialQueue(1_000);
   let running = 0;
   let most = 0;
   const read = (value: string, fails = false) =>
@@ -279,8 +280,120 @@ test("stats reads run one at a time and a failed one does not block the next", a
       running -= 1;
       if (fails) throw new Error(value);
       return value;
-    });
+    }, new AbortController().signal);
   const results = await Promise.allSettled([read("a"), read("b", true), read("c")]);
   assert.deepEqual(results.map((result) => result.status), ["fulfilled", "rejected", "fulfilled"]);
   assert.equal(most, 1);
+});
+
+test("a hung stats read ends after the time limit and the next one runs", async () => {
+  const inSequence = createSerialQueue(20);
+  const page = new AbortController().signal;
+  const hung = inSequence(
+    (signal) =>
+      new Promise<string>((_resolve, reject) => {
+        signal.addEventListener("abort", () => reject(new Error("timed out")));
+      }),
+    page,
+  );
+  const next = inSequence(async () => "read", page);
+  const patience = new Promise<string>((resolve) => setTimeout(() => resolve("still waiting"), 1_000));
+
+  await assert.rejects(Promise.race([hung, patience.then(() => undefined)]), /timed out/);
+  assert.equal(await Promise.race([next, patience]), "read");
+});
+
+test("a read nobody waits for any more is not started", async () => {
+  const inSequence = createSerialQueue(1_000);
+  let started = false;
+  const left = new AbortController();
+  left.abort();
+  await assert.rejects(
+    inSequence(async () => {
+      started = true;
+    }, left.signal),
+  );
+  assert.equal(started, false);
+});
+
+type StatsAnswer = { deployments: Partial<LiveDeploymentStats>[] };
+
+test("a new deployment is read at once while the other rows keep their figures", async () => {
+  const probe = (await bundleComponent(
+    "live-deployment-stats-hook-test",
+    {
+      stdin: {
+        contents: `
+          import { QueryClient, QueryClientProvider } from "@tanstack/react-query";
+          import { useLiveDeploymentStats } from "./src/features/live/useLiveDeploymentStats";
+          export const client = new QueryClient();
+          function Rows({ deployments }) {
+            const statsOf = useLiveDeploymentStats(deployments);
+            return deployments.map((item) => {
+              const state = statsOf(item);
+              return item.id + "=" + (state.status === "ready" ? state.stats.total_pnl : state.status);
+            }).join(" ");
+          }
+          export function Harness(props) {
+            return <QueryClientProvider client={client}><Rows {...props} /></QueryClientProvider>;
+          }
+        `,
+        sourcefile: path.join(frontendRoot, "live-deployment-stats-hook.tsx"),
+      },
+    },
+    [
+      {
+        match: /api\/client$/,
+        contents: "export const getLiveDeploymentStats = (id) => globalThis.__readDeploymentStats(id);",
+      },
+    ],
+  )) as { Harness: ComponentType<Record<string, unknown>>; client: { clear(): void } };
+  installJsdom();
+  globalThis.IS_REACT_ACT_ENVIRONMENT = true;
+  const { createRoot } = await import("react-dom/client");
+
+  const answers: ((answer: StatsAnswer) => void)[] = [];
+  Object.assign(globalThis, {
+    __readDeploymentStats: () =>
+      new Promise<StatsAnswer>((resolve) => {
+        answers.push(resolve);
+      }),
+  });
+  const container = document.createElement("div");
+  const root = createRoot(container);
+  const settle = () => act(() => new Promise<void>((resolve) => setTimeout(resolve, 5)));
+  const show = async (...ids: string[]) => {
+    const deployments = ids.map((id) => ({ id, account_id: "acc-1" }));
+    await act(async () => root.render(createElement(probe.Harness, { deployments })));
+    await settle();
+  };
+
+  try {
+    await show("dep-1");
+    answers[0]({ deployments: [{ deployment_id: "dep-1", total_pnl: 5 }] });
+    await settle();
+    assert.equal(container.textContent, "dep-1=5");
+
+    // The hub lists deployments anew every few seconds, in any order.
+    await show("dep-1");
+    assert.equal(answers.length, 1);
+
+    await show("dep-2", "dep-1");
+    assert.equal(container.textContent, "dep-2=loading dep-1=5");
+    assert.equal(answers.length, 2);
+    answers[1]({
+      deployments: [
+        { deployment_id: "dep-1", total_pnl: 6 },
+        { deployment_id: "dep-2", total_pnl: 0 },
+      ],
+    });
+    await settle();
+    assert.equal(container.textContent, "dep-2=0 dep-1=6");
+
+    await show("dep-1", "dep-2");
+    assert.equal(answers.length, 2);
+  } finally {
+    await act(async () => root.unmount());
+    probe.client.clear();
+  }
 });
