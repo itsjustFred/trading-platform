@@ -11,6 +11,7 @@ import math
 from itertools import cycle, islice
 
 import numpy as np
+import optuna
 import pandas as pd
 import pytest
 
@@ -222,6 +223,27 @@ def test_the_search_ranks_weights_by_the_daily_sharpe() -> None:
 
     assert calm > 0
     assert noisy == pytest.approx(calm)
+
+
+def test_the_search_ranks_a_book_without_a_sharpe_as_zero() -> None:
+    """An undefined Sharpe ranks below a winning book and above a losing one."""
+    winner = _equity(20)
+    loser = [100_000.0 * 0.999**day * (1.001 if day % 2 else 1.0) for day in range(20)]
+    matrix = np.array([[100_000.0] * 20, winner, loser]).T
+    # One return row gives the identity as correlation: no penalty, only the Sharpe counts.
+    objective = portfolio_optimizer._build_objective(
+        ["flat", "winner", "loser"], matrix, np.zeros((1, 3))
+    )
+
+    def score(*weights: float) -> float:
+        return -objective(
+            optuna.trial.FixedTrial({f"weight_{i}": weight for i, weight in enumerate(weights)})
+        )
+
+    winning, _ = _portfolio_sharpe_from_weights(np.array([0.0, 1.0, 0.0]), matrix)
+    assert score(1.0, 0.0, 0.0) == 0.0
+    assert score(0.0, 1.0, 0.0) == pytest.approx(winning)
+    assert score(0.0, 1.0, 0.0) > 0.0 > score(0.0, 0.0, 1.0)
 
 
 def test_without_timestamps_every_row_is_one_day_at_252() -> None:
