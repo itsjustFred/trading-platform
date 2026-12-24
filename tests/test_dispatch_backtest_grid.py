@@ -582,6 +582,20 @@ def test_code_check_covers_modules_imported_from_another_strategy(monkeypatch, t
     assert "strategies/other/rules.py" in seen
 
 
+def test_code_check_refuses_a_strategy_whose_imports_are_unknown(monkeypatch, tmp_path) -> None:
+    strategy = tmp_path / "strategies" / "demo" / "demo.py"
+    strategy.parent.mkdir(parents=True)
+    strategy.write_text("import helper\n", encoding="utf-8")
+    (tmp_path / "helper.py").write_text("def broken(:\n", encoding="utf-8")
+    monkeypatch.setattr(loaded_code, "REPOSITORY_ROOT", tmp_path)
+    monkeypatch.setattr(dg, "_REPO_ROOT", tmp_path)
+    monkeypatch.setattr(dg, "resolve_strategy_path", lambda name: strategy)
+    monkeypatch.setattr(dg, "_code_diff_status", lambda sha, paths: 0)
+
+    with pytest.raises(dg.OtherCode, match=r"imports of demo\.py are unknown"):
+        dg._require_same_code("a" * 40, [SimpleNamespace(strategy="demo")])
+
+
 # ─── What a collected cell says about itself ─────────────────────────────────
 
 

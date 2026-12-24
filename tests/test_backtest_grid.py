@@ -1351,11 +1351,13 @@ def test_subprocess_cell_edited_during_the_run_is_not_reused(
         if edited:
             helper848.write_text("LIMIT = 2\n", encoding="utf-8")
 
-    request, _artifact, result = _run_subprocess_cell(
+    request, artifact, result = _run_subprocess_cell(
         monkeypatch, tmp_path, source=_IMPORTS_HELPER848, during_run=during_run
     )
 
     assert result["status"] == "ok"
+    stamped = json.loads(artifact.read_text(encoding="utf-8"))["meta"]["data"]["grid_identity"]
+    assert ("imported_modules_unresolved" in stamped["config"]) is edited
     assert _cell_record(request)["status"] == ("pending" if edited else "skipped_existing")
 
 
