@@ -31,6 +31,7 @@ from shared.backtest_store import (
 from shared.backtest_store import (
     save_portfolio as save_portfolio_record,
 )
+from shared.loss_breaker import run_used_loss_breaker
 from shared.models import Portfolio as PortfolioModel
 from viewer import http_helpers as _vh
 from viewer import state as _viewer_state
@@ -1040,12 +1041,36 @@ def _weighted_trade_value(value: Any, weight: float) -> float | None:
         return None
     return round(_vh._safe_float(value, 0.0) * weight, 6)
 
+def _loss_breaker_refusal(gated_ids: list[str], unreadable: dict[str, str]) -> str:
+    """Error text for runs that cannot be combined because of ``rules.loss_breaker``."""
+    parts = ["Cannot combine these backtests in one portfolio."]
+    if gated_ids:
+        names = ", ".join(f"'{backtest_id}'" for backtest_id in gated_ids)
+        parts.append(
+            f"{names} ran with rules.loss_breaker: such a run measures the breaker on "
+            "its own curve against its full starting capital, so losses spread over "
+            "the portfolio never trip it."
+        )
+    parts.extend(
+        f"The rules stored for '{backtest_id}' cannot be read, so it may have used "
+        f"rules.loss_breaker too ({reason})."
+        for backtest_id, reason in unreadable.items()
+    )
+    parts.append("Use backtests without the rule, or a portfolio with one component.")
+    return " ".join(parts)
+
 def _build_portfolio_components_from_backtests(
     component_payloads: list[dict[str, Any]],
     *,
     account_capital: float,
 ) -> tuple[list[dict[str, Any]], list[pd.Series], list[dict[str, Any]]]:
-    """Load each component backtest and derive its returns, trades and stats."""
+    """Load each component backtest and derive its returns, trades and stats.
+
+    More than one component refuses runs that used ``rules.loss_breaker``: each
+    gated only its own curve, never the combined account (#901).
+    """
+    gated_ids: list[str] = []
+    unreadable_rules: dict[str, str] = {}
     component_returns: list[pd.Series] = []
     components: list[dict[str, Any]] = []
     all_trades_timed: list[dict[str, Any]] = []
@@ -1065,6 +1090,17 @@ def _build_portfolio_components_from_backtests(
         result = _vh._load_result(backtest_id)
         if result is None:
             raise HTTPException(status_code=404, detail=f"Backtest '{backtest_id}' not found")
+
+        if len(component_payloads) > 1:
+            try:
+                used_loss_breaker = run_used_loss_breaker(result.meta.data)
+            except ValueError as exc:
+                unreadable_rules[backtest_id] = str(exc)
+                continue
+            if used_loss_breaker:
+                if backtest_id not in gated_ids:
+                    gated_ids.append(backtest_id)
+                continue
 
         initial_capital = _vh._safe_float(result.meta.initial_capital, account_capital) or account_capital
         equity_curve = _vh._ensure_equity_curve(result, initial_capital=initial_capital)
@@ -1151,6 +1187,10 @@ def _build_portfolio_components_from_backtests(
                     )
                 ),
             }
+        )
+    if gated_ids or unreadable_rules:
+        raise HTTPException(
+            status_code=400, detail=_loss_breaker_refusal(gated_ids, unreadable_rules)
         )
     return components, component_returns, all_trades_timed
 
@@ -1245,7 +1285,12 @@ _PORTFOLIO_NOT_FOUND_DETAIL = "Portfolio not found"
     "/api/portfolios",
     status_code=201,
     responses={
-        400: {"description": "Invalid account_capital or no valid components"},
+        400: {
+            "description": (
+                "Invalid account_capital, no valid components, or several components "
+                "of which one ran with rules.loss_breaker"
+            )
+        },
         500: {"description": "Failed to resolve the portfolio output path"},
     },
 )

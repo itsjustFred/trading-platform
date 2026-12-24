@@ -49,7 +49,12 @@ Startkapital, die Verluste mehrerer Jobs zusammen lösen sie nie aus. Ein
 einzelner Job, auch ein `symbols_mode: together`-Basket, bleibt erlaubt.
 Gespeicherte Backtests (`--backtest-ids`, Portfolio-Walk-Forward) werden aus
 demselben Grund abgelehnt, wenn sie mit dieser Regel gelaufen sind
-(`runner/portfolio_optimizer.py::_load_strategy_equity`).
+(`runner/portfolio_optimizer.py::_load_strategy_equity`). Dasselbe gilt für
+Portfolios aus dem Viewer mit mehr als einer Komponente
+(`viewer/routers/portfolios.py::create_portfolio`); bestehende bleiben
+unverändert. Ein Lauf mit `enabled: false` zählt nicht. Sind die gespeicherten
+Regeln unlesbar, wird der Lauf ebenfalls abgelehnt
+(`shared/loss_breaker.py::run_used_loss_breaker`).
 
 Die Einzelläufe der Specs können auch auf GitHub Actions laufen, die
 Gewichtssuche nicht: Sie braucht die Equity-Kurve pro Bar, die im öffentlichen
