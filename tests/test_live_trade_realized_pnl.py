@@ -9,6 +9,7 @@ the stats endpoint reports a total, it is the rounded sum of the per-trade figur
 from __future__ import annotations
 
 import asyncio
+import random
 from datetime import datetime, timezone
 from types import SimpleNamespace
 from typing import Any
@@ -691,3 +692,199 @@ def test_a_close_naming_an_entry_with_two_positions_is_not_guessed(monkeypatch):
 
     assert trades["close"]["realized_pnl"] is None
     assert trades["close"]["realized_pnl_missing_reason"] == "position"
+
+
+# ── Netted accounts: an exit whose opening is not in the ledger (#903) ──────────
+
+EXIT = {"exit_only": True}
+
+
+def _reasons(monkeypatch, rows) -> dict[str, str | None]:
+    return {
+        key: trade["realized_pnl_missing_reason"]
+        for key, trade in _by_execution(_payload(monkeypatch, rows)).items()
+    }
+
+
+@pytest.mark.parametrize(
+    "exit_fields",
+    [
+        {"metadata": {"exit_only": True}},
+        {"metadata": {"risk_sizing_mode": "exit_only"}},
+        {"source": "broker_close"},
+    ],
+    ids=["exit_only", "risk_sizing_mode", "broker_close"],
+)
+def test_a_netted_exit_without_its_opening_is_unknown_not_an_opening(monkeypatch, exit_fields):
+    """The stats used to report +10 here; the only complete round trip made +1."""
+    rows = [
+        _row("e1", "AAPL", "sell", 110.0, 1.0, 0, **exit_fields),
+        _row("e2", "AAPL", "buy", 100.0, 1.0, 1),
+        _row("e3", "AAPL", "sell", 101.0, 1.0, 2, metadata=EXIT),
+        _row("m1", "MSFT", "buy", 50.0, 1.0, 3),
+        _row("m2", "MSFT", "sell", 55.0, 1.0, 4, metadata=EXIT),
+    ]
+
+    stats = _stats(monkeypatch, rows)
+    for key in ("total_pnl", "net_pnl", "total_trades", "winning_trades", "win_rate"):
+        assert stats[key] is None, key
+        assert "cannot be matched" in stats["missing_reasons"][key]
+    assert _reasons(monkeypatch, rows) == {
+        "e1": "position",
+        "e2": "position",
+        "e3": "position",
+        "m1": None,
+        "m2": None,
+    }
+    assert _by_execution(_payload(monkeypatch, rows))["m2"]["realized_pnl"] == 5.0
+
+
+def test_a_netted_exit_larger_than_the_open_quantity_is_unknown(monkeypatch):
+    rows = [
+        _row("a1", "AAPL", "buy", 100.0, 1.0, 0),
+        _row("a2", "AAPL", "sell", 105.0, 1.0, 1, metadata=EXIT),
+        _row("e1", "AAPL", "buy", 100.0, 1.0, 2),
+        _row("e2", "AAPL", "sell", 110.0, 3.0, 3, metadata=EXIT),
+        _row("e3", "AAPL", "buy", 100.0, 1.0, 4),
+    ]
+
+    assert _reasons(monkeypatch, rows) == {
+        "a1": None,
+        "a2": None,
+        "e1": None,
+        "e2": "position",
+        "e3": "position",
+    }
+    assert _stats(monkeypatch, rows)["total_pnl"] is None
+
+
+def test_a_netted_short_exit_without_its_opening_is_unknown(monkeypatch):
+    rows = [_row("e1", "AAPL", "buy", 110.0, 1.0, 0, metadata=EXIT)]
+    assert _reasons(monkeypatch, rows) == {"e1": "position"}
+
+
+def test_the_doubt_does_not_end_when_the_ledger_reads_flat(monkeypatch):
+    """The missing opening can be larger than the exit: the rest is then still held.
+
+    5 bought at 90 and not recorded, 2 of them sold, 1 bought at 100 and sold at 101:
+    that last sale realized 8.50 at average cost, not the 1.00 the ledger suggests.
+    """
+    rows = [
+        _row("e1", "AAPL", "sell", 110.0, 2.0, 0, metadata=EXIT),
+        _row("e2", "AAPL", "buy", 100.0, 1.0, 1),
+        _row("e3", "AAPL", "sell", 101.0, 1.0, 2, metadata=EXIT),
+        _row("e4", "AAPL", "buy", 100.0, 1.0, 3),
+        _row("e5", "AAPL", "sell", 102.0, 1.0, 4, metadata=EXIT),
+    ]
+    assert set(_reasons(monkeypatch, rows).values()) == {"position"}
+
+
+def test_a_plain_opposite_order_stays_a_reversal(monkeypatch):
+    rows = [
+        _row("e1", "AAPL", "buy", 100.0, 1.0, 0),
+        _row("e2", "AAPL", "sell", 110.0, 3.0, 1),
+        _row("e3", "AAPL", "buy", 105.0, 2.0, 2, metadata=EXIT),
+    ]
+    assert _stats(monkeypatch, rows)["total_pnl"] == 20.0
+    assert set(_reasons(monkeypatch, rows).values()) == {None}
+
+
+@pytest.mark.parametrize(
+    ("bought", "sold"),
+    [(1.0, 1.0 + 5e-7), (0.1 + 0.2, 0.3), (0.3, 0.1 + 0.2), (4e10, 4e10 + 2e-5)],
+)
+def test_rounding_above_the_open_quantity_is_no_doubt(monkeypatch, bought, sold):
+    rows = [
+        _row("e1", "AAPL", "buy", 100.0, bought, 0),
+        _row("e2", "AAPL", "sell", 110.0, sold, 1, metadata=EXIT),
+    ]
+    assert _stats(monkeypatch, rows)["total_pnl"] == pytest.approx(10.0 * bought)
+
+
+def test_an_exit_in_several_fills_is_matched_as_a_whole(monkeypatch):
+    rows = [_row("e0", "AAPL", "buy", 100.0, 1.0, 0)] + [
+        _row(f"e{index}", "AAPL", "sell", 110.0, 0.1, index, metadata=EXIT)
+        for index in range(1, 11)
+    ]
+    assert _stats(monkeypatch, rows)["total_pnl"] == pytest.approx(10.0)
+
+
+def test_fills_of_one_moment_are_matched_in_any_order(monkeypatch):
+    """Rows of one timestamp are sorted by a random id, so an exit can come first."""
+    rows = [
+        _row("a-exit", "AAPL", "sell", 110.0, 1.0, 0, metadata=EXIT),
+        _row("b-exit", "AAPL", "sell", 110.0, 1.0, 0, metadata=EXIT),
+        _row("c-entry", "AAPL", "buy", 100.0, 2.0, 0),
+    ]
+    assert _stats(monkeypatch, rows)["total_pnl"] == 20.0
+    assert set(_reasons(monkeypatch, rows).values()) == {None}
+    # One of them too many for everything that happened at that moment.
+    rows.insert(2, _row("bb-exit", "AAPL", "sell", 110.0, 1.0, 0, metadata=EXIT))
+    assert _stats(monkeypatch, rows)["total_pnl"] is None
+
+
+def test_an_exit_covered_by_its_own_deployment_is_known_against_the_net(monkeypatch):
+    """One deployment is short, the other sells its own long: the account's net grows short."""
+    rows = [
+        _row("s1", "AAPL", "sell", 100.0, 3.0, 0, deployment="short"),
+        _row("l1", "AAPL", "buy", 98.0, 1.0, 1, deployment="long"),
+        _row("l2", "AAPL", "sell", 99.0, 1.0, 2, deployment="long", metadata=EXIT),
+        _row("s2", "AAPL", "buy", 97.0, 3.0, 3, deployment="short", metadata=EXIT),
+    ]
+    assert set(_reasons(monkeypatch, rows).values()) == {None}
+    assert _stats(monkeypatch, rows)["total_pnl"] == 10.0
+
+
+def test_an_unpriced_opening_is_still_an_opening(monkeypatch):
+    rows = [
+        _row("e1", "AAPL", "buy", None, 1.0, 0, observed="absent"),
+        _row("e2", "AAPL", "sell", 110.0, 1.0, 1, metadata=EXIT),
+    ]
+    assert _reasons(monkeypatch, rows) == {"e1": "price", "e2": "price"}
+
+
+def _complete_netted_ledger(seed: int) -> list[dict[str, Any]]:
+    """Entries, adds, exits and reversals of three deployments; no fill is missing."""
+    rng = random.Random(seed)
+    held: dict[tuple[str, str], float] = {}
+    rows: list[dict[str, Any]] = []
+    minute = 0
+    for _ in range(30):
+        deployment, symbol = rng.choice("abc"), rng.choice(["AAPL", "BTC/USD"])
+        minute += rng.choice([0, 1, 1])
+        own = held.get((deployment, symbol), 0.0)
+        metadata, source = {}, "internal"
+        if abs(own) > 1e-6 and rng.random() < 0.6:
+            action = "sell" if own > 0 else "buy"
+            quantity = abs(own) if rng.random() < 0.6 else abs(own) * rng.random()
+            if rng.random() < 0.3:
+                source = "broker_close"
+            else:
+                metadata = rng.choice([EXIT, {"risk_sizing_mode": "exit_only"}])
+        else:
+            # Only deployment c may go short, and its opposite orders can reverse.
+            action = rng.choice(["buy", "sell"]) if deployment == "c" else "buy"
+            quantity = rng.choice([1.0, 0.1, 0.123456789, 7.0])
+        parts = rng.choice([1, 1, 3])
+        rows.extend(
+            _row(
+                f"{rng.random():.12f}",
+                symbol,
+                action,
+                rng.uniform(90.0, 110.0),
+                quantity / parts,
+                minute,
+                deployment=deployment,
+                metadata=metadata,
+                source=source,
+            )
+            for _ in range(parts)
+        )
+        held[deployment, symbol] = own + (quantity if action == "buy" else -quantity)
+    return rows
+
+
+def test_complete_netted_ledgers_are_never_in_doubt(monkeypatch):
+    for seed in range(150):
+        rows = _complete_netted_ledger(seed)
+        assert _stats(monkeypatch, rows)["pnl_complete"] is True, seed
