@@ -33,6 +33,7 @@ from runner.optimization_diagnostics import (
 from runner.portfolio_optimizer import (
     MIN_OOS_DAILY_OBSERVATIONS,
     daily_observation_count,
+    withhold_oos_risk_metrics,
 )
 from runner.risk_parity_optimizer import select_best_risk_parity_universe
 from runner.run_request import EngineRunRequest
@@ -1058,7 +1059,7 @@ def _run_optimization(
         # #133: risk-adjusted ratios computed on too few daily observations are
         # noise, not evidence — withhold them from the headline holdout while
         # keeping factual fields (trade counts, pnl) for diagnostics.
-        final_test_stats = _withhold_oos_risk_metrics(final_test_stats)
+        final_test_stats = withhold_oos_risk_metrics(final_test_stats)
     # Flags the winner's overfitting risk; it never changes the selection or
     # drops the result. An OOS holdout below the daily-observation minimum is
     # itself an overfitting/insufficient-evidence failure.
@@ -1761,35 +1762,6 @@ def _selection_payload(
             }
             for rank, row in enumerate(selection["top_set"], start=1)
         ],
-    }
-
-
-#: Risk-adjusted performance ratios that are meaningless on an undersized
-#: out-of-sample holdout (#133). Factual fields (trade counts, pnl, returns
-#: in currency) stay: they describe what happened, not whether it is
-#: statistically meaningful.
-_OOS_RISK_METRIC_KEYS = frozenset(
-    {
-        "sharpe_ratio",
-        "sharpe",
-        "sortino_ratio",
-        "sortino",
-        "calmar_ratio",
-        "calmar",
-        "max_drawdown_pct",
-        "max_drawdown",
-        "psr",
-        "deflated_sharpe_ratio",
-    }
-)
-
-
-def _withhold_oos_risk_metrics(stats: Mapping[str, Any]) -> dict[str, Any]:
-    """Drop risk-adjusted ratios from OOS stats below the daily minimum."""
-    return {
-        key: value
-        for key, value in dict(stats).items()
-        if key not in _OOS_RISK_METRIC_KEYS
     }
 
 
@@ -2664,7 +2636,7 @@ def _run_risk_parity_covariance_optimization(
         "test_stats": _json_safe(
             test_stats
             if oos_status == "available"
-            else _withhold_oos_risk_metrics(test_stats)
+            else withhold_oos_risk_metrics(test_stats)
         ),
         "oos_status": oos_status,
         "oos_daily_observations": test_daily_observations,

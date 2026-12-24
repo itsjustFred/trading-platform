@@ -35,6 +35,11 @@ def abs_pct_diff(expected: float, actual: float) -> float:
     Using ``max(|expected|, |actual|)`` as the denominator halved real drift
     (100 -> 200 read as 50%, not 100%). A zero expected value has no
     proportion to compute, so any non-zero actual is total drift.
+
+    ``validation/comparison/matcher.py`` deliberately keeps a symmetric
+    ``max(|ref|, |act|, 1e-12)`` denominator: it scores candidate trade
+    pairings rather than gating a tolerance, and a one-sided base would bias
+    the pairing toward whichever side happens to be larger.
     """
     if expected == 0.0:
         return 0.0 if actual == 0.0 else 1.0

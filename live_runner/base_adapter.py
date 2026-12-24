@@ -8,6 +8,7 @@ from collections.abc import Callable, Collection, Mapping
 from contextlib import AbstractAsyncContextManager, contextmanager
 from dataclasses import dataclass, field, fields
 from datetime import datetime
+from decimal import ROUND_CEILING, ROUND_FLOOR, Decimal
 from operator import attrgetter
 from typing import TYPE_CHECKING, Any, Iterator, Literal
 from uuid import UUID
@@ -33,12 +34,6 @@ EXIT_ONLY_RISK_SIZING_MODE = "exit_only"
 #: the adapter writes it: producers must not forge it (the daemon pops it from
 #: incoming signal metadata like every other adapter-owned key).
 EXIT_REPROTECTION_METADATA_KEY = "exit_reprotection"
-
-#: Explicit unbounded-take-profit policy (C1 owner decision). Set ONLY by
-#: the originating processor (RocketFuel exits on the opposite signal) —
-#: never inferred. Matched via :func:`is_unbounded_tp`, not string
-#: comparison scattered across daemon + adapters (pre-mortem PM2).
-UNBOUNDED_TP_POLICY = "unbounded_exit_on_opposite_signal"
 
 #: Attribute set on an exception that provably never reached the broker.
 _ORDER_NOT_SUBMITTED_ATTR = "_order_not_submitted"
@@ -99,13 +94,6 @@ class BrokerOrderRejectedError(RuntimeError):
     def __init__(self, message: str, *, error_code: str = "") -> None:
         self.error_code = str(error_code or "").strip()
         super().__init__(message)
-
-
-def is_unbounded_tp(metadata: object) -> bool:
-    """Whether metadata declares the explicit unbounded-TP policy."""
-    if not isinstance(metadata, dict):
-        return False
-    return str(metadata.get("take_profit_policy") or "") == UNBOUNDED_TP_POLICY
 
 
 logger = get_logger("live-runner")
@@ -1455,3 +1443,64 @@ def read_adapter_qty_tolerance(
         return QtyToleranceRead("unsupported")
     except Exception as exc:  # except-kind: money-decision
         return QtyToleranceRead("error", error=exc)
+
+
+async def read_account_type(adapter: BaseLiveAdapter) -> str | None:
+    """The adapter's reported account type, or ``None`` when unreadable.
+
+    ``None`` covers every non-answer: the adapter has no ``account_type``,
+    the read raised, or it returned nothing usable. Any caching of an
+    unreadable read is the adapter's own responsibility
+    (``CTraderLiveAdapter`` negatively caches for ``_ACCOUNT_TYPE_RETRY_SECONDS``);
+    this probe calls ``account_type()`` on every pass and does not cache
+    itself. Unreadable is never hedging: callers compare against ``"hedged"``.
+    """
+    if not adapter_implements(adapter, BaseLiveAdapter.account_type):
+        return None
+    try:
+        account_type = await adapter.account_type()
+    except NotImplementedError:
+        return None
+    except Exception as exc:  # except-kind: money-decision
+        # WARNING, not ERROR: this probe runs on every caller (exit sizing
+        # included), so during a broker outage the ERROR channel would fill
+        # with retries of one transient read. The scoped-STOPPED path still
+        # emits its own once-per-episode ERROR via the refusal alert.
+        logger.warning(
+            "account_type() raised during the hedged-account check; treating "
+            "the account as unproven",
+            extra={"data": {"adapter": type(adapter).__name__, "error": repr(exc)}},
+        )
+        return None
+    normalized = str(account_type or "").strip()
+    return normalized or None
+
+
+def round_pending_level_to_tick(
+    level: float,
+    tick_at: Callable[[Decimal], Decimal],
+    *,
+    order_type: str,
+    action: str,
+) -> float:
+    """``level`` on the broker's tick grid, rounded non-aggressively (#527).
+
+    ``tick_at`` gives the price increment at a (finite) price.
+
+    A buy stop and a sell limit round UP, a buy limit and a sell stop DOWN, so
+    rounding never makes the resting order fill earlier or on better terms than
+    the strategy asked. A non-finite level fails closed with a ``ValueError``:
+    ``Decimal`` would raise ``InvalidOperation`` on NaN/inf, an unhandled decimal
+    error rather than a named refusal, and a resting trigger that is not a real
+    price can never fire honestly (#562 code-review).
+    """
+    if not math.isfinite(level):
+        raise ValueError(
+            f"pending entry level must be finite to round onto the tick, "
+            f"got {level!r}"
+        )
+    value = Decimal(repr(float(level)))
+    buy = str(action).strip().lower() == "buy"
+    is_stop = str(order_type).strip().lower() == "stop"
+    rounding = ROUND_CEILING if buy == is_stop else ROUND_FLOOR
+    return float(value.quantize(tick_at(value), rounding=rounding))

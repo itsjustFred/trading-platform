@@ -29,6 +29,7 @@ from typing import Any
 
 from runner.codegen_safety import screen_strategy_source
 from shared import loaded_code
+from shared.strategy_registry import DEFAULT_STRATEGIES_DIR, strategy_slug_for_path
 
 LEDGER_SUFFIX = ".approved.json"
 GENERATED_MARKER_SUFFIX = ".generated.json"
@@ -279,6 +280,16 @@ def execute_strategy_module(
     # Set last, so strategy code cannot leave another value here.
     setattr(module, _SOURCE_BYTES_ATTRIBUTE, source_bytes)
     return module
+
+
+def load_strategy_module(path: Path, strategies_dir: Path = DEFAULT_STRATEGIES_DIR) -> ModuleType:
+    """Explicitly import a strategy module (executes the file) behind the approval gate.
+
+    Only real backtest/engine runs should call this: listing or looking up
+    strategies uses :func:`shared.strategy_registry.load_strategy_meta`, which parses instead.
+    """
+    module_name = f"strategy_{strategy_slug_for_path(path, strategies_dir).replace('-', '_')}"
+    return execute_strategy_module(path, module_name, strategies_root=strategies_dir)
 
 
 def _source_declares_generated(path: Path, source_bytes: bytes | None = None) -> bool:

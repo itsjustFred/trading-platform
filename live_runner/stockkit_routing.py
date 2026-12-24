@@ -169,10 +169,6 @@ def resolve_deployment_stockkit_route(deployment: LiveDeploymentConfig) -> str:
     return marked
 
 
-def expected_account_for_stockkit_route(route: str) -> str:
-    return STOCKKIT_ACCOUNT_ROUTES[route]
-
-
 # Obvious scaffolding values that must never be treated as a real Discord
 # channel. A deployment carrying one of these looks configured but can never
 # match a real message, so it would sit silent forever.

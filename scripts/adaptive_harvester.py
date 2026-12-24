@@ -45,7 +45,6 @@ _guard.ensure_own_checkout("adaptive_harvester")
 # dropping it would take this script off the roster and out of the gate that keeps it alive.
 import shared  # noqa: F401
 from data_tools.dukascopy.native import (
-    SYMBOL_CONFIG,
     decompress_bi5,
     generate_tick_urls,
     get_decimal_factor,
@@ -54,6 +53,7 @@ from data_tools.dukascopy.native import (
 from shared import ohlcv_store
 from shared.atomic_io import write_parquet_atomically, write_text_atomically
 from shared.constants import resolve_genesis_path
+from shared.dukascopy_symbols import SYMBOL_CONFIG
 
 PROJECT_ROOT = Path(__file__).resolve().parent.parent
 load_dotenv(PROJECT_ROOT / ".env")

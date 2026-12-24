@@ -32,6 +32,7 @@ from runner.job_trials import RoutingLedger, route_window_config
 from runner.portfolio_optimizer import (
     MIN_OOS_DAILY_OBSERVATIONS,
     optimize_portfolio_allocation,
+    withhold_oos_risk_metrics,
 )
 from runner.run_request import EngineRunRequest, check_engine_applies_rules
 from runner.slippage import assert_slippage_supported
@@ -641,21 +642,7 @@ def run_walkforward(
             fold_oos_drawdown = None
             # The raw stats still carry the same risk-adjusted metrics; an
             # undersized holdout must not leak them through oos_stats either.
-            stored_oos_stats = {
-                key: value
-                for key, value in test_stats.items()
-                if key
-                not in {
-                    "sharpe_ratio",
-                    "sharpe",
-                    "sortino_ratio",
-                    "sortino",
-                    "calmar_ratio",
-                    "calmar",
-                    "max_drawdown_pct",
-                    "max_drawdown",
-                }
-            }
+            stored_oos_stats = withhold_oos_risk_metrics(test_stats)
         folds.append(
             {
                 "fold": index,

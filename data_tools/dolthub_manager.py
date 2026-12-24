@@ -13,10 +13,6 @@ from shared.atomic_io import atomic_replace, write_parquet_atomically
 from shared.constants import DATA_DIR
 from shared.sql import quote_identifier, quote_literal
 
-# Setup logging
-logging.basicConfig(
-    level=logging.INFO, format="%(asctime)s - %(name)s - %(levelname)s - %(message)s"
-)
 logger = logging.getLogger("dolthub_manager")
 
 DOLT_DIR = DATA_DIR / "dolthub"
@@ -134,7 +130,6 @@ def update_repos():
         repo_path = DOLT_DIR / name
         if repo_path.exists():
             logger.info(f"Updating {name} in {repo_path}...")
-            # Check if it is a dolt repo
             if (repo_path / DOLT_METADATA_DIR).exists():
                 try:
                     run_dolt(["dolt", "pull"], cwd=repo_path)
@@ -424,13 +419,15 @@ def export_data():
         "earnings", DATA_DIR / "fundamentals" / "dolthub" / "earnings"
     )
 
-    # Export Rates
     _export_repo_tables("rates", DATA_DIR / "fundamentals" / "dolthub" / "rates")
 
     logger.info("Export completed.")
 
 
 def main():
+    logging.basicConfig(
+        level=logging.INFO, format="%(asctime)s - %(name)s - %(levelname)s - %(message)s"
+    )
     parser = argparse.ArgumentParser()
     parser.add_argument("action", choices=["update", "export"], help="Action to perform")
     args = parser.parse_args()

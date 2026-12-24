@@ -26,14 +26,6 @@ def _normalize_name(name: str) -> str:
     return re.sub(r"[-_.]+", "-", name).lower()
 
 
-def load_lock_versions(lock_path: Path) -> dict[str, str]:
-    versions: dict[str, str] = {}
-    pattern = re.compile(r'\[\[package\]\]\nname = "([^"]+)"\nversion = "([^"]+)"')
-    for match in pattern.finditer(lock_path.read_text(encoding="utf-8")):
-        versions[_normalize_name(match.group(1))] = match.group(2)
-    return versions
-
-
 def _run_uv(args: tuple[str, ...], root: Path) -> str:
     result = subprocess.run(
         ("uv", *args),

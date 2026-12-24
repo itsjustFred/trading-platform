@@ -19,7 +19,13 @@ from typing import Any
 
 import pandas as pd
 
-from data_tools.downloaders.base import Downloader, DownloadResult, SourceMeta
+from data_tools.downloaders.base import (
+    Downloader,
+    DownloadResult,
+    SourceMeta,
+    parse_csv_list,
+    to_utc_timestamp,
+)
 from shared import ohlcv_store
 from shared.constants import DATA_DIR, normalize_timeframe
 
@@ -82,17 +88,6 @@ def _normalize_supported_timeframe(value: str) -> str:
     return canonical
 
 
-def _to_utc_timestamp(value: str | None) -> pd.Timestamp | None:
-    if value is None or not str(value).strip():
-        return None
-    ts = pd.to_datetime(value, utc=True, errors="raise")
-    if isinstance(ts, pd.DatetimeIndex):
-        if len(ts) == 0:
-            return None
-        return pd.Timestamp(ts[0])
-    return pd.Timestamp(ts)
-
-
 def _month_sequence(start: pd.Timestamp, end: pd.Timestamp) -> list[tuple[int, int]]:
     months: list[tuple[int, int]] = []
     cursor = pd.Timestamp(year=start.year, month=start.month, day=1, tz="UTC")
@@ -104,10 +99,6 @@ def _month_sequence(start: pd.Timestamp, end: pd.Timestamp) -> list[tuple[int, i
         else:
             cursor = pd.Timestamp(year=cursor.year, month=cursor.month + 1, day=1, tz="UTC")
     return months
-
-
-def _parse_csv_list(raw: str) -> list[str]:
-    return [item.strip() for item in str(raw or "").split(",") if item.strip()]
 
 
 def _first_matching_column(columns: list[str], candidates: tuple[str, ...]) -> str | None:
@@ -232,9 +223,9 @@ class HuggingFaceDownloader(Downloader):
         out_path = self._make_us_equity_output_path(output_dir, normalized_symbol, canonical_tf)
 
         resume_start = self._resolve_resume_start(out_path, start) or DEFAULT_START_DATE
-        parsed_start = _to_utc_timestamp(resume_start)
-        parsed_end = _to_utc_timestamp(end) or _to_utc_timestamp(HF_COVERAGE_END)
-        coverage_end = _to_utc_timestamp(HF_COVERAGE_END)
+        parsed_start = to_utc_timestamp(resume_start)
+        parsed_end = to_utc_timestamp(end) or to_utc_timestamp(HF_COVERAGE_END)
+        coverage_end = to_utc_timestamp(HF_COVERAGE_END)
         if parsed_start is None or parsed_end is None or coverage_end is None:
             raise RuntimeError("Could not resolve HuggingFace date boundaries")
 
@@ -361,8 +352,8 @@ def main() -> None:
             )
         return
 
-    symbols = [item.upper() for item in _parse_csv_list(args.symbols)]
-    timeframes = _parse_csv_list(args.timeframes)
+    symbols = [item.upper() for item in parse_csv_list(args.symbols)]
+    timeframes = parse_csv_list(args.timeframes)
     if not symbols:
         parser.error("--symbols must include at least one symbol")
     if not timeframes:

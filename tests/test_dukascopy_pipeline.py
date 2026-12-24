@@ -878,14 +878,14 @@ def test_every_canonical_symbol_resolves_through_canonical_symbol():
 
 
 def test_canonical_names_map_to_unique_instrument_codes():
-    """``_resolve_symbol`` picks the first code for a canonical name, so each
+    """``instruments.resolve`` picks the first code for a canonical name, so each
     canonical name must be served by exactly one Dukascopy instrument code —
     otherwise a second spelling with a different price factor would silently
     rescale bars."""
     names = [name for name, _factor in convert.INSTRUMENTS.values()]
     assert len(names) == len(set(names))
     for name in names:
-        assert pipeline._resolve_symbol(name) is not None
+        assert pipeline.instruments.resolve(name) is not None
 
 
 def test_exclusive_end_for_inclusive_bounds():
@@ -1988,12 +1988,12 @@ def test_update_parser_accepts_bootstrap_flag():
 
 
 def _resolved(key: str):
-    inst = pipeline._resolve_symbol(key)
+    inst = pipeline.instruments.resolve(key)
     return None if inst is None else (inst.symbol, inst.code, inst.decimal_factor)
 
 
 def test_resolve_symbol_handles_aliases_and_codes():
-    """``_resolve_symbol`` must map every accepted spelling — canonical name,
+    """``instruments.resolve`` must map every accepted spelling — canonical name,
     legacy alias, feed code and registry display name — to the same
     ``(symbol, code, factor)`` triple (#488)."""
     assert _resolved("NAS100") == ("NAS100", "USATECHIDXUSD", 1000)

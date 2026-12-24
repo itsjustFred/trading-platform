@@ -133,7 +133,6 @@ def compute_combined_stats(
     sortino = resolve_defined_stat(canonical, "sortino_ratio") if symbols else None
     max_dd = resolve_defined_stat(canonical, "max_drawdown_pct")
 
-    # Correlations
     dd_a = compute_drawdown_pct(vals_a)
     dd_b = compute_drawdown_pct(vals_b)
     dd_corr = pearson_correlation(dd_a, dd_b)
@@ -142,7 +141,6 @@ def compute_combined_stats(
     returns_b = compute_returns(vals_b)
     return_corr = pearson_correlation(returns_a, returns_b)
 
-    # Net return
     net_return = (combined_vals[-1] - combined_vals[0]) / combined_vals[0] if combined_vals else 0.0
 
     return {

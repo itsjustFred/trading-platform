@@ -46,7 +46,6 @@ from live_runner.account_order_lock import (
 from live_runner.account_routing import validate_live_account_routes
 from live_runner.accounts_env import (
     DEFAULT_ACCOUNTS_ENV,
-    parse_bool_env,
 )
 from live_runner.accounts_env import (
     load as load_accounts_env_values,
@@ -66,10 +65,6 @@ from live_runner.base_adapter import (
     EXIT_ONLY_RISK_SIZING_MODE,
     EXIT_REPROTECTION_METADATA_KEY,
     LIVE_QUOTE_FUTURE_SKEW_SECONDS,
-    QUOTE_TIME_RULE_IN_FUTURE,
-    QUOTE_TIME_RULE_INVALID,
-    QUOTE_TIME_RULE_MISSING,
-    QUOTE_TIME_RULE_STALE,
     BaseLiveAdapter,
     BrokerOrderRejectedError,
     ControlOutcome,
@@ -78,16 +73,16 @@ from live_runner.base_adapter import (
     adapter_implements,
     coerce_positive_live_qty,  # noqa: F401 - entry gate delegates via daemon attrs
     is_order_not_submitted,
-    is_unbounded_tp,  # noqa: F401 - entry gate delegates via daemon attrs
     live_quote_time_rule,
     order_not_submitted,
+    read_account_type,
     read_adapter_qty_tolerance,
     validate_live_quote_prices,
 )
 from live_runner.broker_reconciliation import run_broker_reconciliation_loop
 from live_runner.brokers import find_broker_spec
 from live_runner.brokers.ctrader import REFRESH_TOKEN_ENV
-from live_runner.brokers.ctrader import resolve_credentials as _resolve_ctrader_credentials_impl
+from live_runner.brokers.ctrader import resolve_credentials as _resolve_ctrader_credentials
 from live_runner.control_state import (
     clear_live_deployment_stopped_enforced,
     list_live_loss_breaker_states,
@@ -119,7 +114,10 @@ from live_runner.deployment_policy import (
     normalize_signal_source,
     untradeable_signal_source_reason,
 )
-from live_runner.deployment_validation import validate_deployment
+from live_runner.deployment_validation import (
+    validate_deployment,
+    validate_live_deployment_trailing_mode,
+)
 from live_runner.deployments_store import (
     LIVE_DISPATCH_ENTRY_STATUSES,
     LIVE_DISPATCH_EXIT_STATUSES,
@@ -209,10 +207,6 @@ from live_runner.pre_submit_caps import (
     enforce_pre_submit_caps,  # noqa: F401 - entry gate delegates via daemon attrs
     safe_max_leverage,  # noqa: F401 - entry gate delegates via daemon attrs
 )
-from live_runner.promotion import (
-    enforce_promotion_gate,  # noqa: F401 - entry gate delegates via daemon attrs
-    is_real_money,  # noqa: F401 - entry gate delegates via daemon attrs
-)
 from live_runner.protective_stop_maintenance import (
     run_protective_stop_maintenance_loop,
 )
@@ -260,14 +254,23 @@ from risk.live import (
     entry_gate_settings,
     resolve_live_levels,
 )
-from risk.models import realized_risk_amount, realized_risk_percent
+from risk.models import (
+    is_unbounded_tp,  # noqa: F401 - entry gate delegates via daemon attrs
+    realized_risk_amount,
+    realized_risk_percent,
+)
 from risk.signal_levels import (
     UnknownSignalLevelKeysError,
     unknown_level_keys,  # noqa: F401 - entry gate delegates via daemon attrs
 )
+from runner.promotion_enforcement import (
+    enforce_promotion_gate,  # noqa: F401 - entry gate delegates via daemon attrs
+    is_real_money,  # noqa: F401 - entry gate delegates via daemon attrs
+)
 from scheduler.scheduler import ServiceScheduler
 from shared.alerts import SHUTDOWN_FLUSH_SECONDS, close_alert_sink, install_alert_sink
 from shared.alpaca_symbols import crypto_pair_key
+from shared.booleans import parse_bool_env
 from shared.constants import normalize_timeframe
 from shared.db.core import DatabaseFileUnresolvableError
 from shared.fill_keys import canonical_utc_timestamp
@@ -296,7 +299,6 @@ from shared.single_instance import (
 from shared.trailing import (
     ANY_BROKER,
     TRAILING_SL_CONFIG_METADATA_KEY,  # noqa: F401 - entry gate delegates via daemon attrs
-    validate_live_deployment_trailing_mode,
     validate_trailing_sl_config,  # noqa: F401 - entry gate delegates via daemon attrs
 )
 
@@ -523,12 +525,6 @@ def _recover_failed_services() -> list[Service]:
                 extra={"data": {"service_id": str(service.id)}},
             )
     return list_services()
-
-
-def _resolve_ctrader_credentials(
-    env_values: Mapping[str, str],
-) -> tuple[str, str, str, str, bool] | None:
-    return _resolve_ctrader_credentials_impl(env_values)
 
 
 def _ctrader_credentials_signature(env_values: Mapping[str, str]) -> str:
@@ -1182,14 +1178,10 @@ _ENTRY_QUOTE_METADATA_KEYS = (
 )
 
 #: Rejection rules of the entry-deviation gate, checked in this order. Quote
-#: freshness comes first: a quote that is not current says nothing about where
-#: the market is, so no price rule may be judged on it. The crossed-level rules
-#: come next: they name the more specific problem when the quote has also moved
-#: further than the deviation limit.
-ENTRY_GATE_RULE_QUOTE_TIME_MISSING = QUOTE_TIME_RULE_MISSING
-ENTRY_GATE_RULE_QUOTE_TIME_INVALID = QUOTE_TIME_RULE_INVALID
-ENTRY_GATE_RULE_QUOTE_TIME_IN_FUTURE = QUOTE_TIME_RULE_IN_FUTURE
-ENTRY_GATE_RULE_QUOTE_STALE = QUOTE_TIME_RULE_STALE
+#: freshness (the ``QUOTE_TIME_RULE_*`` rules) comes first: a quote that is not
+#: current says nothing about where the market is, so no price rule may be
+#: judged on it. The crossed-level rules come next: they name the more specific
+#: problem when the quote has also moved further than the deviation limit.
 ENTRY_GATE_RULE_AT_STOP_LOSS = "quote_at_or_beyond_stop_loss"
 ENTRY_GATE_RULE_AT_TAKE_PROFIT = "quote_at_or_beyond_take_profit"
 ENTRY_GATE_RULE_TOWARD_STOP_LOSS = "deviation_toward_stop_loss"
@@ -1855,37 +1847,6 @@ async def _ensure_no_exit_in_flight(
     ]
 
 
-async def _adapter_account_type(adapter: BaseLiveAdapter) -> str | None:
-    """The adapter's reported account type, or ``None`` when unreadable.
-
-    ``None`` covers every non-answer: the adapter has no ``account_type``,
-    the read raised, or it returned nothing usable. Any caching of an
-    unreadable read is the adapter's own responsibility
-    (``CTraderLiveAdapter`` negatively caches for ``_ACCOUNT_TYPE_RETRY_SECONDS``);
-    this probe calls ``account_type()`` on every pass and does not cache
-    itself.
-    """
-    if not adapter_implements(adapter, BaseLiveAdapter.account_type):
-        return None
-    try:
-        account_type = await adapter.account_type()
-    except NotImplementedError:
-        return None
-    except Exception as exc:  # except-kind: money-decision
-        # WARNING, not ERROR: this probe runs on every caller (exit sizing
-        # included), so during a broker outage the ERROR channel would fill
-        # with retries of one transient read. The scoped-STOPPED path still
-        # emits its own once-per-episode ERROR via the refusal alert.
-        logger.warning(
-            "account_type() raised during the hedged-account check; treating "
-            "the account as unproven",
-            extra={"data": {"adapter": type(adapter).__name__, "error": repr(exc)}},
-        )
-        return None
-    normalized = str(account_type or "").strip()
-    return normalized or None
-
-
 async def _adapter_proven_hedged(adapter: BaseLiveAdapter) -> bool:
     """Whether ``account_type()`` proves the account hedges positions (#422).
 
@@ -1894,7 +1855,7 @@ async def _adapter_proven_hedged(adapter: BaseLiveAdapter) -> bool:
     a non-hedging account all answer ``False`` - the netted sizing behaviour
     then applies unchanged.
     """
-    return await _adapter_account_type(adapter) == "hedged"
+    return await read_account_type(adapter) == "hedged"
 
 
 def _pending_exit_position_id(row: Mapping[str, Any]) -> int | None:
@@ -3476,26 +3437,6 @@ ENTRY_DISPATCH_STATUSES = frozenset(LIVE_DISPATCH_ENTRY_STATUSES)
 #: and is absent: a stopped deployment is closed by the sweeps, not by signal.
 EXIT_DISPATCH_STATUSES = frozenset(LIVE_DISPATCH_EXIT_STATUSES)
 
-
-def _signal_is_exit(
-    action: str,
-    metadata: Mapping[str, object] | None,
-    deployment: LiveDeploymentConfig,
-) -> bool:
-    """Whether this deployment will dispatch the signal as a close (#126).
-
-    :func:`live_runner.exit_signals.is_exit_order` alone is not the whole answer: a
-    plain SELL on a deployment that cannot short is a full exit too, and that is
-    decided per deployment, in :func:`trade_signal_to_live_signal` (which stamps
-    ``exit_only``) - *after* the dispatch gates have already run. Answering it the
-    same way here is what keeps "dispatched as an exit" and "gated as an exit" from
-    drifting apart, and therefore what lets a pause reject entries while still
-    closing a position a plain sell was about to close.
-    """
-    if is_exit_order(action, metadata):
-        return True
-    closes_only = str(action or "").strip().lower() in {"sell", "short"}
-    return closes_only and not _deployment_allows_short(deployment)
 
 async def _renew_submission_claim_until_cancelled(token: str) -> None:
     """Keep a submission lease alive while the broker call is in flight.
@@ -5662,7 +5603,7 @@ async def _stopped_shared_account_stop(
     if not siblings:
         # Nothing else on this account could still hold a position.
         return _SharedAccountStop()
-    account_type = await _adapter_account_type(adapter)
+    account_type = await read_account_type(adapter)
     if account_type == "hedged":
         supported, reason = _stopped_scoped_capability_supported(adapter)
         if supported:
@@ -7139,8 +7080,6 @@ def _active_deployment_untradeable_reason(
     if normalize_signal_source(deployment.signal_source) == RETIRED_DISCORD_SIGNAL_SOURCE:
         return None
     reason = untradeable_signal_source_reason(deployment.signal_source)
-    if reason is None:
-        return None
     if normalize_signal_source(deployment.signal_source) == DEFAULT_SIGNAL_SOURCE:
         return internal_runner_untradeable_reason(deployment)
     return reason
@@ -7154,7 +7093,7 @@ def _warn_untradeable_active_deployments(
 
     An ``internal`` deployment is traded by the internal strategy runner (#348) — but only when
     the deployment opted in (``settings["internal_runner_enabled"]``) and its
-    strategy name resolves through ``live_runner.promotion.strategy_target``;
+    strategy name resolves through ``runner.promotion_enforcement.strategy_target``;
     anything else, and any signal source the daemon has no runner for, can be
     ACTIVE, hold an adapter and an execution listener, and still never place an
     order. The daemon does not block on this -- the operator stops, opts in, or

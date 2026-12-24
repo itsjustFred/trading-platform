@@ -35,7 +35,6 @@ from shared import ohlcv_store
 from shared.atomic_io import write_parquet_atomically, write_text_atomically
 from shared.constants import DATA_DIR
 
-logging.basicConfig(level=logging.INFO, format="%(levelname)s  %(message)s")
 logger = logging.getLogger(__name__)
 
 LEAN_DATA = Path.home() / "Desktop" / "custom_lean_integration" / "data"
@@ -379,6 +378,7 @@ def _resolve_source(
 
 
 def main(argv: list[str] | None = None) -> None:
+    logging.basicConfig(level=logging.INFO, format="%(levelname)s  %(message)s")
     parser = argparse.ArgumentParser(
         description="Migrate CSV data into the configured DATA_DIR as Parquet"
     )

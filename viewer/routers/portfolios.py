@@ -423,7 +423,7 @@ def _latest_matching_file_backtest(
             ),
         )
 
-    for file_path in _vh.BACKTESTS_DIR.glob("*.trades.json"):
+    for file_path in _vh.BACKTESTS_DIR.glob(f"*{_vh.BACKTEST_TRADES_SUFFIX}"):
         try:
             payload_data = json.loads(file_path.read_text(encoding="utf-8"))
         except (json.JSONDecodeError, OSError):
@@ -458,7 +458,7 @@ def _latest_matching_file_backtest(
         ):
             continue
 
-        return file_path.stem.replace(".trades", "")
+        return file_path.name.removesuffix(_vh.BACKTEST_TRADES_SUFFIX)
 
     raise HTTPException(
         status_code=404,
@@ -549,7 +549,7 @@ def _resolve_strategy_backtest_id(
             detail=f"No backtest found for strategy '{strategy_name}'",
         )
 
-    for file_path in _vh.BACKTESTS_DIR.glob("*.trades.json"):
+    for file_path in _vh.BACKTESTS_DIR.glob(f"*{_vh.BACKTEST_TRADES_SUFFIX}"):
         try:
             payload_data = json.loads(file_path.read_text(encoding="utf-8"))
         except (json.JSONDecodeError, OSError):
@@ -574,7 +574,7 @@ def _resolve_strategy_backtest_id(
         if not strategy_matches:
             continue
 
-        return file_path.stem.replace(".trades", "")
+        return file_path.name.removesuffix(_vh.BACKTEST_TRADES_SUFFIX)
 
     raise HTTPException(
         status_code=404,

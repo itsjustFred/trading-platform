@@ -621,7 +621,7 @@ def test_published_signal_keys_still_catches_subscript_writes(
 
 def test_load_strategy_module_remains_explicit(tmp_path: Path) -> None:
     """The explicit load entry point still exists for real backtest runs."""
-    from shared.strategy_registry import load_strategy_module
+    from runner.approval_gate import load_strategy_module
 
     strategy_dir = tmp_path / "explicit_strategy"
     strategy_dir.mkdir()
@@ -793,7 +793,7 @@ def test_registry_load_registers_each_strategy_under_its_own_name(tmp_path: Path
     path-derived module names and keep distinct ``sys.modules`` entries. A
     shared ``module_name = "strategy"`` would make the second load clobber
     the first."""
-    from shared.strategy_registry import load_strategy_module
+    from runner.approval_gate import load_strategy_module
 
     first_dir = tmp_path / "alpha_strategy"
     first_dir.mkdir()

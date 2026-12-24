@@ -79,7 +79,6 @@ def _no_daemon(monkeypatch: pytest.MonkeyPatch) -> None:
         "check_daemon",
         lambda _db: db_backup.DaemonCheck(
             lock_held=False,
-            lock_authoritative=True,
             processes=(),
             notes=(),
         ),
@@ -92,7 +91,6 @@ def _daemon_seen(monkeypatch: pytest.MonkeyPatch) -> None:
         "check_daemon",
         lambda _db: db_backup.DaemonCheck(
             lock_held=False,
-            lock_authoritative=False,
             processes=("python -m live_runner.daemon",),
             notes=(),
         ),
@@ -241,7 +239,6 @@ def test_restore_refuses_while_the_single_instance_lock_is_held(
         "check_daemon",
         lambda _db: db_backup.DaemonCheck(
             lock_held=True,
-            lock_authoritative=True,
             processes=(),
             notes=(),
         ),
@@ -405,7 +402,7 @@ def test_restore_holds_the_single_instance_lock_through_the_swap(
     seen: list[bool] = []
 
     def spy_replace(src: object, dst: object) -> object:
-        seen.append(db_backup._probe_flock(lock_path))
+        seen.append(db_backup.probe_single_instance_lock(lock_path))
         return real_replace(src, dst)  # type: ignore[arg-type]
 
     monkeypatch.setattr(db_backup.os, "replace", spy_replace)
@@ -414,7 +411,7 @@ def test_restore_holds_the_single_instance_lock_through_the_swap(
     assert seen == [True]
 
 
-def test_restore_refuses_a_daemon_process_even_with_a_free_authoritative_lock(
+def test_restore_refuses_a_daemon_process_even_with_a_free_lock(
     db_path: Path, backup_dir: Path, monkeypatch: pytest.MonkeyPatch
 ) -> None:
     """The #313 transition window: an old-build daemon holds no lock but is still a daemon.
@@ -430,7 +427,6 @@ def test_restore_refuses_a_daemon_process_even_with_a_free_authoritative_lock(
         "check_daemon",
         lambda _db: db_backup.DaemonCheck(
             lock_held=False,
-            lock_authoritative=True,
             processes=("python -m live_runner.daemon",),
             notes=(),
         ),
@@ -561,15 +557,12 @@ def test_daemon_lock_path_resolves_a_symlinked_database(
 
 def test_lock_probe_sees_a_held_lock(db_path: Path, tmp_path: Path) -> None:
     lock_path = db_backup.daemon_lock_path(db_path)
-    held, _authoritative = db_backup.probe_single_instance_lock(lock_path)
-    assert held is False  # nothing holds it yet (module absent -> inline probe)
+    assert db_backup.probe_single_instance_lock(lock_path) is False
 
     with _hold_flock(lock_path):
-        held, _ = db_backup.probe_single_instance_lock(lock_path)
-        assert held is True
+        assert db_backup.probe_single_instance_lock(lock_path) is True
 
-    held, _ = db_backup.probe_single_instance_lock(lock_path)
-    assert held is False
+    assert db_backup.probe_single_instance_lock(lock_path) is False
 
 
 def test_check_daemon_reports_lock_and_scan(tmp_path: Path) -> None:
