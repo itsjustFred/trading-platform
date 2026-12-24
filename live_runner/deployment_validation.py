@@ -88,9 +88,10 @@ def validate_deployment(
     static route table still applies). ``context`` overrides the label the
     trailing-mode check reports under (the re-point path keeps its own).
 
-    The settings rules run before the account check, so a malformed settings
-    value is refused before an unknown account is even reported, on every
-    entry point alike.
+    The rules on known settings run before the account check, so a malformed settings
+    value is refused before an unknown account is even reported, on every entry point
+    alike. The check for unknown settings runs last: a rule with a reason of its own for
+    refusing a key reports that reason.
     """
     from live_runner.broker_reconciliation import validate_broker_reconciliation_settings
     from live_runner.deployment_settings import refuse_unknown_stored_deployment_settings
