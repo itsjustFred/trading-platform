@@ -1672,6 +1672,30 @@ def test_unfilled_exit_orders_lists_only_this_deployments_open_exits(isolated_db
     assert by_id[unfilled]["filled_qty"] == 0.0
 
 
+@pytest.mark.parametrize("bad", [10**400, True], ids=["huge-integer", "boolean"])
+def test_an_exit_with_an_unreadable_quantity_stays_listed(isolated_db, bad) -> None:
+    """The huge integer raised for the whole listing, so no exit of the symbol
+    could be sent; ``True`` read as 1.0, so a fill of 1 hid a working exit."""
+    from tests.conftest import seed_live_deployments
+
+    database, _engine, _data_dir = isolated_db
+    mine = str(uuid.uuid4())
+    seed_live_deployments(database, [mine])
+    unreadable = _save_exit_signal(
+        database, deployment_id=mine, symbol="AAPL", qty=bad, filled=1.0, broker_order_id="o1"
+    )
+    readable = _save_exit_signal(
+        database, deployment_id=mine, symbol="AAPL", qty=3.0, filled=0.0, broker_order_id="o2"
+    )
+
+    rows = database.list_live_deployment_unfilled_exit_orders(mine, "AAPL")
+
+    assert {row["signal_id"]: row["requested_qty"] for row in rows} == {
+        unreadable: None,
+        readable: 3.0,
+    }
+
+
 # ─── Review concern 4: nothing to exit while someone else holds the symbol ───
 
 
