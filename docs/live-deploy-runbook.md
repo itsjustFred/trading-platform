@@ -420,9 +420,13 @@ opt-in is refused the same way. There is no path where the mode is silently igno
   quantity change on a bracket or OCO leg outright (paper probe 2026-12-14, #258:
   `42210000 qty cannot be changed for advanced orders`). A stop whose quantity the broker reports
   as larger than the position holds is therefore **resized by cancel and re-place** before
-  anything is trailed. A partly filled take-profit does not leave such a stop: on paper Alpaca
-  cancelled the stop leg at that moment, and the rest of the position has no stop until someone
-  places one (ERROR `canceled_stop_unproven`, #920). The resize: `live_runner/trailing_stops.py::LiveTrailingStopManager._resize_stop`
+  anything is trailed. A partly filled take-profit does not leave such a stop: Alpaca cancels the
+  stop leg at that moment and the rest of the target keeps the shares reserved (paper, 2026-12-24,
+  #920). The next maintenance tick then cancels the rest of the target and puts one `oco` over the
+  held shares at the recorded levels, or closes them at market when the stop is already through it
+  (`live_runner/alpaca_adapter.py::_partly_filled_target`; audit outcome
+  `oco_replaced_after_partial_take_profit`, alert `expired_entry_stop_reprotect`). Until that tick,
+  about a minute, the shares have no stop. The resize: `live_runner/trailing_stops.py::LiveTrailingStopManager._resize_stop`
   calls `live_runner/alpaca_adapter.py::AlpacaLiveAdapter.resize_protective_stop` under the
   shutdown drain guard, which runs the protective-stop maintenance's aged-stop replacement
   (`live_runner/alpaca_adapter.py::AlpacaLiveAdapter._replace_expiring_stop`) on that one stop.
