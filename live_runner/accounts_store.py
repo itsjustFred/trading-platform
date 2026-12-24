@@ -7,11 +7,15 @@ from __future__ import annotations
 from collections.abc import (
     Callable,
     Mapping,
+    Sequence,
 )
+from datetime import datetime
 from typing import (
     Any,
 )
 
+from sqlalchemy import select as sa_select
+from sqlalchemy.engine import Row
 from sqlmodel import (
     Session,
     col,
@@ -391,18 +395,41 @@ def upsert_live_accounts(accounts: list[LiveAccountConfig]) -> None:
 
 
 
-def list_live_balances(account_id: str) -> list[LiveBalanceRecord]:
+def list_live_balances(account_id: str) -> Sequence[Row[tuple[str, str, datetime, float, float]]]:
+    """An account's whole balance history, oldest first, as plain column rows.
+
+    An account accumulates well over 100k snapshots, so no ORM object or
+    ``LiveBalanceRecord`` is built per row (#786). Each row has the record's
+    attributes; ``id`` is the stored string form of its UUID.
+    """
     init_db()
     with get_session() as session:
-        rows = session.exec(
-            select(LiveBalanceModel)
-            .where(LiveBalanceModel.account_id == account_id)
+        # SQLAlchemy's select: SQLModel's has no overload for five columns.
+        return session.connection().execute(
+            sa_select(
+                col(LiveBalanceModel.id),
+                col(LiveBalanceModel.account_id),
+                col(LiveBalanceModel.timestamp),
+                col(LiveBalanceModel.balance),
+                col(LiveBalanceModel.equity),
+            )
+            .where(col(LiveBalanceModel.account_id) == account_id)
             .order_by(col(LiveBalanceModel.timestamp).asc(), col(LiveBalanceModel.id).asc())
         ).all()
-    return [row.to_live_balance() for row in rows]
 
 
 
+
+
+def _latest_live_balance(session: Session, account_id: str) -> LiveBalanceRecord | None:
+    """One seek in ``ix_live_balances_account_timestamp``; the id breaks ties."""
+    row = session.exec(
+        select(LiveBalanceModel)
+        .where(LiveBalanceModel.account_id == account_id)
+        .order_by(col(LiveBalanceModel.timestamp).desc(), col(LiveBalanceModel.id).desc())
+        .limit(1)
+    ).first()
+    return None if row is None else row.to_live_balance()
 
 
 def get_latest_live_balance(account_id: str) -> LiveBalanceRecord | None:
@@ -412,33 +439,15 @@ def get_latest_live_balance(account_id: str) -> LiveBalanceRecord | None:
 
     init_db()
     with get_session() as session:
-        row = session.exec(
-            select(LiveBalanceModel)
-            .where(LiveBalanceModel.account_id == normalized_account_id)
-            .order_by(col(LiveBalanceModel.timestamp).desc(), col(LiveBalanceModel.id).desc())
-            .limit(1)
-        ).first()
-    if row is None:
-        return None
-    return row.to_live_balance()
-
-
-
-
-
-_LATEST_BALANCES_ROW_BUDGET = 50
-
-
-
+        return _latest_live_balance(session, normalized_account_id)
 
 
 def get_latest_live_balances(account_ids: list[str]) -> dict[str, LiveBalanceRecord]:
-    """Latest balance per account in one query (avoids N+1 polling access).
+    """Latest balance per account; accounts without a row are left out.
 
-    Reads only the newest window of balance rows (`max(account_ids) *
-    _LATEST_BALANCES_ROW_BUDGET`) instead of every historical row for the
-    account, then keeps the first (newest) record per account. An account with
-    no row inside the window still falls back to the per-account query path.
+    One index seek per account. A single query over all accounts has to sort
+    every row they have, because the index is ordered by time only within one
+    account.
     """
     normalized_ids = sorted(
         {str(item or "").strip() for item in account_ids if str(item or "").strip()}
@@ -449,23 +458,10 @@ def get_latest_live_balances(account_ids: list[str]) -> dict[str, LiveBalanceRec
     init_db()
     latest: dict[str, LiveBalanceRecord] = {}
     with get_session() as session:
-        row_budget = max(len(normalized_ids) * _LATEST_BALANCES_ROW_BUDGET, 1)
-        rows = session.exec(
-            select(LiveBalanceModel)
-            .where(col(LiveBalanceModel.account_id).in_(normalized_ids))
-            .order_by(col(LiveBalanceModel.timestamp).desc(), col(LiveBalanceModel.id).desc())
-            .limit(row_budget)
-        ).all()
-
-    for row in rows:
-        record = row.to_live_balance()
-        latest.setdefault(record.account_id, record)
-
-    missing_ids = [account_id for account_id in normalized_ids if account_id not in latest]
-    for account_id in missing_ids:
-        fallback = get_latest_live_balance(account_id)
-        if fallback is not None:
-            latest[account_id] = fallback
+        for account_id in normalized_ids:
+            record = _latest_live_balance(session, account_id)
+            if record is not None:
+                latest[account_id] = record
     return latest
 
 

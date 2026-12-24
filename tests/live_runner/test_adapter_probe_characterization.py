@@ -20,8 +20,10 @@ import asyncio
 import logging
 from typing import Any
 
-from live_runner import daemon, internal_strategy_runner
-from live_runner.base_adapter import BaseLiveAdapter
+import pytest
+
+from live_runner import daemon
+from live_runner.base_adapter import BaseLiveAdapter, read_account_type
 from shared.models import LiveSignal
 
 
@@ -76,7 +78,7 @@ def test_adapter_is_ready_rejects_literal_false_flags() -> None:
     assert daemon._adapter_is_ready(_Ready()) is True
 
 
-# ── internal_strategy_runner._adapter_account_type ──────────────────────────
+# ── base_adapter.read_account_type ──────────────────────────
 #
 # Only cTrader implements ``account_type``; Alpaca has no such attribute, so
 # the probe's missing branch is the normal case and must keep returning None
@@ -84,7 +86,7 @@ def test_adapter_is_ready_rejects_literal_false_flags() -> None:
 
 
 def test_adapter_account_type_is_none_when_the_adapter_lacks_it() -> None:
-    assert asyncio.run(internal_strategy_runner._adapter_account_type(_ProbeAdapter())) is None
+    assert asyncio.run(read_account_type(_ProbeAdapter())) is None
 
 
 def test_adapter_account_type_is_none_when_the_read_raises() -> None:
@@ -92,14 +94,24 @@ def test_adapter_account_type_is_none_when_the_read_raises() -> None:
         async def account_type(self) -> Any:
             raise RuntimeError("trader record unreadable")
 
-    assert asyncio.run(internal_strategy_runner._adapter_account_type(_Raising())) is None
+    assert asyncio.run(read_account_type(_Raising())) is None
+
+
+def test_adapter_account_type_is_none_when_the_adapter_declines_to_answer() -> None:
+    """``NotImplementedError`` is no proof of a hedging account."""
+
+    class _Declines(_ProbeAdapter):
+        async def account_type(self) -> Any:
+            raise NotImplementedError
+
+    assert asyncio.run(read_account_type(_Declines())) is None
 
 
 def test_adapter_account_type_is_none_when_the_attribute_is_not_callable() -> None:
     class _NotCallable(_ProbeAdapter):
         account_type = "hedged"  # type: ignore[assignment]
 
-    assert asyncio.run(internal_strategy_runner._adapter_account_type(_NotCallable())) is None
+    assert asyncio.run(read_account_type(_NotCallable())) is None
 
 
 def test_adapter_account_type_returns_the_proven_value() -> None:
@@ -107,7 +119,24 @@ def test_adapter_account_type_returns_the_proven_value() -> None:
         async def account_type(self) -> str | None:
             return "hedged"
 
-    assert asyncio.run(internal_strategy_runner._adapter_account_type(_Hedged())) == "hedged"
+    assert asyncio.run(read_account_type(_Hedged())) == "hedged"
+
+
+@pytest.mark.parametrize(
+    ("reported", "expected"),
+    [("netted", "netted"), ("spread_betting", "spread_betting"), (" hedged ", "hedged"), ("  ", None)],
+)
+def test_adapter_account_type_reports_exactly_what_the_broker_said(
+    reported: str, expected: str | None
+) -> None:
+    """A netted book must never read as hedged: the #422 sizing relaxations key on
+    ``== "hedged"``, so the probe reports the broker's answer and nothing else."""
+
+    class _Reported(_ProbeAdapter):
+        async def account_type(self) -> str | None:
+            return reported
+
+    assert asyncio.run(read_account_type(_Reported())) == expected
 
 
 # ── daemon.disconnect_adapter ──────────────────────────────────────────────

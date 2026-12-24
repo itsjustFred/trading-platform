@@ -14,7 +14,7 @@ def step_one_developer_prompt(*, requested_engine: str | None) -> str:
     engine_line = (
         f"Wenn ein Framework explizit vorgegeben wurde, dokumentiere es in '## Framework-Empfehlung' als {requested_engine}."
         if requested_engine
-        else "Füge einen Abschnitt '## Framework-Empfehlung' mit genau einem Framework aus native, pynecore oder lean hinzu."
+        else "Füge einen Abschnitt '## Framework-Empfehlung' mit dem Framework native hinzu (das einzige unterstützte Framework)."
     )
     return (
         "Du bist The Analyst. Antworte ausschliesslich mit Markdown, ohne Erklaerungen ausserhalb der Dokumentation. "
@@ -77,12 +77,6 @@ def step_three_developer_prompt(*, system_prompt: str, engine: str) -> str:
         "verletzt den Platform-Contract. drawings ist eine Liste von Dicts mit "
         "type ('marker' oder 'line'), time und optional position/shape/color/text. "
         "Alle logikrelevanten Entry-/Exit-/Stop-/Trailing-Indikatoren muessen in indicators_dict landen."
-        if engine == "native"
-        else (
-            "Halte dich strikt an den Contract des gewaehlten Frameworks. Wenn pynecore genutzt wird, liefere bei Bedarf "
-            "zusaetzlich build_trade_context(df, params) und optional build_drawings(df, params, trades, symbol), "
-            "damit Trade-Meta und Chart-Drawings angereichert werden koennen."
-        )
     )
     return (
         f"{system_prompt}\n\n"

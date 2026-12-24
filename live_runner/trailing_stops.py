@@ -8,9 +8,8 @@ is amended.
 Design, in the order the guarantees depend on each other:
 
 * **One arithmetic.** The new stop comes from
-  ``RiskEngine.apply_trailing_stop`` — the same call the replay backtest makes
-  per bar close — so backtest and live trail identically on the same closes
-  (up to the broker's price tick, which is rounded away from the market).
+  ``RiskEngine.apply_trailing_stop``, called once per bar close, and is then
+  rounded to the broker's price tick, away from the market.
 * **No trailing state of its own that matters.** The current stop is read from
   the broker on every pass and the trailing config from the persisted entry
   signal (``live_signals.metadata``). A restarted daemon therefore continues
@@ -951,8 +950,8 @@ class LiveTrailingStopManager:
     ) -> list[tuple[datetime, float]]:
         """The broker-tick-rounded stop after one engine call per new bar close.
 
-        Same arithmetic as the replay adapter, starting from the stop the broker holds, in
-        bar order: entry ``i`` is the stop the engine holds once the first ``i + 1`` closes
+        ``RiskEngine.apply_trailing_stop`` per close, starting from the stop the broker holds,
+        in bar order: entry ``i`` is the stop the engine holds once the first ``i + 1`` closes
         have been applied. The percent arithmetic does not read the entry price; the model
         only requires a positive one, so a broker row without it falls back to the first
         bar close rather than blocking the trail.

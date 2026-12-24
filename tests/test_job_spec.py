@@ -36,7 +36,11 @@ from runner.job import (
 from runner.run_request import EngineRunRequest, build_engine_run
 from shared import ohlcv_store
 from shared.models import BacktestResult, Trade, TradeExit
-from tests.helpers import deterministic_ohlcv_frame, two_sided_ohlcv_frame
+from tests.helpers import (
+    deterministic_ohlcv_frame,
+    two_sided_ohlcv_frame,
+    write_ohlcv,
+)
 
 
 def _deterministic_ohlcv(periods: int = 1500) -> pd.DataFrame:
@@ -74,12 +78,12 @@ def store(tmp_path: Path) -> tuple[Path, str]:
 @pytest.fixture
 def single_price_store(tmp_path: Path) -> tuple[Path, str]:
     """A single-price OHLCV store: plain OHLC, no ``ask_*`` columns."""
-    ohlcv_store.write_frame(
+    write_ohlcv(
         tmp_path,
-        "testsrc",
         "PARITY",
-        "1h",
         _deterministic_ohlcv(),
+        timeframe="1h",
+        source="testsrc",
         asset_class="equities",
     )
     return tmp_path, manifest_sha256(tmp_path, "testsrc")
@@ -709,6 +713,35 @@ def test_run_job_slippage_embedded_recorded_for_native(store, tmp_path):
     assert pnl_basis["slippage_embedded"] is True
     assert pnl_basis["pnl"] == "gross"
     assert pnl_basis["net_pnl"] == "net_after_fees"
+
+
+def test_run_job_slippage_embedded_is_capability_not_application(store, tmp_path):
+    """A deliberate gross run keeps the flag; the recorded model is ``none``."""
+    data_root, sha = store
+    spec = _spec(sha, slippage="none")
+    result = run_job(spec, tmp_path / "out", data_dir=data_root)
+    data = json.loads(result.result_path.read_text(encoding="utf-8"))["meta"]["data"]
+    assert data["pnl_basis"]["slippage_embedded"] is True
+    models = data["slippage"]["models"]
+    assert models and {model["model"] for model in models.values()} == {"none"}
+
+
+def test_run_job_refuses_declared_slippage_on_a_gross_engine(
+    store, tmp_path, monkeypatch
+):
+    """An engine that does not declare the capability must not run the job
+    gross while the spec declares a slippage model."""
+    from runner.engines.native_adapter import NativeAdapter
+
+    class _GrossEngine(NativeAdapter):
+        default_signal_exit_fill = "next_open"
+
+    monkeypatch.setattr("runner.run_request.get_engine", lambda _name: _GrossEngine())
+    data_root, sha = store
+    spec = _spec(sha, slippage="bps", slippage_bps=5.0)
+    with pytest.raises(ValueError, match="does not model slippage"):
+        run_job(spec, tmp_path / "out", data_dir=data_root)
+    assert not (tmp_path / "out").exists()
 
 
 def test_run_jobs_writes_summary_and_runs_matrix(store, tmp_path):
@@ -1462,12 +1495,12 @@ def test_run_job_together_refuses_single_price_second_member(
     """Every basket member is probed for ``fills: bid_ask``, not just the
     first: a single-price second member must refuse before the engine runs."""
     data_root, _sha = store
-    ohlcv_store.write_frame(
+    write_ohlcv(
         data_root,
-        "testsrc",
         "PARITY2",
-        "1h",
         _deterministic_ohlcv(),
+        timeframe="1h",
+        source="testsrc",
         asset_class="equities",
     )
     sha = manifest_sha256(data_root, "testsrc")
@@ -1611,7 +1644,7 @@ def _legacy_cli_style_run(data_root: Path, strategy_path: Path):
         BacktestConfig,
         resolve_strategy_parameters,
     )
-    from runner.engines.contract import default_signal_exit_fill_for_engine
+    from runner.engines.contract import SIGNAL_EXIT_FILL_NEXT_OPEN
     from runner.engines.registry import get_engine
     from runner.stats import merge_canonical_stats
 
@@ -1629,7 +1662,7 @@ def _legacy_cli_style_run(data_root: Path, strategy_path: Path):
         initial_capital=100_000.0,
         risk_per_trade_pct=0.01,
         modeling_resolution="open_close",
-        signal_exit_fill=default_signal_exit_fill_for_engine(engine.name),
+        signal_exit_fill=SIGNAL_EXIT_FILL_NEXT_OPEN,
         data_dir=str(data_root),
         parameters=parameters,
     )

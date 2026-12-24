@@ -258,7 +258,11 @@ def _manual_cache_invalidation_payload(
         "cache_stats": _vh.cache_manager.get_cache_stats(),
     }
 
-@router.post("/api/agent/convert", status_code=202)
+@router.post(
+    "/api/agent/convert",
+    status_code=202,
+    responses={400: {"description": "Invalid conversion request"}},
+)
 async def agent_convert(payload: AgentConvertRequest, background_tasks: BackgroundTasks) -> dict[str, Any]:
     code = str(payload.code or "")
     if not code.strip():
@@ -283,10 +287,19 @@ async def agent_convert(payload: AgentConvertRequest, background_tasks: Backgrou
             or "gpt-5-mini"
         )
 
+    # #318: refuse a removed engine at the edge — the background task would
+    # only fail later with a less actionable error.
+    engine = str(payload.engine or "").strip().lower() or None
+    if engine is not None and engine != "native":
+        raise HTTPException(
+            status_code=400,
+            detail=f"Unsupported engine '{engine}': only 'native' exists",
+        )
+
     task_payload = {
         "code": code,
         "strategy_name": str(payload.strategy_name or "").strip() or None,
-        "engine": str(payload.engine or "").strip().lower() or None,
+        "engine": engine,
         "provider": provider,
         "model": model,
         "symbols": (

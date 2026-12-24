@@ -418,6 +418,7 @@ def test_the_diagnostic_states_both_what_it_sees_and_what_it_cannot():
 
 class _CaptureEngine:
     name = "native"
+    default_signal_exit_fill = "next_open"
 
     def __init__(self) -> None:
         self.captured: dict[str, object] = {}
@@ -842,6 +843,7 @@ class _RecordingEngine:
     """An engine that reports whether it was ever asked to process a bar."""
 
     name = "native"
+    default_signal_exit_fill = "next_open"
 
     def __init__(self):
         self.run_calls = 0

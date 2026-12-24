@@ -13,6 +13,7 @@ import type {
   DukascopyInstrumentsResponse,
   LiveAccount,
   LiveAccountStats,
+  LiveDeploymentStatsResponse,
   LiveBalancesResponse,
   LiveDeploymentCreateRequest,
   LiveDeploymentConfig,
@@ -23,6 +24,7 @@ import type {
   LiveKillSwitchResumeResponse,
   LiveKillSwitchState,
   LiveSignalLogResponse,
+  LiveSignalRejectionsResponse,
   LivePositionsResponse,
   LiveQuoteResponse,
   LiveDeploymentStatus,
@@ -39,8 +41,6 @@ import type {
   OptimizationRunResponse,
   OptimizationSummary,
   RunBacktestRequest,
-  RunBacktestFromSignalsRequest,
-  RunBacktestSignalsRequest,
   RunBacktestResponse,
   StrategyDetail,
   StrategyMeta,
@@ -322,9 +322,20 @@ export const getLiveStats = async (accountId: string) => {
     `/live/stats/${encodeURIComponent(accountId)}`,
   );
 };
-export const getLiveBalances = (accountId: string) =>
+export const getLiveDeploymentStats = (accountId: string, signal: AbortSignal) =>
+  fetchJSON<LiveDeploymentStatsResponse>(
+    `/live/deployment-stats/${encodeURIComponent(accountId)}`,
+    { signal },
+  );
+/**
+ * Balance history of one account. `maxPoints` asks the server for a min/max
+ * reduction (first, last and each bucket's extremes) — enough for a preview,
+ * where the full history can run to six figures of rows.
+ */
+export const getLiveBalances = (accountId: string, options: { maxPoints?: number } = {}) =>
   fetchJSON<LiveBalancesResponse>(
-    `/live/balances/${encodeURIComponent(accountId)}`,
+    `/live/balances/${encodeURIComponent(accountId)}` +
+      (options.maxPoints == null ? "" : `?max_points=${encodeURIComponent(String(options.maxPoints))}`),
   );
 export const getLiveTrades = (accountId: string) =>
   fetchJSON<LiveTradesResponse>(
@@ -348,6 +359,13 @@ export const getLiveSignalLog = (accountId: string, limit = 200) => {
     withQuery(`/live/signals/${encodeURIComponent(accountId)}`, query),
   );
 };
+export const getLiveSignalRejections = (accountId: string, limit: number) =>
+  fetchJSON<LiveSignalRejectionsResponse>(
+    withQuery(
+      "/live/rejections",
+      new URLSearchParams({ account_id: accountId, limit: String(limit) }).toString(),
+    ),
+  );
 export const getSignalProcessors = () =>
   fetchJSON<SignalProcessorOption[]>("/signal-processors");
 export const createLiveDeployment = (payload: LiveDeploymentCreateRequest) =>
@@ -458,16 +476,6 @@ export const getServiceLogs = (
 // Run backtest
 export const runBacktest = (data: RunBacktestRequest) =>
   fetchJSON<RunBacktestResponse>("/backtests/run", {
-    method: "POST",
-    body: JSON.stringify(data),
-  });
-export const runBacktestSignals = (data: RunBacktestSignalsRequest) =>
-  fetchJSON<RunBacktestResponse>("/backtests/run-signals", {
-    method: "POST",
-    body: JSON.stringify(data),
-  });
-export const runBacktestFromSignals = (data: RunBacktestFromSignalsRequest) =>
-  fetchJSON<RunBacktestResponse>("/backtests/run-from-signals", {
     method: "POST",
     body: JSON.stringify(data),
   });
@@ -665,9 +673,13 @@ export const startAgentConvert = (data: AgentConvertRequest) =>
     method: "POST",
     body: JSON.stringify(data),
   });
-export const listTasks = () => fetchJSON<DataTaskListResponse>("/tasks");
-export const listDataTasks = () =>
-  fetchJSON<DataTaskListResponse>("/data/tasks");
+/** Every open task plus the `finishedLimit` newest finished ones (default: all). */
+export const listDataTasks = (finishedLimit?: number) =>
+  fetchJSON<DataTaskListResponse>(
+    finishedLimit === undefined
+      ? "/data/tasks"
+      : `/data/tasks?finished_limit=${finishedLimit}`,
+  );
 export const getDataTask = (taskId: string) =>
   fetchJSON<DataTaskStatusResponse>(`/data/tasks/${taskId}`);
 export const pauseDataTask = (taskId: string) =>

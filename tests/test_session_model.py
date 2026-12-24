@@ -573,6 +573,104 @@ class TestDownloaderDayGridInvariant:
             )
         assert "Session config rejected" in caplog.text
 
+    def test_coverage_gate_refuses_a_session_of_one_bar(
+        self, caplog: pytest.LogCaptureFixture, monkeypatch: pytest.MonkeyPatch
+    ) -> None:
+        # #679 option 1: a configured session no longer than one bar of the
+        # data's step makes expected_trading_bars count ~one bar a day, so
+        # density passes while real holes inside the window measure zero.
+        # The gate must refuse the configuration, fail closed, with a clear
+        # reason — not silently accept holey data.
+        stamps = list(pd.date_range("2024-01-02T09:00", periods=4, freq="1h", tz="UTC"))
+        monkeypatch.setattr(auto_download, "_segment_dataset_entries", lambda *args: [])
+        monkeypatch.setattr(auto_download, "_timestamps_in_entries", lambda *args: stamps)
+        with caplog.at_level(logging.WARNING):
+            assert (
+                auto_download.has_sufficient_segment_coverage(
+                    symbol="EURUSD",
+                    timeframe="1h",
+                    start="2024-01-02T09:00:00Z",
+                    end="2024-01-02T12:00:00Z",
+                    session={"start": "09:30", "end": "10:30"},  # one 60m bar
+                )
+                is False
+            )
+        assert "holds only one 1h bar" in caplog.text
+
+    def test_coverage_gate_refuses_a_session_of_one_bar_15m(
+        self, monkeypatch: pytest.MonkeyPatch
+    ) -> None:
+        # The same refusal on a finer step: 15 minutes is one 15m bar, not
+        # two, so the window cannot prove coverage.
+        stamps = list(
+            pd.date_range("2024-01-02T09:00", periods=16, freq="15min", tz="UTC")
+        )
+        monkeypatch.setattr(auto_download, "_segment_dataset_entries", lambda *args: [])
+        monkeypatch.setattr(auto_download, "_timestamps_in_entries", lambda *args: stamps)
+        assert (
+            auto_download.has_sufficient_segment_coverage(
+                symbol="EURUSD",
+                timeframe="15m",
+                start="2024-01-02T09:00:00Z",
+                end="2024-01-02T12:00:00Z",
+                session={"start": "09:30", "end": "09:45"},  # one 15m bar
+            )
+            is False
+        )
+
+    @pytest.mark.parametrize(("days_missing", "accepted"), [(0, True), (3, False)])
+    def test_coverage_gate_accepts_a_us_session_of_two_4h_bars(
+        self, monkeypatch: pytest.MonkeyPatch, days_missing: int, accepted: bool
+    ) -> None:
+        # 09:30-16:00 is shorter than two 4h steps but holds two bars a day,
+        # so a hole of several days still shows. The year keeps the density
+        # above its limit: only the width of the hole can refuse it.
+        days = pd.bdate_range("2024-01-02", "2024-12-20", tz="UTC")
+        days = days[:100].append(days[100 + days_missing :])
+        stamps = [d + pd.Timedelta(minutes=m) for d in days for m in (570, 810)]
+        monkeypatch.setattr(auto_download, "_expected_us_equity_holidays", lambda *a: frozenset())
+        monkeypatch.setattr(auto_download, "_segment_dataset_entries", lambda *args: [])
+        monkeypatch.setattr(auto_download, "_timestamps_in_entries", lambda *args: stamps)
+        assert (
+            auto_download.has_sufficient_segment_coverage(
+                symbol="AAPL",
+                timeframe="4h",
+                start="2024-01-02T00:00:00Z",
+                end="2024-12-20T23:00:00Z",
+                session={"start": "09:30", "end": "16:00"},
+            )
+            is accepted
+        )
+
+    def test_coverage_gate_accepts_a_session_of_exactly_two_bars(
+        self, monkeypatch: pytest.MonkeyPatch
+    ) -> None:
+        # The gate must not refuse a window of exactly two bars, and the
+        # resolved window must reach the bar math unchanged.
+        captured: dict[str, tuple[int, int] | None] = {}
+        stamps = list(pd.date_range("2024-01-02T09:00", periods=4, freq="1h", tz="UTC"))
+
+        def _capture(start, end, step, window=None, holidays=frozenset()):  # noqa: ANN001
+            captured["window"] = window
+            return 1
+
+        monkeypatch.setattr(auto_download, "_expected_trading_bars", _capture)
+        monkeypatch.setattr(auto_download, "_expected_us_equity_holidays", lambda *a: frozenset())
+        monkeypatch.setattr(auto_download, "_segment_dataset_entries", lambda *args: [])
+        monkeypatch.setattr(auto_download, "_timestamps_in_entries", lambda *args: stamps)
+
+        assert (
+            auto_download.has_sufficient_segment_coverage(
+                symbol="EURUSD",
+                timeframe="1h",
+                start="2024-01-02T09:00:00Z",
+                end="2024-01-02T12:00:00Z",
+                session={"start": "09:30", "end": "11:30"},  # exactly 2 x 60m
+            )
+            is True
+        )
+        assert captured["window"] == (570, 690)
+
 
 class TestUnexpectedResolutionStatusFailsClosed:
     """A resolution status the current callers cannot know (a future fourth

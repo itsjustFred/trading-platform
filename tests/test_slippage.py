@@ -2,7 +2,7 @@
 
 Decision (maintainer, 2026-11-21): slippage is applied to the FILL PRICE in
 the adverse direction (never a separate cost line), scoped to the native
-engine and signal replay. FX/CFD classes take the spread from bid/ask bar
+engine. FX/CFD classes take the spread from bid/ask bar
 data where available (MT5-tester-like) with a configured bps fallback;
 stocks/crypto take a configurable fixed bps default per asset class. Every
 run records the resolved model in ``meta.data["slippage"]``; ``slippage:
@@ -11,7 +11,6 @@ run records the resolved model in ``meta.data["slippage"]``; ``slippage:
 
 from __future__ import annotations
 
-import uuid
 from pathlib import Path
 from typing import Any
 
@@ -19,7 +18,6 @@ import pandas as pd
 import pytest
 
 import viewer.http_helpers
-import viewer.routers.backtests
 from runner.slippage import (
     BarSpreadSlippage,
     FixedBpsSlippage,
@@ -736,159 +734,6 @@ class TestNativeAdapterMetadata:
         assert model_meta["price_basis"] == "single_price"
 
 
-class TestSignalReplaySlippage:
-    def _adapter(self, **kwargs):
-        from runner.engines.signal_replay_adapter import SignalReplayAdapter
-
-        return SignalReplayAdapter(**kwargs)
-
-    def _signal(self):
-        from runner.engines.signal_replay_adapter import ReplaySignal
-
-        return ReplaySignal(
-            timestamp=pd.Timestamp("2024-01-01 10:00", tz="UTC"),
-            symbol="AAA",
-            action="buy",
-            entry_price=100.0,
-            # Distant stop: the risk engine's fallback stop would otherwise
-            # fire inside the flat 99-101 bar range before end-of-data.
-            stop_loss=50.0,
-        )
-
-    def test_entry_and_exit_fill_price_slipped(self) -> None:
-        adapter = self._adapter(
-            fee_params={"fees": "zero"}, slippage_params={"slippage_bps": 100.0}
-        )
-        frame = _engine_frame()
-        result = adapter.run(
-            signals=[self._signal()],
-            ohlcv_by_symbol={"AAA": frame},
-            timeframe="1h",
-            backtest_start="2024-01-01",
-            backtest_end="2024-01-02",
-        )
-        assert len(result.trades) == 1
-        trade = result.trades[0]
-        # Fill bar is the first bar at/after the signal timestamp (10:00 bar,
-        # close 100.5); LONG buy slips up 1%.
-        assert trade.entry_price == pytest.approx(100.5 * 1.01)
-        # End-of-data exit sells: last bar close 100.5, -1%.
-        assert trade.exits[-1].price == pytest.approx(100.5 * 0.99)
-        assert result.meta.data["slippage"]["models"]["AAA"]["model"] == "fixed_bps"
-
-    def test_none_slippage_preserves_replay_parity(self) -> None:
-        adapter = self._adapter(
-            fee_params={"fees": "zero"}, slippage_params={"slippage": "none"}
-        )
-        result = adapter.run(
-            signals=[self._signal()],
-            ohlcv_by_symbol={"AAA": _engine_frame()},
-            timeframe="1h",
-            backtest_start="2024-01-01",
-            backtest_end="2024-01-02",
-        )
-        trade = result.trades[0]
-        assert trade.entry_price == pytest.approx(100.5)
-        assert trade.exits[-1].price == pytest.approx(100.5)
-
-    def test_metadata_slippage_params_override_adapter_params(self) -> None:
-        """``metadata["slippage_params"]`` must win over the constructor
-        params — the run-level declaration is the most specific one."""
-        adapter = self._adapter(
-            fee_params={"fees": "zero"}, slippage_params={"slippage_bps": 100.0}
-        )
-        result = adapter.run(
-            signals=[self._signal()],
-            ohlcv_by_symbol={"AAA": _engine_frame()},
-            timeframe="1h",
-            backtest_start="2024-01-01",
-            backtest_end="2024-01-02",
-            # 50bps overrides the constructor's 100bps (the merge keeps
-            # the declaration consistent: 'bps' consumes slippage_bps).
-            metadata={"slippage_params": {"slippage": "bps", "slippage_bps": 50.0}},
-        )
-        trade = result.trades[0]
-        assert trade.entry_price == pytest.approx(100.5 * 1.005)
-        model_meta = result.meta.data["slippage"]["models"]["AAA"]
-        assert model_meta["model"] == "fixed_bps"
-        assert model_meta["bps"] == pytest.approx(50.0)
-
-    def test_metadata_slippage_params_conflict_is_rejected(self) -> None:
-        """A metadata override that contradicts the constructor params
-        (``none`` vs a declared bps) must fail closed, not silently pick
-        one side — same rule as the params-level resolution."""
-        adapter = self._adapter(
-            fee_params={"fees": "zero"}, slippage_params={"slippage_bps": 100.0}
-        )
-        with pytest.raises(ValueError, match="slippage"):
-            adapter.run(
-                signals=[self._signal()],
-                ohlcv_by_symbol={"AAA": _engine_frame()},
-                timeframe="1h",
-                backtest_start="2024-01-01",
-                backtest_end="2024-01-02",
-                metadata={"slippage_params": {"slippage": "none"}},
-            )
-
-    def test_explicit_slippage_model_object_is_used(self) -> None:
-        adapter = self._adapter(
-            fee_params={"fees": "zero"},
-            slippage_model=FixedBpsSlippage(bps=50.0),
-        )
-        result = adapter.run(
-            signals=[self._signal()],
-            ohlcv_by_symbol={"AAA": _engine_frame()},
-            timeframe="1h",
-            backtest_start="2024-01-01",
-            backtest_end="2024-01-02",
-        )
-        trade = result.trades[0]
-        # 50bps on the 10:00 bar close (100.5): 100.5 * 1.005.
-        assert trade.entry_price == pytest.approx(100.5 * 1.005)
-        model_meta = result.meta.data["slippage"]["models"]["AAA"]
-        assert model_meta["model"] == "fixed_bps"
-        assert model_meta["bps"] == pytest.approx(50.0)
-
-    def test_price_basis_bid_ask_only_when_bar_spread_model(self) -> None:
-        """``price_basis`` must describe the basis the resolved model
-        prices on — 'bid_ask' only for the bar-spread model, 'bid' when
-        ask columns exist but the model does not use them."""
-        forex_frame = _forex_frame()
-        # Bar-spread model on ask data -> bid_ask.
-        adapter = self._adapter(
-            fee_params={"fees": "zero"},
-            slippage_params={"slippage": "spread", "slippage_bps": 5.0},
-            asset_class_by_symbol={"AAA": "forex"},
-        )
-        result = adapter.run(
-            signals=[self._signal()],
-            ohlcv_by_symbol={"AAA": forex_frame},
-            timeframe="1h",
-            backtest_start="2024-01-01",
-            backtest_end="2024-01-02",
-        )
-        meta = result.meta.data["slippage"]["models"]["AAA"]
-        assert meta["model"] == "bar_spread"
-        assert meta["price_basis"] == "bid_ask"
-
-        # Explicit none on the same ask data -> fills on the bid series.
-        adapter = self._adapter(
-            fee_params={"fees": "zero"},
-            slippage_params={"slippage": "none"},
-            asset_class_by_symbol={"AAA": "forex"},
-        )
-        result = adapter.run(
-            signals=[self._signal()],
-            ohlcv_by_symbol={"AAA": forex_frame},
-            timeframe="1h",
-            backtest_start="2024-01-01",
-            backtest_end="2024-01-02",
-        )
-        meta = result.meta.data["slippage"]["models"]["AAA"]
-        assert meta["model"] == "none"
-        assert meta["price_basis"] == "bid"
-
-
 def _forex_frame() -> pd.DataFrame:
     """Bid OHLC plus ``ask_*`` columns at a constant 0.4 spread; bar 15's
     high reaches 103 (LONG TP at 102) and bar 25's low reaches 97 (SHORT
@@ -1064,43 +909,6 @@ class TestNativeEngineForexSpread:
         assert trade.exits[0].price == pytest.approx(103.2)
 
 
-class TestSignalReplayEngineAssetClass:
-    def test_asset_class_propagates_from_parquet_path(
-        self, tmp_path: Path
-    ) -> None:
-        from runner.engines.signal_replay_adapter import SignalReplayEngine
-        from tests.helpers import write_ohlcv
-
-        write_ohlcv(tmp_path, "AAA", _engine_frame(), asset_class="equities")
-        engine = SignalReplayEngine(
-            data_dir=tmp_path, fee_params={"fees": "zero"}
-        )
-        result = engine.run_backtest(
-            signals=[
-                {
-                    "timestamp": "2024-01-01T10:00:00Z",
-                    "symbol": "AAA",
-                    "action": "buy",
-                    "entry_price": 100.0,
-                    "stop_loss": 50.0,
-                    "timeframe": "1h",
-                }
-            ],
-            signal_processor=None,
-            symbols=["AAA"],
-            start_date="2024-01-01",
-            end_date="2024-01-02",
-            initial_capital=100_000.0,
-            timeframe="1h",
-            auto_download=False,
-        )
-        model_meta = result.meta.data["slippage"]["models"]["AAA"]
-        assert model_meta["asset_class"] == "equities"
-        assert model_meta["model"] == "fixed_bps"
-        # 5bps equity default on the 10:00 bar close (100.5): 100.5 * 1.0005.
-        assert result.trades[0].entry_price == pytest.approx(100.5 * 1.0005)
-
-
 class TestCliSlippageFlags:
     def test_auto_plus_bps_rejected_at_cli_layer(self) -> None:
         from types import SimpleNamespace
@@ -1184,233 +992,194 @@ class TestViewerOhlcvAssetClass:
         assert core.ohlcv_asset_class("MIXED", "1h") == "equities"
 
 
-class TestViewerSlippageWiring:
-    """Endpoint-level coverage for the #130 viewer replay wiring: the
-    replay must classify each symbol from its OHLCV path and forward any
-    declared slippage params to ``SignalReplayAdapter``."""
-
-    @pytest.fixture
-    def replay_client(self, monkeypatch, tmp_path: Path):
-        from fastapi.testclient import TestClient
-
-        import viewer.http_helpers
-        import viewer.main as viewer_app_module
-        import viewer.routers.backtests
-        from tests.conftest import patch_viewer_dir_constants
-
-        patch_viewer_dir_constants(monkeypatch, tmp_path)
-        viewer.http_helpers.DATA_TASKS.clear()
-
-        captured: dict[str, Any] = {}
-
-        class _FakeAdapter:
-            def __init__(self, **kwargs):
-                captured["adapter_kwargs"] = kwargs
-
-            def run(self, **_kwargs):
-                from shared.models import (
-                    BacktestMeta,
-                    BacktestResult,
-                    EquityPoint,
-                )
-
-                meta = BacktestMeta(
-                    id=f"replay-{uuid.uuid4().hex[:8]}",
-                    created_at="2026-03-11T10:00:00Z",
-                    engine="native",
-                    strategies=["signal replay"],
-                    backtest_start="2024-01-01",
-                    backtest_end="2024-01-10",
-                    initial_capital=100000.0,
-                    duration_days=9,
-                    data={"symbols": ["BTCUSDT"], "timeframes": ["1h"]},
-                )
-                return BacktestResult(
-                    meta=meta,
-                    trades=[],
-                    equity_curve=[
-                        EquityPoint(
-                            time="2024-01-02T00:00:00Z", equity=100000.0
-                        )
-                    ],
-                )
-
-        monkeypatch.setattr(
-            viewer.routers.backtests, "SignalReplayAdapter", _FakeAdapter
-        )
-        import shared.backtest_store as backtest_store
-
-        monkeypatch.setattr(
-            backtest_store, "save_result_to_sqlite", lambda _r: None
-        )
-        monkeypatch.setattr(
-            viewer.http_helpers, "_upsert_backtest_meta_cache", lambda _i: None
-        )
-        return TestClient(viewer_app_module.app), captured
-
-    @staticmethod
-    def _wait_for_task(client, task_id: str) -> dict:
-        import time
-
-        deadline = time.monotonic() + 20.0
-        while time.monotonic() < deadline:
-            response = client.get(f"/api/backtests/run/{task_id}/status")
-            body = response.json()
-            if body.get("status") in {"completed", "failed"}:
-                return body
-            time.sleep(0.05)
-        raise AssertionError(f"replay task {task_id} did not finish")
-
-    def _post_replay(self, client, tmp_path: Path, **slippage):
-        from tests.helpers import write_ohlcv
-
-        write_ohlcv(
-            tmp_path,
-            "BTCUSDT",
-            _engine_frame(),
-            source="yfinance",
-            asset_class="crypto",
-        )
-        payload = {
-            "signals": [
-                {
-                    "timestamp": "2024-01-02T10:00:00Z",
-                    "symbol": "BTCUSDT",
-                    "action": "buy",
-                    "entry_price": 100.0,
-                    "timeframe": "1h",
-                }
-            ],
-            "start_date": "2024-01-01",
-            "end_date": "2024-01-10",
-            "timeframe": "1h",
-            "capital": 100000.0,
-            "auto_download": False,
-            # #361/#84: the replay adapter fails closed without an explicit
-            # fee declaration; these tests pin slippage, not fees.
-            "fees_zero": True,
-            **slippage,
-        }
-        response = client.post("/api/backtests/run-signals", json=payload)
-        assert response.status_code == 202, response.text
-        body = self._wait_for_task(client, response.json()["task_id"])
-        assert body.get("status") == "completed", body.get("error")
-        return body
-
-    def test_run_signals_forwards_class_and_slippage_params(
-        self, replay_client, tmp_path: Path
-    ) -> None:
-        client, captured = replay_client
-
-        self._post_replay(
-            client,
-            tmp_path,
-            slippage="bps",
-            slippage_bps=7.5,
-            slippage_default_bps=2.5,
-        )
-
-        adapter_kwargs = captured["adapter_kwargs"]
-        assert adapter_kwargs["asset_class_by_symbol"] == {
-            "BTCUSDT": "crypto"
-        }
-        assert adapter_kwargs["slippage_params"] == {
-            "slippage": "bps",
-            "slippage_bps": 7.5,
-            "slippage_default_bps": 2.5,
-        }
-
-    def test_run_signals_without_slippage_sends_empty_params(
-        self, replay_client, tmp_path: Path
-    ) -> None:
-        client, captured = replay_client
-
-        self._post_replay(client, tmp_path)
-
-        adapter_kwargs = captured["adapter_kwargs"]
-        assert adapter_kwargs["asset_class_by_symbol"] == {
-            "BTCUSDT": "crypto"
-        }
-        assert adapter_kwargs["slippage_params"] == {}
-
-    def test_run_backtest_from_signals_forwards_slippage_fields(
-        self, monkeypatch, replay_client, tmp_path: Path
-    ) -> None:
-
-        client, _captured = replay_client
-        forwarded: list[Any] = []
-
-        async def _fake_run_signals(payload):
-            forwarded.append(payload)
-            return {"task_id": "fake", "job_id": "fake", "status": "queued"}
-
-        monkeypatch.setattr(
-            viewer.routers.backtests, "run_backtest_signals", _fake_run_signals
-        )
-
-        slippage = {
-            "slippage": "bps",
-            "slippage_bps": 7.5,
-            "slippage_default_bps": 2.5,
-        }
-        response = client.post(
-            "/api/backtests/run-from-signals",
-            json={
-                "signal_source": "discord-history",
-                "start_date": "2024-01-01",
-                "end_date": "2024-01-10",
-                "timeframe": "1h",
-                **slippage,
-            },
-        )
-        assert response.status_code == 202, response.text
-
-        csv_path = tmp_path / "signals" / "replay.csv"
-        csv_path.parent.mkdir(parents=True, exist_ok=True)
-        csv_path.write_text(
-            "Symbol;Signal Price;Datum;Zeit;Signal Type\n"
-            "AAPL;173,79;2026-02-23;09:32:00-05:00;BUY\n",
-            encoding="utf-8",
-        )
-        response = client.post(
-            "/api/backtests/run-from-signals",
-            json={
-                "signal_source": "csv",
-                "filepath": str(csv_path),
-                "start_date": "2026-02-23",
-                "end_date": "2026-02-24",
-                **slippage,
-            },
-        )
-        assert response.status_code == 202, response.text
-
-        assert len(forwarded) == 2
-        for payload in forwarded:
-            assert payload.slippage == "bps"
-            assert payload.slippage_bps == 7.5
-            assert payload.slippage_default_bps == 2.5
-
-
 class TestAssertSlippageSupported:
     """#130 fail-closed gate: engines outside the slippage scope must refuse
-    a declared model rather than run gross silently (#484 kept it native +
-    signal replay only)."""
+    a declared model rather than run gross silently (#318 left native as the
+    only engine)."""
 
-    def test_native_and_signal_replay_are_slippage_capable(self):
+    def test_native_is_slippage_capable(self):
         from runner.slippage import assert_slippage_supported
 
         assert_slippage_supported("native", {"slippage_bps": 5.0})
-        assert_slippage_supported("signal_replay", {"slippage": "bps"})
+        assert_slippage_supported("native", {"slippage": "bps"})
 
-    def test_frozen_engines_refuse_declared_slippage(self):
+    def test_non_native_engines_refuse_declared_slippage(self):
         from runner.slippage import assert_slippage_supported
 
-        for engine in ("pynecore", "lean", "vectorbt"):
+        for engine in ("unknown_engine", "other_removed_engine"):
             with pytest.raises(ValueError, match="does not model slippage"):
                 assert_slippage_supported(engine, {"slippage_bps": 5.0})
 
     def test_none_declaration_is_allowed_everywhere(self):
         from runner.slippage import assert_slippage_supported
 
-        assert_slippage_supported("pynecore", {"slippage": "none"})
-        assert_slippage_supported("lean", None)
+        assert_slippage_supported("unknown_engine", {"slippage": "none"})
+        assert_slippage_supported("other_engine", None)
+
+    def test_engine_name_spelling_is_normalized(self):
+        """#318: ``get_engine`` resolves case/whitespace itself, so the
+        slippage gate must see the same engine — ``--engine NATIVE`` with a
+        declared model is native, not an unsupported engine."""
+        from runner.slippage import assert_slippage_supported
+
+        assert_slippage_supported("NATIVE", {"slippage_bps": 5.0})
+        assert_slippage_supported("  Native  ", {"slippage": "bps"})
+        with pytest.raises(ValueError, match="does not model slippage"):
+            assert_slippage_supported("LEAN", {"slippage_bps": 5.0})
+
+    def test_capability_is_declared_in_the_adapters_own_class_body(self):
+        """#766: read like ``default_signal_exit_fill``. An adapter that
+        declares nothing — even one named ``native``, or one inheriting from
+        ``NativeAdapter`` — does not count as pricing slippage."""
+        from runner.engines.native_adapter import NativeAdapter
+        from runner.slippage import assert_slippage_supported, engine_supports_slippage
+
+        class _Undeclared:
+            name = "native"
+
+        class _SilentSubclass(NativeAdapter):
+            pass
+
+        class _TruthyButNotTrue(NativeAdapter):
+            supports_slippage = "no"  # type: ignore[assignment]
+
+        class _Declared(NativeAdapter):
+            supports_slippage = True
+
+        assert engine_supports_slippage(NativeAdapter())
+        assert engine_supports_slippage(_Declared())
+        for engine in (_Undeclared(), _SilentSubclass(), _TruthyButNotTrue(), None):
+            assert not engine_supports_slippage(engine)  # type: ignore[arg-type]
+            with pytest.raises(ValueError, match="does not model slippage"):
+                assert_slippage_supported(engine, {"slippage_bps": 5.0})  # type: ignore[arg-type]
+            assert_slippage_supported(engine, {"slippage": "none"})  # type: ignore[arg-type]
+
+    def test_a_name_resolves_to_the_registered_adapters_declaration(self, monkeypatch):
+        """#766: grid and matrix gate on a name; being registered under it is
+        not enough, the adapter behind it must declare the capability."""
+        import runner.engines.registry as registry
+        from runner.slippage import engine_supports_slippage
+
+        class _GrossEngine:
+            name = "native"
+
+        monkeypatch.setattr(registry, "get_engine", lambda _name: _GrossEngine())
+        assert not engine_supports_slippage("native")
+
+
+def _shipped_adapter_classes() -> list[type]:
+    """Every concrete adapter class defined under ``runner.engines``."""
+    import importlib
+    import inspect
+    import pkgutil
+
+    import runner.engines
+    from runner.engines.base import EngineAdapter
+
+    found = []
+    for info in pkgutil.walk_packages(runner.engines.__path__, "runner.engines."):
+        module = importlib.import_module(info.name)
+        found += [
+            cls
+            for cls in vars(module).values()
+            if inspect.isclass(cls)
+            and issubclass(cls, EngineAdapter)
+            and not inspect.isabstract(cls)
+            and cls.__module__ == module.__name__
+        ]
+    return found
+
+
+def _fills(
+    engine: Any, tmp_path: Path, direction: str, parameters: dict
+) -> tuple[float, float]:
+    """Entry and exit price of one signal-to-signal trade through ``run``."""
+    from runner.engines.base import BacktestConfig
+    from tests.helpers import write_ohlcv
+
+    write_ohlcv(tmp_path, "SLIP", _engine_frame(), asset_class="equities")
+    strategy_path = tmp_path / "strat.py"
+    strategy_path.write_text(
+        "import pandas as pd\n"
+        "def generate_signals(df, params):\n"
+        "    n = len(df)\n"
+        "    entries = pd.Series([i == 10 for i in range(n)], index=df.index)\n"
+        "    exits = pd.Series([i == 20 for i in range(n)], index=df.index)\n"
+        f"    direction = pd.Series({direction!r}, index=df.index)\n"
+        "    return entries, exits, {'direction': direction}, []\n"
+    )
+    config = BacktestConfig(
+        strategy_name="slip",
+        symbols=["SLIP"],
+        timeframe="1h",
+        start_date="2024-01-01",
+        end_date="2024-01-31",
+        initial_capital=100_000,
+        risk_per_trade_pct=0.01,
+        modeling_resolution="main_timeframe",
+        data_dir=str(tmp_path),
+        parameters={"fees": "zero", **parameters},
+    )
+    (trade,) = engine.run(config, str(strategy_path)).trades
+    assert trade.direction == direction
+    return trade.entry_price, trade.exits[-1].price
+
+
+def _assert_prices_slippage(engine: Any, tmp_path: Path) -> None:
+    """Both fills of a trade move adversely by exactly the modelled bps.
+
+    ``{}`` is the auto model (5 bps on equities): the case in which no
+    slippage is declared, so no gate would catch an engine that ignores it.
+    """
+    for direction, entry_side in (("LONG", 1), ("SHORT", -1)):
+        entry, exit_ = _fills(engine, tmp_path, direction, {"slippage": "none"})
+        for parameters, bps in (({}, 5.0), ({"slippage_bps": 50.0}, 50.0)):
+            shift = entry_side * bps / 10_000
+            assert _fills(engine, tmp_path, direction, parameters) == pytest.approx(
+                (entry * (1 + shift), exit_ * (1 - shift)), rel=1e-12
+            ), (direction, parameters)
+
+
+class TestSlippageCapabilityIsReal:
+    """#766: the declaration must be backed by the engine's own fills."""
+
+    def test_every_shipped_adapter_is_registered_under_its_name(self) -> None:
+        """Closes the loop for the proof below: no adapter escapes it."""
+        from runner.engines.registry import get_engine
+        from shared.constants import VALID_ENGINES
+
+        classes = _shipped_adapter_classes()
+        assert {type(get_engine(name)) for name in VALID_ENGINES} == set(classes)
+        assert {cls().name for cls in classes} == set(VALID_ENGINES)
+
+    @pytest.mark.parametrize(
+        "adapter", _shipped_adapter_classes(), ids=lambda cls: cls.__name__
+    )
+    def test_every_engine_claiming_slippage_prices_it_into_fills(
+        self, adapter: type, tmp_path: Path
+    ) -> None:
+        from runner.slippage import engine_supports_slippage
+
+        engine = adapter()
+        if engine_supports_slippage(engine):
+            _assert_prices_slippage(engine, tmp_path)
+        else:
+            assert adapter.__name__ != "NativeAdapter"
+
+    def test_the_proof_rejects_an_engine_that_only_claims_slippage(
+        self, tmp_path: Path
+    ) -> None:
+        from runner.engines.native_adapter import NativeAdapter
+
+        class _ClaimsButFillsGross(NativeAdapter):
+            supports_slippage = True
+
+            def run(self, config, strategy_path, progress_callback=None):
+                gross = {
+                    k: v for k, v in config.parameters.items() if k != "slippage_bps"
+                }
+                config.parameters = {**gross, "slippage": "none"}
+                return super().run(config, strategy_path, progress_callback)
+
+        with pytest.raises(AssertionError, match="LONG"):
+            _assert_prices_slippage(_ClaimsButFillsGross(), tmp_path)

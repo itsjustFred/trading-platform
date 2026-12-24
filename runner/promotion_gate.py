@@ -7,8 +7,12 @@ A real-money account only accepts code that a named human reviewer promoted to
   module), and
 * the SHA256 of the canonicalised parameter set the deployment trades with.
 
-Change one byte of the file or one bound parameter and the code is
-``experimental`` again. There are only those two stages; paper/demo accounts
+A strategy promotion also records ``imported_modules_sha256``, the SHA256 of
+every repository module the file imports, beside the parameters and not among
+them: parameter names are the strategy's own (#790).
+
+Change one byte of the file or of a bound module, or one bound parameter, and
+the code is ``experimental`` again. There are only those two stages; paper/demo accounts
 may run experimental code.
 
 Required evidence (maintainer decision on #165):
@@ -40,7 +44,7 @@ re-verified, so it is refused until the promotion is recorded again.
 
 This module only knows files, parameters and ledgers. What a live deployment
 hashes and which parameters it binds is decided in
-:mod:`live_runner.promotion`, which is also the single enforcement function.
+:mod:`runner.promotion_enforcement`, which is also the single enforcement function.
 """
 
 from __future__ import annotations
@@ -51,7 +55,7 @@ import math
 from dataclasses import asdict, dataclass, fields
 from datetime import datetime, timedelta, timezone
 from pathlib import Path
-from typing import Any, Literal, Mapping
+from typing import Any, Mapping
 
 from runner.approval_gate import atomic_write_json, relative_name, sha256_of
 
@@ -61,7 +65,6 @@ LEDGER_VERSION = 1
 STAGE_EXPERIMENTAL = "experimental"
 STAGE_PRODUCTION = "production"
 
-PromotionKind = Literal["strategy", "signal_bot"]
 PROMOTION_KINDS: tuple[str, ...] = ("strategy", "signal_bot")
 
 PROJECT_ROOT = Path(__file__).resolve().parent.parent
@@ -745,6 +748,30 @@ def _read_ledger_records(ledger: Path) -> list[Mapping[str, Any]]:
     return records
 
 
+def _imports_problem(recorded: Any, current: Mapping[str, str]) -> str | None:
+    """Why the recorded import map does not cover what a strategy imports now."""
+    if not isinstance(recorded, Mapping):
+        # Written before #790, or hand-edited: what it approved is unknown.
+        return (
+            "the record does not bind the modules the strategy imports; "
+            "record the promotion again with the current CLI"
+        )
+    changes = []
+    for module in sorted({*recorded, *current}):
+        if module not in recorded:
+            changes.append(f"{module} (newly imported)")
+        elif module not in current:
+            changes.append(f"{module} (no longer imported)")
+        elif recorded[module] != current[module]:
+            changes.append(f"{module} (changed)")
+    if not changes:
+        return None
+    return (
+        "modules the strategy imports differ from the promoted ones: "
+        f"{', '.join(changes)}; record the promotion again"
+    )
+
+
 def _record_problem(
     record: Mapping[str, Any],
     *,
@@ -752,6 +779,7 @@ def _record_problem(
     kind: str,
     file_sha256: str,
     parameters_sha256: str,
+    imported_modules_sha256: Mapping[str, str] | None,
     root: Path | str | None,
     thresholds: PromotionThresholds,
     now: datetime,
@@ -766,6 +794,12 @@ def _record_problem(
     # A ledger copied next to another file never legitimises that file.
     if record.get("file") != relative_name(path, root):
         return "the ledger names a different file"
+    if kind == "strategy":
+        imports_problem = _imports_problem(
+            record.get("imported_modules_sha256"), imported_modules_sha256 or {}
+        )
+        if imports_problem is not None:
+            return imports_problem
     try:
         _valid_reviewer(record.get("promoted_by"))
         promoted_at = _parse_instant(record.get("promoted_at"), "promoted_at")
@@ -818,11 +852,16 @@ def promotion_status(
     parameters: Mapping[str, Any],
     *,
     kind: str,
+    imported_modules_sha256: Mapping[str, str] | None = None,
     root: Path | str | None = None,
     thresholds: PromotionThresholds | None = None,
     now: datetime | None = None,
 ) -> PromotionStatus:
     """``production`` only for a complete, current, matching promotion.
+
+    ``imported_modules_sha256`` is what a strategy imports now; a strategy
+    record that bound anything else does not count. Omitted means "imports
+    nothing", so a caller that forgets it is refused, not let through.
 
     File and ledger are re-read on every call. This never raises for bad input:
     every doubt is reported as ``experimental`` with the reason.
@@ -858,6 +897,7 @@ def promotion_status(
             kind=kind,
             file_sha256=file_sha256,
             parameters_sha256=bound_parameters_sha256,
+            imported_modules_sha256=imported_modules_sha256,
             root=root,
             thresholds=active_thresholds,
             now=_utc_now(now),
@@ -878,13 +918,20 @@ def require_promoted(
     parameters: Mapping[str, Any],
     *,
     kind: str,
+    imported_modules_sha256: Mapping[str, str] | None = None,
     root: Path | str | None = None,
     thresholds: PromotionThresholds | None = None,
     now: datetime | None = None,
 ) -> Mapping[str, Any]:
     """Return the matching promotion record or raise ``StrategyNotPromotedError``."""
     status = promotion_status(
-        path, parameters, kind=kind, root=root, thresholds=thresholds, now=now
+        path,
+        parameters,
+        kind=kind,
+        imported_modules_sha256=imported_modules_sha256,
+        root=root,
+        thresholds=thresholds,
+        now=now,
     )
     if not status.is_production or status.record is None:
         raise StrategyNotPromotedError(
@@ -901,6 +948,7 @@ def promote(
     parameters: Mapping[str, Any],
     evidence: PromotionEvidence,
     promoted_by: str,
+    imported_modules_sha256: Mapping[str, str] | None = None,
     root: Path | str | None = None,
     thresholds: PromotionThresholds | None = None,
     now: datetime | None = None,
@@ -963,6 +1011,9 @@ def promote(
         "thresholds": active_thresholds.to_dict(),
         "evidence": recorded_evidence.to_dict(),
     }
+    if kind == "strategy":
+        # A signal bot binds its imports inside its parameters instead.
+        record["imported_modules_sha256"] = dict(imported_modules_sha256 or {})
 
     ledger = ledger_path_for(target)
     kept: list[Mapping[str, Any]] = []

@@ -122,6 +122,26 @@ point-in-time — `read_universe_provenance` returns the explicit "not recorded"
 shape and the optimizer's `survivorship` view reports `bias_direction:
 "unknown"`.
 
+## Holiday closures in the data checks
+
+A CFD that trades around the clock on weekdays has no bars while its exchange
+is closed for a holiday. Three checks leave these closures out, and all three
+take them from the same list (`shared/venue_calendar.py::closure_group`,
+`shared/venue_calendar.py::fx_week_closure_dates`):
+
+| Check | Beside the closure it still allows |
+|---|---|
+| Coverage gate before a backtest (`data_tools/auto_download.py::analyze_ohlcv_coverage`) | 12 open hours; no missing day on daily bars |
+| Optimizer, per train/validation/test segment (`data_tools/auto_download.py::has_sufficient_segment_coverage`) | nothing extra: 95% of the bars and no gap over 3 bars, as on any other day |
+| File report (`data_tools/validate.py::validate_parquet`) | the gap length it leaves unreported on any other day |
+
+The optimizer is stricter on purpose, so it can refuse a range the coverage gate
+accepts. The usual case is an early close on 24 December: that is a trading day,
+and its missing hours count. A symbol without a closure list gets no exception,
+and an index or metal without a cached broker schedule is refused by the
+optimizer because its trading hours are unknown, unless the base backtest has an
+explicit session window.
+
 ## Source overview
 
 | Source | Primary entrypoint | Current role | Typical asset classes |
@@ -150,7 +170,11 @@ timeframe for the requested (or all manifest) symbols.
 
 `data_tools/dukascopy/native.py` remains only as a library for auxiliary
 tooling — `download_minute_candles`/`download_bi5_files` for
-`scripts/fetch_differential_slice.py` and tick harvesting. Its
+`scripts/fetch_differential_slice.py` and tick harvesting. Both accept an
+opt-in `raw_cache_dir` for that slice fetch only: valid stored raw days are
+read before the network and successful, non-empty, parseable responses are
+written atomically; every other caller keeps the unchanged plain download
+path. Its
 `DukascopyDownloader` store-writing class is no longer called by any
 module: `data_tools/download_grid_market_data.py` routes its fetches
 through `pipeline.update_dataset` like every other Dukascopy download,
@@ -188,6 +212,72 @@ routes to the same pipeline command.
   availability rows; the genesis file lists historical first-availability
   dates for the three instruments it covers and is used only to warn when
   a requested start precedes known coverage.
+
+### Holiday closures in the coverage gate
+
+A backtest stops when an OHLCV series has an internal gap over the threshold
+(`data_tools/auto_download.py::analyze_ohlcv_coverage`). For a CFD that trades
+around the clock on weekdays, a gap is accepted (and logged) only if the closure
+list of its group explains it (`shared/venue_calendar.py::closure_group`,
+`shared/venue_calendar.py::fx_week_closure_dates`):
+
+| Group | Symbols | Closed on |
+|---|---|---|
+| `fx` | forex | 25 December, 1 January |
+| `us_holidays` | metals, US indices, CRUDE (WTI) | 25 December, 1 January, Good Friday; a Sunday holiday moves to Monday, and Christmas on a Saturday moves to Friday 24 December |
+| `ice_brent` | BRENT | the same, but Friday 24 December stays a trading day |
+| `xetra` | DAX | 25 December, 1 January, Good Friday, plus the listed dates of the Xetra calendar |
+| `lse` | FTSE100 | the same three, plus the listed bank holidays of England and Wales |
+| `eurex` | EURO50 | the same three, plus the listed dates of the Eurex calendar |
+| `eu_index` | other European indices | 25 December, 1 January, Good Friday |
+
+At most 12 hours of trading time may be missing beside the closure; daily bars
+may miss no trading day at all. Early closes (24 December unless listed above,
+31 December, Thanksgiving) are trading days and excuse nothing, except the
+listed London half days below. Every other symbol, gas and
+diesel included, has no list and its gaps are refused. A list needs both the
+exchange's holiday rule and the published bars behind it.
+
+The European CFDs trade through many exchange holidays, and differently each
+year. `shared/venue_calendar.py::_EXCHANGE_CLOSURES` therefore lists their extra
+closures per exchange and year (2015 to 2026). A date is on it only if the
+exchange was closed **and** the published H1 bars hold no bar for that New York
+trading date. A year that is not listed gets only the three common days.
+
+Half days are listed in `shared/venue_calendar.py::_EARLY_CLOSES`, for FTSE100
+only: 24 and 31 December 2015, 23 December 2016, 24 and 31 December 2020. The
+coverage gate then leaves out the hours from the early close to 17:00 New York,
+but only if the last bar before the gap is the one that reaches the early close.
+Missing bars before it are never excused, and neither is a series that trades
+after it. The optimizer and the file report do not use this
+list. The time is the later of the exchange's early close (12:30 London time)
+and the end of the published 1m bars, because only from then on do both sides
+name the market closed.
+
+**Yearly upkeep**, once the bars of a new year are stored:
+
+1. Run `data_tools/auto_download.py::analyze_ohlcv_coverage` over the full range
+   of DAX, FTSE100 and EURO50 and look at the refused gaps.
+2. Holidays: compare the days without H1 bars with the exchange's calendar and
+   add the dates both name to `_EXCHANGE_CLOSURES`.
+3. Half days: only if a gap that starts with one is still refused, look up the
+   exchange's early close and the end of the last 1m bar, and add the later of
+   the two to `_EARLY_CLOSES` in UTC.
+4. Extend the evidence in `tests/test_venue_calendar.py`. If the calendar and
+   the bars disagree, leave the date out.
+
+Not covered for these symbols:
+
+- EURO50 on 19 July 2024 has no bars although the exchange was open: refused.
+  The same holds for FTSE100 on 2 January 2025, but that hole is shorter than
+  the 3-day threshold, so it is not refused.
+- EURO50 on 24 December 2020: Eurex was closed all day, but the CFD traded until
+  18:15 UTC. The two sides disagree, so the gap is refused on 1m to 1h bars.
+- FTSE100 on 24 and 31 December 2015 on 1m, 5m and 15m: the bars stop at 12:00,
+  half an hour before the exchange closed, so bars are missing and the gaps are
+  refused. On 1h and 4h no bar is missing and they pass.
+- DAX on `1d` is refused, because its files mix an equity source with the CFD
+  source.
 
 ## Dolthub
 
@@ -335,8 +425,16 @@ backwards compatibility but are ignored when building the pipeline command.
 ### Example
 
 ```bash
-python -m data_tools.migrate_csv --execute
+python -m data_tools.migrate_csv --execute \
+  --lean-data /path/to/custom_lean_integration/data \
+  --stockkit-data /path/to/stockkit_ai_bot/data \
+  --lean-universe /path/to/universe_sp500.txt
 ```
+
+Without a flag the importer looks under `~/Desktop/`, warns when that source is
+missing or holds no importable file, and skips it. A path given on the command
+line must exist: the first two are folders with at least one importable CSV, the
+third is a single file. A run without any source is refused.
 
 ## Dukascopy dataset pipeline (R2 mirror)
 
@@ -399,7 +497,8 @@ Each symbol entry in `manifest.json` records `asset_class`, `region`,
 - `data_tools/dukascopy/upload.py` — SigV4-signed S3 client for R2;
   manifest-driven and idempotent: every listed object is HEAD-compared by
   size and single-part ETag (MD5), missing/drifted objects are PUT and
-  re-verified, and `manifest.json` is always uploaded last.
+  re-verified, and `manifest.json` is always uploaded last. Keys start with
+  `dukascopy/` (see [Bucket layout](#bucket-layout)).
 
 ### CLI and scheduling
 
@@ -469,7 +568,44 @@ for a deliberate full download; it is not part of the cron line.
 
 `R2_ENDPOINT`, `R2_ACCESS_KEY_ID`, `R2_SECRET_ACCESS_KEY`, `R2_BUCKET`
 (`tp-ohlcv`), optional `R2_REGION` (default `auto`). Upload is only attempted
-with `--upload`.
+with `--upload`. `R2_BUCKET` is the bare bucket name: the upload adds the
+`dukascopy/` prefix itself.
+
+### Bucket layout
+
+The bucket mirrors `<data_root>/ohlcv/`, so each file keeps its path below
+that directory:
+
+```
+s3://tp-ohlcv/dukascopy/manifest.json
+s3://tp-ohlcv/dukascopy/<SYM>/<SYM>_<TF>.parquet
+```
+
+`shared/ohlcv_store.py::mirror_prefix` is the one definition of the
+`dukascopy/` prefix. The upload
+(`data_tools/dukascopy/upload.py::upload_dataset`) and the CI sync
+(`scripts/ci/fetch_ohlcv.py::fetch_plan`) both use it, and
+`tests/test_ohlcv_mirror_roundtrip.py` runs one against the other.
+
+**One-time maintainer step after #861.** Before that fix the weekly job wrote
+to the bucket root, so the copy below `dukascopy/` was never refreshed.
+
+1. Before the upload, check the pinned windows against the dataset that is
+   about to be uploaded. This only reads the store:
+
+   ```bash
+   TP_TEST_OHLCV_DIR=$DATA_DIR/ohlcv FAIL_ON_MISSING_DATA=1 python -m pytest \
+     tests/strategies/test_ohlcv_slice_pins.py tests/strategies/test_native_goldens.py
+   ```
+
+   A failure here is what `ohlcv-data-tests` would report on every PR after
+   the upload.
+2. Update the production checkout and run one upload: the weekly command with
+   `--upload`, or wait for the next cron run. The first run sends every file
+   that differs from the old copy, so it takes longer than usual.
+3. The objects at the bucket root (`manifest.json` and `<SYM>/`, without
+   `dukascopy/`) are leftovers that nothing reads or writes. They may be
+   deleted once step 2 has succeeded.
 
 ### R2 sync in CI (#474)
 
@@ -479,6 +615,40 @@ local parquet. The composite action `.github/actions/fetch-ohlcv` syncs
 `s3://tp-ohlcv/dukascopy/` into `<dest>/ohlcv/dukascopy/` via
 `scripts/ci/fetch_ohlcv.py` (AWS CLI, `AWS_REQUEST_CHECKSUM_CALCULATION=
 when_required` / `AWS_RESPONSE_CHECKSUM_VALIDATION=when_required` for R2).
+Every weekly upload overwrites the CI copy in place, so a job spec pinned to
+an earlier `manifest.json` is refused with `ManifestMismatchError`.
+
+A sync ends with files and manifest of **one upload**, or it fails
+(`scripts/ci/fetch_ohlcv.py::fetch`, #864). The upload replaces objects in
+place and always sends the manifest last, so:
+
+- The manifest is read before and after the files. If it changed (content or
+  upload time), an upload finished in between and the sync starts over, at
+  most three times.
+- Each requested file listed in the manifest must exist, match the entry's
+  `rows`, `first` and `last`
+  (`shared/ohlcv_store.py::declared_stat_problems`), and must not have been
+  uploaded more than six hours after the manifest. A difference means that an
+  upload is running or failed partway. **To fix it, wait for the upload or run
+  it again**, then repeat the job. Until then every sync of an affected file
+  fails.
+- A file without a manifest entry is named in the log and not checked. No
+  reader uses it.
+
+The manifest holds no content hash. The upload time already separates two
+uploads that agree in rows and bounds, such as the running month in `MN1`.
+Not detected: a file with equal rows and bounds that was uploaded less than
+six hours after the manifest, or replaced between the sync's listing and its
+download, by an upload that has not finished when the sync ends.
+
+The MT5 parity jobs sync separately. Each records the sha256 of its
+`manifest.json` as `ohlcv_manifest_sha` in its artifact, and
+`scripts/parity_compare.py` reports breakage instead of a comparison when the
+two differ or one is missing.
+Not detected: an upload between the two syncs that only corrects prices and
+leaves rows and bounds of every file as they were, because the manifest is then
+the same. The weekly upload extends the bounds and is detected.
+
 Because composite actions cannot select a GitHub environment, the **calling
 job** must declare `environment: cloudflare_r2`, which holds the
 `R2_ACCESS_KEY_ID` / `R2_SECRET_ACCESS_KEY` / `R2_ENDPOINT` secrets; the

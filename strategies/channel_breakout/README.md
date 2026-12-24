@@ -3,7 +3,7 @@
 ## Quelle
 - Original: `Intraday Channel Breakout nt8.txt` (NQ 5 min US Equities RTH, bi-direktional mit EMA-Filter, Gap-Filter, Trailing-ATR-Stop)
 - Discord: `https://discord.com/channels/1230977283888648315/1383712509831155782/1388096847498707044`
-- Version: 1.2.0 (Session-Close eine Bar frueher fuer Next-Open-Fills; keine Market-Close-exit_price)
+- Version: 1.2.1 (1.2.1: ein Entry aus dem Warm-up vor dem Trading-Start oeffnet keine simulierte Position mehr, #849; 1.2.0: Session-Close eine Bar frueher fuer Next-Open-Fills; keine Market-Close-exit_price)
 - Konvertiert: 2026-03-08, source-faithful Fix: 2026-09-09
 
 ## Kernlogik
@@ -16,7 +16,7 @@ Stop-Orders am Channel werden als Close gg. Vorbar-Channel mit Next-Open-Executi
 Gap-Gate (default AN, `MinimumGapSize = 0.5` Punkte): positiver Gap nur Longs, negativer Gap nur Shorts, Gap < Minimum (inkl. Gap == 0) KEINE Trades. Ohne `timestamp`-Spalte ist der Gap-Filter bypassed (dokumentierte Ausnahme).
 Standardparameter: Channel 5 Bars, EMA(200)-Filter aktiv.
 
-Der vectorbt-Adapter unterstuetzt Shorts via `direction` (`LONG`/`SHORT` mit gespiegelter PnL) — Shorts sind daher restauriert, kein Long-Only.
+Die native Engine unterstützt Shorts via `direction` (`LONG`/`SHORT` mit gespiegelter PnL) — Shorts sind daher restauriert, kein Long-Only.
 
 ### Exit
 Prioritaet pro Bar: Stop zuerst, dann Channel-Exit, dann EMA-Exit, dann Session-Close.
@@ -28,7 +28,7 @@ Prioritaet pro Bar: Stop zuerst, dann Channel-Exit, dann EMA-Exit, dann Session-
 
 ### Stop-Loss
 Default: ATR-Trailing `sl_price = entry_close -/+ ATR(14) * 2.0`.
-Opt-in Fix-$ Stop: `sl_price = entry -/+ StopLossAmount`. NT8 Currency-Mode braucht Kontrakt-Punktwert (fuer NQ $100 ~ 5 Punkte bei $20/Punkt); in vectorbt als Preisdistanz approximiert.
+Opt-in Fix-$ Stop: `sl_price = entry -/+ StopLossAmount`. NT8 Currency-Mode braucht Kontrakt-Punktwert (fuer NQ $100 ~ 5 Punkte bei $20/Punkt); als Preisdistanz approximiert.
 
 ### Trailing Stop (falls vorhanden)
 Ja (default). Long: `max(prev, close - ATR*mult)`; Short: `min(prev, close + ATR*mult)`. Level in `trailing_stop_at_exit`.
@@ -55,4 +55,4 @@ Keine Partial Exits implementiert (Original hat keine).
 - Empfohlenes `--risk-pct`: 0.01 (1 % pro Trade)
 
 ## Framework-Empfehlung
-vectorbt — Channel-, EMA- und ATR-Berechnung ist voll vektorisierbar und benoetigt keine Pine- oder LEAN-spezifische Laufzeit. Shorts laufen ueber das `direction`-Signal des Adapters.
+native — Channel-, EMA- und ATR-Berechnung laufen in der nativen Engine; die frueher empfohlenen Frameworks `vectorbt` und LEAN wurden mit #318 entfernt. Shorts laufen ueber das `direction`-Signal des Adapters.

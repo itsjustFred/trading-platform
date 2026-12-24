@@ -45,7 +45,7 @@ from typing import Any
 
 import pandas as pd
 
-from live_runner.promotion import deployment_signal_processor_name
+from runner.promotion_enforcement import deployment_signal_processor_name
 from shared import constants as _constants
 from shared.indicators import core as indicators
 from shared.indicators import presets as indicator_presets
@@ -307,16 +307,6 @@ def get_signal_archive() -> SignalArchive:
         if _ARCHIVE is None:
             _ARCHIVE = SignalArchive(enabled=_archive_enabled_from_env())
         return _ARCHIVE
-
-
-def reset_signal_archive() -> None:
-    """Drop the singleton (test isolation). Waits briefly for the old writer."""
-    global _ARCHIVE
-    with _ARCHIVE_LOCK:
-        old = _ARCHIVE
-        _ARCHIVE = None
-    if old is not None:
-        old.close(timeout=2.0)
 
 
 # -- record builders ---------------------------------------------------------

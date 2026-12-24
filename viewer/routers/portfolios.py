@@ -31,6 +31,7 @@ from shared.backtest_store import (
 from shared.backtest_store import (
     save_portfolio as save_portfolio_record,
 )
+from shared.loss_breaker import run_used_loss_breaker
 from shared.models import Portfolio as PortfolioModel
 from viewer import http_helpers as _vh
 from viewer import state as _viewer_state
@@ -422,7 +423,7 @@ def _latest_matching_file_backtest(
             ),
         )
 
-    for file_path in _vh.BACKTESTS_DIR.glob("*.trades.json"):
+    for file_path in _vh.BACKTESTS_DIR.glob(f"*{_vh.BACKTEST_TRADES_SUFFIX}"):
         try:
             payload_data = json.loads(file_path.read_text(encoding="utf-8"))
         except (json.JSONDecodeError, OSError):
@@ -457,7 +458,7 @@ def _latest_matching_file_backtest(
         ):
             continue
 
-        return file_path.stem.replace(".trades", "")
+        return file_path.name.removesuffix(_vh.BACKTEST_TRADES_SUFFIX)
 
     raise HTTPException(
         status_code=404,
@@ -548,7 +549,7 @@ def _resolve_strategy_backtest_id(
             detail=f"No backtest found for strategy '{strategy_name}'",
         )
 
-    for file_path in _vh.BACKTESTS_DIR.glob("*.trades.json"):
+    for file_path in _vh.BACKTESTS_DIR.glob(f"*{_vh.BACKTEST_TRADES_SUFFIX}"):
         try:
             payload_data = json.loads(file_path.read_text(encoding="utf-8"))
         except (json.JSONDecodeError, OSError):
@@ -573,7 +574,7 @@ def _resolve_strategy_backtest_id(
         if not strategy_matches:
             continue
 
-        return file_path.stem.replace(".trades", "")
+        return file_path.name.removesuffix(_vh.BACKTEST_TRADES_SUFFIX)
 
     raise HTTPException(
         status_code=404,
@@ -766,6 +767,7 @@ def _portfolio_payload_to_model(payload: dict[str, Any]) -> PortfolioModel:
             "trade_count": int(_vh._safe_float(component.get("trade_count"), 0)),
             "win_rate": _vh._safe_float(component.get("win_rate"), 0.0),
             "wins": int(_vh._safe_float(component.get("wins"), 0)),
+            "correlation_to_portfolio": component.get("correlation_to_portfolio"),
         }
         components.append(
             _vh.PortfolioComponentModel(
@@ -1039,12 +1041,36 @@ def _weighted_trade_value(value: Any, weight: float) -> float | None:
         return None
     return round(_vh._safe_float(value, 0.0) * weight, 6)
 
+def _loss_breaker_refusal(gated_ids: list[str], unreadable: dict[str, str]) -> str:
+    """Error text for runs that cannot be combined because of ``rules.loss_breaker``."""
+    parts = ["Cannot combine these backtests in one portfolio."]
+    if gated_ids:
+        names = ", ".join(f"'{backtest_id}'" for backtest_id in gated_ids)
+        parts.append(
+            f"{names} ran with rules.loss_breaker: such a run measures the breaker on "
+            "its own curve against its full starting capital, so losses spread over "
+            "the portfolio never trip it."
+        )
+    parts.extend(
+        f"The rules stored for '{backtest_id}' cannot be read, so it may have used "
+        f"rules.loss_breaker too ({reason})."
+        for backtest_id, reason in unreadable.items()
+    )
+    parts.append("Use backtests without the rule, or a portfolio with one component.")
+    return " ".join(parts)
+
 def _build_portfolio_components_from_backtests(
     component_payloads: list[dict[str, Any]],
     *,
     account_capital: float,
 ) -> tuple[list[dict[str, Any]], list[pd.Series], list[dict[str, Any]]]:
-    """Load each component backtest and derive its returns, trades and stats."""
+    """Load each component backtest and derive its returns, trades and stats.
+
+    More than one component refuses runs that used ``rules.loss_breaker``: each
+    gated only its own curve, never the combined account (#901).
+    """
+    gated_ids: list[str] = []
+    unreadable_rules: dict[str, str] = {}
     component_returns: list[pd.Series] = []
     components: list[dict[str, Any]] = []
     all_trades_timed: list[dict[str, Any]] = []
@@ -1064,6 +1090,17 @@ def _build_portfolio_components_from_backtests(
         result = _vh._load_result(backtest_id)
         if result is None:
             raise HTTPException(status_code=404, detail=f"Backtest '{backtest_id}' not found")
+
+        if len(component_payloads) > 1:
+            try:
+                used_loss_breaker = run_used_loss_breaker(result.meta.data)
+            except ValueError as exc:
+                unreadable_rules[backtest_id] = str(exc)
+                continue
+            if used_loss_breaker:
+                if backtest_id not in gated_ids:
+                    gated_ids.append(backtest_id)
+                continue
 
         initial_capital = _vh._safe_float(result.meta.initial_capital, account_capital) or account_capital
         equity_curve = _vh._ensure_equity_curve(result, initial_capital=initial_capital)
@@ -1151,7 +1188,45 @@ def _build_portfolio_components_from_backtests(
                 ),
             }
         )
+    if gated_ids or unreadable_rules:
+        raise HTTPException(
+            status_code=400, detail=_loss_breaker_refusal(gated_ids, unreadable_rules)
+        )
     return components, component_returns, all_trades_timed
+
+def _component_correlations_to_portfolio(
+    component_returns: list[pd.Series],
+) -> dict[str, float | None]:
+    """Correlation of each component's daily returns to the combined portfolio.
+
+    Built from the same weighted daily return streams the combined equity sums,
+    so it reflects each component's volatility (the pairwise
+    ``correlation_matrix`` alone cannot). A stream without variance has an
+    undefined correlation and maps to ``None``, never to ``0``.
+
+    Streams are aligned the way the combined equity is (``fillna(0.0)``): a
+    component without a bar on a day contributes a 0 return to the portfolio
+    that day, so its correlation is taken against that same stream rather
+    than over the overlap only.
+    """
+    if not component_returns:
+        return {}
+    combined_df = pd.concat(component_returns, axis=1).fillna(0.0)
+    portfolio_returns = combined_df.sum(axis=1)
+    correlations: dict[str, float | None] = {}
+    for column in combined_df.columns:
+        value = combined_df[column].corr(portfolio_returns)
+        correlations[str(column)] = (
+            round(float(value), 4) if value is not None and math.isfinite(float(value)) else None
+        )
+    return correlations
+
+
+# Shared with the read path (``_normalize_portfolio_payload``), which applies
+# them to portfolios stored before the combined stats came from the trades.
+_portfolio_trade_win_rate = _vh._portfolio_trade_win_rate
+_portfolio_trade_profit_factor = _vh._portfolio_trade_profit_factor
+
 
 def _portfolio_combined_metrics(
     component_returns: list[pd.Series],
@@ -1210,7 +1285,12 @@ _PORTFOLIO_NOT_FOUND_DETAIL = "Portfolio not found"
     "/api/portfolios",
     status_code=201,
     responses={
-        400: {"description": "Invalid account_capital or no valid components"},
+        400: {
+            "description": (
+                "Invalid account_capital, no valid components, or several components "
+                "of which one ran with rules.loss_breaker"
+            )
+        },
         500: {"description": "Failed to resolve the portfolio output path"},
     },
 )
@@ -1242,6 +1322,13 @@ async def create_portfolio(payload: CreatePortfolioRequest) -> dict[str, Any]:
         now=now,
     )
 
+    correlations_to_portfolio = _component_correlations_to_portfolio(component_returns)
+    for component in components:
+        component["correlation_to_portfolio"] = correlations_to_portfolio.get(
+            str(component.get("component_id") or "")
+        )
+    trade_win_rate = _portfolio_trade_win_rate(all_trades_timed)
+
     portfolio_id = _portfolio_identifier(name, now=now)
     # Resolve and containment-check the output path before any DB write, so
     # an id that cannot map inside PORTFOLIOS_DIR fails before half-applying
@@ -1269,8 +1356,10 @@ async def create_portfolio(payload: CreatePortfolioRequest) -> dict[str, Any]:
             cagr=_vh.resolve_defined_stat(stats_result, "cagr", 0),
             max_drawdown=_vh.resolve_defined_stat(stats_result, "max_drawdown_pct", 0),
             net_profit=stats_result.get("total_pnl", 0),
-            win_rate=stats_result.get("win_rate", 0),
-            profit_factor=stats_result.get("profit_factor", 0),
+            win_rate=(
+                trade_win_rate if trade_win_rate is not None else stats_result.get("win_rate", 0)
+            ),
+            profit_factor=_portfolio_trade_profit_factor(all_trades_timed),
             calmar=_vh.resolve_defined_stat(stats_result, "calmar_ratio", 0),
             total_return=stats_result.get("total_return", 0),
             max_drawdown_duration=stats_result.get("max_drawdown_duration", 0),
@@ -1305,6 +1394,7 @@ async def create_portfolio(payload: CreatePortfolioRequest) -> dict[str, Any]:
                 "trade_count": int(_vh._safe_float(component.get("trade_count"), 0)),
                 "win_rate": _vh._safe_float(component.get("win_rate"), 0.0),
                 "wins": int(_vh._safe_float(component.get("wins"), 0)),
+                "correlation_to_portfolio": component.get("correlation_to_portfolio"),
             },
             backtest_id=str(component.get("backtest_id") or "") or None,
         )

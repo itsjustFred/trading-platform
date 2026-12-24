@@ -20,7 +20,7 @@ raise a per-signature ``TypingError`` that disabled the kernel for the
 whole process, and int/float32 inputs would each pay their own compile.
 
 Both the ``import numba`` (~0.5 s) and the per-signature compilation
-(0.1-0.8 s, paid once per kernel thanks to ``cache=True``) are deferred to
+(0.1 s to over 1 s, paid once per kernel thanks to ``cache=True``) are deferred to
 the first kernel call: :func:`compile_kernel` only wraps the Python
 function in a lazy thunk, so importing ``shared.indicators`` stays cheap
 for the viewer, signal bots and tests that never touch the hot loops. The
@@ -29,19 +29,26 @@ processes — pays the one-time compile cost; numba's cache lives in the
 ``__pycache__`` directory next to the kernel's source file (or under
 ``NUMBA_CACHE_DIR`` when that is set), so a warm checkout does not recompile.
 
+The smoother and oscillator kernels go through :func:`call_for_length`,
+which keeps frames below a per-kernel ``min_bars`` on the Python kernel:
+there the loop costs less than importing numba and loading the kernel, so
+the short windows of a live bot never pay for a compiler they do not need.
+
 A numba failure that the Python kernel reproduces is an input error, not
 a numba defect: it is re-raised without disabling the kernel. Only
 ``NumbaError`` subclasses mark a kernel failed, so one bad call can never
 silently downgrade every later call to the ~100-600x slower Python path.
 
 Parity between the two paths is pinned bit-for-bit by
-``tests/indicators/test_numba_parity.py``.
+``tests/indicators/test_numba_parity.py`` and
+``tests/indicators/test_smoother_bit_identity.py``.
 """
 
 from __future__ import annotations
 
 import logging
 import os
+import threading
 from typing import Any, Callable
 
 import numpy as np
@@ -50,6 +57,7 @@ _log = logging.getLogger(__name__)
 
 _DISABLE_ENV = "TP_DISABLE_NUMBA"
 
+_load_lock = threading.Lock()
 _checked = False
 _njit: Callable[..., Any] | None = None
 _numba_errors: tuple[type[BaseException], ...] = ()
@@ -59,21 +67,25 @@ _failed: set[str] = set()
 def _load_njit() -> Callable[..., Any] | None:
     """Import numba once and return ``numba.njit``; None when unavailable."""
     global _checked, _njit, _numba_errors
-    if _checked:
+    # Under the lock until the import finished: a second thread that saw a
+    # half-done load would take numba for missing and pin its kernel to the
+    # Python path for the rest of the process.
+    with _load_lock:
+        if _checked:
+            return _njit
+        try:
+            import numba
+            import numba.core.errors
+        except Exception:
+            _log.debug(
+                "numba is not importable; indicator kernels use the Python path",
+                exc_info=True,
+            )
+        else:
+            _numba_errors = (numba.core.errors.NumbaError,)
+            _njit = numba.njit
+        _checked = True
         return _njit
-    _checked = True
-    try:
-        import numba
-        import numba.core.errors
-    except Exception:
-        _log.debug(
-            "numba is not importable; indicator kernels use the Python path",
-            exc_info=True,
-        )
-        return None
-    _njit = numba.njit
-    _numba_errors = (numba.core.errors.NumbaError,)
-    return _njit
 
 
 class _NumbaUnavailable(Exception):
@@ -87,30 +99,34 @@ class _LazyKernel:
     ``shared.indicators`` import path; see the module docstring.
     """
 
-    __slots__ = ("_compiled", "_wrap_failed", "py_kernel")
+    __slots__ = ("_compiled", "_lock", "_wrap_failed", "py_kernel")
 
     def __init__(self, py_kernel: Callable) -> None:
         self.py_kernel = py_kernel
         self._compiled: Callable | None = None
         self._wrap_failed = False
+        self._lock = threading.Lock()
 
     def _get(self) -> Callable:
-        if self._compiled is None and not self._wrap_failed:
-            njit = _load_njit()
-            if njit is None:
-                self._wrap_failed = True
-            else:
-                try:
-                    self._compiled = njit(cache=True, fastmath=False)(
-                        self.py_kernel
-                    )
-                except Exception:
+        # One dispatcher per kernel: numba serialises compilation within a
+        # dispatcher, but two of them would each compile the same kernel.
+        with self._lock:
+            if self._compiled is None and not self._wrap_failed:
+                njit = _load_njit()
+                if njit is None:
                     self._wrap_failed = True
-                    _log.debug(
-                        "numba could not wrap %s; using the Python kernel",
-                        self.py_kernel.__name__,
-                        exc_info=True,
-                    )
+                else:
+                    try:
+                        self._compiled = njit(cache=True, fastmath=False)(
+                            self.py_kernel
+                        )
+                    except Exception:
+                        self._wrap_failed = True
+                        _log.debug(
+                            "numba could not wrap %s; using the Python kernel",
+                            self.py_kernel.__name__,
+                            exc_info=True,
+                        )
         if self._compiled is None:
             raise _NumbaUnavailable(self.py_kernel.__name__)
         return self._compiled
@@ -194,3 +210,19 @@ def call(
                 exc_info=True,
             )
         return result
+
+
+def call_for_length(
+    bars: int,
+    min_bars: int,
+    py_kernel: Callable,
+    nb_kernel: Callable | None,
+    *args: Any,
+) -> Any:
+    """:func:`call`, but below ``min_bars`` bars run ``py_kernel``.
+
+    Both kernels give the same bits, so the switch only affects speed.
+    """
+    if bars < min_bars:
+        return py_kernel(*args)
+    return call(py_kernel, nb_kernel, *args)

@@ -33,10 +33,15 @@ from runner.optimization_diagnostics import (
 from runner.portfolio_optimizer import (
     MIN_OOS_DAILY_OBSERVATIONS,
     daily_observation_count,
+    withhold_oos_risk_metrics,
 )
 from runner.risk_parity_optimizer import select_best_risk_parity_universe
 from runner.run_request import EngineRunRequest
-from runner.stats import compute_stats_for_result, daily_returns_moments_for_result
+from runner.stats import (
+    compute_stats_for_result,
+    daily_returns_moments_for_result,
+    record_data_dir,
+)
 from runner.universe_provenance import (
     UNIVERSE_PROVENANCE_KEY,
     observe_symbol_coverage,
@@ -1054,7 +1059,7 @@ def _run_optimization(
         # #133: risk-adjusted ratios computed on too few daily observations are
         # noise, not evidence — withhold them from the headline holdout while
         # keeping factual fields (trade counts, pnl) for diagnostics.
-        final_test_stats = _withhold_oos_risk_metrics(final_test_stats)
+        final_test_stats = withhold_oos_risk_metrics(final_test_stats)
     # Flags the winner's overfitting risk; it never changes the selection or
     # drops the result. An OOS holdout below the daily-observation minimum is
     # itself an overfitting/insufficient-evidence failure.
@@ -1760,35 +1765,6 @@ def _selection_payload(
     }
 
 
-#: Risk-adjusted performance ratios that are meaningless on an undersized
-#: out-of-sample holdout (#133). Factual fields (trade counts, pnl, returns
-#: in currency) stay: they describe what happened, not whether it is
-#: statistically meaningful.
-_OOS_RISK_METRIC_KEYS = frozenset(
-    {
-        "sharpe_ratio",
-        "sharpe",
-        "sortino_ratio",
-        "sortino",
-        "calmar_ratio",
-        "calmar",
-        "max_drawdown_pct",
-        "max_drawdown",
-        "psr",
-        "deflated_sharpe_ratio",
-    }
-)
-
-
-def _withhold_oos_risk_metrics(stats: Mapping[str, Any]) -> dict[str, Any]:
-    """Drop risk-adjusted ratios from OOS stats below the daily minimum."""
-    return {
-        key: value
-        for key, value in dict(stats).items()
-        if key not in _OOS_RISK_METRIC_KEYS
-    }
-
-
 def _overfitting_payload(
     *,
     winner_row: Mapping[str, Any],
@@ -2393,6 +2369,15 @@ def _configured_rules_from_base_result(
     return _configured_rules_from_legacy_meta(data.get("rules"))
 
 
+def configured_rules_from_base_result(result: BacktestResult) -> dict[str, Any] | None:
+    """Public entry for :func:`_configured_rules_from_base_result`.
+
+    The viewer's "Re-run" prefill rebuilds a run's rule set the same way the
+    optimizer does for its base run, so both read rules identically.
+    """
+    return _configured_rules_from_base_result(result)
+
+
 def _configured_rules_from_legacy_meta(published: object) -> dict[str, Any] | None:
     """Re-read a pre-``rules_config`` artifact's resolved ``meta.data["rules"]``.
 
@@ -2468,6 +2453,7 @@ def _run_native_backtest(config: BacktestConfig, strategy_path: Path) -> Backtes
         log_callback=lambda message: None,
     )
     result = NativeAdapter().run(config, str(strategy_path))
+    record_data_dir(result, config.data_dir)
     result.stats = {**result.stats, **compute_stats_for_result(result)}
     return result
 
@@ -2650,7 +2636,7 @@ def _run_risk_parity_covariance_optimization(
         "test_stats": _json_safe(
             test_stats
             if oos_status == "available"
-            else _withhold_oos_risk_metrics(test_stats)
+            else withhold_oos_risk_metrics(test_stats)
         ),
         "oos_status": oos_status,
         "oos_daily_observations": test_daily_observations,

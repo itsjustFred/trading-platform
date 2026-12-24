@@ -104,6 +104,13 @@ class _TableParser(HTMLParser):
         elif tag == "table" and self._stack:
             self.tables.append(self._stack.pop())
 
+    def take_unclosed_tables(self) -> int:
+        """Move tables without an end tag to ``tables``; return their number."""
+        unclosed = len(self._stack)
+        self.tables.extend(self._stack)
+        self._stack = []
+        return unclosed
+
 
 def decode_report(raw: bytes) -> str:
     """MT5 writes the report as UTF-16LE with a BOM; accept UTF-8 too."""
@@ -192,8 +199,9 @@ def _find_deals_table(tables: list[list[list[str]]]) -> tuple[list[str], list[li
 
     MT5 writes the whole report into one table, so the header is a row in the
     middle rather than the first row of a table. The header is identified by
-    its column labels (Time + Direction + Price); the Orders table above it has
-    "Open Time" and no Direction column, so it cannot match.
+    its column labels (Time + Direction + Price + Profit). Only deals have a
+    profit: the Orders table above it lacks that column, while a German Orders
+    header does carry `Zeit`, `Richtung` and `Preis`.
     """
     for table in tables:
         for index, row in enumerate(table):
@@ -201,7 +209,8 @@ def _find_deals_table(tables: list[list[list[str]]]) -> tuple[list[str], list[li
             has_time = any(n in _label_set(DEAL_COLUMNS["time"]) for n in normalised)
             has_direction = any(n in _label_set(DEAL_COLUMNS["direction"]) for n in normalised)
             has_price = any(n in _label_set(DEAL_COLUMNS["price"]) for n in normalised)
-            if has_time and has_direction and has_price:
+            has_profit = any(n in _label_set(DEAL_COLUMNS["profit"]) for n in normalised)
+            if has_time and has_direction and has_price and has_profit:
                 return row, table[index + 1 :]
     return None
 
@@ -268,9 +277,10 @@ def summarise(report: Path) -> dict[str, Any]:
     parser = _TableParser()
     parser.feed(text)
     parser.close()
+    unclosed_tables = parser.take_unclosed_tables()
     pairs = _cell_pairs(parser.tables)
 
-    summary: dict[str, Any] = {"report": str(report)}
+    summary: dict[str, Any] = {"report": str(report), "unclosed_tables": unclosed_tables}
     for key in LABELS:
         summary[key] = _lookup(pairs, key)
     summary["total_trades_value"] = parse_number(summary["total_trades"])
@@ -346,9 +356,23 @@ def _check_symbol_and_trades(
     elif trades < min_trades:
         failures.append(f"report has {int(trades)} trades, expected at least {min_trades}")
 
-    if min_trades > 0 and not summary.get("deals"):
+    # Independent of the floor: a report that states trades has deals, so
+    # finding none means the deals table was not recognised.
+    if trades and not summary.get("deals"):
+        failures.append(f"report totals {int(trades)} trades but no deals were found in it")
+    elif min_trades > 0 and not summary.get("deals"):
         failures.append("report has no deals table rows")
     return failures
+
+
+def _check_structure(summary: dict[str, Any]) -> list[str]:
+    unclosed = summary.get("unclosed_tables") or 0
+    if not unclosed:
+        return []
+    return [
+        f"report has {unclosed} table(s) that are never closed: "
+        "the file is cut off or malformed"
+    ]
 
 
 def _check_inputs(
@@ -424,6 +448,7 @@ def check(
 ) -> list[str]:
     """Return a list of human-readable failures (empty means the run is valid)."""
     failures = _check_expert(summary, expect_expert)
+    failures += _check_structure(summary)
     failures += _check_symbol_and_trades(summary, expect_symbol, min_trades)
     failures += _check_inputs(summary, expect_inputs)
     failures += _check_export(summary, trades_csv)

@@ -8,6 +8,7 @@ never a warning attached to numbers that are still served.
 
 from __future__ import annotations
 
+import json
 from pathlib import Path
 
 import pandas as pd
@@ -23,17 +24,16 @@ from runner.grid_identity import (
     read_identity,
     strategy_source_sha256,
 )
-from shared import ohlcv_store
+from shared import loaded_code, ohlcv_store
+from tests.helpers import write_ohlcv
 
 
 def _write_frame(data_dir: Path, source: str, *, periods: int = 5) -> Path:
-    """One AAPL/1d dataset under ``data_dir`` via the manifest store."""
+    """One AAPL/1d dataset under ``data_dir`` via the shared fixture helper."""
     closes = [float(index + 1) for index in range(periods)]
-    return ohlcv_store.write_frame(
+    return write_ohlcv(
         data_dir,
-        source,
         "AAPL",
-        "1d",
         pd.DataFrame(
             {
                 "timestamp": pd.date_range(
@@ -46,8 +46,9 @@ def _write_frame(data_dir: Path, source: str, *, periods: int = 5) -> Path:
                 "volume": [1.0] * periods,
             }
         ),
+        timeframe="1d",
+        source=source,
         asset_class="equity",
-        region="US",
     )
 
 
@@ -386,7 +387,9 @@ def test_data_staleness_reason_refuses_every_unusable_identity(identity):
 #: empty data store) — so the identity is a pure function of the request and
 #: its hashes can be pinned across releases. These are the values ``main``
 #: produced BEFORE ``rules`` joined the identity: persisted rule-free
-#: artifacts must keep matching, so they must never change.
+#: artifacts must keep matching, so they change only with ACCOUNTING_VERSION
+#: (last: 5, #884) or STATS_CONVENTION_VERSION (#596), which refuse older
+#: artifacts on purpose.
 _PINNED_RULE_FREE_REQUEST = {
     "engine": "native",
     "strategy": "/nonexistent/tp431/demo.py",
@@ -400,10 +403,10 @@ _PINNED_RULE_FREE_REQUEST = {
     "data_dir": "/nonexistent/tp431/data",
 }
 _PINNED_RULE_FREE_CONFIG_FINGERPRINT = (
-    "14503ea2466c84566998bb5fea5ac8a79d4bc81770a6095ed1b7bb10e8b8a62a"
+    "48f28c222aed3fb366a281f7d72d0a13b16bd5ae27bc1f46c18c06996a48d9fa"
 )
 _PINNED_RULE_FREE_FINGERPRINT = (
-    "6e82c9be828e4e64f7bfda7fbaad573eb652953e84b59588dc3f0e10c904658e"
+    "5b2a8c9c1cc2466411a8df63c9ef48bf78040505e38c88cf1df59397b32a0fb7"
 )
 
 
@@ -471,3 +474,140 @@ def test_an_unknown_rule_is_refused_not_hashed(tmp_path):
     _setup(tmp_path)
     with pytest.raises(ValueError, match="broker_volum"):
         _identity(tmp_path, rules={"broker_volum": {}})
+
+
+# ─── #848: the repository modules a strategy imports are part of the identity ─
+
+_IMPORTS_KEY = "imported_modules_sha256"
+_UNRESOLVED_KEY = "imported_modules_unresolved"
+
+
+def _import_repo(tmp_path: Path, monkeypatch: pytest.MonkeyPatch, source: str) -> Path:
+    """A throwaway repository: ``lib848.helper`` imports ``lib848.deep``."""
+    repo = tmp_path / "repo"
+    package = repo / "lib848"
+    package.mkdir(parents=True)
+    (package / "__init__.py").write_text("", encoding="utf-8")
+    (package / "helper.py").write_text("from lib848.deep import LIMIT\n", encoding="utf-8")
+    (package / "deep.py").write_text("LIMIT = 1\n", encoding="utf-8")
+    strategy = repo / "strategies" / "demo" / "demo.py"
+    strategy.parent.mkdir(parents=True)
+    (repo / "strategies" / "__init__.py").write_text("", encoding="utf-8")
+    strategy.write_text(source, encoding="utf-8")
+    monkeypatch.setattr(loaded_code, "REPOSITORY_ROOT", repo)
+    return strategy
+
+
+@pytest.mark.parametrize("module", ["helper.py", "deep.py"])
+def test_a_changed_imported_module_changes_the_identity(tmp_path, monkeypatch, module):
+    """Else ``--resume`` reports the numbers of the old shared helper as current."""
+    _setup(tmp_path)
+    strategy = _import_repo(tmp_path, monkeypatch, "from lib848 import helper\n")
+    before = _identity(tmp_path, strategy=str(strategy))
+    assert identity_matches(before, _identity(tmp_path, strategy=str(strategy))) == (True, "")
+
+    changed = tmp_path / "repo" / "lib848" / module
+    changed.write_text(changed.read_text(encoding="utf-8") + "# edited\n", encoding="utf-8")
+    after = _identity(tmp_path, strategy=str(strategy))
+
+    assert after["fingerprint"] != before["fingerprint"]
+    matched, reason = identity_matches(before, after)
+    assert not matched
+    assert reason == f"config changed: {_IMPORTS_KEY} (lib848/{module})"
+
+
+def test_an_artifact_without_the_imports_of_its_strategy_is_refused(tmp_path, monkeypatch):
+    """Artifacts of importing strategies from before #848 are recomputed once."""
+    _setup(tmp_path)
+    strategy = _import_repo(tmp_path, monkeypatch, "from lib848 import helper\n")
+    current = _identity(tmp_path, strategy=str(strategy))
+    config = {key: value for key, value in current["config"].items() if key != _IMPORTS_KEY}
+
+    matched, reason = identity_matches({**current, "config": config}, current)
+
+    assert not matched
+    assert _IMPORTS_KEY in reason
+
+
+def test_the_imported_modules_do_not_depend_on_the_checkout(tmp_path, monkeypatch):
+    source = "from lib848 import helper\n"
+    recorded = []
+    for checkout in ("a", "b"):
+        strategy = _import_repo(tmp_path / checkout, monkeypatch, source)
+        identity = _identity(tmp_path, strategy=str(strategy))
+        # Through JSON, as an artifact stores it.
+        recorded.append(json.dumps(identity["config"][_IMPORTS_KEY]))
+
+    assert recorded[0] == recorded[1]
+    assert list(json.loads(recorded[0])) == [
+        "lib848/__init__.py",
+        "lib848/deep.py",
+        "lib848/helper.py",
+    ]
+
+
+#: Written by ``main`` before #848 for this import-free source. Like the pinned
+#: values above, they change only with ACCOUNTING_VERSION or
+#: STATS_CONVENTION_VERSION.
+_PINNED_IMPORT_FREE_SOURCE = "import math\n\nSTRATEGY_META = {'name': 'demo'}\n"
+_PINNED_IMPORT_FREE_CONFIG_FINGERPRINT = (
+    "3545a9a1c3a8105b784f15552345e8b359b921e5e6776ab2bbc5e5b20fff3707"
+)
+_PINNED_IMPORT_FREE_FINGERPRINT = "fce7674b23292d1dc30f3a26aaaaf1ede1e45c9999f786443a77440434924ffe"
+
+
+def test_a_strategy_without_repository_imports_keeps_its_identity(tmp_path, monkeypatch):
+    """Its artifacts stay valid: not even ``strategies/__init__.py`` joins them.
+
+    A strategy is loaded by path, so its parent packages are not executed.
+    """
+    strategy = _import_repo(tmp_path, monkeypatch, _PINNED_IMPORT_FREE_SOURCE)
+
+    identity = cell_identity(**{**_PINNED_RULE_FREE_REQUEST, "strategy": strategy})
+
+    assert identity["config_fingerprint"] == _PINNED_IMPORT_FREE_CONFIG_FINGERPRINT
+    assert identity["fingerprint"] == _PINNED_IMPORT_FREE_FINGERPRINT
+    assert _IMPORTS_KEY not in identity["config"]
+
+
+@pytest.mark.parametrize(
+    ("source", "named"),
+    [
+        ("from ...... import nothing\n", "above the repository root"),
+        ("from lib848 import broken\n", "broken.py"),
+        ("import sibling\n", "sibling"),
+    ],
+)
+def test_unresolvable_imports_are_never_unchanged(tmp_path, monkeypatch, source, named):
+    """Two unknown closures compare equal, but unknown is not unchanged."""
+    _setup(tmp_path)
+    strategy = _import_repo(tmp_path, monkeypatch, source)
+    (tmp_path / "repo" / "lib848" / "broken.py").write_text("def (\n", encoding="utf-8")
+    (strategy.parent / "sibling.py").write_text("X = 1\n", encoding="utf-8")
+
+    identity = _identity(tmp_path, strategy=str(strategy))
+    matched, reason = identity_matches(identity, identity)
+
+    assert not matched
+    assert "imports" in reason
+    assert named in reason
+
+
+def test_identical_files_in_two_folders_differ_when_their_location_decides(
+    tmp_path, monkeypatch
+):
+    """``from . import helper`` names another file in each folder."""
+    _setup(tmp_path)
+    first = _import_repo(tmp_path, monkeypatch, "from . import helper\n")
+    second = first.parent.parent / "other" / "demo.py"
+    second.parent.mkdir()
+    second.write_bytes(first.read_bytes())
+    for strategy in (first, second):
+        (strategy.parent / "helper.py").write_text("X = 1\n", encoding="utf-8")
+
+    matched, reason = identity_matches(
+        _identity(tmp_path, strategy=str(first)), _identity(tmp_path, strategy=str(second))
+    )
+
+    assert not matched
+    assert _IMPORTS_KEY in reason

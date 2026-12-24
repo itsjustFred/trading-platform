@@ -32,7 +32,19 @@ from typing import Any, Literal
 CRYPTO_QUOTES: tuple[str, ...] = ("USDT", "USDC", "USD", "BTC")
 
 _MIN_CRYPTO_BASE = 3
-_EQUITY_RE = re.compile(r"^[A-Z]{1,5}(?:[.\-][A-Z]{1,2})?$")
+#: Base currencies tradable on Alpaca crypto. Keep sorted.
+ALPACA_CRYPTO_BASES: frozenset[str] = frozenset(
+    {
+        "AAVE", "ADA", "ARB", "AVAX", "BAT", "BCH", "BTC", "CRV", "DOGE", "DOT",
+        "ETH", "GRT", "LINK", "LTC", "MKR", "PEPE", "SHIB", "SOL", "SUSHI",
+        "TRUMP", "UNI", "XRP", "XTZ", "YFI",
+    }
+)
+
+#: US equity tickers are at most 5 letters, optionally with a share-class suffix
+#: (``BRK.B``, ``BRK-B``). The one rule fee backfill, market-data routing and venue
+#: resolution all apply.
+US_EQUITY_TICKER_RE = re.compile(r"^[A-Z]{1,5}(?:[.\-][A-Z]{1,2})?$")
 _ALNUM_RE = re.compile(r"^[A-Z0-9]+$")
 
 AlpacaAssetKind = Literal["crypto", "us_equity", "unknown"]
@@ -80,6 +92,6 @@ def crypto_pair_key(symbol: Any) -> str:
 def classify_alpaca_symbol(symbol: Any) -> AlpacaAssetKind:
     if split_crypto_pair(symbol) is not None:
         return "crypto"
-    if _EQUITY_RE.match(_normalize(symbol)):
+    if US_EQUITY_TICKER_RE.match(_normalize(symbol)):
         return "us_equity"
     return "unknown"

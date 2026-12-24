@@ -4,7 +4,7 @@
 This module wraps ``runner.backtest_grid.run_backtest_grid`` and produces:
 - ``matrix_summary.json``: all strategy/cell results
 - ``matrix_matrix.csv``: one row per strategy × symbol × timeframe cell
-- ``matrix_daily_equity.csv``: daily equity and daily returns for every OK cell
+- ``matrix_daily_equity.csv``: daily equity and daily returns for every OK or reused cell
 
 The daily equity file is intended for downstream portfolio allocation / BayesOpt:
 each row is a strategy cell at a calendar date with equity and pct return.
@@ -32,6 +32,7 @@ from runner.approval_gate import require_generated_strategy_approval
 from runner.backtest_grid import (
     GRID_SYMBOLS,
     GRID_TIMEFRAMES,
+    CellResultLoader,
     _derive_net_profit_pct,
     build_run_id,
     get_engine,
@@ -39,6 +40,7 @@ from runner.backtest_grid import (
     normalize_timeframe_value,
     parse_csv_list,
     parse_params,
+    refuse_loader_in_subprocess,
     run_backtest_grid,
 )
 from runner.engines.base import (
@@ -57,6 +59,8 @@ from runner.job import ManifestMismatchError
 from runner.job_grid import (
     ROUTING_MARKERS,
     cell_stats,
+    collected_columns,
+    legacy_cell_stats,
     log_pin_fallback,
     probe_cell_job_spec,
     run_cell_job,
@@ -162,16 +166,12 @@ def run_strategy_grid(
                         job_result = None
                         pin_fallback = True
                 if job_result is not None:
-                    # ``cell_stats`` mirrors ``result.stats`` on the
-                    # legacy path below — the canonical merge must not add
-                    # metrics to routed cells that inexpressible cells
-                    # (and every pre-#556 cell) never reported.
                     stats = cell_stats(job_result)
                 else:
                     # Shared request->config builder (#556);
                     # ``signal_exit_fill`` stays unset so the builder
-                    # declares the engine default — the legacy close fill on
-                    # frozen engines, next_open on native — same as the
+                    # applies the engine's declared default — next_open on
+                    # native, the only engine since #318 — same as the
                     # inline construction did.
                     config = build_backtest_config(
                         EngineRunRequest(
@@ -199,7 +199,14 @@ def run_strategy_grid(
                         engine=engine,
                     )
                     result = engine.run(config, str(entry.file_path))
-                    stats = result.stats if result.stats else {}
+                    stats = legacy_cell_stats(
+                        result,
+                        data_root=DATA_DIR,
+                        symbol=symbol,
+                        timeframe=timeframe,
+                        start=start,
+                        end=end,
+                    )
 
                 # C3: None-preserving reads — a missing metric stays None
                 # (missing data), never a fabricated 0.0 that outranks real
@@ -226,6 +233,7 @@ def run_strategy_grid(
                     "win_rate": _num_or_none("win_rate"),
                     "total_trades": _num_or_none("total_trades"),
                     "net_profit_pct": _derive_net_profit_pct(stats.get("total_return")),
+                    "stats": stats,
                 }
                 # Marks the DEGRADED case only: a spec was built and its
                 # pin failed mid-run, so this cell ran unpinned.
@@ -411,6 +419,7 @@ def _run_strategy_matrix_cell(
     save_sqlite: bool,
     keep_indicators: bool,
     rules: BacktestRuleSet | None = None,
+    load_result: CellResultLoader | None = None,
 ) -> dict[str, Any]:
     strategy_engine = engine or entry.engine
     require_generated_strategy_approval(str(entry.file_path))
@@ -439,6 +448,7 @@ def _run_strategy_matrix_cell(
         save_sqlite=save_sqlite,
         keep_indicators=keep_indicators,
         rules=rules,
+        load_result=load_result,
     )
     (strategy_output_dir / "grid_summary.json").write_text(
         json.dumps(summary, indent=2, ensure_ascii=False),
@@ -455,7 +465,9 @@ def _run_strategy_matrix_cell(
             f"{entry.slug}:{enriched.get('symbol', '')}:{enriched.get('timeframe', '')}"
         )
         rows.append(enriched)
-        if row.get("status") == "ok" and row.get("output"):
+        # A reused cell has the same daily series as one computed now; without it
+        # a resumed matrix hands the sleeve allocator an incomplete file.
+        if row.get("status") in {"ok", "skipped_existing"} and row.get("output"):
             daily_rows.extend(
                 _load_daily_rows(
                     Path(str(row["output"])),
@@ -497,6 +509,7 @@ def write_matrix_csv(output_dir: Path, rows: list[dict[str, Any]]) -> Path:
         # ``_reuse_existing_cell_result``) instead of being dropped
         # silently.
         *ROUTING_MARKERS,
+        *collected_columns(rows),
     ]
     with path.open("w", encoding="utf-8", newline="") as f:
         writer = csv.DictWriter(f, fieldnames=fieldnames)
@@ -533,14 +546,24 @@ def build_strategy_overview(rows: list[dict[str, Any]]) -> list[dict[str, Any]]:
 
     overview: list[dict[str, Any]] = []
     for strategy, strategy_rows in by_strategy.items():
-        ok_rows = [row for row in strategy_rows if row.get("status") == "ok"]
-        sharpe_values = [_safe_float(row.get("sharpe_ratio")) for row in ok_rows]
+        # A cell reused by a resumed run carries the same measured stats as one
+        # computed now, so both are ranked.
+        measured_rows = [
+            row for row in strategy_rows if row.get("status") in {"ok", "skipped_existing"}
+        ]
+        sharpe_values = [_safe_float(row.get("sharpe_ratio")) for row in measured_rows]
         sharpe_values = [value for value in sharpe_values if value is not None]
-        trade_values = [_safe_float(row.get("total_trades")) for row in ok_rows]
+        trade_values = [_safe_float(row.get("total_trades")) for row in measured_rows]
         trade_values = [int(value) for value in trade_values if value is not None]
-        return_values = [_safe_float(row.get("net_profit_pct")) for row in ok_rows]
+        return_values = [_safe_float(row.get("net_profit_pct")) for row in measured_rows]
         return_values = [value for value in return_values if value is not None]
-        best_row = max(ok_rows, key=lambda row: _safe_float(row.get("sharpe_ratio")) or float("-inf"), default=None)
+        ranked_rows = [
+            row for row in measured_rows if _safe_float(row.get("sharpe_ratio")) is not None
+        ]
+        # Without a measured Sharpe no cell is the best one.
+        best_row = max(
+            ranked_rows, key=lambda row: float(row["sharpe_ratio"]), default=None
+        )
         # C3: no cross-capital aggregation — total_pnl summed across
         # different capitals and arithmetic avg_sharpe over incomparable
         # cells ranked overfit noise as signal. The overview reports
@@ -549,10 +572,10 @@ def build_strategy_overview(rows: list[dict[str, Any]]) -> list[dict[str, Any]]:
         overview.append(
             {
                 "strategy": strategy,
-                "strategy_name": ok_rows[0].get("strategy_name")
-                if ok_rows
+                "strategy_name": measured_rows[0].get("strategy_name")
+                if measured_rows
                 else strategy_rows[0].get("strategy_name"),
-                "ok_cells": len(ok_rows),
+                "ok_cells": sum(1 for row in strategy_rows if row.get("status") == "ok"),
                 "failed_cells": sum(1 for row in strategy_rows if row.get("status") == "failed"),
                 "skipped_existing_cells": sum(
                     1 for row in strategy_rows if row.get("status") == "skipped_existing"
@@ -565,7 +588,12 @@ def build_strategy_overview(rows: list[dict[str, Any]]) -> list[dict[str, Any]]:
                 "best_run_id": best_row.get("run_id") if best_row else None,
             }
         )
-    overview.sort(key=lambda row: row.get("best_sharpe") or float("-inf"), reverse=True)
+    overview.sort(
+        key=lambda row: (
+            float("-inf") if row["best_sharpe"] is None else row["best_sharpe"]
+        ),
+        reverse=True,
+    )
     return overview
 
 
@@ -596,6 +624,7 @@ def run_backtest_matrix(
     strategies_dir: Path = Path("strategies"),
     max_position_pct: float | None = None,
     rules: RuleSetInput = None,
+    load_result: CellResultLoader | None = None,
 ) -> dict[str, Any]:
     """Run every selected strategy over the symbol/timeframe grid.
 
@@ -607,7 +636,9 @@ def run_backtest_matrix(
     ``rules`` (#431) is handed to every strategy's
     :func:`runner.backtest_grid.run_backtest_grid`; every strategy's engine
     must apply it — checked for all of them before any cell runs.
+    ``load_result`` is handed on too: see ``run_backtest_grid``.
     """
+    refuse_loader_in_subprocess(load_result, use_subprocess)
     rule_set = normalize_rule_set(rules)
     max_position_exposure_pct = resolve_legacy_max_position_kwarg(
         max_position_exposure_pct,
@@ -733,6 +764,7 @@ def run_backtest_matrix(
             "save_sqlite": save_sqlite,
             "keep_indicators": keep_indicators,
             "rules": rule_set,
+            "load_result": load_result,
         }
         for entry in entries
     ]
@@ -863,7 +895,7 @@ def run_backtest_matrix(
     return summary
 
 
-def main() -> None:
+def build_parser() -> argparse.ArgumentParser:
     parser = argparse.ArgumentParser(description="Run backtest grid matrix for all strategies")
     parser.add_argument(
         "--strategy",
@@ -929,10 +961,12 @@ def main() -> None:
         "--skip-sqlite", action="store_true", help="Do not persist grid cells to SQLite"
     )
     parser.add_argument("--rules", default="", help=RULES_ARG_HELP)
-    args = parser.parse_args()
-    ensure_log_dir()
+    return parser
 
-    summary = run_backtest_matrix(
+
+def run_options(args: argparse.Namespace) -> dict[str, Any]:
+    """The ``run_backtest_matrix`` arguments the CLI flags ask for."""
+    return dict(
         strategy_identifiers=args.strategy,
         symbols=parse_csv_list(args.symbols),
         timeframes=parse_csv_list(args.timeframes),
@@ -960,6 +994,13 @@ def main() -> None:
         strategies_dir=args.strategies_dir,
         rules=parse_rules_arg(args.rules),
     )
+
+
+def main() -> None:
+    args = build_parser().parse_args()
+    ensure_log_dir()
+
+    summary = run_backtest_matrix(**run_options(args))
     print(json.dumps(summary, indent=2, ensure_ascii=False))
     if summary["failed_cells"]:
         raise SystemExit(1)

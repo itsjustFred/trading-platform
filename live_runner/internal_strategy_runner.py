@@ -40,7 +40,7 @@ downtime. Bars that closed while the daemon was down are stale by definition
 and are never backfilled with orders.
 
 Signal semantics: the same strategy file is loaded through
-``live_runner.promotion.strategy_target`` (the file the promotion gate binds),
+``runner.promotion_enforcement.strategy_target`` (the file the promotion gate binds),
 parameters are ``STRATEGY_META["parameters"]`` defaults merged exactly like
 ``resolve_strategy_parameters(path, None)``, and the call/normalization is the
 native engine's own ``TradeEngine._call_strategy`` /
@@ -53,7 +53,8 @@ the strategy file with its ``STRATEGY_META`` defaults and never runs a signal
 processor (processors are a Discord-pipeline concept). Bars come from the
 adapter's ``get_market_data`` feed (Alpaca IEX for equities, the crypto feed
 for pairs). The strategy cache is keyed by deployment id and reloaded when the
-resolved file's mtime changes; helper modules the strategy imports are *not*
+resolved file's mtime changes or the process loaded other bytes of it;
+helper modules the strategy imports are *not*
 reloaded — restart the daemon to pick those up.
 
 Opt-in: an internal deployment is only evaluated when
@@ -142,9 +143,9 @@ from live_runner.account_order_lock import (
     account_order_placement,
 )
 from live_runner.base_adapter import (
-    UNBOUNDED_TP_POLICY,
     BaseLiveAdapter,
     adapter_implements,
+    read_account_type,
 )
 from live_runner.exit_signals import (
     FULL_EXIT,
@@ -177,27 +178,27 @@ from live_runner.pending_entries import (
     pending_entry_spec,
     superseded_pending_signal_ids,
 )
-from live_runner.promotion import (
+from live_runner.shutdown import BrokerMutationGate
+from live_runner.signal_sources.execution_timing import timeframe_seconds
+from live_runner.symbol_class import classify_symbol
+from risk.models import TAKE_PROFIT_POLICY_METADATA_KEY, UNBOUNDED_TP_POLICY, TradeSignal
+from runner.approval_gate import load_strategy_module, strategy_source_bytes
+from runner.engine_pkg.orders import OrderType
+from runner.engine_pkg.trading_engine import TRADE_ENGINE_MAX_POSITIONS, TradeEngine
+from runner.engines.base import resolve_strategy_parameters
+from runner.promotion_enforcement import (
     STRATEGY_PARAMETERS_KEY,
     deployment_signal_processor_name,
     strategy_target,
 )
-from live_runner.shutdown import BrokerMutationGate
-from live_runner.signal_sources.execution_timing import timeframe_seconds
-from live_runner.symbol_class import classify_symbol
-from risk.models import TradeSignal
-from runner.engine_pkg.orders import OrderType
-from runner.engine_pkg.trading_engine import TRADE_ENGINE_MAX_POSITIONS, TradeEngine
-from runner.engines.base import resolve_strategy_parameters
 from runner.run_request import EngineRunRequest, build_backtest_config
-from shared import venue_calendar
+from shared import loaded_code, venue_calendar
 from shared.alpaca_symbols import crypto_pair_key
 from shared.constants import normalize_symbols, normalize_timeframe
 from shared.db.core import DATA_DIR
 from shared.logging import get_logger
 from shared.models import VALID_TIMEFRAMES, LiveDeploymentConfig
 from shared.money import is_bool_value
-from shared.strategy_registry import load_strategy_module
 
 logger = get_logger("live-runner")
 
@@ -450,7 +451,7 @@ async def _multi_lot_cap_refusal(
     """
     if cap <= 1:
         return None
-    source = _adapter_calendar_source(adapter)
+    source = adapter.broker_name
     if source == "alpaca":
         return (
             f"{MAX_OPEN_PER_SYMBOL_KEY}={cap} is refused on Alpaca accounts "
@@ -459,7 +460,7 @@ async def _multi_lot_cap_refusal(
             "or wait for #417; entries are disabled, exits still evaluated."
         )
     if source == "ctrader":
-        account_type = await _adapter_account_type(adapter)
+        account_type = await read_account_type(adapter)
         if account_type != "hedged":
             return (
                 f"{MAX_OPEN_PER_SYMBOL_KEY}={cap} is refused on cTrader "
@@ -560,20 +561,6 @@ def _symbols_without_proven_foreign(
     }
 
 
-async def _adapter_account_type(adapter: BaseLiveAdapter) -> str | None:
-    """The adapter's proven account type, or ``None`` when it cannot say.
-
-    ``BaseLiveAdapter.account_type`` is the fail-closed probe: the base
-    default answers ``None`` and a raising override is unreadable, never
-    hedging. Kept as the runner's local name for the tri-state the cap
-    refusal message reports (``netted`` vs ``unreadable``).
-    """
-    try:
-        return await adapter.account_type()
-    except Exception:  # except-kind: money-decision
-        return None
-
-
 def _deployment_may_hold_positions(deployment: LiveDeploymentConfig) -> bool:
     """Whether the deployment can still have exposure at the broker.
 
@@ -640,16 +627,6 @@ def _symbol_shared_with_sibling(
     )
     covering.discard(deployment_id)
     return bool(covering)
-
-
-def _adapter_calendar_source(adapter: BaseLiveAdapter) -> str:
-    """Broker cache namespace for venue-calendar resolution."""
-    name = type(adapter).__name__.lower()
-    if "alpaca" in name:
-        return "alpaca"
-    if "ctrader" in name:
-        return "ctrader"
-    return ""
 
 
 def _next_session_open(
@@ -779,6 +756,7 @@ class _StrategyBundle:
     """Cached strategy module + the engine helpers that interpret its output."""
 
     mtime_ns: int
+    source_sha256: frozenset[str]
     path: str
     engine: TradeEngine
     generate_signals: Any
@@ -847,6 +825,12 @@ class InternalStrategyRunner:
                 max_gap_seconds=_LOT_MAP_GRACE_MAX_GAP_SECONDS
             )
         )
+        # #605: an ACTIVE deployment's account may lack a ready adapter for a
+        # moment (daemon start, reconnect). Only a gap that outlasts the grace
+        # is reported. Keys are deployment ids.
+        self._no_adapter_grace: UnresolvedFlagGrace[str] = UnresolvedFlagGrace(
+            max_gap_seconds=_LOT_MAP_GRACE_MAX_GAP_SECONDS
+        )
 
     # ── strategy resolution ──────────────────────────────────────────────
 
@@ -867,6 +851,56 @@ class InternalStrategyRunner:
         getattr(logger, level)(
             message, extra={"data": extra}, exc_info=exc_info
         )
+
+    def _report_missing_adapter(self, deployment: LiveDeploymentConfig) -> None:
+        """Report an ACTIVE deployment without an adapter, once per outage (#605)."""
+        deployment_id = str(deployment.id)
+        if not self._no_adapter_grace.observe(deployment_id):
+            return
+        self._report_once(
+            deployment_id,
+            "active_no_adapter",
+            "Internal deployment is ACTIVE but its account has no connected "
+            "adapter; signals and exits are not evaluated and resting pending "
+            "entries cannot be expired or cancelled and may fill unmanaged",
+            deployment_id=deployment_id,
+            account_id=str(deployment.account_id),
+        )
+
+    def _report_unreadable_pending_qty(
+        self, deployment_id: str, orders: list[LivePendingEntryOrder]
+    ) -> None:
+        """Name each pending row whose quantity cannot be read, once (#605).
+
+        ``orders`` is the deployment's whole pending listing: a row that left
+        it, or became readable, ends its episode. Report only - the row stays
+        listed and is swept like any other.
+        """
+        prefix = "pending_qty_unreadable:"
+        unreadable = {
+            f"{prefix}{order.signal_id}": order
+            for order in orders
+            if order.quantity_unreadable
+        }
+        self._reported -= {
+            (key, category)
+            for key, category in self._reported
+            if key == deployment_id
+            and category.startswith(prefix)
+            and category not in unreadable
+        }
+        for category, order in unreadable.items():
+            self._report_once(
+                deployment_id,
+                category,
+                "Persisted pending entry's quantity is unreadable; it can never "
+                "be shown to be filled, so it stays listed as possibly resting "
+                "until the stored row is repaired",
+                deployment_id=deployment_id,
+                symbol=order.symbol,
+                signal_id=order.signal_id,
+                broker_order_id=order.broker_order_id,
+            )
 
     def _note_submit_failure(
         self,
@@ -941,6 +975,9 @@ class InternalStrategyRunner:
             cached is not None
             and cached.mtime_ns == mtime_ns
             and cached.path == str(path)
+            # A sibling deployment may have loaded newer bytes of this file;
+            # the promotion gate judges by those (#736).
+            and cached.source_sha256 == loaded_code.loaded_sha256(path)
         ):
             return cached
         try:
@@ -948,7 +985,9 @@ class InternalStrategyRunner:
             generate_signals = getattr(module, "generate_signals", None)
             if not callable(generate_signals):
                 raise ValueError("strategy module does not define generate_signals")
-            parameters = resolve_strategy_parameters(path, None)
+            parameters = resolve_strategy_parameters(
+                path, None, source_bytes=strategy_source_bytes(module)
+            )
             engine_symbol = str(deployment.symbols[0] if deployment.symbols else "")
             # #556: the bundle's engine config comes from the same shared
             # request->config builder every backtest entry point uses —
@@ -983,6 +1022,7 @@ class InternalStrategyRunner:
             )
             return None
         bundle = _StrategyBundle(
+            source_sha256=loaded_code.loaded_sha256(path),
             mtime_ns=mtime_ns,
             path=str(path),
             engine=engine,
@@ -1356,6 +1396,7 @@ class InternalStrategyRunner:
                 error=str(exc),
             )
             return False
+        self._report_unreadable_pending_qty(deployment_id, orders)
         if not orders:
             return False
         working = await self._working_order_ids(adapter, deployment)
@@ -1468,6 +1509,7 @@ class InternalStrategyRunner:
                 error=str(exc),
             )
             return
+        self._report_unreadable_pending_qty(deployment_id, orders)
         configured = {str(symbol).strip().upper() for symbol in symbols}
         orphans = [
             order
@@ -2202,7 +2244,7 @@ class InternalStrategyRunner:
         """
         if not adapter_implements(adapter, BaseLiveAdapter.resolve_owned_positions):
             return held
-        if (await _adapter_account_type(adapter)) != "hedged":
+        if (await read_account_type(adapter)) != "hedged":
             return held
         deployment_id = str(deployment.id)
         account_id = str(deployment.account_id)
@@ -2495,7 +2537,7 @@ class InternalStrategyRunner:
         Only successes are cached: a transient resolution failure must not
         disable the symbol until a restart — the next tick retries.
         """
-        source = _adapter_calendar_source(adapter)
+        source = adapter.broker_name
         key = (source, symbol.upper())
         if key in self._calendars:
             return self._calendars[key]
@@ -3253,7 +3295,7 @@ class InternalStrategyRunner:
                     # No TP level: the strategy's own exits signal is its exit
                     # mechanism — the same unbounded-TP policy the promotion
                     # path stamps for Discord signals without a target.
-                    entry_metadata["take_profit_policy"] = UNBOUNDED_TP_POLICY
+                    entry_metadata[TAKE_PROFIT_POLICY_METADATA_KEY] = UNBOUNDED_TP_POLICY
                 entry_metadata["idempotency_key"] = _intent_idempotency_key(
                     deployment, symbol, timeframe, close_time, kind=f"entry:{direction}"
                 )
@@ -3421,6 +3463,16 @@ class InternalStrategyRunner:
         # pinned and whose single lots the orphan guard must prove.
         symbol_coverage = _account_symbol_coverage(deployments)
         for deployment in deployments:
+            if (
+                adapters.get(str(deployment.account_id)) is not None
+                or not _deployment_is_active_internal(deployment)
+                or not _internal_runner_opted_in(deployment)
+            ):
+                # The outage episode is over (#605): the adapter is back or the
+                # runner no longer manages the deployment. The next one starts
+                # with a full grace and is reported again.
+                self._no_adapter_grace.discard(str(deployment.id))
+                self._reported.discard((str(deployment.id), "active_no_adapter"))
             if not _deployment_is_active_internal(deployment):
                 # #562 decision (e): a non-ACTIVE internal deployment's
                 # resting pendings are still live exposure — a PAUSED
@@ -3496,6 +3548,7 @@ class InternalStrategyRunner:
                 continue
             adapter = adapters.get(str(deployment.account_id))
             if adapter is None:
+                self._report_missing_adapter(deployment)
                 continue
             deployment_id = str(deployment.id)
             try:
@@ -3711,7 +3764,7 @@ class InternalStrategyRunner:
             # position its entry opened, so the lots are needed for exits
             # even at cap 1 - the untargeted fallback cannot prove a position
             # there. Unreadable or non-hedging accounts keep the #382 shape.
-            hedged_book = (await _adapter_account_type(adapter)) == "hedged"
+            hedged_book = (await read_account_type(adapter)) == "hedged"
             # #382: when more than one position lot may be open for a symbol -
             # or when entries are disabled so the counts were never read - a
             # strategy exit must close every lot: one targeted exit per filled

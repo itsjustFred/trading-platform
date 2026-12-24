@@ -1672,6 +1672,30 @@ def test_unfilled_exit_orders_lists_only_this_deployments_open_exits(isolated_db
     assert by_id[unfilled]["filled_qty"] == 0.0
 
 
+@pytest.mark.parametrize("bad", [10**400, True], ids=["huge-integer", "boolean"])
+def test_an_exit_with_an_unreadable_quantity_stays_listed(isolated_db, bad) -> None:
+    """The huge integer raised for the whole listing, so no exit of the symbol
+    could be sent; ``True`` read as 1.0, so a fill of 1 hid a working exit."""
+    from tests.conftest import seed_live_deployments
+
+    database, _engine, _data_dir = isolated_db
+    mine = str(uuid.uuid4())
+    seed_live_deployments(database, [mine])
+    unreadable = _save_exit_signal(
+        database, deployment_id=mine, symbol="AAPL", qty=bad, filled=1.0, broker_order_id="o1"
+    )
+    readable = _save_exit_signal(
+        database, deployment_id=mine, symbol="AAPL", qty=3.0, filled=0.0, broker_order_id="o2"
+    )
+
+    rows = database.list_live_deployment_unfilled_exit_orders(mine, "AAPL")
+
+    assert {row["signal_id"]: row["requested_qty"] for row in rows} == {
+        unreadable: None,
+        readable: 3.0,
+    }
+
+
 # ─── Review concern 4: nothing to exit while someone else holds the symbol ───
 
 
@@ -1773,6 +1797,20 @@ def test_a_partial_exit_rounds_down_to_the_step(monkeypatch) -> None:
     # What is persisted is what is sent.
     assert signal.metadata["qty"] == pytest.approx(0.16)
     assert signal.metadata["explicit_qty"] == pytest.approx(0.16)
+
+
+def test_a_boolean_exit_step_is_refused_before_anything_is_sent(
+    monkeypatch, caplog
+) -> None:
+    """``float(True)`` is 1.0: such a step would floor every exit to whole units."""
+    deployment = _deployment(allow_short=False)
+    _patch_ledger(monkeypatch, deployment, 2.5)
+    adapter = _SteppedAdapter([{"symbol": "AAPL", "qty": 2.5}], step=True)
+
+    _run_submit(adapter, deployment, _exit_trade_signal())
+
+    assert adapter.submitted == []
+    assert "exit quantity step for AAPL must be a number, got True" in caplog.text
 
 
 def test_a_full_exit_rounds_down_to_the_step(monkeypatch) -> None:
@@ -2312,3 +2350,15 @@ def test_entries_are_skipped_while_the_reconciliation_halt_is_set(
         daemon.claim_live_deployment_submission = original_claim
         daemon.release_live_deployment_submission = original_release
     assert len(adapter.submitted) == 1
+
+
+def test_the_shared_exit_floor_rounds_down_and_refuses_less_than_one_step() -> None:
+    """The one floor the daemon and both broker adapters use (#722)."""
+    from live_runner.exit_signals import ExitBelowStepError, floor_exit_qty_to_step
+
+    assert floor_exit_qty_to_step("AAPL", qty=0.59, step=0.2) == pytest.approx(0.4)
+    assert floor_exit_qty_to_step("AAPL", qty=0.2, step=0.2) == pytest.approx(0.2)
+    with pytest.raises(ExitBelowStepError, match="AAPL") as excinfo:
+        floor_exit_qty_to_step("AAPL", qty=0.19, step=0.2)
+    assert excinfo.value.requested_qty == pytest.approx(0.19)
+    assert excinfo.value.qty_step == pytest.approx(0.2)

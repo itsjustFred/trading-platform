@@ -690,9 +690,9 @@ class TestIssue83Gates:
 
     def test_halved_denominator_fixed(self) -> None:
         """100 -> 200 must read as 100% drift, not 50%."""
-        from validation.readiness.validator import _abs_pct_diff
+        from validation.comparison.tolerances import abs_pct_diff
 
-        assert _abs_pct_diff(100.0, 200.0) == 1.0
+        assert abs_pct_diff(100.0, 200.0) == 1.0
 
     def test_sharpe_gate_trips_on_decay(self) -> None:
         expected = _make_stats()

@@ -1,10 +1,14 @@
 """Tests for portfolio optimizer OOS (Out-of-Sample) validation feature."""
 
+import warnings
+
 import numpy as np
+import optuna
 import pytest
 
 import shared.backtest_store as _backtest_store
 from runner.portfolio_optimizer import (
+    OOS_RISK_METRIC_KEYS,
     StrategyEquityPoint,
     _align_equity_curves,
     _build_objective,
@@ -27,8 +31,10 @@ from runner.portfolio_optimizer import (
     _weighted_correlation_penalty,
     daily_observation_count,
     optimize_portfolio_allocation,
+    withhold_oos_risk_metrics,
 )
-from shared.models import BacktestMeta, BacktestResult, EquityPoint
+from runner.stats import compute_stats
+from shared.models import BacktestMeta, BacktestResult, EquityPoint, Trade, TradeExit
 
 
 def test_normalize_equity_matrix_uses_each_strategy_baseline() -> None:
@@ -511,6 +517,34 @@ def test_compute_correlation_matrix_multiple_strategies() -> None:
     assert np.isclose(corr[1, 1], 1.0)
 
 
+def test_a_flat_component_correlates_with_itself_and_with_nothing_else() -> None:
+    """A component without a trade has no defined correlation; its own diagonal is still 1."""
+    returns = np.array([[0.0, 0.02, 0.01], [0.0, 0.01, 0.02], [0.0, 0.03, 0.01]])
+
+    with warnings.catch_warnings():
+        warnings.simplefilter("error")
+        corr = _compute_correlation_matrix(returns)
+
+    assert np.array_equal(np.diag(corr), np.ones(3))
+    assert corr[0, 1] == corr[0, 2] == corr[1, 0] == corr[2, 0] == 0.0
+    assert corr[1, 2] == pytest.approx(np.corrcoef(returns[:, 1], returns[:, 2])[0, 1])
+
+
+def test_the_weight_search_gives_a_flat_component_no_bonus() -> None:
+    """Holding a component that never traded must not outrank a profitable one."""
+    moves = [0.010, -0.006, 0.004, -0.007] * 10
+    winner = 100_000.0 * np.cumprod([1.0, *(1.0 + move for move in moves)])
+    matrix = np.column_stack([np.full(len(winner), 100_000.0), winner])
+    objective = _build_objective(["flat", "winner"], matrix, _period_percentage_returns(matrix))
+
+    def score(flat: float, traded: float) -> float:
+        trial = optuna.trial.FixedTrial({"weight_0": flat, "weight_1": traded})
+        return -objective(trial)
+
+    assert score(1.0, 0.0) == 0.0
+    assert score(0.0, 1.0) > 0.0
+
+
 def test_portfolio_sharpe_from_weights_empty() -> None:
     """Test Sharpe calculation with empty equity matrix."""
     sharpe, max_dd = _portfolio_sharpe_from_weights(np.array([]), np.array([]).reshape(0, 0))
@@ -703,6 +737,84 @@ def test_load_strategy_equity_reads_sqlite_first(isolated_db_sandbox) -> None:
 
     assert [point.equity for point in points] == [100000.0, 101000.0]
     assert points[0].time == 1704067200
+
+
+@pytest.mark.parametrize("window", [{}, {"start_date": "2024-01-05"}])
+@pytest.mark.parametrize(
+    "gated_meta",
+    [
+        {"rules": {"loss_breaker": {"SYM": {"enabled": True, "daily_loss_fraction": 0.05}}}},
+        {"rules_config": {"loss_breaker": {"daily_loss_fraction": 0.05}}},
+    ],
+    ids=["resolved-rule", "configured-rule"],
+)
+def test_optimize_portfolio_allocation_refuses_a_stored_loss_breaker_run(
+    isolated_db_sandbox, gated_meta, window
+) -> None:
+    """#658: the stored curve was gated on its own, the combined account never is."""
+    import runner.portfolio_optimizer as po_module
+
+    for backtest_id, rules_meta in (
+        ("plain", {"rules": {"broker_volume": {"SYM": {}}}, "rules_config": {"broker_volume": {}}}),
+        ("gated", gated_meta),
+    ):
+        _backtest_store.save_result_to_sqlite(
+            BacktestResult(
+                meta=BacktestMeta(
+                    id=backtest_id,
+                    created_at="2026-01-01T00:00:00+00:00",
+                    engine="native",
+                    strategies=[backtest_id],
+                    backtest_start="2024-01-01",
+                    backtest_end="2024-01-28",
+                    data={"symbols": ["SYM"], "timeframes": ["1d"], **rules_meta},
+                ),
+                trades=[],
+                equity_curve=[
+                    EquityPoint(time=f"2024-01-{day:02d}T00:00:00+00:00", equity=1000.0 + day)
+                    for day in range(1, 29)
+                ],
+            )
+        )
+
+    assert po_module._load_strategy_equity("plain")
+    with pytest.raises(ValueError, match=r"'gated' ran with rules\.loss_breaker"):
+        po_module.optimize_portfolio_allocation(["plain", "gated"], n_trials=1, **window)
+
+
+@pytest.mark.parametrize(
+    ("rules_meta", "refusal"),
+    [
+        ({"rules_config": {"loss_breaker": {"enabled": False}}}, None),
+        ({"rules": "garbage"}, r"Cannot tell whether backtest 'run' ran with rules\.loss_breaker"),
+    ],
+    ids=["disabled", "unreadable"],
+)
+def test_load_strategy_equity_reads_whether_the_loss_breaker_was_active(
+    isolated_db_sandbox, rules_meta, refusal
+) -> None:
+    """#901: a disabled breaker gated nothing; unreadable rules are not "no breaker"."""
+    import runner.portfolio_optimizer as po_module
+
+    _backtest_store.save_result_to_sqlite(
+        BacktestResult(
+            meta=BacktestMeta(
+                id="run",
+                created_at="2026-01-01T00:00:00+00:00",
+                engine="native",
+                strategies=["run"],
+                data={"symbols": ["SYM"], "timeframes": ["1d"], **rules_meta},
+            ),
+            trades=[],
+            equity_curve=[EquityPoint(time="2024-01-01T00:00:00+00:00", equity=1000.0)],
+        )
+    )
+
+    if refusal is None:
+        assert po_module._load_strategy_equity("run")
+    else:
+        with pytest.raises(ValueError, match=refusal):
+            po_module._load_strategy_equity("run")
 
 
 def _job_spec(index: int):
@@ -1002,6 +1114,65 @@ def test_optimize_portfolio_job_specs_rejects_empty_spec_list(
     monkeypatch.setattr(po_module, "run_jobs", _no_run_jobs)
     with pytest.raises(ValueError, match="requires at least one spec"):
         po_module.optimize_portfolio_job_specs([], out_dir=tmp_path)
+
+
+_LOSS_BREAKER = {"loss_breaker": {"daily_loss_fraction": 0.05}}
+
+
+@pytest.mark.parametrize(
+    "spec_updates",
+    [
+        [{"rules": _LOSS_BREAKER}, {"rules": _LOSS_BREAKER, "symbols": ["OTHER"]}],
+        [{}, {"rules": _LOSS_BREAKER, "symbols": ["OTHER"]}],
+        [{"rules": _LOSS_BREAKER, "timeframes": ["1h", "4h"]}],
+        [{"rules": _LOSS_BREAKER, "params": [{"seed": 1}, {"seed": 2}]}],
+    ],
+    ids=["every-spec", "one-spec", "timeframes", "param-sets"],
+)
+def test_optimize_portfolio_job_specs_refuses_a_loss_breaker_per_job(
+    monkeypatch, tmp_path, spec_updates
+) -> None:
+    """#658: three symbols each down 2 % are a 6 % account loss no job sees."""
+    import runner.portfolio_optimizer as po_module
+    from runner.job import JobSpec
+
+    def _no_run_jobs(*_args, **_kwargs):
+        raise AssertionError("no job may run before the refusal")
+
+    monkeypatch.setattr(po_module, "run_jobs", _no_run_jobs)
+    base = _job_spec(1).model_dump(exclude_unset=True)
+    specs = [JobSpec.model_validate({**base, **updates}) for updates in spec_updates]
+    with pytest.raises(ValueError, match="portfolio of more than one job"):
+        po_module.optimize_portfolio_job_specs(specs, out_dir=tmp_path)
+
+
+@pytest.mark.parametrize(
+    ("updates", "copies"),
+    [
+        ({}, 1),
+        ({"symbols": ["SYM1", "OTHER"], "symbols_mode": "together"}, 1),
+        ({}, 2),
+    ],
+    ids=["one-symbol", "together-basket", "same-spec-twice"],
+)
+def test_optimize_portfolio_job_specs_runs_a_single_loss_breaker_job(
+    monkeypatch, tmp_path, updates, copies
+) -> None:
+    """One job is the whole account, so its own breaker is the account's."""
+    import runner.portfolio_optimizer as po_module
+    from runner.job import JobSpec
+
+    class Ran(Exception):
+        pass
+
+    def _run_jobs(*_args, **_kwargs):
+        raise Ran
+
+    monkeypatch.setattr(po_module, "run_jobs", _run_jobs)
+    base = _job_spec(1).model_dump(exclude_unset=True)
+    spec = JobSpec.model_validate({**base, "rules": _LOSS_BREAKER, **updates})
+    with pytest.raises(Ran):
+        po_module.optimize_portfolio_job_specs([spec] * copies, out_dir=tmp_path)
 
 
 def test_optimize_portfolio_job_specs_propagates_run_jobs_failure(
@@ -1392,3 +1563,52 @@ def test_unparseable_equity_point_error_names_the_backtest() -> None:
 
     with pytest.raises(ValueError, match="bt-bad-point"):
         _equity_points_from_result(result)
+
+
+def test_withheld_oos_keys_are_exactly_the_decided_ones() -> None:
+    """Spelled out, not derived: changing what an undersized holdout hides is a decision (#695)."""
+    assert OOS_RISK_METRIC_KEYS == {
+        "sharpe_ratio",
+        "sortino_ratio",
+        "calmar_ratio",
+        "max_drawdown_pct",
+        "psr",
+        "sharpe",
+        "sortino",
+        "calmar",
+        "max_drawdown",
+        "deflated_sharpe_ratio",
+    }
+
+
+def test_withholding_keeps_every_other_computed_stat_unchanged() -> None:
+    trade = Trade(
+        id=1,
+        symbol="X",
+        direction="LONG",
+        entry_time="2024-01-02T00:00:00Z",
+        entry_price=100.0,
+        quantity=10,
+        exits=[TradeExit(time="2024-01-04T00:00:00Z", price=95.0, quantity=10)],
+        pnl=-50.0,
+        holding_bars=2,
+    )
+    # Eleven daily returns: ``compute_stats`` leaves ``psr`` out below ten.
+    days = (2, 3, 4, 5, 8, 9, 10, 11, 12, 16, 17, 18)
+    steps = (0, 200, -50, 100, -100, 300, 250, 400, 150, 350, 300, 450)
+    curve = [
+        EquityPoint(time=f"2024-01-{day:02d}T00:00:00Z", equity=100_000.0 + step)
+        for day, step in zip(days, steps, strict=True)
+    ]
+    stats = compute_stats([trade], equity_curve=curve)
+
+    kept = withhold_oos_risk_metrics(stats)
+
+    assert stats.keys() - kept.keys() == {
+        "sharpe_ratio",
+        "sortino_ratio",
+        "calmar_ratio",
+        "max_drawdown_pct",
+        "psr",
+    }
+    assert kept == {key: stats[key] for key in kept}

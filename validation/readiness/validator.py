@@ -21,24 +21,6 @@ from validation.regression.runner import RegressionResult
 from validation.risk.comparison import RiskComparisonReport
 from validation.stats.calculator import TradeStatistics
 
-
-def _abs_pct_diff(expected: float, actual: float) -> float:
-    """Relative difference against the EXPECTED base (#83, #128).
-
-    The old ``max(|expected|, |actual|)`` denominator halved real drift
-    (100 -> 200 read as 50%, not 100%). Zero expected fails closed unless
-    actual is also zero. The rule itself lives in the shared comparison helper
-    (``validation.comparison.tolerances.abs_pct_diff``) so every
-    tolerance-gate relative deviation uses one definition (#128).
-
-    ``validation/comparison/matcher.py`` deliberately keeps a symmetric
-    ``max(|ref|, |act|, 1e-12)`` denominator: it scores candidate trade
-    pairings rather than gating a tolerance, and a one-sided base would bias
-    the pairing toward whichever side happens to be larger.
-    """
-    return abs_pct_diff(expected, actual)
-
-
 _NO_TRADE_DELTA_REPORT_MESSAGE = "No trade delta report provided; skipping."
 
 
@@ -530,7 +512,7 @@ class ReadinessValidator:
                     position_size_issues.append(
                         {
                             "trade_id": result.expected_trade.id,
-                            "diff_pct": _abs_pct_diff(float(expected), float(actual)),
+                            "diff_pct": abs_pct_diff(float(expected), float(actual)),
                         }
                     )
                     numeric_issue = True
@@ -541,7 +523,7 @@ class ReadinessValidator:
                     stop_distance_issues.append(
                         {
                             "trade_id": result.expected_trade.id,
-                            "diff_pct": _abs_pct_diff(float(expected), float(actual)),
+                            "diff_pct": abs_pct_diff(float(expected), float(actual)),
                         }
                     )
                     numeric_issue = True
@@ -743,7 +725,7 @@ class ReadinessValidator:
                 "Recompute statistics with risk_free_rate=0 before readiness validation."
             )
 
-        win_rate_diff = _abs_pct_diff(expected_stats.win_rate, actual_stats.win_rate)
+        win_rate_diff = abs_pct_diff(expected_stats.win_rate, actual_stats.win_rate)
         win_rate_passed = win_rate_diff <= cfg.stats_win_rate_tolerance_pct
         checks.append(
             ReadinessCheck(
@@ -768,7 +750,7 @@ class ReadinessValidator:
                 f"{cfg.stats_win_rate_tolerance_pct:.4%})."
             )
 
-        net_profit_diff = _abs_pct_diff(expected_stats.net_profit, actual_stats.net_profit)
+        net_profit_diff = abs_pct_diff(expected_stats.net_profit, actual_stats.net_profit)
         net_profit_passed = net_profit_diff <= cfg.stats_net_profit_tolerance_pct
         checks.append(
             ReadinessCheck(

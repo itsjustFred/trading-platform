@@ -88,9 +88,7 @@ _BANNED_ROOT_ATTRIBUTES = frozenset(
     }
 )
 
-# Calls that must never appear in generated code. Shared with the helper-code
-# screen in runner/engines/pynecore_adapter.py so the two deny lists cannot
-# drift apart.
+# Calls that must never appear in generated code.
 BANNED_CALL_NAMES = frozenset(
     {
         "eval",
@@ -130,8 +128,13 @@ _BANNED_ANY_ROOT_ATTRIBUTES = frozenset(
 )
 
 
-def screen_strategy_source(source: str) -> ScreeningResult:
-    """Parse ``source`` and flag constructs generated code must not use."""
+def screen_strategy_source(source: bytes) -> ScreeningResult:
+    """Parse ``source`` and flag constructs generated code must not use.
+
+    Takes a file's raw bytes, not text: the parser then applies the compiler's own rules
+    for the BOM, the coding line and line ends. Text decoded beforehand can
+    differ from what ``compile`` executes.
+    """
     try:
         tree = ast.parse(source)
     except SyntaxError as exc:

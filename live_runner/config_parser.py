@@ -9,7 +9,7 @@ from typing import Any
 import yaml
 
 from live_runner.account_routing import validate_live_account_routes
-from live_runner.deployment_validation import validate_deployment
+from live_runner.deployment_validation import validate_deployment_write
 from shared.models import LiveAccountConfig, LiveDeploymentConfig
 
 _UNEXPANDED_ENV_PATTERN = re.compile(r"\$\{[A-Za-z_][A-Za-z0-9_]*\}")
@@ -112,7 +112,7 @@ def parse_live_deployments_config(
     # trade, and preflight already reported it as an error.
     account_by_id = {account.id: account for account in accounts}
     for deployment in deployments:
-        validate_deployment(
+        validate_deployment_write(
             deployment,
             account_by_id.get(deployment.account_id),
             accounts_env_values=env_values,

@@ -2,6 +2,7 @@
 
 ## Quelle
 - Original: Python-Strategie im Repository, manuelle Pine-Script-Konvertierung aus `indikatoren-repo`
+- Version: 1.0.1 (ein Entry aus dem Warm-up vor dem Trading-Start oeffnet keine simulierte Position mehr, #849)
 - Konvertiert: 2026-03-08
 
 ## Kernlogik

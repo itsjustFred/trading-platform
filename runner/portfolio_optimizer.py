@@ -13,7 +13,7 @@ import json
 import logging
 import math
 import re
-from collections.abc import Iterable
+from collections.abc import Iterable, Mapping
 from dataclasses import dataclass
 from datetime import date, datetime, timezone
 from pathlib import Path
@@ -24,11 +24,23 @@ import numpy as np
 import optuna
 import pandas as pd
 
-from runner.job import JobResult, JobSpec, load_spec, run_jobs
-from runner.stats import return_periods_per_year
+from runner.engines.contract import LOSS_BREAKER_PORTFOLIO_JOB_SET_MESSAGE
+from runner.job import JobResult, JobSpec, expand_job_set, load_spec, run_jobs
+from runner.stats import (
+    DAILY_RETURN_PERIODS_PER_YEAR,
+    DEFAULT_RISK_FREE_RATE,
+    STAT_SAMPLE_VALIDITY,
+    STATS_CONVENTION_VERSION,
+    StatSampleValidity,
+    _result_venue_context,
+    _sharpe_manual,
+    daily_returns_from_equity_series,
+    portfolio_return_convention,
+)
 from shared.atomic_io import write_text_atomically
 from shared.constants import OPTIMIZATIONS_DIR
-from shared.models import BacktestResult
+from shared.loss_breaker import run_used_loss_breaker
+from shared.models import BacktestResult, EquityPoint
 from shared.strategy_registry import DEFAULT_STRATEGIES_DIR
 
 logger = logging.getLogger(__name__)
@@ -40,6 +52,49 @@ logger = logging.getLogger(__name__)
 #: observation because risk-adjusted ratios need one sample per trading day,
 #: not one per bar.
 MIN_OOS_DAILY_OBSERVATIONS = 20
+
+#: Other spellings of the withheld metrics. ``compute_stats`` emits none of
+#: them; the comment names who does. No in-repo path hands these payloads to
+#: ``withhold_oos_risk_metrics`` today, so they only guard an engine that
+#: reports its own stats under such a name (#695, decision 2).
+OOS_RISK_METRIC_ALIASES = frozenset(
+    {
+        # ``_build_optimization_result`` below and
+        # ``shared/models.py::PortfolioStats``.
+        "sharpe",
+        "max_drawdown",
+        # ``shared/models.py::PortfolioStats``.
+        "sortino",
+        "calmar",
+        # No producer emits this key: the optimizer publishes the result of
+        # ``runner/optimization_diagnostics.py::deflated_sharpe_ratio`` as
+        # ``deflated_sharpe`` in its overfitting verdict.
+        "deflated_sharpe_ratio",
+    }
+)
+
+#: Classes an undersized holdout withholds. Adding
+#: ``SAMPLE_SIZE_DEPENDENT_UNDECIDED`` settles decision 1 of #695.
+_WITHHELD_VALIDITIES = frozenset({StatSampleValidity.SAMPLE_SIZE_DEPENDENT})
+
+#: Metrics that are meaningless on an undersized out-of-sample holdout (#133),
+#: from the declaration of their owner, ``runner/stats.py::STAT_SAMPLE_VALIDITY``.
+#: Factual fields (trade counts, PnL, returns) stay: they describe what
+#: happened, not whether it is statistically meaningful.
+OOS_RISK_METRIC_KEYS = OOS_RISK_METRIC_ALIASES | {
+    key
+    for key, validity in STAT_SAMPLE_VALIDITY.items()
+    if validity in _WITHHELD_VALIDITIES
+}
+
+
+def withhold_oos_risk_metrics(stats: Mapping[str, Any]) -> dict[str, Any]:
+    """Drop ``OOS_RISK_METRIC_KEYS`` from OOS stats below the daily minimum."""
+    return {
+        key: value
+        for key, value in dict(stats).items()
+        if key not in OOS_RISK_METRIC_KEYS
+    }
 
 
 def daily_observation_count(times: Any) -> int:
@@ -60,45 +115,55 @@ class StrategyEquityPoint:
     equity: float
 
 
-#: Fallback annualization convention for the portfolio Sharpe (Cleanup
-#: 16-D1, F36) when the aligned equity curve's timestamps cannot be
-#: measured: 252 trading periods, the convention ``runner/stats.py`` uses
-#: for equities/FX/CFDs. Measurable curves annualise at their measured
-#: observation density instead (``_infer_portfolio_periods_per_year``,
-#: #353): crypto books ~365/366 calendar days, equity books their
-#: observed trading-day density.
-PORTFOLIO_PERIODS_PER_YEAR_DEFAULT = 252.0
+class ComponentCurve(list[StrategyEquityPoint]):
+    """Equity points of one backtest, with the venues its symbols trade on."""
 
-#: Timestamps (as datetime-like objects) of the equity matrix most recently
-#: prepared for Sharpe evaluation, used to infer the annualization cadence.
-#: Module-level state because the Sharpe helper's numpy-only signature is
-#: part of the module's (tested) surface.
-_LAST_PORTFOLIO_TIMESTAMPS: list[Any] = []
+    def __init__(self, points: Iterable[StrategyEquityPoint], venue: dict[str, Any]) -> None:
+        super().__init__(points)
+        #: ``runner.stats._result_venue_context`` of the backtest.
+        self.venue = venue
 
 
-def _record_portfolio_timestamps(curves: list[list[StrategyEquityPoint]], times: list[int]) -> None:
-    """Remember the wall-clock timestamps matching the aligned equity matrix."""
-    by_time: dict[int, list[Any]] = {}
-    for curve in curves:
-        for point in curve:
-            by_time.setdefault(point.time, []).append(_parse_time_to_ts(point.time))
-    _LAST_PORTFOLIO_TIMESTAMPS.clear()
-    for timestamp in times:
-        parsed = by_time.get(timestamp)
-        if not parsed:
-            continue
-        _LAST_PORTFOLIO_TIMESTAMPS.append(
-            pd.Timestamp(parsed[-1], unit="s", tz="UTC")
-            if isinstance(parsed[-1], (int, float))
-            else pd.Timestamp(parsed[-1])
+#: Venue of a curve that came without one: Monday to Friday, 252 days.
+_UNKNOWN_VENUE: dict[str, Any] = {
+    "symbols": None,
+    "data_source": None,
+    "asset_class": None,
+    "data_dir": None,
+}
+
+
+@dataclass(frozen=True)
+class ReturnBasis:
+    """How the rows of an equity matrix become the returns of the Sharpe."""
+
+    index: pd.DatetimeIndex
+    periods_per_year: float
+    trading_dates: set[date] | None
+
+    def daily_returns(self, equity: np.ndarray) -> pd.Series:
+        return daily_returns_from_equity_series(
+            pd.Series(equity, index=self.index, dtype=float), self.trading_dates
         )
+
+
+def _return_basis(timestamps: list[int], venues: list[dict[str, Any]]) -> ReturnBasis:
+    """The return convention of a single backtest over all components (#282)."""
+    periods, trading_dates = portfolio_return_convention(
+        [EquityPoint(time=_point_time_iso(time), equity=1.0) for time in timestamps],
+        [{**_UNKNOWN_VENUE, **venue} for venue in venues or [{}]],
+    )
+    return ReturnBasis(
+        index=pd.DatetimeIndex(pd.to_datetime(timestamps, unit="s", utc=True)),
+        periods_per_year=periods,
+        trading_dates=trading_dates,
+    )
 
 
 def _try_parse_time_to_ts(time_str: str | int) -> float | None:
     """Parse time string (ISO or Unix timestamp) to Unix seconds, or None."""
     if time_str is None or time_str == "":
         return None
-    # Try ISO format first
     try:
         from datetime import datetime
 
@@ -172,7 +237,6 @@ def _split_equity_curves_by_time(
     min_ts = min(all_timestamps)
     max_ts = max(all_timestamps)
 
-    # Calculate split points
     seconds_per_month = 30 * 24 * 60 * 60
     test_start_ts = max_ts - (test_months * seconds_per_month)
 
@@ -240,7 +304,7 @@ def _equity_points_from_result(
             continue
         if math.isfinite(float(point.equity)):
             points.append(StrategyEquityPoint(time=int(time_ts), equity=float(point.equity)))
-    return points
+    return ComponentCurve(points, _result_venue_context(result))
 
 
 def _load_strategy_equity(
@@ -253,6 +317,8 @@ def _load_strategy_equity(
     Load errors surface with the backtest id attached instead of decaying
     into an empty curve and a late, misleading "need 2 curves" error.
     An id with genuinely no usable points still returns [] (caller decides).
+    A run that used ``rules.loss_breaker``, or whose rules cannot be read, is
+    refused.
     """
     try:
         from shared.backtest_store import load_backtest_result
@@ -264,6 +330,20 @@ def _load_strategy_equity(
         ) from exc
     if result is None:
         raise ValueError(f"Unknown backtest id {backtest_id!r}: no stored result")
+    try:
+        used_loss_breaker = run_used_loss_breaker(result.meta.data)
+    except ValueError as exc:
+        raise ValueError(
+            f"Cannot tell whether backtest {backtest_id!r} ran with "
+            f"rules.loss_breaker: {exc}"
+        ) from exc
+    if used_loss_breaker:
+        raise ValueError(
+            f"Backtest {backtest_id!r} ran with rules.loss_breaker: it measured the "
+            "breaker on its own curve against the full initial_capital, so losses "
+            "spread over the portfolio never trip it for the account. Use a "
+            "backtest without the rule (#658)"
+        )
     return _equity_points_from_result(result, start_date=start_date, end_date=end_date)
 
 
@@ -406,72 +486,32 @@ def _period_percentage_returns(equity_matrix: np.ndarray) -> np.ndarray:
 
 
 def _compute_correlation_matrix(returns: np.ndarray) -> np.ndarray:
-    """Compute correlation matrix of strategy returns."""
+    """Compute correlation matrix of strategy returns.
+
+    A component without variance (no trade in the window) correlates with
+    nothing, but its diagonal stays 1: a 0 there would turn the diversification
+    penalty into a bonus for holding it.
+    """
     if returns.shape[0] < 2 or returns.shape[1] < 2:
         return np.eye(returns.shape[1])
-    corr = np.corrcoef(returns.T)
-    return np.nan_to_num(corr, nan=0.0)
-
-
-def _average_off_diagonal(correlation_matrix: np.ndarray) -> float:
-    """Return the mean off-diagonal correlation, or zero for one strategy."""
-    strategy_count = correlation_matrix.shape[0]
-    if strategy_count <= 1:
-        return 0.0
-
-    off_diagonal_sum = correlation_matrix.sum() - np.trace(correlation_matrix)
-    return float(off_diagonal_sum / (strategy_count * strategy_count - strategy_count))
-
-
-def _infer_portfolio_periods_per_year(equity_matrix: np.ndarray) -> float:
-    """Measured observation density of the combined equity curve (#353).
-
-    Annualisation follows ``runner.stats.return_periods_per_year`` — the
-    measured observation density of the combined curve's actual
-    timestamps: each consecutive equity pair is one return observation
-    stamped at the later point, so a crypto book measures ~365/366
-    calendar days per year, an equity book its observed trading-day
-    density, and a mixed book whatever the combined timestamps carry.
-    This measured density is deliberately NOT the convention
-    ``runner.stats`` uses for its own reported Sharpe, which keeps the
-    fixed #229 asset-class factors. Falls back to
-    ``PORTFOLIO_PERIODS_PER_YEAR_DEFAULT`` when the timestamps carry no
-    usable cadence.
-    """
-    if equity_matrix.shape[0] < 3 or len(_LAST_PORTFOLIO_TIMESTAMPS) < 3:
-        return PORTFOLIO_PERIODS_PER_YEAR_DEFAULT
-
-    try:
-        timestamps = pd.to_datetime(
-            pd.Series(_LAST_PORTFOLIO_TIMESTAMPS), utc=True, errors="coerce"
-        )
-    except (TypeError, ValueError):
-        return PORTFOLIO_PERIODS_PER_YEAR_DEFAULT
-    if len(timestamps) != equity_matrix.shape[0] or timestamps.isna().any():
-        return PORTFOLIO_PERIODS_PER_YEAR_DEFAULT
-
-    # Return observations are stamped at the later point of each pair.
-    observation_index = pd.DatetimeIndex(timestamps.iloc[1:])
-    measured = return_periods_per_year(observation_index)
-    if measured is None or not math.isfinite(measured) or measured <= 0:
-        return PORTFOLIO_PERIODS_PER_YEAR_DEFAULT
-    return float(measured)
+    with np.errstate(divide="ignore", invalid="ignore"):
+        corr = np.nan_to_num(np.corrcoef(returns.T), nan=0.0)
+    np.fill_diagonal(corr, 1.0)
+    return corr
 
 
 def _portfolio_sharpe_from_weights(
     weights: np.ndarray,
     equity_matrix: np.ndarray,
-) -> tuple[float, float]:
+    basis: ReturnBasis | None = None,
+) -> tuple[float | None, float]:
     """Compute portfolio Sharpe and max drawdown from weights.
 
-    Sharpe definition (Cleanup 16-D1, F36): per-observation mean excess
-    return / standard deviation, ANNUALIZED by the square root of the
-    measured observation density of the combined equity curve's actual
-    timestamps (``runner.stats.return_periods_per_year``, #353 — crypto
-    ~365/366 calendar days, equities their observed trading-day density).
-    The previous raw mean/std was not annualized and therefore not
-    comparable with ``runner.stats``' Sharpe even though both surface
-    under the same name.
+    The Sharpe is the one a single backtest with this equity curve reports
+    (``runner/stats.py``, #282): daily returns, sample deviation, 365 periods a
+    year for an all-24/7 book and 252 otherwise. It is ``None`` where that is
+    undefined (constant returns, fewer than two days). The drawdown is measured
+    on every row. Without ``basis`` each row counts as one day of a 252-day book.
     """
     if equity_matrix.size == 0 or equity_matrix.shape[0] < 2 or len(weights) == 0:
         return 0.0, 1.0
@@ -480,15 +520,19 @@ def _portfolio_sharpe_from_weights(
     portfolio_eq = equity_matrix @ weights
     if not np.all(np.isfinite(portfolio_eq)) or np.any(portfolio_eq <= 0):
         raise ValueError("portfolio equity must be finite and positive")
-    returns = np.diff(portfolio_eq) / portfolio_eq[:-1]
+    if basis is None:
+        returns = (np.diff(portfolio_eq) / portfolio_eq[:-1]).tolist()
+        periods_per_year = DAILY_RETURN_PERIODS_PER_YEAR
+    else:
+        returns = basis.daily_returns(portfolio_eq).tolist()
+        periods_per_year = basis.periods_per_year
+    sharpe: float | None = None
+    if len(returns) >= 2:
+        measured = _sharpe_manual(
+            returns, DEFAULT_RISK_FREE_RATE, periods_per_year=periods_per_year
+        )
+        sharpe = measured if math.isfinite(measured) else None
 
-    mean_ret = np.mean(returns)
-    std_ret = np.std(returns)
-
-    periods_per_year = _infer_portfolio_periods_per_year(equity_matrix)
-    sharpe = float(mean_ret / std_ret) * math.sqrt(periods_per_year) if std_ret > 0 else 0.0
-
-    # Max drawdown
     peak = np.maximum.accumulate(portfolio_eq)
     drawdown = (peak - portfolio_eq) / peak
     max_dd = float(np.max(drawdown))
@@ -516,6 +560,7 @@ def _build_objective(
     equity_matrix: np.ndarray,
     returns: np.ndarray,
     target_sharpe: float = 0.0,
+    basis: ReturnBasis | None = None,
 ) -> Callable[[optuna.Trial], float]:
     """Build the Optuna objective for the prepared in-sample data."""
     correlation_matrix = _compute_correlation_matrix(returns)
@@ -525,7 +570,9 @@ def _build_objective(
             trial.suggest_float(f"weight_{index}", 0.0, 1.0) for index in range(len(backtest_ids))
         ]
         weights = _normalize_weights(np.array(weights_raw))
-        sharpe, max_drawdown = _portfolio_sharpe_from_weights(weights, equity_matrix)
+        measured, max_drawdown = _portfolio_sharpe_from_weights(weights, equity_matrix, basis)
+        # The search needs a number: a book without a Sharpe ranks as one of 0.
+        sharpe = 0.0 if measured is None else measured
         # #87: per-trial weighted penalty — weight-dependent, so the
         # optimizer can actually see diversification.
         penalty = _weighted_correlation_penalty(weights, correlation_matrix)
@@ -589,12 +636,14 @@ def _compute_oos_metrics(
     best_weights: np.ndarray,
     *,
     min_daily_observations: int = MIN_OOS_DAILY_OBSERVATIONS,
+    basis: ReturnBasis | None = None,
 ) -> tuple[float | None, float | None]:
     """Compute OOS metrics when enough daily observations are aligned.
 
     Below ``min_daily_observations`` distinct daily observations the OOS
     window is rejected: Sharpe/drawdown over a handful of bars is noise, not
-    evidence (#133).
+    evidence (#133). A window whose returns are constant has a drawdown but no
+    Sharpe.
     """
     if not test_curves:
         return None, None
@@ -610,19 +659,16 @@ def _compute_oos_metrics(
         or oos_equity_matrix.shape[1] < 2
     ):
         return None, None
-    # Annualization cadence must come from the OOS timestamps themselves,
-    # not the IS matrix recorded earlier.
-    _record_portfolio_timestamps(test_curves, timestamps)
-    try:
-        return _portfolio_sharpe_from_weights(best_weights, oos_equity_matrix)
-    finally:
-        _LAST_PORTFOLIO_TIMESTAMPS.clear()
+    # The trading days must come from the OOS timestamps, not the IS matrix.
+    return _portfolio_sharpe_from_weights(
+        best_weights, oos_equity_matrix, basis or _return_basis(timestamps, [])
+    )
 
 
 def _build_optimization_result(
     backtest_ids: list[str],
     best_weights: np.ndarray,
-    sharpe: float,
+    sharpe: float | None,
     max_drawdown: float,
     correlation_matrix: np.ndarray,
     n_trials: int,
@@ -638,6 +684,8 @@ def _build_optimization_result(
     oos_daily_observations: int = 0,
     min_oos_daily_observations: int = MIN_OOS_DAILY_OBSERVATIONS,
     equity_window: dict[str, str] | None = None,
+    oos_daily_returns: pd.Series | None = None,
+    periods_per_year: float | None = None,
 ) -> tuple[dict[str, Any], Path]:
     """Build the persisted result and its output path."""
     now = datetime.now(timezone.utc)
@@ -668,8 +716,12 @@ def _build_optimization_result(
         },
         "n_trials": n_trials,
         "target_sharpe": float(target_sharpe),
-        "target_met": bool(sharpe >= target_sharpe),
-        "target_shortfall": max(0.0, float(target_sharpe) - float(sharpe)),
+        "target_met": sharpe is not None and bool(sharpe >= target_sharpe),
+        "target_shortfall": max(0.0, float(target_sharpe) - float(sharpe or 0.0)),
+        # An artifact without these two was annualised at the measured density of
+        # its timestamps (#353); its Sharpe does not compare with this one (#282).
+        "stats_convention_version": STATS_CONVENTION_VERSION,
+        "equity_return_periods_per_year": periods_per_year,
     }
     if equity_window:
         result["equity_window"] = equity_window
@@ -680,7 +732,8 @@ def _build_optimization_result(
     oos_requested = test_months is not None or any(
         value is not None for value in (train_start, train_end, test_start, test_end)
     )
-    if oos_sharpe is not None:
+    # The drawdown says whether OOS was measured: a flat window has no Sharpe.
+    if oos_max_drawdown is not None:
         oos_status = "available"
     elif oos_requested:
         if oos_daily_observations == 0:
@@ -698,7 +751,7 @@ def _build_optimization_result(
     result["oos_status"] = oos_status
     result["oos_daily_observations"] = int(oos_daily_observations)
     result["min_oos_daily_observations"] = int(min_oos_daily_observations)
-    if oos_sharpe is not None:
+    if oos_max_drawdown is not None:
         result["oos_sharpe"] = oos_sharpe
         result["oos_max_drawdown"] = oos_max_drawdown
         result["oos_split"] = {
@@ -711,6 +764,11 @@ def _build_optimization_result(
         }
         if oos_equity_curve:
             result["oos_equity_curve"] = oos_equity_curve
+        if oos_daily_returns is not None:
+            result["oos_daily_returns"] = [
+                {"time": day.date().isoformat(), "return": float(value)}
+                for day, value in oos_daily_returns.items()
+            ]
     return result, output_path
 
 
@@ -875,8 +933,9 @@ def _optimize_portfolio_curves(
         target_sharpe, min_oos_daily_observations
     )
 
-    # Load equity curves
     curves = [loader() for loader in curve_loaders]
+    # Read here: the train/test split returns plain lists.
+    venues = [curve.venue if isinstance(curve, ComponentCurve) else {} for curve in curves]
 
     has_explicit_boundaries = (
         _explicit_boundary_timestamps(train_start, train_end, test_start, test_end)
@@ -910,7 +969,6 @@ def _optimize_portfolio_curves(
     n_points = equity_matrix.shape[0]
     n_strategies = equity_matrix.shape[1]
     fit_timestamps = _common_timestamps(curves_to_optimize, require_overlap=True)
-    _record_portfolio_timestamps(curves_to_optimize, fit_timestamps)
     if n_points < 10:
         return {
             "status": "error",
@@ -922,12 +980,14 @@ def _optimize_portfolio_curves(
             "overlap_points": n_points,
         }
 
+    basis = _return_basis(fit_timestamps, venues)
     returns = _period_percentage_returns(equity_matrix)
     objective = _build_objective(
         component_ids,
         equity_matrix,
         returns,
         target_sharpe=target,
+        basis=basis,
     )
     study = _run_optimization(objective, n_trials, progress_callback)
     completed_trials = study.get_trials(
@@ -946,18 +1006,27 @@ def _optimize_portfolio_curves(
     sharpe, max_drawdown = _portfolio_sharpe_from_weights(
         best_weights,
         equity_matrix,
+        basis,
     )
     correlation_matrix = _compute_correlation_matrix(returns)
     oos_timestamps = (
         _common_timestamps(test_curves, require_overlap=True) if test_curves else []
     )
     oos_daily_observations = daily_observation_count(oos_timestamps)
+    oos_basis = _return_basis(oos_timestamps, venues) if oos_timestamps else None
     oos_metrics = _compute_oos_metrics(
         test_curves,
         best_weights,
         min_daily_observations=min_oos_daily_observations,
+        basis=oos_basis,
     )
     oos_equity_curve = _build_oos_equity_curve(test_curves, best_weights)
+    # The returns ``oos_sharpe`` was measured on; the walk-forward aggregate pools them.
+    oos_daily_returns = (
+        oos_basis.daily_returns(np.array([point["equity"] for point in oos_equity_curve]))
+        if oos_basis is not None and oos_equity_curve
+        else None
+    )
     # The months arguments split the combined span of ALL curves (global
     # first/last timestamp), not absolute dates, so the persisted artifact
     # records the window the search actually used.
@@ -987,6 +1056,8 @@ def _optimize_portfolio_curves(
         oos_daily_observations=oos_daily_observations,
         min_oos_daily_observations=min_oos_daily_observations,
         equity_window=equity_window,
+        oos_daily_returns=oos_daily_returns,
+        periods_per_year=basis.periods_per_year,
     )
     if result_extra:
         result.update(result_extra)
@@ -1083,6 +1154,8 @@ def optimize_portfolio_job_specs(
     supplies the equity curve, and the persisted optimization keys weights by
     the deterministic job directory name so a weight can be traced back to
     the exact spec that produced it.
+
+    A set of more than one job refuses ``rules.loss_breaker``.
     """
     _validate_portfolio_optimizer_arguments(target_sharpe, min_oos_daily_observations)
     spec_list = [
@@ -1090,6 +1163,12 @@ def optimize_portfolio_job_specs(
     ]
     if not spec_list:
         raise ValueError("optimize_portfolio_job_specs requires at least one spec")
+    # Each job gates only its own curve, never the combined account (#658).
+    jobs = expand_job_set(spec_list)
+    if len(jobs) > 1 and any(
+        job.rules is not None and job.rules.loss_breaker is not None for job in jobs
+    ):
+        raise ValueError(LOSS_BREAKER_PORTFOLIO_JOB_SET_MESSAGE)
     # Refuse a bad date before the job set runs, not after every job (#650).
     _equity_window_bounds(start_date, end_date)
     _explicit_boundary_timestamps(train_start, train_end, test_start, test_end)

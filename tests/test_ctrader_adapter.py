@@ -1162,11 +1162,15 @@ def test_concurrent_rotations_keep_invalidation_skip_until_last_finishes(
 
     async def _run() -> None:
         task_a = asyncio.create_task(
-            adapter._rotate_token_pair_and_reauthenticate()
+            adapter._rotate_token_pair_and_reauthenticate(
+                failed_access_token="old_access"
+            )
         )
         await _wait_for_auth_reqs(1)
         task_b = asyncio.create_task(
-            adapter._rotate_token_pair_and_reauthenticate()
+            adapter._rotate_token_pair_and_reauthenticate(
+                failed_access_token="old_access"
+            )
         )
         await _wait_for_auth_reqs(2)
         assert adapter._own_token_rotation_in_flight == 2
@@ -5623,9 +5627,12 @@ def test_get_positions_records_open_timestamps_for_the_resolver_window() -> None
 
     adapter._fetch_open_positions = _fetch
 
-    asyncio.run(adapter.get_positions())
+    rows = asyncio.run(adapter.get_positions())
 
     assert adapter._position_open_ms == {7: 1_700_000_000_000}
+    # The row carries it too: reconciliation ages a position by it (#662).
+    assert rows[0]["open_ms"] == 1_700_000_000_000
+    assert "open_ms" not in rows[1]
 
 
 def test_account_type_maps_proto_values_and_caches(monkeypatch) -> None:

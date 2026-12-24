@@ -262,8 +262,9 @@ not on the values' provenance. Every ruled position also carries
 the applied grid on `trade.meta["broker_volume"]` (in the quantity's own
 unit): on a multi-symbol run the shared-equity replay re-scales
 percent-sized quantities by the running portfolio equity — a raw ratio
-that can land off the broker grid — so it re-floors the re-scaled volume
-onto the stamped grid. A `refuse`-mode trade that lands below the minimum
+that can land off the broker grid. It starts from the size before the
+fill-time floor (`trade.meta["unfloored_quantity"]`) and floors the
+re-scaled volume onto the stamped grid once. A `refuse`-mode trade that lands below the minimum
 after the re-scale is dropped (the broker never would have booked it —
 a non-positive re-scale on negative shared equity drops too) and counted
 on `meta.data["shared_equity"]["broker_volume_dropped"]` and, for
@@ -369,7 +370,11 @@ refused (`runner/job.py::JobSpec._loss_breaker_needs_one_account`, message
 its one-symbol jobs would each measure the breaker against the full
 `initial_capital`, and a portfolio built from them
 (`runner/portfolio_optimizer.py::optimize_portfolio_job_specs`) would
-never see the account trip. A bare multi-symbol `TradeEngine`
+never see the account trip. That function refuses the rule for the same
+reason when its specs add up to more than one job, for example one
+single-symbol spec per symbol (message
+`runner/engines/contract.py::LOSS_BREAKER_PORTFOLIO_JOB_SET_MESSAGE`).
+A bare multi-symbol `TradeEngine`
 constructed without the adapter is refused too
 (`runner/engine_pkg/trading_engine.py::TradeEngine._resolve_loss_breaker_rule`,
 message `runner/engines/contract.py::LOSS_BREAKER_SINGLE_SYMBOL_MESSAGE`)
@@ -647,18 +652,11 @@ Grid/matrix cell artifacts are a special case: a cell routed through
 carries strictly MORE provenance keys than a legacy-path cell artifact —
 `pnl_basis`, `risk_config`, `execution_context`, `job_spec` (with the
 `manifest_sha_scope` note) and universe provenance. Cell consumers must
-not assume key-set equality across routed and legacy cells in one grid;
-the venue-context keys inside `execution_context` are stripped before
-the cell's stats are computed so both paths annualise identically.
-
-This holds for in-process grids only. A `--subprocess` cell runs through
-`runner.cli`, which writes `execution_context` under the full CLI
-persisted-meta contract — venue keys (`data_dir`, `data_source`) intact,
-no strip is applied — so a subprocess cell annualises Sharpe/Sortino
-under the manifest asset class where a routed in-process cell falls back
-to the symbol-shape heuristics the legacy path uses. Such cells are
-stamped `subprocess_unpinned` (below), so a consumer can tell them
-apart; #596 tracks the deliberate reconciliation.
+not assume key-set equality across routed and legacy cells in one grid.
+Their stats do share one convention: every cell — routed, legacy or
+`--subprocess` — publishes the canonical stats annualised with the
+manifest asset class (see "Grid stats convention" in
+`docs/backtest_matrix.md`).
 
 Routing provenance is what lets a grid summary count its unpinned
 cells: `pin_fallback`, `spec_inexpressible` (with the reason the spec
@@ -751,13 +749,16 @@ the path must stay inside the checkout, and an inline spec is written to
 `job-spec.yaml`). The workflow then:
 
 1. Validates the spec through `runner.job` and derives the fetch plan —
-   the spec's own `symbols`, `timeframes` and `data.source`, nothing more.
+   the spec's own `symbols`, `timeframes` and `data.source`, plus the
+   intrabar timeframe `modeling_resolution` selects. A missing intrabar slice
+   fails the sync: the engine would run without it and fill differently.
 2. Syncs exactly those `(symbol, timeframe)` slices plus `manifest.json`
    from the `tp-ohlcv` R2 mirror via `.github/actions/fetch-ohlcv`, read-only,
    with the same `cloudflare_r2` environment secrets as the parity
    workflows. Because the full source manifest is downloaded, the spec's
    `data.manifest_sha` pin verifies exactly as it does locally — a partial
-   sync cannot weaken it.
+   sync cannot weaken it. The sync itself fails when files and manifest are
+   from different uploads (`docs/DATA_SOURCES.md` "R2 sync in CI").
 3. Runs `python -m runner.job run --spec <spec> --out backtest-results
    --data-dir <synced root>`.
 4. Rebuilds every artifact to the public allow-list
@@ -840,7 +841,8 @@ Each directory is then cross-checked against its own `summary.json` entry
 `strategy`/`symbol`/`timeframe` must equal the directory's `job.json`, its
 `stats` must equal `stats.json` (compared as canonical JSON, so identical
 `NaN`s match) and its `trade_count` must equal the row count of the fully read
-`trades.parquet`; a missing, mistyped or differing field — or a directory
+`trades.parquet`, and `result.json` must repeat those stats and that number of
+trades; a missing, mistyped or differing field — or a directory
 listed twice — is refused, naming the directory and the field. Whole-dict
 equality on `stats` is sound because the sanitizer filters both copies
 through the same `_sanitize_stats` (keyed on the same timeframe once the
@@ -859,5 +861,127 @@ committed; a committed path can also be typed into the workflow_dispatch
 `spec` box directly. `workflow_dispatch` requires the workflow file on the
 default branch, so the workflow is dispatchable only after this lands on
 `main`; `--ref` selects which ref's workflow file and code run.
+
+**Everything dispatched is public.** The repository is public, so anyone can read
+the log and the artifact of every run: the strategy, its parameters, every trade and
+the stats. An optimization grid shows more than a single run, namely which parameters
+were searched and how each of them performed. Run a set locally if that must stay
+private.
+
+**Only strategies that use nothing but their bars.** The runner has the synced bars
+of the spec, not this machine's `DATA_DIR`. A strategy that reads other data would
+find none and could report success with other trades. So every dispatch script, and
+the workflow before it fetches data, refuses a strategy whose `STRATEGY_META`
+declares `data_requirements`, or whose source imports or calls something that can
+read data (`scripts/ci/backtest_job_inputs.py::require_only_bars`). The source check
+is an allow-list of imports: a new helper that reads nothing must be added there.
+Today only `post_vix_dip_buy` is refused, because it reads VIX. A matrix that includes
+it is refused as a whole; name the other strategies with `--strategy`.
+
+### Grids and the strategy matrix (#651)
+
+`scripts/dispatch_backtest_grid.py` runs a whole grid or matrix on this
+workflow. It takes the flags of the local runner plus its own:
+
+```bash
+python -m scripts.dispatch_backtest_grid grid --strategy strategies/example_sma/example_sma.py \
+    --symbols XAUUSD,EURUSD --timeframes 1h,4h --start 2020-01-01 --end 2024-12-31
+python -m scripts.dispatch_backtest_grid matrix --strategy example_sma --end 2024-12-31 \
+    --batch-size 5 --runner self-hosted-linux
+```
+
+1. **Plan.** The local grid or matrix runner builds each cell's job spec
+   (`runner/job_grid.py::probe_cell_job_spec`). If one cell has no job spec
+   (missing or single-price data, an engine other than native), nothing is
+   dispatched. Data is not downloaded; the local manifest must be the one in R2.
+2. **Dispatch.** `--batch-size` (default 10) is the most cells per workflow
+   run. A run has 120 minutes for all its cells, so use a smaller number for 1m
+   data. Cells share a run only when everything except symbol and timeframe is
+   equal. Without `--end` every dataset ends on its own date, which gives many
+   small runs; pass `--end`. `--dry-run` prints the runs and dispatches nothing.
+3. **Collect.** Every download goes through
+   `scripts/dispatch_backtest_job.py::_verify_downloaded_jobs`. The local runner
+   then writes its usual files, with each cell's result taken from the verified
+   job. A cell without one is a `failed` row, and the exit code is 1.
+
+`--resume` continues in the same `--output-dir`. It keeps verified jobs, waits
+for runs that are still going and dispatches only the cells left over. State and
+verified trees are in `<output-dir>/actions_dispatch/`. A job that raises stops
+the rest of its run; `--resume --batch-size 1` isolates it. Artifacts expire
+after 14 days. If a run was not downloaded by then, `--resume` dispatches its cells
+again.
+
+**Same code.** The engine (`runner/`, `shared/`, `risk/`, `data_tools/`, `uv.lock`),
+the strategy's folder, the modules it imports from other strategies and the workflow
+code that fetches the data and rewrites the artifact must be equal on `--ref` and in this checkout, without untracked files.
+Otherwise the dispatch is refused. Push your branch and pass it as `--ref` to test
+local changes. `state.json` keeps the commit of every run, and the same check runs
+against that commit each time a verified job is reused and again when its cell is
+written. Jobs of other code are not used; their cells are dispatched again.
+
+**Differences from a local run.** They follow from the public allow-list above.
+Every collected result says so itself: `meta.data["collected_from_actions"]`
+holds the `run_id`, the `commit` and a `missing` list
+(`runner/job_grid.py::load_collected_result`). Its row in the summary JSON is
+marked `collected_from_actions` too, and `grid_matrix.csv` or `matrix_matrix.csv`
+gets a column of that name. Local runs do not have the column.
+
+- The artifact's `equity_curve` is the daily one, `pending_entry_orders` is
+  missing from its stats, and the slippage record is empty. All stats are the
+  ones the run computed from its bar-level curve, so they do not follow from the
+  daily one; `scripts/recalculate_backtest_stats.py` skips them.
+- `meta.data["source"]` names the job's OHLCV source; a local native run writes
+  the literal `ohlcv`.
+- The configured rules are kept as `rules_config`. The limits the engine resolved
+  from them are missing.
+- `1d`/`1w` cells have no daily series, so `matrix_daily_equity.csv` leaves them
+  out. Their rows carry `daily_returns_withheld`, and the script prints a warning.
+- A local `--resume` recomputes a collected cell, because its stats cannot be
+  recomputed from the daily curve.
+
+### Job sets: optimization grids and portfolio runs (#651)
+
+The `jobs` kind of the same script runs whole job specs. An optimization grid is
+one spec whose `params` is a list. The component runs of a portfolio are several
+specs. It takes `--spec` (repeatable) and `--out` like `runner.job run`:
+
+```bash
+python -m scripts.dispatch_backtest_grid jobs --spec specs/my_optimization.yaml \
+    --out data/job_runs/my_optimization --dry-run
+python -m scripts.dispatch_backtest_grid jobs --spec specs/a.yaml --spec specs/b.yaml \
+    --out data/job_runs/my_portfolio --batch-size 5
+```
+
+Batches, `--resume`, the verification of every download and the "same code" rule
+are those of the grids above. Jobs that differ only in `params`, symbol or
+timeframe share a run. A `symbols_mode: together` basket is one job, and baskets
+with different symbols get separate runs. `scripts/dispatch_backtest_job.py` sends a spec as one run
+instead, without `--resume`.
+
+**Refused before the dispatch:** `engine: mt5`, a strategy outside the registry or
+one that reads more than its bars, a
+`data.root` (a directory of this machine), and `params` values that change on the
+way to the runner, such as an unquoted YAML date. `--out` must be empty, or hold an
+earlier dispatch that `--resume` continues. The spec's `manifest_sha` is checked on
+the runner against the data in R2, so this machine does not need the data.
+
+**Output.** The job directories have the names and the files of a local
+`runner.job run` after `scripts/ci/sanitize_backtest_results.py`, byte for byte
+(`tests/test_dispatch_job_sets.py` compares them). So `trades.parquet` and
+`job.json` equal the local files, while `result.json` has no `meta` and no
+bar-level curve. `summary.json` lists the jobs in the local order, with two
+differences: `collected_from_actions` names the run and commit of each directory,
+and `failed_jobs` lists every job without a result, not only the first. The exit
+code is 1 while a job is missing. `summary.json` is written last: without it the
+collection was interrupted, and `--resume` repeats it.
+
+**Still local.** These read the bar-level equity curve, which the public artifact
+does not contain, or depend on an unseeded search:
+
+- `runner/optimizer.py::run_optimization` picks each trial from the results of the
+  earlier ones.
+- `runner/walkforward.py::run_walkforward` computes its fold statistics itself.
+- `runner/portfolio_optimizer.py::optimize_portfolio_job_specs` runs its specs
+  locally. It cannot search weights on collected directories.
 
 The R2 sync in CI is described in `docs/DATA_SOURCES.md` "R2 sync in CI".

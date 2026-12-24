@@ -121,6 +121,8 @@ MUST_NOT_SKIP_PATTERNS: tuple[re.Pattern[str], ...] = tuple(
         r"^tests\.test_preflight",
         r"^tests\.test_loss_breaker",
         r"^tests\.test_account_",
+        # Approval gate and the strategy loaders.
+        r"^tests\.test_approval_gate",
         r"^tests\.test_promotion",
         r"^tests\.test_deployment_policy",
         # The .accounts.env resolution/loading/redaction module every live
@@ -130,13 +132,22 @@ MUST_NOT_SKIP_PATTERNS: tuple[re.Pattern[str], ...] = tuple(
         # tests drive moved under live_runner/ (S01p2), so they import the
         # money path directly now.
         r"^tests\.test_database_control_plane",
+        r"^tests\.test_delete_live_deployment",
         r"^tests\.test_database_migrations",
         r"^tests\.test_repair_ctrader_close_attribution",
         r"^tests\.test_signal_deployment_referential_integrity",
+        r"^tests\.test_viewer_indicator_start",  # runs the engine to pin the first bar
         r"^tests\.test_viewer_live_control",
+        r"^tests\.test_latest_live_balances",
+        r"^tests\.test_viewer_live_history_reads",
         r"^tests\.test_viewer_live_stats_module",
+        r"^tests\.test_viewer_live_deployment_stats",
         r"^tests\.test_market_data_stream",
         r"^tests\.test_shutdown_budget",
+        # StockKit Discord-bot deployment routing (live_runner.stockkit_routing)
+        # — kept with the live signal path; the removed StockKit importer tests
+        # are gone with it.
+        r"^tests\.test_stockkit",
         # The #304 ops-alert surface: the WARNING-level fail-closed refusals
         # must carry their alert marker (a skip would silently un-page a
         # refusal on the order path), and the failure notifier, heartbeat
@@ -164,12 +175,10 @@ MUST_NOT_SKIP_PATTERNS: tuple[re.Pattern[str], ...] = tuple(
         r"^tests\.test_risk",
         r"^tests\.validation\.test_.*risk",
         r"^tests\.test_risk_parity",
-        # Backtest engines (native, pynecore, lean, signal replay) and their
-        # contract/parity/sizing semantics.
+        # Backtest engines (native) and their contract/parity/sizing
+        # semantics.
         r"^tests\.test_engine",
         r"^tests\.test_native_",
-        r"^tests\.test_pynecore",
-        r"^tests\.test_lean_adapter",
         r"^tests\.test_trade_engine",
         r"^tests\.test_direction_strictness",
         r"^tests\.test_adapter_curve",
@@ -188,14 +197,14 @@ MUST_NOT_SKIP_PATTERNS: tuple[re.Pattern[str], ...] = tuple(
         r"^tests\.test_fees",
         r"^tests\.test_execution_timing",
         r"^tests\.test_fill_dedupe",
+        # test_trading_start pins from which bar a backtest may trade.
+        r"^tests\.test_trading_start",
         r"^tests\.test_trailing_modes",
-        r"^tests\.test_signal_replay_adapter",
-        r"^tests\.test_stockkit",
-        # The N01 notional-cap default across live sizing, the backtest
-        # engines, signal replay and the optimizer.
+        # The N01 notional-cap default across live sizing, the native
+        # engine and the optimizer.
         r"^tests\.test_notional_cap_default",
-        # The #601 non-finite/bool coercion refusals across risk, both
-        # engines and the live runner — a silent skip would hide the
+        # The #601 non-finite/bool coercion refusals across risk, the
+        # engine and the live runner — a silent skip would hide the
         # money-path guards this module exists to pin.
         r"^tests\.test_nonfinite_coercions",
         # The #704 unpriced-bar mark of the native engine's equity curve and
@@ -212,6 +221,9 @@ MUST_NOT_SKIP_PATTERNS: tuple[re.Pattern[str], ...] = tuple(
         # engine end-to-end (differential vs the legacy engine path), so a
         # silent skip would hide money-path breakage behind grid plumbing.
         r"^tests\.test_job_grid",
+        # test_dispatch_job_sets compares a dispatched job set with run_jobs on
+        # the native engine, file by file; a skip would hide a difference.
+        r"^tests\.test_dispatch_job_sets",
         # test_job_viewer drives the same run_job money path through the
         # viewer dispatch contract; a silent skip would hide engine breakage.
         r"^tests\.test_job_viewer",
@@ -224,6 +236,9 @@ MUST_NOT_SKIP_PATTERNS: tuple[re.Pattern[str], ...] = tuple(
         # silent skip would let --resume serve a result computed under other
         # rules.
         r"^tests\.test_grid_identity",
+        # test_grid_canonical_stats pins the one stats convention every
+        # grid/matrix cell publishes (#596).
+        r"^tests\.test_grid_canonical_stats",
         r"^tests\.test_backtest",
         r"^tests\.test_walkforward",
         r"^tests\.test_portfolio",
@@ -444,6 +459,28 @@ def parse_junit(path: Path) -> list[SkippedTest]:
     return skipped
 
 
+def fakes_modules_not_run(paths: list[Path]) -> list[str]:
+    """The ``FAKES_TEST_MODULES`` without a testcase that ran in any report.
+
+    The skip gate sees only tests pytest collected. When a run is split over
+    several jobs, this shows that the split left no contract module out.
+    """
+    ran: set[str] = set()
+    for path in paths:
+        if not path.is_file():
+            continue
+        for case in ET.parse(path).getroot().iter():
+            if _local_name(case.tag) != "testcase":
+                continue
+            if any(_local_name(child.tag) == "skipped" for child in case):
+                continue
+            parts = _module_from_case((case.get("classname") or "").strip(), "").split(".")
+            # Under a ``fakes`` package, or package-less with the module first; the
+            # same name in another package proves nothing.
+            ran.update(parts if "fakes" in parts else parts[:1])
+    return sorted(FAKES_TEST_MODULES - ran)
+
+
 def collect_skips(paths: list[Path]) -> tuple[list[SkippedTest], list[str]]:
     """Parse every existing XML file; report the ones that are absent."""
     skipped: list[SkippedTest] = []
@@ -624,6 +661,12 @@ def main(argv: list[str] | None = None) -> int:
         "invocation only — e.g. a dataset-gated module that must never "
         "skip in the job that syncs its data",
     )
+    parser.add_argument(
+        "--require-broker-contracts",
+        action="store_true",
+        help="also fail when a tests/fakes contract module ran in none of the "
+        "reports; for a suite that is split over several jobs",
+    )
     args = parser.parse_args(argv)
     extra_patterns: ExtraPatterns = tuple(
         re.compile(pattern) for pattern in args.also_money_path
@@ -646,6 +689,14 @@ def main(argv: list[str] | None = None) -> int:
 
     if missing:
         return 2
+    if args.require_broker_contracts:
+        not_run = fakes_modules_not_run(args.junit_xml)
+        if not_run:
+            print(
+                f"error: tests/fakes modules that ran in no report: {', '.join(not_run)}",
+                file=sys.stderr,
+            )
+            return 1
     bad = violations(skipped, extra_patterns)
     if bad:
         print(

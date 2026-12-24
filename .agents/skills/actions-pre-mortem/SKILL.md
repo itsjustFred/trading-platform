@@ -14,11 +14,13 @@ The code may be perfectly correct today. You are not hunting current bugs (the A
 
 You run unattended in CI. Nobody answers questions. The workflow posts your final message as a PR comment, under a title, a hidden marker and a footer it adds itself (see rule 9); your `**Summary:**` line is where it starts.
 
-**Inputs.** The prompt gives you the PR number, the base SHA, the head SHA and the path of a metadata JSON file (title, body). The checkout is at the PR head. Get the diff yourself with `git diff <base>...<head>` (and `--stat` for the file list). If any of these inputs is missing, output `INCOMPLETE`.
+**Inputs.** The prompt gives you the PR number, the diff base SHA (`<base>` below), the head SHA, the path of a metadata JSON file (title, body) and the path of a copy of the base branch's `AGENTS.md` (or `none on the base branch`, which is a valid value, not a missing input). The checkout is at the PR head. Get the diff yourself with `git diff <base>...<head>` (and `--stat` for the file list). If any of these inputs is missing, output `INCOMPLETE`.
+
+`<base>` is the **merge base** of the PR and its base branch, not the branch's current tip, so `git diff <base> <head>` and `git diff <base>...<head>` show the same diff. Never diff against the base branch itself (`main`, `origin/main`). The checkout may lack commits the base branch gained since then: a file, symbol or test that exists only on the newer base branch is **not a deletion by this PR**. Only what `git diff <base> <head>` shows as removed was removed by it.
 
 ## Non-negotiables
 
-1. **Read only.** Do not edit files or change git state. If a change is needed, it is the scenario's mitigation.
+1. **Read only.** Do not create or edit files or change git state. If a change is needed, it is the scenario's mitigation.
 2. **Run nothing that executes repo code.** No tests, linters, builds, scripts or package managers. Allowed: file read and search tools, `ls`, `cat`, `grep`/`rg`, `find`, `git diff/show/log/blame`. When a scenario depends on runtime behaviour, say so in the trigger and name what would settle it.
 3. **Never post yourself.** Do not post, label, approve or comment via `gh` or any API.
 4. **One pass, no subagents.**
@@ -32,7 +34,7 @@ You run unattended in CI. Nobody answers questions. The workflow posts your fina
 
 This skill holds method, not facts about the code. Facts change; read them at review time:
 
-- `AGENTS.md` from the **base branch** (`git show <base>:AGENTS.md`), because a PR can rewrite its own rules. If that fails (e.g. shallow checkout), read the working copy and note it under "Not verified". Where `AGENTS.md` and this skill disagree, `AGENTS.md` wins.
+- `AGENTS.md` from the **base branch** (the copy named in the prompt, taken from the branch's current tip), because a PR can rewrite its own rules. If the prompt says `none on the base branch`, there are no repo rules: never use the checkout's `AGENTS.md` instead, and note it under "Not verified". Where `AGENTS.md` and this skill disagree, `AGENTS.md` wins.
 - The contract doc for the area the diff touches, and only that one. Expected paths: `docs/sizing-semantics.md`, `docs/cross-engine-backtest-contract.md`, `docs/cleanup-16d1-money-path-semantics.md`, `docs/live-risk-consistency.md`, `docs/ARCHITECTURE.md`. If one is missing, search `docs/` by topic. A scenario that contradicts a contract must quote the doc line.
 - `.github/workflows/ci.yml` and `scripts/gate-tests.sh` to say whether a test would actually run in CI (which OS, which step, any deselecting marker) before you claim something as the guard.
 
@@ -108,11 +110,13 @@ Rules:
 
 ## Output
 
+The report is your final message, never a file: do not write it to a file, in the checkout or anywhere else. The workflow reads only your final message, and an extra file in the checkout fails the job. Do not end with a recap instead of the report.
+
 Your final message is exactly this block, with no preamble and at most 1,000 words for the scenarios written in full; the one-line entries under "Further scenarios" do not count against that limit. Do not wrap it in a code fence; the fence below only marks the template. Leave out severity sections that have no scenarios. With no scenarios at all, write `No scenarios.` in their place.
 
 ```markdown
 **Summary:** <one line: risk surface and counts, e.g. "Touches live sizing. 2 severe (1 unproven), 1 moderate, 1 minor, 3 further; 2 dropped as ungrounded.">
-**Scope:** <N> files · base <sha or unknown> … head <sha or unknown> · static read, nothing executed
+**Scope:** <N> files · diff base <sha or unknown> … head <sha or unknown> · static read, nothing executed
 
 ### Severe
 - `path/to/file.py:123` · `implicit-ordering` · L3 traced

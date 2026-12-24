@@ -47,7 +47,25 @@ See `docs/backtest_job_spec.md` "Rule sets per entry point".
 
 ## Metriken
 
-- **Durchschnittlicher OOS-Sharpe:** Mittelwert über alle profitable Folds
+- **OOS-Sharpe (`aggregate_oos_sharpe`, `avg_oos_sharpe`):** Sharpe der aneinandergehängten
+  Tagesrenditen aller auswertbaren Folds, annualisiert mit demselben Faktor wie die Folds
+  (365 für ein reines 24/7-Krypto-Buch, sonst 252; weichen die Faktoren der Folds voneinander ab
+  oder fehlt einer, gilt 252). Ein Fold bringt die Tagesrenditen mit, auf denen sein
+  eigener Sharpe beruht (`oos_daily_returns`, aus `runner/stats.py::daily_returns_for_result`,
+  bei Portfolio-Folds aus `runner/portfolio_optimizer.py::ReturnBasis`):
+  Ein Handelstag ohne Kurs zählt als Tag ohne Bewegung, ein Kurs an einem handelsfreien Tag
+  gehört zum nächsten Handelstag. Bei nur einem Fold ist der Wert deshalb der Sharpe dieses Folds.
+  Kein Wert steht hier, wenn sich das Kapital nicht bewegt (konstante Renditen) oder wenn ein Fold
+  sein Kapital aufgebraucht hat (`ruined`); der Drawdown bleibt. `mean_fold_oos_sharpe` mittelt
+  weiterhin nur die Folds mit eigenem Sharpe und lässt einen ruinierten Fold also aus.
+  Gibt es zu wenige Tagesrenditen, steht in `avg_oos_sharpe` der Mittelwert der Fold-Sharpes
+  (`mean_fold_oos_sharpe`).
+- **`stats_convention_version`:** Regelstand der Kennzahlen
+  (`runner/stats.py::STATS_CONVENTION_VERSION`). Ein Report ohne dieses Feld ist älter; seine
+  Aggregat-Sharpes und die Sharpes von Portfolio-Folds sind mit neuen nicht vergleichbar (#282).
+  Er wird nicht umgerechnet.
+- **Drawdown über alle Folds (`aggregate_oos_max_drawdown`):** größter Drawdown innerhalb eines
+  Folds, aus denselben Tagesrenditen
 - **Worst OOS-Drawdown:** Größter Drawdown im Test-Bereich
 - **Profitable Fold-Anteil:** % der Folds mit positivem Sharpe
 

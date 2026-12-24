@@ -117,6 +117,25 @@ def test_failed_screening_removes_generated_artifacts(tmp_path, monkeypatch):
     assert not strategy_dir.exists()
 
 
+def test_a_coding_line_cannot_hide_a_call_from_the_draft_screen(tmp_path, monkeypatch):
+    """The screen reads the draft as the compiler decodes it, not as text (#735)."""
+    _setup_agent(monkeypatch, tmp_path)
+    hidden = "# coding: unicode_escape\n# \\u000aeval('1')\n" + STEP_THREE_CODE
+    _install_fake_provider(
+        monkeypatch,
+        [STEP_ONE_MARKDOWN, STEP_TWO_META, hidden, hidden, hidden],
+    )
+
+    with pytest.raises(RuntimeError, match="screening"):
+        auto_agent.run_auto_agent(
+            "strategy.entry('Long', strategy.long)",
+            strategy_name="Hidden Agent",
+            log=lambda *args, **kwargs: None,
+        )
+
+    assert not (tmp_path / "strategies" / "hidden_agent").exists()
+
+
 def test_screening_retry_keeps_only_an_unapproved_draft(tmp_path, monkeypatch):
     _setup_agent(monkeypatch, tmp_path)
     unsafe = "import subprocess\nsubprocess.run(['ls'])\n"
@@ -149,8 +168,7 @@ def test_generated_draft_cannot_be_imported_before_approval(tmp_path, monkeypatc
     result = _run_conversion(monkeypatch, tmp_path, strategy_name="Import Gate")
     strategy_file = Path(result["strategy_file"])
 
-    from runner.approval_gate import StrategyNotApprovedError
-    from shared.strategy_registry import load_strategy_module
+    from runner.approval_gate import StrategyNotApprovedError, load_strategy_module
 
     with pytest.raises(StrategyNotApprovedError):
         load_strategy_module(strategy_file, tmp_path / "strategies")
