@@ -4946,6 +4946,83 @@
     "summary": "Get Live Control Audit"
    }
   },
+  "/api/live/rejections": {
+   "get": {
+    "summary": "Get Live Signal Rejections",
+    "description": "Read-only list of refused live signals, newest first.\n\nNo order was opened for any of them, so none of them is in the signal log, the\ntrades or the stats. Unknown ids give an empty list.",
+    "operationId": "get_live_signal_rejections_api_live_rejections_get",
+    "parameters": [
+     {
+      "name": "account_id",
+      "in": "query",
+      "required": false,
+      "schema": {
+       "anyOf": [
+        {
+         "type": "string"
+        },
+        {
+         "type": "null"
+        }
+       ],
+       "title": "Account Id"
+      }
+     },
+     {
+      "name": "deployment_id",
+      "in": "query",
+      "required": false,
+      "schema": {
+       "anyOf": [
+        {
+         "type": "string"
+        },
+        {
+         "type": "null"
+        }
+       ],
+       "title": "Deployment Id"
+      }
+     },
+     {
+      "name": "limit",
+      "in": "query",
+      "required": false,
+      "schema": {
+       "type": "integer",
+       "maximum": 1000,
+       "minimum": 1,
+       "default": 100,
+       "title": "Limit"
+      }
+     }
+    ],
+    "responses": {
+     "200": {
+      "description": "Successful Response",
+      "content": {
+       "application/json": {
+        "schema": {
+         "type": "object",
+         "additionalProperties": true,
+         "title": "Response Get Live Signal Rejections Api Live Rejections Get"
+        }
+       }
+      }
+     },
+     "422": {
+      "description": "Validation Error",
+      "content": {
+       "application/json": {
+        "schema": {
+         "$ref": "#/components/schemas/HTTPValidationError"
+        }
+       }
+      }
+     }
+    }
+   }
+  },
   "/api/live/balances/{account_id}": {
    "get": {
     "operationId": "get_live_balances_api_live_balances__account_id__get",

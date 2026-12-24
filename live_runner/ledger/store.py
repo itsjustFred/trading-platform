@@ -439,6 +439,53 @@ def save_live_signal_rejection(
     return True
 
 
+def list_live_signal_rejections(
+    *,
+    account_id: str | None = None,
+    deployment_id: str | None = None,
+    limit: int = 100,
+) -> list[dict[str, Any]]:
+    """Refused live signals, newest first, at most 1000 rows.
+
+    Read-only. ``account_id`` is the deployment's current account, as for the signal
+    log; the rejection row itself names only the deployment. ``reason`` is the raw
+    exception text and can quote the broker: a caller serving clients must sanitize it.
+    """
+    bounded_limit = _bounded_query_limit(limit, default=100, maximum=1000)
+    # Columns, not models: the metadata JSON of every row would be parsed for nothing.
+    statement = sa_select(
+        col(LiveSignalRejectionModel.id),
+        col(LiveSignalRejectionModel.signal_id),
+        col(LiveSignalRejectionModel.deployment_id),
+        col(LiveDeploymentModel.account_id),
+        col(LiveSignalRejectionModel.symbol),
+        col(LiveSignalRejectionModel.action),
+        col(LiveSignalRejectionModel.stage),
+        col(LiveSignalRejectionModel.gate_rejection_rule).label("rule"),
+        col(LiveSignalRejectionModel.reason),
+        col(LiveSignalRejectionModel.timestamp),
+    ).join(
+        LiveDeploymentModel,
+        col(LiveDeploymentModel.id) == col(LiveSignalRejectionModel.deployment_id),
+        isouter=True,
+    )
+    if account_id:
+        statement = statement.where(col(LiveDeploymentModel.account_id) == account_id)
+    if deployment_id:
+        statement = statement.where(
+            col(LiveSignalRejectionModel.deployment_id) == deployment_id
+        )
+    init_db()
+    with get_session() as session:
+        rows = session.execute(
+            statement.order_by(
+                col(LiveSignalRejectionModel.timestamp).desc(),
+                col(LiveSignalRejectionModel.id).desc(),
+            ).limit(bounded_limit)
+        ).all()
+    return [dict(row._mapping) for row in rows]
+
+
 def _auto_execution_dedupe_key(execution: LiveExecution) -> str:
     """Deterministic dedupe key for a fill whose caller supplied none (C1, #127).
 
