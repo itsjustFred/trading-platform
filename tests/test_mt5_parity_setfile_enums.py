@@ -190,7 +190,8 @@ def test_native_normaliser_accepts_the_mapped_values(ea_input: EaInput) -> None:
     is shown by agreement with the code, which also catches two swapped entries.
     """
     normalise = _normaliser(ea_input)
-    natives = {member: normalise(str(code)) for member, code in ea_input.members.items()}
+    # By code, not by name: an MQL5 enum may give two names the same code.
+    natives = {code: normalise(str(code)) for code in ea_input.members.values()}
     assert len(set(natives.values())) == len(natives), (
         f"{ea_input.strategy}: the native normaliser reads two {ea_input.name} codes "
         f"as the same value: {natives}"
