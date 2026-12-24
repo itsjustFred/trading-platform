@@ -55,5 +55,5 @@ function deploymentIdsOf(
   return deployments
     .filter((deployment) => deployment.account_id === accountId)
     .map((deployment) => deployment.id)
-    .sort();
+    .sort((left, right) => left.localeCompare(right));
 }
