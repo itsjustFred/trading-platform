@@ -235,7 +235,11 @@ _EXPIRED_STOP_REPLACE_CANCEL_ACTION = "alpaca_expired_stop_replace_cancel"
 #: loop resizes one that covers more than the position holds (#258).
 _REPLACE_PURPOSE_AGED = "aged_replace"
 _REPLACE_PURPOSE_RESIZE = "resize"
-_REPLACE_PURPOSES = frozenset({_REPLACE_PURPOSE_AGED, _REPLACE_PURPOSE_RESIZE})
+#: The stop is already gone: Alpaca cancels it when its take-profit fills in part (#920).
+_REPLACE_PURPOSE_PARTIAL_TARGET = "partial_take_profit"
+_REPLACE_PURPOSES = frozenset(
+    {_REPLACE_PURPOSE_AGED, _REPLACE_PURPOSE_RESIZE, _REPLACE_PURPOSE_PARTIAL_TARGET}
+)
 #: How long a replace-cancel intent stays heal-eligible proof. The cancel
 #: and the replacement are seconds apart, but the intent must outlive any
 #: plausible restart gap - a week covers outages and long weekends. It
@@ -1208,6 +1212,38 @@ def _protective_order_expiry(order: Any) -> datetime | None:
     return created + _PROTECTIVE_ORDER_AGED_TTL
 
 
+def _partly_filled_target(parent: Any | None, stop: Any) -> Any | None:
+    """The still-working take-profit whose partial fill cancelled ``stop``, or ``None``.
+
+    Alpaca cancels the stop leg of a bracket the moment the take-profit fills
+    in part (paper, 2026-12-24, #920). A stop that filled itself, or whose
+    sibling did not fill, was cancelled for another reason.
+    """
+    if parent is None or (_order_filled_qty(stop) or 0.0) > 0.0:
+        return None
+    side = _order_side(stop) or _order_side(parent)
+    for member in (parent, *_order_legs(parent)):
+        if member is parent and _order_class_text(parent) != "oco":
+            continue
+        if (
+            "stop" not in _order_type(member)
+            and _order_side(member) == side
+            and _order_status(member) not in _SWEEP_GONE_LEG_STATUSES
+            and (_order_filled_qty(member) or 0.0) > 0.0
+        ):
+            return member
+    return None
+
+
+def _positive_limit_price(order: Any) -> float | None:
+    """The order's limit price, or ``None`` when it has none anybody can read."""
+    try:
+        price = parse_optional(_order_attr(order, "limit_price", None))
+    except MoneyParseError:
+        return None
+    return price if price is not None and price > 0 else None
+
+
 def _is_aged_policy_cancel(order: Any) -> bool:
     """Whether ``canceled`` provably means Alpaca's aged-order policy fired.
 
@@ -2079,6 +2115,10 @@ class AlpacaLiveAdapter(BaseLiveAdapter):
         # literal ``0.0`` would read as "just ran" and throttle the first
         # periodic pass forever.
         self._expired_stop_heal_last_run = float("-inf")
+        #: Symbols whose take-profit filled in part and that may have no stop
+        #: (#920): while any is here, every maintenance tick runs in full. A pass
+        #: takes them out before it works, so a fill during the pass stays.
+        self._partial_target_pending: set[str] = set()
         # Entry-parent cancels the broker accepted but that had not settled
         # when ``cancel_orders`` returned (still listed, or unreadable). The
         # parent can still fill partly and then settle ``canceled``, which
@@ -9900,7 +9940,8 @@ class AlpacaLiveAdapter(BaseLiveAdapter):
         every other canceled stop (alert-only, never healed); ``skipped``
         expired stops that failed a readability proof, so a silent skip can
         never hide a naked position again; ``done_for_day`` stops that resume
-        with the next session (#763).
+        with the next session (#763); ``partial_target`` stops Alpaca
+        cancelled because their take-profit filled in part (#920).
         """
         if "stop" not in _order_type(item):
             return
@@ -9926,11 +9967,17 @@ class AlpacaLiveAdapter(BaseLiveAdapter):
                 "canceled": [],
                 "skipped": [],
                 "done_for_day": [],
+                "partial_target": [],
             },
         )
         if parent is not None and not parent_filled:
             if status == "expired":
                 buckets["skipped"].append((parent, item, "parent_unfilled"))
+            return
+        if status == "canceled" and _partly_filled_target(parent, item) is not None:
+            # Before ``lost``: the rest of the target still reserves the shares, so
+            # a stop alone would be refused, whoever cancelled the old one.
+            buckets["partial_target"].append((parent, item))
             return
         lost = status == "expired" or _is_aged_policy_cancel(item)
         if not lost and status == "canceled":
@@ -10154,6 +10201,7 @@ class AlpacaLiveAdapter(BaseLiveAdapter):
         now = time.monotonic()
         due = (
             force
+            or bool(self._partial_target_pending)
             or now - self._expired_stop_heal_last_run
             >= _EXPIRED_STOP_HEAL_INTERVAL_SECONDS
         )
@@ -10161,12 +10209,15 @@ class AlpacaLiveAdapter(BaseLiveAdapter):
             await self._retry_refused_stops(full_pass=due)
         if not due:
             return
+        partial_targets = self._partial_target_pending
+        self._partial_target_pending = set()
         try:
             client = await self._require_trading_client()
             scan = await self._scan_protective_maintenance(client)
         except asyncio.CancelledError:
             raise
         except Exception as exc:  # except-kind: money-decision
+            self._partial_target_pending |= partial_targets
             if (
                 now - self._expired_stop_heal_scan_error_last_log
                 >= _EXPIRED_STOP_HEAL_INTERVAL_SECONDS
@@ -10197,7 +10248,10 @@ class AlpacaLiveAdapter(BaseLiveAdapter):
         work = {
             symbol: parts
             for symbol, parts in scan.items()
-            if any(parts.get(bucket) for bucket in ("lost", "expiring", "canceled", "skipped"))
+            if any(
+                parts.get(bucket)
+                for bucket in ("lost", "expiring", "canceled", "skipped", "partial_target")
+            )
         }
         if not work:
             self._expired_stop_heal_last_run = time.monotonic()
@@ -10220,6 +10274,8 @@ class AlpacaLiveAdapter(BaseLiveAdapter):
                     )
             except AccountOrderLockTimeoutError as exc:
                 lock_timed_out = True
+                if symbol in partial_targets or parts.get("partial_target"):
+                    self._partial_target_pending.add(symbol)
                 logger.warning(
                     "Alpaca protective-stop maintenance skipped %s: the "
                     "account order-placement lock stayed busy",
@@ -10236,6 +10292,8 @@ class AlpacaLiveAdapter(BaseLiveAdapter):
                 raise
             except Exception as exc:  # except-kind: money-decision
                 heal_failed = True
+                if symbol in partial_targets or parts.get("partial_target"):
+                    self._partial_target_pending.add(symbol)
                 await self._expired_stop_heal_alert(
                     symbol, "heal_error", {"error": repr(exc)}
                 )
@@ -10273,6 +10331,14 @@ class AlpacaLiveAdapter(BaseLiveAdapter):
             self._working_stop_protection_kind(item, symbol, position[0]) is not None
             for _parent, item in parts.get("done_for_day", [])
         )
+        partial_target = parts.get("partial_target", [])
+        # An older lost stop of the same position waits: the rest of the target
+        # still reserves the shares, and the step below covers them all.
+        if partial_target and not parts.get("done_for_day"):
+            lost = []
+        else:
+            lost = [*lost, *partial_target]
+            partial_target = []
         if lost and resumes:
             # #763: such a stop resumes with the next session and still
             # reserves the shares, but no open listing has to show it. A
@@ -10283,6 +10349,13 @@ class AlpacaLiveAdapter(BaseLiveAdapter):
                 symbol,
                 extra={"data": {"account_id": self.account_id, "symbol": symbol}},
             )
+            if parts.get("partial_target"):
+                await self._alert_uncovered_remainder(
+                    client,
+                    symbol,
+                    position,
+                    [str(_control_order_id(_order_attr(i, "id")) or "?") for _p, i in lost],
+                )
         elif lost and parts.get("done_for_day"):
             # Too small, or of an unreadable quantity: it does not protect the
             # position, but it resumes too, and a full-size stop beside it would
@@ -10304,6 +10377,15 @@ class AlpacaLiveAdapter(BaseLiveAdapter):
             )
         elif lost:
             await self._heal_lost_stop(client, symbol, position, lost)
+        if partial_target and not await self._replace_expiring_stop(
+            client,
+            symbol,
+            position,
+            partial_target,
+            purpose=_REPLACE_PURPOSE_PARTIAL_TARGET,
+        ):
+            # Until the replacement stands, every tick looks again.
+            self._partial_target_pending.add(symbol)
         expiring = parts.get("expiring", [])
         if expiring:
             await self._replace_expiring_stop(client, symbol, position, expiring)
@@ -11680,6 +11762,29 @@ class AlpacaLiveAdapter(BaseLiveAdapter):
                 prices.add(price)
         return sorted(prices)
 
+    async def _alert_uncovered_remainder(
+        self,
+        client: Any,
+        symbol: str,
+        position: tuple[float, str],
+        leg_ids: list[str],
+    ) -> None:
+        """ERROR when the working stops cover less than the position (#920).
+
+        Another bracket's stop reads as protection of the whole symbol, so a
+        partly filled target beside it would leave its shares bare unseen.
+        """
+        qty, side = position
+        candidates = await self._exit_protection_candidates(client, symbol, side)
+        stops = [c for c in candidates if _exit_protection_kind(c) == "stop"]
+        uncovered = abs(qty) - _covered_exit_protection_qty(stops)
+        if uncovered > self.position_qty_tolerance(symbol):
+            await self._expired_stop_heal_alert(
+                symbol,
+                "partial_target_uncovered",
+                {"leg_order_ids": leg_ids, "uncovered_qty": uncovered, "broker_qty": qty},
+            )
+
     async def _replace_expiring_stop(
         self,
         client: Any,
@@ -11708,6 +11813,12 @@ class AlpacaLiveAdapter(BaseLiveAdapter):
         oversized. Only the audit outcome and the log level of a successful
         placement differ - a resize is routine, not a lost order. Returns
         whether the replacement was placed.
+
+        For a partly filled take-profit (#920) the stop is already gone and
+        the rest of the target holds the shares: the target is what gets
+        cancelled, and the position is bare, so the price is judged as for a
+        lost stop - placed without a usable quote, closed at market when the
+        stop is already through it.
         """
         if purpose not in _REPLACE_PURPOSES:
             # An unknown purpose must not silently inherit either log level:
@@ -11747,15 +11858,32 @@ class AlpacaLiveAdapter(BaseLiveAdapter):
             item=order,
             ignore_working_ids=frozenset({order_id}),
         )
+        partial_target = purpose == _REPLACE_PURPOSE_PARTIAL_TARGET
+        if partial_target and status == "protected":
+            await self._alert_uncovered_remainder(client, symbol, position, leg_ids)
         if status != "ok" or ctx is None:
             return False
+        cancel_id = order_id
+        target: Any | None = None
+        target_rests_for_day = False
+        if partial_target:
+            target = _partly_filled_target(parent, order)
+            target_id = _control_order_id(_order_attr(target, "id"))
+            if target_id is None or _usable_stop_price(order) is None:
+                await self._expired_stop_heal_alert(
+                    symbol, "partial_target_unreadable", {"leg_order_ids": leg_ids}
+                )
+                return False
+            cancel_id = target_id
+            # No open listing has to show an order that is done for the day.
+            target_rests_for_day = _order_status(target) == "done_for_day"
         # The candidate itself must still be resting in the fresh book.
-        still_working = any(
-            _control_order_id(_order_attr(candidate, "id")) == order_id
+        still_working = target_rests_for_day or any(
+            _control_order_id(_order_attr(candidate, "id")) == cancel_id
             for book_order in ctx["working"]
             for candidate in (book_order, *_order_legs(book_order))
         )
-        if not still_working:
+        if not still_working and not partial_target:
             try:
                 still_working = await self._oco_leg_rests(
                     client, symbol, parent, order_id
@@ -11815,6 +11943,9 @@ class AlpacaLiveAdapter(BaseLiveAdapter):
             )
             return False
         take_profit_price = tp_candidates[0] if tp_candidates else None
+        if target_rests_for_day:
+            # Not in the working book, so not among the candidates above.
+            take_profit_price = _positive_limit_price(target)
         # B2: never cancel a working stop into a through-market print, a
         # closed session, or on a quote we cannot trust. The replacement at
         # the same level would be rejected - or fill at once - where the
@@ -11827,14 +11958,24 @@ class AlpacaLiveAdapter(BaseLiveAdapter):
         stop_price = _usable_stop_price(order)
         if stop_price is None:
             return False
+        close_at_market = False
+        if partial_target:
+            decision = await self._heal_price_decision(
+                symbol, position[1], stop_price, leg_order_ids=leg_ids
+            )
+            if decision is None:
+                return False
+            close_at_market = decision == "close"
         defer_reason: str | None = None
-        bid, ask, quote_unusable = await self._heal_usable_quote(symbol)
-        if quote_unusable is not None:
-            defer_reason = f"no usable quote ({quote_unusable})"
-        elif stop_is_through_market(position[1], stop_price, bid=bid, ask=ask):
-            defer_reason = "recorded stop is through the market"
-        elif self._heal_market_state(symbol) != "open":
-            defer_reason = "venue session is not open"
+        quote_unusable: str | None = None
+        if not partial_target:
+            bid, ask, quote_unusable = await self._heal_usable_quote(symbol)
+            if quote_unusable is not None:
+                defer_reason = f"no usable quote ({quote_unusable})"
+            elif stop_is_through_market(position[1], stop_price, bid=bid, ask=ask):
+                defer_reason = "recorded stop is through the market"
+            elif self._heal_market_state(symbol) != "open":
+                defer_reason = "venue session is not open"
         if defer_reason is not None:
             extra_data = {
                 "account_id": self.account_id,
@@ -11938,9 +12079,9 @@ class AlpacaLiveAdapter(BaseLiveAdapter):
             },
         )
         try:
-            await self._cancel_one(client, order_id)
+            await self._cancel_one(client, cancel_id)
         except Exception as exc:  # except-kind: money-decision
-            if await self._cancel_already_gone(client, order_id):
+            if await self._cancel_already_gone(client, cancel_id):
                 return False
             await self._expired_stop_heal_alert(
                 symbol,
@@ -12014,6 +12155,19 @@ class AlpacaLiveAdapter(BaseLiveAdapter):
             )
             return False
         position = (qty, "sell" if qty > 0 else "buy")
+        if close_at_market:
+            # The target has left the book and the position is fresh. Should the
+            # close fail, the intent above lets the next pass decide again.
+            await self._heal_close_at_market(
+                client,
+                symbol,
+                position,
+                ctx["entry_signal_id"],
+                stop_price,
+                order_id,
+                leg_order_ids=leg_ids,
+            )
+            return False
         nested_lookup = False
         if take_profit_price is not None:
             # Stop AND take-profit go back as ONE ``oco`` order through the
@@ -12040,11 +12194,10 @@ class AlpacaLiveAdapter(BaseLiveAdapter):
                 abs(qty),
                 signal_id=order_id,
             )
-            outcome = (
-                "oco_resized_to_position"
-                if purpose == _REPLACE_PURPOSE_RESIZE
-                else "oco_replaced_before_aged_cancel"
-            )
+            outcome = {
+                _REPLACE_PURPOSE_RESIZE: "oco_resized_to_position",
+                _REPLACE_PURPOSE_PARTIAL_TARGET: "oco_replaced_after_partial_take_profit",
+            }.get(purpose, "oco_replaced_before_aged_cancel")
             nested_lookup = True
         else:
             request = await self._build_reprotect_request(
@@ -13269,6 +13422,10 @@ class AlpacaLiveAdapter(BaseLiveAdapter):
                     broker_order_id=broker_order_id,
                     event=event,
                 )
+                if event == "partial_fill" and "stop" not in _order_type(order):
+                    # Alpaca just cancelled this position's stop (#920): the next
+                    # maintenance tick acts instead of the next heal interval.
+                    self._partial_target_pending.add(_order_symbol(order))
                 return
 
             try:
