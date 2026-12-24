@@ -298,3 +298,13 @@ def test_a_failed_scan_keeps_the_symbol_due(monkeypatch) -> None:
     monkeypatch.setattr(adapter, "_scan_protective_maintenance", _fails)
     _run_heal(adapter)
     assert adapter._partial_target_pending == {SYMBOL}
+
+
+def test_a_target_whose_id_cannot_be_read_is_reported(monkeypatch, caplog) -> None:
+    client, adapter, _, _, target = _bare_remainder(monkeypatch)
+    target.id = None
+    with caplog.at_level("ERROR"):
+        _run_heal(adapter)
+    assert client.cancelled == []
+    assert client.submitted == []
+    assert "partial_target_unreadable" in _reasons(caplog)

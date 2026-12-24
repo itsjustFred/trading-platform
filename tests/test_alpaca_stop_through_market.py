@@ -629,6 +629,31 @@ def test_a_recovered_market_covers_what_an_exit_left_unsold(
     assert [o for o in world.broker.resting if o.stop_price or o.legs] == stops
 
 
+def test_the_retry_of_a_refused_stop_survives_a_used_up_order_id(world, monkeypatch) -> None:
+    """Alpaca never takes a client order id twice, also not after its order died."""
+    world.persist_marker(refused_stops=[{"stop_price": STOP, "qty": QTY}])
+    world.move_back()
+    world.new_adapter()
+    real_submit = world.broker.submit_order
+    first: list[str] = []
+
+    def _dead_on_arrival(order_data: Any = None):
+        order = real_submit(order_data)
+        for item in (order, *order.legs):
+            item.status = OrderStatus.CANCELED
+        first.append(str(order.client_order_id))
+        return order
+
+    monkeypatch.setattr(world.broker, "submit_order", _dead_on_arrival)
+    world.tick()
+    monkeypatch.setattr(world.broker, "submit_order", real_submit)
+    world.tick()
+
+    (order,) = world.broker.resting
+    assert float(order.qty) == QTY
+    assert str(order.client_order_id) != first[0]
+
+
 def _exit_dies_after_its_stop_went_back(world: _World) -> None:
     """The stop for the planned 300 works; then the 79-share exit dies unfilled."""
     world.rest_bracket()
@@ -1205,7 +1230,9 @@ def test_an_unreadable_record_is_not_acted_on(rows) -> None:
     assert parse_refused_stops({"refused_stops": rows}) == []
 
 
-@pytest.mark.parametrize(("status", "refused"), [(422, True), (403, True), (500, False), (503, False)])
+@pytest.mark.parametrize(
+    ("status", "refused"), [(422, True), (403, True), (500, False), (503, False)]
+)
 def test_a_server_error_is_not_a_refusal(status, refused) -> None:
     """After a 5xx the order may be working, so nothing may be sold beside it."""
     assert alpaca_module._broker_refused_order(_api_error(1, "x", status)) is refused
