@@ -50,7 +50,7 @@ def test_approval_is_bound_to_file_hash(tmp_path):
 
 def test_loader_executes_approved_bytes_even_if_path_changes_after_check(tmp_path, monkeypatch):
     import runner.approval_gate as gate
-    from shared.strategy_registry import load_strategy_module
+    from runner.approval_gate import load_strategy_module
 
     strategy = tmp_path / "demo.py"
     strategy.write_text("VALUE = 'approved'\n", encoding="utf-8")
@@ -285,8 +285,8 @@ def _approved_generated(tmp_path, text):
 
 
 def _both_loaders(tmp_path):
+    from runner.approval_gate import load_strategy_module as registry_load
     from runner.engines.native_adapter import load_strategy_module as native_load
-    from shared.strategy_registry import load_strategy_module as registry_load
 
     return {
         "registry": lambda path: registry_load(path, tmp_path),

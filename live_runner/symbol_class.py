@@ -3,40 +3,28 @@
 Classification is by *asset class*, never by string shape alone. ``endswith("USD")``
 is wrong in both directions: it misses nothing it should catch but would send any
 equity ticker ending in ``USD`` to the crypto feed. A crypto pair is therefore
-recognised only when its base currency is in :data:`CRYPTO_BASES`, which is an
-offline allowlist (issue #122, option 2) and has to be maintained when Alpaca lists a
+recognised only when its base currency is in
+:data:`shared.alpaca_symbols.ALPACA_CRYPTO_BASES`, which is an offline allowlist (issue #122, option 2) and has to be maintained when Alpaca lists a
 new coin.
 
 Anything that cannot be classified raises :class:`UnclassifiableSymbolError`. Callers
 must refuse to subscribe / fetch rather than fall back to the stock feed, because a
 crypto pair routed to the stock feed silently produces no data.
 
-The quote currencies come from :mod:`shared.alpaca_symbols` (one list for the fee
-backfill and this routing), while the base allowlist stays local: it is the
-intentional difference that makes an unknown base fail closed here.
+The quote currencies and the equity-ticker rule come from :mod:`shared.alpaca_symbols`
+(one definition for the fee backfill and this routing). Only this module applies the
+base allowlist: it is the intentional difference that makes an unknown base fail
+closed here, while the fee backfill accepts any base.
 """
 
 from __future__ import annotations
 
 import re
 
-from shared.alpaca_symbols import CRYPTO_QUOTES
+from shared.alpaca_symbols import ALPACA_CRYPTO_BASES, CRYPTO_QUOTES, US_EQUITY_TICKER_RE
 
 AssetClass = str  # "crypto" | "stock"
 
-# Base currencies tradable on Alpaca crypto. Keep sorted.
-CRYPTO_BASES: frozenset[str] = frozenset(
-    {
-        "AAVE", "ADA", "ARB", "AVAX", "BAT", "BCH", "BTC", "CRV", "DOGE", "DOT",
-        "ETH", "GRT", "LINK", "LTC", "MKR", "PEPE", "SHIB", "SOL", "SUSHI",
-        "TRUMP", "UNI", "XRP", "XTZ", "YFI",
-    }
-)
-
-# US equity tickers are at most 5 letters, optionally with a share-class suffix
-# (BRK.B, BRK-B) — same rule as shared/alpaca_symbols.py, so a holding the fee
-# backfill proves to be an equity is also routed to the stock feed here.
-_EQUITY_RE = re.compile(r"^[A-Z]{1,5}(?:[.\-][A-Z]{1,2})?$")
 _PAIR_RE = re.compile(r"^([A-Z0-9]{2,10})[/-]([A-Z]{3,4})$")
 
 
@@ -51,7 +39,7 @@ def _is_known_pair(base: str, quote: str) -> bool:
     ``BTCBTC`` spelling) is not a listed pair, so subscribing it would be a silent
     no-data feed — the failure mode this module exists to prevent.
     """
-    return base != quote and base in CRYPTO_BASES and quote in CRYPTO_QUOTES
+    return base != quote and base in ALPACA_CRYPTO_BASES and quote in CRYPTO_QUOTES
 
 
 def _split_crypto(symbol: str) -> tuple[str, str] | None:
@@ -77,7 +65,7 @@ def classify_symbol(symbol: str) -> AssetClass:
         return "crypto"
     # A share-class equity (BRK-B) carries the same separator as a pair, so the
     # equity rule has to be applied before the "looks like a pair" refusal.
-    if _EQUITY_RE.match(normalized):
+    if US_EQUITY_TICKER_RE.match(normalized):
         return "stock"
     if "/" in normalized or "-" in normalized:
         raise UnclassifiableSymbolError(

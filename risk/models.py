@@ -46,16 +46,27 @@ def _finite_fraction(value: Any, field_name: str) -> float:
     return numeric
 
 
-def _optional_finite_float(value: Any, field_name: str) -> float | None:
-    if value is None:
-        return None
-    return _finite_float(value, field_name)
-
-
 def _optional_finite_positive(value: Any, field_name: str) -> float | None:
     if value is None:
         return None
     return _finite_positive(value, field_name)
+
+
+#: ``TradeSignal.metadata`` key a signal producer declares its take-profit policy under.
+TAKE_PROFIT_POLICY_METADATA_KEY = "take_profit_policy"
+
+#: Explicit unbounded-take-profit policy (C1 owner decision). Set ONLY by
+#: the originating processor (RocketFuel exits on the opposite signal) —
+#: never inferred. Matched via :func:`is_unbounded_tp`, not string
+#: comparison scattered across daemon + adapters (pre-mortem PM2).
+UNBOUNDED_TP_POLICY = "unbounded_exit_on_opposite_signal"
+
+
+def is_unbounded_tp(metadata: object) -> bool:
+    """Whether signal metadata declares the explicit unbounded-TP policy."""
+    if not isinstance(metadata, dict):
+        return False
+    return str(metadata.get(TAKE_PROFIT_POLICY_METADATA_KEY) or "") == UNBOUNDED_TP_POLICY
 
 
 def _parse_bool(value: Any, field_name: str) -> bool:

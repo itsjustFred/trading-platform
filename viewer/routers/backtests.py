@@ -988,21 +988,29 @@ def _claims_result(row: dict[str, Any]) -> bool:
     return str(row.get("status") or "") in {"ok", "skipped_existing"}
 
 
-def _with_accounting(row: dict[str, Any]) -> dict[str, Any]:
+def _row_artifact(row: dict[str, Any]) -> str:
+    """The artifact path a grid row names, or ``""``."""
+    return str(row.get("output") or "").strip()
+
+
+def _with_accounting(
+    row: dict[str, Any], identities: dict[str, dict[str, Any] | None]
+) -> dict[str, Any]:
     """``row`` plus the accounting its numbers were computed under.
 
-    Read from the artifact on every request, never from the summary file: that
-    file can be older than the accounting this viewer runs.
+    ``identities`` are the artifacts' own, keyed by path. The summary file's word
+    is not used: it can be older than the accounting this viewer runs.
     """
     if not _claims_result(row):
         return {**row, "accounting": None}
-    output = str(row.get("output") or "").strip()
-    identity = _artifact_identity(Path(output)) if output else None
-    return {**row, "accounting": _accounting_info(identity)}
+    return {**row, "accounting": _accounting_info(identities.get(_row_artifact(row)))}
 
 
 def _stale_grid_findings(
-    rows: list[dict[str, Any]], *, source: str
+    rows: list[dict[str, Any]],
+    *,
+    source: str,
+    identities: dict[str, dict[str, Any] | None] | None = None,
 ) -> list[dict[str, Any]]:
     """Re-verify every served grid row against the data its numbers came from.
 
@@ -1012,7 +1020,7 @@ def _stale_grid_findings(
     have read, see ``runner/grid_identity.py``); this re-stats those files, so
     a re-downloaded or rewritten frame -- or a cell whose identity was never
     stamped, which is equally unknowable -- is reported instead of served as
-    current.
+    current. ``identities`` collects the identities read on the way, by path.
     """
     findings: list[dict[str, Any]] = []
     for row in rows:
@@ -1024,7 +1032,7 @@ def _stale_grid_findings(
         # turn a loud failure into an outage.
         if not _claims_result(row):
             continue
-        output = str(row.get("output") or "").strip()
+        output = _row_artifact(row)
         if not output:
             continue
         label = ":".join(
@@ -1037,7 +1045,10 @@ def _stale_grid_findings(
                 {"row": label or output, "output": output, "reason": "artifact is gone"}
             )
             continue
-        reason = data_staleness_reason(_artifact_identity(artifact))
+        identity = _artifact_identity(artifact)
+        if identities is not None:
+            identities[output] = identity
+        reason = data_staleness_reason(identity)
         if reason:
             findings.append(
                 {"row": label or output, "output": output, "reason": reason}
@@ -1052,18 +1063,17 @@ def _stale_grid_findings(
         )
     return findings
 
-def _refuse_stale_grid_rows(
-    rows: list[dict[str, Any]], *, source: str
-) -> None:
-    """409 on a stale grid instead of a table that looks current.
+def _fresh_grid_rows(rows: list[dict[str, Any]], *, source: str) -> list[dict[str, Any]]:
+    """The rows with their ``accounting``, or 409 on a stale grid.
 
     A warning would leave the trap armed: the operator still sees a Sharpe
     ranking and no reason to doubt it. The refusal names the rows and the
     reason so the fix ("re-run the grid") is obvious.
     """
-    findings = _stale_grid_findings(rows, source=source)
+    identities: dict[str, dict[str, Any] | None] = {}
+    findings = _stale_grid_findings(rows, source=source, identities=identities)
     if not findings:
-        return
+        return [_with_accounting(row, identities) for row in rows]
     raise HTTPException(
         status_code=409,
         detail={
@@ -1087,9 +1097,9 @@ def _matrix_summary_payload() -> dict[str, Any]:
     except (json.JSONDecodeError, OSError) as exc:
         raise HTTPException(status_code=500, detail=_vh._internal_error_detail(exc, "matrix summary")) from exc
     runs = [row for row in payload.get("runs", []) if isinstance(row, dict)]
-    _refuse_stale_grid_rows(runs, source="matrix summary")
+    runs = _fresh_grid_rows(runs, source="matrix summary")
     if "runs" in payload:
-        payload["runs"] = [_with_accounting(row) for row in runs]
+        payload["runs"] = runs
     # A path, not an open file: these are informational strings describing where
     # the results would be, so a run that produced no CSV yet still answers. The
     # routes that serve them go through _checked_matrix_result.
@@ -1122,7 +1132,7 @@ def _load_matrix_grid_overview_payload() -> dict[str, Any]:
     if not isinstance(payload, dict):
         raise HTTPException(status_code=500, detail="Invalid matrix grid overview payload")
     rows = [row for row in payload.get("rows", []) if isinstance(row, dict)]
-    _refuse_stale_grid_rows(rows, source="matrix grid overview")
+    payload["rows"] = _fresh_grid_rows(rows, source="matrix grid overview")
     payload["api_source"] = str(path)
     return payload
 
@@ -1134,7 +1144,7 @@ def _matrix_row_backtest_id(row: dict[str, Any]) -> str:
     return run_id
 
 def _matrix_grid_row_with_trades(row: dict[str, Any], *, trades_limit: int) -> dict[str, Any]:
-    enriched = _with_accounting(row)
+    enriched = dict(row)
     backtest_id = _matrix_row_backtest_id(row)
     if backtest_id:
         enriched["backtest_id"] = backtest_id

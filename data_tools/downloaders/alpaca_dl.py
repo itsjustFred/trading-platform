@@ -17,8 +17,15 @@ from typing import Any
 
 import pandas as pd
 
-from data_tools.downloaders.base import Downloader, DownloadResult, SourceMeta
+from data_tools.downloaders.base import (
+    Downloader,
+    DownloadResult,
+    SourceMeta,
+    parse_csv_list,
+    to_utc_timestamp,
+)
 from shared import ohlcv_store, venue_calendar
+from shared.booleans import parse_bool_env
 from shared.constants import DATA_DIR, normalize_timeframe
 
 logger = logging.getLogger(__name__)
@@ -47,8 +54,6 @@ def _alpaca_trading_base_url() -> str:
     standard = os.environ.get("APCA_API_BASE_URL", "").strip()
     if standard:
         return standard.rstrip("/")
-    from live_runner.accounts_env import parse_bool_env
-
     paper = parse_bool_env("ALPACA_PAPER", os.environ.get("ALPACA_PAPER"), default=True)
     return ALPACA_TRADING_BASE_URLS[paper]
 
@@ -80,21 +85,6 @@ def _normalize_supported_timeframe(value: str) -> str:
             f"Unsupported timeframe '{value}'. Supported: {sorted(set(TIMEFRAME_MAP.values()))}"
         )
     return canonical
-
-
-def _to_utc_timestamp(value: str | None) -> pd.Timestamp | None:
-    if value is None or not str(value).strip():
-        return None
-    ts = pd.to_datetime(value, utc=True, errors="raise")
-    if isinstance(ts, pd.DatetimeIndex):
-        if len(ts) == 0:
-            return None
-        return pd.Timestamp(ts[0])
-    return pd.Timestamp(ts)
-
-
-def _parse_csv_list(raw: str) -> list[str]:
-    return [item.strip() for item in str(raw or "").split(",") if item.strip()]
 
 
 def fetch_alpaca_exchange_calendar(
@@ -282,8 +272,8 @@ class AlpacaDownloader(Downloader):
         canonical_tf = _normalize_supported_timeframe(timeframe)
         out_path = self._make_us_equity_output_path(output_dir, normalized_symbol, canonical_tf)
 
-        parsed_start = _to_utc_timestamp(self._resolve_resume_start(out_path, start) or start)
-        parsed_end = _to_utc_timestamp(end)
+        parsed_start = to_utc_timestamp(self._resolve_resume_start(out_path, start) or start)
+        parsed_end = to_utc_timestamp(end)
         if parsed_start is not None and parsed_end is not None and parsed_start > parsed_end:
             raise ValueError("start must be <= end")
 
@@ -447,8 +437,8 @@ def main() -> None:
     downloader = AlpacaDownloader()
     output_dir = Path(args.output).expanduser().resolve()
 
-    symbols = [item.upper() for item in _parse_csv_list(args.symbols)]
-    timeframes = _parse_csv_list(args.timeframes)
+    symbols = [item.upper() for item in parse_csv_list(args.symbols)]
+    timeframes = parse_csv_list(args.timeframes)
     if not symbols:
         parser.error("--symbols must include at least one symbol")
     if not timeframes:

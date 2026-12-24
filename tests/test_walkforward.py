@@ -1081,6 +1081,62 @@ def test_walkforward_marks_short_oos_window_insufficient(tmp_path: Path) -> None
     assert result["summary"]["n_profitable_folds"] == 0
 
 
+#: Spelled out rather than imported, so dropping a key from the production set fails here.
+_WITHHELD_OOS_KEYS = {
+    "sharpe_ratio",
+    "sharpe",
+    "sortino_ratio",
+    "sortino",
+    "calmar_ratio",
+    "calmar",
+    "max_drawdown_pct",
+    "max_drawdown",
+    "psr",
+    "deflated_sharpe_ratio",
+}
+
+
+class _SparseOosEngineWithRiskMetrics(_SparseOosEngine):
+    """Sparse OOS engine whose stats carry every risk metric that must be withheld."""
+
+    default_signal_exit_fill = "next_open"
+
+    def run(
+        self, config: BacktestConfig, strategy_path: str, progress_callback=None
+    ) -> BacktestResult:
+        result = super().run(config, strategy_path, progress_callback)
+        result.stats = {**result.stats, **dict.fromkeys(_WITHHELD_OOS_KEYS, 0.9)}
+        return result
+
+
+def test_walkforward_withholds_every_risk_metric_the_optimizer_withholds(
+    tmp_path: Path,
+) -> None:
+    """#133: an undersized OOS fold must not leak PSR/DSR through ``oos_stats``.
+
+    The walk-forward fold and the optimizer's final holdout drop the same
+    risk-adjusted ratios: a PSR measured on five daily observations reads as a
+    measured verdict while it is noise.
+    """
+    result = wf_module.run_walkforward(
+        strategy="strategies/example.py",
+        engine=_SparseOosEngineWithRiskMetrics(),
+        symbols=["SPY"],
+        timeframe="1d",
+        start="2020-01-01",
+        end="2021-06-30",
+        train_months=12,
+        test_months=1,
+        step_months=6,
+        output_dir=tmp_path / "walkforward_results",
+    )
+
+    for fold in result["folds"]:
+        assert fold["oos_status"] == "insufficient_oos_bars"
+        assert not _WITHHELD_OOS_KEYS & fold["oos_stats"].keys()
+        assert "total_trades" in fold["oos_stats"]
+
+
 # ─── #431: per-run rule sets ────────────────────────────────────────────────
 
 _WF_RULES = {"loss_breaker": {"daily_loss_fraction": 0.03}}

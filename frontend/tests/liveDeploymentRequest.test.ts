@@ -80,7 +80,7 @@ test("an invalid risk value blocks the request and is keyed by the risk field", 
 });
 
 test("the deployment names the strategy the way the daemon resolves it", () => {
-  // live_runner/promotion.py::strategy_target refuses a path: a deployment
+  // runner/promotion_enforcement.py::strategy_target refuses a path: a deployment
   // stored as "ref_bracket_long/ref_bracket_long.py" is ACTIVE but never trades.
   assert.equal(liveStrategyName("ref_bracket_long/ref_bracket_long.py"), "ref_bracket_long");
   assert.equal(liveStrategyName(" donchian/donchian.py "), "donchian");

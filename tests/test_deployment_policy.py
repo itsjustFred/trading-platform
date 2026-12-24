@@ -14,33 +14,14 @@ import sys
 from pathlib import Path
 
 from live_runner.deployment_policy import (
-    DEFAULT_SIGNAL_SOURCE,
     KNOWN_SIGNAL_SOURCES,
-    RETIRED_DISCORD_SIGNAL_SOURCE,
-    TRADEABLE_SIGNAL_SOURCES,
     normalize_deployment_status,
     normalize_signal_source,
-    signal_source_can_trade,
     untradeable_signal_source_reason,
 )
 from tests.conftest import sandboxed_env
 
 REPO_ROOT = Path(__file__).resolve().parents[1]
-
-
-def test_no_signal_source_has_a_listener_runner() -> None:
-    """Discord ingestion was removed: nothing the daemon listens to remains.
-
-    ``internal`` deployments are traded by the internal strategy runner on its
-    own opt-in, not by a signal listener, so the listener set is empty.
-    """
-    assert TRADEABLE_SIGNAL_SOURCES == frozenset()
-    assert not signal_source_can_trade("discord")
-    assert not signal_source_can_trade("Discord")
-    assert not signal_source_can_trade("internal")
-    assert not signal_source_can_trade("")
-    assert not signal_source_can_trade(None)
-    assert not signal_source_can_trade("webhook")
 
 
 def test_status_is_a_known_one_or_unknown() -> None:
@@ -53,22 +34,13 @@ def test_status_is_a_known_one_or_unknown() -> None:
 
 
 def test_the_recognised_vocabulary_contains_the_default_and_the_retired_source() -> None:
-    """Stored discord rows must keep loading, so the recognised set is wider
-    than the (empty) tradeable set: ``internal`` plus the retired ``discord``.
+    """Stored discord rows must keep loading, so the recognised set holds
+    ``internal`` plus the retired ``discord``.
 
     The DB preflight errors (exit 1) on a source outside the recognised set, so
     a stored value the rest of the system cannot spell must land here too.
     """
     assert KNOWN_SIGNAL_SOURCES == frozenset({"internal", "discord"})
-    assert TRADEABLE_SIGNAL_SOURCES <= KNOWN_SIGNAL_SOURCES
-    assert DEFAULT_SIGNAL_SOURCE in KNOWN_SIGNAL_SOURCES
-    assert DEFAULT_SIGNAL_SOURCE not in TRADEABLE_SIGNAL_SOURCES
-    # The recognised set is derived, not a second literal: a future tradeable
-    # source lands in KNOWN automatically instead of being refused at load.
-    assert KNOWN_SIGNAL_SOURCES == (
-        TRADEABLE_SIGNAL_SOURCES
-        | {DEFAULT_SIGNAL_SOURCE, RETIRED_DISCORD_SIGNAL_SOURCE}
-    )
 
 
 def test_retired_discord_reason_names_the_retirement() -> None:

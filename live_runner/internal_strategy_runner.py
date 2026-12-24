@@ -40,7 +40,7 @@ downtime. Bars that closed while the daemon was down are stale by definition
 and are never backfilled with orders.
 
 Signal semantics: the same strategy file is loaded through
-``live_runner.promotion.strategy_target`` (the file the promotion gate binds),
+``runner.promotion_enforcement.strategy_target`` (the file the promotion gate binds),
 parameters are ``STRATEGY_META["parameters"]`` defaults merged exactly like
 ``resolve_strategy_parameters(path, None)``, and the call/normalization is the
 native engine's own ``TradeEngine._call_strategy`` /
@@ -143,9 +143,9 @@ from live_runner.account_order_lock import (
     account_order_placement,
 )
 from live_runner.base_adapter import (
-    UNBOUNDED_TP_POLICY,
     BaseLiveAdapter,
     adapter_implements,
+    read_account_type,
 )
 from live_runner.exit_signals import (
     FULL_EXIT,
@@ -178,19 +178,19 @@ from live_runner.pending_entries import (
     pending_entry_spec,
     superseded_pending_signal_ids,
 )
-from live_runner.promotion import (
+from live_runner.shutdown import BrokerMutationGate
+from live_runner.signal_sources.execution_timing import timeframe_seconds
+from live_runner.symbol_class import classify_symbol
+from risk.models import TAKE_PROFIT_POLICY_METADATA_KEY, UNBOUNDED_TP_POLICY, TradeSignal
+from runner.approval_gate import load_strategy_module, strategy_source_bytes
+from runner.engine_pkg.orders import OrderType
+from runner.engine_pkg.trading_engine import TRADE_ENGINE_MAX_POSITIONS, TradeEngine
+from runner.engines.base import resolve_strategy_parameters
+from runner.promotion_enforcement import (
     STRATEGY_PARAMETERS_KEY,
     deployment_signal_processor_name,
     strategy_target,
 )
-from live_runner.shutdown import BrokerMutationGate
-from live_runner.signal_sources.execution_timing import timeframe_seconds
-from live_runner.symbol_class import classify_symbol
-from risk.models import TradeSignal
-from runner.approval_gate import strategy_source_bytes
-from runner.engine_pkg.orders import OrderType
-from runner.engine_pkg.trading_engine import TRADE_ENGINE_MAX_POSITIONS, TradeEngine
-from runner.engines.base import resolve_strategy_parameters
 from runner.run_request import EngineRunRequest, build_backtest_config
 from shared import loaded_code, venue_calendar
 from shared.alpaca_symbols import crypto_pair_key
@@ -199,7 +199,6 @@ from shared.db.core import DATA_DIR
 from shared.logging import get_logger
 from shared.models import VALID_TIMEFRAMES, LiveDeploymentConfig
 from shared.money import is_bool_value
-from shared.strategy_registry import load_strategy_module
 
 logger = get_logger("live-runner")
 
@@ -452,7 +451,7 @@ async def _multi_lot_cap_refusal(
     """
     if cap <= 1:
         return None
-    source = _adapter_calendar_source(adapter)
+    source = adapter.broker_name
     if source == "alpaca":
         return (
             f"{MAX_OPEN_PER_SYMBOL_KEY}={cap} is refused on Alpaca accounts "
@@ -461,7 +460,7 @@ async def _multi_lot_cap_refusal(
             "or wait for #417; entries are disabled, exits still evaluated."
         )
     if source == "ctrader":
-        account_type = await _adapter_account_type(adapter)
+        account_type = await read_account_type(adapter)
         if account_type != "hedged":
             return (
                 f"{MAX_OPEN_PER_SYMBOL_KEY}={cap} is refused on cTrader "
@@ -562,20 +561,6 @@ def _symbols_without_proven_foreign(
     }
 
 
-async def _adapter_account_type(adapter: BaseLiveAdapter) -> str | None:
-    """The adapter's proven account type, or ``None`` when it cannot say.
-
-    ``BaseLiveAdapter.account_type`` is the fail-closed probe: the base
-    default answers ``None`` and a raising override is unreadable, never
-    hedging. Kept as the runner's local name for the tri-state the cap
-    refusal message reports (``netted`` vs ``unreadable``).
-    """
-    try:
-        return await adapter.account_type()
-    except Exception:  # except-kind: money-decision
-        return None
-
-
 def _deployment_may_hold_positions(deployment: LiveDeploymentConfig) -> bool:
     """Whether the deployment can still have exposure at the broker.
 
@@ -642,16 +627,6 @@ def _symbol_shared_with_sibling(
     )
     covering.discard(deployment_id)
     return bool(covering)
-
-
-def _adapter_calendar_source(adapter: BaseLiveAdapter) -> str:
-    """Broker cache namespace for venue-calendar resolution."""
-    name = type(adapter).__name__.lower()
-    if "alpaca" in name:
-        return "alpaca"
-    if "ctrader" in name:
-        return "ctrader"
-    return ""
 
 
 def _next_session_open(
@@ -2269,7 +2244,7 @@ class InternalStrategyRunner:
         """
         if not adapter_implements(adapter, BaseLiveAdapter.resolve_owned_positions):
             return held
-        if (await _adapter_account_type(adapter)) != "hedged":
+        if (await read_account_type(adapter)) != "hedged":
             return held
         deployment_id = str(deployment.id)
         account_id = str(deployment.account_id)
@@ -2562,7 +2537,7 @@ class InternalStrategyRunner:
         Only successes are cached: a transient resolution failure must not
         disable the symbol until a restart — the next tick retries.
         """
-        source = _adapter_calendar_source(adapter)
+        source = adapter.broker_name
         key = (source, symbol.upper())
         if key in self._calendars:
             return self._calendars[key]
@@ -3320,7 +3295,7 @@ class InternalStrategyRunner:
                     # No TP level: the strategy's own exits signal is its exit
                     # mechanism — the same unbounded-TP policy the promotion
                     # path stamps for Discord signals without a target.
-                    entry_metadata["take_profit_policy"] = UNBOUNDED_TP_POLICY
+                    entry_metadata[TAKE_PROFIT_POLICY_METADATA_KEY] = UNBOUNDED_TP_POLICY
                 entry_metadata["idempotency_key"] = _intent_idempotency_key(
                     deployment, symbol, timeframe, close_time, kind=f"entry:{direction}"
                 )
@@ -3789,7 +3764,7 @@ class InternalStrategyRunner:
             # position its entry opened, so the lots are needed for exits
             # even at cap 1 - the untargeted fallback cannot prove a position
             # there. Unreadable or non-hedging accounts keep the #382 shape.
-            hedged_book = (await _adapter_account_type(adapter)) == "hedged"
+            hedged_book = (await read_account_type(adapter)) == "hedged"
             # #382: when more than one position lot may be open for a symbol -
             # or when entries are disabled so the counts were never read - a
             # strategy exit must close every lot: one targeted exit per filled

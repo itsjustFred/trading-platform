@@ -18,9 +18,10 @@ from types import SimpleNamespace
 import pytest
 
 from live_runner import daemon
+from live_runner.deployment_validation import validate_live_deployment_trailing_mode
 from shared.db.live_models import LiveDeploymentModel
 from shared.models import LiveAccountConfig, LiveDeploymentConfig
-from shared.trailing import ANY_BROKER, validate_live_deployment_trailing_mode
+from shared.trailing import ANY_BROKER
 
 #: The complete ``supertrend_flip`` parameter set the RamJet processor emits.
 _FLIP_OVERRIDES = {
