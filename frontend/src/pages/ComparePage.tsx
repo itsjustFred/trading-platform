@@ -15,7 +15,9 @@ import {
 } from "recharts";
 
 import { compareBacktests } from "../api/client";
-import type { BacktestCompareSide, BacktestsCompareResponse } from "../api/types";
+import type { BacktestsCompareResponse } from "../api/types";
+import { AccountingNotice } from "../components/AccountingVersion";
+import { SideIdentity } from "../features/backtests/CompareSideIdentity";
 import { formatUsd } from "../lib/statFormat";
 import { describeError } from "../lib/errorMessage";
 import {
@@ -55,18 +57,6 @@ const SIDES = [
 
 const GRID_STROKE = CHART_COLORS.grid;
 const AXIS = { stroke: CHART_COLORS.text, tick: { fontSize: 11, fill: CHART_COLORS.text } };
-
-function SideIdentity({ side, index }: Readonly<{ side: BacktestCompareSide; index: 0 | 1 }>) {
-  const style = SIDES[index];
-  return (
-    <div className={`rounded-md border border-border border-l-2 bg-card p-3.5 ${style.border}`}>
-      <div className={`text-sm font-semibold ${style.text}`}>{side.name || side.id}</div>
-      <div className="mt-1 text-xs text-muted-foreground">
-        {side.symbols.join(", ") || "No symbol"} · {side.timeframe || "—"} · {side.engine}
-      </div>
-    </div>
-  );
-}
 
 function ComparisonTable({ data }: Readonly<{ data: BacktestsCompareResponse }>) {
   return (
@@ -226,9 +216,10 @@ export function ComparePage() {
         ) : null}
         {data ? (
           <>
+            <AccountingNotice results={[data.backtest1.accounting, data.backtest2.accounting]} />
             <div className="grid grid-cols-1 gap-3 md:grid-cols-2">
-              <SideIdentity side={data.backtest1} index={0} />
-              <SideIdentity side={data.backtest2} index={1} />
+              <SideIdentity side={data.backtest1} style={SIDES[0]} />
+              <SideIdentity side={data.backtest2} style={SIDES[1]} />
             </div>
             <ComparisonTable data={data} />
             <ComparisonCharts data={data} />

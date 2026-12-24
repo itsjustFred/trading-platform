@@ -997,7 +997,8 @@ def _with_accounting(row: dict[str, Any]) -> dict[str, Any]:
     if not _claims_result(row):
         return {**row, "accounting": None}
     output = str(row.get("output") or "").strip()
-    return {**row, "accounting": _accounting_info(_artifact_identity(Path(output)) if output else None)}
+    identity = _artifact_identity(Path(output)) if output else None
+    return {**row, "accounting": _accounting_info(identity)}
 
 
 def _stale_grid_findings(

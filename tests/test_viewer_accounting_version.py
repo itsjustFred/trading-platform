@@ -112,7 +112,8 @@ def test_the_recorded_version_is_classified(tmp_path, recorded, status, version)
 
 
 @pytest.mark.parametrize(
-    "identity", [None, {}, "x", {"version": GRID_IDENTITY_VERSION}, {"version": GRID_IDENTITY_VERSION, "config": []}]
+    "identity",
+    [None, {}, "x", {"version": GRID_IDENTITY_VERSION}, {"version": GRID_IDENTITY_VERSION, "config": []}],
 )
 def test_an_unreadable_identity_is_unknown(identity):
     assert accounting_version_state(identity) == ("unknown", None)
@@ -185,7 +186,9 @@ def test_the_typed_response_adds_nothing_else(serve_rows, tmp_path, endpoint):
     assert set(served) - set(row) == {"accounting"} | (grid_extras if endpoint == "grid" else set())
 
 
-def _result(tmp_path: Path, backtest_id: str, version: Any, *, grid_cell: bool = True) -> BacktestResult:
+def _result(
+    tmp_path: Path, backtest_id: str, version: Any, *, grid_cell: bool = True
+) -> BacktestResult:
     data: dict[str, Any] = {"symbols": ["EURUSD"], "timeframes": ["1h"]}
     if grid_cell:
         data[GRID_IDENTITY_KEY] = _identity(tmp_path, version)
