@@ -2,6 +2,7 @@
 
 from __future__ import annotations
 
+import json
 from datetime import datetime, timedelta, timezone
 from typing import Any
 from unittest import mock
@@ -222,6 +223,17 @@ def test_only_the_start_of_a_huge_reason_is_parsed():
         shown = live._public_rejection_reason('{"buying_power": "' + "9" * 1_000_000 + '"}')
     assert len(parse.call_args.args[0]) == live._REJECTION_REASON_MAX_INPUT_CHARS
     assert shown == "[broker payload]"
+
+
+def test_a_deeply_nested_broker_payload_becomes_the_placeholder():
+    """The parser gives up on it with a RecursionError, which must not fail the request."""
+    from viewer.routers import live
+
+    nested = '{"a": ' + "[" * 19_000
+    with pytest.raises(RecursionError):
+        json.loads(nested)
+
+    assert live._public_rejection_reason(f"refused: {nested}") == "refused: [broker payload]"
 
 
 def test_the_store_caps_the_rows_for_a_direct_caller(two_accounts):
