@@ -6089,19 +6089,13 @@ def test_working_ids_for_symbol_excludes_terminal_parents_and_legs(status: str) 
     assert "tp-leg" in ids
 
 
-def test_the_exits_cancel_readers_split_on_done_for_day() -> None:
-    """The exit plan skips a ``done_for_day`` leg; the post-cancel re-read keeps it.
+def test_the_exits_cancel_readers_agree_on_done_for_day() -> None:
+    """The exit plan and the post-cancel re-read both keep a ``done_for_day`` leg.
 
-    The plan-time filter (``_add_exit_protection_candidate``) reads the general
-    terminal set, so a leg that is ``done_for_day`` before the exit is not in
-    the plan's cancel ids. The re-read reads the sweeps' boundary, where
-    ``done_for_day`` is still working. The re-read is intersected with the
-    plan's ids, so:
-
-    - an *unplanned* ``done_for_day`` leg never holds the exit open (it is not
-      in the intersection), and
-    - a *planned* leg whose refused cancel left it ``done_for_day`` does hold
-      it open (``test_an_exit_is_not_released_over_a_planned_leg_reading_done_for_day``).
+    Maintainer decision on #632 (2026-12-22): the exit cancels such a leg and
+    re-places it for the remainder like any other stop. The plan used to skip
+    it. The re-read must keep it too, so a refused cancel holds the exit
+    (``test_an_exit_is_not_released_over_a_planned_leg_reading_done_for_day``).
 
     The first assertions pin that the two sets differ by exactly that status.
     """
@@ -6125,7 +6119,7 @@ def test_the_exits_cancel_readers_split_on_done_for_day() -> None:
     )
     ids = asyncio.run(adapter._working_ids_for_symbol(client, "AAPL"))
 
-    assert candidates == []
+    assert [candidate["order_id"] for candidate in candidates] == ["sl-leg"]
     assert "sl-leg" in ids
 
 
@@ -6207,9 +6201,20 @@ def test_a_parent_whose_legs_are_all_gone_is_not_a_resting_parent(status: str) -
     assert [parent.id for parent in parents] == []
 
 
-@pytest.mark.parametrize("status", sorted(_TERMINAL_ORDER_STATUSES))
+def test_iter_working_items_keeps_a_done_for_day_order() -> None:
+    """It resumes and can fill, so an exit marker is not spent over it (#632)."""
+    order = _FakeOrder(
+        "dfd-1", "AAPL", "sell", order_type="stop", status="done_for_day", qty=1.0
+    )
+
+    items = list(AlpacaLiveAdapter._iter_working_items([order], "AAPL"))
+
+    assert [item.id for _parent, item in items] == ["dfd-1"]
+
+
+@pytest.mark.parametrize("status", sorted(_SWEEP_GONE_LEG_STATUSES))
 def test_iter_working_items_excludes_terminal_orders(status: str) -> None:
-    """The working-items iterator ends where the general terminal set does.
+    """The working-items iterator ends where the resting boundary does.
 
     ``_iter_working_items`` feeds the exit marker, the heal and the reprotect
     reconcile; a terminal item in that stream is a parent or leg the platform
@@ -6348,8 +6353,9 @@ def test_the_sweep_gone_set_never_names_a_working_order() -> None:
     )
 
 
+@pytest.mark.parametrize("status", ["new", "done_for_day"])
 def test_reconcile_reprotect_orders_uses_and_advances_the_watermark(
-    monkeypatch,
+    monkeypatch, status
 ) -> None:
     """The account-wide reprotect scan is bounded by a persisted watermark.
 
@@ -6357,7 +6363,8 @@ def test_reconcile_reprotect_orders_uses_and_advances_the_watermark(
     weeks and every connect's reconcile raises - the #277 defect returns.
     The bound is the earliest still-working ``-reprotect`` order's
     ``submitted_at`` (minus the shared margin), or the pass start when none
-    worked; a failed pass never moves it (#350 review).
+    worked; a failed pass never moves it (#350 review). A ``done_for_day``
+    order can still fill next session and bounds it too (#632).
     """
     store: dict[str, dict] = {}
     monkeypatch.setattr(
@@ -6383,7 +6390,7 @@ def test_reconcile_reprotect_orders_uses_and_advances_the_watermark(
         order_type="stop",
         qty=6.0,
         stop_price=190.0,
-        status="new",
+        status=status,
         submitted_at=working_at,
         client_order_id=f"{uuid4()}-reprotect-{uuid4()}",
     )

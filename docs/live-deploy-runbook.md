@@ -442,7 +442,9 @@ opt-in is refused the same way. There is no path where the mode is silently igno
   Until that pass the position has no stop. A failed placement - refused by the broker, answered with a terminal
   order, or a replacement that cannot be built - puts a stop back at the recorded level.
   `done_for_day` on arrival counts as placed: the order resumes with the next session, and the
-  maintenance pass places no second stop beside it. Until then the trail finds no stop to amend.
+  maintenance pass places no second stop beside it. If a stop is lost while another one that is
+  `done_for_day` covers too little (or its quantity cannot be read), the pass places nothing either
+  and alerts with reason `stop_already_working`: fix the protection by hand. Until then the trail finds no stop to amend.
   A successful
   resize is logged at INFO (`Resized an oversized live protective stop to the quantity held`) and
   audited (`alpaca_expired_entry_stop_heal`, outcome `oco_resized_to_position` or
@@ -477,6 +479,11 @@ opt-in is refused the same way. There is no path where the mode is silently igno
   A plain partial sell while the bracket legs rest is refused by Alpaca (`insufficient qty`: the
   legs reserve every share), and the live partial exit re-protects the remainder with an OCO of
   the exact quantity, so a signal-driven partial exit does not leave an oversized stop.
+  That includes protection that is `done_for_day`: a partial or full exit cancels it too, and a
+  partial exit re-places it for the remainder (#632). If it still rests 10 s after the cancel
+  was sent, the exit is refused with a CRITICAL (`protection orders ... are still working`),
+  nothing is sold and the old stop keeps covering the whole position. A take-profit cancelled in
+  the same pass is not put back; the exit marker stays and a later replay reports it as missing.
 
 **Limits to know when operating it**
 
