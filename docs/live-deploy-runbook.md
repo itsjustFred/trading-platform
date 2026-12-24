@@ -177,7 +177,7 @@ sink's dedup then pages at most once per marker and account/deployment/symbol pe
 | `entry_refused_signal_aged_out` | `live_runner/daemon.py::_refuse_signal_aged_out_after_lock` | signal aged out during the lock wait |
 | `entry_refused_position_cap` | `live_runner/daemon.py::_prepare_claim_and_submit_signal_locked` | account or deployment position cap full |
 | `entry_refused_halt_state_unreadable` | `live_runner/daemon.py::_prepare_claim_and_submit_signal_locked`, `live_runner/daemon.py::_refuse_entry_halted_with_lease` | kill-switch state unreadable (three sites) |
-| `entry_refused_loss_breaker_state_unreadable` | `live_runner/daemon.py::_prepare_claim_and_submit_signal_locked` | loss-breaker state unreadable |
+| `entry_refused_loss_breaker_state_unreadable` | `live_runner/daemon.py::_prepare_claim_and_submit_signal_locked`, `live_runner/daemon.py::_claim_and_submit_prepared_signal` | loss-breaker state unreadable or its configuration invalid (the second site marks only the invalid configuration) |
 | `risk_refused_missing_stop` | `risk/engine.py::RiskEngine::calculate_position_size` | no stop and fallback stops disabled |
 | `internal_entry_direction_unresolvable` | `live_runner/internal_strategy_runner.py::InternalStrategyRunner::_evaluate_symbol` | internal entry skipped, direction unreadable |
 | `internal_entry_levels_unreadable` | `live_runner/internal_strategy_runner.py::InternalStrategyRunner::_evaluate_symbol` | internal entry skipped, levels unreadable |
@@ -2038,7 +2038,18 @@ untouched": the internal strategy runner cancels a deployment's resting
 pendings whenever it stops managing it — PAUSED, opted out of the runner,
 unusable config, unloadable strategy, or an adapter that cannot serve its
 bars — because nothing would manage a later fill (#562). Each cancelled
-pending is logged at WARNING with the reason. A
+pending is logged at WARNING with the reason.
+The balance poll that trips a breaker also tries to cancel the affected resting
+pendings. That cancel is best-effort: a failed or unprovable one is logged and
+retried on every poll while the breach lasts, and until it succeeds the order
+can still fill, so check the open orders at the broker while it keeps failing.
+An entry that had already passed the gate at that moment is refused by a last read of the latches directly before the broker request
+(`live_runner/loss_breaker.py::refuse_entry_if_loss_breaker_latched`, #605).
+Two conditions the runner cannot repair itself are reported as one ERROR per
+episode (#605): an ACTIVE internal deployment that is opted into the runner
+and whose account has had no connected adapter for over a minute, and a pending row whose stored quantity is
+unreadable. The row is never changed or dropped; it keeps counting as possibly
+resting until an operator checks the order at the broker and repairs it. A
 breach latches and alerts once per episode through the `data.alert` log path —
 until #331 lands that is an ERROR log line (picked up by Sentry), not a
 webhook. An unreadable breaker state, unreadable equity, or a deployment P&L
