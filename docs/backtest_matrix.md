@@ -148,6 +148,25 @@ The viewer applies the same rule to what it serves.
 served row names and answer **409** with the stale rows and the reason, instead
 of presenting a ranking computed from data that no longer exists.
 
+An older **accounting version** is not a refusal: the result stays open and is
+marked (#887). Every row of `/api/backtests/matrix/summary` (`runs`) and
+`/api/grid/{id}` (`rows`), and each side of `/api/backtests/compare` and
+`/api/compare`, carries `accounting` with `status`, `version` and
+`current_version`
+(`runner/grid_identity.py::accounting_version_state`). `status` is
+
+- `current` - the recorded version is exactly `ACCOUNTING_VERSION`;
+- `older` - it is lower: shown as "older accounting version";
+- `unknown` - no readable version is recorded, or one newer than this viewer
+  knows: shown as "unknown accounting version". Single runs
+  (`runner.cli run`) record no version, so a comparison shows them as unknown.
+
+`accounting` is null for a row without a result (a failed cell). Such a row takes
+no PSR, trade sample or rejected-signal count from the artifact an earlier run
+left behind; for an overview file written before this rule, the viewer drops them,
+and the strategy's PSR summary with them. The CSV
+downloads carry no such column.
+
 ## Outputs
 
 Outputs are written to `data/backtests/matrix_runner/` by default:
