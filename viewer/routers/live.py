@@ -36,7 +36,10 @@ from live_runner.control_state import (
 )
 from live_runner.ctrader_deployment import build_ctrader_deployment_plan
 from live_runner.deployment_settings import refuse_unknown_deployment_settings
-from live_runner.deployment_validation import validate_deployment
+from live_runner.deployment_validation import (
+    validate_deployment,
+    validate_deployment_write,
+)
 from live_runner.deployments_store import (
     LiveDeploymentChangedError,
     LiveDeploymentInUseError,
@@ -434,7 +437,7 @@ async def deploy_top_ctrader_strategies(payload: CTraderTopDeployRequest) -> dic
     created: list[dict[str, Any]] = []
     for deployment in plan:
         try:
-            # No explicit validate_deployment here: create_live_deployment
+            # No explicit validate_deployment_write here: create_live_deployment
             # runs the same rule functions inside the DB write path, and the
             # validation matrix test pins the two compositions against drift.
             created_deployment = await asyncio.to_thread(create_live_deployment, deployment)
@@ -556,7 +559,7 @@ async def create_live_deployment_endpoint(
             ),
             ctid=account_payload.get("ctid"),
         )
-        validate_deployment(
+        validate_deployment_write(
             deployment,
             account_config,
             accounts_env_values=_accounts_env_values_for_validation(),
@@ -758,7 +761,8 @@ async def update_live_deployment_status_endpoint(
         # G05: resuming is a deployment activation like create, so the stored
         # row re-runs the one deployment validator against its current account
         # before any broker round-trip. A row create would refuse cannot be
-        # armed through resume either.
+        # armed through resume either - except for the write-only
+        # processor-config rule (#800), which must not strand a stored row.
         account_config = await asyncio.to_thread(
             _vh.get_live_account, deployment.account_id
         )
@@ -1368,7 +1372,7 @@ async def update_live_deployment_account_endpoint(
     # Before G05 only the trailing check ran (inside the DB write), so a
     # deployment create would refuse could still be moved onto another account.
     try:
-        validate_deployment(
+        validate_deployment_write(
             deployment,
             target_account,
             accounts_env_values=_accounts_env_values_for_validation(),

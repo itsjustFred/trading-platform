@@ -7,7 +7,7 @@ import json
 import math
 from datetime import datetime, timezone
 from pathlib import Path
-from statistics import mean, pstdev
+from statistics import mean
 from typing import Any
 
 DEFAULT_BASE = Path('/mnt/block-volume-data/backtests/matrix_runner_v2')
@@ -38,66 +38,22 @@ def parse_minutes(started_at, finished_at):
         return None
 
 
-def normal_cdf(x):
-    sign = 1 if x >= 0 else -1
-    ax = abs(x) / math.sqrt(2)
-    t = 1 / (1 + 0.3275911 * ax)
-    erf = 1 - (((((1.061405429 * t - 1.453152027) * t) + 1.421413741) * t - 0.284496736) * t + 0.254829592) * math.exp(-ax * ax)
-    return 0.5 * (1 + sign * erf)
+#: Statuses of a cell that has numbers; one reused by a resumed run does too.
+RESULT_STATUSES = frozenset({'ok', 'skipped_existing'})
 
 
-def compute_psr_from_trades(output_path: str, capital: float | None) -> float | None:
-    path = Path(output_path)
-    if not path.exists():
-        return None
+def stored_psr(output_path: str) -> float | None:
+    """The run's own PSR (engine stats, from the equity curve), or None without one."""
     try:
-        with path.open('r', encoding='utf-8') as fh:
+        with Path(output_path).open('r', encoding='utf-8') as fh:
             payload = json.load(fh)
     except Exception:
         return None
-    if not isinstance(payload, dict):
+    stats = payload.get('stats') if isinstance(payload, dict) else None
+    if not isinstance(stats, dict):
         return None
-    # The run's own PSR (computed by the engine stats from the equity curve)
-    # is the number the backtest page shows; the per-trade estimate below
-    # annualises trade returns with a daily sqrt(252) and saturates near 1.0,
-    # so it is only a fallback for artifacts written without a PSR.
-    stats = payload.get('stats')
-    if isinstance(stats, dict):
-        undefined = stats.get('undefined_metrics')
-        if 'psr' in stats or (isinstance(undefined, list) and 'psr' in undefined):
-            # The engine either measured PSR or declared it undefined; an
-            # estimate must not replace a declared "unknown".
-            own_psr = as_float(stats.get('psr'), None)
-            return own_psr if own_psr is not None and 0.0 <= own_psr <= 1.0 else None
-    trades = payload.get('trades')
-    if not isinstance(trades, list):
-        return None
-    meta_value = payload.get('meta')
-    meta = meta_value if isinstance(meta_value, dict) else {}
-    base_capital = as_float(meta.get('initial_capital'), None) or as_float(capital, 100000.0) or 1.0
-    returns = []
-    for trade in trades:
-        if not isinstance(trade, dict):
-            continue
-        pnl = as_float(trade.get('pnl'), None)
-        if pnl is None:
-            continue
-        returns.append(pnl / base_capital)
-    n = len(returns)
-    if n < 3:
-        return None
-    avg = mean(returns)
-    std = pstdev(returns)
-    if std == 0 or not math.isfinite(std):
-        return None
-    sharpe = avg / std * math.sqrt(252)
-    skew = sum(((r - avg) / std) ** 3 for r in returns) / n
-    kurt = sum(((r - avg) / std) ** 4 for r in returns) / n
-    variance = (1 - skew * sharpe + ((kurt - 1) * sharpe * sharpe) / 4) / n
-    if variance <= 0 or not math.isfinite(variance):
-        return None
-    psr = normal_cdf(sharpe / math.sqrt(variance))
-    return psr if math.isfinite(psr) else None
+    psr = as_float(stats.get('psr'), None)
+    return psr if psr is not None and 0.0 <= psr <= 1.0 else None
 
 
 def rejected_signal_count(output_path: str) -> int | None:
@@ -225,7 +181,7 @@ def load_report(base: Path) -> dict[str, Any]:
     for summary_path in sorted(base.glob('*/grid_summary.json')):
         with summary_path.open('r', encoding='utf-8') as fh:
             runs = [run for run in json.load(fh).get('runs', []) if isinstance(run, dict)]
-        good = sum(run.get('status') in {'ok', 'skipped_existing'} for run in runs)
+        good = sum(run.get('status') in RESULT_STATUSES for run in runs)
         started.extend(run['started_at'] for run in runs if run.get('started_at'))
         finished = max((run.get('finished_at') or '' for run in runs), default='') or None
         items.append({
@@ -294,7 +250,6 @@ def build_overview(base: Path) -> dict[str, Any]:
             continue
         with summary_path.open('r', encoding='utf-8') as fh:
             grid = json.load(fh)
-        capital = as_float(grid.get('capital'), 100000.0)
         strategy_rows = []
         for run in grid.get('runs', []):
             if not isinstance(run, dict):
@@ -303,7 +258,10 @@ def build_overview(base: Path) -> dict[str, Any]:
             tf = run.get('timeframe') or ''
             symbols_seen.add(symbol)
             duration = parse_minutes(run.get('started_at'), run.get('finished_at'))
-            psr = compute_psr_from_trades(run.get('output') or '', capital)
+            # A failed re-run leaves the previous run's artifact in place; its
+            # numbers are not this cell's.
+            artifact = (run.get('output') or '') if run.get('status') in RESULT_STATUSES else ''
+            psr = stored_psr(artifact)
             # grid_summary.json rows carry the canonical ``sharpe_ratio`` spelling
             # (runner/backtest_grid.py::read_backtest_stats); ``sharpe`` is only a
             # legacy fallback for artifacts written before the rename.
@@ -319,7 +277,7 @@ def build_overview(base: Path) -> dict[str, Any]:
                 'run_id': run.get('run_id'),
                 'backtest_id': backtest_id,
                 'output': run.get('output'),
-                'trade_data_available': bool(run.get('trade_data_available', True) and run.get('output')),
+                'trade_data_available': bool(run.get('trade_data_available', True) and artifact),
                 'started_at': run.get('started_at'),
                 'finished_at': run.get('finished_at'),
                 'duration_minutes': round(duration, 2) if duration is not None else None,
@@ -330,7 +288,7 @@ def build_overview(base: Path) -> dict[str, Any]:
                     and math.isfinite(run['total_trades'])
                     else None
                 ),
-                'rejected_signals': rejected_signal_count(run.get('output') or ''),
+                'rejected_signals': rejected_signal_count(artifact),
                 'total_pnl': safe_round(as_float(run.get('total_pnl'), None), 2),
                 # None, not 0: a failed cell never measured these, and a stored 0
                 # would print "+0.00%" beside the cell's other em-dashes (G22).
@@ -377,7 +335,7 @@ def build_overview(base: Path) -> dict[str, Any]:
             'strategies_blocked': len(blocked),
             'rows': len(rows),
             # A cell reused by a resumed run is a good result too.
-            'ok_rows': sum(1 for r in rows if r.get('status') in {'ok', 'skipped_existing'}),
+            'ok_rows': sum(1 for r in rows if r.get('status') in RESULT_STATUSES),
             'failed_rows': sum(1 for r in rows if r.get('status') == 'failed'),
             'symbols': sorted(symbols_seen),
         },

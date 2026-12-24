@@ -1284,6 +1284,14 @@ export interface BacktestMatrixStrategyOverview {
   best_run_id?: string | null;
 }
 
+/** Whether a result was computed under the accounting the viewer runs now (#887). */
+export interface AccountingVersionInfo {
+  /** "unknown": no readable version, or one newer than the viewer knows. */
+  status: "current" | "older" | "unknown";
+  version: number | null;
+  current_version: number;
+}
+
 export interface BacktestMatrixRun {
   strategy: string;
   strategy_name?: string;
@@ -1301,6 +1309,8 @@ export interface BacktestMatrixRun {
   daily_return_count?: number;
   output?: string;
   error?: string;
+  /** null: the cell has no result. */
+  accounting: AccountingVersionInfo | null;
 }
 
 export interface BacktestMatrixSummary {
@@ -1354,6 +1364,8 @@ export interface MatrixGridRow {
   daily_return_count?: number | null;
   returncode?: number | null;
   matrix_csv?: string | null;
+  /** null: the row has no result. */
+  accounting: AccountingVersionInfo | null;
 }
 
 export interface MatrixGridBlockedStrategy {
@@ -2087,6 +2099,7 @@ export interface BacktestCompareSide {
   engine: string;
   symbols: string[];
   timeframe: string;
+  accounting: AccountingVersionInfo;
   stats: BacktestCompareStats;
   equity_curve: EquityPoint[];
   trade_distribution: {

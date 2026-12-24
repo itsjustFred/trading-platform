@@ -117,6 +117,7 @@ from live_runner.deployment_policy import (
 from live_runner.deployment_validation import (
     validate_deployment,
     validate_live_deployment_trailing_mode,
+    validate_signal_processor_config,
 )
 from live_runner.deployments_store import (
     LIVE_DISPATCH_ENTRY_STATUSES,
@@ -4624,11 +4625,14 @@ def _create_adapter_for_account(
             extra={"data": {"account_id": account.id, "broker": account.broker}},
         )
         return None
-    return adapter_factory(
+    adapter = adapter_factory(
         account,
         env_values=env_values,
         accounts_env_path=accounts_env_path,
     )
+    if adapter is not None:
+        adapter.reports_late_pending_fills = True
+    return adapter
 
 
 async def _run_adapter(account_id: str, adapter: BaseLiveAdapter) -> None:
@@ -6920,6 +6924,44 @@ def _alert_quarantined_deployments(
         del alerted[deployment_id]
 
 
+def _warn_refused_processor_config(deployment: LiveDeploymentConfig) -> None:
+    """Log a stored config the row's signal processor refuses, once per reason.
+
+    Creating or re-pointing such a deployment is refused (#800). A stored row
+    is only reported, not quarantined: no live order code reads the setting.
+    That does not mean the row trades: the internal strategy runner skips every
+    deployment that names a signal processor and reports that itself.
+    """
+    warned = current_runtime().processor_config_warned
+    deployment_id = str(deployment.id)
+    try:
+        validate_signal_processor_config(
+            deployment, context=f"live deployment '{deployment.strategy_name}'"
+        )
+    except Exception as exc:  # except-kind: loop-survival
+        reason = str(exc) or type(exc).__name__
+        if warned.get(deployment_id) == reason:
+            return
+        warned[deployment_id] = reason
+        logger.warning(
+            "Stored live deployment has an invalid signal processor config: %s. "
+            "The row is not quarantined for it, but it cannot be re-pointed; "
+            "recreate it without the config. The internal strategy runner does not "
+            "evaluate a deployment with a signal processor at all.",
+            reason,
+            extra={
+                "data": {
+                    "deployment_id": deployment_id,
+                    "account_id": deployment.account_id,
+                    "strategy_name": deployment.strategy_name,
+                    "reason": reason,
+                }
+            },
+        )
+    else:
+        warned.pop(deployment_id, None)
+
+
 async def _load_db_accounts_and_deployments(
     *,
     accounts_env_values: Mapping[str, str] | None = None,
@@ -6982,6 +7024,7 @@ async def _load_db_accounts_and_deployments(
                 )
             quarantined[str(deployment.id)] = reason
             continue
+        _warn_refused_processor_config(deployment)
     # Rebuild the quarantine registry atomically on the runtime: no await
     # between the clear and the update, so the entry gate never reads a
     # half-built map.

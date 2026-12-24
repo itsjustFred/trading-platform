@@ -1193,14 +1193,17 @@ def test_gate_allows_pending_entry_when_adapter_supports(account) -> None:
     assert metadata["entry_price"] == pytest.approx(105.0)
 
 
-def test_gate_drops_a_forged_pending_entry_ended_stamp(account) -> None:
-    """Only reconciliation may write it, once the broker reports the order over
-    (#579). A payload carrying it would hide a vanished order for good."""
+@pytest.mark.parametrize(
+    "key", ["pending_entry_ended_at", "pending_entry_late_fill_alerted_at"]
+)
+def test_gate_drops_a_forged_pending_entry_stamp(account, key: str) -> None:
+    """Only the platform may write them. A payload carrying one would hide a
+    vanished order (#579) or silence the late-fill alert (#580) for good."""
     deployment = _deployment()
     adapter = _Adapter()
     adapter._pending_entry_order_types = frozenset({"stop", "limit"})
     signal = _pending_entry_signal(
-        deployment, extra_metadata={"pending_entry_ended_at": "2026-01-01T00:00:00+00:00"}
+        deployment, extra_metadata={key: "2026-01-01T00:00:00+00:00"}
     )
 
     decision = asyncio.run(EntryGate(adapter, deployment, signal).check())
@@ -1208,7 +1211,7 @@ def test_gate_drops_a_forged_pending_entry_ended_stamp(account) -> None:
     assert isinstance(decision, Allow)
     assert decision.prepared_signal is not None
     assert decision.prepared_signal.metadata["pending_entry_order_type"] == "stop"
-    assert "pending_entry_ended_at" not in decision.prepared_signal.metadata
+    assert key not in decision.prepared_signal.metadata
 
 
 def test_gate_rejects_pending_entry_when_adapter_lacks_capability(account) -> None:

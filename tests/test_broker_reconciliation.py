@@ -17,6 +17,7 @@ from live_runner.base_adapter import BrokerOrderView, ProtectiveStop
 from live_runner.broker_reconciliation import (
     MAX_POSITION_RESOLVER_LOOKUPS,
     POSITION_READ_IN_FLIGHT_MAX_PASSES,
+    POSITION_RESOLVER_PHASE_TIMEOUT_SECONDS,
     AccountReconciliationReport,
     BrokerReconciliationConfig,
     BrokerReconciliationManager,
@@ -4267,12 +4268,15 @@ def test_the_phase_deadline_stops_the_resolver_lookups(
     """The resolver budget has THREE bounds and the phase deadline is the one a
     lookup-cap test can never reach: each lot also spends the phase's own
     window on its tolerance read, so the window runs out before the cap does
-    and the skipped lots must name ``budget_cause=phase_deadline``."""
-    from live_runner import broker_reconciliation as broker_reconciliation_module
+    and the skipped lots must name ``budget_cause=phase_deadline``.
 
+    The loop's clock is moved forward instead of sleeping: a short real window
+    also covers the ledger read before the lookups, which can use it up on a
+    loaded machine."""
     database, _engine, _data_dir = isolated_db
     _seed_db(database)
     legacy_lots = 8
+    skipped_seconds = 0.0
     signals = [
         _entry_signal(
             DEPLOYMENT_ID,
@@ -4289,7 +4293,8 @@ def test_the_phase_deadline_stops_the_resolver_lookups(
         # read behind: the cause a later lot reports is the deadline itself,
         # which is exactly the bound the cap test cannot reach.
         def position_qty_tolerance(self, symbol: str) -> float:
-            time.sleep(0.06)
+            nonlocal skipped_seconds
+            skipped_seconds += POSITION_RESOLVER_PHASE_TIMEOUT_SECONDS / 5
             return 0.01
 
     deployment = _deployment()
@@ -4301,15 +4306,16 @@ def test_the_phase_deadline_stops_the_resolver_lookups(
             signal_id: 100 + index for index, signal_id in enumerate(signals)
         },
     )
-    monkeypatch.setattr(
-        broker_reconciliation_module, "POSITION_RESOLVER_PHASE_TIMEOUT_SECONDS", 0.30
-    )
-    monkeypatch.setattr(
-        broker_reconciliation_module, "BROKER_READ_TIMEOUT_SECONDS", 5.0
-    )
     manager = _manager(tmp_path, [])
 
-    report = _reconcile(manager, [deployment], {ACCOUNT_ID: adapter})[ACCOUNT_ID]
+    async def run_pass() -> AccountReconciliationReport:
+        loop = asyncio.get_running_loop()
+        real_time = loop.time
+        monkeypatch.setattr(loop, "time", lambda: real_time() + skipped_seconds)
+        reports = await manager.reconcile_once([deployment], {ACCOUNT_ID: adapter})
+        return reports[ACCOUNT_ID]
+
+    report = asyncio.run(run_pass())
 
     budgeted = [
         finding

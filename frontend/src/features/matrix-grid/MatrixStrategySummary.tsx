@@ -4,11 +4,20 @@ import {
   formatGridPercent,
   gridCellTone,
 } from "../../lib/matrixGrid";
-import type { MatrixGridStrategySummary } from "../../api/types";
+import type { MatrixGridRow, MatrixGridStrategySummary } from "../../api/types";
+import { AccountingBadge } from "../../components/AccountingVersion";
+import { leastCurrentAccounting } from "../../lib/accountingVersion";
 import { TONE_TEXT } from "../../ui/tone";
 
-/** Per-strategy roll-up from the overview: averages and best/worst combinations. */
-export function MatrixStrategySummary({ summaries }: Readonly<{ summaries: MatrixGridStrategySummary[] }>) {
+/**
+ * Per-strategy roll-up from the overview: averages and best/worst combinations.
+ * `rows` are the unfiltered runs the roll-up was built from; a strategy is
+ * marked when any of its runs is not from the current accounting.
+ */
+export function MatrixStrategySummary({
+  summaries,
+  rows,
+}: Readonly<{ summaries: MatrixGridStrategySummary[]; rows: readonly MatrixGridRow[] }>) {
   return (
     <Card>
       <CardHeader title="Strategy summary" description={`${summaries.length} strategies`} />
@@ -31,7 +40,16 @@ export function MatrixStrategySummary({ summaries }: Readonly<{ summaries: Matri
           <tbody>
             {summaries.map((summary) => (
               <Tr key={summary.strategy}>
-                <Td className="font-medium">{summary.strategy}</Td>
+                <Td className="font-medium">
+                  <div className="flex flex-col items-start gap-1">
+                    {summary.strategy}
+                    <AccountingBadge
+                      accounting={leastCurrentAccounting(
+                        rows.filter((row) => row.strategy === summary.strategy).map((row) => row.accounting),
+                      )}
+                    />
+                  </div>
+                </Td>
                 <Td align="center" mono>{summary.ok}/{summary.requested}</Td>
                 <Td align="right" mono>{formatGridNumber(summary.total_trades, 0)}</Td>
                 <Td align="right" mono>{formatGridNumber(summary.avg_sharpe, 2)}</Td>

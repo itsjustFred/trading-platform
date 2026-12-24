@@ -38,6 +38,7 @@ from runner.run_request import EngineRunRequest, check_engine_applies_rules
 from runner.slippage import assert_slippage_supported
 from runner.stats import (
     DEFAULT_RISK_FREE_RATE,
+    STATS_CONVENTION_VERSION,
     _sharpe_manual,
     daily_returns_for_result,
     merge_canonical_stats,
@@ -216,9 +217,11 @@ def _summary_from_folds(folds: list[dict[str, Any]]) -> dict[str, Any]:
     ]
     profitable = [value for value in oos_sharpes if value > 0]
     aggregate_sharpe, aggregate_drawdown = _aggregate_oos_metrics(folds)
+    # The mean of the folds stands in when there are too few returns to pool. It
+    # skips a ruined fold, so it must not replace a Sharpe withheld for ruin.
     canonical_sharpe = (
         aggregate_sharpe
-        if aggregate_sharpe is not None
+        if aggregate_sharpe is not None or _any_fold_ruined(folds)
         else (sum(oos_sharpes) / len(oos_sharpes) if oos_sharpes else None)
     )
     return {
@@ -290,7 +293,7 @@ def _gap_contains_only_weekend(start: pd.Timestamp, end: pd.Timestamp) -> bool:
 
 
 def _returns_from_curve(curve: list[dict[str, Any]], periods: float | None) -> list[float]:
-    """Daily returns of a fold that recorded none of its own (a portfolio fold).
+    """Daily returns of a fold that recorded none of its own.
 
     Its trading days are unknown, so a move across a missing weekday is left out.
     """
@@ -313,16 +316,21 @@ def _returns_from_curve(curve: list[dict[str, Any]], periods: float | None) -> l
     return returns
 
 
+def _any_fold_ruined(folds: list[dict[str, Any]]) -> bool:
+    """Whether an out-of-sample account hit zero, however few days it lasted."""
+    return any((fold.get("oos_stats") or {}).get("ruined") is True for fold in folds)
+
+
 def _aggregate_oos_metrics(folds: list[dict[str, Any]]) -> tuple[float | None, float | None]:
     """Sharpe and drawdown of the folds' daily returns, one after the other.
 
-    A strategy fold brings the returns its own Sharpe was measured on
+    A fold brings the returns its own Sharpe was measured on
     (``oos_daily_returns``), and the aggregate uses the same Sharpe definition,
-    so the aggregate of a single fold is that fold's Sharpe (#282).
+    so the aggregate of a single fold is that fold's Sharpe (#282). As soon as
+    one fold ended in ruin there is no Sharpe, only the drawdown.
     """
     return_values: list[float] = []
     fold_periods: set[float | None] = set()
-    all_recorded = True
     max_drawdown = 0.0
     for fold in folds:
         if fold.get("oos_status") == "insufficient_oos_bars":
@@ -343,32 +351,25 @@ def _aggregate_oos_metrics(folds: list[dict[str, Any]]) -> tuple[float | None, f
         return_values.extend(fold_returns)
         if fold_returns:
             fold_periods.add(periods)
-            all_recorded = all_recorded and recorded is not None
         running = 1.0
         peak = 1.0
         for value in fold_returns:
             running *= 1.0 + value
             peak = max(peak, running)
             max_drawdown = max(max_drawdown, (peak - running) / peak)
+    if _any_fold_ruined(folds):
+        return None, max_drawdown if return_values else None
     if len(return_values) < 2:
         return None, None
     # The factor the folds' own Sharpe used: 365 for a 24/7 book, otherwise 252.
     # Folds that disagree or carry no usable value get 252, the smaller of the two.
     shared_periods = fold_periods.pop() if len(fold_periods) == 1 else None
     periods_per_year = shared_periods if shared_periods and shared_periods > 0 else 252.0
-    if all_recorded:
-        sharpe = _sharpe_manual(
-            return_values, DEFAULT_RISK_FREE_RATE, periods_per_year=periods_per_year
-        )
-        # Constant returns have no Sharpe; the aggregate reports them as 0.
-        return (sharpe if math.isfinite(sharpe) else 0.0), max_drawdown
-    # Population deviation, as in the portfolio folds' own Sharpe
-    # (``runner/portfolio_optimizer.py::_portfolio_sharpe_from_weights``).
-    mean = sum(return_values) / len(return_values)
-    variance = sum((value - mean) ** 2 for value in return_values) / len(return_values)
-    std = math.sqrt(variance)
-    sharpe = mean / std * math.sqrt(periods_per_year) if std > 0 else 0.0
-    return sharpe, max_drawdown
+    sharpe = _sharpe_manual(
+        return_values, DEFAULT_RISK_FREE_RATE, periods_per_year=periods_per_year
+    )
+    # Constant returns have no Sharpe, in the aggregate as in a fold.
+    return (sharpe if math.isfinite(sharpe) else None), max_drawdown
 
 
 def _write_payload(payload: dict[str, Any], output_dir: str | Path | None = None) -> Path:
@@ -455,6 +456,12 @@ def _run_portfolio_walkforward(
                 "oos_sharpe": result.get("oos_sharpe"),
                 "oos_max_drawdown": result.get("oos_max_drawdown"),
                 "oos_equity_curve": result.get("oos_equity_curve", []),
+                "oos_daily_returns": result.get("oos_daily_returns"),
+                "oos_stats": {
+                    "equity_return_periods_per_year": result.get(
+                        "equity_return_periods_per_year"
+                    )
+                },
                 "oos_status": result.get("oos_status"),
                 "oos_daily_observations": result.get("oos_daily_observations"),
             }
@@ -462,6 +469,7 @@ def _run_portfolio_walkforward(
 
     payload = {
         "mode": "portfolio",
+        "stats_convention_version": STATS_CONVENTION_VERSION,
         "backtest_ids": backtest_ids,
         "config": {
             "start": start,
@@ -662,6 +670,7 @@ def run_walkforward(
 
     payload = {
         "mode": "strategy",
+        "stats_convention_version": STATS_CONVENTION_VERSION,
         "strategy": strategy,
         "engine": engine.name,
         "symbols": symbols,

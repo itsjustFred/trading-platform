@@ -7,13 +7,19 @@ loaded from YAML or picked up by the daemon (e.g. the StockKit route check ran
 on create but not on account re-point).
 
 :func:`validate_deployment` is the one composition of the account- and
-env-dependent rules. The four entry points call only it:
+env-dependent rules. Creating, re-pointing and declaring a deployment go through
+:func:`validate_deployment_write`, which adds the one rule a stored row is not
+held to (#800):
 
 * create — ``viewer.main``'s deployment endpoints and the DB write itself,
   ``live_runner.deployments_store.create_live_deployment``;
 * account re-point — the viewer endpoint and ``update_live_deployment_account``;
-* YAML/config load — ``live_runner.config_parser.parse_live_deployments_config``;
-* daemon load — ``live_runner.daemon._load_db_accounts_and_deployments``.
+* YAML/config load — ``live_runner.config_parser.parse_live_deployments_config``.
+
+A row that is already stored is judged by :func:`validate_deployment` alone:
+
+* daemon load — ``live_runner.daemon._load_db_accounts_and_deployments``;
+* resume — the viewer's status endpoint.
 
 It raises ``ValueError`` on the first broken rule, with the same refusal texts
 the individual validators already produced.
@@ -159,6 +165,57 @@ def validate_deployment(
         )
 
 
+def validate_deployment_write(
+    deployment: LiveDeploymentConfig,
+    account: AccountIdentity | None,
+    *,
+    accounts_env_values: Mapping[str, str] | None = None,
+    context: str | None = None,
+) -> None:
+    """:func:`validate_deployment` for a deployment being created or re-pointed.
+
+    Adds :func:`validate_signal_processor_config` (#800). That rule belongs to
+    the write only: no live order code reads the refused setting, so the
+    daemon load and a resume, which judge a row that is already stored,
+    keep to :func:`validate_deployment`.
+    """
+    validate_deployment(
+        deployment,
+        account,
+        accounts_env_values=accounts_env_values,
+        context=context,
+    )
+    validate_signal_processor_config(
+        deployment,
+        context=context or f"live deployment '{deployment.strategy_name}'",
+    )
+
+
+def validate_signal_processor_config(
+    deployment: LiveDeploymentConfig, *, context: str
+) -> None:
+    """Refuse a ``signal_processor_config`` the deployment's own processor refuses.
+
+    :func:`validate_live_deployment_trailing_mode` does not build the processor
+    when the override names a ``trailing_mode`` itself, so without this check
+    ``{"trailing_mode": "none", "trailing_percent": 0.02}`` passes (#800).
+    Raises only ``ValueError``.
+    """
+    processor_name = deployment.signal_processor_name
+    processor_config = deployment.signal_config.get("signal_processor_config")
+    if not processor_name or processor_config is None:
+        return
+    if not isinstance(processor_config, Mapping):
+        raise ValueError(f"{context}: signal_processor_config must be a mapping")
+    try:
+        get_signal_processor(processor_name, dict(processor_config))
+    except Exception as exc:  # except-kind: propagate - re-raised as the ValueError below
+        raise ValueError(
+            f"{context}: its signal processor '{processor_name}' refuses "
+            f"signal_processor_config: {exc}"
+        ) from exc
+
+
 def validate_live_deployment_trailing_mode(
     deployment: LiveDeploymentConfig,
     *,
@@ -208,8 +265,10 @@ def validate_live_deployment_trailing_mode(
         return
     processor_config = deployment.signal_config.get("signal_processor_config")
     if isinstance(processor_config, Mapping) and "trailing_mode" in processor_config:
-        # The override check above already owns this deployment's mode; building
-        # its processor for it would only repeat the work.
+        # The override check above already owns this deployment's mode. Whether
+        # the processor accepts the rest of the override is checked on writes
+        # only (``validate_signal_processor_config``): this function also judges
+        # stored rows, which must not be quarantined for it (#800).
         return
     if not isinstance(processor_config, Mapping):
         processor_config = {}
