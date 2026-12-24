@@ -154,11 +154,15 @@ def _first_uncovered_exit(
 
 
 def _excess(moves: list[_Move], side: int, held: float) -> float:
-    """How much the exits on ``side`` close beyond ``held`` and what ``moves`` opened."""
+    """How much the exits on ``side`` close beyond ``held`` and what ``moves`` opened.
+
+    Opposite orders first cover an open position on ``side``, as far as no exit does.
+    """
     closed = sum(move.quantity for move in moves if move.closes and move.side == side)
-    opened = sum(
-        move.quantity for move in moves if not move.closes and move.side == -side
-    )
+    opposite = [move for move in moves if move.side == -side]
+    ordered = sum(move.quantity for move in opposite if not move.closes)
+    covered = sum(move.quantity for move in opposite if move.closes)
+    opened = max(0.0, ordered - max(0.0, side * held - covered))
     return closed - opened - max(0.0, -side * held)
 
 

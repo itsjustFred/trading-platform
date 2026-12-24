@@ -473,7 +473,9 @@ def test_a_netted_exit_without_its_opening_only_affects_who_is_in_that_position(
     ledger.fill("apart", "buy", 50.0, symbol="MSFT")
     ledger.fill("apart", "sell", 55.0, symbol="MSFT", metadata=exit_only)
 
-    assert _account()["total_pnl"] is None
+    account = _account()
+    for key in ("total_pnl", "net_pnl", "total_trades", "winning_trades", "win_rate"):
+        assert account[key] is None, key
     items = _by_id(_payload())
     for name in ("holder", "closer", "later"):
         _assert_unknown(items[name], "cannot be matched")

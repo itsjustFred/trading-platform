@@ -823,6 +823,24 @@ def test_fills_of_one_moment_are_matched_in_any_order(monkeypatch):
     assert _stats(monkeypatch, rows)["total_pnl"] is None
 
 
+def test_a_cover_of_the_same_moment_is_no_opening_for_an_exit(monkeypatch):
+    """Buying back a short opens no long, so the exit has nothing to close."""
+    rows = [
+        _row("s1", "AAPL", "sell", 100.0, 5.0, 0),
+        _row("b1", "AAPL", "buy", 98.0, 5.0, 1),
+        _row("e1", "AAPL", "sell", 99.0, 3.0, 1, metadata=EXIT),
+    ]
+    assert _reasons(monkeypatch, rows)["e1"] == "position"
+    assert _stats(monkeypatch, rows)["total_pnl"] is None
+
+    # Bought far enough beyond the short, or the short closed by its own exit.
+    rows[1] = _row("b1", "AAPL", "buy", 98.0, 8.0, 1)
+    assert _stats(monkeypatch, rows)["pnl_complete"] is True
+    rows[1] = _row("b1", "AAPL", "buy", 98.0, 3.0, 1)
+    rows.append(_row("b2", "AAPL", "buy", 98.0, 5.0, 1, metadata=EXIT))
+    assert _stats(monkeypatch, rows)["pnl_complete"] is True
+
+
 def test_an_exit_covered_by_its_own_deployment_is_known_against_the_net(monkeypatch):
     """One deployment is short, the other sells its own long: the account's net grows short."""
     rows = [
