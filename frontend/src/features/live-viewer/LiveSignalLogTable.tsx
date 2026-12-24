@@ -71,7 +71,7 @@ function SignalRow({ signal }: Readonly<{ signal: LiveSignalLog }>) {
   );
 }
 
-/** No order was placed, so the row shows the reason instead of an order status. */
+/** This attempt placed no order, so the row shows the reason instead of an order status. */
 function RefusedRow({ refusal }: Readonly<{ refusal: LiveSignalRejection }>) {
   return (
     <Tr className="bg-destructive/5">
@@ -82,7 +82,7 @@ function RefusedRow({ refusal }: Readonly<{ refusal: LiveSignalRejection }>) {
       <Td className="font-medium text-muted-foreground">{refusal.action.toUpperCase()}</Td>
       <Td className="font-mono">{refusal.symbol}</Td>
       <Td>
-        <StatusBadge status="Refused" tone="danger" title="Refused: no order was placed" />
+        <StatusBadge status="Refused" tone="danger" title="Refused: this attempt placed no order" />
       </Td>
       <Td className="py-1.5">
         {/* On the div: `Td` sets nowrap itself, and that wins over a class passed to it. */}

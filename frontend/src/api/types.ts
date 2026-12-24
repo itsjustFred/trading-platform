@@ -1101,7 +1101,10 @@ export interface LiveSignalLogResponse {
   signals: LiveSignalLog[];
 }
 
-/** A signal the daemon refused. No order was opened for it, so it is never a `LiveSignalLog`. */
+/**
+ * One refused attempt to submit a signal. It placed no order, so it is never a
+ * `LiveSignalLog`; an earlier delivery of the same signal may still have one.
+ */
 export interface LiveSignalRejection {
   id: string;
   signal_id: string;

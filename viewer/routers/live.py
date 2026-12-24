@@ -1732,8 +1732,9 @@ async def get_live_signal_rejections(
 ) -> dict[str, Any]:
     """Read-only list of refused live signals, newest first.
 
-    No order was opened for any of them, so none of them is in the signal log, the
-    trades or the stats. Unknown ids give an empty list.
+    Each row is one refused attempt that placed no order, so it is not in the signal
+    log, the trades or the stats. An earlier delivery of the same signal may still
+    have an order. Unknown ids give an empty list.
     """
     _log_live_endpoint_request(
         "/api/live/rejections",
