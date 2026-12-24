@@ -56,6 +56,7 @@ from live_runner.kill_switch import (
     read_kill_switch_state,
 )
 from live_runner.ledger.store import deployments_with_broker_order_conflicts
+from live_runner.signal_sources.execution_timing import timeframe_seconds
 from shared.broker_facts import KNOWN_BROKER_NAMES
 from shared.logging import redact_text
 from shared.models import (
@@ -1807,11 +1808,39 @@ def _fallback_live_quote_payload(symbol: str, *, limit: int = 500) -> dict[str, 
                     }
                 )
             if bars:
-                return {"symbol": candidate_symbol, "latest": bars[-1], "bars": bars}
+                return {
+                    "symbol": candidate_symbol,
+                    "timeframe": timeframe,
+                    "latest": bars[-1],
+                    "bars": bars,
+                }
     return None
+
+# The broker stream only delivers minute bars (`live_runner/market_data_stream.py`).
+_STREAM_BAR_TIMEFRAME = "1m"
+_STALE_AFTER_BARS = 3
+_MIN_STALE_SECONDS = 15 * 60
+
+
+def _quote_is_stale(bar_open: float, timeframe: str, *, now: datetime) -> bool:
+    """Whether the newest bar closed more than three bars (at least 15 minutes) ago.
+
+    Only the age is judged: over a weekend the last bar is stale although
+    nothing is broken, so clients should state the age, not report a fault.
+    """
+    bar_seconds = timeframe_seconds(timeframe) or 0
+    age = now.timestamp() - (bar_open + bar_seconds)
+    return age > max(_MIN_STALE_SECONDS, _STALE_AFTER_BARS * bar_seconds)
+
 
 @router.get("/api/live/quotes/{symbol}")
 async def get_live_quotes(symbol: str) -> dict[str, Any]:
+    """Newest bars of a symbol, from the broker stream or else from stored OHLCV.
+
+    ``source`` is ``live_stream`` or ``stored``, ``last_bar_at`` the open time
+    of the newest bar, and ``stale`` whether that bar is old for its
+    ``timeframe``, which is also true while the market is closed.
+    """
     _log_live_endpoint_request(
         "/api/live/quotes/{symbol}",
         symbol=symbol,
@@ -1821,7 +1850,14 @@ async def get_live_quotes(symbol: str) -> dict[str, Any]:
         fallback_payload = await asyncio.to_thread(_fallback_live_quote_payload, symbol, limit=500)
         if fallback_payload is None:
             raise HTTPException(status_code=404, detail=f"No live quote bars available for {symbol.upper()}")
-        return fallback_payload
+        payload = {**fallback_payload, "source": "stored"}
+    else:
+        payload = {**payload, "source": "live_stream", "timeframe": _STREAM_BAR_TIMEFRAME}
+    latest = payload["latest"]
+    payload["last_bar_at"] = latest["timestamp"]
+    payload["stale"] = _quote_is_stale(
+        latest["time"], payload["timeframe"], now=datetime.now(timezone.utc)
+    )
     return payload
 
 @router.get("/api/live/positions/{account_id}")

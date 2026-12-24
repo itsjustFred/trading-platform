@@ -92,8 +92,13 @@ export interface BacktestSummary {
   total_pnl: number;
   win_rate: number;
   created_at: string;
-  psr?: number;
-  p_value?: number;
+  /** Id of the run in `/api/backtests/all`; null when that list lacks it. `id` is the artifact name. */
+  run_id?: string | null;
+  sharpe_ratio?: number | null;
+  psr?: number | null;
+  p_value?: number | null;
+  total_return?: number | null;
+  max_drawdown?: number | null;
 }
 
 export interface BacktestMeta {
@@ -1049,6 +1054,13 @@ export interface LiveQuoteResponse {
   symbol: string;
   latest: LiveQuoteBar | null;
   bars: LiveQuoteBar[];
+  /** `stored`: no live bars, the server fell back to its OHLCV files. */
+  source: "live_stream" | "stored";
+  timeframe: string;
+  /** Open time of the newest bar, ISO. */
+  last_bar_at: string;
+  /** The newest bar is old for its timeframe; also true while the market is closed. */
+  stale: boolean;
 }
 
 export interface LivePosition {

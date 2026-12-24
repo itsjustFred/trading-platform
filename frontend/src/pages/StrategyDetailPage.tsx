@@ -5,14 +5,13 @@ import { ArrowLeft, ExternalLink, PencilLine, Plus } from "lucide-react";
 import { useQueryClient } from "@tanstack/react-query";
 
 import { renameStrategy } from "../api/client";
-import { useBacktestsAll, useOptimizations, useStrategyDetail } from "../api/queries";
+import { useOptimizations, useStrategyDetail } from "../api/queries";
 import { StatCard } from "../components/StatCard";
 import { RenameModal } from "../components/RenameModal";
 import { describeError } from "../lib/errorMessage";
 import {
   buildStrategyBacktestRows,
   filterOptimizationsForStrategy,
-  strategyBacktestIds,
   isMeasured,
 } from "../lib/strategyList";
 import { StrategyLabels } from "../features/strategies/StrategyLabels";
@@ -50,23 +49,16 @@ export function StrategyDetailPage() {
   const detailQuery = useStrategyDetail(name ?? "");
   const detail = detailQuery.data;
 
-  // The embedded backtest summaries carry ids and descriptors; the measured
-  // metrics come from the unpaged metadata list joined by id. Missing metrics
-  // stay null and render as "—".
-  const metadataQuery = useBacktestsAll();
   const optimizationsQuery = useOptimizations();
 
-  const rows = useMemo(
-    () => (detail ? buildStrategyBacktestRows(detail, metadataQuery.data) : []),
-    [detail, metadataQuery.data],
-  );
+  const rows = useMemo(() => (detail ? buildStrategyBacktestRows(detail) : []), [detail]);
 
   const strategyOptimizations = useMemo(
     () =>
       detail
         ? filterOptimizationsForStrategy(
             optimizationsQuery.data ?? [],
-            strategyBacktestIds(rows),
+            rows.map((row) => row.id),
           )
         : [],
     [detail, optimizationsQuery.data, rows],
@@ -239,7 +231,7 @@ export function StrategyDetailPage() {
           </div>
           <CardBody>
             {tab === "backtests" ? (
-              <StrategyBacktestsTable backtests={rows} metricsError={metadataQuery.error} />
+              <StrategyBacktestsTable backtests={rows} />
             ) : null}
             {tab === "optimizations" ? (
               <StrategyOptimizationsList
