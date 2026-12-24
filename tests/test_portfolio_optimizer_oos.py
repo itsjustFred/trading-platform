@@ -31,6 +31,7 @@ from runner.portfolio_optimizer import (
     _weighted_correlation_penalty,
     daily_observation_count,
     optimize_portfolio_allocation,
+    short_sample_metrics,
     withhold_oos_risk_metrics,
 )
 from runner.stats import compute_stats
@@ -1577,7 +1578,6 @@ def test_withheld_oos_keys_are_exactly_the_decided_ones() -> None:
         "sortino",
         "calmar",
         "max_drawdown",
-        "deflated_sharpe_ratio",
     }
 
 
@@ -1612,3 +1612,17 @@ def test_withholding_keeps_every_other_computed_stat_unchanged() -> None:
         "psr",
     }
     assert kept == {key: stats[key] for key in kept}
+    # What stays but depends on the sample size is named, not hidden (#695).
+    assert short_sample_metrics(kept, undersized=True) == [
+        "cagr",
+        "max_drawdown_duration",
+        "max_drawdown_realized_pct",
+        "p_value",
+    ]
+    assert short_sample_metrics(stats, undersized=False) == []
+
+
+def test_only_published_stats_are_named_as_short_sample() -> None:
+    assert short_sample_metrics({"cagr": 0.4, "total_pnl": 5.0}, undersized=True) == [
+        "cagr"
+    ]

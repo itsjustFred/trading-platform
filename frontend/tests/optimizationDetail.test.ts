@@ -11,6 +11,7 @@ import {
   overfittingState,
   parameterScatter,
   scoreScatter,
+  shortSampleWarning,
 } from "../src/lib/optimizationDetail.ts";
 
 function trial(number: number, rawMetric: number | null | undefined, params: OptimizationTrial["params"]): OptimizationTrial {
@@ -189,4 +190,12 @@ test("singleDistinctX finds an unvaried parameter", () => {
   assert.equal(singleDistinctX([{ x: 20 }, { x: 20 }, { x: 20 }]), 20);
   assert.equal(singleDistinctX([{ x: 20 }, { x: 25 }]), null);
   assert.equal(singleDistinctX([]), null);
+});
+
+test("only the stats the backend names carry the short-sample warning", () => {
+  assert.equal(shortSampleWarning("cagr", ["cagr", "p_value"]), "too few days");
+  assert.equal(shortSampleWarning("total_pnl", ["cagr", "p_value"]), null);
+  assert.equal(shortSampleWarning("cagr", []), null);
+  // Results from before the field existed.
+  assert.equal(shortSampleWarning("cagr", undefined), null);
 });

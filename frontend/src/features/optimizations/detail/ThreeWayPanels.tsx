@@ -24,7 +24,8 @@ function checkValue(value: number | null): string {
 export function ThreeWayPanels({
   threeWay,
   metricKey,
-}: Readonly<{ threeWay: ThreeWayPayload; metricKey: string }>) {
+  shortSampleMetrics,
+}: Readonly<{ threeWay: ThreeWayPayload; metricKey: string; shortSampleMetrics?: readonly string[] }>) {
   const { segments, winner, overfitting, test_distribution: distribution, selection } = threeWay;
   const flagged = !overfitting.passed;
   const checks = [
@@ -50,7 +51,12 @@ export function ThreeWayPanels({
       <div className="grid gap-3 md:grid-cols-3">
         <StatsPanel title="Winner on train" stats={winner.train_metrics} tone="primary" />
         <StatsPanel title="Winner on validation" stats={winner.validation_metrics} tone="warning" />
-        <StatsPanel title="Winner on test (holdout)" stats={winner.test_metrics} tone="success" />
+        <StatsPanel
+          title="Winner on test (holdout)"
+          stats={winner.test_metrics}
+          tone="success"
+          shortSampleMetrics={shortSampleMetrics}
+        />
       </div>
 
       <Card className={cn(flagged ? "border-warning/40" : "border-success/40")}>

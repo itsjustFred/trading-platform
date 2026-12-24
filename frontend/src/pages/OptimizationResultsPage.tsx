@@ -278,11 +278,20 @@ export function OptimizationResultsPage() {
 
         {tab === "verdict" ? (
           threeWay ? (
-            <ThreeWayPanels threeWay={threeWay} metricKey={metricKey} />
+            <ThreeWayPanels
+              threeWay={threeWay}
+              metricKey={metricKey}
+              shortSampleMetrics={optimization.oos_short_sample_metrics}
+            />
           ) : (
             <div className="grid gap-3 md:grid-cols-2">
               <StatsPanel title="In-sample (train)" stats={optimization.train_stats} tone="primary" />
-              <StatsPanel title="Out-of-sample (test)" stats={optimization.test_stats} tone="success" />
+              <StatsPanel
+                title="Out-of-sample (test)"
+                stats={optimization.test_stats}
+                tone="success"
+                shortSampleMetrics={optimization.oos_short_sample_metrics}
+              />
             </div>
           )
         ) : null}

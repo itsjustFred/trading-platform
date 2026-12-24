@@ -538,6 +538,8 @@ export interface OptimizationDetail {
   final_test_period?: OptimizationPeriod;
   final_test_stats?: OptimizationStatMap;
   three_way?: ThreeWayPayload;
+  /** Out-of-sample stats that too few days make unreliable (#695). Absent on older results. */
+  oos_short_sample_metrics?: string[];
 }
 
 export interface RejectedSignalEntry {

@@ -198,3 +198,11 @@ export function singleDistinctX(points: readonly { x: number }[]): number | null
   const first = points[0].x;
   return points.every((point) => point.x === first) ? first : null;
 }
+
+/** Warning next to an out-of-sample stat measured on too few days, or null when it needs none. */
+export function shortSampleWarning(
+  key: string,
+  shortSampleMetrics: readonly string[] | null | undefined,
+): string | null {
+  return shortSampleMetrics?.includes(key) ? "too few days" : null;
+}

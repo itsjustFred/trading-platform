@@ -1637,8 +1637,11 @@ def test_risk_parity_oos_daily_observation_boundary(
     assert payload["oos_daily_observations"] == observations
     if expected_status == "available":
         assert "sharpe_ratio" in payload["test_stats"]
+        assert payload["oos_short_sample_metrics"] == []
     else:
         assert "sharpe_ratio" not in payload["test_stats"]
+        assert payload["oos_short_sample_metrics"] == ["cagr", "p_value"]
+        assert payload["test_stats"].keys() >= {"cagr", "p_value"}
         assert payload["test_stats"]["total_pnl"] is not None
 
 

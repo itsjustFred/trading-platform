@@ -56,7 +56,7 @@ MIN_OOS_DAILY_OBSERVATIONS = 20
 #: Other spellings of the withheld metrics. ``compute_stats`` emits none of
 #: them; the comment names who does. No in-repo path hands these payloads to
 #: ``withhold_oos_risk_metrics`` today, so they only guard an engine that
-#: reports its own stats under such a name (#695, decision 2).
+#: reports its own stats under such a name (#695).
 OOS_RISK_METRIC_ALIASES = frozenset(
     {
         # ``_build_optimization_result`` below and
@@ -66,16 +66,8 @@ OOS_RISK_METRIC_ALIASES = frozenset(
         # ``shared/models.py::PortfolioStats``.
         "sortino",
         "calmar",
-        # No producer emits this key: the optimizer publishes the result of
-        # ``runner/optimization_diagnostics.py::deflated_sharpe_ratio`` as
-        # ``deflated_sharpe`` in its overfitting verdict.
-        "deflated_sharpe_ratio",
     }
 )
-
-#: Classes an undersized holdout withholds. Adding
-#: ``SAMPLE_SIZE_DEPENDENT_UNDECIDED`` settles decision 1 of #695.
-_WITHHELD_VALIDITIES = frozenset({StatSampleValidity.SAMPLE_SIZE_DEPENDENT})
 
 #: Metrics that are meaningless on an undersized out-of-sample holdout (#133),
 #: from the declaration of their owner, ``runner/stats.py::STAT_SAMPLE_VALIDITY``.
@@ -84,8 +76,15 @@ _WITHHELD_VALIDITIES = frozenset({StatSampleValidity.SAMPLE_SIZE_DEPENDENT})
 OOS_RISK_METRIC_KEYS = OOS_RISK_METRIC_ALIASES | {
     key
     for key, validity in STAT_SAMPLE_VALIDITY.items()
-    if validity in _WITHHELD_VALIDITIES
+    if validity is StatSampleValidity.SAMPLE_SIZE_DEPENDENT
 }
+
+#: Metrics an undersized holdout still publishes, but with a warning (#695).
+OOS_FLAGGED_METRIC_KEYS = frozenset(
+    key
+    for key, validity in STAT_SAMPLE_VALIDITY.items()
+    if validity is StatSampleValidity.SAMPLE_SIZE_DEPENDENT_FLAGGED
+)
 
 
 def withhold_oos_risk_metrics(stats: Mapping[str, Any]) -> dict[str, Any]:
@@ -95,6 +94,17 @@ def withhold_oos_risk_metrics(stats: Mapping[str, Any]) -> dict[str, Any]:
         for key, value in dict(stats).items()
         if key not in OOS_RISK_METRIC_KEYS
     }
+
+
+def short_sample_metrics(stats: Mapping[str, Any], *, undersized: bool) -> list[str]:
+    """Published keys of ``stats`` that too few OOS days make unreliable.
+
+    Empty for a holdout that is long enough. The values themselves stay in the
+    stats; this list is the warning next to them.
+    """
+    if not undersized:
+        return []
+    return sorted(OOS_FLAGGED_METRIC_KEYS & stats.keys())
 
 
 def daily_observation_count(times: Any) -> int:

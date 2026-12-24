@@ -1071,7 +1071,10 @@ def test_oos_daily_observation_boundary(
     if expected_status == "available":
         assert "oos_daily_observations" not in overfitting["checks"]
         assert "sharpe_ratio" in payload["final_test_stats"]
+        assert payload["oos_short_sample_metrics"] == []
     else:
+        assert payload["oos_short_sample_metrics"] == ["cagr", "p_value"]
+        assert payload["final_test_stats"].keys() >= {"cagr", "p_value"}
         assert overfitting["checks"]["oos_daily_observations"] == {
             "value": 19,
             "threshold": 20,
