@@ -264,6 +264,7 @@ _QUIET_PREFIX_PATHS = (
     "/api/data/tasks/",
     "/api/live/balances/",
     "/api/live/stats/",
+    "/api/live/deployment-stats/",
     "/api/live/trades/",
 )
 _UVICORN_ACCESS_PATH_RE = re.compile(r'"[A-Z]+ (?P<path>/[^ ]*) HTTP/[^"]+"')

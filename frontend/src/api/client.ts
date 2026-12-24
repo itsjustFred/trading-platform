@@ -13,6 +13,7 @@ import type {
   DukascopyInstrumentsResponse,
   LiveAccount,
   LiveAccountStats,
+  LiveDeploymentStatsResponse,
   LiveBalancesResponse,
   LiveDeploymentCreateRequest,
   LiveDeploymentConfig,
@@ -321,6 +322,11 @@ export const getLiveStats = async (accountId: string) => {
     `/live/stats/${encodeURIComponent(accountId)}`,
   );
 };
+export const getLiveDeploymentStats = (accountId: string, signal: AbortSignal) =>
+  fetchJSON<LiveDeploymentStatsResponse>(
+    `/live/deployment-stats/${encodeURIComponent(accountId)}`,
+    { signal },
+  );
 /**
  * Balance history of one account. `maxPoints` asks the server for a min/max
  * reduction (first, last and each bucket's extremes) — enough for a preview,

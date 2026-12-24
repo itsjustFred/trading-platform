@@ -64,6 +64,10 @@ test("polling requests are recognised from JSON path data and from plain text", 
   );
   assert.equal(isPollingLog(polling), true);
   assert.equal(isPollingLog(trades), true);
+  const deploymentStats = parseLogLine(
+    JSON.stringify({ message: "request", data: { path: "/api/live/deployment-stats/42" } }),
+  );
+  assert.equal(isPollingLog(deploymentStats), true);
   assert.equal(isPollingLog(backtest), false);
   assert.equal(
     isPollingLog(parseLogLine('INFO: "GET /api/data/tasks HTTP/1.1" 200')),

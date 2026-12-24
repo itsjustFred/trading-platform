@@ -4425,3 +4425,42 @@ def load_live_account_stats_inputs(
     )
 
 
+def latest_live_signal_times(
+    deployment_ids: Iterable[str],
+) -> dict[str, tuple[datetime, bool]]:
+    """``deployment id -> (time, refused)`` of the newest signal of each deployment.
+
+    Read-only. Refused signals count: they are stored apart from ``live_signals``, and a
+    deployment whose signals are all refused still signals. A broker-side close does
+    not: its row stands for the broker's action, not for a signal of the strategy.
+    """
+    ids = sorted({str(item) for item in deployment_ids if item})
+    if not ids:
+        return {}
+    init_db()
+    with get_session() as session:
+        accepted = session.execute(
+            sa_select(col(LiveSignalModel.deployment_id), func.max(col(LiveSignalModel.timestamp)))
+            .where(
+                col(LiveSignalModel.deployment_id).in_(ids),
+                or_(
+                    col(LiveSignalModel.source).is_(None),
+                    col(LiveSignalModel.source) != BROKER_CLOSE_SIGNAL_SOURCE,
+                ),
+            )
+            .group_by(col(LiveSignalModel.deployment_id))
+        ).all()
+        refused = session.execute(
+            sa_select(
+                col(LiveSignalRejectionModel.deployment_id),
+                func.max(col(LiveSignalRejectionModel.timestamp)),
+            )
+            .where(col(LiveSignalRejectionModel.deployment_id).in_(ids))
+            .group_by(col(LiveSignalRejectionModel.deployment_id))
+        ).all()
+    latest = {str(deployment_id): (when, False) for deployment_id, when in accepted}
+    for deployment_id, when in refused:
+        known = latest.get(str(deployment_id))
+        if known is None or when > known[0]:
+            latest[str(deployment_id)] = (when, True)
+    return latest

@@ -141,6 +141,7 @@ MUST_NOT_SKIP_PATTERNS: tuple[re.Pattern[str], ...] = tuple(
         r"^tests\.test_latest_live_balances",
         r"^tests\.test_viewer_live_history_reads",
         r"^tests\.test_viewer_live_stats_module",
+        r"^tests\.test_viewer_live_deployment_stats",
         r"^tests\.test_market_data_stream",
         r"^tests\.test_shutdown_budget",
         # StockKit Discord-bot deployment routing (live_runner.stockkit_routing)

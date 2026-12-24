@@ -35,6 +35,7 @@ const POLLING_PREFIXES = [
   "/api/data/tasks/",
   "/api/live/balances/",
   "/api/live/stats/",
+  "/api/live/deployment-stats/",
   "/api/live/trades/",
 ];
 const CANONICAL_TIMESTAMP_RE =

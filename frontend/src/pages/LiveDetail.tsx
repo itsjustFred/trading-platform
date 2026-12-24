@@ -4,6 +4,7 @@ import { ArrowLeft, Radio } from "lucide-react";
 
 import { useLivePositions } from "../api/queries";
 import { LiveTradesTable } from "../features/live/LiveTradesTable";
+import { useLiveDeploymentStats } from "../features/live/useLiveDeploymentStats";
 import { LiveDetailDeploymentsTab } from "../features/live-detail/LiveDetailDeploymentsTab";
 import { LiveDetailKpis } from "../features/live-detail/LiveDetailKpis";
 import { LiveDetailStatsTab } from "../features/live-detail/LiveDetailStatsTab";
@@ -50,6 +51,7 @@ export function LiveDetailPage() {
     () => (deploymentsQuery.data ?? []).filter((deployment) => deployment.account_id === accountId),
     [deploymentsQuery.data, accountId],
   );
+  const statsOf = useLiveDeploymentStats(tab === "deployments" ? accountDeployments : []);
   const curves = useMemo(() => liveEquityCurves(data?.balances ?? []), [data?.balances]);
   const balanceOverlay = useMemo(
     () => [{ label: "Balance", data: curves.balance, color: CHART_COLORS.primary }],
@@ -204,6 +206,7 @@ export function LiveDetailPage() {
         {tab === "deployments" ? (
           <LiveDetailDeploymentsTab
             deployments={accountDeployments}
+            statsOf={statsOf}
             fillDeploymentIds={data.deploymentIds}
             loading={deploymentsQuery.isPending}
             error={deploymentsQuery.isError ? deploymentsQuery.error : null}

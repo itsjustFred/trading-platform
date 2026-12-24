@@ -1,6 +1,8 @@
 import { Badge, Card, CardBody, CardHeader, EmptyState, Spinner, StatusBadge, Table, Td, Th, THead, Tr, Notice } from "../../ui";
 import type { LiveDeploymentConfig } from "../../api/types";
 import { describeError } from "../../lib/errorMessage";
+import type { DeploymentStatsLookup } from "../../lib/liveDeploymentStats";
+import { DeploymentStatsCells, DeploymentStatsHeaders } from "../live/DeploymentStatsCells";
 
 /**
  * Deployments trading this account. Ids seen in the fills but absent from the
@@ -8,11 +10,13 @@ import { describeError } from "../../lib/errorMessage";
  */
 export function LiveDetailDeploymentsTab({
   deployments,
+  statsOf,
   fillDeploymentIds,
   loading,
   error,
 }: Readonly<{
   deployments: LiveDeploymentConfig[];
+  statsOf: DeploymentStatsLookup;
   fillDeploymentIds: string[];
   loading: boolean;
   error: unknown;
@@ -43,6 +47,7 @@ export function LiveDetailDeploymentsTab({
                 <Th>Symbols</Th>
                 <Th>Timeframe</Th>
                 <Th>Status</Th>
+                <DeploymentStatsHeaders />
                 <Th>Flags</Th>
               </tr>
             </THead>
@@ -56,6 +61,7 @@ export function LiveDetailDeploymentsTab({
                   <Td>
                     <StatusBadge status={deployment.status} />
                   </Td>
+                  <DeploymentStatsCells state={statsOf(deployment)} />
                   <Td>
                     <div className="flex flex-wrap gap-1">
                       {deployment.exposure_may_be_open ? <Badge tone="warning">exposure may be open</Badge> : null}
@@ -67,7 +73,7 @@ export function LiveDetailDeploymentsTab({
               {orphanIds.map((id) => (
                 <Tr key={id}>
                   <Td className="font-mono text-muted-foreground">{id}</Td>
-                  <Td colSpan={4} className="text-muted-foreground">
+                  <Td colSpan={7} className="text-muted-foreground">
                     Traded on this account, not in the deployment list
                   </Td>
                   <Td>

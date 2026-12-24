@@ -5769,6 +5769,48 @@
     "summary": "Get Live Stats"
    }
   },
+  "/api/live/deployment-stats/{account_id}": {
+   "get": {
+    "summary": "Get Live Deployment Stats",
+    "description": "Realized figures and last signal of each deployment of one account, read-only.",
+    "operationId": "get_live_deployment_stats_api_live_deployment_stats__account_id__get",
+    "parameters": [
+     {
+      "name": "account_id",
+      "in": "path",
+      "required": true,
+      "schema": {
+       "type": "string",
+       "title": "Account Id"
+      }
+     }
+    ],
+    "responses": {
+     "200": {
+      "description": "Successful Response",
+      "content": {
+       "application/json": {
+        "schema": {
+         "type": "object",
+         "additionalProperties": true,
+         "title": "Response Get Live Deployment Stats Api Live Deployment Stats  Account Id  Get"
+        }
+       }
+      }
+     },
+     "422": {
+      "description": "Validation Error",
+      "content": {
+       "application/json": {
+        "schema": {
+         "$ref": "#/components/schemas/HTTPValidationError"
+        }
+       }
+      }
+     }
+    }
+   }
+  },
   "/api/live/trades/{account_id}": {
    "get": {
     "operationId": "get_live_trades_api_live_trades__account_id__get",
