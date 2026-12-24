@@ -4624,11 +4624,14 @@ def _create_adapter_for_account(
             extra={"data": {"account_id": account.id, "broker": account.broker}},
         )
         return None
-    return adapter_factory(
+    adapter = adapter_factory(
         account,
         env_values=env_values,
         accounts_env_path=accounts_env_path,
     )
+    if adapter is not None:
+        adapter.reports_late_pending_fills = True
+    return adapter
 
 
 async def _run_adapter(account_id: str, adapter: BaseLiveAdapter) -> None:

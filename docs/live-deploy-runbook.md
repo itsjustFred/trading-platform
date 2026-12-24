@@ -208,6 +208,25 @@ marks that `WARNING` with `alert=broker_reconciliation_iteration_failed`, at mos
 restart starts the count again). Drift the passes do find
 already pages (see the broker reconciliation section).
 
+**6. An Alpaca pending entry that filled after its expiry pages at daemon start.** Only the
+running daemon enforces `pending_entry_expiry_time` on Alpaca, so an entry can fill after it while
+the daemon is down. When the daemon connects, `live_runner/late_pending_fills.py::report_late_pending_fill`
+compares the broker's fill time with the stored expiry for every fill that reconciliation had to
+recover, partial fills included, and logs a `WARNING` with one of these markers:
+
+| Marker | Meaning |
+| --- | --- |
+| `pending_entry_filled_after_expiry` | the broker's fill time is at or after the expiry |
+| `pending_entry_fill_time_unknown` | the fill time or the expiry is missing or unreadable, so the fill may have been late |
+| `late_pending_fill_check_failed` | the check itself failed; reconciliation went on and the next daemon start checks again |
+
+The alert names the deployment, symbol, expiry and fill time, and what the entry order shows about
+its stop. It closes, cancels and places nothing: decide yourself whether to keep the position. Each
+order alerts once (`pending_entry_late_fill_alerted_at` in the signal metadata). The first start
+with this check also reports older late fills that reconciliation recovered, so the position may be
+closed by then. Fills recovered by a preflight run are reported at the next daemon start, because
+preflight has no alert channel. cTrader enforces the expiry at the broker and is not checked.
+
 **Operator steps.** Set `OPS_ALERT_WEBHOOK_URL`, then install and arm the units - this script
 writes `/etc/systemd/system` and is never run by tests or CI:
 
