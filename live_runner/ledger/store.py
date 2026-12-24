@@ -3779,6 +3779,45 @@ def list_live_signal_ids_for_reconciliation(
     return [str(row.id) for row in rows]
 
 
+def list_fully_filled_live_signal_ids(account_id: str) -> set[str]:
+    """Signals of the account whose own broker order is already booked in full.
+
+    An order cannot fill beyond its requested volume, so the broker has no further deal for
+    these. A signal is left out as soon as anything is unknown: no broker order id, a fill
+    without a usable ``requested_qty``, or fills booked under another order id.
+    """
+    normalized_account_id = str(account_id or "").strip()
+    if not normalized_account_id:
+        return set()
+    init_db()
+    requested = col(LiveExecutionModel.requested_qty)
+    with get_session() as session:
+        rows = session.exec(
+            select(LiveSignalModel.id)
+            .join(
+                LiveDeploymentModel,
+                col(LiveSignalModel.deployment_id) == col(LiveDeploymentModel.id),
+            )
+            .join(
+                LiveExecutionModel,
+                and_(
+                    col(LiveExecutionModel.signal_id) == col(LiveSignalModel.id),
+                    col(LiveExecutionModel.broker_order_id)
+                    == col(LiveSignalModel.broker_order_id),
+                ),
+            )
+            .where(LiveDeploymentModel.account_id == normalized_account_id)
+            .group_by(col(LiveSignalModel.id))
+            .having(
+                func.count(requested) == func.count(),
+                func.min(requested) > 0.0,
+                func.sum(col(LiveExecutionModel.filled_qty))
+                >= func.max(requested) - _EXIT_FILL_TOLERANCE,
+            )
+        ).all()
+    return {str(row) for row in rows}
+
+
 def list_live_signal_ids_missing_executions(limit: int = 200) -> list[str]:
     """Signals persisted before broker submit that never received a fill record.
 

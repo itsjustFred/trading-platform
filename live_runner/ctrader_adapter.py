@@ -78,6 +78,7 @@ from live_runner.ledger.store import (
     get_live_signal_reconciliation_cursor,
     get_live_signal_timestamp,
     is_exit_only_signal_metadata,
+    list_fully_filled_live_signal_ids,
     list_live_account_open_position_lots,
     list_live_execution_broker_position_ids,
     list_live_signal_ids_for_reconciliation,
@@ -4144,6 +4145,7 @@ class CTraderLiveAdapter(BaseLiveAdapter, CTraderBrokerCloseScan):
         broker submit and stream-event persistence. Uses the broker_order_id persisted
         at submit time to fetch the order's deals via ProtoOAOrderDetailsReq. Partially
         executed signals remain eligible; deal-id dedupe prevents double-counting.
+        Orders already booked in full are not asked about again.
         """
         if self._client is None or not self._authenticated:
             return 0
@@ -4246,7 +4248,13 @@ class CTraderLiveAdapter(BaseLiveAdapter, CTraderBrokerCloseScan):
             if next_before is None or next_before == before:
                 break
             before = next_before
-        return signal_ids
+        # Each remaining id costs a broker request, and the daemon starts no account's listener
+        # until every account has connected. Without this the pass grew with every order ever
+        # sent (24 minutes for 1,430 orders).
+        fully_filled = await asyncio.to_thread(
+            list_fully_filled_live_signal_ids, self.account_config_id
+        )
+        return [signal_id for signal_id in signal_ids if signal_id not in fully_filled]
 
     async def _persisted_exit_position_id(self, signal_id: str) -> int | None:
         metadata = await asyncio.to_thread(get_live_signal_metadata, signal_id)

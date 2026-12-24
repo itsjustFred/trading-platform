@@ -9277,3 +9277,87 @@ def test_dead_unfilled_entries_do_not_occupy_an_account_cap_slot(isolated_db):
     assert [order.signal_id for order in by_deployment[str(deployment.id)]] == [
         signal_id
     ]
+
+
+def _seed_order(
+    deployment, minute, *, order_id, fills=(), requested=1.0, fill_order_id=None
+) -> str:
+    """One persisted cTrader signal with ``fills`` booked against its order."""
+    timestamp = datetime(2026, 7, 15, 10, minute, tzinfo=timezone.utc)
+    signal = LiveSignal(
+        deployment_id=str(deployment.id),
+        symbol="EURUSD",
+        action="buy",
+        theoretical_price=1.1,
+        timestamp=timestamp,
+    )
+    save_live_signal(signal)
+    if order_id is not None:
+        set_live_signal_broker_order_id(str(signal.id), order_id)
+    for index, qty in enumerate(fills):
+        save_live_execution(
+            LiveExecution(
+                signal_id=signal.id,
+                actual_price=1.1,
+                filled_qty=qty,
+                commission=0.0,
+                timestamp=timestamp,
+                broker_order_id=fill_order_id or order_id,
+                dedupe_key=f"ctrader:deal:{minute}-{index}",
+                requested_qty=requested,
+            )
+        )
+    return str(signal.id)
+
+
+def test_ctrader_reconnect_asks_the_broker_only_about_orders_that_can_still_miss_a_fill(
+    isolated_db, monkeypatch
+):
+    """Every connect used to fetch every order the account ever sent, one by one: 24 minutes
+    for 1,430 orders, during which no account of the daemon got its listener."""
+    _module, adapter = _make_ctrader_adapter()
+    adapter._client = object()
+    adapter._authenticated = True
+    deployment = LiveDeploymentConfig(
+        **{**_deployment().model_dump(), "account_id": adapter.account_config_id}
+    )
+    ensure_live_account(adapter.account_config_id, "ctrader")
+    create_live_deployment(deployment)
+
+    _seed_order(deployment, 1, order_id="101", fills=(1.0,))
+    _seed_order(deployment, 2, order_id="102", fills=(0.1,) * 10)
+    _seed_order(deployment, 3, order_id="103", fills=(0.4,))
+    _seed_order(deployment, 4, order_id="104")
+    _seed_order(deployment, 5, order_id="105", fills=(1.0,), requested=None)
+    _seed_order(deployment, 6, order_id="106", fills=(1.0,), requested=0.0)
+    # Filled under another order id: says nothing about order 107.
+    _seed_order(deployment, 7, order_id="107", fills=(1.0,), fill_order_id="999")
+
+    requested_order_ids: list[int] = []
+
+    async def _details(*, order_id, **_kwargs):
+        requested_order_ids.append(order_id)
+
+    async def _no_broker_closes(**_kwargs):
+        return 0
+
+    monkeypatch.setattr(adapter, "_fetch_reconciliation_order_details", _details)
+    monkeypatch.setattr(adapter, "_reconcile_broker_side_closes", _no_broker_closes)
+
+    asyncio.run(adapter.reconcile_executions(max_signals=2))
+
+    assert requested_order_ids == [107, 106, 105, 104, 103]
+
+
+def test_fully_filled_signals_are_scoped_to_the_account(isolated_db):
+    from live_runner.ledger.store import list_fully_filled_live_signal_ids
+
+    deployment = _deployment()
+    ensure_live_account("acc-1", "ctrader")
+    create_live_deployment(deployment)
+    filled = _seed_order(deployment, 1, order_id="101", fills=(1.0,))
+    _seed_order(deployment, 2, order_id="102", fills=(0.999,))
+
+    assert list_fully_filled_live_signal_ids("acc-1") == {filled}
+    assert list_fully_filled_live_signal_ids("acc-2") == set()
+    assert list_fully_filled_live_signal_ids("") == set()
