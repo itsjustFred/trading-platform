@@ -136,6 +136,30 @@ def test_the_matrix_runs_every_part() -> None:
     assert "--ci-split ${{ matrix.part }}/${{ strategy.job-total }}" in command
 
 
+def test_only_the_duplicate_gate_run_is_left_out_of_the_parts() -> None:
+    """`test_full_roster` runs scripts/gate-tests.sh, which the gates job runs as well.
+
+    Leaving it out is safe only while that step runs the whole script and can fail the
+    required check, so both halves are pinned together.
+    """
+    duplicate = "tests/test_gate_tests_harness.py::test_full_roster"
+    command = _step("tests", "Tests")["run"].split()
+    deselected = [
+        word.partition("=")[2] or following
+        for word, following in zip(command, [*command[1:], ""], strict=True)
+        if word.partition("=")[0] == "--deselect"
+    ]
+    assert deselected == [duplicate]
+    path, _, name = duplicate.partition("::")
+    # A renamed test would no longer be left out, and the parts would be slow again.
+    assert f"def {name}(" in (ROOT / path).read_text(encoding="utf-8")
+
+    gates = _step("gates", "Harness gates")
+    assert gates["run"].split()[-2:] == ["bash", "scripts/gate-tests.sh"]
+    assert "if" not in gates and "continue-on-error" not in gates
+    assert "if" not in _jobs()["gates"]
+
+
 def test_the_skip_report_reads_every_part() -> None:
     command = _step("python", "Skip report")["run"]
     assert "--require-broker-contracts" in command, "nothing else notices broker-fake tests that never ran"
