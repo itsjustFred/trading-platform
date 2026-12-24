@@ -360,8 +360,12 @@ def score_risk_parity_universe(
     weighted_asset_vol = float(weights_array @ asset_vols)
     diversification_ratio = weighted_asset_vol / volatility if volatility > 0 else 0.0
 
-    corr = np.corrcoef(returns, rowvar=False) if returns.shape[0] > 1 else np.eye(len(symbols))
+    with np.errstate(divide="ignore", invalid="ignore"):
+        corr = np.corrcoef(returns, rowvar=False) if returns.shape[0] > 1 else np.eye(len(symbols))
     corr = np.nan_to_num(corr, nan=0.0, posinf=0.0, neginf=0.0)
+    # The average below subtracts a diagonal of 1. A flat asset has none (its
+    # correlation is undefined), which would make the penalty a bonus (#918).
+    np.fill_diagonal(corr, 1.0)
     if len(symbols) > 1:
         off_diagonal = (len(symbols) ** 2 - len(symbols))
         avg_abs_corr = float((np.sum(np.abs(corr)) - len(symbols)) / off_diagonal)

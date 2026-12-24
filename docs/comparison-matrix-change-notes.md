@@ -280,3 +280,24 @@ shape is covered by unit tests instead of by this matrix.
   - `max_drawdown_max_abs`/`max_drawdown_equity_max_abs` and the new
     `max_drawdown_rel_abs`/`max_drawdown_equity_rel_abs` are stats keys no
     matrix row consumes today.
+
+## #918 — risk-parity correlation regime ignores a flat asset
+
+- Changed behavior, protected files:
+  - `scripts/run_risk_parity_backtest.py::detect_correlation_regime`: an asset
+    without any price change in the recent window (30 bars), or with a missing
+    return in either window, is left out of both correlation averages. Before,
+    its undefined correlation made an average NaN and the regime always `normal`. With fewer than two moving
+    assets the regime stays `normal`.
+  - Focused tests: `tests/strategies/test_risk_parity.py`.
+- Why: one halted asset switched the crisis detection off.
+- Before/after: old and new code give the same regime in all 2,232 windows of
+  the 11 ETFs from 2016-01-04 to 2024-12-30 (local yfinance daily bars: 1,694
+  `normal`, 508 `elevated`, 30 `crisis`); none of them contains a flat asset.
+  The `risk_parity_quantconnect` matrix row depends on this function only
+  through the regime, so its `deltas[]` values are **unchanged**. The artifact
+  itself was not regenerated.
+- Remaining limitations:
+  - The archived QuantConnect original in `strategies/risk_parity/reference/`
+    keeps the old behaviour, so a universe with a flat asset would now differ
+    from it on purpose.
