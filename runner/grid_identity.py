@@ -245,7 +245,8 @@ def cell_identity(
     ``GRID_IDENTITY_VERSION`` bump.
 
     ``imports`` is the :func:`strategy_imports` of the run, for a caller that
-    knows more about it than the files on disk say now.
+    knows more about it than the files on disk say now. It may also replace
+    ``strategy_sha256``, for the same reason (#911).
     """
     config = {
         "accounting_version": ACCOUNTING_VERSION,

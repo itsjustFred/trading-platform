@@ -125,6 +125,16 @@ def test_a_module_symlinked_outside_the_repository_is_refused(tmp_path: Path) ->
         repository_import_closure(start, repo_root=repo)
 
 
+@pytest.mark.parametrize("content", [b"def broken(:\n", b"\xff\xfe\n"], ids=["syntax", "encoding"])
+def test_an_imported_module_that_cannot_be_read_is_refused(tmp_path: Path, content: bytes) -> None:
+    """Its own imports are unknown, so a closure without them would be incomplete."""
+    start = _write(tmp_path, "pkg_a/processor.py", "import helper\n")
+    (tmp_path / "helper.py").write_bytes(content)
+
+    with pytest.raises(PromotionTargetError, match=r"imports of helper\.py cannot be read"):
+        repository_import_closure(start, repo_root=tmp_path)
+
+
 def test_a_package_wins_over_a_module_of_the_same_name(tmp_path: Path) -> None:
     """#737: Python imports ``foo/__init__.py`` when ``foo.py`` sits beside it."""
     module = tmp_path / "foo.py"
