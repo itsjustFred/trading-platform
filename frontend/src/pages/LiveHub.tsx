@@ -59,6 +59,7 @@ import {
 import { DeploymentsTable } from "../features/live/DeploymentsTable";
 import { MiniStat } from "../features/live/MiniStat";
 import { RecentFillsCard } from "../features/live/RecentFillsCard";
+import { useLiveDeploymentStats } from "../features/live/useLiveDeploymentStats";
 
 const LIVE_FALLBACK_POLL_MS = 30_000;
 const LIVE_REFRESH_DEBOUNCE_MS = 500;
@@ -349,6 +350,7 @@ export function LiveHubPage() {
 
   const accountDeploymentCounts = useMemo(() => deploymentCountsByAccount(cards), [cards]);
   const deploymentCounts = countDeployments(cards);
+  const statsOf = useLiveDeploymentStats(cards);
 
   return (
     <div className="flex min-h-full flex-col">
@@ -426,6 +428,7 @@ export function LiveHubPage() {
               <DeploymentsTable
                 deployments={cards}
                 accounts={accounts}
+                statsOf={statsOf}
                 filters={filters}
                 busyIds={updatingDeploymentIds}
                 onFiltersChange={handleFiltersChange}

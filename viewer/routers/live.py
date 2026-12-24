@@ -68,6 +68,7 @@ from shared.models import (
 from viewer import http_helpers as _vh
 from viewer import (
     live_control,
+    live_deployment_stats,
     live_stats,
 )
 from viewer.http_helpers import logger
@@ -1770,6 +1771,17 @@ async def get_live_stats(account_id: str) -> dict[str, Any]:
         account_id=account_id,
     )
     return await asyncio.to_thread(live_stats.live_account_stats_payload, account_id)
+
+@router.get("/api/live/deployment-stats/{account_id}")
+async def get_live_deployment_stats(account_id: str) -> dict[str, Any]:
+    """Realized figures and last signal of each deployment of one account, read-only."""
+    _log_live_endpoint_request(
+        "/api/live/deployment-stats/{account_id}",
+        account_id=account_id,
+    )
+    return await asyncio.to_thread(
+        live_deployment_stats.live_deployment_stats_payload, account_id
+    )
 
 def _fallback_live_quote_payload(symbol: str, *, limit: int = 500) -> dict[str, Any] | None:
     normalized_symbol = _vh._normalize_symbol_key(symbol)

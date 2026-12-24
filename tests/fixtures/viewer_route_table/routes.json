@@ -692,6 +692,14 @@
   "APIRoute"
  ],
  [
+  "/api/live/deployment-stats/{account_id}",
+  [
+   "GET"
+  ],
+  "get_live_deployment_stats",
+  "APIRoute"
+ ],
+ [
   "/api/live/quotes/{symbol}",
   [
    "GET"

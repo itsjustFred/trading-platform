@@ -40,6 +40,8 @@ class PositionBooks:
 
     keys: list[BookKey]
     uncertain: set[int] = field(default_factory=set)
+    #: The books in doubt at the end, also where the doubt came after their last fill.
+    uncertain_books: set[BookKey] = field(default_factory=set)
 
 
 def fill_direction(row: dict[str, Any]) -> int:
@@ -62,7 +64,7 @@ def assign_position_books(
         keys.append(book)
         if book in assigner.uncertain:
             uncertain.add(index)
-    return PositionBooks(keys, uncertain)
+    return PositionBooks(keys, uncertain, assigner.uncertain)
 
 
 def _symbol(row: dict[str, Any]) -> str:

@@ -2419,6 +2419,17 @@ The Live Detail and Live Viewer **Realized P&L** column shows the **realized PnL
 - Slippage has its own **Slippage P&L** column (`frontend/src/lib/livePositionMath.ts::fillSlippagePnl`, carried by `frontend/src/lib/liveTradeRows.ts::toLiveFillRows` for the fills table on Live Detail and Live Viewer). It is money in the account currency in our favour: positive means the fill was **better** than the signal price (buy filled below / sell filled above), negative means worse. It is an em dash when the signal price or the required pip value is missing.
 - The fallback stats when the stats endpoint is unavailable (`frontend/src/lib/livePositionMath.ts::summarizeFillRealizedPnl`, used by Live Hub and Live Detail fallbacks) count **closed round trips** as the stats endpoint does (closing fills that won or lost), not fills: trade count is wins + losses and win rate is wins / (wins + losses), unknown ("no closed round trips") when there are none.
 
+## Figures per deployment on the Live pages (#754)
+
+The deployment tables on the Live Hub and on Live Detail show P&L, trades with win rate, and the last signal. They come from `GET /api/live/deployment-stats/{account_id}` (`viewer/live_deployment_stats.py::live_deployment_stats_payload`), one request per account, apart from the deployment list. If it fails, the cells show an em dash; the rows and their buttons keep working.
+
+- **Same calculation as the account.** `viewer/live_stats.py::calculate_realized_live_pnl` runs once over all fills of the account, and the result of each closing fill goes to the deployment whose position it closed. `total_pnl` is gross and in account currency, `total_trades` is wins + losses, and `win_rate` is null without a closed round trip. Broker-side closes count for the deployment whose entry they closed. Where every close belongs to one deployment, the deployments add up to the account's `total_pnl` and counts (each total is rounded to cents on its own).
+- **Shared positions.** On a netted account several deployments can trade one position. A close of such a position belongs to none of them, so P&L, trades and win rate are null for all deployments that had a part in it since it was last flat, with the reason in `missing_reasons`. The account still counts the close; `unattributed.shared_position_closes` says how many there are.
+- **Unknown fills.** A missing fill price, a missing pip value or a position that cannot be matched has the same effect as for the account, but only on the deployments with a part in that position.
+- **Not in any deployment's figures:** fees (use the account's `net_pnl`), trades made by hand at the broker (they are not in the ledger, so the account's figure lacks them too), and closes stored under an id that is not a deployment of the account (`unattributed.unlisted_deployment_closes`).
+- **Moved deployments.** Fills follow a deployment to its current account, as they do in the account stats.
+- **Last signal** is the time of the newest signal, shown as an age. Refused signals count and are labelled "refused" (`live_runner/ledger/store.py::latest_live_signal_times`); broker-side closes do not count. There is no "stale" alarm: how long a strategy may be silent depends on the strategy, and nobody has set a limit.
+
 ## Signal Bot Health Check (#158)
 
 The signal bot health check stays a standalone script plus scheduler job —

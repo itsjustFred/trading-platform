@@ -4,6 +4,7 @@ import { Pause, Play, Plus, Square, Trash2 } from "lucide-react";
 
 import type { LiveAccount, LiveDeploymentConfig } from "../../api/types";
 import { liveAccountLabel } from "../../lib/liveAccount";
+import type { DeploymentStatsLookup } from "../../lib/liveDeploymentStats";
 import {
   ALL_ACCOUNTS,
   DEFAULT_DEPLOYMENT_FILTERS,
@@ -30,6 +31,7 @@ import {
   THead,
   Tr,
 } from "../../ui";
+import { DeploymentStatsCells, DeploymentStatsHeaders } from "./DeploymentStatsCells";
 
 export type DeploymentAction = (
   deployment: LiveDeploymentConfig,
@@ -45,6 +47,7 @@ const PROBLEM_LABEL: Record<DeploymentProblem["key"], string> = {
 export function DeploymentsTable({
   deployments,
   accounts,
+  statsOf,
   filters,
   busyIds,
   onFiltersChange,
@@ -55,6 +58,7 @@ export function DeploymentsTable({
 }: {
   deployments: LiveDeploymentConfig[];
   accounts: LiveAccount[];
+  statsOf: DeploymentStatsLookup;
   filters: DeploymentFilters;
   busyIds: ReadonlySet<string>;
   onFiltersChange: (next: DeploymentFilters) => void;
@@ -153,6 +157,7 @@ export function DeploymentsTable({
               <Th>Account</Th>
               <Th>Status</Th>
               <Th>Problems</Th>
+              <DeploymentStatsHeaders />
               <Th align="right">Actions</Th>
             </Tr>
           </THead>
@@ -214,6 +219,7 @@ export function DeploymentsTable({
                       </div>
                     )}
                   </Td>
+                  <DeploymentStatsCells state={statsOf(deployment)} />
                   <Td align="right">
                     <div className="flex items-center justify-end gap-1">
                       {deployment.status === "PAUSED" && deployment.signal_source !== "discord" && (
