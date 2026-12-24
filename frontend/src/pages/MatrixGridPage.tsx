@@ -5,6 +5,7 @@ import { AlertTriangle, Download } from "lucide-react";
 
 import { ApiError, getMatrixGrid } from "../api/client";
 import type { MatrixGridOverview, MatrixGridRow } from "../api/types";
+import { AccountingNotice } from "../components/AccountingVersion";
 import { StatCard } from "../components/StatCard";
 import { describeRequestError } from "../lib/errorMessage";
 import {
@@ -134,6 +135,8 @@ function MatrixGridContent({
 
   return (
     <>
+      <AccountingNotice results={filteredRows.map((row) => row.accounting)} />
+
       <div className="grid grid-cols-2 gap-3 md:grid-cols-3 xl:grid-cols-5">
         <StatCard label="Strategies done" value={overview.counts.strategies_done} subtitle={`${overview.counts.strategies_blocked} blocked`} />
         <StatCard label="Runs (ok / failed)" value={`${overview.counts.ok_rows} / ${overview.counts.failed_rows}`} subtitle={`${filteredRows.length} shown`} />
@@ -185,7 +188,7 @@ function MatrixGridContent({
 
       {filteredRows.length > 0 && query.view === "table" ? (
         <>
-          <MatrixStrategySummary summaries={summaries} />
+          <MatrixStrategySummary summaries={summaries} rows={overview.rows} />
           <MatrixGridTable
             rows={pagedRows}
             total={sortedRows.length}
