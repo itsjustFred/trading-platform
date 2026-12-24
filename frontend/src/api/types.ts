@@ -1101,6 +1101,27 @@ export interface LiveSignalLogResponse {
   signals: LiveSignalLog[];
 }
 
+/** A signal the daemon refused. No order was opened for it, so it is never a `LiveSignalLog`. */
+export interface LiveSignalRejection {
+  id: string;
+  signal_id: string;
+  deployment_id: string;
+  account_id: string | null;
+  symbol: string;
+  action: string;
+  /** Where it was refused: `prepare`, `prepare_exit`, `submit` or `submit_exit`. */
+  stage: string;
+  /** Rule name of the entry deviation gate; null when something else refused. */
+  rule: string | null;
+  reason: string;
+  timestamp: string;
+  time: number;
+}
+
+export interface LiveSignalRejectionsResponse {
+  rejections: LiveSignalRejection[];
+}
+
 export interface BacktestListItem {
   id: string;
   title?: string;

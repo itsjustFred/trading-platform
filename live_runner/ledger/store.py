@@ -32,6 +32,9 @@ from uuid import (
 )
 
 from sqlalchemy import (
+    Select as SaSelect,
+)
+from sqlalchemy import (
     and_,
     case,
     func,
@@ -453,7 +456,7 @@ def list_live_signal_rejections(
     """
     bounded_limit = _bounded_query_limit(limit, default=100, maximum=1000)
     # Columns, not models: the metadata JSON of every row would be parsed for nothing.
-    statement = sa_select(
+    statement: SaSelect[Any] = sa_select(
         col(LiveSignalRejectionModel.id),
         col(LiveSignalRejectionModel.signal_id),
         col(LiveSignalRejectionModel.deployment_id),
