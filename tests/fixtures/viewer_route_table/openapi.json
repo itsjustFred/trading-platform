@@ -6141,7 +6141,7 @@
       "description": "Successful Response"
      },
      "400": {
-      "description": "Invalid account_capital or no valid components"
+      "description": "Invalid account_capital, no valid components, or several components of which one ran with rules.loss_breaker"
      },
      "422": {
       "content": {
