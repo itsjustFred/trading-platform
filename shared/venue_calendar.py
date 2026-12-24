@@ -581,7 +581,7 @@ class FxHolidayCalendar(FxWeekCalendar):
         that stops before it has a hole, and one that trades after it contradicts
         the half day. Neither must be hidden.
         """
-        last_bar = _as_utc(last_bar)
+        last_bar = as_utc_timestamp(last_bar)
         for close in _EARLY_CLOSES.get(self.group, ()):
             day_end = pd.Timestamp(
                 dt.datetime.combine(close.date(), dt.time(17, 0), tzinfo=self.zone)
