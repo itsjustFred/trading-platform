@@ -194,15 +194,25 @@ def calculate_risk_parity_weights(
 
 
 def detect_correlation_regime(returns_matrix: np.ndarray) -> str:
-    """Classify correlation regime based on recent vs historical avg correlation."""
-    recent = returns_matrix[:, -30:]
-    corr_recent = np.corrcoef(recent)
-    corr_full = np.corrcoef(returns_matrix)
-    n = corr_recent.shape[0]
-    off_diag_sum = np.sum(np.abs(corr_recent)) - n
-    avg_recent = off_diag_sum / (n * n - n) if n > 1 else 0.0
-    off_diag_sum_full = np.sum(np.abs(corr_full)) - n
-    avg_full = off_diag_sum_full / (n * n - n) if n > 1 else 0.0
+    """Classify correlation regime based on recent vs historical avg correlation.
+
+    ``returns_matrix`` has one row per asset and one column per bar.
+
+    An asset without a defined correlation in one of the two windows (it did not
+    move in the recent one, or a return is missing) is left out of both averages:
+    its NaN would make every comparison false and report ``normal`` in a crisis
+    (#918).
+    """
+    with np.errstate(divide="ignore", invalid="ignore"):
+        corr_recent = np.atleast_2d(np.corrcoef(returns_matrix[:, -30:]))
+        corr_full = np.atleast_2d(np.corrcoef(returns_matrix))
+    moving = np.isfinite(np.diag(corr_recent)) & np.isfinite(np.diag(corr_full))
+    n = int(np.count_nonzero(moving))
+    if n < 2:
+        return "normal"
+    pairs = np.ix_(moving, moving)
+    avg_recent = (np.sum(np.abs(corr_recent[pairs])) - n) / (n * n - n)
+    avg_full = (np.sum(np.abs(corr_full[pairs])) - n) / (n * n - n)
 
     if avg_recent > avg_full * 1.5:
         return "crisis"

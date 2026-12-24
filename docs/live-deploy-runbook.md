@@ -419,9 +419,10 @@ opt-in is refused the same way. There is no path where the mode is silently igno
 - Stop quantity: an amendment moves a stop's price, never its quantity, and Alpaca refuses a
   quantity change on a bracket or OCO leg outright (paper probe 2026-12-14, #258:
   `42210000 qty cannot be changed for advanced orders`). A stop whose quantity the broker reports
-  as larger than the position holds - a bracket stop leg left at the entry's quantity by a
-  partially filled take-profit leg - is therefore **resized by cancel and re-place** before
-  anything is trailed: `live_runner/trailing_stops.py::LiveTrailingStopManager._resize_stop`
+  as larger than the position holds is therefore **resized by cancel and re-place** before
+  anything is trailed. A partly filled take-profit does not leave such a stop: on paper Alpaca
+  cancelled the stop leg at that moment, and the rest of the position has no stop until someone
+  places one (ERROR `canceled_stop_unproven`, #920). The resize: `live_runner/trailing_stops.py::LiveTrailingStopManager._resize_stop`
   calls `live_runner/alpaca_adapter.py::AlpacaLiveAdapter.resize_protective_stop` under the
   shutdown drain guard, which runs the protective-stop maintenance's aged-stop replacement
   (`live_runner/alpaca_adapter.py::AlpacaLiveAdapter._replace_expiring_stop`) on that one stop.
@@ -676,9 +677,10 @@ clean-up.
 - Still **not** covered (#258): how a *partially filled* bracket parent sizes its stop leg - to the
   quantity that filled or to the quantity that was ordered. The second leaves the leg larger than
   the position, but nothing resizes or trails it until the parent is `filled`.
-  The resize itself (cancel and re-place of an oversized leg) has not been run on paper either,
-  including a second partial take-profit fill, which leaves the stop leg of the replacement `oco`
-  oversized in turn.
+- Verified on paper on 2026-12-24: the resize of a bracket leg and of an `oco` leg each left one GTC
+  `oco` over the held quantity at the same levels, later maintenance passes placed nothing, and the
+  resized stop could still be trailed. The reduced position was simulated for the moment of the
+  resize. In three real partial take-profit fills Alpaca cancelled the stop leg instead (#920).
 
 ## Internal strategy live runner (#348)
 
