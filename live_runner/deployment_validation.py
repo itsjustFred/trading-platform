@@ -93,6 +93,7 @@ def validate_deployment(
     entry point alike.
     """
     from live_runner.broker_reconciliation import validate_broker_reconciliation_settings
+    from live_runner.deployment_settings import refuse_unknown_stored_deployment_settings
     from live_runner.loss_breaker import deployment_loss_breaker_limits
     from live_runner.pre_submit_caps import validate_pre_submit_cap_settings
     from live_runner.stockkit_routing import validate_stockkit_deployment_route
@@ -163,6 +164,9 @@ def validate_deployment(
         raise ValueError(
             f"Live deployment '{deployment.strategy_name}' has no timeframe configured"
         )
+    # #862: a mistyped limit limits nothing. Last, so a rule that refuses a key
+    # for its own reason reports that reason.
+    refuse_unknown_stored_deployment_settings(deployment.settings)
 
 
 def validate_deployment_write(

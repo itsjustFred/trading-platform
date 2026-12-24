@@ -328,6 +328,10 @@ CASES: dict[str, dict[str, Any]] = {
             "db_repoint",
         },
     },
+    "mistyped_limit": {
+        "spec": _deployment_spec(settings={"loss_breaker_max_drawdown_prct": 0.1}),
+        "refusal": "did you mean 'loss_breaker_max_drawdown_fraction'",
+    },
     "empty_symbols": {
         "spec": _deployment_spec(symbols=[]),
         "refusal": "symbol",
@@ -449,6 +453,27 @@ def test_valid_deployment_accepted_at_every_entry_point(
     deployment = _stored_deployment(spec)
     loaded_ids, errors, quarantine = _daemon_load(monkeypatch, deployment)
     assert str(deployment.id) in loaded_ids
+    assert errors == []
+    assert quarantine == {}
+
+
+def test_a_stored_row_keeps_trading_with_its_notes(monkeypatch) -> None:
+    """#862: the notes stored rows really carry must not cost them their entries."""
+    deployment = _stored_deployment(
+        _deployment_spec(
+            settings={
+                "max_positions": 2,
+                "paper_soak": True,
+                "broker_reconciliation_entries_halted": {"by": "broker_reconciliation"},
+                "auto_selected_for": "ctrader_top5",
+                "source_backtest_id": "bt",
+                "selection_metrics": {"psr": 0.9},
+            }
+        )
+    )
+
+    _loaded, errors, quarantine = _daemon_load(monkeypatch, deployment)
+
     assert errors == []
     assert quarantine == {}
 
