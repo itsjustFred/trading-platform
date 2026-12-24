@@ -36,7 +36,7 @@ Handlers in files owned by open PRs #192, #271, #272, #274, #277, #313, #316, an
 | `live_runner/alpaca_adapter.py::_submit_exit_releasing_protection` (refused remainder stop) | money decision (must fail closed) | yes — error log, the accepted exit stands, marker stays pending |
 | `live_runner/alpaca_adapter.py::_defer_exit_restore` | money decision (must fail closed) | yes — warning, marker stays for the next connect |
 | `live_runner/alpaca_adapter.py::_retry_refused_stops` | money decision (must fail closed) | yes — alerted once, nothing sold, next pass retries |
-| `live_runner/alpaca_adapter.py::_marker_exit_is_settled` | money decision (must fail closed) | yes — returns None, blocks the market close |
+| `live_runner/alpaca_adapter.py::_marker_exit_outcome` | money decision (must fail closed) | yes — returns unknown, blocks the market close |
 | `live_runner/alpaca_adapter.py::_submit_market_close` | money decision (must fail closed) | yes — resolved by client order id lookup, never a second order |
 | `live_runner/alpaca_adapter.py::_book_refused_stop_close` | money decision (must fail closed) | yes — alerted, the connect-time reconcile books it |
 | `live_runner/alpaca_adapter.py::_recover_existing_signal_order` | money decision (must fail closed) | yes — raises, refuses duplicate |
