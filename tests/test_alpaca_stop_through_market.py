@@ -34,6 +34,7 @@ from live_runner.refused_stops import (
     RefusedStop,
     add_refused_stop,
     exit_shortfall,
+    marker_levels_are_single,
     parse_refused_stops,
     reduce_closed_stops,
     refusal_says_through_market,
@@ -628,6 +629,65 @@ def test_a_recovered_market_covers_what_an_exit_left_unsold(
     assert [o for o in world.broker.resting if o.stop_price or o.legs] == stops
 
 
+def _exit_dies_after_its_stop_went_back(world: _World) -> None:
+    """The stop for the planned 300 works; then the 79-share exit dies unfilled."""
+    world.rest_bracket()
+    asyncio.run(world.adapter.submit_order(world.exit_signal(79.0), qty=79.0))
+    (exit_order,) = world.broker.market_orders
+    exit_order.status = OrderStatus.CANCELED
+    exit_order.canceled_at = world.broker.now
+    assert (world.marker() or {}).get("protection"), "a real marker lists its candidates"
+
+
+@pytest.mark.parametrize("fixture", ["world", "short_world"])
+def test_a_real_exits_unsold_shares_are_topped_up_on_connect(request, fixture) -> None:
+    """#832, with the marker ``submit_order`` writes."""
+    world = request.getfixturevalue(fixture)
+    _exit_dies_after_its_stop_went_back(world)
+    world.restart()
+    assert sorted(float(o.qty) for o in world.broker.resting) == [79.0, 300.0]
+    assert world.marker() is None
+
+    world.restart()
+    assert sorted(float(o.qty) for o in world.broker.resting) == [79.0, 300.0]
+
+
+def test_the_top_up_leaves_bare_shares_the_exit_does_not_explain(world, caplog) -> None:
+    _exit_dies_after_its_stop_went_back(world)
+    world.broker.positions[SYMBOL].qty = QTY + 50.0
+    world.restart()
+    assert [float(o.qty) for o in world.broker.resting] == [300.0]
+    assert world.marker() is not None
+    assert "left only 79 shares unsold" in caplog.text
+
+
+def test_the_top_up_waits_when_the_exits_fill_cannot_be_read(world, monkeypatch) -> None:
+    _exit_dies_after_its_stop_went_back(world)
+    world.new_adapter()
+
+    async def _unknown(*_args: Any) -> tuple[None, float]:
+        return None, 0.0
+
+    monkeypatch.setattr(world.adapter, "_marker_exit_outcome", _unknown)
+    asyncio.run(world.adapter._run_exit_reprotection_recovery())
+    assert [float(o.qty) for o in world.broker.resting] == [300.0]
+    assert world.marker() is not None
+
+
+@pytest.mark.parametrize(
+    ("levels", "single"),
+    [
+        ({"stop_price": 190.0, "take_profit_price": 210.0}, True),
+        ({"stop_price": 190.0}, False),
+        ({"take_profit_price": 210.0}, False),
+    ],
+)
+def test_a_level_missing_for_a_recorded_kind_is_ambiguous(levels, single) -> None:
+    protection = [{"kind": "stop"}, {"kind": "tp"}]
+    assert marker_levels_are_single({**levels, "protection": protection}) is single
+    assert not marker_levels_are_single({**levels, "protection": [{"kind": None}]})
+
+
 def test_the_market_close_takes_what_an_exit_left_unsold(world) -> None:
     _partial_exit_dies(world, filled=0.0)
     world.tick()
@@ -1143,6 +1203,16 @@ def test_only_the_brokers_through_market_refusal_is_proof(side, message, proof) 
 )
 def test_an_unreadable_record_is_not_acted_on(rows) -> None:
     assert parse_refused_stops({"refused_stops": rows}) == []
+
+
+@pytest.mark.parametrize(("status", "refused"), [(422, True), (403, True), (500, False), (503, False)])
+def test_a_server_error_is_not_a_refusal(status, refused) -> None:
+    """After a 5xx the order may be working, so nothing may be sold beside it."""
+    assert alpaca_module._broker_refused_order(_api_error(1, "x", status)) is refused
+
+
+def test_a_stop_over_no_shares_is_unreadable() -> None:
+    assert parse_refused_stops({"refused_stops": [{"stop_price": 1.0, "qty": 0.0}]}) == []
 
 
 def test_a_residual_of_one_quantity_step_stays_owed() -> None:
