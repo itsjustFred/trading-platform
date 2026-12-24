@@ -47,6 +47,9 @@ Datenfenster.
 Jeder Job misst die Verlustgrenze an seiner eigenen Kurve gegen das volle
 Startkapital, die Verluste mehrerer Jobs zusammen lösen sie nie aus. Ein
 einzelner Job, auch ein `symbols_mode: together`-Basket, bleibt erlaubt.
+Gespeicherte Backtests (`--backtest-ids`, Portfolio-Walk-Forward) werden aus
+demselben Grund abgelehnt, wenn sie mit dieser Regel gelaufen sind
+(`runner/portfolio_optimizer.py::_load_strategy_equity`).
 
 Die Einzelläufe der Specs können auch auf GitHub Actions laufen, die
 Gewichtssuche nicht: Sie braucht die Equity-Kurve pro Bar, die im öffentlichen
