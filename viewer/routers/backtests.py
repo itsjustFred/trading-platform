@@ -2127,22 +2127,20 @@ def _resolve_trade(result: _vh.BacktestResult, trade_nr: int) -> tuple[Any, dict
 
 @dataclass(frozen=True)
 class _TradeWindow:
-    """OHLCV window around a trade's entry bar plus its source-frame bounds."""
+    """OHLCV window around a trade's entry bar, its source frame and the window's end in it."""
 
     ohlcv: list[dict[str, Any]]
     df: pd.DataFrame
-    start_idx: int
     end_idx: int
 
 def _trade_window_ohlcv(result: _vh.BacktestResult, trade: Any) -> _TradeWindow:
-    """OHLCV window around a trade's entry bar, plus the source frame and bounds."""
+    """OHLCV window around a trade's entry bar, plus the source frame and the window's end."""
     timeframe = _replay_timeframe(result)
     symbol = str(trade.symbol or "").strip() or "SPY"
     df, details = _load_symbol_ohlcv_with_details(symbol, timeframe, result)
     if df is None:
         raise HTTPException(status_code=404, detail=details)
 
-    ohlcv_start_idx = 0
     ohlcv_end_idx = 0
     entry_ts_raw = pd.to_datetime(trade.entry_time, utc=True, errors="coerce")
     entry_ts = pd.Timestamp(entry_ts_raw) if not pd.isna(entry_ts_raw) else None
@@ -2153,7 +2151,7 @@ def _trade_window_ohlcv(result: _vh.BacktestResult, trade: Any) -> _TradeWindow:
         ohlcv = _vh.legacy_viewer._df_to_ohlcv_records(df.iloc[ohlcv_start_idx:ohlcv_end_idx])
     else:
         ohlcv = []
-    return _TradeWindow(ohlcv=ohlcv, df=df, start_idx=ohlcv_start_idx, end_idx=ohlcv_end_idx)
+    return _TradeWindow(ohlcv=ohlcv, df=df, end_idx=ohlcv_end_idx)
 
 def _trade_context_indicators(
     result: _vh.BacktestResult, window: _TradeWindow
@@ -2167,10 +2165,11 @@ def _trade_context_indicators(
     if not detected:
         return indicators
 
+    # From the first bar on, as the strategy did: an EMA(200) started shortly before the
+    # window is a different line. Bars after the window cannot change it.
     ohlcv_times = [row["time"] for row in window.ohlcv]
-    warmup_start = max(0, window.start_idx - 50)
-    df_slice = window.df.iloc[warmup_start:window.end_idx].reset_index(drop=True)
-    return _vh.legacy_viewer._compute_indicators(df_slice, detected, ohlcv_times)
+    history = window.df.iloc[: window.end_idx]
+    return _vh.legacy_viewer._compute_indicators(history, detected, ohlcv_times)
 
 def _trade_context_payload(backtest_id: str, trade_nr: int) -> dict[str, Any]:
     result = _vh._load_result(backtest_id)
