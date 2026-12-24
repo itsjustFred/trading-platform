@@ -161,6 +161,8 @@
 | `cagr` | Equity Curve + Trades | `_cagr_from_backtest_period()` |
 | `total_return` | Equity Curve | `(1 + returns_series).prod() - 1` |
 
+**Kurze Stichproben:** `runner/stats.py::STAT_SAMPLE_VALIDITY` legt für jeden Schlüssel aus `compute_stats` (auch `extras`) fest, ob er von der Stichprobengröße abhängt oder ein Fakt des Laufs ist. Daraus leitet `runner/portfolio_optimizer.py::OOS_RISK_METRIC_KEYS` ab, was Optimizer und Walk-Forward bei zu wenigen OOS-Tagen weglassen. Eine neue Metrik ohne Eintrag lässt `tests/test_stats.py` fehlschlagen. `p_value`, `max_drawdown_realized_pct`, `cagr` und `max_drawdown_duration` hängen ebenfalls von der Stichprobengröße ab, werden aber derzeit nicht weggelassen (Entscheidung offen in #695).
+
 **Hinweis:** `Recovery Factor` ist nicht in `BacktestStats` enthalten; muss ergänzt werden (entweder im Stats-Dict oder als zusätzliches Feld).
 
 ---
