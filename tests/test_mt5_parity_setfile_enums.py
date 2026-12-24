@@ -30,8 +30,15 @@ from tools.mt5_ci import convert_setfile
 
 STRATEGIES = Path(__file__).resolve().parents[1] / "strategies"
 
-_COMMENT = re.compile(r"/\*.*?\*/|//[^\n]*", re.DOTALL)
-_INPUT = re.compile(r"^\s*s?input\s+(?!group\b)(\w+)\s+(\w+)\s*[=;]", re.MULTILINE)
+#: Strings are matched too, so a ``//`` or ``/*`` inside one starts no comment.
+_STRING_OR_COMMENT = re.compile(
+    r'"(?:\\.|[^"\\\n])*"|/\*.*?\*/|//[^\n]*', re.DOTALL
+)
+#: One name per declaration; the comma in a colour literal (``C'1,2,3'``) is fine.
+_INPUT = re.compile(
+    r"^\s*s?input\s+(?!group\b)(\w+)\s+(\w+)\s*(?:=(?:C'[^']*'|[^,;])*)?;", re.MULTILINE
+)
+_INPUT_KEYWORD = re.compile(r"\bs?input\b(?!\s+group\b)")
 _ENUM = re.compile(r"\benum\s+(\w+)\s*\{(.*?)\}", re.DOTALL)
 #: Every non-enum type MQL5 allows for an input. Any other type counts as an enum,
 #: so an enum declared where this test does not look is reported, not skipped.
@@ -58,18 +65,34 @@ def _enum_members(body: str) -> dict[str, int]:
     return members
 
 
+def _code(text: str) -> str:
+    """The source without comments, every string emptied."""
+    return _STRING_OR_COMMENT.sub(lambda m: '""' if m[0][0] == '"' else "", text)
+
+
+def _inputs(text: str) -> list[tuple[str, str]]:
+    """``(type, name)`` per input; refuses a source with one ``_INPUT`` cannot read."""
+    found = _INPUT.findall(text)
+    keywords = len(_INPUT_KEYWORD.findall(text))
+    assert len(found) == keywords, (
+        f"{keywords} input declarations, but only {len(found)} could be read: "
+        "write one `input <type> <name> = <value>;` per line, or extend _INPUT"
+    )
+    return found
+
+
 def _scan() -> list[EaInput]:
     sources: dict[str, str] = {}
     for path in sorted(STRATEGIES.rglob("*.mq[5h]")):
         strategy = path.relative_to(STRATEGIES).parts[0]
         text = convert_setfile.decode_setfile(path.read_bytes())
-        sources[strategy] = sources.get(strategy, "") + _COMMENT.sub("", text) + "\n"
+        sources[strategy] = sources.get(strategy, "") + _code(text) + "\n"
     inputs = []
     for strategy, text in sources.items():
         enums = {name: _enum_members(body) for name, body in _ENUM.findall(text)}
         inputs += [
             EaInput(strategy, name, type_, enums.get(type_, {}))
-            for type_, name in _INPUT.findall(text)
+            for type_, name in _inputs(text)
         ]
     return inputs
 
@@ -108,6 +131,37 @@ def test_scan_finds_the_inputs_known_today() -> None:
     assert ("donchian_breakout_atr", "InpBreakout") in {(i.strategy, i.name) for i in INPUTS}
     with_ea = {p.relative_to(STRATEGIES).parts[0] for p in STRATEGIES.rglob("*.mq5")}
     assert {i.strategy for i in INPUTS} == with_ea, "an EA was read without finding any input"
+
+
+@pytest.mark.parametrize(
+    "source",
+    [
+        "input int A = 1; input ENUM_MODE B = X;",
+        "input ENUM_MODE A = X, B = Y;",
+        "input const ENUM_MODE B = X;",
+        "input MODE_MACRO(B);",
+    ],
+    ids=["two-on-a-line", "comma-list", "const", "macro"],
+)
+def test_an_input_the_scan_cannot_read_is_refused(source: str) -> None:
+    """Skipped silently, it would be missing from the map without a failure."""
+    with pytest.raises(AssertionError, match="could be read"):
+        _inputs(_code(source))
+
+
+def test_comments_and_strings_do_not_hide_or_add_inputs() -> None:
+    source = '''
+input group "input settings"
+// input int Old = 1;
+input string Url = "http://x/*"; // input comment
+input ENUM_MODE Mode = X; /* input */
+input color Line = C'1,2,3';
+'''
+    assert _inputs(_code(source)) == [
+        ("string", "Url"),
+        ("ENUM_MODE", "Mode"),
+        ("color", "Line"),
+    ]
 
 
 @pytest.mark.parametrize("ea_input", ENUM_INPUTS, ids=_id)
