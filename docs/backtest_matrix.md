@@ -146,7 +146,10 @@ marked (#887). Every row of `/api/backtests/matrix/summary` (`runs`) and
   knows: shown as "unknown accounting version". Single runs
   (`runner.cli run`) record no version, so a comparison shows them as unknown.
 
-`accounting` is null for a row without a result (a failed cell). The CSV
+`accounting` is null for a row without a result (a failed cell). Such a row takes
+no PSR, trade sample or rejected-signal count from the artifact an earlier run
+left behind; for an overview file written before this rule, the viewer drops them,
+and the strategy's PSR summary with them. The CSV
 downloads carry no such column.
 
 ## Outputs

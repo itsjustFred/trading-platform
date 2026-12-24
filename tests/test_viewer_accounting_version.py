@@ -9,6 +9,7 @@ from __future__ import annotations
 
 import json
 from pathlib import Path
+from types import SimpleNamespace
 from typing import Any
 
 import pytest
@@ -26,6 +27,7 @@ from runner.grid_identity import (
     fingerprint_of,
 )
 from runner.stats import STATS_CONVENTION_VERSION
+from scripts.generate_matrix_grid_overview import build_overview
 from shared.models import BacktestMeta, BacktestResult
 
 _MISSING = object()
@@ -162,6 +164,109 @@ def test_only_rows_with_a_result_are_classified(serve_rows, tmp_path, endpoint):
         None,
         "unknown",
     ]
+
+
+def _rerun_that_failed(tmp_path: Path) -> list[dict[str, Any]]:
+    """Grid runs where OLD's re-run failed and left its previous artifact behind."""
+    runs = []
+    for name, version, psr, status in (
+        ("NEW", ACCOUNTING_VERSION, 0.6, "ok"),
+        ("OLD", ACCOUNTING_VERSION - 1, 0.99, "failed"),
+    ):
+        artifact = tmp_path / f"{name}.trades.json"
+        meta = {"id": name, "data": {GRID_IDENTITY_KEY: _identity(tmp_path, version)}}
+        stats = {"psr": psr, "rejected_signals": {"count": 7}}
+        artifact.write_text(
+            json.dumps({"meta": meta, "stats": stats, "trades": []}), encoding="utf-8"
+        )
+        runs.append(
+            {
+                "run_id": name,
+                "symbol": name,
+                "timeframe": "1h",
+                "status": status,
+                "output": str(artifact),
+            }
+        )
+    return runs
+
+
+def test_a_failed_rerun_takes_no_number_from_the_artifact_it_left(tmp_path):
+    """It would be the old accounting's, on a row that carries no marker."""
+    grid = tmp_path / "matrix" / "demo"
+    grid.mkdir(parents=True)
+    (grid / "grid_summary.json").write_text(
+        json.dumps({"runs": _rerun_that_failed(tmp_path)}), encoding="utf-8"
+    )
+
+    overview = build_overview(tmp_path / "matrix")
+
+    assert {row["symbol"]: row["psr"] for row in overview["rows"]} == {"NEW": 0.6, "OLD": None}
+    [old] = [row for row in overview["rows"] if row["symbol"] == "OLD"]
+    assert [row["rejected_signals"] for row in overview["rows"] if row is not old] == [7]
+    assert old["rejected_signals"] is None
+    assert old["trade_data_available"] is False
+    [summary] = overview["strategy_summaries"]
+    assert summary["best_psr"] == summary["avg_psr"] == 0.6
+
+
+def test_an_overview_written_earlier_serves_no_leftover_number(
+    viewer_client, monkeypatch, tmp_path
+):
+    """Existing overview files still hold the leftover PSR, summary included."""
+    rows = [
+        _row(tmp_path, "NEW", ACCOUNTING_VERSION, psr=0.6),
+        _row(tmp_path, "OLD", 1, status="failed", sharpe=None, psr=0.99, rejected_signals=7),
+        _row(tmp_path, "OTHER", ACCOUNTING_VERSION, strategy="other", psr=0.7),
+    ]
+    summaries = [
+        {
+            "strategy": name,
+            "avg_psr": 0.8,
+            "best_psr": best,
+            "best_psr_combo": {"symbol": "OLD", "timeframe": "1h"},
+            "measured_cells": {"psr": 2, "sharpe": 1},
+        }
+        for name, best in (("demo", 0.99), ("other", 0.7))
+    ]
+    overview = tmp_path / "overview.json"
+    overview.write_text(
+        json.dumps({"rows": rows, "strategy_summaries": summaries}), encoding="utf-8"
+    )
+    monkeypatch.setattr(backtests_router, "MATRIX_GRID_OVERVIEW_PATH", overview)
+
+    payload = viewer_client.get("/api/grid/all?trades_limit=0").json()
+
+    assert [row["psr"] for row in payload["rows"]] == [0.6, None, 0.7]
+    assert payload["rows"][1]["rejected_signals"] is None
+    demo, other = payload["strategy_summaries"]
+    assert demo["avg_psr"] is demo["best_psr"] is demo["best_psr_combo"] is None
+    assert demo["measured_cells"] == {"psr": 0, "sharpe": 1}
+    assert other == summaries[1]
+
+
+def test_a_failed_rerun_shows_no_trades_of_the_previous_run(
+    viewer_client, monkeypatch, tmp_path
+):
+    loaded: list[str] = []
+    stored = SimpleNamespace(trades=[])
+    monkeypatch.setattr(
+        backtests_router, "_load_stored_result", lambda run_id: loaded.append(run_id) or stored
+    )
+    overview = tmp_path / "overview.json"
+    rows = [
+        _row(tmp_path, "NEW", ACCOUNTING_VERSION),
+        _row(tmp_path, "OLD", 1, status="failed", total_trades=None),
+    ]
+    overview.write_text(json.dumps({"rows": rows}), encoding="utf-8")
+    monkeypatch.setattr(backtests_router, "MATRIX_GRID_OVERVIEW_PATH", overview)
+
+    new, old = viewer_client.get("/api/grid/all").json()["rows"]
+
+    assert loaded == ["NEW"]
+    assert new["total_trades"] == 0
+    assert old["total_trades"] is None
+    assert old["trade_data_available"] is False
 
 
 @pytest.mark.parametrize("endpoint", ["grid", "matrix"])

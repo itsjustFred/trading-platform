@@ -1118,6 +1118,29 @@ def _matrix_grid_overview_path() -> Path:
             return path
     return candidates[0]
 
+def _drop_leftover_numbers(payload: dict[str, Any], rows: list[dict[str, Any]]) -> None:
+    """Remove numbers a failed cell took from an earlier run's artifact.
+
+    Overview files written before #909 read the PSR of a failed cell from the
+    artifact its previous run left behind. The strategy's PSR summary counted it
+    too and cannot be split again here, so it becomes unmeasured as well.
+    """
+    affected: set[str] = set()
+    for row in rows:
+        if _claims_result(row):
+            continue
+        if row.get("psr") is not None:
+            affected.add(str(row.get("strategy") or ""))
+            row["psr"] = None
+        if row.get("rejected_signals") is not None:
+            row["rejected_signals"] = None
+    for summary in payload.get("strategy_summaries") or []:
+        if isinstance(summary, dict) and str(summary.get("strategy") or "") in affected:
+            summary.update({"avg_psr": None, "best_psr": None, "best_psr_combo": None})
+            if isinstance(summary.get("measured_cells"), dict):
+                summary["measured_cells"]["psr"] = 0
+
+
 def _load_matrix_grid_overview_payload() -> dict[str, Any]:
     path = _matrix_grid_overview_path()
     if not path.exists():
@@ -1132,6 +1155,7 @@ def _load_matrix_grid_overview_payload() -> dict[str, Any]:
     if not isinstance(payload, dict):
         raise HTTPException(status_code=500, detail="Invalid matrix grid overview payload")
     rows = [row for row in payload.get("rows", []) if isinstance(row, dict)]
+    _drop_leftover_numbers(payload, rows)
     payload["rows"] = _fresh_grid_rows(rows, source="matrix grid overview")
     payload["api_source"] = str(path)
     return payload
@@ -1156,7 +1180,8 @@ def _matrix_grid_row_with_trades(row: dict[str, Any], *, trades_limit: int) -> d
         enriched["trade_sample_count"] = 0
         return enriched
 
-    result = _load_stored_result(backtest_id)
+    # A failed re-run leaves the previous run's artifact under the same id.
+    result = _load_stored_result(backtest_id) if _claims_result(row) else None
     if result is None:
         enriched.setdefault("trades", [])
         enriched["trade_sample_count"] = 0
