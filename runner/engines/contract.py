@@ -61,6 +61,7 @@ __all__ = [
     "TIMEFRAME_ORDER",
     "ONE_LOWER_SPELLINGS",
     "LOSS_BREAKER_EXPAND_MULTI_SYMBOL_MESSAGE",
+    "LOSS_BREAKER_PORTFOLIO_JOB_SET_MESSAGE",
     "LOSS_BREAKER_SINGLE_SYMBOL_MESSAGE",
 ]
 
@@ -626,6 +627,20 @@ LOSS_BREAKER_EXPAND_MULTI_SYMBOL_MESSAGE = (
     "which under-trips once the jobs are combined into a portfolio — a "
     "together job runs the account scope on the shared-equity replay "
     "(#603)"
+)
+
+
+#: ``rules.loss_breaker`` in a portfolio job set of more than one job. The
+#: same #603 under-trip as above, reached with one single-symbol spec per
+#: symbol (or several strategies, timeframes or parameter sets): every job
+#: measures the breaker on its own curve against the full
+#: ``initial_capital``, and the combined curve is never gated (#658).
+LOSS_BREAKER_PORTFOLIO_JOB_SET_MESSAGE = (
+    "rules.loss_breaker is not supported in a portfolio of more than one "
+    "job: each job measures the breaker on its own curve against the full "
+    "initial_capital, so losses spread over the jobs never trip it for the "
+    "account. Drop the rule from the specs, or run the symbols of one "
+    "strategy as a single symbols_mode: together job (#658)"
 )
 
 

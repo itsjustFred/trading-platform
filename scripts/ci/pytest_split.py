@@ -27,22 +27,41 @@ SLICE_PART = 1
 #: set, which fails the tests instead of skipping them.
 SLICE_FILES = frozenset({"tests/test_differential_reference_strategies.py"})
 
-#: Approximate CI seconds of the slowest files. They only balance the parts: a
-#: wrong or missing entry makes one part slower, it never drops a test.
+#: Approximate CI seconds of every file that takes 10 s or more, the mean of five
+#: runs on main (2026-12-23, from the pytest-junit-* artifacts). They only balance
+#: the parts: a wrong or missing entry makes one part slower, it never drops a test.
 SLOW_FILES: Mapping[str, float] = {
-    "tests/test_suite_isolation.py": 430.0,
-    "tests/test_gate_tests_harness.py": 320.0,  # runs scripts/gate-tests.sh as a whole
+    "tests/test_gate_tests_harness.py": 253.0,  # runs scripts/gate-tests.sh as a whole
+    "tests/test_suite_isolation.py": 219.0,
+    "tests/test_walkforward.py": 85.0,
     "tests/test_alpaca_adapter.py": 70.0,
-    "tests/test_loss_breaker_cli.py": 59.0,
-    "tests/validation/test_cross_platform_metrics.py": 56.0,
-    "tests/test_job_spec_window_routing.py": 51.0,
-    "tests/test_broker_reconciliation.py": 47.0,
-    "tests/fakes/test_ctrader.py": 41.0,
-    "tests/test_backtest_account_loss_breaker.py": 35.0,
-    "tests/fakes/test_ctrader_reconcile_scan.py": 25.0,
-    "tests/test_walkforward.py": 24.0,
+    "tests/test_loss_breaker_cli.py": 65.0,
+    "tests/validation/test_cross_platform_metrics.py": 64.0,
+    "tests/test_dispatch_backtest_grid.py": 64.0,
+    "tests/fakes/test_ctrader.py": 35.0,
+    "tests/fakes/test_ctrader_reconcile_scan.py": 33.0,
+    "tests/test_job_spec_window_routing.py": 30.0,
+    "tests/test_backtest_account_loss_breaker.py": 25.0,
+    "tests/test_live_daemon_shutdown.py": 23.0,
     "tests/test_live_trailing_stops.py": 20.0,
-    "tests/test_script_import_origin.py": 20.0,
+    "tests/test_dukascopy_pipeline.py": 19.0,
+    "tests/test_backtest_script_smoke.py": 19.0,
+    "tests/test_job_grid.py": 19.0,
+    "tests/live_runner/test_daemon_cli_single_instance.py": 18.0,
+    "tests/test_job_spec.py": 17.0,
+    "tests/test_live_kill_switch_cli.py": 16.0,
+    "tests/test_viewer_state.py": 15.0,
+    "tests/test_agent_pipeline_contracts.py": 15.0,
+    "tests/test_live_execution_safety.py": 14.0,
+    "tests/test_grid_canonical_stats.py": 13.0,
+    "tests/test_account_discovery.py": 13.0,
+    "tests/test_backtest_golden.py": 13.0,
+    "tests/test_script_import_origin.py": 12.0,
+    "tests/test_alerts.py": 11.0,
+    "tests/test_live_ctrader_broker_close_fills.py": 11.0,
+    "tests/test_subprocess_env_contract.py": 11.0,
+    "tests/live_runner/test_entry_gate.py": 10.0,
+    "tests/test_broker_reconciliation.py": 10.0,
 }
 
 _SPLIT = re.compile(r"([1-9][0-9]*)/([1-9][0-9]*)")
