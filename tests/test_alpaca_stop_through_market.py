@@ -1205,6 +1205,16 @@ def test_an_unreadable_record_is_not_acted_on(rows) -> None:
     assert parse_refused_stops({"refused_stops": rows}) == []
 
 
+@pytest.mark.parametrize(("status", "refused"), [(422, True), (403, True), (500, False), (503, False)])
+def test_a_server_error_is_not_a_refusal(status, refused) -> None:
+    """After a 5xx the order may be working, so nothing may be sold beside it."""
+    assert alpaca_module._broker_refused_order(_api_error(1, "x", status)) is refused
+
+
+def test_a_stop_over_no_shares_is_unreadable() -> None:
+    assert parse_refused_stops({"refused_stops": [{"stop_price": 1.0, "qty": 0.0}]}) == []
+
+
 def test_a_residual_of_one_quantity_step_stays_owed() -> None:
     """Alpaca counts in steps of 1e-9, so one step is still an open position."""
     stop = RefusedStop(128.67, None, None, 3e-9, closing=True)
