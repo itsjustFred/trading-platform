@@ -2,6 +2,7 @@ import { useEffect, useRef, useState, type ReactNode } from "react";
 import { ChevronDown, Wrench } from "lucide-react";
 
 import { getBacktestMatrixDailyEquityCsvUrl, getBacktestMatrixMatrixCsvUrl } from "../../api/client";
+import { accountingSummary } from "../../lib/accountingVersion";
 import { Button, cn } from "../../ui";
 import { useBacktestMatrixSummary } from "./useBacktestListData";
 
@@ -30,10 +31,14 @@ function MatrixSummary({ open }: Readonly<{ open: boolean }>) {
       </span>
     );
   }
-  const { ok_cells: ok, requested_cells: requested, failed_cells: failed } = matrix.data;
+  const { ok_cells: ok, requested_cells: requested, failed_cells: failed, runs = [] } = matrix.data;
+  const accounting = accountingSummary(runs.map((run) => run.accounting));
   return (
     <span className="px-2 font-mono text-xs tabular-nums">
       {ok}/{requested} cells OK · {failed} failed
+      {accounting.map((line) => (
+        <span key={line} className="block text-warning">{line}</span>
+      ))}
     </span>
   );
 }

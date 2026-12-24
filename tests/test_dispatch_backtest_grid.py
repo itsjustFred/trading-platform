@@ -13,6 +13,7 @@ import json
 import shutil
 import subprocess
 from pathlib import Path
+from types import SimpleNamespace
 
 import pandas as pd
 import pytest
@@ -26,7 +27,7 @@ from scripts import dispatch_backtest_grid as dg
 from scripts import dispatch_backtest_job as dj
 from scripts import recalculate_backtest_stats as recalc
 from scripts.ci.sanitize_backtest_results import sanitize_tree
-from shared import ohlcv_store
+from shared import loaded_code, ohlcv_store
 from shared.models import BacktestResult, IndicatorSeries
 from tests.conftest import sandboxed_env
 from tests.helpers import deterministic_ohlcv_frame, two_sided_ohlcv_frame
@@ -561,6 +562,24 @@ def test_code_check_covers_everything_that_decides_a_result(
         "scripts/ci/sanitize_backtest_results.py",
     } <= set(seen)  # fmt: skip
     assert all((dg._REPO_ROOT / path).exists() for path in seen)
+
+
+def test_code_check_covers_modules_imported_from_another_strategy(monkeypatch, tmp_path) -> None:
+    """#848: the collected cell is stamped with this checkout's hashes of them."""
+    strategy = tmp_path / "strategies" / "demo" / "demo.py"
+    other = tmp_path / "strategies" / "other" / "rules.py"
+    for path, source in ((strategy, "from strategies.other import rules\n"), (other, "")):
+        path.parent.mkdir(parents=True)
+        path.write_text(source, encoding="utf-8")
+    monkeypatch.setattr(loaded_code, "REPOSITORY_ROOT", tmp_path)
+    monkeypatch.setattr(dg, "_REPO_ROOT", tmp_path)
+    monkeypatch.setattr(dg, "resolve_strategy_path", lambda name: strategy)
+    seen: list[str] = []
+    monkeypatch.setattr(dg, "_code_diff_status", lambda sha, paths: seen.extend(paths) or 0)
+
+    dg._require_same_code("a" * 40, [SimpleNamespace(strategy="demo")])
+
+    assert "strategies/other/rules.py" in seen
 
 
 # ─── What a collected cell says about itself ─────────────────────────────────

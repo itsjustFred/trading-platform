@@ -1,5 +1,7 @@
+import importlib
 import json
 import subprocess
+import sys
 
 import pytest
 
@@ -765,7 +767,16 @@ def _write_frame(data_dir, source: str = "yfinance", *, periods: int = 5):
     )
 
 
-def _identity_fixture(tmp_path, *, periods: int = 5, stamp: bool = True):
+_DEMO_SOURCE = "STRATEGY_META = {'name': 'demo'}\n"
+
+
+def _identity_fixture(
+    tmp_path,
+    *,
+    periods: int = 5,
+    stamp: bool = True,
+    source: str = _DEMO_SOURCE,
+):
     """A data dir, a strategy file and a persisted cell artifact for one cell.
 
     Returns ``(request, artifact, data_dir)``. When ``stamp`` is set the artifact
@@ -779,7 +790,7 @@ def _identity_fixture(tmp_path, *, periods: int = 5, stamp: bool = True):
     output_dir = tmp_path / "out"
     output_dir.mkdir(parents=True, exist_ok=True)
     strategy = tmp_path / "demo.py"
-    strategy.write_text("STRATEGY_META = {'name': 'demo'}\n", encoding="utf-8")
+    strategy.write_text(source, encoding="utf-8")
 
     request = bg.CellRequest(
         strategy=str(strategy),
@@ -893,6 +904,32 @@ def test_resume_refuses_a_cell_whose_strategy_source_was_not_identified(tmp_path
 
     assert identity["config"]["strategy_sha256"] is None
     assert _cell_record(by_name)["status"] == "pending"
+
+
+@pytest.fixture
+def helper848(tmp_path, monkeypatch):
+    """A repository module of a throwaway repository that a strategy can import."""
+    from shared import loaded_code
+
+    monkeypatch.setattr(loaded_code, "REPOSITORY_ROOT", tmp_path)
+    monkeypatch.syspath_prepend(str(tmp_path))
+    helper = tmp_path / "helper848.py"
+    helper.write_text("LIMIT = 1\n", encoding="utf-8")
+    yield helper
+    sys.modules.pop("helper848", None)
+
+
+_IMPORTS_HELPER848 = "import helper848\nSTRATEGY_META = {'name': 'demo'}\n"
+
+
+def test_resume_recomputes_when_an_imported_module_changed(tmp_path, helper848):
+    """#848: the strategy file is unchanged, the shared helper it runs is not."""
+    request, _artifact, _parquet = _identity_fixture(tmp_path, source=_IMPORTS_HELPER848)
+    assert _cell_record(request)["status"] == "skipped_existing"
+
+    helper848.write_text("LIMIT = 2\n", encoding="utf-8")
+
+    assert _cell_record(request)["status"] == "pending"
 
 
 def test_resume_refuses_an_artifact_that_never_carried_an_identity(tmp_path):
@@ -1053,7 +1090,15 @@ def test_subprocess_cell_is_marked_unpinned(monkeypatch, tmp_path):
     assert persisted.meta.data["grid_identity"]
 
 
-def _run_in_process_with_fake_engine(monkeypatch, tmp_path, *, requested: str, reported: str):
+def _run_in_process_with_fake_engine(
+    monkeypatch,
+    tmp_path,
+    *,
+    requested: str,
+    reported: str,
+    source: str = _DEMO_SOURCE,
+    during_run=lambda: None,
+):
     """Run one in-process cell against a fake engine that returns an empty result.
 
     ``requested`` is the engine spelling on the request, ``reported`` the engine
@@ -1063,7 +1108,7 @@ def _run_in_process_with_fake_engine(monkeypatch, tmp_path, *, requested: str, r
 
     from shared.models import BacktestMeta, BacktestResult
 
-    request, artifact, _parquet = _identity_fixture(tmp_path, stamp=False)
+    request, artifact, _parquet = _identity_fixture(tmp_path, stamp=False, source=source)
     request = replace(request, engine=requested)
     artifact.unlink()
     monkeypatch.setattr(bg, "require_generated_strategy_approval", lambda strategy: None)
@@ -1082,6 +1127,7 @@ def _run_in_process_with_fake_engine(monkeypatch, tmp_path, *, requested: str, r
             return []
 
         def run(self, config, strategy):
+            during_run()
             return BacktestResult(
                 meta=BacktestMeta(
                     id=bg.build_run_id(strategy, "AAPL", "1d"),
@@ -1116,6 +1162,53 @@ def test_in_process_cell_stamps_its_identity(monkeypatch, tmp_path):
     assert _cell_record(request)["status"] == "skipped_existing"
 
 
+@pytest.mark.parametrize("edited", [False, True])
+def test_in_process_cell_is_not_stamped_with_code_it_did_not_run(
+    monkeypatch, tmp_path, helper848, edited
+):
+    """#848: an imported module stays loaded, so an edit during a grid has no effect.
+
+    Stamping the new file would make the next resume report old numbers as current.
+    """
+    from shared import loaded_code
+
+    loaded_code.install()
+
+    def during_run():
+        importlib.import_module("helper848")
+        if edited:
+            helper848.write_text("LIMIT = 2\n", encoding="utf-8")
+
+    request, _artifact, result = _run_in_process_with_fake_engine(
+        monkeypatch,
+        tmp_path,
+        requested="native",
+        reported="native",
+        source=_IMPORTS_HELPER848,
+        during_run=during_run,
+    )
+
+    assert result["status"] == "ok"
+    assert _cell_record(request)["status"] == ("pending" if edited else "skipped_existing")
+
+
+def test_a_grid_records_loaded_code_before_its_first_cell(monkeypatch, tmp_path):
+    """#848: without the record an imported module cannot be proven current."""
+    from shared import loaded_code
+
+    calls = []
+    monkeypatch.setattr(loaded_code, "install", lambda: calls.append("install"))
+    monkeypatch.setattr(
+        bg, "run_one_backtest", lambda **task: calls.append("cell") or {"status": "failed"}
+    )
+
+    run_backtest_grid(
+        strategy="demo.py", symbols=["AAPL"], timeframes=["1d"], output_dir=tmp_path
+    )
+
+    assert calls == ["install", "cell"]
+
+
 def test_in_process_out_of_scope_engine_stamps_not_modeled_slippage(monkeypatch, tmp_path):
     """#130: an in-process out-of-scope-engine cell must record the explicit 'not
     modeled' slippage note on its artifact — never silence. Guards the
@@ -1144,19 +1237,16 @@ def test_in_process_mixed_case_native_engine_is_slippage_capable(monkeypatch, tm
     assert "does not apply a slippage model" not in json.dumps(meta_data)
 
 
-def test_subprocess_cell_stamps_its_identity(monkeypatch, tmp_path):
-    """`runner.cli` knows nothing about grid identity, so the parent writes it.
-
-    An unstamped artifact is one the next --resume must refuse, so a cell that
-    could not be stamped is a failed cell rather than a slower one.
-    """
+def _run_subprocess_cell(monkeypatch, tmp_path, *, source: str, during_run=lambda: None):
+    """Run one ``--subprocess`` cell whose child writes a plain artifact."""
     from shared.models import BacktestMeta, BacktestResult
 
-    request, artifact, _parquet = _identity_fixture(tmp_path, stamp=False)
+    request, artifact, _parquet = _identity_fixture(tmp_path, stamp=False, source=source)
     artifact.unlink()
     monkeypatch.setattr(bg, "require_generated_strategy_approval", lambda strategy: None)
 
     def fake_run(cmd, **kwargs):
+        during_run()
         BacktestResult(
             meta=BacktestMeta(
                 id="grid_demo_aapl_1d",
@@ -1196,11 +1286,41 @@ def test_subprocess_cell_stamps_its_identity(monkeypatch, tmp_path):
         use_subprocess=True,
         save_sqlite=False,
     )
+    return request, artifact, result
+
+
+def test_subprocess_cell_stamps_its_identity(monkeypatch, tmp_path):
+    """`runner.cli` knows nothing about grid identity, so the parent writes it.
+
+    An unstamped artifact is one the next --resume must refuse, so a cell that
+    could not be stamped is a failed cell rather than a slower one.
+    """
+    request, artifact, result = _run_subprocess_cell(
+        monkeypatch, tmp_path, source=_DEMO_SOURCE
+    )
 
     assert result["status"] == "ok"
     assert json.loads(artifact.read_text(encoding="utf-8"))["meta"]["data"]["grid_identity"]
 
     assert _cell_record(request)["status"] == "skipped_existing"
+
+
+@pytest.mark.parametrize("edited", [False, True])
+def test_subprocess_cell_edited_during_the_run_is_not_reused(
+    monkeypatch, tmp_path, helper848, edited
+):
+    """#848: which version of the module the child imported is unknown."""
+
+    def during_run():
+        if edited:
+            helper848.write_text("LIMIT = 2\n", encoding="utf-8")
+
+    request, _artifact, result = _run_subprocess_cell(
+        monkeypatch, tmp_path, source=_IMPORTS_HELPER848, during_run=during_run
+    )
+
+    assert result["status"] == "ok"
+    assert _cell_record(request)["status"] == ("pending" if edited else "skipped_existing")
 
 
 def test_subprocess_cell_that_cannot_be_stamped_is_a_failed_cell(monkeypatch, tmp_path):
