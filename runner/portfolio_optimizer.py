@@ -26,7 +26,11 @@ import pandas as pd
 
 from runner.engines.contract import LOSS_BREAKER_PORTFOLIO_JOB_SET_MESSAGE
 from runner.job import JobResult, JobSpec, expand_job_set, load_spec, run_jobs
-from runner.stats import return_periods_per_year
+from runner.stats import (
+    STAT_SAMPLE_VALIDITY,
+    StatSampleValidity,
+    return_periods_per_year,
+)
 from shared.atomic_io import write_text_atomically
 from shared.constants import OPTIMIZATIONS_DIR
 from shared.loss_breaker import run_used_loss_breaker
@@ -43,28 +47,43 @@ logger = logging.getLogger(__name__)
 #: not one per bar.
 MIN_OOS_DAILY_OBSERVATIONS = 20
 
-#: Risk-adjusted performance ratios that are meaningless on an undersized
-#: out-of-sample holdout (#133). Factual fields (trade counts, pnl, returns
-#: in currency) stay: they describe what happened, not whether it is
-#: statistically meaningful.
-OOS_RISK_METRIC_KEYS = frozenset(
+#: Other spellings of the withheld metrics. ``compute_stats`` emits none of
+#: them; the comment names who does. No in-repo path hands these payloads to
+#: ``withhold_oos_risk_metrics`` today, so they only guard an engine that
+#: reports its own stats under such a name (#695, decision 2).
+OOS_RISK_METRIC_ALIASES = frozenset(
     {
-        "sharpe_ratio",
+        # ``_build_optimization_result`` below and
+        # ``shared/models.py::PortfolioStats``.
         "sharpe",
-        "sortino_ratio",
-        "sortino",
-        "calmar_ratio",
-        "calmar",
-        "max_drawdown_pct",
         "max_drawdown",
-        "psr",
+        # ``shared/models.py::PortfolioStats``.
+        "sortino",
+        "calmar",
+        # No producer emits this key: the optimizer publishes the result of
+        # ``runner/optimization_diagnostics.py::deflated_sharpe_ratio`` as
+        # ``deflated_sharpe`` in its overfitting verdict.
         "deflated_sharpe_ratio",
     }
 )
 
+#: Classes an undersized holdout withholds. Adding
+#: ``SAMPLE_SIZE_DEPENDENT_UNDECIDED`` settles decision 1 of #695.
+_WITHHELD_VALIDITIES = frozenset({StatSampleValidity.SAMPLE_SIZE_DEPENDENT})
+
+#: Metrics that are meaningless on an undersized out-of-sample holdout (#133),
+#: from the declaration of their owner, ``runner/stats.py::STAT_SAMPLE_VALIDITY``.
+#: Factual fields (trade counts, PnL, returns) stay: they describe what
+#: happened, not whether it is statistically meaningful.
+OOS_RISK_METRIC_KEYS = OOS_RISK_METRIC_ALIASES | {
+    key
+    for key, validity in STAT_SAMPLE_VALIDITY.items()
+    if validity in _WITHHELD_VALIDITIES
+}
+
 
 def withhold_oos_risk_metrics(stats: Mapping[str, Any]) -> dict[str, Any]:
-    """Drop risk-adjusted ratios from OOS stats below the daily minimum."""
+    """Drop ``OOS_RISK_METRIC_KEYS`` from OOS stats below the daily minimum."""
     return {
         key: value
         for key, value in dict(stats).items()

@@ -14,8 +14,10 @@ import datetime as dt
 import logging
 import math
 from collections.abc import Mapping, Sequence
+from enum import Enum
 from functools import lru_cache
 from pathlib import Path
+from types import MappingProxyType
 from typing import Any
 
 import pandas as pd
@@ -58,6 +60,65 @@ STATS_CONVENTION_VERSION = 2
 #: the other ways a frequency can be unknown.
 UNKNOWN_RETURN_FREQUENCY = "unknown"
 UNPARSEABLE_EQUITY_TIMESTAMPS = "unparseable_equity_timestamps"
+
+
+class StatSampleValidity(Enum):
+    """Whether a statistic still means something on a short sample (#133, #695)."""
+
+    #: Describes what happened in the run (counts, PnL, returns) or how it was
+    #: measured. True for any sample length, so it is never withheld.
+    FACTUAL = "factual"
+    #: An estimate that is noise on too few daily observations. Withheld from an
+    #: undersized out-of-sample holdout.
+    SAMPLE_SIZE_DEPENDENT = "sample_size_dependent"
+    #: Sample-size dependent too, but currently NOT withheld: withholding it
+    #: changes what the optimizer and walk-forward store. Decision open in #695.
+    SAMPLE_SIZE_DEPENDENT_UNDECIDED = "sample_size_dependent_undecided"
+
+
+#: Sample validity of every key ``compute_stats`` emits, ``extras`` included. A
+#: new metric needs an entry here; ``tests/test_stats.py`` fails without one.
+#: ``runner/portfolio_optimizer.py::OOS_RISK_METRIC_KEYS`` is derived from it.
+STAT_SAMPLE_VALIDITY: Mapping[str, StatSampleValidity] = MappingProxyType(
+    {
+        "sharpe_ratio": StatSampleValidity.SAMPLE_SIZE_DEPENDENT,
+        "sortino_ratio": StatSampleValidity.SAMPLE_SIZE_DEPENDENT,
+        "calmar_ratio": StatSampleValidity.SAMPLE_SIZE_DEPENDENT,
+        "max_drawdown_pct": StatSampleValidity.SAMPLE_SIZE_DEPENDENT,
+        "psr": StatSampleValidity.SAMPLE_SIZE_DEPENDENT,
+        # t-test on the same daily returns as the Sharpe ratio.
+        "p_value": StatSampleValidity.SAMPLE_SIZE_DEPENDENT_UNDECIDED,
+        # Balance counterpart of the withheld ``max_drawdown_pct``.
+        "max_drawdown_realized_pct": StatSampleValidity.SAMPLE_SIZE_DEPENDENT_UNDECIDED,
+        # Extrapolates a few days to a year; numerator of ``calmar_ratio``.
+        "cagr": StatSampleValidity.SAMPLE_SIZE_DEPENDENT_UNDECIDED,
+        "max_drawdown_duration": StatSampleValidity.SAMPLE_SIZE_DEPENDENT_UNDECIDED,
+        # Trade figures. ``win_rate`` and ``profit_factor`` are thin on few
+        # TRADES, which a minimum of daily observations does not measure;
+        # ``total_trades`` is published next to them.
+        "total_trades": StatSampleValidity.FACTUAL,
+        "winners": StatSampleValidity.FACTUAL,
+        "losers": StatSampleValidity.FACTUAL,
+        "win_rate": StatSampleValidity.FACTUAL,
+        "profit_factor": StatSampleValidity.FACTUAL,
+        "total_pnl": StatSampleValidity.FACTUAL,
+        "avg_winner": StatSampleValidity.FACTUAL,
+        "avg_loser": StatSampleValidity.FACTUAL,
+        "max_consecutive_wins": StatSampleValidity.FACTUAL,
+        "max_consecutive_losses": StatSampleValidity.FACTUAL,
+        "avg_holding_bars": StatSampleValidity.FACTUAL,
+        # Not annualised: the return the account really made.
+        "total_return": StatSampleValidity.FACTUAL,
+        # How the run was measured.
+        "risk_free_rate": StatSampleValidity.FACTUAL,
+        "undefined_metrics": StatSampleValidity.FACTUAL,
+        "equity_return_frequency": StatSampleValidity.FACTUAL,
+        "equity_return_periods_per_year": StatSampleValidity.FACTUAL,
+        "duplicate_equity_timestamps": StatSampleValidity.FACTUAL,
+        "ruined": StatSampleValidity.FACTUAL,
+        "ruin_time": StatSampleValidity.FACTUAL,
+    }
+)
 
 try:
     import quantstats as qs
