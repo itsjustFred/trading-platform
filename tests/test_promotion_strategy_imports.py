@@ -12,12 +12,12 @@ from pathlib import Path
 
 import pytest
 
-from live_runner import promotion as live_promotion
-from live_runner.promotion import enforce_promotion_gate, strategy_target
+from runner import promotion_enforcement
+from runner.approval_gate import load_strategy_module
 from runner.promotion_cli import record_promotion
+from runner.promotion_enforcement import enforce_promotion_gate, strategy_target
 from runner.promotion_gate import StrategyNotPromotedError, ledger_path_for
 from shared import loaded_code
-from shared.strategy_registry import load_strategy_module
 from tests.test_promotion_gate import (
     STRATEGY_NAME,
     STRATEGY_SOURCE,
@@ -45,8 +45,8 @@ def repo(tmp_path: Path, monkeypatch: pytest.MonkeyPatch):
     (strategies / STRATEGY_NAME / f"{STRATEGY_NAME}.py").write_text(
         IMPORTING_SOURCE, encoding="utf-8"
     )
-    monkeypatch.setattr(live_promotion, "DEFAULT_STRATEGIES_DIR", strategies)
-    monkeypatch.setattr(live_promotion, "REPOSITORY_ROOT", tmp_path)
+    monkeypatch.setattr(promotion_enforcement, "DEFAULT_STRATEGIES_DIR", strategies)
+    monkeypatch.setattr(promotion_enforcement, "REPOSITORY_ROOT", tmp_path)
     monkeypatch.setattr(loaded_code, "REPOSITORY_ROOT", tmp_path)
     monkeypatch.syspath_prepend(str(tmp_path))
     loaded_code.install()

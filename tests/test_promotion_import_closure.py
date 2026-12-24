@@ -7,7 +7,7 @@ from pathlib import Path
 
 import pytest
 
-from live_runner.promotion import (
+from runner.promotion_enforcement import (
     PromotionTargetError,
     repository_import_closure,
 )

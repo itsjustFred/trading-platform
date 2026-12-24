@@ -15,6 +15,7 @@ import pytest
 from pydantic import ValidationError
 
 from live_runner import daemon
+from live_runner.deployment_validation import validate_live_deployment_trailing_mode
 from shared.models import LiveAccountConfig, LiveDeploymentConfig, LiveSignal
 from shared.trailing import (
     KNOWN_TRAILING_MODES,
@@ -25,7 +26,6 @@ from shared.trailing import (
     REMOVED_TRAILING_MODES,
     RISK_ENGINE_SUPPORTED_TRAILING_MODES,
     live_supported_trailing_modes,
-    validate_live_deployment_trailing_mode,
     validate_live_deployment_trailing_override,
     validate_no_removed_flip_opt_in,
     validate_trailing_mode,

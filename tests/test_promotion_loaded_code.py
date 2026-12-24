@@ -22,13 +22,10 @@ from live_runner.preflight import (
     LivePreflightAccountResult,
     _promotion_gate_errors,
 )
-from live_runner.promotion import (
-    enforce_promotion_gate,
-    strategy_target,
-)
+from runner.approval_gate import load_strategy_module
+from runner.promotion_enforcement import enforce_promotion_gate, strategy_target
 from runner.promotion_gate import StrategyNotPromotedError
 from shared import loaded_code
-from shared.strategy_registry import load_strategy_module
 from tests.live_runner.test_entry_gate import (
     _entry_signal,
     _exit_signal,
@@ -247,8 +244,8 @@ def test_runner_drops_a_bundle_older_than_what_the_process_loaded(
 @pytest.fixture
 def bot_repo(tmp_path: Path, monkeypatch: pytest.MonkeyPatch):
     """A throwaway repository holding the ramjet bot, importable and recorded."""
-    import live_runner.promotion as live_promotion
     import signal_bots.registry as registry
+    from runner import promotion_enforcement
 
     package = tmp_path / "bots736"
     (package / "ramjet").mkdir(parents=True)
@@ -260,7 +257,7 @@ def bot_repo(tmp_path: Path, monkeypatch: pytest.MonkeyPatch):
     )
     (package / "helper.py").write_text("LIMIT = 1\n", encoding="utf-8")
     monkeypatch.setattr(registry, "_ROOT", package)
-    monkeypatch.setattr(live_promotion, "REPOSITORY_ROOT", tmp_path)
+    monkeypatch.setattr(promotion_enforcement, "REPOSITORY_ROOT", tmp_path)
     monkeypatch.setattr(loaded_code, "REPOSITORY_ROOT", tmp_path)
     monkeypatch.syspath_prepend(str(tmp_path))
     loaded_code.install()
@@ -325,9 +322,9 @@ def test_stale_pyc_is_not_what_gets_recorded(bot_repo: Path) -> None:
 
 
 def test_importing_live_runner_starts_the_recorder() -> None:
-    import live_runner.promotion
+    import live_runner.symbol_class
 
-    assert loaded_code.loaded_sha256(live_runner.promotion.__file__)
+    assert loaded_code.loaded_sha256(live_runner.symbol_class.__file__)
 
 
 def _load_changing_strategy(tmp_path, monkeypatch, *, second_source: bytes):

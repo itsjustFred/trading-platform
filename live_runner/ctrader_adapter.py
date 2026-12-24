@@ -12,7 +12,7 @@ from collections import deque
 from collections.abc import Collection, Iterable, Iterator, Mapping
 from contextlib import contextmanager
 from datetime import datetime, timedelta, timezone
-from decimal import ROUND_CEILING, ROUND_FLOOR, Decimal
+from decimal import Decimal
 from pathlib import Path
 from typing import Any
 from uuid import UUID, uuid4
@@ -22,7 +22,6 @@ import pandas as pd
 from live_runner import ctrader_payload as _payload
 from live_runner.accounts_env import (
     DEFAULT_ACCOUNTS_ENV,
-    parse_bool_env,
     resolve_env_value,
 )
 from live_runner.accounts_env import (
@@ -50,10 +49,10 @@ from live_runner.base_adapter import (
     OwnedPositionsResolution,
     coerce_positive_live_qty,
     commission_from_signed_cash_flow,
-    is_unbounded_tp,
     money_digits_from_trader,
     money_scale,
     order_not_submitted,
+    round_pending_level_to_tick,
     validate_live_quote_prices,
 )
 from live_runner.brokers.ctrader import (
@@ -94,6 +93,7 @@ from live_runner.reconciliation.ctrader_scan import (
     CTraderBrokerCloseScan,
 )
 from live_runner.token_refresh_budget import TokenRefreshBudget
+from risk.models import is_unbounded_tp
 from risk.signal_levels import (
     SL_METADATA_KEYS,
     TP_METADATA_KEYS,
@@ -101,6 +101,7 @@ from risk.signal_levels import (
 )
 from shared import venue_calendar
 from shared.alpaca_symbols import crypto_pair_key
+from shared.booleans import parse_bool_env
 from shared.constants import DATA_DIR
 from shared.logging import get_logger
 from shared.lot_grid import STEP_NOISE, floor_qty_to_step
@@ -800,30 +801,6 @@ _INDEX_SYMBOLS = frozenset(
     }
 )
 
-#: Crypto bases that form 6-letter pairs (BTCUSD, ETHUSD, ...). Their lotSize
-#: varies per coin and broker (BTC 1, altcoins differ), so no static fallback
-#: is safe — they are UNKNOWN by design (broker props or no trade). Without
-#: this guard they would fall into the currency-code FX branch at up to
-#: 100000x the intended size.
-_CRYPTO_BASES = frozenset(
-    {
-        "BTC", "ETH", "XRP", "LTC", "BCH", "DOT", "LINK", "XLM", "ADA",
-        "DOGE", "SOL", "AVAX", "MATIC", "TRX", "ETC", "FIL", "ATOM",
-        "NEAR", "ARB", "OP", "INJ", "SUI", "UNI", "APT", "HBAR", "VET",
-        "ALGO", "SAND", "MANA", "XTZ", "EOS", "AAVE", "SNX", "ZEC",
-        "DASH", "XMR", "BNB",
-    }
-)
-
-_FX_CURRENCY_CODES = frozenset(
-    {
-        "AUD", "BRL", "CAD", "CHF", "CNH", "CNY", "CZK", "DKK", "EUR",
-        "GBP", "HKD", "HUF", "IDR", "ILS", "INR", "JPY", "KRW", "MXN",
-        "MYR", "NOK", "NZD", "PHP", "PLN", "RON", "RUB", "SAR", "SEK",
-        "SGD", "THB", "TRY", "USD", "ZAR",
-    }
-)
-
 
 def _fallback_scale_class(symbol: str) -> str | None:
     """Classify *symbol* into a fallback scale class, or None when unknown."""
@@ -835,9 +812,13 @@ def _fallback_scale_class(symbol: str) -> str | None:
     if upper.startswith("XAG"):
         return "xag"
     if len(upper) == 6 and upper.isalpha():
-        if upper[:3] in _CRYPTO_BASES:
+        # A crypto pair's lotSize varies per coin and broker (BTC 1, altcoins
+        # differ), so no static fallback is safe: UNKNOWN by design (broker
+        # props or no trade), never the FX branch at up to 100000x the size.
+        if upper[:3] in venue_calendar.CRYPTO_BASES:
             return None
-        if upper[:3] not in _FX_CURRENCY_CODES or upper[3:] not in _FX_CURRENCY_CODES:
+        codes = venue_calendar.FX_CURRENCY_CODES
+        if upper[:3] not in codes or upper[3:] not in codes:
             return None
         if upper.endswith("JPY"):
             return "jpy"
@@ -6237,30 +6218,15 @@ class CTraderLiveAdapter(BaseLiveAdapter, CTraderBrokerCloseScan):
         """Round a pending trigger price onto the symbol's price grid (#527).
 
         The grid is ``10 ** -price_digits`` — the same precision the symbol
-        scale already enforces on quotes (``_format_price``). Non-aggressive:
-        a buy stop rounds UP, a buy limit DOWN, a sell stop DOWN, a sell
-        limit UP, so rounding never makes the resting order fill earlier or
-        on better terms than the strategy asked.
-
-        A non-finite level fails closed with a ``ValueError``: ``Decimal``
-        would raise ``InvalidOperation`` on NaN/inf, an unhandled decimal
-        error rather than a named refusal, and a resting trigger that is not
-        a real price can never fire honestly (#562 code-review).
+        scale already enforces on quotes (``_format_price``).
         """
-        if not math.isfinite(level):
-            raise ValueError(
-                f"pending entry level must be finite to round onto the tick, "
-                f"got {level!r}"
-            )
-        digits = int(self._scale_for(symbol).price_digits)
-        tick = Decimal(1).scaleb(-max(0, digits))
-        value = Decimal(repr(float(level)))
-        buy = str(action).strip().lower() == "buy"
-        is_stop = str(order_type).strip().lower() == "stop"
-        # Non-aggressive: buy stop / sell limit round up, buy limit / sell
-        # stop round down — never earlier or better than the strategy asked.
-        rounding = ROUND_CEILING if buy == is_stop else ROUND_FLOOR
-        return float(value.quantize(tick, rounding=rounding))
+        def tick_at(_price: Decimal) -> Decimal:
+            digits = int(self._scale_for(symbol).price_digits)
+            return Decimal(1).scaleb(-max(0, digits))
+
+        return round_pending_level_to_tick(
+            level, tick_at, order_type=order_type, action=action
+        )
 
     async def _reconcile_state(self) -> Any:
         """The account's current orders and positions, from one call.

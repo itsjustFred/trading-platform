@@ -31,7 +31,6 @@ logger = logging.getLogger(__name__)
 
 MIN_CALMAR_DRAWDOWN = 0.001
 SECONDS_PER_DAY = 24 * 60 * 60
-DAYS_PER_YEAR = 365.25
 #: Fallback annualisation density when the return series carries no readable
 #: clock. The asset-class convention (``_resolve_return_convention``) is what
 #: ``compute_stats`` actually annualises with; this constant only survives as
@@ -145,7 +144,6 @@ def compute_stats(
         gross_loss = abs(sum(losers))
         profit_factor = gross_profit / gross_loss if gross_loss > 0 else float("inf")
 
-        # Holding bars
         holding_bars_list = [t.holding_bars for t in trades if t.holding_bars is not None]
         avg_holding_bars = (
             sum(holding_bars_list) / len(holding_bars_list) if holding_bars_list else None
@@ -1519,13 +1517,13 @@ def _probabilistic_sharpe(
         sr_obs = mean_r / std_r  # per-observation Sharpe (NOT annualized)
         skew = float(returns_series.skew())
         kurt = float(returns_series.kurtosis()) + 3  # pandas excess → raw kurtosis
-        return _psr_formula(sr_obs, sr_benchmark, n, skew, kurt)
+        return psr_formula(sr_obs, sr_benchmark, n, skew, kurt)
     except Exception:  # except-kind: best-effort - PSR failure degrades to undefined (None)
         logger.debug("Probabilistic Sharpe computation failed", exc_info=True)
         return None
 
 
-def _psr_formula(sr: float, sr_bench: float, n: int, skew: float, kurt: float) -> float | None:
+def psr_formula(sr: float, sr_bench: float, n: int, skew: float, kurt: float) -> float | None:
     """Core PSR formula: Φ((SR - SR*) × √(n-1) / √(1 - skew×SR + ((kurt-1)/4)×SR²))"""
     if not all(math.isfinite(v) for v in (sr, sr_bench, skew, kurt)):
         return None

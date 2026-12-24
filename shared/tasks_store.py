@@ -82,8 +82,6 @@ FINAL_TASK_STATUSES = frozenset(
     }
 )
 
-_FINAL_TASK_STATUSES = FINAL_TASK_STATUSES
-
 _TASK_STATUS_TO_EVIDENCE_STATUS = {
     "queued": VerificationEvidenceStatus.PARTIAL.value,
     "starting": VerificationEvidenceStatus.PARTIAL.value,

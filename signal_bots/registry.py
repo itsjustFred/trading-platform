@@ -15,8 +15,6 @@ from typing import Any, Callable, Protocol, TypeVar
 import pandas as pd
 import yaml
 
-_BOT_CONFIG_FILE = "config.yaml"
-
 from risk.models import TradeSignal
 from signal_bots.nitro import NitroSignalProcessor
 from signal_bots.ramjet import RamJetSignalProcessor
@@ -61,11 +59,6 @@ def _load_yaml(path: Path) -> dict[str, Any]:
     if not isinstance(payload, dict):
         raise ValueError(f"Signal processor config must decode to mapping: {path}")
     return payload
-
-
-#: What a bot factory builds. Kept generic so each `_build_<bot>` still returns
-#: its own concrete processor class instead of widening to `object`.
-_ProcessorT = TypeVar("_ProcessorT")
 
 
 def _build_from_config(

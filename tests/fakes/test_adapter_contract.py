@@ -384,6 +384,20 @@ def test_live_runner_adapter_discovery_finds_the_real_adapters() -> None:
 @pytest.mark.parametrize(
     "adapter_cls", _live_runner_adapter_classes(), ids=lambda c: c.__name__
 )
+def test_every_live_adapter_names_a_registered_broker(
+    adapter_cls: type[BaseLiveAdapter],
+) -> None:
+    """``broker_name`` is the broker identity the money path keys on (the #382
+    multi-lot refusal, venue calendars, broker facts); the ``""`` default
+    matches no broker, so an adapter that forgot it would skip those gates."""
+    from shared.broker_facts import find_broker_facts
+
+    assert find_broker_facts(adapter_cls.broker_name) is not None, adapter_cls.broker_name
+
+
+@pytest.mark.parametrize(
+    "adapter_cls", _live_runner_adapter_classes(), ids=lambda c: c.__name__
+)
 def test_declared_pending_entry_types_override_the_rounding_hook(
     adapter_cls: type[BaseLiveAdapter],
 ) -> None:

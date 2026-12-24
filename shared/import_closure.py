@@ -1,6 +1,6 @@
 """Which repository modules a Python file executes when it is loaded.
 
-The promotion gate (``live_runner/promotion.py``) and the grid identity
+The promotion gate (``runner/promotion_enforcement.py``) and the grid identity
 (``runner/grid_identity.py``) both bind a strategy to the code it imports.
 Imports are read statically; nothing is executed. Standard library only.
 """

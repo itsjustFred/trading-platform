@@ -9,7 +9,6 @@ import asyncio
 import json
 import logging
 import os
-import re
 import time
 import traceback
 import uuid
@@ -175,6 +174,10 @@ async def _prewarm_tasks_cache_background() -> None:
         logger.warning("Task cache prewarm failed: %s", exc)
 @asynccontextmanager
 async def lifespan(app: FastAPI):
+    # Modules that log through the plain root logger (``runner.optimizer``)
+    # reach the service's stderr and the strategy-conversion task logs only if
+    # it is configured, and it is the entry point's job to do that.
+    logging.basicConfig(level=logging.INFO, format="%(levelname)s  %(message)s")
     # ``get_logger`` creates the file lazily now (G28); uvicorn imports this
     # module to start the service, so ``ensure_log_dir`` runs here at startup
     # instead of at import. Sentry stays at import time (web integrations must
@@ -267,24 +270,11 @@ _QUIET_PREFIX_PATHS = (
     "/api/live/deployment-stats/",
     "/api/live/trades/",
 )
-_UVICORN_ACCESS_PATH_RE = re.compile(r'"[A-Z]+ (?P<path>/[^ ]*) HTTP/[^"]+"')
 def _is_quiet_request_path(path: str) -> bool:
     normalized = str(path or "").split("?", 1)[0]
     if normalized in _QUIET_EXACT_PATHS:
         return True
     return any(normalized.startswith(prefix) for prefix in _QUIET_PREFIX_PATHS)
-def _is_quiet_access_log_message(message: str) -> bool:
-    matched = _UVICORN_ACCESS_PATH_RE.search(str(message or ""))
-    if matched is None:
-        return False
-    return _is_quiet_request_path(matched.group("path"))
-class _QuietAccessLogFilter(logging.Filter):
-    def filter(self, record: logging.LogRecord) -> bool:
-        try:
-            message = record.getMessage()
-        except Exception:
-            return True
-        return not _is_quiet_access_log_message(message)
 def _configure_uvicorn_access_log_filter() -> None:
     access_logger = logging.getLogger("uvicorn.access")
     # Access logs are intentionally disabled; request logging is handled by

@@ -2,8 +2,8 @@
 
 The command is the only way a promotion is recorded. It resolves the promoted
 file and the bound parameters through the same functions the enforcement uses
-(:mod:`live_runner.promotion`), so what is promoted is by construction what a
-deployment is later checked against.
+(:mod:`runner.promotion_enforcement`), so what is promoted is by construction
+what a deployment is later checked against.
 
 Every piece of evidence is mandatory. The out-of-sample evidence is read from
 the optimization result file; the paper-trading and parity evidence must each
@@ -18,6 +18,11 @@ import json
 import sys
 from typing import Any
 
+from runner.promotion_enforcement import (
+    PromotionTargetError,
+    signal_bot_target,
+    strategy_promotion_target,
+)
 from runner.promotion_gate import (
     InvalidPromotionError,
     PaperTradingEvidence,
@@ -147,14 +152,6 @@ def record_promotion(args: argparse.Namespace) -> dict[str, Any]:
     Raises ``InvalidPromotionError`` for anything missing, unreadable or below
     the thresholds in force; nothing is written in that case.
     """
-    # Imported here: the live runner pulls in broker adapters, which the
-    # backtest commands of this CLI have no business loading.
-    from live_runner.promotion import (
-        PromotionTargetError,
-        signal_bot_target,
-        strategy_promotion_target,
-    )
-
     params = _parse_params(args.params)
     try:
         if args.signal_processor:

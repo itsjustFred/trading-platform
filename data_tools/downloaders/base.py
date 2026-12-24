@@ -24,6 +24,23 @@ from shared.atomic_io import atomic_replace
 logger = logging.getLogger(__name__)
 
 
+def to_utc_timestamp(value: str | None) -> pd.Timestamp | None:
+    """``value`` as a UTC ``Timestamp``; ``None`` for a blank value."""
+    if value is None or not str(value).strip():
+        return None
+    ts = pd.to_datetime(value, utc=True, errors="raise")
+    if isinstance(ts, pd.DatetimeIndex):
+        if len(ts) == 0:
+            return None
+        return pd.Timestamp(ts[0])
+    return pd.Timestamp(ts)
+
+
+def parse_csv_list(raw: str) -> list[str]:
+    """The non-blank, stripped items of a comma-separated CLI argument."""
+    return [item.strip() for item in str(raw or "").split(",") if item.strip()]
+
+
 @dataclass
 class DownloadResult:
     """Result of a single download operation."""

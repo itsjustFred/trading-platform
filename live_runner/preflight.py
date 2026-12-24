@@ -17,7 +17,6 @@ from live_runner import accounts_env
 from live_runner.account_routing import ctrader_account_identifier
 from live_runner.accounts_env import (
     DEFAULT_ACCOUNTS_ENV,
-    parse_bool_env,
     resolve_path,
 )
 from live_runner.accounts_env import (
@@ -31,8 +30,10 @@ from live_runner.brokers.ctrader import (
     ACCESS_TOKEN_ENV,
     APP_ID_ENV,
     APP_SECRET_ENV,
-    DEMO_ENV,
     REFRESH_TOKEN_ENV,
+)
+from live_runner.brokers.ctrader import (
+    resolve_credentials as _resolve_ctrader_credentials,
 )
 from live_runner.config_parser import parse_live_deployments_config
 from live_runner.ctrader_adapter import CTraderLiveAdapter
@@ -43,8 +44,8 @@ from live_runner.deployment_policy import (
     untradeable_signal_source_reason,
 )
 from live_runner.internal_strategy_runner import internal_runner_untradeable_reason
-from live_runner.promotion import enforce_promotion_gate, is_real_money
 from live_runner.shutdown import release_twisted_reactor_threads
+from runner.promotion_enforcement import enforce_promotion_gate, is_real_money
 from runner.promotion_gate import StrategyNotPromotedError
 from shared.broker_facts import find_broker_facts
 from shared.logging import ensure_log_dir, get_logger, route_console_logs_to_stderr
@@ -94,19 +95,6 @@ def _accounts_env_views(path: Path) -> tuple[dict[str, str], dict[str, str]]:
     """
     file_values = accounts_env.read_file(path)
     return file_values, accounts_env.overlay(file_values)
-
-
-def _resolve_ctrader_credentials(
-    env_values: Mapping[str, str],
-) -> tuple[str, str, str, str, bool] | None:
-    app_id = str(env_values.get(APP_ID_ENV, "")).strip()
-    app_secret = str(env_values.get(APP_SECRET_ENV, "")).strip()
-    access_token = str(env_values.get(ACCESS_TOKEN_ENV, "")).strip()
-    refresh_token = str(env_values.get(REFRESH_TOKEN_ENV, "")).strip()
-    if not app_id or not app_secret or not access_token:
-        return None
-    demo = parse_bool_env(DEMO_ENV, env_values.get(DEMO_ENV), default=True)
-    return app_id, app_secret, access_token, refresh_token, demo
 
 
 def _release_twisted_reactor_threads() -> None:
@@ -408,11 +396,8 @@ def _active_deployment_warning(
     # deployment that will never place an order.
     # The reason and the source test are the daemon's own definitions, so
     # this preflight cannot call a row clean that the daemon then ignores.
-    reason = untradeable_signal_source_reason(deployment.signal_source)
-    if reason is not None and (
-        normalize_signal_source(deployment.signal_source)
-        == DEFAULT_SIGNAL_SOURCE
-    ):
+    reason: str | None = untradeable_signal_source_reason(deployment.signal_source)
+    if normalize_signal_source(deployment.signal_source) == DEFAULT_SIGNAL_SOURCE:
         # #429: this preflight sees the deployment's settings, so the
         # runner's own answer replaces the source-level one - an
         # opted-in internal deployment is tradeable and must not be

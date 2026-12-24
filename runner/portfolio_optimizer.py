@@ -13,7 +13,7 @@ import json
 import logging
 import math
 import re
-from collections.abc import Iterable
+from collections.abc import Iterable, Mapping
 from dataclasses import dataclass
 from datetime import date, datetime, timezone
 from pathlib import Path
@@ -41,6 +41,34 @@ logger = logging.getLogger(__name__)
 #: observation because risk-adjusted ratios need one sample per trading day,
 #: not one per bar.
 MIN_OOS_DAILY_OBSERVATIONS = 20
+
+#: Risk-adjusted performance ratios that are meaningless on an undersized
+#: out-of-sample holdout (#133). Factual fields (trade counts, pnl, returns
+#: in currency) stay: they describe what happened, not whether it is
+#: statistically meaningful.
+OOS_RISK_METRIC_KEYS = frozenset(
+    {
+        "sharpe_ratio",
+        "sharpe",
+        "sortino_ratio",
+        "sortino",
+        "calmar_ratio",
+        "calmar",
+        "max_drawdown_pct",
+        "max_drawdown",
+        "psr",
+        "deflated_sharpe_ratio",
+    }
+)
+
+
+def withhold_oos_risk_metrics(stats: Mapping[str, Any]) -> dict[str, Any]:
+    """Drop risk-adjusted ratios from OOS stats below the daily minimum."""
+    return {
+        key: value
+        for key, value in dict(stats).items()
+        if key not in OOS_RISK_METRIC_KEYS
+    }
 
 
 def daily_observation_count(times: Any) -> int:
@@ -99,7 +127,6 @@ def _try_parse_time_to_ts(time_str: str | int) -> float | None:
     """Parse time string (ISO or Unix timestamp) to Unix seconds, or None."""
     if time_str is None or time_str == "":
         return None
-    # Try ISO format first
     try:
         from datetime import datetime
 
@@ -173,7 +200,6 @@ def _split_equity_curves_by_time(
     min_ts = min(all_timestamps)
     max_ts = max(all_timestamps)
 
-    # Calculate split points
     seconds_per_month = 30 * 24 * 60 * 60
     test_start_ts = max_ts - (test_months * seconds_per_month)
 
@@ -427,16 +453,6 @@ def _compute_correlation_matrix(returns: np.ndarray) -> np.ndarray:
     return np.nan_to_num(corr, nan=0.0)
 
 
-def _average_off_diagonal(correlation_matrix: np.ndarray) -> float:
-    """Return the mean off-diagonal correlation, or zero for one strategy."""
-    strategy_count = correlation_matrix.shape[0]
-    if strategy_count <= 1:
-        return 0.0
-
-    off_diagonal_sum = correlation_matrix.sum() - np.trace(correlation_matrix)
-    return float(off_diagonal_sum / (strategy_count * strategy_count - strategy_count))
-
-
 def _infer_portfolio_periods_per_year(equity_matrix: np.ndarray) -> float:
     """Measured observation density of the combined equity curve (#353).
 
@@ -502,7 +518,6 @@ def _portfolio_sharpe_from_weights(
     periods_per_year = _infer_portfolio_periods_per_year(equity_matrix)
     sharpe = float(mean_ret / std_ret) * math.sqrt(periods_per_year) if std_ret > 0 else 0.0
 
-    # Max drawdown
     peak = np.maximum.accumulate(portfolio_eq)
     drawdown = (peak - portfolio_eq) / peak
     max_dd = float(np.max(drawdown))
@@ -889,7 +904,6 @@ def _optimize_portfolio_curves(
         target_sharpe, min_oos_daily_observations
     )
 
-    # Load equity curves
     curves = [loader() for loader in curve_loaders]
 
     has_explicit_boundaries = (

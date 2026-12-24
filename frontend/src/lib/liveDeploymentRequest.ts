@@ -55,7 +55,7 @@ export type BuildNewDeploymentResult =
 
 /**
  * The name the live daemon resolves a strategy by, or null when it cannot.
- * `live_runner/promotion.py::strategy_target` accepts only the bare name of
+ * `runner/promotion_enforcement.py::strategy_target` accepts only the bare name of
  * `strategies/<name>/<name>.py`; a deployment stored under a path stays ACTIVE
  * and never places an order.
  */
