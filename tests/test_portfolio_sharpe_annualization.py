@@ -55,7 +55,7 @@ def _backtest(name: str, index: pd.DatetimeIndex, values: list[float], symbol: s
         meta=BacktestMeta(
             id=name,
             created_at="2024-06-01T00:00:00+00:00",
-            platform="native",
+            engine="native",
             initial_capital=values[0],
             strategies=["s"],
             backtest_start=index[0].isoformat(),

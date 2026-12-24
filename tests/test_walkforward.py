@@ -627,7 +627,10 @@ def test_aggregate_oos_sharpe_is_annualised_like_its_folds(fold_periods, expecte
         }
         for periods in fold_periods
     ]
-    without_stats, _ = wf_module._aggregate_oos_metrics([{"oos_equity_curve": _AGGREGATE_CURVE}])
+    # As many folds as above: the sample deviation depends on the number of returns.
+    without_stats, _ = wf_module._aggregate_oos_metrics(
+        [{"oos_equity_curve": _AGGREGATE_CURVE} for _ in folds]
+    )
 
     sharpe, _ = wf_module._aggregate_oos_metrics(folds)
 
