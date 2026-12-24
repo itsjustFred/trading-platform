@@ -6029,7 +6029,7 @@ class AlpacaLiveAdapter(BaseLiveAdapter):
                 broker_qty=position_qty,
             )
             return "pending"
-        qty = self._floor_exit_qty(symbol, qty)
+        qty = floor_exit_qty_to_step(symbol, qty=qty, step=self.exit_qty_step(symbol))
         if not close_id:
             close_id = _heal_close_client_order_id(entry_signal_id, signal_id)
         stored = await asyncio.to_thread(
