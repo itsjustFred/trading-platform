@@ -60,6 +60,11 @@ import yaml  # noqa: E402
 
 import shared  # noqa: F401,E402
 from runner import backtest_grid, backtest_matrix  # noqa: E402
+from runner.grid_identity import (  # noqa: E402
+    IMPORTED_MODULES_KEY,
+    UNRESOLVED_IMPORTS_KEY,
+    strategy_imports,
+)
 from runner.job import (  # noqa: E402
     JobSpec,
     JobSpecError,
@@ -537,14 +542,22 @@ def _code_diff_status(sha: str, paths: list[str]) -> int:
 def _require_same_code(sha: str, specs: list[JobSpec]) -> None:
     """Refuse a commit whose engine or strategy code is not this checkout's.
 
-    The collected cells carry this checkout's strategy hash and accounting
-    version, so they must come from the same code.
+    The collected cells carry this checkout's strategy and module hashes and
+    accounting version, so they must come from the same code.
     """
     folders = {
         str(resolve_strategy_path(spec.strategy).resolve().parent.relative_to(_REPO_ROOT))
         for spec in specs
     }
-    status = _code_diff_status(sha, [*_CODE_PATHS, *sorted(folders)])
+    imported: set[str] = set()
+    for path in {resolve_strategy_path(spec.strategy) for spec in specs}:
+        imports = strategy_imports(path)
+        if UNRESOLVED_IMPORTS_KEY in imports:
+            reason = imports[UNRESOLVED_IMPORTS_KEY]
+            raise OtherCode(f"the imports of {path.name} are unknown: {reason}")
+        # Most are in _CODE_PATHS, but one strategy can import another one's module.
+        imported.update(imports.get(IMPORTED_MODULES_KEY, {}))
+    status = _code_diff_status(sha, [*_CODE_PATHS, *sorted(folders | imported)])
     if status == 1:
         raise OtherCode(
             f"engine, strategy or workflow code at {sha[:9]} differs from this checkout; "
