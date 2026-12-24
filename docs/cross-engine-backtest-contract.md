@@ -468,6 +468,10 @@ is `start_date` in UTC (a date-only value means 00:00).
   the first tester bar it acts on the last warm-up bar and can fill on that
   bar, one bar earlier than native. Record this as a parity deviation if it
   shows.
+- **Viewer.** Indicator lines the viewer computes itself start at the same first
+  bar as the strategy: the recorded `risk_config.warmup_start`, else the
+  backtest start (`viewer/routers/backtests.py::_strategy_bars`). They start at
+  the first stored bar only when a result records neither.
 
 **Signal exit fill convention (owner decision 2026-11-13; supersedes
 A-M1/D4 "Fill-zum-Trigger-Close").** A signal exit (not a protective level

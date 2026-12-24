@@ -244,7 +244,10 @@ def test_replay_indicators_are_computed_on_all_bars_not_on_the_trade_windows(mon
     times = [ts.timestamp() for ts in shown["timestamp"]]
 
     [ema] = backtests._replay_indicators(
-        SimpleNamespace(indicators=[]), "1h", {"XAUUSD": [{"time": t} for t in times]}, "XAUUSD"
+        SimpleNamespace(indicators=[], meta=SimpleNamespace(backtest_start="", data={})),
+        "1h",
+        {"XAUUSD": [{"time": t} for t in times]},
+        "XAUUSD",
     )
 
     expected = presets.ema_first_seed(df["close"], 50)

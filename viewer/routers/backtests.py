@@ -45,7 +45,7 @@ from runner.grid_identity import (
     read_identity,
 )
 from runner.job_viewer import legacy_cost_parameters
-from shared import backtest_store
+from shared import backtest_store, ohlcv_store
 from shared.backtest_store import (
     list_backtest_fingerprint_rows,
 )
@@ -2030,10 +2030,34 @@ def _replay_timeframe(result: _vh.BacktestResult) -> str:
 #: Bars kept around the backtest window, for the chart and indicator warm-up.
 _BACKTEST_RANGE_PAD = pd.Timedelta(days=7)
 
+def _strategy_data_start(result: _vh.BacktestResult) -> pd.Timestamp | None:
+    """The bound from which the engine loaded bars, or None when the result has none.
+
+    The engine loads from ``warmup_start``, or from the start date without a warm-up
+    (``runner/engines/native_adapter.py::NativeAdapter.run``), with the same date rules.
+    """
+    risk_config = result.meta.data.get("risk_config")
+    warmup = risk_config.get("warmup_start") if isinstance(risk_config, dict) else None
+    recorded = str(warmup or "").strip() or str(result.meta.backtest_start or "").strip()
+    try:
+        return ohlcv_store.parse_date_bound(recorded, is_end=False)
+    except ValueError:
+        return None
+
+def _strategy_bars(df: pd.DataFrame, result: _vh.BacktestResult) -> pd.DataFrame:
+    """The bars from the strategy's first one on; all of them when it is not recorded."""
+    start = _strategy_data_start(result)
+    if start is None:
+        return df
+    return df.iloc[int(df["timestamp"].searchsorted(start)) :].reset_index(drop=True)
+
 def _load_backtest_ohlcv_df(
     symbol: str, timeframe: str, result: _vh.BacktestResult
 ) -> pd.DataFrame | None:
-    """The whole series, or the backtest window when the series is too large (#805)."""
+    """The whole series, or the backtest window when the series is too large (#805).
+
+    The window includes the warm-up, unless that makes it too large as well.
+    """
     df = _vh.legacy_viewer._load_ohlcv_df(symbol, timeframe)
     if df is not None:
         return df
@@ -2045,11 +2069,13 @@ def _load_backtest_ohlcv_df(
     )
     if bounds.isna().any():
         return None
-    return _vh.legacy_viewer._load_ohlcv_df(
-        symbol,
-        timeframe,
-        time_range=(bounds[0] - _BACKTEST_RANGE_PAD, bounds[1] + _BACKTEST_RANGE_PAD),
-    )
+    start, end = bounds[0] - _BACKTEST_RANGE_PAD, bounds[1] + _BACKTEST_RANGE_PAD
+    data_start = _strategy_data_start(result)
+    if data_start is not None and data_start < start:
+        df = _vh.legacy_viewer._load_ohlcv_df(symbol, timeframe, time_range=(data_start, end))
+        if df is not None:
+            return df
+    return _vh.legacy_viewer._load_ohlcv_df(symbol, timeframe, time_range=(start, end))
 
 def _load_symbol_ohlcv_with_details(
     symbol: str, timeframe: str, result: _vh.BacktestResult
@@ -2165,10 +2191,12 @@ def _trade_context_indicators(
     if not detected:
         return indicators
 
-    # From the first bar on, as the strategy did: an EMA(200) started shortly before the
-    # window is a different line. Bars after the window cannot change it.
+    # From the strategy's first bar on: an EMA(200) started on another bar is a
+    # different line. Bars after the window cannot change it.
     ohlcv_times = [row["time"] for row in window.ohlcv]
-    history = window.df.iloc[: window.end_idx]
+    history = _strategy_bars(window.df.iloc[: window.end_idx], result)
+    if history.empty:
+        return indicators
     return _vh.legacy_viewer._compute_indicators(history, detected, ohlcv_times)
 
 def _trade_context_payload(backtest_id: str, trade_nr: int) -> dict[str, Any]:
@@ -2254,8 +2282,11 @@ def _replay_indicators(
     if df is None or len(df) == 0:
         return indicators
 
-    # On all bars, as the strategy did: a long replay only shows windows around the
-    # trades, and an EMA or Supertrend run over those joined pieces is a different line.
+    # On all bars from the strategy's first one: a long replay only shows windows around
+    # the trades, and an EMA or Supertrend over those joined pieces is a different line.
+    df = _strategy_bars(df, result)
+    if df.empty:
+        return indicators
     ohlcv_times = [row["time"] for row in ohlcv_by_symbol[primary_symbol]]
     return _vh.legacy_viewer._compute_indicators(df, detected, ohlcv_times)
 
