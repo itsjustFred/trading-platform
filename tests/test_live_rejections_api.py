@@ -4,6 +4,7 @@ from __future__ import annotations
 
 from datetime import datetime, timedelta, timezone
 from typing import Any
+from unittest import mock
 
 import pytest
 from fastapi.testclient import TestClient
@@ -208,3 +209,16 @@ def test_the_gate_reason_fits_but_a_huge_one_is_cut(two_accounts):
 
     assert _get(deployment_id="dep-a1")[0]["reason"] == gate_reason
     assert len(_get(deployment_id="dep-b1")[0]["reason"]) == 1000
+
+
+def test_only_the_start_of_a_huge_reason_is_parsed():
+    """The stored text has no length limit, and one request reads up to 1000 of them."""
+    from viewer.routers import live
+
+    payload = '{"message": "market is closed", "buying_power": "123.45"}'
+
+    assert live._public_rejection_reason(payload * 10_000).startswith("market is closed")
+    with mock.patch.object(live, "_without_broker_payloads", wraps=live._without_broker_payloads) as parse:
+        shown = live._public_rejection_reason('{"buying_power": "' + "9" * 1_000_000 + '"}')
+    assert len(parse.call_args.args[0]) == live._REJECTION_REASON_MAX_INPUT_CHARS
+    assert shown == "[broker payload]"

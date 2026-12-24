@@ -1689,6 +1689,8 @@ async def get_live_control_audit(
 # Longer than the 300 characters of other error texts: the entry deviation gate's
 # reason ends with the prices it compared, past character 300.
 _REJECTION_REASON_MAX_CHARS = 1000
+# The stored text has no limit. A payload cut here is no longer JSON and is dropped whole.
+_REJECTION_REASON_MAX_INPUT_CHARS = 20_000
 
 _BROKER_PAYLOAD_PLACEHOLDER = "[broker payload]"
 
@@ -1717,7 +1719,8 @@ def _without_broker_payloads(text: str) -> str:
 
 
 def _public_rejection_reason(reason: object) -> str:
-    text = redact_text(_without_broker_payloads(str(reason or "")))
+    stored = str(reason or "")[:_REJECTION_REASON_MAX_INPUT_CHARS]
+    text = redact_text(_without_broker_payloads(stored))
     return text[:_REJECTION_REASON_MAX_CHARS]
 
 
