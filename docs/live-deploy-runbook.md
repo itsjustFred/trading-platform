@@ -1189,6 +1189,8 @@ When it closes (`live_runner/alpaca_adapter.py::AlpacaLiveAdapter._settle_refuse
 - It sells at most the shares the refused stop covered, the uncovered part of the
   broker position, and what the deployment's ledger holds beyond working
   protection. A sibling deployment's shares are not sold.
+- An exit that ends short leaves more shares than the refused stop was sized for.
+  They are added to it once, so the stop or the close covers them too.
 
 The order is a DAY market order with the client order id
 `{entry}-reprotect-close-...`, written to the `exit_reprotection` marker before it
@@ -1210,6 +1212,9 @@ reason and exit for the life of the process:
 | `close_not_attributable` | The ledger does not show the shares as this deployment's | Reconcile the ledger, then protect or close by hand |
 | `close_not_recorded` | The order id could not be stored, so nothing was sent | Check the database |
 | `close_not_booked` | Closed, but the fill is not in the ledger | The next connect books it |
+| `blocked_by_other_order` | Another order on the reducing side (a resting stop entry, for example) still works, so the stop waits | Cancel that order, or protect by hand |
+| `exit_shortfall_without_level` | The exit ended short and no single stop level is recorded for the rest | Protect or close those shares by hand |
+| `exit_shortfall_not_recorded` | The larger quantity could not be stored; every pass retries | Check the database |
 | `protection_unreadable`, `stop_missing_beside_target` | Other protection makes the quantity unclear | Reconcile by hand |
 | `retry_failed` | A pass raised | Read `error`; the next pass retries |
 

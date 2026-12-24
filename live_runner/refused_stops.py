@@ -21,6 +21,8 @@ REFUSED_STOPS_KEY = "refused_stops"
 MARKET_CLOSE_KEY = "market_close"
 #: Marker key: a restore that was never tried because the cancel had not settled.
 DEFERRED_RESTORE_KEY = "deferred_restore"
+#: Marker key: the shares an under-filled exit left are already part of the refused stops.
+EXIT_SHORTFALL_COUNTED_KEY = "exit_shortfall_counted"
 
 #: Alpaca, code 42210000: "stop price must be less than current price" for a sell stop,
 #: the mirrored wording for a buy stop. Anything else is not proof.
@@ -105,6 +107,42 @@ def parse_refused_stops(marker: Mapping[str, Any]) -> list[RefusedStop]:
             return []
         stops.append(stop._replace(closing=row.get("closing") is True))
     return stops
+
+
+def released_stop_qty(marker: Mapping[str, Any]) -> float:
+    """The shares under a stop when the exit released its protection.
+
+    The recorded position when no stop quantity is readable.
+    """
+    rows = marker.get("protection")
+    stops = [
+        _positive(row.get("qty")) or 0.0
+        for row in (rows if isinstance(rows, list) else [])
+        if isinstance(row, Mapping) and row.get("kind") == "stop"
+    ]
+    return sum(stops) or _positive(marker.get("position_qty")) or 0.0
+
+
+def exit_shortfall(
+    marker: Mapping[str, Any], stops: Sequence[RefusedStop], *, exit_filled: float
+) -> float:
+    """Shares the finished exit planned to sell and did not, and no refused stop names.
+
+    Never more than the released protection covered: other bare shares on the symbol are
+    not this exit's.
+    """
+    unsold = (_positive(marker.get("exit_qty")) or 0.0) - exit_filled
+    unnamed = released_stop_qty(marker) - exit_filled - sum(stop.qty for stop in stops)
+    return max(min(unsold, unnamed), 0.0)
+
+
+def add_refused_stop(stops: Sequence[RefusedStop], extra: RefusedStop) -> list[RefusedStop]:
+    """``stops`` with ``extra``, as one stop when a stop at the same levels is there."""
+    for index, stop in enumerate(stops):
+        if stop[:3] == extra[:3]:
+            merged = stop._replace(qty=stop.qty + extra.qty)
+            return [*stops[:index], merged, *stops[index + 1 :]]
+    return [*stops, extra]
 
 
 def stop_is_through_market(side: str, stop_price: float, *, bid: float, ask: float) -> bool:
