@@ -4574,6 +4574,14 @@ async def _claim_and_submit_prepared_signal(
                     refusal_message,
                     extra={
                         "data": {
+                            # Every other refusal here already logged at its
+                            # origin; a malformed breaker setting did not (#605).
+                            **(
+                                {"alert": "entry_refused_loss_breaker_state_unreadable"}
+                                if isinstance(exc, LossBreakerBreachError)
+                                and exc.kind == "config_invalid"
+                                else {}
+                            ),
                             "account_id": account_id,
                             "deployment_id": str(deployment.id),
                             "symbol": prepared_signal.symbol,

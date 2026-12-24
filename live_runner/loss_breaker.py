@@ -1142,6 +1142,36 @@ async def account_deployment_trading_pnls(
     return pnls
 
 
+def _entry_breaker_limits(
+    deployment: LiveDeploymentConfig, env_values: Mapping[str, str] | None = None
+) -> tuple[LossBreakerLimits, LossBreakerLimits]:
+    """The ``(account, deployment)`` limits an entry is judged by, or a refusal."""
+    try:
+        account_limits = account_loss_breaker_limits(
+            deployment.account_id, env_values=env_values
+        )
+        deployment_limits = deployment_loss_breaker_limits(
+            deployment, env_values=env_values
+        )
+    except ValueError as exc:
+        # A malformed LOSS_BREAKER_* value or deployment setting is a
+        # configuration error, not a breach - but it must still refuse
+        # distinctly ("loss breaker configuration invalid"), never fall into
+        # the generic refusal handler where it reads as an unrelated failure.
+        raise LossBreakerBreachError(
+            f"Refusing a live entry: the loss breaker configuration for "
+            f"'{deployment.account_id}' is invalid ({exc}); fix the "
+            "LOSS_BREAKER_* settings or the deployment's loss_breaker_* "
+            "settings - an unverifiable configuration is never 'all clear'.",
+            scope=account_loss_breaker_scope(deployment.account_id),
+            kind="config_invalid",
+            account_id=deployment.account_id,
+            deployment_id=str(deployment.id),
+            state_unreadable=True,
+        ) from exc
+    return account_limits, deployment_limits
+
+
 def refuse_entry_if_loss_breaker_tripped(
     deployment: LiveDeploymentConfig,
     *,
@@ -1166,29 +1196,9 @@ def refuse_entry_if_loss_breaker_tripped(
     """
     observed_at = now or datetime.now(timezone.utc)
     equity_value = float(equity)
-    try:
-        account_limits = account_loss_breaker_limits(
-            deployment.account_id, env_values=env_values
-        )
-        deployment_limits = deployment_loss_breaker_limits(
-            deployment, env_values=env_values
-        )
-    except ValueError as exc:
-        # A malformed LOSS_BREAKER_* value or deployment setting is a
-        # configuration error, not a breach - but it must still refuse
-        # distinctly ("loss breaker configuration invalid"), never fall into
-        # the generic refusal handler where it reads as an unrelated failure.
-        raise LossBreakerBreachError(
-            f"Refusing a live entry: the loss breaker configuration for "
-            f"'{deployment.account_id}' is invalid ({exc}); fix the "
-            "LOSS_BREAKER_* settings or the deployment's loss_breaker_* "
-            "settings - an unverifiable configuration is never 'all clear'.",
-            scope=account_loss_breaker_scope(deployment.account_id),
-            kind="config_invalid",
-            account_id=deployment.account_id,
-            deployment_id=str(deployment.id),
-            state_unreadable=True,
-        ) from exc
+    account_limits, deployment_limits = _entry_breaker_limits(
+        deployment, env_values
+    )
     if not (account_limits.enabled or deployment_limits.enabled):
         # Both scopes disabled: the breaker measures nothing, so it must not
         # demand an equity read it would never use - the caller skips the
@@ -1268,19 +1278,14 @@ def refuse_entry_if_loss_breaker_latched(deployment: LiveDeploymentConfig) -> No
     """
     account_id = deployment.account_id
     deployment_id = str(deployment.id)
-    for scope, resolve_limits in (
-        (
-            account_loss_breaker_scope(account_id),
-            lambda: account_loss_breaker_limits(account_id),
-        ),
-        (
-            deployment_loss_breaker_scope(deployment_id),
-            lambda: deployment_loss_breaker_limits(deployment),
-        ),
+    account_limits, deployment_limits = _entry_breaker_limits(deployment)
+    for scope, limits in (
+        (account_loss_breaker_scope(account_id), account_limits),
+        (deployment_loss_breaker_scope(deployment_id), deployment_limits),
     ):
+        if not limits.enabled:
+            continue
         try:
-            if not resolve_limits().enabled:
-                continue
             record = get_live_loss_breaker_state(scope)
         except Exception as exc:  # except-kind: money-decision
             logger.exception(

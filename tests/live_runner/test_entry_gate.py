@@ -2246,6 +2246,46 @@ def test_unreadable_breaker_state_at_submit_refuses_the_pending_entry(
     )
 
 
+@pytest.mark.parametrize(
+    "resolver", ["account_loss_breaker_limits", "deployment_loss_breaker_limits"]
+)
+def test_breaker_config_broken_during_submit_refuses_as_config_invalid(
+    isolated_db_sandbox, monkeypatch, caplog, resolver
+) -> None:
+    """A setting that became malformed after the gate still refuses, reported
+    like the gate reports it: a configuration error, not unreadable state."""
+    from live_runner import loss_breaker
+
+    recorded: list[LossBreakerBreachError] = []
+    monkeypatch.setattr(
+        daemon,
+        "_record_loss_breaker_refusal",
+        lambda _decision, exc: recorded.append(exc),
+    )
+
+    async def _pre_submit() -> bool:
+        def _malformed(*_a: Any, **_k: Any) -> LossBreakerLimits:
+            raise ValueError("LOSS_BREAKER_DAILY_LOSS_FRACTION is not a number")
+
+        monkeypatch.setattr(loss_breaker, resolver, _malformed)
+        return True
+
+    with caplog.at_level(logging.WARNING):
+        outcome, events, adapter, _ = _run_pending_submit(
+            isolated_db_sandbox, monkeypatch, _pre_submit
+        )
+
+    assert adapter.submitted == []
+    assert (outcome, events) == ("refused", ["claimed", "released"])
+    assert [(e.kind, e.state_unreadable) for e in recorded] == [("config_invalid", True)]
+    alerts = [
+        (getattr(r, "data", None) or {}).get("alert")
+        for r in caplog.records
+    ]
+    assert "loss_breaker_state_unreadable" not in alerts
+    assert alerts.count("entry_refused_loss_breaker_state_unreadable") == 1
+
+
 def test_untripped_breaker_still_submits_the_pending_entry(
     isolated_db_sandbox, monkeypatch
 ) -> None:

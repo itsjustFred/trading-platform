@@ -7584,6 +7584,38 @@ def test_active_deployment_without_adapter_is_reported_once_per_outage(
         assert {r.data["account_id"] for r in reports} == {"acct-1"}
 
 
+@pytest.mark.parametrize("away", ["paused", "opted_out"])
+def test_leaving_the_managed_path_ends_the_adapter_outage_episode(
+    tmp_path, monkeypatch, caplog: pytest.LogCaptureFixture, away: str
+) -> None:
+    """#605 item 1: a deployment that is paused or opted out while the adapter
+    is missing starts over when it returns - full grace, then a new report."""
+    clock = {"now": 0.0}
+    active = _deployment()
+    changed = active.model_copy(
+        update={"status": "PAUSED"}
+        if away == "paused"
+        else {"settings": {"internal_runner_enabled": False}}
+    )
+    path = _strategy_file(tmp_path, META)
+    _sent, submit = _collect()
+    runner = _runner(submit, path=path, module=_module_with(_no_signal_strategy))
+    monkeypatch.setattr(runner._no_adapter_grace, "_clock", lambda: clock["now"])
+
+    def _reports(deployment: LiveDeploymentConfig, count: int) -> int:
+        caplog.clear()
+        for _ in range(count):
+            asyncio.run(runner.run_once([deployment], {}))
+            clock["now"] += 15.0
+        return len(_records(caplog, "is ACTIVE but its account has no connected"))
+
+    with caplog.at_level("ERROR"):
+        assert _reports(active, 6) == 1
+        assert _reports(changed, 1) == 0
+        assert _reports(active, 4) == 0, "the grace must start over"
+        assert _reports(active, 6) == 1, "the new episode must be reported"
+
+
 def _persist_pending_qty(
     database, deployment_id: str, qty: Any, *, symbol: str, broker_order_id: str
 ) -> str:
@@ -7604,7 +7636,7 @@ def _persist_pending_qty(
 
 
 @pytest.mark.parametrize(
-    "bad_qty", ["not-a-number", 10**400], ids=["text", "overflow"]
+    "bad_qty", ["not-a-number", 10**400, True], ids=["text", "overflow", "bool"]
 )
 @pytest.mark.parametrize("status", ["ACTIVE", "PAUSED"])
 def test_unreadable_pending_quantity_is_alerted_once_and_stops_no_other_row(

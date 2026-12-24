@@ -3488,8 +3488,14 @@ class InternalStrategyRunner:
         # pinned and whose single lots the orphan guard must prove.
         symbol_coverage = _account_symbol_coverage(deployments)
         for deployment in deployments:
-            if adapters.get(str(deployment.account_id)) is not None:
-                # The outage is over (#605): the next one is reported again.
+            if (
+                adapters.get(str(deployment.account_id)) is not None
+                or not _deployment_is_active_internal(deployment)
+                or not _internal_runner_opted_in(deployment)
+            ):
+                # The outage episode is over (#605): the adapter is back or the
+                # runner no longer manages the deployment. The next one starts
+                # with a full grace and is reported again.
                 self._no_adapter_grace.discard(str(deployment.id))
                 self._reported.discard((str(deployment.id), "active_no_adapter"))
             if not _deployment_is_active_internal(deployment):

@@ -96,7 +96,7 @@ from shared.models import (
     execution_price_is_usable,
     usable_pip_value,
 )
-from shared.money import known_commission
+from shared.money import is_bool_value, known_commission
 
 logger = get_logger("database")
 
@@ -1782,8 +1782,12 @@ def _requested_signal_qty(metadata: Mapping[str, Any]) -> float | None:
     is saved and the request sent (#578), so an ambiguous submit or a crash in
     between leaves the right figure on a row that still has nothing filled.
     """
+    raw = metadata.get("explicit_qty", metadata.get("qty"))
+    if is_bool_value(raw):
+        # ``float(True)`` is 1.0: a malformed row would read as one unit (#605).
+        return None
     try:
-        requested = abs(float(metadata.get("explicit_qty", metadata.get("qty"))))
+        requested = abs(float(raw))
     except (TypeError, ValueError, OverflowError):
         # OverflowError: a JSON integer too large for a float (#605). Raising
         # here would hide every other row of the deployment from its caller.
