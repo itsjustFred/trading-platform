@@ -318,16 +318,14 @@ explicit, visible penalty event.
 raw per-point mean/std — not annualized, incomparable to `runner.stats`'s
 Sharpe though both surface under the name "sharpe".
 
-**Decision:** per-observation mean/std scaled by
-`sqrt(periods_per_year)`, with the cadence inferred from the aligned equity
-timestamps. Since #353 the periods-per-year is the *measured* observation
-density of the combined curve's actual timestamps
-(``runner.stats.return_periods_per_year``): crypto books measure ~365/366
-calendar days, equity books their observed trading-day density, and mixed
-books whatever the combined timestamps carry; unmeasurable timestamps fall
-back to 252. Both `sharpe` and `oos_sharpe` in the payload are annualized.
+**Decision:** the portfolio Sharpe is annualized. Since #282 it is the Sharpe
+of a single backtest with the same equity curve: daily returns, sample
+deviation, 365 periods for an all-24/7 book and 252 otherwise, from
+`runner/stats.py::portfolio_return_convention`. This reverses #353, under which
+it was the per-observation ratio scaled by the measured observation density.
+Both `sharpe` and `oos_sharpe` in the payload follow it.
 
-**Pinned by:** `tests/test_portfolio_sharpe_annualization.py::TestPortfolioSharpeAnnualized`.
+**Pinned by:** `tests/test_portfolio_sharpe_annualization.py::test_portfolio_sharpe_has_the_definition_of_a_single_backtest`.
 
 ## D9 — Replay sizing marks open positions to market (F39)
 
@@ -445,27 +443,13 @@ documented semantics fixes.
 
 ## D8 appendix — annualization cadence
 
-`_infer_portfolio_periods_per_year` annualises at the measured observation
-density of the aligned equity curve's actual timestamps (#353,
-`runner.stats.return_periods_per_year`): each consecutive equity pair is
-one return observation stamped at the later point, and the density is the
-interval count over the span measured in calendar years (365, or 366
-across a leap day) — intervals, not a padded day-count, so an hourly
-curve measures ~8760/8784 and a weekly curve ~52 rather than a biased
-span ratio. A calendar-daily crypto book therefore measures ~365/366, a
-business-day equity book its observed trading-day density (~250-262
-depending on the calendar), an intraday book its measured intraday
-density, and a mixed book whatever the combined timestamps carry. When
-the timestamps carry no usable cadence the fallback is 252. There is no
-artificial ceiling: clamping an intraday curve's period count (the
-earlier `252 × 4` ≈ 1008 cap) would understate the annualization. Note
-this measured density is deliberately NOT the convention `runner.stats`
-uses for its own reported Sharpe, which keeps the fixed #229
-asset-class factors (252 equities/FX, 365 all-crypto): an FX book
-therefore annualises ~1.6% higher here than in the reported stats, and a
-leap-year crypto book 366 vs 365. Sub-hourly curves still need enough
-bars for the per-observation mean/std to be meaningful, which is a
-sample-size question the cadence cap never addressed.
+Superseded by #282: the portfolio Sharpe no longer measures the density of its
+timestamps (#353). An intraday or weekly curve is reduced to daily returns on
+the trading days of the book first, exactly as `runner/stats.py::compute_stats`
+does, and then annualises at 252 or 365. Artifacts written before carry no
+`stats_convention_version` and keep their old numbers. The risk-parity optimizer
+and the sleeve allocator still annualise at the measured density
+(`runner/stats.py::return_periods_per_year`).
 
 ## D11 appendix — vectorbt bar-count reload
 

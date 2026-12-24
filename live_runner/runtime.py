@@ -39,6 +39,9 @@ What lives here and why:
   and ``deployment_id`` -> the reason already alerted at ERROR, so a row
   reports once per reason instead of every tick. Entries are refused by the
   entry gate's ``deployment_quarantine`` step; the row itself stays managed.
+* ``processor_config_warned`` - ``deployment_id`` -> the reason already logged
+  for a stored row whose signal processor refuses its config (#800). Such a
+  row is only reported, never quarantined.
 * ``unresolved_flag_grace`` - the in-memory grace before a durable
   ``lot_position_unresolved`` reconciliation flag may be written (#422).
 
@@ -137,6 +140,8 @@ class DaemonRuntime:
         # G05 quarantine (see module docstring): deployment_id -> reason.
         self.deployment_entry_quarantine: dict[str, str] = {}
         self.quarantine_alerted: dict[str, str] = {}
+        # #800 (see module docstring): deployment_id -> reason already logged.
+        self.processor_config_warned: dict[str, str] = {}
         # Grace before the daemon writes a durable ``lot_position_unresolved``
         # flag (#422): in-memory, per process, reset with the runtime. Keys
         # are ``(account_id, SYMBOL, deployment_id, target_signal_id)``.

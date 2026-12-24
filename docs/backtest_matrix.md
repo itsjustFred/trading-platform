@@ -191,6 +191,9 @@ python scripts/generate_matrix_grid_overview.py --base <output dir> --out <file>
 
 Without `--out` it writes into the checkout the script lives in.
 
+The PSR column is the one stored in the cell's artifact. A cell whose artifact has
+none shows "—"; it is not estimated from the trades (#282).
+
 ## Normal single backtests
 
 `runner.cli run` and `runner.cli grid` now attach daily equity points and daily returns to every saved backtest JSON before computing stats. This means the same files can be consumed by the portfolio optimizer or external allocation code without reconstructing a daily series from sparse trade timestamps.
