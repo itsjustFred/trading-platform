@@ -38,22 +38,6 @@ class SizingModel(str, Enum):
     PERCENT_RISK = "percent_risk"
 
 
-class RiskModelConfig(BaseModel):
-    """High-level configuration for a risk-sizing model."""
-
-    model_config = ConfigDict(frozen=False)
-
-    model: SizingModel = SizingModel.FIXED_RISK
-    risk_amount: float | None = None
-    risk_percent: float | None = None
-
-    @model_validator(mode="after")
-    def _validate_risk_percent(self) -> "RiskModelConfig":
-        _validate_optional_nonnegative(self.risk_amount, "risk_amount")
-        _validate_optional_fraction(self.risk_percent, "risk_percent")
-        return self
-
-
 def enforce_minimum_position_size(position_size: float, min_position_size: float) -> float:
     """Validate a computed position size against the configured minimum (DV-B48).
 

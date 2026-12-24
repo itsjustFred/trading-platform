@@ -27,8 +27,8 @@ from live_runner.loss_breaker import (
     _SETTINGS_ENABLED,
 )
 from live_runner.pre_submit_caps import _CAP_KEYS, _SYMBOL_CAPS_KEY
-from live_runner.promotion import STRATEGY_PARAMETERS_KEY
 from risk.config import RiskConfig
+from runner.promotion_enforcement import STRATEGY_PARAMETERS_KEY
 from shared.trailing import REMOVED_SUPERTREND_FLIP_OPT_IN_KEY
 
 #: Every settings key a live reader looks at.

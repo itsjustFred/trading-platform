@@ -341,24 +341,3 @@ def position_fill_summary(fills: Sequence[PositionFills]) -> dict[str, Any]:
         "positions": evidence,
     }
 
-
-def open_position_summary(fills: Sequence[PositionFills]) -> dict[str, Any]:
-    """Return legacy open-position keys plus quantity-aware evidence."""
-    summary = position_fill_summary(fills)
-    return {
-        "open_position_count": summary["open_position_count"],
-        "open_only_count": summary["open_only_count"],
-        "open_position_count_including_partial": summary[
-            "open_position_count_including_partial"
-        ],
-        "open_position_ids": summary["open_position_ids"],
-        "open_only_position_ids": summary["open_only_position_ids"],
-        "partial_position_count": summary["partial_position_count"],
-        "orphan_exit_count": summary["orphan_exit_count"],
-        "residual_position_count": summary["residual_position_count"],
-        "residual_positions": summary["residual_positions"],
-        "residual_exit_count": summary["residual_exit_count"],
-        "residual_exits": summary["residual_exits"],
-        "orphan_exits": summary["orphan_exits"],
-        "positions": summary["positions"],
-    }

@@ -697,11 +697,6 @@ def _symbol_window(
     return fetch_start, fetch_end
 
 
-def _resolve_symbol(key: str) -> "instruments.Instrument | None":
-    """Map a canonical name, alias, code or display spelling to its registry entry."""
-    return instruments.resolve(key)
-
-
 def _frame_days(df: pd.DataFrame) -> set[date]:
     """Dates on which a one-sided M1 frame has any bar."""
     if df.empty:
@@ -1663,7 +1658,7 @@ def _rebuild_manifest(
             if isinstance(prior_files, dict):
                 files = {**prior_files, **files}
         code = entry.get("dukascopy_symbol") or entry.get("source_symbol") or symbol
-        resolved = _resolve_symbol(str(code))
+        resolved = instruments.resolve(str(code))
         new_manifest[symbol] = _normalize_entry(
             symbol,
             entry,
@@ -1675,7 +1670,7 @@ def _rebuild_manifest(
     for symbol, (files, missing) in updated_entries.items():
         if symbol in new_manifest:
             continue
-        resolved = _resolve_symbol(symbol)
+        resolved = instruments.resolve(symbol)
         new_manifest[symbol] = _normalize_entry(
             symbol,
             {},
@@ -1868,7 +1863,7 @@ def update_dataset(
     wanted: list[str] = []
     seen_canonical: set[str] = set()
     for item in raw_wanted:
-        resolved = _resolve_symbol(str(item))
+        resolved = instruments.resolve(str(item))
         dedup_key = resolved.symbol if resolved is not None else str(item)
         if dedup_key in seen_canonical:
             continue
@@ -1885,7 +1880,7 @@ def update_dataset(
     updated_entries: dict[str, tuple[dict, dict]] = {}
 
     for item in wanted:
-        resolved = _resolve_symbol(str(item))
+        resolved = instruments.resolve(str(item))
         if resolved is None:
             report.symbols.append(
                 SymbolReport(symbol=str(item), status="failed", error="unknown symbol")

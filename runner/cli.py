@@ -276,7 +276,6 @@ def cmd_run(args):
             logger.error("Config error: %s — %s", err["loc"], err["msg"])
         sys.exit(1)
 
-    # Validate
     errors = engine.validate_config(config)
     if errors:
         for e in errors:
@@ -374,7 +373,6 @@ def cmd_run(args):
     attach_daily_equity(result, start=start, end=end)
     merge_canonical_stats(result)
 
-    # Save result
     _emit_progress(progress_callback, 95.0, "Saving results...")
     if args.output:
         output_path = args.output
@@ -707,7 +705,6 @@ def build_parser() -> argparse.ArgumentParser:
     parser = argparse.ArgumentParser(description="Backtest Runner")
     subparsers = parser.add_subparsers(dest="command")
 
-    # Run command
     run_p = subparsers.add_parser("run", help="Run a backtest")
     run_p.add_argument(
         "--engine",
@@ -799,7 +796,6 @@ def build_parser() -> argparse.ArgumentParser:
     )
     run_p.set_defaults(func=cmd_run)
 
-    # Engines command
     eng_p = subparsers.add_parser("engines", help="List available engines")
     eng_p.set_defaults(func=cmd_engines)
 
@@ -838,7 +834,6 @@ def build_parser() -> argparse.ArgumentParser:
     wf_p.add_argument("--data-dir", default="", help=HELP_OVERRIDE_DATA_DIR)
     wf_p.set_defaults(func=cmd_walkforward)
 
-    # Backtest grid command
     grid_p = subparsers.add_parser("grid", help="Run one strategy across a symbol/timeframe grid")
     grid_p.add_argument("--strategy", "-s", required=True, help="Path to strategy file")
     grid_p.add_argument(
@@ -883,7 +878,6 @@ def build_parser() -> argparse.ArgumentParser:
     )
     grid_p.set_defaults(func=cmd_grid)
 
-    # Backtest matrix command
     matrix_p = subparsers.add_parser(
         "matrix", help="Run all strategies across a symbol/timeframe grid"
     )

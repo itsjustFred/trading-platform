@@ -11,6 +11,11 @@ from shared.money import known_commission
 
 
 def safe_float(value: object, default: float = 0.0) -> float:
+    """``value`` as a finite float, else ``default``.
+
+    ``OverflowError`` counts as unreadable too: a JSON integer outside float64
+    range is a corrupt artifact, not a number this platform can price.
+    """
     try:
         numeric = float(value)
     except (TypeError, ValueError, OverflowError):
