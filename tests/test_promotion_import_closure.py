@@ -7,11 +7,11 @@ from pathlib import Path
 
 import pytest
 
-from live_runner import promotion as live_promotion
 from live_runner.promotion import (
     PromotionTargetError,
     repository_import_closure,
 )
+from shared import import_closure
 
 
 def _write(root: Path, relative: str, text: str = "") -> Path:
@@ -132,10 +132,10 @@ def test_a_package_wins_over_a_module_of_the_same_name(tmp_path: Path) -> None:
     package = tmp_path / "foo"
     package.mkdir()
     # A directory without ``__init__.py`` is no regular package: foo.py is imported.
-    assert live_promotion._module_file("foo", tmp_path) == module
+    assert import_closure._module_file("foo", tmp_path) == module
 
     init = package / "__init__.py"
     init.write_text("", encoding="utf-8")
-    assert live_promotion._module_file("foo", tmp_path) == init
+    assert import_closure._module_file("foo", tmp_path) == init
     spec = importlib.machinery.PathFinder.find_spec("foo", [str(tmp_path)])
     assert spec is not None and spec.origin == str(init)
