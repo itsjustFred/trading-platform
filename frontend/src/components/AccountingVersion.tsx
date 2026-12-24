@@ -22,8 +22,8 @@ export function AccountingNotice({ results }: Readonly<{ results: readonly Accou
   return (
     <div role="status">
       <Notice tone="warning">
-        <span className="font-medium">{summary.join(", ")}.</span> Profit, Sharpe and the other statistics can
-        differ from current results for the same run. Re-run them before comparing.
+        <span className="font-medium">{summary.join(", ")}.</span> Their profit,
+        Sharpe and other statistics can differ from what the current version calculates for the same run.
       </Notice>
     </div>
   );
