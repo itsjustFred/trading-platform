@@ -75,33 +75,25 @@ _TF_SECONDS = {
 
 _LOW_TRADE_WARNING = 10
 
-#: Extra seconds added to one bar when matching entry times across sides.
-#: MT5 model-1 fills at the next tick while the platform fills at the next
-#: bar open, so fills of the same signal can land almost a bar apart; the
-#: buffer absorbs sub-bar clock skew without widening the window past ~1
-#: bar + 5 min (which would start cross-matching distinct trades).
-_MATCH_BUFFER_SECONDS = 300
-
-
 def _match_tolerance(timeframe: str) -> float:
-    """Entry-time match window: one bar of slack plus a small buffer.
+    """Entry-time match window: one bar of the run timeframe (#761).
 
-    MT5 model-1 fills and the platform's next-bar-open fills can land on
-    adjacent bars of the *run* timeframe, so the tolerance is the bar length
-    plus five minutes rather than the comparator's 60s default.
+    MT5 model-1 fills at the next tick and the platform at the next bar open,
+    so the two fills of one signal can be up to a bar apart. A wider window
+    pairs distinct trades: with five minutes on top, an M1 trade could match
+    one six bars away.
 
     Session gaps are not modelled: two fills of the *same* signal can land
-    hours apart across a weekend/holiday boundary on one side only, and a
-    pair of distinct trades closer than the window could cross-match. Both
-    are accepted because the window stays near one bar and the comparison
-    is informational — it reports divergence, it does not gate on it.
+    hours apart across a weekend/holiday boundary on one side only and then
+    stay unmatched. That is accepted because the comparison is informational:
+    it reports divergence, it does not gate on it.
     """
     seconds = _TF_SECONDS.get(str(timeframe).upper())
     if seconds is None:
         # The manifests are written by our own plan; an unknown token means
         # breakage, and silently widening the match window would hide it.
         raise ParityCompareError(f"unknown run timeframe {timeframe!r}")
-    return float(seconds + _MATCH_BUFFER_SECONDS)
+    return float(seconds)
 
 
 def _read_manifest(root: Path, *, side: str) -> dict[str, Any]:
