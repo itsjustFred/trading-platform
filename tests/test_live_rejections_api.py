@@ -222,3 +222,11 @@ def test_only_the_start_of_a_huge_reason_is_parsed():
         shown = live._public_rejection_reason('{"buying_power": "' + "9" * 1_000_000 + '"}')
     assert len(parse.call_args.args[0]) == live._REJECTION_REASON_MAX_INPUT_CHARS
     assert shown == "[broker payload]"
+
+
+def test_the_store_caps_the_rows_for_a_direct_caller(two_accounts):
+    from live_runner.ledger.store import list_live_signal_rejections
+
+    _seed("dep-a1", count=1001)
+
+    assert len(list_live_signal_rejections(limit=5000)) == 1000
