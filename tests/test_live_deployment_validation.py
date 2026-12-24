@@ -511,7 +511,6 @@ def _stored_load_warnings(
         lambda: [LiveAccountConfig(id=ACCOUNT_ID, broker="alpaca")],
     )
     monkeypatch.setattr(daemon, "list_live_deployments", lambda: list(deployments))
-    monkeypatch.setattr(daemon.logger, "propagate", True)
     caplog.clear()
     _accounts, loaded = asyncio.run(daemon._load_db_accounts_and_deployments())
     assert [item.id for item in loaded] == [item.id for item in deployments]
