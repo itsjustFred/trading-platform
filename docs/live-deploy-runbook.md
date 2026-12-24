@@ -1587,7 +1587,8 @@ with the folder on `sys.path` and could not be bound, so it is refused.
 `POST /api/live/deployments` refuses a `settings` key that no live reader knows
 (`live_runner/deployment_settings.py::KNOWN_DEPLOYMENT_SETTINGS_KEYS`) and names
 a similar known key when there is one, so a mistyped risk limit cannot be stored
-as if it applied (#755). Rows already stored are not re-checked.
+as if it applied (#755). Rows already stored are judged by the validation rules, see
+"Unknown settings (#862)" above.
 
 No live code path applies per-deployment strategy parameters, so a strategy is
 promoted with its `STRATEGY_META` defaults: write optimised parameters into the
