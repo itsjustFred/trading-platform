@@ -414,7 +414,8 @@ def fetch_plan(config: ParityConfig, *, source: str = "dukascopy") -> dict[str, 
 #: fails ``write-platform-specs``: the native normalisers return unknown values
 #: verbatim, and the strategy would silently trade both directions. An enum
 #: input that is not listed here still reaches the native side verbatim, so
-#: every new enum-typed EA input must be registered, with its codes.
+#: every new enum-typed EA input must be registered, with its codes;
+#: ``tests/test_mt5_parity_setfile_enums.py`` fails until it is.
 _SETFILE_ENUM_VALUES: dict[str, dict[str, str]] = {
     "Regime_Filter_Mode": {
         "REGIME_LOW_VOLATILITY": "low",
