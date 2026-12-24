@@ -362,6 +362,12 @@ test("a new deployment is read at once while the other rows keep their figures",
   const container = document.createElement("div");
   const root = createRoot(container);
   const settle = () => act(() => new Promise<void>((resolve) => setTimeout(resolve, 5)));
+  // An answer reaches the page over several timers, so its delay varies with the load.
+  const shows = async (text: string) => {
+    const deadline = Date.now() + 5_000;
+    while (container.textContent !== text && Date.now() < deadline) await settle();
+    assert.equal(container.textContent, text);
+  };
   const show = async (...ids: string[]) => {
     const deployments = ids.map((id) => ({ id, account_id: "acc-1" }));
     await act(async () => root.render(createElement(probe.Harness, { deployments })));
@@ -371,8 +377,7 @@ test("a new deployment is read at once while the other rows keep their figures",
   try {
     await show("dep-1");
     answers[0]({ deployments: [{ deployment_id: "dep-1", total_pnl: 5 }] });
-    await settle();
-    assert.equal(container.textContent, "dep-1=5");
+    await shows("dep-1=5");
 
     // The hub lists deployments anew every few seconds, in any order.
     await show("dep-1");
@@ -387,8 +392,7 @@ test("a new deployment is read at once while the other rows keep their figures",
         { deployment_id: "dep-2", total_pnl: 0 },
       ],
     });
-    await settle();
-    assert.equal(container.textContent, "dep-2=0 dep-1=6");
+    await shows("dep-2=0 dep-1=6");
 
     await show("dep-1", "dep-2");
     assert.equal(answers.length, 2);
