@@ -99,7 +99,7 @@ from shared.models import (
     execution_price_is_usable,
     usable_pip_value,
 )
-from shared.money import known_commission
+from shared.money import is_bool_value, known_commission
 
 logger = get_logger("database")
 
@@ -1832,9 +1832,15 @@ def _requested_signal_qty(metadata: Mapping[str, Any]) -> float | None:
     is saved and the request sent (#578), so an ambiguous submit or a crash in
     between leaves the right figure on a row that still has nothing filled.
     """
+    raw = metadata.get("explicit_qty", metadata.get("qty"))
+    if is_bool_value(raw):
+        # ``float(True)`` is 1.0: a malformed row would read as one unit (#605).
+        return None
     try:
-        requested = abs(float(metadata.get("explicit_qty", metadata.get("qty"))))
-    except (TypeError, ValueError):
+        requested = abs(float(raw))
+    except (TypeError, ValueError, OverflowError):
+        # OverflowError: a JSON integer too large for a float (#605). Raising
+        # here would hide every other row of the deployment from its caller.
         return None
     return requested if math.isfinite(requested) else None
 
@@ -1993,6 +1999,15 @@ class LivePendingEntryOrder:
         when a signal supersedes it.
         """
         return self.filled_qty > _EXIT_FILL_TOLERANCE
+
+    @property
+    def quantity_unreadable(self) -> bool:
+        """Whether the row's requested quantity cannot be read (#605).
+
+        Fills can never prove such a row done, so it stays listed on every
+        pass (fail closed) until its stored quantity is repaired.
+        """
+        return _requested_signal_qty(self.metadata) is None
 
 
 def list_live_deployment_pending_entry_orders(
