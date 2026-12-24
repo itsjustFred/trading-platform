@@ -661,6 +661,19 @@ def test_the_top_up_leaves_bare_shares_the_exit_does_not_explain(world, caplog) 
     assert "left only 79 shares unsold" in caplog.text
 
 
+def test_the_top_up_waits_when_the_exits_fill_cannot_be_read(world, monkeypatch) -> None:
+    _exit_dies_after_its_stop_went_back(world)
+    world.new_adapter()
+
+    async def _unknown(*_args: Any) -> tuple[None, float]:
+        return None, 0.0
+
+    monkeypatch.setattr(world.adapter, "_marker_exit_outcome", _unknown)
+    asyncio.run(world.adapter._run_exit_reprotection_recovery())
+    assert [float(o.qty) for o in world.broker.resting] == [300.0]
+    assert world.marker() is not None
+
+
 @pytest.mark.parametrize(
     ("levels", "single"),
     [

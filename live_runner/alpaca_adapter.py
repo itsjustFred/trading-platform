@@ -6457,9 +6457,11 @@ class AlpacaLiveAdapter(BaseLiveAdapter):
         if recorded_items and not marker_levels_are_single(marker):
             problem = "the recorded protection is per-candidate (ambiguous levels)"
         elif recorded_items:
-            _settled, exit_filled = await self._marker_exit_outcome(client, row)
+            settled, exit_filled = await self._marker_exit_outcome(client, row)
             unsold = float(marker.get("exit_qty") or 0.0) - exit_filled
-            if uncovered - unsold > self.position_qty_tolerance(symbol):
+            if settled is not True:
+                problem = "the exit's fill could not be read again"
+            elif uncovered - unsold > self.position_qty_tolerance(symbol):
                 # Bare shares the exit does not explain can be a sibling's.
                 problem = f"the exit left only {max(unsold, 0.0):.8g} shares unsold"
         if problem:
