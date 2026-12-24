@@ -29,7 +29,7 @@ def test_win_rate_denominator_is_closed_trades_not_executions(monkeypatch):
         _row("AAPL", "sell", 110.0, 1.5, 10),
     ]
     monkeypatch.setattr(
-        live_stats, "load_live_account_stats_inputs", lambda _account_id: ([], rows)
+        live_stats, "load_live_account_stats_inputs", lambda _account_id: (None, rows)
     )
 
     payload = live_stats.live_account_stats_payload("acc-1")
@@ -54,7 +54,7 @@ def test_win_rate_counts_each_closed_round_trip(monkeypatch):
         _row("TSLA", "buy", 250.0, 1.0, 20),
     ]
     monkeypatch.setattr(
-        live_stats, "load_live_account_stats_inputs", lambda _account_id: ([], rows)
+        live_stats, "load_live_account_stats_inputs", lambda _account_id: (None, rows)
     )
 
     payload = live_stats.live_account_stats_payload("acc-1")
@@ -71,7 +71,7 @@ def test_win_rate_unknown_when_no_closed_trades(monkeypatch):
 
     rows = [_row("AAPL", "buy", 100.0, 1.0, 0)]
     monkeypatch.setattr(
-        live_stats, "load_live_account_stats_inputs", lambda _account_id: ([], rows)
+        live_stats, "load_live_account_stats_inputs", lambda _account_id: (None, rows)
     )
 
     payload = live_stats.live_account_stats_payload("acc-1")
@@ -89,16 +89,14 @@ def test_max_drawdown_pct_is_percent_points_not_a_fraction(monkeypatch):
     for ``live_account_stats``; this pins the producer half so a drift to the
     canonical fraction renders a live drawdown 100x off.
     """
-    from types import SimpleNamespace
-
     import viewer.live_stats as live_stats
+    from live_runner.ledger.store import LiveBalanceSummary
 
-    balances = [
-        SimpleNamespace(balance=100.0, equity=100.0),
-        SimpleNamespace(balance=80.0, equity=80.0),
-    ]
+    summary = LiveBalanceSummary(
+        balance=80.0, equity=80.0, max_drawdown=20.0, max_drawdown_pct=20.0
+    )
     monkeypatch.setattr(
-        live_stats, "load_live_account_stats_inputs", lambda _account_id: (balances, [])
+        live_stats, "load_live_account_stats_inputs", lambda _account_id: (summary, [])
     )
 
     payload = live_stats.live_account_stats_payload("acc-1")
