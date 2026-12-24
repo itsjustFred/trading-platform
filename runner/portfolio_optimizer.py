@@ -254,6 +254,7 @@ def _load_strategy_equity(
     Load errors surface with the backtest id attached instead of decaying
     into an empty curve and a late, misleading "need 2 curves" error.
     An id with genuinely no usable points still returns [] (caller decides).
+    A run that used ``rules.loss_breaker`` is refused.
     """
     try:
         from shared.backtest_store import load_backtest_result
@@ -265,6 +266,18 @@ def _load_strategy_equity(
         ) from exc
     if result is None:
         raise ValueError(f"Unknown backtest id {backtest_id!r}: no stored result")
+    # The engines publish the rule as resolved (``rules``) and as configured
+    # (``rules_config``), both only for a run that used it.
+    if any(
+        "loss_breaker" in (result.meta.data.get(key) or {})
+        for key in ("rules", "rules_config")
+    ):
+        raise ValueError(
+            f"Backtest {backtest_id!r} ran with rules.loss_breaker: it measured the "
+            "breaker on its own curve against the full initial_capital, so losses "
+            "spread over the portfolio never trip it for the account. Use a "
+            "backtest without the rule (#658)"
+        )
     return _equity_points_from_result(result, start_date=start_date, end_date=end_date)
 
 

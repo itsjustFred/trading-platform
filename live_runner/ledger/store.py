@@ -1821,11 +1821,11 @@ def _unfilled_entry_signal_rows(
 
 
 def _requested_signal_qty(metadata: Mapping[str, Any]) -> float | None:
-    """The quantity an entry signal asked for, or ``None`` when unreadable.
+    """The quantity an entry or exit signal asked for, or ``None`` when unreadable.
 
-    Same source as the unfilled-exit listing: ``explicit_qty`` wins over the
-    sizing stamp's ``qty``. Non-finite and unparseable values are ``None`` —
-    callers decide whether that fails open or closed.
+    ``explicit_qty`` wins over the sizing stamp's ``qty``. Non-finite and
+    unparseable values are ``None`` — callers decide whether that fails open or
+    closed.
 
     Both adapters overwrite the two keys with the quantity they put on the wire
     (after the leverage clamp and the broker's quantity grid) *before* the row
@@ -2832,14 +2832,7 @@ def _list_unfilled_exit_orders(
         if str(metadata.get("risk_sizing_mode") or "") != EXIT_ONLY_RISK_SIZING_MODE:
             continue
         filled_qty = float(fills.get(signal_id) or 0.0)
-        requested_qty: float | None
-        raw_requested_qty = metadata.get("explicit_qty", metadata.get("qty"))
-        try:
-            requested_qty = None if raw_requested_qty is None else abs(float(raw_requested_qty))
-        except (TypeError, ValueError):
-            requested_qty = None
-        if requested_qty is not None and not math.isfinite(requested_qty):
-            requested_qty = None
+        requested_qty = _requested_signal_qty(metadata)
         if requested_qty is not None and filled_qty >= requested_qty - _EXIT_FILL_TOLERANCE:
             continue
         pending.append(

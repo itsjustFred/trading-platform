@@ -531,6 +531,18 @@ def test_requested_qty_metadata_refuses_numpy_bool(bad: object) -> None:
     assert _requested_qty({"explicit_qty": bad, "qty": 2.0}) == 2.0
 
 
+@pytest.mark.parametrize("bad", [10**400, -(10**400)], ids=["positive", "negative"])
+def test_requested_qty_metadata_refuses_an_integer_too_large_for_a_float(
+    bad: int,
+) -> None:
+    """``float(10**400)`` raises ``OverflowError``, not ``ValueError``: one such
+    row aborted the whole reconciliation pass."""
+    from live_runner.broker_reconciliation import _requested_qty
+
+    assert _requested_qty({"qty": bad}) is None
+    assert _requested_qty({"explicit_qty": bad, "qty": 2.0}) == 2.0
+
+
 # ── pre-submit caps / balance: broker leverage & margin ──────────────────────
 
 
