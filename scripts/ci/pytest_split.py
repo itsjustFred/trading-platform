@@ -31,7 +31,6 @@ SLICE_FILES = frozenset({"tests/test_differential_reference_strategies.py"})
 #: runs on main (2026-12-23, from the pytest-junit-* artifacts). They only balance
 #: the parts: a wrong or missing entry makes one part slower, it never drops a test.
 SLOW_FILES: Mapping[str, float] = {
-    "tests/test_gate_tests_harness.py": 253.0,  # runs scripts/gate-tests.sh as a whole
     "tests/test_suite_isolation.py": 219.0,
     "tests/test_walkforward.py": 85.0,
     "tests/test_alpaca_adapter.py": 70.0,

@@ -196,10 +196,13 @@ jobs:
           REQUIRE_REAL_DATA_SLICE: ${{ steps.fetch-slice.outputs.download_failed == 'true' && '0' || '1' }}
         # `python -m pytest` puts the checkout on sys.path, which `-p` needs to
         # find the split plugin.
+        # test_full_roster runs scripts/gate-tests.sh; the "Harness gates" step in
+        # the gates job already runs that script, so running it here only repeats it.
         run: >-
           uv run --no-sync --no-build python -m pytest -q -p no:cacheprovider -m "not slow"
           -p scripts.ci.pytest_split --ci-split ${{ matrix.part }}/${{ strategy.job-total }}
-          --ignore=tests/strategies --junitxml=pytest-junit-${{ matrix.part }}.xml
+          --ignore=tests/strategies --deselect=tests/test_gate_tests_harness.py::test_full_roster
+          --junitxml=pytest-junit-${{ matrix.part }}.xml
       - name: Upload the JUnit report
         uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7.0.2
         with:
