@@ -247,8 +247,9 @@ trading date. A year that is not listed gets only the three common days.
 Half days are listed in `shared/venue_calendar.py::_EARLY_CLOSES`, for FTSE100
 only: 24 and 31 December 2015, 23 December 2016, 24 and 31 December 2020. The
 coverage gate then leaves out the hours from the early close to 17:00 New York,
-but only if the last bar before the gap reaches the early close. Missing bars
-before it are never excused. The optimizer and the file report do not use this
+but only if the last bar before the gap is the one that reaches the early close.
+Missing bars before it are never excused, and neither is a series that trades
+after it. The optimizer and the file report do not use this
 list. The time is the later of the exchange's early close (12:30 London time)
 and the end of the published 1m bars, because only from then on do both sides
 name the market closed.

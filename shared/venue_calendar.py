@@ -419,7 +419,7 @@ _EXCHANGE_CLOSURES: Mapping[str, Mapping[int, str]] = {
 #: * the exchange's early close. ``lse``: 12:30 London time on the last business
 #:   day before Christmas and before New Year.
 #: * the end of the published Dukascopy M1 bars. They stop at 12:00 in 2015
-#:   (before the close, so 12:30 counts), 12:30 in 2016 and 12:50 in 2020.
+#:   (before the close, so 12:30 counts), 12:31 in 2016 and 12:50 in 2020.
 #:
 #: Only days whose gap the coverage gate would otherwise refuse are listed.
 #: ``eurex`` has none: on 24 December 2020 it was closed all day while the CFD
@@ -428,7 +428,7 @@ _EARLY_CLOSES: Mapping[str, tuple[pd.Timestamp, ...]] = {
     "lse": (
         pd.Timestamp("2015-12-24T12:30Z"),
         pd.Timestamp("2015-12-31T12:30Z"),
-        pd.Timestamp("2016-12-23T12:30Z"),
+        pd.Timestamp("2016-12-23T12:31Z"),
         pd.Timestamp("2020-12-24T12:50Z"),
         pd.Timestamp("2020-12-31T12:50Z"),
     ),
@@ -576,15 +576,16 @@ class FxHolidayCalendar(FxWeekCalendar):
     ) -> TradingInterval | None:
         """The closed rest of a half day whose last bar opens at ``last_bar``.
 
-        ``None`` unless that bar reaches the early close: a series that stops
-        before it has a hole, and the half day must not hide it.
+        ``None`` unless that bar is the one that reaches the early close: a series
+        that stops before it has a hole, and one that trades after it contradicts
+        the half day. Neither must be hidden.
         """
         last_bar = _as_utc(last_bar)
         for close in _EARLY_CLOSES.get(self.group, ()):
             day_end = pd.Timestamp(
                 dt.datetime.combine(close.date(), dt.time(17, 0), tzinfo=self.zone)
             ).tz_convert(UTC)
-            if close - bar_length <= last_bar < day_end:
+            if close - bar_length <= last_bar < close:
                 return TradingInterval(close, day_end)
         return None
 

@@ -2790,6 +2790,9 @@ def test_a_london_half_day_before_a_closure_warns(
         ("FTSE100", "1h", "2020-12-24T11:00:00Z", "2020-12-29T01:00:00Z"),
         ("FTSE100", "1h", "2015-12-31T11:00:00Z", "2016-01-04T07:00:00Z"),
         ("FTSE100", "4h", "2016-12-23T08:00:00Z", "2016-12-28T04:00:00Z"),
+        # The series traded on after the early close, so the day was no half day.
+        ("FTSE100", "1m", "2016-12-23T12:31:00Z", "2016-12-28T07:00:00Z"),
+        ("FTSE100", "1m", "2020-12-24T12:50:00Z", "2020-12-29T01:00:00Z"),
         # The whole half day is missing.
         ("FTSE100", "1h", "2020-12-23T20:00:00Z", "2020-12-29T01:00:00Z"),
         # The trading day after the closure is missing.

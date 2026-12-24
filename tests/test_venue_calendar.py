@@ -1333,7 +1333,7 @@ _LAST_BAR_ENDS = {
 
 def test_early_closes_are_the_later_of_exchange_close_and_last_bar():
     """London closes at 12:30 on its last business day before Christmas and
-    New Year. A 12:30 bar is the closing tick, so it does not move the close."""
+    New Year. In 2016 a closing tick makes the last bar end a minute later."""
     expected = set()
     for day, end in _LAST_BAR_ENDS.items():
         half_day = date.fromisoformat(day)
@@ -1341,7 +1341,7 @@ def test_early_closes_are_the_later_of_exchange_close_and_last_bar():
         holiday = min(day for day in holidays if day > half_day)
         # No business day lies between the half day and the holiday.
         assert len(pd.bdate_range(half_day, holiday, inclusive="neither")) == 0
-        close = "12:30" if end <= "12:31" else end
+        close = max("12:30", end)
         expected.add(pd.Timestamp(f"{day}T{close}", tz="UTC"))
     assert venue_calendar._EARLY_CLOSES.keys() == {"lse"}
     assert set(venue_calendar._EARLY_CLOSES["lse"]) == expected
