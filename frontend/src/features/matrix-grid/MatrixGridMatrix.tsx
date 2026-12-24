@@ -16,6 +16,7 @@ import {
   type MatrixGridModel,
 } from "../../lib/matrixGrid";
 import type { MatrixGridRow } from "../../api/types";
+import { AccountingBadge } from "../../components/AccountingVersion";
 import { TONE_TEXT } from "../../ui/tone";
 
 function FilledCell({ row, metric }: Readonly<{ row: MatrixGridRow; metric: GridMetric }>) {
@@ -37,6 +38,7 @@ function FilledCell({ row, metric }: Readonly<{ row: MatrixGridRow; metric: Grid
           {skipped}
         </div>
       ) : null}
+      <AccountingBadge accounting={row.accounting} className="mt-1" />
     </>
   );
   if (!row.backtest_id) {

@@ -89,7 +89,7 @@ returns are now counted on NYSE sessions instead of Monday to Friday. Grid resul
 
 Every finished cell stamps its `.trades.json` with
 `meta.data["grid_identity"]` (`runner/grid_identity.py`): the config it was
-produced from (engine, strategy file bytes, symbol, timeframe, resolved window,
+produced from (engine, strategy file bytes, imported repository modules, symbol, timeframe, resolved window,
 capital, every risk/modelling knob, strategy parameters, data root) and the
 `(mtime, size)` fingerprint of every parquet the cell could have read. Both
 halves are hashed into one `fingerprint`.
@@ -122,8 +122,23 @@ of the request as it stands now. It refuses — and recomputes — when:
   (`STATS_CONVENTION_VERSION`, see above). The viewer refuses such artifacts
   too.
 
-The identity covers the strategy file only, not the modules it imports. After
-changing a shared indicator or helper, use a fresh output directory.
+The identity also covers the repository modules the strategy imports, directly or
+through another module (`runner/grid_identity.py::strategy_imports`, #848): path
+relative to the repository and SHA256 of each. A change to `shared/bar_timing.py`
+therefore recomputes the cells of every strategy that imports it, and the log names
+the module. Three details:
+
+- A strategy that imports no repository module has no such entry, so its older
+  artifacts stay valid. Artifacts of importing strategies from before #848 carry no
+  entry either and are recomputed once on the next `--resume`.
+- When the imports cannot be resolved (a syntax error in a module, a relative import
+  above the repository, a file beside the strategy imported by its bare name), the
+  cell is always recomputed. The same holds for a cell during whose run an imported
+  module changed: it is stored, but the next `--resume` recomputes it.
+- Only `import` statements are seen. A module loaded with `importlib`, or a file the
+  strategy finds through `__file__`, is not covered. Engine code is covered by the
+  two versions above, not by its content. Use a fresh output directory after
+  changing something the identity does not cover.
 
 A cell whose identity could not be stamped is reported as **failed**, not
 `ok`: an unstamped artifact is one the next `--resume` is obliged to throw away.
@@ -132,6 +147,25 @@ The viewer applies the same rule to what it serves.
 `/api/backtests/matrix/summary` and `/api/grid/{id}` re-stat the data files each
 served row names and answer **409** with the stale rows and the reason, instead
 of presenting a ranking computed from data that no longer exists.
+
+An older **accounting version** is not a refusal: the result stays open and is
+marked (#887). Every row of `/api/backtests/matrix/summary` (`runs`) and
+`/api/grid/{id}` (`rows`), and each side of `/api/backtests/compare` and
+`/api/compare`, carries `accounting` with `status`, `version` and
+`current_version`
+(`runner/grid_identity.py::accounting_version_state`). `status` is
+
+- `current` - the recorded version is exactly `ACCOUNTING_VERSION`;
+- `older` - it is lower: shown as "older accounting version";
+- `unknown` - no readable version is recorded, or one newer than this viewer
+  knows: shown as "unknown accounting version". Single runs
+  (`runner.cli run`) record no version, so a comparison shows them as unknown.
+
+`accounting` is null for a row without a result (a failed cell). Such a row takes
+no PSR, trade sample or rejected-signal count from the artifact an earlier run
+left behind; for an overview file written before this rule, the viewer drops them,
+and the strategy's PSR summary with them. The CSV
+downloads carry no such column.
 
 ## Outputs
 

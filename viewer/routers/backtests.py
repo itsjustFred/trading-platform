@@ -31,6 +31,7 @@ from fastapi import (
     Query,
 )
 from fastapi.responses import StreamingResponse
+from pydantic import BaseModel, ConfigDict
 from pydantic import Field as PydanticField
 from sqlmodel import SQLModel
 
@@ -41,7 +42,11 @@ from runner.capm import (
 )
 from runner.engines.base import native_strategy_parameter_errors
 from runner.grid_identity import (
+    ACCOUNTING_VERSION,
+    AccountingVersionStatus,
+    accounting_version_state,
     data_staleness_reason,
+    identity_from_result_meta,
     read_identity,
 )
 from runner.job_viewer import legacy_cost_parameters
@@ -92,6 +97,41 @@ class CapmResponse(SQLModel):
     scatter_data: list[CapmScatterPoint]
     regression_line: CapmRegressionLine | None
     benchmark_symbol: str
+
+class AccountingVersionInfo(BaseModel):
+    """Whether a result was computed under the accounting the viewer runs now (#887)."""
+
+    #: ``unknown`` = no readable version, or one newer than this viewer knows.
+    status: AccountingVersionStatus
+    #: The recorded version; null when none is readable.
+    version: int | None
+    current_version: int
+
+class _StoredPayload(BaseModel):
+    """A stored JSON object served as it is; only the added fields are declared."""
+
+    model_config = ConfigDict(extra="allow")
+
+class GridResultRow(_StoredPayload):
+    #: Null for a row without a result (a failed cell has no numbers to mark).
+    accounting: AccountingVersionInfo | None
+
+class MatrixSummaryResponse(_StoredPayload):
+    runs: list[GridResultRow] = []
+
+class MatrixGridResponse(_StoredPayload):
+    rows: list[GridResultRow]
+
+class ComparedBacktest(_StoredPayload):
+    accounting: AccountingVersionInfo
+
+class BacktestsCompareResponse(_StoredPayload):
+    ids: list[str]
+    backtest1: ComparedBacktest
+    backtest2: ComparedBacktest
+
+class CombinedCompareResponse(_StoredPayload):
+    strategies: list[ComparedBacktest]
 
 class BacktestsListResponse(SQLModel):
     items: list[dict[str, Any]]
@@ -937,8 +977,40 @@ def _artifact_identity(artifact: Path) -> dict[str, Any] | None:
     return identity
 
 
+def _accounting_info(identity: Any) -> dict[str, Any]:
+    """The ``AccountingVersionInfo`` fields for a recorded grid identity."""
+    status, version = accounting_version_state(identity)
+    return {"status": status, "version": version, "current_version": ACCOUNTING_VERSION}
+
+
+def _claims_result(row: dict[str, Any]) -> bool:
+    """Whether a grid row stands for numbers; a cell reused by a resumed run does."""
+    return str(row.get("status") or "") in {"ok", "skipped_existing"}
+
+
+def _row_artifact(row: dict[str, Any]) -> str:
+    """The artifact path a grid row names, or ``""``."""
+    return str(row.get("output") or "").strip()
+
+
+def _with_accounting(
+    row: dict[str, Any], identities: dict[str, dict[str, Any] | None]
+) -> dict[str, Any]:
+    """``row`` plus the accounting its numbers were computed under.
+
+    ``identities`` are the artifacts' own, keyed by path. The summary file's word
+    is not used: it can be older than the accounting this viewer runs.
+    """
+    if not _claims_result(row):
+        return {**row, "accounting": None}
+    return {**row, "accounting": _accounting_info(identities.get(_row_artifact(row)))}
+
+
 def _stale_grid_findings(
-    rows: list[dict[str, Any]], *, source: str
+    rows: list[dict[str, Any]],
+    *,
+    source: str,
+    identities: dict[str, dict[str, Any] | None] | None = None,
 ) -> list[dict[str, Any]]:
     """Re-verify every served grid row against the data its numbers came from.
 
@@ -948,7 +1020,7 @@ def _stale_grid_findings(
     have read, see ``runner/grid_identity.py``); this re-stats those files, so
     a re-downloaded or rewritten frame -- or a cell whose identity was never
     stamped, which is equally unknowable -- is reported instead of served as
-    current.
+    current. ``identities`` collects the identities read on the way, by path.
     """
     findings: list[dict[str, Any]] = []
     for row in rows:
@@ -958,9 +1030,9 @@ def _stale_grid_findings(
         # an `output` path for an artifact that was never written, and there is
         # nothing to be stale about; refusing the whole payload over it would
         # turn a loud failure into an outage.
-        if str(row.get("status") or "") not in {"ok", "skipped_existing"}:
+        if not _claims_result(row):
             continue
-        output = str(row.get("output") or "").strip()
+        output = _row_artifact(row)
         if not output:
             continue
         label = ":".join(
@@ -973,7 +1045,10 @@ def _stale_grid_findings(
                 {"row": label or output, "output": output, "reason": "artifact is gone"}
             )
             continue
-        reason = data_staleness_reason(_artifact_identity(artifact))
+        identity = _artifact_identity(artifact)
+        if identities is not None:
+            identities[output] = identity
+        reason = data_staleness_reason(identity)
         if reason:
             findings.append(
                 {"row": label or output, "output": output, "reason": reason}
@@ -988,18 +1063,17 @@ def _stale_grid_findings(
         )
     return findings
 
-def _refuse_stale_grid_rows(
-    rows: list[dict[str, Any]], *, source: str
-) -> None:
-    """409 on a stale grid instead of a table that looks current.
+def _fresh_grid_rows(rows: list[dict[str, Any]], *, source: str) -> list[dict[str, Any]]:
+    """The rows with their ``accounting``, or 409 on a stale grid.
 
     A warning would leave the trap armed: the operator still sees a Sharpe
     ranking and no reason to doubt it. The refusal names the rows and the
     reason so the fix ("re-run the grid") is obvious.
     """
-    findings = _stale_grid_findings(rows, source=source)
+    identities: dict[str, dict[str, Any] | None] = {}
+    findings = _stale_grid_findings(rows, source=source, identities=identities)
     if not findings:
-        return
+        return [_with_accounting(row, identities) for row in rows]
     raise HTTPException(
         status_code=409,
         detail={
@@ -1023,7 +1097,9 @@ def _matrix_summary_payload() -> dict[str, Any]:
     except (json.JSONDecodeError, OSError) as exc:
         raise HTTPException(status_code=500, detail=_vh._internal_error_detail(exc, "matrix summary")) from exc
     runs = [row for row in payload.get("runs", []) if isinstance(row, dict)]
-    _refuse_stale_grid_rows(runs, source="matrix summary")
+    runs = _fresh_grid_rows(runs, source="matrix summary")
+    if "runs" in payload:
+        payload["runs"] = runs
     # A path, not an open file: these are informational strings describing where
     # the results would be, so a run that produced no CSV yet still answers. The
     # routes that serve them go through _checked_matrix_result.
@@ -1042,6 +1118,29 @@ def _matrix_grid_overview_path() -> Path:
             return path
     return candidates[0]
 
+def _drop_leftover_numbers(payload: dict[str, Any], rows: list[dict[str, Any]]) -> None:
+    """Remove numbers a failed cell took from an earlier run's artifact.
+
+    Overview files written before #909 read the PSR of a failed cell from the
+    artifact its previous run left behind. The strategy's PSR summary counted it
+    too and cannot be split again here, so it becomes unmeasured as well.
+    """
+    affected: set[str] = set()
+    for row in rows:
+        if _claims_result(row):
+            continue
+        if row.get("psr") is not None:
+            affected.add(str(row.get("strategy") or ""))
+            row["psr"] = None
+        if row.get("rejected_signals") is not None:
+            row["rejected_signals"] = None
+    for summary in payload.get("strategy_summaries") or []:
+        if isinstance(summary, dict) and str(summary.get("strategy") or "") in affected:
+            summary.update({"avg_psr": None, "best_psr": None, "best_psr_combo": None})
+            if isinstance(summary.get("measured_cells"), dict):
+                summary["measured_cells"]["psr"] = 0
+
+
 def _load_matrix_grid_overview_payload() -> dict[str, Any]:
     path = _matrix_grid_overview_path()
     if not path.exists():
@@ -1056,7 +1155,8 @@ def _load_matrix_grid_overview_payload() -> dict[str, Any]:
     if not isinstance(payload, dict):
         raise HTTPException(status_code=500, detail="Invalid matrix grid overview payload")
     rows = [row for row in payload.get("rows", []) if isinstance(row, dict)]
-    _refuse_stale_grid_rows(rows, source="matrix grid overview")
+    _drop_leftover_numbers(payload, rows)
+    payload["rows"] = _fresh_grid_rows(rows, source="matrix grid overview")
     payload["api_source"] = str(path)
     return payload
 
@@ -1080,7 +1180,8 @@ def _matrix_grid_row_with_trades(row: dict[str, Any], *, trades_limit: int) -> d
         enriched["trade_sample_count"] = 0
         return enriched
 
-    result = _load_stored_result(backtest_id)
+    # A failed re-run leaves the previous run's artifact under the same id.
+    result = _load_stored_result(backtest_id) if _claims_result(row) else None
     if result is None:
         enriched.setdefault("trades", [])
         enriched["trade_sample_count"] = 0
@@ -1094,7 +1195,11 @@ def _matrix_grid_row_with_trades(row: dict[str, Any], *, trades_limit: int) -> d
     enriched["total_trades"] = len(result.trades)
     return enriched
 
-@router.get("/api/backtests/matrix/summary")
+@router.get(
+    "/api/backtests/matrix/summary",
+    response_model=MatrixSummaryResponse,
+    response_model_exclude_unset=True,
+)
 async def get_backtest_matrix_summary() -> dict[str, Any]:
     return await asyncio.to_thread(_matrix_summary_payload)
 
@@ -1108,7 +1213,11 @@ async def get_backtest_matrix_daily_equity_csv() -> _MatrixCsvResponse:
         "matrix_daily_equity.csv", not_found_detail="Matrix daily equity CSV not found"
     )
 
-@router.get("/api/grid/{strategy_id:path}")
+@router.get(
+    "/api/grid/{strategy_id:path}",
+    response_model=MatrixGridResponse,
+    response_model_exclude_unset=True,
+)
 async def get_grid_strategy_detail(
     strategy_id: str,
     trades_limit: int = Query(default=3, ge=0, le=20),
@@ -1152,11 +1261,7 @@ def _grid_strategy_payload(strategy_id: str, trades_limit: int) -> dict[str, Any
         **dict(payload.get("counts") or {}),
         "rows": len(payload["rows"]),
         # A cell reused by a resumed run is a good result too.
-        "ok_rows": sum(
-            1
-            for row in payload["rows"]
-            if str(row.get("status") or "") in {"ok", "skipped_existing"}
-        ),
+        "ok_rows": sum(1 for row in payload["rows"] if _claims_result(row)),
         "failed_rows": sum(1 for row in payload["rows"] if row.get("status") == "failed"),
         "symbols": sorted({str(row.get("symbol") or "") for row in payload["rows"] if row.get("symbol")}),
     }
@@ -1461,7 +1566,11 @@ async def delete_backtests_bulk(payload: BacktestsBulkDeleteRequest) -> dict[str
             deleted += 1
     return {"deleted": deleted, "items": items}
 
-@router.get("/api/backtests/compare")
+@router.get(
+    "/api/backtests/compare",
+    response_model=BacktestsCompareResponse,
+    response_model_exclude_unset=True,
+)
 async def compare_two_backtests(ids: str = Query(default="")) -> dict[str, Any]:
     if not ids:
         raise HTTPException(status_code=400, detail="Provide ?ids=id1,id2")
@@ -2357,7 +2466,11 @@ def _backtest_ohlcv_payload(backtest_id: str) -> dict[str, Any]:
             ohlcv_data[symbol] = _vh.legacy_viewer._df_to_ohlcv_records(df)
     return ohlcv_data
 
-@router.get("/api/compare")
+@router.get(
+    "/api/compare",
+    response_model=CombinedCompareResponse,
+    response_model_exclude_unset=True,
+)
 async def compare_backtests_endpoint(ids: str = Query(default="")) -> dict[str, Any]:
     return await asyncio.to_thread(_compare_backtests_payload, ids)
 
@@ -2391,6 +2504,7 @@ def _compare_backtests_payload(ids: str) -> dict[str, Any]:
                     "drawdown_curve": dd_pairs,
                     "symbols": list((result.meta.data or {}).get("symbols") or []),
                     "stats": stats,
+                    "accounting": _accounting_info(identity_from_result_meta(result.meta)),
                     "trades": {
                         "total_trades": len(result.trades),
                         "winning_trades": sum(
@@ -2405,7 +2519,13 @@ def _compare_backtests_payload(ids: str) -> dict[str, Any]:
         except Exception as exc:
             logger.warning("Could not load %s for comparison: %s", backtest_id, exc)
 
-    return _vh.legacy_viewer.compare_backtests(strategies)
+    payload = _vh.legacy_viewer.compare_backtests(strategies)
+    # compare_backtests keeps the order and copies a fixed set of keys.
+    payload["strategies"] = [
+        {**compared, "accounting": source["accounting"]}
+        for compared, source in zip(payload["strategies"], strategies, strict=True)
+    ]
+    return payload
 
 def _compare_stat_delta(
     left: dict[str, Any], right: dict[str, Any], metric: str
@@ -2465,6 +2585,7 @@ def _backtest_compare_payload(backtest_id: str) -> dict[str, Any]:
         "engine": str(result.meta.engine or "unknown"),
         "symbols": symbols,
         "timeframe": timeframe,
+        "accounting": _accounting_info(identity_from_result_meta(result.meta)),
         "stats": {
             # Every value here goes through resolve_defined_stat: a metric the
             # producer could not compute is published as null, not as the old

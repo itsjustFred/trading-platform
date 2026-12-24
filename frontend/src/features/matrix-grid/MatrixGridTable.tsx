@@ -11,6 +11,7 @@ import {
   type MatrixSortKey,
 } from "../../lib/matrixGrid";
 import type { MatrixGridRow } from "../../api/types";
+import { AccountingBadge } from "../../components/AccountingVersion";
 import { TONE_TEXT } from "../../ui/tone";
 
 export const MATRIX_PAGE_SIZE = 100;
@@ -95,7 +96,10 @@ export function MatrixGridTable({
                 <Td className="font-mono">{row.symbol}</Td>
                 <Td className="font-mono">{row.timeframe}</Td>
                 <Td>
-                  <StatusBadge status={row.status} />
+                  <div className="flex flex-col items-start gap-1">
+                    <StatusBadge status={row.status} />
+                    <AccountingBadge accounting={row.accounting} />
+                  </div>
                 </Td>
                 <Td align="right" mono>
                   {formatGridNumber(row.total_trades, 0)}
