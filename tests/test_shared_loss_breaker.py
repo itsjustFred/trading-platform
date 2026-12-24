@@ -27,6 +27,7 @@ from shared.loss_breaker import (
     loss_breaker_baseline_usable,
     loss_breaker_breached_kinds,
     observe_loss_breaker_series,
+    run_used_loss_breaker,
     strict_bool,
     strict_fraction,
     utc_day_key,
@@ -305,3 +306,38 @@ def test_observe_series_is_in_place_and_returns_the_same_state():
     assert returned is state
     assert state.peak_equity == 100_000.0
     assert math.isfinite(state.last_equity)
+
+
+@pytest.mark.parametrize(
+    ("meta_data", "used"),
+    [
+        ({}, False),
+        ({"rules": None, "rules_config": {}}, False),
+        ({"rules": {"loss_breaker": {}}, "rules_config": {"loss_breaker": None}}, False),
+        ({"rules_config": {"loss_breaker": {"enabled": False}}}, False),
+        # The configured block's default is on, so an empty one ran the breaker.
+        ({"rules_config": {"loss_breaker": {}}}, True),
+        ({"rules": {"loss_breaker": {"A": {"enabled": False}, "account": {"enabled": True}}}}, True),
+        # One enabled entry settles it, whatever else is broken.
+        ({"rules": "garbage", "rules_config": {"loss_breaker": {"enabled": True}}}, True),
+    ],
+)
+def test_run_used_loss_breaker_reads_both_rule_blocks(meta_data, used) -> None:
+    assert run_used_loss_breaker(meta_data) is used
+
+
+@pytest.mark.parametrize(
+    "meta_data",
+    [
+        None,
+        {"rules": "garbage"},
+        {"rules_config": []},
+        {"rules": {"loss_breaker": ["A"]}},
+        {"rules": {"loss_breaker": {"A": 1}}},
+        {"rules_config": {"loss_breaker": {"enabled": "maybe"}}},
+        {"rules": "garbage", "rules_config": {"loss_breaker": {"enabled": False}}},
+    ],
+)
+def test_run_used_loss_breaker_refuses_to_guess(meta_data) -> None:
+    with pytest.raises(ValueError, match="must be"):
+        run_used_loss_breaker(meta_data)

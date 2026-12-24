@@ -29,6 +29,7 @@ from runner.job import JobResult, JobSpec, expand_job_set, load_spec, run_jobs
 from runner.stats import return_periods_per_year
 from shared.atomic_io import write_text_atomically
 from shared.constants import OPTIMIZATIONS_DIR
+from shared.loss_breaker import run_used_loss_breaker
 from shared.models import BacktestResult
 from shared.strategy_registry import DEFAULT_STRATEGIES_DIR
 
@@ -280,7 +281,8 @@ def _load_strategy_equity(
     Load errors surface with the backtest id attached instead of decaying
     into an empty curve and a late, misleading "need 2 curves" error.
     An id with genuinely no usable points still returns [] (caller decides).
-    A run that used ``rules.loss_breaker`` is refused.
+    A run that used ``rules.loss_breaker``, or whose rules cannot be read, is
+    refused.
     """
     try:
         from shared.backtest_store import load_backtest_result
@@ -292,12 +294,14 @@ def _load_strategy_equity(
         ) from exc
     if result is None:
         raise ValueError(f"Unknown backtest id {backtest_id!r}: no stored result")
-    # The engines publish the rule as resolved (``rules``) and as configured
-    # (``rules_config``), both only for a run that used it.
-    if any(
-        "loss_breaker" in (result.meta.data.get(key) or {})
-        for key in ("rules", "rules_config")
-    ):
+    try:
+        used_loss_breaker = run_used_loss_breaker(result.meta.data)
+    except ValueError as exc:
+        raise ValueError(
+            f"Cannot tell whether backtest {backtest_id!r} ran with "
+            f"rules.loss_breaker: {exc}"
+        ) from exc
+    if used_loss_breaker:
         raise ValueError(
             f"Backtest {backtest_id!r} ran with rules.loss_breaker: it measured the "
             "breaker on its own curve against the full initial_capital, so losses "
