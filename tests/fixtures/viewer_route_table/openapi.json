@@ -4946,6 +4946,83 @@
     "summary": "Get Live Control Audit"
    }
   },
+  "/api/live/rejections": {
+   "get": {
+    "summary": "Get Live Signal Rejections",
+    "description": "Read-only list of refused live signals, newest first.\n\nEach row is one refused attempt that placed no order, so it is not in the signal\nlog, the trades or the stats. An earlier delivery of the same signal may still\nhave an order. Unknown ids give an empty list.",
+    "operationId": "get_live_signal_rejections_api_live_rejections_get",
+    "parameters": [
+     {
+      "name": "account_id",
+      "in": "query",
+      "required": false,
+      "schema": {
+       "anyOf": [
+        {
+         "type": "string"
+        },
+        {
+         "type": "null"
+        }
+       ],
+       "title": "Account Id"
+      }
+     },
+     {
+      "name": "deployment_id",
+      "in": "query",
+      "required": false,
+      "schema": {
+       "anyOf": [
+        {
+         "type": "string"
+        },
+        {
+         "type": "null"
+        }
+       ],
+       "title": "Deployment Id"
+      }
+     },
+     {
+      "name": "limit",
+      "in": "query",
+      "required": false,
+      "schema": {
+       "type": "integer",
+       "maximum": 1000,
+       "minimum": 1,
+       "default": 100,
+       "title": "Limit"
+      }
+     }
+    ],
+    "responses": {
+     "200": {
+      "description": "Successful Response",
+      "content": {
+       "application/json": {
+        "schema": {
+         "type": "object",
+         "additionalProperties": true,
+         "title": "Response Get Live Signal Rejections Api Live Rejections Get"
+        }
+       }
+      }
+     },
+     "422": {
+      "description": "Validation Error",
+      "content": {
+       "application/json": {
+        "schema": {
+         "$ref": "#/components/schemas/HTTPValidationError"
+        }
+       }
+      }
+     }
+    }
+   }
+  },
   "/api/live/balances/{account_id}": {
    "get": {
     "operationId": "get_live_balances_api_live_balances__account_id__get",
@@ -5690,6 +5767,48 @@
      }
     },
     "summary": "Get Live Stats"
+   }
+  },
+  "/api/live/deployment-stats/{account_id}": {
+   "get": {
+    "summary": "Get Live Deployment Stats",
+    "description": "Realized figures and last signal of each deployment of one account, read-only.",
+    "operationId": "get_live_deployment_stats_api_live_deployment_stats__account_id__get",
+    "parameters": [
+     {
+      "name": "account_id",
+      "in": "path",
+      "required": true,
+      "schema": {
+       "type": "string",
+       "title": "Account Id"
+      }
+     }
+    ],
+    "responses": {
+     "200": {
+      "description": "Successful Response",
+      "content": {
+       "application/json": {
+        "schema": {
+         "type": "object",
+         "additionalProperties": true,
+         "title": "Response Get Live Deployment Stats Api Live Deployment Stats  Account Id  Get"
+        }
+       }
+      }
+     },
+     "422": {
+      "description": "Validation Error",
+      "content": {
+       "application/json": {
+        "schema": {
+         "$ref": "#/components/schemas/HTTPValidationError"
+        }
+       }
+      }
+     }
+    }
    }
   },
   "/api/live/trades/{account_id}": {

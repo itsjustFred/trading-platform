@@ -260,12 +260,14 @@ _QUIET_EXACT_PATHS = {
     "/api/live/accounts",
     _vh.LIVE_DEPLOYMENTS_PATH,
     "/api/live/reconciliation",
+    "/api/live/rejections",
 }
 _QUIET_PREFIX_PATHS = (
     "/api/tasks/",
     "/api/data/tasks/",
     "/api/live/balances/",
     "/api/live/stats/",
+    "/api/live/deployment-stats/",
     "/api/live/trades/",
 )
 def _is_quiet_request_path(path: str) -> bool:

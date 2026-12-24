@@ -3,6 +3,7 @@
 from __future__ import annotations
 
 import asyncio
+import json
 import math
 from datetime import (
     datetime,
@@ -55,7 +56,10 @@ from live_runner.kill_switch import (
     KillSwitchMode,
     read_kill_switch_state,
 )
-from live_runner.ledger.store import deployments_with_broker_order_conflicts
+from live_runner.ledger.store import (
+    deployments_with_broker_order_conflicts,
+    list_live_signal_rejections,
+)
 from live_runner.signal_sources.execution_timing import timeframe_seconds
 from shared.broker_facts import KNOWN_BROKER_NAMES
 from shared.logging import redact_text
@@ -69,6 +73,7 @@ from shared.models import (
 from viewer import http_helpers as _vh
 from viewer import (
     live_control,
+    live_deployment_stats,
     live_stats,
 )
 from viewer.http_helpers import logger
@@ -1683,6 +1688,82 @@ async def get_live_control_audit(
         list_live_control_audit, limit=limit, target_id=target_id
     )
 
+# Longer than the 300 characters of other error texts: the entry deviation gate's
+# reason ends with the prices it compared, past character 300.
+_REJECTION_REASON_MAX_CHARS = 1000
+# The stored text has no limit. A payload cut here is no longer JSON and is dropped whole.
+_REJECTION_REASON_MAX_INPUT_CHARS = 20_000
+
+_BROKER_PAYLOAD_PLACEHOLDER = "[broker payload]"
+
+
+def _without_broker_payloads(text: str) -> str:
+    """``text`` with each embedded JSON object reduced to its ``message``.
+
+    A refusal quotes the exception behind it, and alpaca-py's ``APIError`` is the raw
+    response body (buying power, cost basis). A brace that does not start valid JSON
+    has no knowable end, so the rest of the text goes.
+    """
+    decoder = json.JSONDecoder()
+    parts: list[str] = []
+    position = 0
+    while (start := text.find("{", position)) != -1:
+        parts.append(text[position:start])
+        try:
+            payload, position = decoder.raw_decode(text, start)
+        except (ValueError, RecursionError):
+            parts.append(_BROKER_PAYLOAD_PLACEHOLDER)
+            return "".join(parts)
+        message = payload.get("message")
+        parts.append(message if isinstance(message, str) else _BROKER_PAYLOAD_PLACEHOLDER)
+    parts.append(text[position:])
+    return "".join(parts)
+
+
+def _public_rejection_reason(reason: object) -> str:
+    stored = str(reason or "")[:_REJECTION_REASON_MAX_INPUT_CHARS]
+    text = redact_text(_without_broker_payloads(stored))
+    return text[:_REJECTION_REASON_MAX_CHARS]
+
+
+@router.get("/api/live/rejections")
+async def get_live_signal_rejections(
+    account_id: str | None = Query(default=None),
+    deployment_id: str | None = Query(default=None),
+    limit: int = Query(default=100, ge=1, le=1000),
+) -> dict[str, Any]:
+    """Read-only list of refused live signals, newest first.
+
+    Each row is one refused attempt that placed no order, so it is not in the signal
+    log, the trades or the stats. An earlier delivery of the same signal may still
+    have an order. Unknown ids give an empty list.
+    """
+    _log_live_endpoint_request(
+        "/api/live/rejections",
+        account_id=account_id,
+        deployment_id=deployment_id,
+        limit=limit,
+    )
+    rows = await asyncio.to_thread(
+        list_live_signal_rejections,
+        account_id=account_id,
+        deployment_id=deployment_id,
+        limit=limit,
+    )
+    rejections: list[dict[str, Any]] = []
+    for row in rows:
+        iso_ts, unix_ts = _vh._serialize_live_timestamp(row["timestamp"])
+        rejections.append(
+            {
+                **row,
+                "reason": _public_rejection_reason(row["reason"]),
+                "timestamp": iso_ts,
+                "time": unix_ts,
+            }
+        )
+    return {"rejections": rejections}
+
+
 def _min_max_bucket_indices(values: list[float], max_points: int) -> list[int]:
     """Indices of a min/max reduction of ``values`` to at most ``max_points``.
 
@@ -1771,6 +1852,17 @@ async def get_live_stats(account_id: str) -> dict[str, Any]:
         account_id=account_id,
     )
     return await asyncio.to_thread(live_stats.live_account_stats_payload, account_id)
+
+@router.get("/api/live/deployment-stats/{account_id}")
+async def get_live_deployment_stats(account_id: str) -> dict[str, Any]:
+    """Realized figures and last signal of each deployment of one account, read-only."""
+    _log_live_endpoint_request(
+        "/api/live/deployment-stats/{account_id}",
+        account_id=account_id,
+    )
+    return await asyncio.to_thread(
+        live_deployment_stats.live_deployment_stats_payload, account_id
+    )
 
 def _fallback_live_quote_payload(symbol: str, *, limit: int = 500) -> dict[str, Any] | None:
     normalized_symbol = _vh._normalize_symbol_key(symbol)

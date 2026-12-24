@@ -68,6 +68,9 @@ class RealizedLivePnl:
     #: Fills whose position the ledger cannot tell; the total and the counts are
     #: unknown then (#799).
     unmatched_count: int = 0
+    #: ``id(row)`` to the deployments whose fills built or reduced the position still
+    #: open after that fill; empty once it is flat (#754).
+    position_holders: dict[int, frozenset[str]] = field(default_factory=dict)
 
     def __iter__(self) -> Iterator[float | int | None]:
         yield self.total_pnl
@@ -75,7 +78,7 @@ class RealizedLivePnl:
         yield self.losses
 
 
-def _in_execution_order(rows: list[dict[str, Any]]) -> list[dict[str, Any]]:
+def in_execution_order(rows: list[dict[str, Any]]) -> list[dict[str, Any]]:
     return sorted(
         rows,
         key=lambda row: (
@@ -101,7 +104,7 @@ def _iter_live_position_fills(
     direction ``+1`` for buys / ``-1`` for sells. Both walks must keep closing
     the same quantities — change them together.
     """
-    ordered_rows = _in_execution_order(rows)
+    ordered_rows = in_execution_order(rows)
     books = assign_position_books(ordered_rows, per_deployment=per_deployment)
     for row, book in zip(ordered_rows, books.keys, strict=True):
         direction = fill_direction(row)
@@ -125,10 +128,10 @@ def _unknown_fills(
     """
     unknown: dict[int, FillRealizedPnl] = {}
     unpriced: set[BookKey] = set()
-    ordered = _in_execution_order(rows)
+    ordered = in_execution_order(rows)
     books = assign_position_books(ordered, per_deployment=per_deployment)
     for index, (row, book) in enumerate(zip(ordered, books.keys, strict=True)):
-        if _is_unpriced_fill(row):
+        if is_unpriced_fill(row):
             unpriced.add(book)
         if book in unpriced:
             unknown[id(row)] = FillRealizedPnl(None, "price")
@@ -171,6 +174,13 @@ def calculate_realized_live_pnl(
     wins = 0
     losses = 0
     fill_realized: dict[int, FillRealizedPnl] = {}
+    holders: dict[BookKey, frozenset[str]] = {}
+    position_holders: dict[int, frozenset[str]] = {}
+
+    def hold(book: BookKey, row: dict[str, Any], *, fresh: bool) -> None:
+        before = frozenset() if fresh else holders.get(book, frozenset())
+        holders[book] = before | {str(row.get("deployment_id") or "")}
+        position_holders[id(row)] = holders[book]
 
     for book, direction, quantity, price, row in _iter_live_position_fills(
         rows, per_deployment=per_deployment
@@ -183,6 +193,7 @@ def calculate_realized_live_pnl(
         if abs(current_qty) < LIVE_POSITION_FLAT_THRESHOLD:
             state["qty"] = delta
             state["avg"] = price
+            hold(book, row, fresh=True)
             continue
 
         if current_qty * delta > 0:
@@ -192,6 +203,7 @@ def calculate_realized_live_pnl(
                     (abs(current_qty) * current_avg) + (abs(delta) * price)
                 ) / combined_qty
             state["qty"] = current_qty + delta
+            hold(book, row, fresh=False)
             continue
 
         closed_qty = min(abs(current_qty), abs(delta))
@@ -225,11 +237,14 @@ def calculate_realized_live_pnl(
         if abs(new_qty) < LIVE_POSITION_FLAT_THRESHOLD:
             state["qty"] = 0.0
             state["avg"] = 0.0
+            position_holders[id(row)] = frozenset()
         elif current_qty * new_qty > 0:
             state["qty"] = new_qty
+            hold(book, row, fresh=False)
         else:
             state["qty"] = new_qty
             state["avg"] = price
+            hold(book, row, fresh=True)
 
     unknown = _unknown_fills(rows, per_deployment=per_deployment)
     fill_realized.update(unknown)
@@ -246,7 +261,28 @@ def calculate_realized_live_pnl(
         ),
         fill_realized=fill_realized,
         unmatched_count=unmatched_count,
+        position_holders=position_holders,
     )
+
+
+def win_loss_fields(wins: int, losses: int, *, complete: bool) -> dict[str, Any]:
+    """The published counts and win rate (percent), all null when not ``complete``.
+
+    Win rate denominators are closed round trips (a win or a loss), never raw
+    execution rows: partial fills would otherwise deflate the ratio. Zero closed round
+    trips is a measured count but an unmeasured ratio: null, not 0.0.
+    """
+    if not complete:
+        return dict.fromkeys(
+            ("total_trades", "winning_trades", "losing_trades", "win_rate")
+        )
+    total_trades = wins + losses
+    return {
+        "total_trades": total_trades,
+        "winning_trades": wins,
+        "losing_trades": losses,
+        "win_rate": round(wins / total_trades * 100.0, 2) if total_trades else None,
+    }
 
 
 def _live_commission_totals(
@@ -366,7 +402,7 @@ def closed_round_trip_commission(
     return None if not fees_known else closed_fees
 
 
-def _is_unpriced_fill(row: dict[str, Any]) -> bool:
+def is_unpriced_fill(row: dict[str, Any]) -> bool:
     """A buy/sell fill with real quantity at an unusable price, or unreadable size."""
     action = str(row.get("action") or "").strip().lower()
     if action not in ("buy", "sell"):
@@ -399,10 +435,10 @@ def _live_unpriced_fill_count(rows: list[dict[str, Any]]) -> int:
     `actual_price: None`) still moved the position. `calculate_realized_live_pnl` cannot price
     it, so every realized number after it is unknown rather than a smaller real number.
     """
-    return sum(1 for row in rows if _is_unpriced_fill(row))
+    return sum(1 for row in rows if is_unpriced_fill(row))
 
 
-def _live_missing_reasons(
+def live_missing_reasons(
     *,
     pnl_complete: bool,
     price_unknown_count: int,
@@ -596,30 +632,9 @@ def _live_account_stats_payload_from_inputs(
         if closed_commission is not None and gross_pnl is not None
         else None
     )
-    # Win rate denominators are closed round trips (a win or a loss), never raw
-    # execution rows: partial fills would otherwise deflate the ratio.
-    total_trades = wins + losses
-    win_rate = (wins / total_trades * 100.0) if total_trades else 0.0
-    # Zero closed round trips is a measured count but an unmeasured ratio:
-    # publish null, not the 0.0 the empty division would give.
-    win_rate_value = round(win_rate, 2) if total_trades else None
     # The counts come from the same walk as `total_pnl`, so they are just as incomplete when a
     # fill's price is unknown: report them as unknown, never as a measured win or loss.
-    win_loss_fields: dict[str, Any] = (
-        {
-            "total_trades": total_trades,
-            "winning_trades": wins,
-            "losing_trades": losses,
-            "win_rate": win_rate_value,
-        }
-        if pnl_complete
-        else {
-            "total_trades": None,
-            "winning_trades": None,
-            "losing_trades": None,
-            "win_rate": None,
-        }
-    )
+    trade_counts = win_loss_fields(wins, losses, complete=pnl_complete)
 
     max_drawdown = 0.0
     max_drawdown_pct = 0.0
@@ -639,7 +654,7 @@ def _live_account_stats_payload_from_inputs(
 
     # Every null stat carries its reason so the client can show "unknown,
     # because …" instead of a bare dash or, worse, a coerced zero (G22).
-    missing_reasons = _live_missing_reasons(
+    missing_reasons = live_missing_reasons(
         pnl_complete=pnl_complete,
         price_unknown_count=price_unknown_count,
         unmatched_count=unmatched_count,
@@ -648,7 +663,7 @@ def _live_account_stats_payload_from_inputs(
         commission_unknown_count=commission_unknown_count,
         commission_corrupt_count=commission_corrupt_count,
         closed_commission_known=closed_commission is not None,
-        total_trades=total_trades,
+        total_trades=wins + losses,
         has_balances=bool(balances),
         pip_value_complete=pip_value_complete,
         pip_value_missing_count=pip_value_missing_count,
@@ -656,7 +671,7 @@ def _live_account_stats_payload_from_inputs(
 
     return {
         "account_id": account_id,
-        **win_loss_fields,
+        **trade_counts,
         "missing_reasons": missing_reasons,
         "total_pnl": round(gross_pnl, 2) if gross_pnl is not None else None,
         "pnl_complete": pnl_complete,
@@ -707,4 +722,5 @@ __all__ = [
     "closed_round_trip_commission",
     "deployment_books_for_broker",
     "live_account_stats_payload",
+    "win_loss_fields",
 ]

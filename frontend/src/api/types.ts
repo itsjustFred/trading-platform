@@ -926,6 +926,33 @@ export interface LiveAccountStats {
   max_drawdown_pct: number | null;
 }
 
+/** Realized figures and last signal of one deployment; null is unknown, never 0. */
+export interface LiveDeploymentStats {
+  deployment_id: string;
+  total_trades: number | null;
+  winning_trades: number | null;
+  losing_trades: number | null;
+  /** Percent points. */
+  win_rate: number | null;
+  /** Gross, like the account's `total_pnl`: fees are not attributed. */
+  total_pnl: number | null;
+  /** Newest signal of the strategy, refused ones included; null when there is none. */
+  last_signal_at: string | null;
+  last_signal_refused: boolean | null;
+  /** Why each null field is missing, keyed by payload field name. */
+  missing_reasons: Record<string, string>;
+}
+
+export interface LiveDeploymentStatsResponse {
+  account_id: string;
+  deployments: LiveDeploymentStats[];
+  /** Closes in the account's figures that belong to no listed deployment. */
+  unattributed: {
+    shared_position_closes: number;
+    unlisted_deployment_closes: number;
+  };
+}
+
 export interface LiveTradeSlippage {
   signal_id: string;
   execution_id: string;
@@ -1111,6 +1138,30 @@ export interface LiveSignalLogResponse {
   account_id: string;
   deployment_ids: string[];
   signals: LiveSignalLog[];
+}
+
+/**
+ * One refused attempt to submit a signal. It placed no order, so it is never a
+ * `LiveSignalLog`; an earlier delivery of the same signal may still have one.
+ */
+export interface LiveSignalRejection {
+  id: string;
+  signal_id: string;
+  deployment_id: string;
+  account_id: string | null;
+  symbol: string;
+  action: string;
+  /** Where it was refused: `prepare`, `prepare_exit`, `submit` or `submit_exit`. */
+  stage: string;
+  /** Rule name of the entry deviation gate; null when something else refused. */
+  rule: string | null;
+  reason: string;
+  timestamp: string;
+  time: number;
+}
+
+export interface LiveSignalRejectionsResponse {
+  rejections: LiveSignalRejection[];
 }
 
 export interface BacktestListItem {

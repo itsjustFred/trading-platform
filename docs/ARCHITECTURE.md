@@ -39,7 +39,7 @@ Map of the top-level packages. Detail lives in the linked docs; decisions in
   `docs/live-deploy-runbook.md`, `docs/live-go-live-checklist.md`.
 - `viewer/` — FastAPI backend (`main.py` app/bootstrap + `core.py`, with
   `routers/` APIRouter modules per URL area, shared helpers in
-  `http_helpers.py`, and focused modules such as `live_stats.py`,
+  `http_helpers.py`, and focused modules such as `live_stats.py`, `live_deployment_stats.py`,
   `live_control.py`, `state.py`, `utils.py` and `tasks/`) serving the API,
   WebSocket task/live streams, and the built frontend.
 - `frontend/` — React + TypeScript + Vite SPA (`src/`).

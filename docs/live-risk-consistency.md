@@ -342,6 +342,13 @@ call and persist via `set_live_signal_broker_order_id`. Rejected signals land in
 own table `live_signal_rejections` (the same quote/timing columns, plus `stage`,
 `reason`, `gate_rejection_rule` and `dedupe_key`), never in `live_signals` - a signal
 row claims that an order may exist, which dedupe, reconciliation and recovery rely on.
+`GET /api/live/rejections` reads them back, newest first, with optional `account_id`,
+`deployment_id` and `limit` (default 100, at most 1000); the live viewer shows them in its
+signal log as **Refused**. The stored reason can quote a raw broker response, so
+`viewer/routers/live.py::get_live_signal_rejections` redacts secrets, reduces embedded JSON
+to its `message` and cuts the text at 1000 characters. A signal refused after its
+`live_signals` row was written keeps only that row
+(`live_runner/daemon.py::_persist_submission_rejection`) and is not in this list.
 Persisting rejections is best-effort: an error is logged and does not change the
 rejection. Per fill, `live_executions.order_type` and `requested_qty` are stored where
 the broker payload carries them. `list_live_signal_executions_for_deployments` splits
