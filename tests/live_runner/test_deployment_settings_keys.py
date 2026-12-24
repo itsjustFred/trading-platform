@@ -7,13 +7,17 @@ confirmed.
 
 from __future__ import annotations
 
+import ast
+import inspect
 from typing import Any
 
 import pytest
 
 from live_runner.deployment_settings import (
     KNOWN_DEPLOYMENT_SETTINGS_KEYS,
+    STORED_NOTE_SETTINGS_KEYS,
     refuse_unknown_deployment_settings,
+    refuse_unknown_stored_deployment_settings,
 )
 from shared.models import LiveDeploymentConfig
 
@@ -121,6 +125,35 @@ def test_the_daemon_written_halt_marker_cannot_be_set_by_a_caller():
 
     with pytest.raises(ValueError, match=ENTRIES_HALT_SETTINGS_KEY):
         refuse_unknown_deployment_settings({ENTRIES_HALT_SETTINGS_KEY: {"halted": False}})
+
+
+def test_a_note_passes_only_for_a_stored_row():
+    for key in STORED_NOTE_SETTINGS_KEYS:
+        refuse_unknown_stored_deployment_settings({key: 1, "max_positions": 2})
+        with pytest.raises(ValueError, match=key):
+            refuse_unknown_deployment_settings({key: 1})
+
+
+def test_no_note_is_a_setting_a_reader_looks_at():
+    assert not STORED_NOTE_SETTINGS_KEYS & KNOWN_DEPLOYMENT_SETTINGS_KEYS
+
+
+def test_every_setting_of_the_ctrader_plan_is_allowed_when_stored():
+    from live_runner import ctrader_deployment
+
+    source = inspect.getsource(ctrader_deployment.build_ctrader_deployment_plan)
+    settings = next(
+        keyword.value
+        for node in ast.walk(ast.parse(source))
+        if isinstance(node, ast.Call)
+        for keyword in node.keywords
+        if keyword.arg == "settings"
+    )
+    assert isinstance(settings, ast.Dict)
+    keys = {ast.literal_eval(key) for key in settings.keys if key is not None}
+
+    assert keys
+    refuse_unknown_stored_deployment_settings(dict.fromkeys(keys, 1))
 
 
 def test_the_create_endpoint_refuses_a_mistyped_key_and_stores_nothing(monkeypatch, isolated_db):
