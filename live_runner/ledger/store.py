@@ -43,9 +43,6 @@ from sqlalchemy import (
 from sqlalchemy import (
     select as sa_select,
 )
-from sqlalchemy.engine import (
-    Row,
-)
 from sqlalchemy.exc import (
     IntegrityError,
 )
@@ -4501,25 +4498,76 @@ def _serialize_live_signal_execution_rows(rows: Iterable[Any]) -> list[dict[str,
     return payload
 
 
+@dataclass(frozen=True)
+class LiveBalanceSummary:
+    """An account's newest balance snapshot and the drawdown over its whole history."""
+
+    balance: float
+    equity: float
+    #: Largest fall below the running peak, in account currency and in percent points.
+    max_drawdown: float
+    max_drawdown_pct: float
+
+
+def _live_balance_summary(session: Session, account_id: str) -> LiveBalanceSummary | None:
+    """The account's balance summary, ``None`` without a snapshot.
+
+    Computed by SQLite: it then runs outside the interpreter lock. Fetching a history of well
+    over 100k rows takes the lock once per row, so one busy thread stretched a one-second read
+    to minutes, and the reads slowed every other request down (#786).
+    """
+    balance = col(LiveBalanceModel.balance)
+    newest = (col(LiveBalanceModel.timestamp).desc(), col(LiveBalanceModel.id).desc())
+    latest = session.execute(
+        sa_select(balance, col(LiveBalanceModel.equity))
+        .where(col(LiveBalanceModel.account_id) == account_id)
+        .order_by(*newest)
+        .limit(1)
+    ).first()
+    if latest is None:
+        return None
+    walk = (
+        sa_select(
+            balance.label("balance"),
+            func.max(balance)
+            .over(
+                order_by=(
+                    col(LiveBalanceModel.timestamp).asc(),
+                    col(LiveBalanceModel.id).asc(),
+                ),
+                rows=(None, 0),
+            )
+            .label("peak"),
+        )
+        .where(col(LiveBalanceModel.account_id) == account_id)
+        .subquery()
+    )
+    drawdown = walk.c.peak - walk.c.balance
+    # Before the first positive balance there is no peak to fall from.
+    max_drawdown, max_drawdown_pct = session.execute(
+        sa_select(func.max(drawdown), func.max(drawdown / walk.c.peak * 100.0)).where(
+            walk.c.peak > 0.0
+        )
+    ).one()
+    return LiveBalanceSummary(
+        balance=float(latest.balance),
+        equity=float(latest.equity),
+        max_drawdown=float(max_drawdown or 0.0),
+        max_drawdown_pct=float(max_drawdown_pct or 0.0),
+    )
+
+
 def load_live_account_stats_inputs(
     account_id: str,
-) -> tuple[Sequence[Row[tuple[float, float]]], list[dict[str, Any]]]:
-    """``(balance, equity)`` rows oldest first, plus the account's executions.
-
-    The stats walk reads only those two columns, over a history of well over
-    100k rows per account (#786).
-    """
+) -> tuple[LiveBalanceSummary | None, list[dict[str, Any]]]:
+    """The account's balance summary (``None`` without snapshots) and its executions."""
     normalized_account_id = str(account_id or "").strip()
     if not normalized_account_id:
-        return [], []
+        return None, []
 
     init_db()
     with get_session() as session:
-        balance_rows = session.connection().execute(
-            sa_select(col(LiveBalanceModel.balance), col(LiveBalanceModel.equity))
-            .where(col(LiveBalanceModel.account_id) == normalized_account_id)
-            .order_by(col(LiveBalanceModel.timestamp).asc(), col(LiveBalanceModel.id).asc())
-        ).all()
+        balance_summary = _live_balance_summary(session, normalized_account_id)
 
         deployment_rows = session.exec(
             select(LiveDeploymentModel)
@@ -4552,7 +4600,7 @@ def load_live_account_stats_inputs(
             ).all()
 
     return (
-        balance_rows,
+        balance_summary,
         _serialize_live_signal_execution_rows(execution_rows),
     )
 
