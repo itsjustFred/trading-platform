@@ -46,6 +46,10 @@ class _DeploymentFigures:
     unmatched: set[int] = field(default_factory=set)
     unmatched_position: bool = False
 
+    def doubt_position(self, fills: set[int]) -> None:
+        self.unmatched_position = True
+        self.unmatched |= fills
+
     def book(self, realized: live_stats.FillRealizedPnl) -> None:
         self.closes += 1
         self.wins += realized.outcome == "win"
@@ -97,7 +101,11 @@ def _attribute(
             continue
         if reason == "position":
             unmatched.setdefault(book, set()).add(index)
-        elif fill is not None and len(involved) == 1:
+            for holder in involved:
+                result.of(holder).doubt_position(unmatched[book])
+            holders[book] = involved
+            continue
+        if fill is not None and len(involved) == 1:
             result.of(deployment_id).book(fill)
         elif fill is not None:
             result.shared_closes += 1
@@ -106,9 +114,7 @@ def _attribute(
         holders[book] = realized.position_holders.get(id(row), holders.get(book, frozenset()))
     for book in books.uncertain_books:
         for deployment_id in traders.get(book, ()):
-            figures = result.of(deployment_id)
-            figures.unmatched_position = True
-            figures.unmatched |= unmatched.get(book, set())
+            result.of(deployment_id).doubt_position(unmatched.get(book, set()))
     return result
 
 

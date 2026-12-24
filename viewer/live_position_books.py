@@ -12,6 +12,7 @@ from __future__ import annotations
 
 from collections.abc import Iterable
 from dataclasses import dataclass, field
+from itertools import groupby
 from typing import Any
 
 from live_runner.ledger.store import (
@@ -19,7 +20,7 @@ from live_runner.ledger.store import (
     _reduction_target_signal_id,  # noqa: PLC2701
     is_exit_only_signal_metadata,
 )
-from viewer.utils import safe_float
+from viewer.utils import safe_float, serialize_live_timestamp
 
 # Residual position size below this threshold is treated as flat. Broker
 # fills and aggregated quantities are floats; exact-zero equality (S1244)
@@ -40,7 +41,8 @@ class PositionBooks:
 
     keys: list[BookKey]
     uncertain: set[int] = field(default_factory=set)
-    #: The books in doubt at the end, also where the doubt came after their last fill.
+    #: The books another book's fill put in doubt, maybe after their own last fill. On a
+    #: netted account only a fill of the book itself can, so there it stays empty.
     uncertain_books: set[BookKey] = field(default_factory=set)
 
 
@@ -55,7 +57,8 @@ def assign_position_books(
 ) -> PositionBooks:
     """The position each of ``ordered_rows`` (execution order) moves."""
     if not per_deployment:
-        return PositionBooks([("", _symbol(row)) for row in ordered_rows])
+        netted = [("", _symbol(row)) for row in ordered_rows]
+        return PositionBooks(netted, _exits_without_opening(ordered_rows, netted))
     assigner = _BookAssigner(_entry_positions(ordered_rows))
     keys: list[BookKey] = []
     uncertain: set[int] = set()
@@ -65,6 +68,102 @@ def assign_position_books(
         if book in assigner.uncertain:
             uncertain.add(index)
     return PositionBooks(keys, uncertain, assigner.uncertain)
+
+
+def _exits_without_opening(
+    ordered_rows: list[dict[str, Any]], keys: list[BookKey]
+) -> set[int]:
+    """The fills of a netted symbol from an exit on that closes more than was open (#903).
+
+    An exit is sized by its deployment's own quantity and never opens anything, so an
+    opening is missing in the ledger. The exit counts as covered if the account's
+    position *or* the deployment's own quantity covers it: next to another deployment's
+    short, selling an own long makes the account's position grow.
+
+    The doubt does not end. The missing opening can be larger than the exit, and the
+    ledger never states what the broker still holds, so reading flat proves nothing.
+    """
+    uncertain: set[int] = set()
+    in_doubt: set[BookKey] = set()
+    #: Open quantity per account position (owner ``None``) and per deployment in it.
+    held: dict[tuple[BookKey, str | None], float] = {}
+
+    def moment(index: int) -> float:
+        return serialize_live_timestamp(ordered_rows[index].get("execution_timestamp"))[1]
+
+    # Fills of one timestamp have no known order, so they are judged together.
+    for _, group in groupby(range(len(ordered_rows)), key=moment):
+        fills: dict[BookKey, list[int]] = {}
+        for index in group:
+            fills.setdefault(keys[index], []).append(index)
+        for book, indexes in fills.items():
+            if book not in in_doubt:
+                moves = [_Move.of(ordered_rows[index]) for index in indexes]
+                first = _first_uncovered_exit(moves, book, held)
+                if first is None:
+                    for move in moves:
+                        for owner in (None, move.owner):
+                            held[book, owner] = (
+                                held.get((book, owner), 0.0) + move.side * move.quantity
+                            )
+                    continue
+                in_doubt.add(book)
+                indexes = indexes[first:]
+            uncertain.update(indexes)
+    return uncertain
+
+
+@dataclass(frozen=True)
+class _Move:
+    """What one fill did to its position; ``side`` is ``+1`` for a buy."""
+
+    owner: str
+    side: int
+    quantity: float
+    closes: bool
+
+    @classmethod
+    def of(cls, row: dict[str, Any]) -> _Move:
+        return cls(
+            owner=str(row.get("deployment_id") or ""),
+            side=fill_direction(row),
+            quantity=abs(safe_float(row.get("filled_qty"), 0.0)),
+            closes=_is_close(row),
+        )
+
+
+def _first_uncovered_exit(
+    moves: list[_Move], book: BookKey, held: dict[tuple[BookKey, str | None], float]
+) -> int | None:
+    """The first exit among the fills of one moment that no order of them can explain."""
+    for index, exit_ in enumerate(moves):
+        if not exit_.closes or not exit_.side:
+            continue
+        excess = min(
+            _excess(moves, exit_.side, held.get((book, None), 0.0)),
+            _excess(
+                [move for move in moves if move.owner == exit_.owner],
+                exit_.side,
+                held.get((book, exit_.owner), 0.0),
+            ),
+        )
+        # Sums of many float quantities also err relative to their size.
+        if excess >= max(LIVE_POSITION_FLAT_THRESHOLD, exit_.quantity * 1e-9):
+            return index
+    return None
+
+
+def _excess(moves: list[_Move], side: int, held: float) -> float:
+    """How much the exits on ``side`` close beyond ``held`` and what ``moves`` opened.
+
+    Opposite orders first cover an open position on ``side``, as far as no exit does.
+    """
+    closed = sum(move.quantity for move in moves if move.closes and move.side == side)
+    opposite = [move for move in moves if move.side == -side]
+    ordered = sum(move.quantity for move in opposite if not move.closes)
+    covered = sum(move.quantity for move in opposite if move.closes)
+    opened = max(0.0, ordered - max(0.0, side * held - covered))
+    return closed - opened - max(0.0, -side * held)
 
 
 def _symbol(row: dict[str, Any]) -> str:

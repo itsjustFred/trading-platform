@@ -414,6 +414,28 @@ _EXCHANGE_CLOSURES: Mapping[str, Mapping[int, str]] = {
 }
 
 
+#: Half days per exchange: the moment (UTC) from which BOTH sides name the rest
+#: of the trading day closed, i.e. the later of
+#:
+#: * the exchange's early close. ``lse``: 12:30 London time on the last business
+#:   day before Christmas and before New Year.
+#: * the end of the published Dukascopy M1 bars. They stop at 12:00 in 2015
+#:   (before the close, so 12:30 counts), 12:31 in 2016 and 12:50 in 2020.
+#:
+#: Only days whose gap the coverage gate would otherwise refuse are listed.
+#: ``eurex`` has none: on 24 December 2020 it was closed all day while the CFD
+#: traded until 18:15, so the two sides disagree.
+_EARLY_CLOSES: Mapping[str, tuple[pd.Timestamp, ...]] = {
+    "lse": (
+        pd.Timestamp("2015-12-24T12:30Z"),
+        pd.Timestamp("2015-12-31T12:30Z"),
+        pd.Timestamp("2016-12-23T12:31Z"),
+        pd.Timestamp("2020-12-24T12:50Z"),
+        pd.Timestamp("2020-12-31T12:50Z"),
+    ),
+}
+
+
 @lru_cache(maxsize=256)
 def _good_friday(year: int) -> frozenset[dt.date]:
     """Good Friday of ``year``. Cached: the pandas rule takes milliseconds and
@@ -454,7 +476,8 @@ def fx_week_closure_dates(
       ``eu_index`` days plus the dates of ``_EXCHANGE_CLOSURES``.
 
     Early closes (24 December, 31 December, Thanksgiving, ...) are not listed:
-    the venue trades on those days, so a series without them has a hole.
+    the venue trades on those days, so a series without them has a hole. The
+    coverage gate asks ``FxHolidayCalendar.early_close_interval`` for them.
 
     Good Friday comes from ``pandas``' rule, so no table is kept by hand. Only
     weekdays are returned: a weekend needs no subtraction.
@@ -548,6 +571,24 @@ class FxHolidayCalendar(FxWeekCalendar):
                 )
             )
         return intervals
+
+    def early_close_interval(
+        self, last_bar: pd.Timestamp, bar_length: pd.Timedelta
+    ) -> TradingInterval | None:
+        """The closed rest of a half day whose last bar opens at ``last_bar``.
+
+        ``None`` unless that bar is the one that reaches the early close: a series
+        that stops before it has a hole, and one that trades after it contradicts
+        the half day. Neither must be hidden.
+        """
+        last_bar = _as_utc(last_bar)
+        for close in _EARLY_CLOSES.get(self.group, ()):
+            day_end = pd.Timestamp(
+                dt.datetime.combine(close.date(), dt.time(17, 0), tzinfo=self.zone)
+            ).tz_convert(UTC)
+            if close - bar_length <= last_bar < close:
+                return TradingInterval(close, day_end)
+        return None
 
     def trading_intervals(
         self, start: pd.Timestamp, end: pd.Timestamp

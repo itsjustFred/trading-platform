@@ -112,6 +112,7 @@ class _Ledger:
         pip_value: float | None = None,
         observed: str = "observed",
         source: str = "internal",
+        metadata: dict[str, Any] | None = None,
     ) -> None:
         self._minute += 1
         key = f"{self._minute:05d}"
@@ -125,6 +126,7 @@ class _Ledger:
                 theoretical_price=price,
                 timestamp=stamp,
                 source=source,
+                metadata_json=metadata or {},
             )
         )
         self._session.flush()
@@ -457,3 +459,25 @@ def test_an_unpriced_fill_of_an_uncertain_position_names_the_price(isolated_db):
     items = _by_id(_payload())
     _assert_unknown(items["new"], "1 fill(s) have an unknown price")
     _assert_unknown(items["old"], "cannot be matched")
+
+
+def test_a_netted_exit_without_its_opening_only_affects_who_is_in_that_position(isolated_db):
+    ledger = _Ledger("alpaca", ["before", "holder", "closer", "later", "apart"])
+    exit_only = {"exit_only": True}
+    ledger.fill("before", "buy", 100.0)
+    ledger.fill("before", "sell", 103.0, metadata=exit_only)
+    ledger.fill("holder", "buy", 100.0)
+    ledger.fill("closer", "sell", 110.0, 3.0, metadata=exit_only)
+    ledger.fill("later", "buy", 100.0)
+    ledger.fill("later", "sell", 101.0, metadata=exit_only)
+    ledger.fill("apart", "buy", 50.0, symbol="MSFT")
+    ledger.fill("apart", "sell", 55.0, symbol="MSFT", metadata=exit_only)
+
+    account = _account()
+    for key in ("total_pnl", "net_pnl", "total_trades", "winning_trades", "win_rate"):
+        assert account[key] is None, key
+    items = _by_id(_payload())
+    for name in ("holder", "closer", "later"):
+        _assert_unknown(items[name], "cannot be matched")
+    assert items["before"]["total_pnl"] == 3.0
+    assert items["apart"]["total_pnl"] == 5.0
