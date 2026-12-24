@@ -14,6 +14,7 @@ from uuid import uuid4
 
 import pytest
 
+import live_runner.alpaca_adapter as alpaca_module
 from tests.test_alpaca_adapter import (
     _class_text,
     _FakeOrder,
@@ -154,13 +155,15 @@ def test_a_partial_target_fill_makes_the_next_tick_act(
     async def _booked(*_args, **_kwargs) -> None:
         return None
 
-    order = SimpleNamespace(id=str(uuid4()), order_type=order_type, client_order_id="x")
+    order = SimpleNamespace(
+        id=str(uuid4()), order_type=order_type, client_order_id="x", symbol=SYMBOL
+    )
     monkeypatch.setattr(adapter, "_record_bracket_leg_fill", _booked)
     monkeypatch.setattr(adapter, "_maybe_watchdog_exit_reprotection", _booked)
     monkeypatch.setattr(adapter, "_trade_update_fill_order", lambda _d: (event, order, "x"))
     monkeypatch.setattr(adapter, "_parent_signal_id_for_broker_order", lambda _i: entry_id)
     asyncio.run(adapter._on_trade_update(SimpleNamespace()))
-    assert adapter._partial_target_pending is due
+    assert adapter._partial_target_pending == ({SYMBOL} if due else set())
 
 
 def test_a_slow_cancel_does_not_delay_the_close(monkeypatch) -> None:
@@ -256,4 +259,42 @@ def test_a_blocked_remainder_is_tried_again_on_the_next_tick(monkeypatch) -> Non
     )
     asyncio.run(adapter.maintain_protective_stops())
     assert [float(request.qty) for request in client.submitted] == [HELD]
-    assert adapter._partial_target_pending is False
+    assert adapter._partial_target_pending == set()
+
+
+def test_a_fill_during_a_pass_is_not_forgotten(monkeypatch) -> None:
+    client, adapter, _, _, _ = _bare_remainder(monkeypatch)
+    real_submit = client.submit_order
+
+    def _submit(*args, **kwargs):
+        adapter._partial_target_pending.add("OTHER")
+        return real_submit(*args, **kwargs)
+
+    client.submit_order = _submit
+    _run_heal(adapter)
+    assert len(client.submitted) == 1
+    assert adapter._partial_target_pending == {"OTHER"}
+
+
+def test_a_busy_account_lock_keeps_the_symbol_due(monkeypatch) -> None:
+    client, adapter, _, _, _ = _bare_remainder(monkeypatch)
+
+    def _busy(*_args, **_kwargs):
+        raise alpaca_module.AccountOrderLockTimeoutError("busy")
+
+    monkeypatch.setattr(alpaca_module, "account_order_placement", _busy)
+    _run_heal(adapter)
+    assert client.submitted == []
+    assert adapter._partial_target_pending == {SYMBOL}
+
+
+def test_a_failed_scan_keeps_the_symbol_due(monkeypatch) -> None:
+    _, adapter, _, _, _ = _bare_remainder(monkeypatch)
+    adapter._partial_target_pending = {SYMBOL}
+
+    async def _fails(_client):
+        raise RuntimeError("listing failed")
+
+    monkeypatch.setattr(adapter, "_scan_protective_maintenance", _fails)
+    _run_heal(adapter)
+    assert adapter._partial_target_pending == {SYMBOL}

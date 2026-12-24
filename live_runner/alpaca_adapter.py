@@ -2115,10 +2115,10 @@ class AlpacaLiveAdapter(BaseLiveAdapter):
         # literal ``0.0`` would read as "just ran" and throttle the first
         # periodic pass forever.
         self._expired_stop_heal_last_run = float("-inf")
-        #: A take-profit filled in part and its position may have no stop (#920):
-        #: the next maintenance tick runs in full, whatever the interval says. A
-        #: flag, not the timestamp, which a pass already running would overwrite.
-        self._partial_target_pending = False
+        #: Symbols whose take-profit filled in part and that may have no stop
+        #: (#920): while any is here, every maintenance tick runs in full. A pass
+        #: takes them out before it works, so a fill during the pass stays.
+        self._partial_target_pending: set[str] = set()
         # Entry-parent cancels the broker accepted but that had not settled
         # when ``cancel_orders`` returned (still listed, or unreadable). The
         # parent can still fill partly and then settle ``canceled``, which
@@ -10201,7 +10201,7 @@ class AlpacaLiveAdapter(BaseLiveAdapter):
         now = time.monotonic()
         due = (
             force
-            or self._partial_target_pending
+            or bool(self._partial_target_pending)
             or now - self._expired_stop_heal_last_run
             >= _EXPIRED_STOP_HEAL_INTERVAL_SECONDS
         )
@@ -10209,15 +10209,15 @@ class AlpacaLiveAdapter(BaseLiveAdapter):
             await self._retry_refused_stops(full_pass=due)
         if not due:
             return
-        partial_target_seen = self._partial_target_pending
-        self._partial_target_pending = False
+        partial_targets = self._partial_target_pending
+        self._partial_target_pending = set()
         try:
             client = await self._require_trading_client()
             scan = await self._scan_protective_maintenance(client)
         except asyncio.CancelledError:
             raise
         except Exception as exc:  # except-kind: money-decision
-            self._partial_target_pending = self._partial_target_pending or partial_target_seen
+            self._partial_target_pending |= partial_targets
             if (
                 now - self._expired_stop_heal_scan_error_last_log
                 >= _EXPIRED_STOP_HEAL_INTERVAL_SECONDS
@@ -10274,6 +10274,8 @@ class AlpacaLiveAdapter(BaseLiveAdapter):
                     )
             except AccountOrderLockTimeoutError as exc:
                 lock_timed_out = True
+                if symbol in partial_targets or parts.get("partial_target"):
+                    self._partial_target_pending.add(symbol)
                 logger.warning(
                     "Alpaca protective-stop maintenance skipped %s: the "
                     "account order-placement lock stayed busy",
@@ -10290,6 +10292,8 @@ class AlpacaLiveAdapter(BaseLiveAdapter):
                 raise
             except Exception as exc:  # except-kind: money-decision
                 heal_failed = True
+                if symbol in partial_targets or parts.get("partial_target"):
+                    self._partial_target_pending.add(symbol)
                 await self._expired_stop_heal_alert(
                     symbol, "heal_error", {"error": repr(exc)}
                 )
@@ -10373,17 +10377,15 @@ class AlpacaLiveAdapter(BaseLiveAdapter):
             )
         elif lost:
             await self._heal_lost_stop(client, symbol, position, lost)
-        if partial_target:
+        if partial_target and not await self._replace_expiring_stop(
+            client,
+            symbol,
+            position,
+            partial_target,
+            purpose=_REPLACE_PURPOSE_PARTIAL_TARGET,
+        ):
             # Until the replacement stands, every tick looks again.
-            self._partial_target_pending = True
-            if await self._replace_expiring_stop(
-                client,
-                symbol,
-                position,
-                partial_target,
-                purpose=_REPLACE_PURPOSE_PARTIAL_TARGET,
-            ):
-                self._partial_target_pending = False
+            self._partial_target_pending.add(symbol)
         expiring = parts.get("expiring", [])
         if expiring:
             await self._replace_expiring_stop(client, symbol, position, expiring)
@@ -13423,7 +13425,7 @@ class AlpacaLiveAdapter(BaseLiveAdapter):
                 if event == "partial_fill" and "stop" not in _order_type(order):
                     # Alpaca just cancelled this position's stop (#920): the next
                     # maintenance tick acts instead of the next heal interval.
-                    self._partial_target_pending = True
+                    self._partial_target_pending.add(_order_symbol(order))
                 return
 
             try:
