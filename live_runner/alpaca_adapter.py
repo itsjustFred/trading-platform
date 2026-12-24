@@ -121,10 +121,13 @@ from live_runner.ledger.writer import LedgerReconciliationCause
 from live_runner.pending_entries import pending_entry_spec
 from live_runner.refused_stops import (
     DEFERRED_RESTORE_KEY,
+    EXIT_SHORTFALL_COUNTED_KEY,
     MARKET_CLOSE_KEY,
     REFUSED_STOPS_KEY,
     RefusedStop,
     StopPlacementFailure,
+    add_refused_stop,
+    exit_shortfall,
     parse_refused_stops,
     reduce_closed_stops,
     refusal_says_through_market,
@@ -5781,10 +5784,12 @@ class AlpacaLiveAdapter(BaseLiveAdapter):
                     error=repr(exc),
                 )
 
-    async def _marker_exit_is_settled(
+    async def _marker_exit_outcome(
         self, client: Any, row: Mapping[str, Any]
-    ) -> bool | None:
-        """Whether the exit behind the marker can no longer fill; ``None`` if unknown.
+    ) -> tuple[bool | None, float]:
+        """Whether the exit behind the marker can no longer fill, and what it filled.
+
+        ``None`` when unknown.
 
         A refused exit never got an order id, so it is looked up by the client
         order id it would carry - the signal id. A provable miss means the
@@ -5796,16 +5801,62 @@ class AlpacaLiveAdapter(BaseLiveAdapter):
                 client, str(row.get("signal_id") or "")
             )
             if state == "absent":
-                return True
+                return True, 0.0
             if order is None:
-                return None
+                return None, 0.0
         else:
             try:
                 order = await asyncio.to_thread(client.get_order_by_id, order_id)
             except Exception as exc:  # except-kind: money-decision
                 logger.debug("Alpaca exit order %s could not be read: %r", order_id, exc)
-                return None
-        return _order_status(order) in _SWEEP_GONE_LEG_STATUSES
+                return None, 0.0
+        # An unreadable fill counts as none: the live position still bounds
+        # every quantity derived from it.
+        return _order_status(order) in _SWEEP_GONE_LEG_STATUSES, _order_filled_qty(order) or 0.0
+
+    async def _count_exit_shortfall(
+        self,
+        row: Mapping[str, Any],
+        stops: list[RefusedStop],
+        *,
+        exit_filled: float,
+        unassigned: float,
+    ) -> list[RefusedStop] | None:
+        """``stops`` plus the shares a partial exit planned to sell and did not.
+
+        The refused stop was sized for the planned remainder. An exit that
+        died short leaves more shares, which lost their stop too. They are
+        added once per marker, and only up to what the released protection
+        covered: other uncovered shares on the symbol are not this marker's.
+        ``None`` when the larger quantity could not be recorded.
+        """
+        marker = row["marker"]
+        if marker.get(EXIT_SHORTFALL_COUNTED_KEY) is True:
+            return stops
+        shortfall = min(unassigned, exit_shortfall(marker, stops, exit_filled=exit_filled))
+        if shortfall <= self.position_qty_tolerance(str(row["symbol"])):
+            return stops
+        extra = refused_stop_from_levels(marker, shortfall)
+        if extra is None:
+            await self._refused_stop_alert(
+                row,
+                "exit_shortfall_without_level",
+                "the exit sold fewer shares than planned and no single stop level "
+                "is recorded for the rest; those shares are UNPROTECTED - "
+                "reconcile manually",
+                uncovered_qty=shortfall,
+            )
+            return stops
+        combined = add_refused_stop(stops, extra)
+        stored = await asyncio.to_thread(
+            update_exit_reprotection_marker,
+            str(row["signal_id"]),
+            {
+                REFUSED_STOPS_KEY: refused_stop_rows(combined),
+                EXIT_SHORTFALL_COUNTED_KEY: True,
+            },
+        )
+        return combined if stored is not None else None
 
     def _reducing_order_in_flight(
         self, orders: list[Any], symbol: str, side: str, protection_ids: set[str]
@@ -5897,7 +5948,7 @@ class AlpacaLiveAdapter(BaseLiveAdapter):
                     client_order_id=close_id,
                 )
                 return "pending"
-        exit_settled = await self._marker_exit_is_settled(client, row)
+        exit_settled, exit_filled = await self._marker_exit_outcome(client, row)
         bid, ask, quote_problem = await self._heal_usable_quote(symbol)
         # The book before the position, as in the replay: a fill in between is
         # then in the position that sizes the close.
@@ -5925,6 +5976,17 @@ class AlpacaLiveAdapter(BaseLiveAdapter):
                 blocker or "exit order not settled",
                 extra={"data": {"signal_id": signal_id, "symbol": symbol}},
             )
+            if exit_settled is True:
+                # Not this marker's exit: a resting stop entry can stay for days.
+                await self._refused_stop_alert(
+                    row,
+                    "blocked_by_other_order",
+                    "another working order on the reducing side holds back the "
+                    "refused stop; the position is UNPROTECTED until that order is "
+                    "filled or cancelled",
+                    level=logging.ERROR,
+                    broker_order_id=blocker,
+                )
             return "pending"
         if any(candidate.get("qty") is None for candidate in candidates):
             await self._refused_stop_alert(
@@ -5949,6 +6011,22 @@ class AlpacaLiveAdapter(BaseLiveAdapter):
                 "a take-profit reserves the shares but no stop works; reconcile manually",
             )
             return "pending"
+
+        counted = await self._count_exit_shortfall(
+            row,
+            stops,
+            exit_filled=exit_filled,
+            unassigned=budget - sum(stop.qty for stop in stops),
+        )
+        if counted is None:
+            await self._refused_stop_alert(
+                row,
+                "exit_shortfall_not_recorded",
+                "the shares an exit left unsold could not be recorded; the position "
+                "is UNPROTECTED and every pass retries",
+            )
+            return "pending"
+        stops = counted
 
         to_place: list[RefusedStop] = []
         to_close: list[RefusedStop] = []

@@ -32,6 +32,8 @@ from live_runner.alpaca_adapter import AlpacaLiveAdapter
 from live_runner.base_adapter import EXIT_REPROTECTION_METADATA_KEY
 from live_runner.refused_stops import (
     RefusedStop,
+    add_refused_stop,
+    exit_shortfall,
     parse_refused_stops,
     reduce_closed_stops,
     refusal_says_through_market,
@@ -589,6 +591,124 @@ def test_the_remainder_of_a_partial_exit_is_closed_once_the_exit_is_done(world) 
     world.tick()
     assert world.position == 0.0
     assert world.ledger == pytest.approx(0.0)
+
+
+def _partial_exit_dies(world: _World, *, filled: float) -> None:
+    """A 79-share exit ends short; the stop for the planned 300 was refused."""
+    world.rest_bracket()
+    world.move_through_the_stop()
+    asyncio.run(world.adapter.submit_order(world.exit_signal(79.0), qty=79.0))
+    (exit_order,) = world.broker.market_orders
+    exit_order.status = OrderStatus.CANCELED
+    exit_order.filled_qty = filled
+    exit_order.canceled_at = world.broker.now
+    world.broker.positions[SYMBOL].qty = (QTY - filled) * (1 if world.long else -1)
+
+
+@pytest.mark.parametrize("filled", [0.0, 20.0])
+@pytest.mark.parametrize("restart", [False, True])
+@pytest.mark.parametrize("fixture", ["world", "short_world"])
+def test_a_recovered_market_covers_what_an_exit_left_unsold(
+    request, fixture, filled, restart
+) -> None:
+    world = request.getfixturevalue(fixture)
+    _partial_exit_dies(world, filled=filled)
+    world.move_back()
+    if restart:
+        world.restart()
+    world.tick()
+
+    stops = [o for o in world.broker.resting if o.stop_price or o.legs]
+    assert sum(float(o.qty) for o in stops) == QTY - filled
+    assert len(world.broker.market_orders) == 1
+    assert world.marker() is None
+
+    world.restart()
+    world.tick()
+    assert [o for o in world.broker.resting if o.stop_price or o.legs] == stops
+
+
+def test_the_market_close_takes_what_an_exit_left_unsold(world) -> None:
+    _partial_exit_dies(world, filled=0.0)
+    world.tick()
+    assert [float(o.qty) for o in world.broker.market_orders] == [79.0, QTY]
+    _fill(world)
+    world.tick()
+    world.tick()
+    assert world.position == 0.0
+    assert world.marker() is None
+    assert len(world.broker.market_orders) == 2
+
+
+def test_bare_shares_beside_an_exit_are_not_its_shortfall() -> None:
+    """The symbol holds 50 more shares that never had a stop."""
+    marker = {
+        "position_qty": 429.0,
+        "exit_qty": 79.0,
+        "protection": [{"kind": "stop", "qty": 379.0}, {"kind": "tp", "qty": 379.0}],
+    }
+    planned = [RefusedStop(128.67, None, None, 300.0)]
+    assert exit_shortfall(marker, planned, exit_filled=79.0) == 0.0
+    assert exit_shortfall(marker, planned, exit_filled=20.0) == 59.0
+    whole = [RefusedStop(128.67, None, None, 379.0)]
+    assert exit_shortfall({**marker, "exit_qty": 379.0}, whole, exit_filled=0.0) == 0.0
+    assert exit_shortfall({**marker, "protection": []}, planned, exit_filled=20.0) == 59.0
+
+
+def test_a_shortfall_at_another_level_stays_its_own_stop() -> None:
+    stop = RefusedStop(128.67, None, 140.0, 300.0)
+    assert add_refused_stop([stop], stop._replace(qty=79.0)) == [stop._replace(qty=379.0)]
+    other = RefusedStop(127.0, None, 140.0, 79.0)
+    assert add_refused_stop([stop], other) == [stop, other]
+
+
+def test_a_shortfall_without_one_stop_level_pages(world, caplog) -> None:
+    world.persist_marker(
+        stop_price=None,
+        exit_qty=79.0,
+        refused_stops=[{"stop_price": STOP, "qty": 300.0}],
+    )
+    world.move_back()
+    world.restart()
+    assert "exit_shortfall_without_level" in _alert_reasons(caplog)
+
+
+def test_an_order_that_holds_the_refused_stop_back_is_reported(world, caplog) -> None:
+    """A resting stop entry on the reducing side can stay for days."""
+    world.persist_marker(refused_stops=[{"stop_price": STOP, "qty": QTY}])
+    world.move_through_the_stop()
+    entry = FakeAlpacaOrder(
+        id="resting-entry",
+        client_order_id=str(uuid4()),
+        symbol=SYMBOL,
+        side=OrderSide.SELL,
+        order_type=OrderType.STOP,
+        order_class=OrderClass.BRACKET,
+        qty=10.0,
+        stop_price=100.0,
+        status=OrderStatus.NEW,
+        submitted_at=world.broker.now,
+    )
+    entry.legs.append(
+        FakeAlpacaOrder(
+            id="resting-entry-stop",
+            client_order_id=str(uuid4()),
+            symbol=SYMBOL,
+            side=OrderSide.BUY,
+            order_type=OrderType.STOP,
+            order_class=OrderClass.BRACKET,
+            qty=10.0,
+            stop_price=110.0,
+            status=OrderStatus.HELD,
+            submitted_at=world.broker.now,
+            parent_order_id=entry.id,
+        )
+    )
+    world.broker.orders.append(entry)
+    world.restart()
+    world.tick()
+    assert _alert_reasons(caplog).count("blocked_by_other_order") == 1
+    assert world.broker.market_orders == []
 
 
 def test_another_deployments_shares_are_not_sold(world, caplog) -> None:
