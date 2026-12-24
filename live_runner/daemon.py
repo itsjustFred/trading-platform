@@ -6925,8 +6925,9 @@ def _warn_refused_processor_config(deployment: LiveDeploymentConfig) -> None:
     """Log a stored config the row's signal processor refuses, once per reason.
 
     Creating or re-pointing such a deployment is refused (#800). A stored row
-    is only reported: nothing in the live path reads the setting, so stopping
-    its entries for it would halt a deployment that trades correctly.
+    is only reported, not quarantined: no live order code reads the setting.
+    That does not mean the row trades: the internal strategy runner skips every
+    deployment that names a signal processor and reports that itself.
     """
     warned = current_runtime().processor_config_warned
     deployment_id = str(deployment.id)
@@ -6941,8 +6942,9 @@ def _warn_refused_processor_config(deployment: LiveDeploymentConfig) -> None:
         warned[deployment_id] = reason
         logger.warning(
             "Stored live deployment has an invalid signal processor config: %s. "
-            "The live path does not read it, so the deployment keeps trading, but "
-            "it cannot be re-pointed until the config is fixed.",
+            "The row is not quarantined for it, but it cannot be re-pointed; "
+            "recreate it without the config. The internal strategy runner does not "
+            "evaluate a deployment with a signal processor at all.",
             reason,
             extra={
                 "data": {

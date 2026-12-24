@@ -263,9 +263,12 @@ Their STOP/PAUSE enforcement, exits and reconciliation work like any other row's
 own signal processor refuses, for example `trailing_percent` together with `trailing_mode: none`, is
 refused at create, re-point and YAML load
 (`live_runner/deployment_validation.py::validate_deployment_write`). A stored row is not
-quarantined for it, because the live path never reads the setting: it keeps trading, can be paused
-and resumed, and the daemon logs one WARNING per row and reason
-(`live_runner/daemon.py::_warn_refused_processor_config`). Without an explicit `trailing_mode` in the
+quarantined for it, because no live order code reads the setting: it can still be paused and
+resumed, and the daemon logs one WARNING per row and reason
+(`live_runner/daemon.py::_warn_refused_processor_config`). Not quarantined does not mean that it
+trades: the internal strategy runner skips every deployment that names a signal processor, with a
+valid config too, and reports that as an ERROR
+(`live_runner/internal_strategy_runner.py::InternalStrategyRunner.run_once`). Without an explicit `trailing_mode` in the
 override, the processor is built to find its default mode, so a refused config quarantines the row
 there as before.
 

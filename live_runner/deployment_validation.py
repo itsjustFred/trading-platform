@@ -171,8 +171,8 @@ def validate_deployment_write(
     """:func:`validate_deployment` for a deployment being created or re-pointed.
 
     Adds :func:`validate_signal_processor_config` (#800). That rule belongs to
-    the write only: nothing in the live path reads the refused setting, so the
-    daemon load and a resume, which judge a row that may already be trading,
+    the write only: no live order code reads the refused setting, so the
+    daemon load and a resume, which judge a row that is already stored,
     keep to :func:`validate_deployment`.
     """
     validate_deployment(

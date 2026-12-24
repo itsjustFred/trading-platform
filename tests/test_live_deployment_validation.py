@@ -549,17 +549,20 @@ def test_a_config_the_processor_accepts_passes_every_entry_point(
     assert warnings == []
 
 
-def test_a_stored_row_with_a_refused_processor_config_keeps_trading(
+def test_a_stored_row_with_a_refused_processor_config_is_reported_not_quarantined(
     monkeypatch, isolated_db_sandbox, caplog
 ) -> None:
-    """#800: nothing live reads the override, so a row that trades today is
-    never quarantined for it - it is logged once, not once per sync tick."""
+    """#800: no live order code reads the override, so a stored row is never
+    quarantined for it - it is logged once, not once per sync tick. The text
+    must not promise that the row trades: the internal runner skips every
+    deployment with a signal processor."""
     active = _stored_deployment(_refused_config_spec(status="ACTIVE"))
 
     quarantine, warnings = _stored_load_warnings(monkeypatch, caplog, active)
     assert quarantine == {}
     assert [record.levelname for record in warnings] == ["WARNING"]
     assert "trailing_percent" in warnings[0].getMessage()
+    assert "keeps trading" not in warnings[0].getMessage()
     assert warnings[0].data["deployment_id"] == str(active.id)
 
     quarantine, warnings = _stored_load_warnings(monkeypatch, caplog, active)
