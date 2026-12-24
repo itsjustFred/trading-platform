@@ -284,6 +284,28 @@ def test_match_tolerance_rejects_unknown_timeframe() -> None:
         parity_compare._match_tolerance("BOGUS")
 
 
+@pytest.mark.parametrize("timeframe,seconds", [("M1", 60), ("M5", 300), ("H1", 3600)])
+def test_match_tolerance_is_one_bar(timeframe: str, seconds: int) -> None:
+    """#761: five extra minutes let an M1 trade match one six bars away."""
+    assert parity_compare._match_tolerance(timeframe) == seconds
+
+
+@pytest.mark.parametrize("open_time,matched", [("11:00:00", 1), ("11:00:01", 0)])
+def test_entries_match_up_to_exactly_one_bar_apart(
+    tmp_path: Path, open_time: str, matched: int
+) -> None:
+    root = tmp_path / "artifacts"
+    _write_native(root / "parity-platform-demo", {0: [_native_row()]})
+    _write_mt5(
+        root / "parity-mt5-demo", {0: _mt5_csv(open_time=f"2024.01.10 {open_time}")}
+    )
+    _, payload = parity_compare.build_comment(artifacts_root=root, strategies=["demo"])
+
+    assert payload["breakage"] == []
+    match = payload["strategies"][0]["runs"][0]["report"]["match"]
+    assert match["matched_count"] == matched
+
+
 def test_different_ohlcv_data_is_breakage(tmp_path: Path) -> None:
     """The two jobs sync separately; trades of two data states must not be
     presented as a comparison of the port (#864)."""
