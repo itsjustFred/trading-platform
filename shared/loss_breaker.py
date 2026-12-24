@@ -16,6 +16,8 @@ One source of truth for the pieces both sides must agree on:
   breached until its reset (daily: UTC rollover; drawdown: explicit
   operator reset — which a backtest run never performs), and a kind also
   breaches when the current equity is far enough under its baseline.
+- ``run_used_loss_breaker`` — whether a stored backtest ran with the rule
+  switched on, read from its ``meta.data``.
 
 Live persists this state on ``live_loss_breaker_state`` rows
 (``live_runner.control_state``) and evaluates it in ``live_runner/loss_breaker.py``;
@@ -208,3 +210,47 @@ def loss_breaker_breached_kinds(
     if state.drawdown_breached or drawdown >= limits.max_drawdown_fraction:
         kinds.append("drawdown")
     return kinds
+
+
+def run_used_loss_breaker(meta_data: object) -> bool:
+    """Whether a stored run was gated by ``rules.loss_breaker``.
+
+    ``meta_data`` is the run's ``meta.data``. The engines publish the rule as
+    resolved per scope (``rules``) and as configured (``rules_config``); a run
+    collected from GitHub Actions carries only the second. One enabled entry in
+    either is enough. A block without ``enabled`` ran with the rule's default,
+    which is on, so ``rules_config: {"loss_breaker": {}}`` counts. An entry with
+    ``enabled: false`` was only observed and does not.
+
+    Raises ``ValueError`` when no entry is enabled but one cannot be read: the
+    caller must not take that for "no breaker".
+    """
+    if not isinstance(meta_data, dict):
+        raise ValueError(f"meta.data must be an object, got {type(meta_data).__name__}")
+    entries: dict[str, object] = {}
+    problems: list[str] = []
+    for key in ("rules", "rules_config"):
+        section = meta_data.get(key)
+        block = section.get("loss_breaker") if isinstance(section, dict) else section
+        if block is None:
+            continue
+        if not isinstance(section, dict) or not isinstance(block, dict):
+            name = f"{key}.loss_breaker" if isinstance(section, dict) else key
+            problems.append(f"{name} must be an object, got {type(block).__name__}")
+        elif key == "rules":
+            entries.update({f"rules.loss_breaker.{scope}": e for scope, e in block.items()})
+        else:
+            entries["rules_config.loss_breaker"] = block
+
+    used = False
+    for name, entry in entries.items():
+        if not isinstance(entry, dict):
+            problems.append(f"{name} must be an object, got {type(entry).__name__}")
+            continue
+        try:
+            used |= strict_bool(entry.get("enabled", True), field_name=f"{name}.enabled")
+        except ValueError as exc:
+            problems.append(str(exc))
+    if not used and problems:
+        raise ValueError("; ".join(problems))
+    return used
