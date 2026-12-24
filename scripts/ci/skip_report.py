@@ -136,6 +136,7 @@ MUST_NOT_SKIP_PATTERNS: tuple[re.Pattern[str], ...] = tuple(
         r"^tests\.test_database_migrations",
         r"^tests\.test_repair_ctrader_close_attribution",
         r"^tests\.test_signal_deployment_referential_integrity",
+        r"^tests\.test_viewer_indicator_start",  # runs the engine to pin the first bar
         r"^tests\.test_viewer_live_control",
         r"^tests\.test_latest_live_balances",
         r"^tests\.test_viewer_live_history_reads",

@@ -1536,7 +1536,9 @@ def test_a_backtest_chart_falls_back_to_its_window_on_a_large_file(
     monkeypatch.setattr(core, "_OHLCV_MAX_ROWS", 500)
     core._OHLCV_DF_CACHE.clear()
     _write_grouped_bid_ask_store(tmp_path, rows=1000, group=100)
-    result = SimpleNamespace(meta=SimpleNamespace(backtest_start=start, backtest_end=end))
+    result = SimpleNamespace(
+        meta=SimpleNamespace(backtest_start=start, backtest_end=end, data={})
+    )
 
     loaded = backtests._load_backtest_ohlcv_df("EURUSD", "1h", result)
 
