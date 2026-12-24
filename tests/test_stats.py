@@ -1878,7 +1878,8 @@ def test_a_result_without_dated_returns_has_none(points):
 
 # ─── #695: every published metric declares whether a short sample can carry it ───
 
-_CURVE = _equity_curve_from_returns([0.012, -0.008, 0.004, -0.011, 0.006, 0.002])
+#: Three weeks of returns, so that ``psr`` (ten or more) is measured.
+_CURVE = _equity_curve_from_returns([0.012, -0.008, 0.004, -0.011, 0.006, 0.002, -0.003] * 3)
 
 #: One input per branch of ``compute_stats``: a key published on one path only
 #: still has to be declared.

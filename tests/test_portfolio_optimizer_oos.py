@@ -1562,11 +1562,12 @@ def test_withholding_keeps_every_other_computed_stat_unchanged() -> None:
         pnl=-50.0,
         holding_bars=2,
     )
-    # Long enough for a PSR: ``compute_stats`` leaves the key out below that.
-    equities = (100_000.0, 100_200.0, 99_950.0, 100_100.0, 99_900.0, 100_300.0, 100_250.0)
+    # Eleven daily returns: ``compute_stats`` leaves ``psr`` out below ten.
+    days = (2, 3, 4, 5, 8, 9, 10, 11, 12, 16, 17, 18)
+    steps = (0, 200, -50, 100, -100, 300, 250, 400, 150, 350, 300, 450)
     curve = [
-        EquityPoint(time=f"2024-01-{day:02d}T00:00:00Z", equity=equity)
-        for day, equity in zip((2, 3, 4, 5, 8, 9, 10), equities, strict=True)
+        EquityPoint(time=f"2024-01-{day:02d}T00:00:00Z", equity=100_000.0 + step)
+        for day, step in zip(days, steps, strict=True)
     ]
     stats = compute_stats([trade], equity_curve=curve)
 
