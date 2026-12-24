@@ -1600,7 +1600,9 @@ def _gap_is_24x5_closure(
     modeled calendar sees at most
     ``_CFD_24X5_MAX_UNEXPLAINED_OPEN_MINUTES`` of trading time inside it.
     That is what keeps a real hole that merely touches a holiday failing —
-    subtracting the closure leaves the rest of the hole standing.
+    subtracting the closure leaves the rest of the hole standing. The closed
+    rest of a listed half day is subtracted too, but only if the series traded
+    until the early close (#877).
 
     Intraday series measure the open minutes directly between the two bar
     instants. Daily and longer bars are labelled by trading date, so they
@@ -1621,9 +1623,14 @@ def _gap_is_24x5_closure(
         return False
     if start_ts.tzinfo is None or end_ts.tzinfo is None:
         return False
-    unexplained_minutes = calendar.trading_minutes_between(
-        start_ts, end_ts
+    unexplained_minutes = calendar.trading_minutes_between(start_ts, end_ts)
+    half_day = calendar.early_close_interval(
+        start_ts, pd.Timedelta(days=timeframe_nominal_days(timeframe))
     )
+    if half_day is not None:
+        unexplained_minutes -= calendar.trading_minutes_between(
+            max(start_ts, half_day.open), min(end_ts, half_day.close)
+        )
     return unexplained_minutes <= _CFD_24X5_MAX_UNEXPLAINED_OPEN_MINUTES
 
 

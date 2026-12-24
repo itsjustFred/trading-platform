@@ -233,7 +233,8 @@ list of its group explains it (`shared/venue_calendar.py::closure_group`,
 
 At most 12 hours of trading time may be missing beside the closure; daily bars
 may miss no trading day at all. Early closes (24 December unless listed above,
-31 December, Thanksgiving) are trading days and excuse nothing. Every other symbol, gas and
+31 December, Thanksgiving) are trading days and excuse nothing, except the
+listed London half days below. Every other symbol, gas and
 diesel included, has no list and its gaps are refused. A list needs both the
 exchange's holiday rule and the published bars behind it.
 
@@ -241,17 +242,40 @@ The European CFDs trade through many exchange holidays, and differently each
 year. `shared/venue_calendar.py::_EXCHANGE_CLOSURES` therefore lists their extra
 closures per exchange and year (2015 to 2026). A date is on it only if the
 exchange was closed **and** the published H1 bars hold no bar for that New York
-trading date. A year that is not listed gets only the three common days, so
-extend the list from both sources when a new year is stored.
+trading date. A year that is not listed gets only the three common days.
+
+Half days are listed in `shared/venue_calendar.py::_EARLY_CLOSES`, for FTSE100
+only: 24 and 31 December 2015, 23 December 2016, 24 and 31 December 2020. The
+coverage gate then leaves out the hours from the early close to 17:00 New York,
+but only if the last bar before the gap is the one that reaches the early close.
+Missing bars before it are never excused, and neither is a series that trades
+after it. The optimizer and the file report do not use this
+list. The time is the later of the exchange's early close (12:30 London time)
+and the end of the published 1m bars, because only from then on do both sides
+name the market closed.
+
+**Yearly upkeep**, once the bars of a new year are stored:
+
+1. Run `data_tools/auto_download.py::analyze_ohlcv_coverage` over the full range
+   of DAX, FTSE100 and EURO50 and look at the refused gaps.
+2. Holidays: compare the days without H1 bars with the exchange's calendar and
+   add the dates both name to `_EXCHANGE_CLOSURES`.
+3. Half days: only if a gap that starts with one is still refused, look up the
+   exchange's early close and the end of the last 1m bar, and add the later of
+   the two to `_EARLY_CLOSES` in UTC.
+4. Extend the evidence in `tests/test_venue_calendar.py`. If the calendar and
+   the bars disagree, leave the date out.
 
 Not covered for these symbols:
 
 - EURO50 on 19 July 2024 has no bars although the exchange was open: refused.
   The same holds for FTSE100 on 2 January 2025, but that hole is shorter than
   the 3-day threshold, so it is not refused.
-- FTSE100 and EURO50 gaps that start with an early close before Christmas or New
-  Year (such as FTSE100 on 24 December 2020) leave 13 to 19 open hours on
-  intraday bars: refused.
+- EURO50 on 24 December 2020: Eurex was closed all day, but the CFD traded until
+  18:15 UTC. The two sides disagree, so the gap is refused on 1m to 1h bars.
+- FTSE100 on 24 and 31 December 2015 on 1m, 5m and 15m: the bars stop at 12:00,
+  half an hour before the exchange closed, so bars are missing and the gaps are
+  refused. On 1h and 4h no bar is missing and they pass.
 - DAX on `1d` is refused, because its files mix an equity source with the CFD
   source.
 
