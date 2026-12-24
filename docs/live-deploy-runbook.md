@@ -1225,8 +1225,12 @@ reason and exit for the life of the process:
 | `protection_unreadable`, `stop_missing_beside_target` | Other protection makes the quantity unclear | Reconcile by hand |
 | `retry_failed` | A pass raised | Read `error`; the next pass retries |
 
-Not yet run on paper: the refusal wording for a **buy** stop is assumed to mirror
-the sell wording. If it differs, a short is closed on the quote alone.
+Confirmed on paper on 2026-12-24, long and short: a lone stop is refused with the
+wording above (a buy stop with `stop price must be greater than current price`),
+and the position is closed once and booked once, also when the response to the
+close is lost. An `oco` is different: Alpaca **accepts** it with its stop already
+through the market, and the stop leg fills at once. A position with a take-profit
+is then closed by its own stop, without this close and without its alert.
 
 Unreadable broker state is a mismatch (fail closed), but it must not flap: a
 deployment's entries are halted only after
