@@ -10,6 +10,7 @@ import {
   getLivePositions,
   getLiveQuote,
   getLiveSignalLog,
+  getLiveSignalRejections,
   getOptimizations,
   getServiceLogs,
   getServices,
@@ -24,6 +25,7 @@ import type {
   LivePositionsResponse,
   LiveQuoteResponse,
   LiveSignalLogResponse,
+  LiveSignalRejectionsResponse,
   LogContent,
   OptimizationSummary,
   Service,
@@ -109,6 +111,21 @@ export function useLiveSignalLog(
   return useQuery({
     queryKey: ["live-signal-log", accountId, limit],
     queryFn: () => getLiveSignalLog(accountId, limit),
+    enabled: Boolean(accountId) && (options?.enabled ?? true),
+    refetchInterval: 30_000,
+    staleTime: 30_000,
+    ...options,
+  });
+}
+
+export function useLiveSignalRejections(
+  accountId: string,
+  limit = 100,
+  options?: Omit<UseQueryOptions<LiveSignalRejectionsResponse, Error>, "queryKey" | "queryFn">,
+) {
+  return useQuery({
+    queryKey: ["live-signal-rejections", accountId, limit],
+    queryFn: () => getLiveSignalRejections(accountId, limit),
     enabled: Boolean(accountId) && (options?.enabled ?? true),
     refetchInterval: 30_000,
     staleTime: 30_000,
