@@ -1932,15 +1932,15 @@ def test_no_sample_validity_is_declared_for_a_stat_nobody_emits():
     assert STAT_SAMPLE_VALIDITY.keys() - emitted == set()
 
 
-def test_the_open_withholding_decision_covers_exactly_these_stats():
-    """#695 decision 1: sample-size dependent, but still published today."""
-    undecided = {
+def test_the_flagged_stats_are_exactly_the_decided_ones():
+    """#695: sample-size dependent, published with a warning."""
+    flagged = {
         key
         for key, validity in STAT_SAMPLE_VALIDITY.items()
-        if validity is StatSampleValidity.SAMPLE_SIZE_DEPENDENT_UNDECIDED
+        if validity is StatSampleValidity.SAMPLE_SIZE_DEPENDENT_FLAGGED
     }
 
-    assert undecided == {
+    assert flagged == {
         "p_value",
         "max_drawdown_realized_pct",
         "cagr",

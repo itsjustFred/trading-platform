@@ -32,6 +32,7 @@ from runner.job_trials import RoutingLedger, route_window_config
 from runner.portfolio_optimizer import (
     MIN_OOS_DAILY_OBSERVATIONS,
     optimize_portfolio_allocation,
+    short_sample_metrics,
     withhold_oos_risk_metrics,
 )
 from runner.run_request import EngineRunRequest, check_engine_applies_rules
@@ -660,6 +661,9 @@ def run_walkforward(
                 "oos_max_drawdown": fold_oos_drawdown,
                 "is_stats": train_stats,
                 "oos_stats": stored_oos_stats,
+                "oos_short_sample_metrics": short_sample_metrics(
+                    stored_oos_stats, undersized=oos_status != "available"
+                ),
                 "oos_equity_curve": oos_curve,
                 # The returns ``oos_sharpe`` was measured on; the aggregate pools them.
                 "oos_daily_returns": oos_daily_returns,

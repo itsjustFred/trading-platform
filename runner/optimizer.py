@@ -33,6 +33,7 @@ from runner.optimization_diagnostics import (
 from runner.portfolio_optimizer import (
     MIN_OOS_DAILY_OBSERVATIONS,
     daily_observation_count,
+    short_sample_metrics,
     withhold_oos_risk_metrics,
 )
 from runner.risk_parity_optimizer import select_best_risk_parity_universe
@@ -1129,6 +1130,9 @@ def _run_optimization(
         "final_test_period": test_period,
         "final_test_stats": _json_safe(final_test_stats),
         "oos_status": oos_status,
+        "oos_short_sample_metrics": short_sample_metrics(
+            final_test_stats, undersized=oos_status != "available"
+        ),
         "oos_daily_observations": oos_daily_observations,
         "min_oos_daily_observations": config.min_oos_daily_observations,
         "three_way": {
@@ -2639,6 +2643,9 @@ def _run_risk_parity_covariance_optimization(
             else withhold_oos_risk_metrics(test_stats)
         ),
         "oos_status": oos_status,
+        "oos_short_sample_metrics": short_sample_metrics(
+            test_stats, undersized=oos_status != "available"
+        ),
         "oos_daily_observations": test_daily_observations,
         "min_oos_daily_observations": config.min_oos_daily_observations,
         "risk_parity": _json_safe(selection),

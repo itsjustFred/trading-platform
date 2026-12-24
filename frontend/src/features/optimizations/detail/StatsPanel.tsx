@@ -1,5 +1,5 @@
 import type { OptimizationStatMap } from "../../../api/types";
-import { formatStatCell } from "../../../lib/optimizationDetail";
+import { formatStatCell, shortSampleWarning } from "../../../lib/optimizationDetail";
 import { Card, CardBody, CardHeader, cn } from "../../../ui";
 
 const ROWS = [
@@ -25,20 +25,31 @@ export function StatsPanel({
   title,
   stats,
   tone,
-}: Readonly<{ title: string; stats: OptimizationStatMap | undefined; tone: PanelTone }>) {
+  shortSampleMetrics,
+}: Readonly<{
+  title: string;
+  stats: OptimizationStatMap | undefined;
+  tone: PanelTone;
+  shortSampleMetrics?: readonly string[];
+}>) {
   return (
     <Card>
       <CardHeader title={title} />
       <CardBody>
         <dl className="flex flex-col divide-y divide-border/60">
-          {ROWS.map((row) => (
-            <div key={row.key} className="flex items-center justify-between gap-3 py-1.5 text-sm">
-              <dt className="text-muted-foreground">{row.label}</dt>
-              <dd className={cn("font-mono tabular-nums", TONE_CLASS[tone])}>
-                {formatStatCell(row.key, stats?.[row.key] ?? null) ?? "—"}
-              </dd>
-            </div>
-          ))}
+          {ROWS.map((row) => {
+            const value = formatStatCell(row.key, stats?.[row.key] ?? null);
+            const warning = value === null ? null : shortSampleWarning(row.key, shortSampleMetrics);
+            return (
+              <div key={row.key} className="flex items-center justify-between gap-3 py-1.5 text-sm">
+                <dt className="text-muted-foreground">{row.label}</dt>
+                <dd className={cn("font-mono tabular-nums", warning ? "text-warning" : TONE_CLASS[tone])}>
+                  {value ?? "—"}
+                  {warning ? <span className="ml-2 font-sans text-xs">⚠ {warning}</span> : null}
+                </dd>
+              </div>
+            );
+          })}
         </dl>
       </CardBody>
     </Card>

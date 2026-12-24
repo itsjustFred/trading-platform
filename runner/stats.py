@@ -74,14 +74,15 @@ class StatSampleValidity(Enum):
     #: An estimate that is noise on too few daily observations. Withheld from an
     #: undersized out-of-sample holdout.
     SAMPLE_SIZE_DEPENDENT = "sample_size_dependent"
-    #: Sample-size dependent too, but currently NOT withheld: withholding it
-    #: changes what the optimizer and walk-forward store. Decision open in #695.
-    SAMPLE_SIZE_DEPENDENT_UNDECIDED = "sample_size_dependent_undecided"
+    #: Sample-size dependent too, but an undersized holdout still publishes it
+    #: and names it in ``oos_short_sample_metrics``, so a reader is warned (#695).
+    SAMPLE_SIZE_DEPENDENT_FLAGGED = "sample_size_dependent_flagged"
 
 
 #: Sample validity of every key ``compute_stats`` emits, ``extras`` included. A
 #: new metric needs an entry here; ``tests/test_stats.py`` fails without one.
-#: ``runner/portfolio_optimizer.py::OOS_RISK_METRIC_KEYS`` is derived from it.
+#: ``runner/portfolio_optimizer.py::OOS_RISK_METRIC_KEYS`` and
+#: ``runner/portfolio_optimizer.py::OOS_FLAGGED_METRIC_KEYS`` are derived from it.
 STAT_SAMPLE_VALIDITY: Mapping[str, StatSampleValidity] = MappingProxyType(
     {
         "sharpe_ratio": StatSampleValidity.SAMPLE_SIZE_DEPENDENT,
@@ -90,12 +91,12 @@ STAT_SAMPLE_VALIDITY: Mapping[str, StatSampleValidity] = MappingProxyType(
         "max_drawdown_pct": StatSampleValidity.SAMPLE_SIZE_DEPENDENT,
         "psr": StatSampleValidity.SAMPLE_SIZE_DEPENDENT,
         # t-test on the same daily returns as the Sharpe ratio.
-        "p_value": StatSampleValidity.SAMPLE_SIZE_DEPENDENT_UNDECIDED,
+        "p_value": StatSampleValidity.SAMPLE_SIZE_DEPENDENT_FLAGGED,
         # Balance counterpart of the withheld ``max_drawdown_pct``.
-        "max_drawdown_realized_pct": StatSampleValidity.SAMPLE_SIZE_DEPENDENT_UNDECIDED,
+        "max_drawdown_realized_pct": StatSampleValidity.SAMPLE_SIZE_DEPENDENT_FLAGGED,
         # Extrapolates a few days to a year; numerator of ``calmar_ratio``.
-        "cagr": StatSampleValidity.SAMPLE_SIZE_DEPENDENT_UNDECIDED,
-        "max_drawdown_duration": StatSampleValidity.SAMPLE_SIZE_DEPENDENT_UNDECIDED,
+        "cagr": StatSampleValidity.SAMPLE_SIZE_DEPENDENT_FLAGGED,
+        "max_drawdown_duration": StatSampleValidity.SAMPLE_SIZE_DEPENDENT_FLAGGED,
         # Trade figures. ``win_rate`` and ``profit_factor`` are thin on few
         # TRADES, which a minimum of daily observations does not measure;
         # ``total_trades`` is published next to them.

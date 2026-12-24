@@ -1196,7 +1196,6 @@ _WITHHELD_OOS_KEYS = {
     "max_drawdown_pct",
     "max_drawdown",
     "psr",
-    "deflated_sharpe_ratio",
 }
 
 
@@ -1239,6 +1238,39 @@ def test_walkforward_withholds_every_risk_metric_the_optimizer_withholds(
         assert fold["oos_status"] == "insufficient_oos_bars"
         assert not _WITHHELD_OOS_KEYS & fold["oos_stats"].keys()
         assert "total_trades" in fold["oos_stats"]
+
+
+_FLAGGED_OOS_KEYS = [
+    "cagr",
+    "max_drawdown_duration",
+    "max_drawdown_realized_pct",
+    "p_value",
+]
+
+
+@pytest.mark.parametrize("minimum,expected", [(20, _FLAGGED_OOS_KEYS), (5, [])])
+def test_walkforward_names_the_unreliable_stats_of_a_short_oos_fold(
+    tmp_path: Path, minimum: int, expected: list[str]
+) -> None:
+    """#695: the values stay readable; the fold says which ones not to trust."""
+    result = wf_module.run_walkforward(
+        strategy="strategies/example.py",
+        engine=_SparseOosEngine(),
+        symbols=["SPY"],
+        timeframe="1d",
+        start="2020-01-01",
+        end="2021-06-30",
+        train_months=12,
+        test_months=1,
+        step_months=6,
+        min_oos_daily_observations=minimum,
+        output_dir=tmp_path / "walkforward_results",
+    )
+
+    assert result["folds"]
+    for fold in result["folds"]:
+        assert fold["oos_short_sample_metrics"] == expected
+        assert fold["oos_stats"].keys() >= set(_FLAGGED_OOS_KEYS)
 
 
 # ─── #431: per-run rule sets ────────────────────────────────────────────────
