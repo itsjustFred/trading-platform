@@ -5,9 +5,8 @@ Calmar were computed from a curve credited only at trade exit, so the paper
 drawdown of an open position was invisible (a 40 % crash inside one long hold
 reported ``max_drawdown_pct == 0``). Sizing is a separate concern and stays on
 realized cash (``tests/test_engine_behavior.py::TestSizingEquityExcludesUnrealizedPnl``).
-Only the native adapter is re-scoped: vectorbt, pynecore and the signal replay
-are frozen (ADR ``docs/adr/0002-native-single-strategy-engine.md``) and keep
-their existing realized-only curves until they are removed.
+Only the native adapter remains: the other engines were removed under ADR
+``docs/adr/0002-native-single-strategy-engine.md`` (#318).
 
 Layout:
 
@@ -15,9 +14,7 @@ Layout:
   hand-built trades with independently computed expectations.
 * ``TestStats*`` - ``compute_stats`` on the MTM curve vs the realized balance.
 * ``TestEnginePaths`` - the native adapter (single + multi symbol) on the same
-  40 % mid-hold crash fixture. The frozen engines (vectorbt, pynecore, signal
-  replay) keep their realized-only curves per ADR 0002 and are not covered
-  here.
+  40 % mid-hold crash fixture.
 * ``TestPublishedDailySeries`` - ``stats.daily_returns`` / ``daily_equity_curve``
   describe the same equity path as the persisted curve.
 """
@@ -45,6 +42,7 @@ from runner.engines.native_adapter import NativeAdapter
 from runner.stats import compute_stats, compute_stats_for_result
 from shared.models import EquityPoint, Trade, TradeExit
 from tests.builders import make_backtest_config
+from tests.helpers import write_ohlcv
 
 pytestmark = pytest.mark.filterwarnings("ignore::DeprecationWarning")
 
@@ -505,16 +503,6 @@ def generate_signals(df, params):
 """
 
 
-def _write_symbol(data_dir: Path, symbol: str, frame: pd.DataFrame, timeframe: str = "1d") -> None:
-    from shared import ohlcv_store
-
-    ohlcv_store.write_frame(
-        data_dir, "test_source", symbol, timeframe, frame, asset_class="equities"
-    )
-
-
-
-
 def _strategy(tmp_path: Path) -> Path:
     path = tmp_path / "hold_through_crash.py"
     path.write_text(HOLD_STRATEGY)
@@ -558,14 +546,14 @@ def _assert_crash_visible(result, *, exposure: float) -> None:
 
 class TestEnginePaths:
     def test_native_single_symbol(self, tmp_path):
-        _write_symbol(tmp_path, "CRA", _crash_frame())
+        write_ohlcv(tmp_path, "CRA", _crash_frame(), timeframe="1d")
         result = NativeAdapter().run(_config(tmp_path, ["CRA"]), str(_strategy(tmp_path)))
         _assert_crash_visible(result, exposure=1.0)
 
     def test_native_curve_equals_the_trade_engines_own_per_bar_equity(self, tmp_path):
         """The adapter's curve (rebuilt from trades) is the engine's bar-by-bar MTM equity."""
         frame = _crash_frame()
-        _write_symbol(tmp_path, "CRA", frame)
+        write_ohlcv(tmp_path, "CRA", frame, timeframe="1d")
         config = _config(tmp_path, ["CRA"])
         strategy_path = _strategy(tmp_path)
         result = NativeAdapter().run(config, str(strategy_path))
@@ -587,8 +575,8 @@ class TestEnginePaths:
         assert min(engine_curve.values()) == pytest.approx(min(adapter_curve.values()), abs=0.011)
 
     def test_native_multi_symbol_portfolio(self, tmp_path):
-        _write_symbol(tmp_path, "CRA", _crash_frame())
-        _write_symbol(tmp_path, "CRB", _crash_frame(crash=(0, 0)))  # never crashes
+        write_ohlcv(tmp_path, "CRA", _crash_frame(), timeframe="1d")
+        write_ohlcv(tmp_path, "CRB", _crash_frame(crash=(0, 0)), timeframe="1d")  # never crashes
         result = NativeAdapter().run(_config(tmp_path, ["CRA", "CRB"]), str(_strategy(tmp_path)))
         assert len(result.trades) == 2
         assert result.meta.data[EQUITY_CURVE_BASIS_KEY] == BASIS_MARK_TO_MARKET
@@ -616,7 +604,7 @@ class TestSizingIsUntouched:
     def test_reporting_equity_does_not_feed_sizing(self, tmp_path):
         """Entries after a drawdown are still sized from REALIZED cash."""
         frame = _crash_frame()
-        _write_symbol(tmp_path, "CRA", frame)
+        write_ohlcv(tmp_path, "CRA", frame, timeframe="1d")
         config = _config(tmp_path, ["CRA"])
         result = NativeAdapter().run(config, str(_strategy(tmp_path)))
         (trade,) = result.trades
@@ -631,7 +619,7 @@ class TestSizingIsUntouched:
 
 class TestPublishedDailySeries:
     def test_daily_returns_describe_the_same_path_as_the_curve(self, tmp_path):
-        _write_symbol(tmp_path, "CRA", _crash_frame())
+        write_ohlcv(tmp_path, "CRA", _crash_frame(), timeframe="1d")
         config = _config(tmp_path, ["CRA"])
         result = NativeAdapter().run(config, str(_strategy(tmp_path)))
         attach_daily_equity(result, start=config.start_date, end=config.end_date)

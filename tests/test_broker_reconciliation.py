@@ -3,6 +3,7 @@ from __future__ import annotations
 
 import asyncio
 import json
+import threading
 import time
 from datetime import datetime, timedelta, timezone
 from pathlib import Path
@@ -16,6 +17,7 @@ from live_runner.base_adapter import BrokerOrderView, ProtectiveStop
 from live_runner.broker_reconciliation import (
     MAX_POSITION_RESOLVER_LOOKUPS,
     POSITION_READ_IN_FLIGHT_MAX_PASSES,
+    POSITION_RESOLVER_PHASE_TIMEOUT_SECONDS,
     AccountReconciliationReport,
     BrokerReconciliationConfig,
     BrokerReconciliationManager,
@@ -137,6 +139,27 @@ def _manager(tmp_path: Path, halted: list[str]) -> BrokerReconciliationManager:
 
 def _reconcile(manager: BrokerReconciliationManager, deployments, adapters):
     return asyncio.run(manager.reconcile_once(deployments, adapters))
+
+
+#: How long a wedged read blocks if the test never releases it. A test releases it
+#: once its passes are done, so only a pass that waits for the read gets this far.
+_WEDGE_BACKSTOP_SECONDS = 30.0
+
+
+def _run_then_release(passes, release: threading.Event):
+    """Run ``passes``, then free the worker thread a wedged read is blocking.
+
+    ``asyncio.run`` joins the executor's threads on the way out, so a read that is
+    still wedged when the passes return would cost its full wait there.
+    """
+
+    async def _main():
+        try:
+            return await passes
+        finally:
+            release.set()
+
+    return asyncio.run(_main())
 
 
 def test_clean_account_reconciles_and_writes_report(isolated_db, tmp_path) -> None:
@@ -1082,45 +1105,149 @@ def test_order_expectations_survives_a_raising_step_lookup() -> None:
     assert [item["signal_id"] for item in expected] == ["sig-1"]
 
 
-def test_order_state_lookups_share_one_phase_deadline(tmp_path, monkeypatch) -> None:
-    """Ten slow lookups must not serialize into a ten-minute stall (#303)."""
-    import live_runner.broker_reconciliation as recon
-
-    monkeypatch.setattr(recon, "ORDER_STATE_LOOKUP_PHASE_TIMEOUT_SECONDS", 0.07)
-    monkeypatch.setattr(recon, "BROKER_READ_TIMEOUT_SECONDS", 5.0)
-
-    calls: list[str] = []
-
-    class SlowLookupAdapter(FakeAdapter):
-        async def get_order_state(self, order_id: str, *, client_order_id: str = ""):
-            calls.append(order_id)
-            await asyncio.sleep(0.04)
-            return "terminal"
-
-    findings = [
+def _missing_order_findings(recon: Any, count: int) -> list[Any]:
+    return [
         recon.ReconciliationFinding(
             kind="missing_working_order",
             detail={"broker_order_id": f"ord-{index}"},
         )
-        for index in range(3)
+        for index in range(count)
     ]
+
+
+def test_order_state_lookups_share_one_phase_deadline(tmp_path, monkeypatch) -> None:
+    """Ten slow lookups must not serialize into a ten-minute stall (#303).
+
+    Each lookup answers after 40 s of a 60 s phase, so the second one uses the
+    phase up and the third is never asked. No read is left pending: only the
+    shared deadline can stop the third lookup. The seconds pass on the loop's
+    clock, not in real time, so the machine's speed does not matter (#284).
+    """
+    import live_runner.broker_reconciliation as recon
+
+    monkeypatch.setattr(recon, "ORDER_STATE_LOOKUP_PHASE_TIMEOUT_SECONDS", 60.0)
+    monkeypatch.setattr(recon, "BROKER_READ_TIMEOUT_SECONDS", 3600.0)
+
+    calls: list[str] = []
+    skipped_seconds = 0.0
+
+    class SlowLookupAdapter(FakeAdapter):
+        async def get_order_state(self, order_id: str, *, client_order_id: str = ""):
+            nonlocal skipped_seconds
+            calls.append(order_id)
+            skipped_seconds += 40.0
+            return "terminal"
+
     summary: dict = {}
     pending: set[asyncio.Task] = set()
+    manager = BrokerReconciliationManager(report_path=tmp_path / "report.json")
+
+    async def run_phase() -> list[Any]:
+        loop = asyncio.get_running_loop()
+        real_time = loop.time
+        monkeypatch.setattr(loop, "time", lambda: real_time() + skipped_seconds)
+        return await manager._resolve_terminal_missing_orders(
+            ACCOUNT_ID,
+            SlowLookupAdapter(),
+            _missing_order_findings(recon, 3),
+            summary,
+            pending,
+        )
+
+    kept = asyncio.run(run_phase())
+
+    assert calls == ["ord-0", "ord-1"]
+    assert all(task.done() for task in pending)
+    # ``ord-1`` answers past the deadline, so whether that answer still counts is
+    # not asserted; ``ord-2`` was never asked and must stay a finding.
+    assert kept[-1].detail == {"broker_order_id": "ord-2"}
+
+
+def test_a_hung_order_state_lookup_ends_with_the_phase(tmp_path, monkeypatch) -> None:
+    """A lookup gets only what is left of the phase, not a full phase or its own timeout.
+
+    The first lookup uses 40 s of the 60 s phase. The second one hangs while the
+    simulated clock moves on to 80 s: the shared phase is over by then, a phase of
+    its own would last until 100 s, and the test gives up at 90 s.
+    """
+    import live_runner.broker_reconciliation as recon
+
+    monkeypatch.setattr(recon, "ORDER_STATE_LOOKUP_PHASE_TIMEOUT_SECONDS", 60.0)
+    monkeypatch.setattr(recon, "BROKER_READ_TIMEOUT_SECONDS", 3600.0)
+
+    calls: list[str] = []
+    skipped_seconds = 0.0
+
+    class HungLookupAdapter(FakeAdapter):
+        async def get_order_state(self, order_id: str, *, client_order_id: str = ""):
+            nonlocal skipped_seconds
+            calls.append(order_id)
+            skipped_seconds += 40.0
+            if order_id == "ord-0":
+                return "terminal"
+            await asyncio.Event().wait()
+
+    manager = BrokerReconciliationManager(report_path=tmp_path / "report.json")
+
+    async def run_phase() -> list[Any]:
+        loop = asyncio.get_running_loop()
+        real_time = loop.time
+        monkeypatch.setattr(loop, "time", lambda: real_time() + skipped_seconds)
+        return await asyncio.wait_for(
+            manager._resolve_terminal_missing_orders(
+                ACCOUNT_ID,
+                HungLookupAdapter(),
+                _missing_order_findings(recon, 3),
+                {},
+                set(),
+            ),
+            timeout=90.0,
+        )
+
+    kept = asyncio.run(run_phase())
+
+    assert calls == ["ord-0", "ord-1"]
+    assert [finding.detail for finding in kept] == [
+        {"broker_order_id": "ord-1", "broker_order_state": "unknown"},
+        {"broker_order_id": "ord-2"},
+    ]
+
+
+def test_no_order_state_lookup_starts_while_one_still_hangs(tmp_path, monkeypatch) -> None:
+    """A read given up on its own timeout keeps running, so no second one is started.
+
+    Almost the whole phase is left here: only the unfinished read stops the loop.
+    """
+    import live_runner.broker_reconciliation as recon
+
+    monkeypatch.setattr(recon, "ORDER_STATE_LOOKUP_PHASE_TIMEOUT_SECONDS", 3600.0)
+    monkeypatch.setattr(recon, "BROKER_READ_TIMEOUT_SECONDS", 0.01)
+
+    calls: list[str] = []
+
+    class HungLookupAdapter(FakeAdapter):
+        async def get_order_state(self, order_id: str, *, client_order_id: str = ""):
+            calls.append(order_id)
+            await asyncio.Event().wait()
+
     manager = BrokerReconciliationManager(report_path=tmp_path / "report.json")
 
     kept = asyncio.run(
         manager._resolve_terminal_missing_orders(
             ACCOUNT_ID,
-            SlowLookupAdapter(),
-            findings,
-            summary,
-            pending,
+            HungLookupAdapter(),
+            _missing_order_findings(recon, 3),
+            {},
+            set(),
         )
     )
 
-    assert calls == ["ord-0", "ord-1"]
-    assert len(kept) == 2
-    assert kept[0].detail.get("broker_order_state") == "unknown"
+    assert calls == ["ord-0"]
+    assert [finding.detail for finding in kept] == [
+        {"broker_order_id": "ord-0", "broker_order_state": "unknown"},
+        {"broker_order_id": "ord-1"},
+        {"broker_order_id": "ord-2"},
+    ]
 
 
 def test_halt_is_written_and_audited_only_on_transition(
@@ -2285,9 +2412,6 @@ def test_a_timed_out_resolver_read_blocks_the_next_lots_lookup(
         f.kind == "position_attribution_unreadable"
         for f in report.position_findings
     )
-
-    # Let the orphaned read finish so the loop closes cleanly.
-    asyncio.run(asyncio.sleep(2.2))
 
 
 def test_persisted_id_from_another_symbol_is_not_trusted(
@@ -3463,9 +3587,6 @@ def test_a_hung_account_type_read_cannot_stall_the_loop(
         for record in caplog.records
     )
 
-    # Let the orphaned read finish so the loop closes cleanly.
-    asyncio.run(asyncio.sleep(1.1))
-
 
 def test_unchanged_position_findings_never_page(
     isolated_db, tmp_path, monkeypatch
@@ -4080,18 +4201,82 @@ def test_the_net_floor_recovery_is_logged_beside_a_position_finding(
     assert "Broker reconciliation recovered" in lines
 
 
+@pytest.mark.parametrize("last_lookup_hangs", [False, True])
+def test_a_slow_terminal_order_sweep_leaves_the_position_phase_its_full_budget(
+    isolated_db, tmp_path, monkeypatch, last_lookup_hangs
+) -> None:
+    """The per-position phase does not pay for the terminal-order sweep (#631).
+
+    The sweep uses up its whole 60 s, either on slow answers or on a lookup that
+    hangs. The account type then needs 50 s of the per-position phase's own 60 s,
+    so it is readable only if that window starts after the sweep. The seconds
+    pass on the loop's clock, not in real time.
+    """
+    import live_runner.broker_reconciliation as recon
+
+    monkeypatch.setattr(recon, "ORDER_STATE_LOOKUP_PHASE_TIMEOUT_SECONDS", 60.0)
+    monkeypatch.setattr(recon, "POSITION_RESOLVER_PHASE_TIMEOUT_SECONDS", 60.0)
+    monkeypatch.setattr(recon, "BROKER_READ_TIMEOUT_SECONDS", 60.0)
+
+    database, _engine, _data_dir = isolated_db
+    _seed_db(database)
+    for index in range(3):
+        _unfilled_signal(DEPLOYMENT_ID, broker_order_id=f"ord-{index}")
+
+    calls: list[str] = []
+    skipped_seconds = 0.0
+
+    class SlowSweepAdapter(FakeHedgedAdapter):
+        async def get_order_state(self, order_id: str, *, client_order_id: str = ""):
+            nonlocal skipped_seconds
+            calls.append(order_id)
+            skipped_seconds += 40.0
+            if last_lookup_hangs and len(calls) == 2:
+                await asyncio.Event().wait()
+            return "terminal"
+
+        async def account_type(self) -> str | None:
+            nonlocal skipped_seconds
+            calls.append("account_type")
+            skipped_seconds += 50.0
+            await asyncio.sleep(0)
+            return "hedged"
+
+    manager = _manager(tmp_path, [])
+
+    async def run_pass() -> AccountReconciliationReport:
+        loop = asyncio.get_running_loop()
+        real_time = loop.time
+        monkeypatch.setattr(loop, "time", lambda: real_time() + skipped_seconds)
+        reports = await manager.reconcile_once(
+            [_deployment()], {ACCOUNT_ID: SlowSweepAdapter()}
+        )
+        return reports[ACCOUNT_ID]
+
+    report = asyncio.run(run_pass())
+
+    # Two of the three lookups used the sweep up; the account type came after.
+    assert len(calls) == 3
+    assert calls[-1] == "account_type"
+    assert report.position_check_verified is True
+    assert report.position_findings == ()
+
+
 def test_the_phase_deadline_stops_the_resolver_lookups(
     isolated_db, tmp_path, monkeypatch
 ) -> None:
     """The resolver budget has THREE bounds and the phase deadline is the one a
     lookup-cap test can never reach: each lot also spends the phase's own
     window on its tolerance read, so the window runs out before the cap does
-    and the skipped lots must name ``budget_cause=phase_deadline``."""
-    from live_runner import broker_reconciliation as broker_reconciliation_module
+    and the skipped lots must name ``budget_cause=phase_deadline``.
 
+    The loop's clock is moved forward instead of sleeping: a short real window
+    also covers the ledger read before the lookups, which can use it up on a
+    loaded machine."""
     database, _engine, _data_dir = isolated_db
     _seed_db(database)
     legacy_lots = 8
+    skipped_seconds = 0.0
     signals = [
         _entry_signal(
             DEPLOYMENT_ID,
@@ -4108,7 +4293,8 @@ def test_the_phase_deadline_stops_the_resolver_lookups(
         # read behind: the cause a later lot reports is the deadline itself,
         # which is exactly the bound the cap test cannot reach.
         def position_qty_tolerance(self, symbol: str) -> float:
-            time.sleep(0.06)
+            nonlocal skipped_seconds
+            skipped_seconds += POSITION_RESOLVER_PHASE_TIMEOUT_SECONDS / 5
             return 0.01
 
     deployment = _deployment()
@@ -4120,15 +4306,16 @@ def test_the_phase_deadline_stops_the_resolver_lookups(
             signal_id: 100 + index for index, signal_id in enumerate(signals)
         },
     )
-    monkeypatch.setattr(
-        broker_reconciliation_module, "POSITION_RESOLVER_PHASE_TIMEOUT_SECONDS", 0.30
-    )
-    monkeypatch.setattr(
-        broker_reconciliation_module, "BROKER_READ_TIMEOUT_SECONDS", 5.0
-    )
     manager = _manager(tmp_path, [])
 
-    report = _reconcile(manager, [deployment], {ACCOUNT_ID: adapter})[ACCOUNT_ID]
+    async def run_pass() -> AccountReconciliationReport:
+        loop = asyncio.get_running_loop()
+        real_time = loop.time
+        monkeypatch.setattr(loop, "time", lambda: real_time() + skipped_seconds)
+        reports = await manager.reconcile_once([deployment], {ACCOUNT_ID: adapter})
+        return reports[ACCOUNT_ID]
+
+    report = asyncio.run(run_pass())
 
     budgeted = [
         finding
@@ -4324,10 +4511,10 @@ def test_a_wedged_ledger_read_fails_closed_instead_of_hanging(
         DEPLOYMENT_ID, qty=10.0, broker_order_id="ord-a", position_id=None
     )
 
-    def wedged(account_id: str):
-        import threading
+    release = threading.Event()
 
-        threading.Event().wait(30)
+    def wedged(account_id: str):
+        release.wait(_WEDGE_BACKSTOP_SECONDS)
         return []
 
     monkeypatch.setattr(
@@ -4347,7 +4534,9 @@ def test_a_wedged_ledger_read_fails_closed_instead_of_hanging(
     )
     manager = _manager(tmp_path, [])
 
-    report = _reconcile(manager, [deployment], {ACCOUNT_ID: adapter})[ACCOUNT_ID]
+    report = _run_then_release(
+        manager.reconcile_once([deployment], {ACCOUNT_ID: adapter}), release
+    )[ACCOUNT_ID]
 
     # The pass completed: the read failed closed as an unreadable attribution,
     # the net floor still ran, and the account is readable.
@@ -4384,10 +4573,10 @@ def test_a_timed_out_prefetched_read_blocks_the_next_pass(
         DEPLOYMENT_ID, qty=10.0, broker_order_id="ord-a", position_id=None
     )
 
-    def wedged(account_id: str):
-        import threading
+    release = threading.Event()
 
-        threading.Event().wait(2)
+    def wedged(account_id: str):
+        release.wait(_WEDGE_BACKSTOP_SECONDS)
         return []
 
     monkeypatch.setattr(
@@ -4415,7 +4604,7 @@ def test_a_timed_out_prefetched_read_blocks_the_next_pass(
             for report in (first[ACCOUNT_ID], second[ACCOUNT_ID])
         ]
 
-    first_findings, second_findings = asyncio.run(two_passes())
+    first_findings, second_findings = _run_then_release(two_passes(), release)
 
     # The first pass's read timed out and failed closed.
     assert [f.kind for f in first_findings] == ["position_attribution_unreadable"]
@@ -4445,11 +4634,12 @@ def test_a_wedged_ledger_read_is_not_reissued_while_in_flight(
     )
 
     lots_calls = 0
+    release = threading.Event()
 
     def wedged(account_id: str):
         nonlocal lots_calls
         lots_calls += 1
-        threading.Event().wait(2)
+        release.wait(_WEDGE_BACKSTOP_SECONDS)
         return []
 
     monkeypatch.setattr(
@@ -4482,7 +4672,7 @@ def test_a_wedged_ledger_read_is_not_reissued_while_in_flight(
             for report in reports
         ]
 
-    kinds = asyncio.run(three_passes())
+    kinds = _run_then_release(three_passes(), release)
 
     # The first pass's read timed out and failed closed; passes two and three
     # found it still in flight and issued NOTHING - before the prefetch was

@@ -21,8 +21,7 @@ class FakeLiveAdapter(BaseLiveAdapter):
 
     Every optional capability inherits the base default: unsupported methods
     raise ``NotImplementedError``, ``account_type`` returns ``None`` and
-    ``supports_market_data_timeframe`` returns ``True`` (the pre-interface
-    probe treated a missing serves-flag as "serves everything"). ``disconnect``
+    ``supports_market_data_timeframe`` returns ``False``. ``disconnect``
     is a required lifecycle member (abstract on the base), so the fake
     implements it as a no-op; a test that needs a failing disconnect
     overrides it, exactly like a real adapter would.
@@ -101,6 +100,9 @@ class PendingCancelRecordingAdapter(FakeLiveAdapter):
 
     async def get_positions(self) -> list[dict[str, object]]:
         return []
+
+    def supports_market_data_timeframe(self, timeframe: str) -> bool:
+        return self.frame is not None
 
     async def get_market_data(
         self, symbol: str, *, timeframe: str, limit: int = 200

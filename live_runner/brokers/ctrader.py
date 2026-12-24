@@ -14,9 +14,9 @@ from typing import TYPE_CHECKING
 from live_runner.account_routing import ctrader_account_identifier
 from live_runner.accounts_env import (
     DEFAULT_ACCOUNTS_ENV,
-    parse_bool_env,
     resolve_path,
 )
+from shared.booleans import parse_bool_env
 from shared.logging import get_logger
 
 if TYPE_CHECKING:
@@ -37,11 +37,8 @@ def resolve_credentials(
 ) -> tuple[str, str, str, str, bool] | None:
     """Resolve the cTrader credential tuple, or ``None`` when incomplete.
 
-    This is the daemon's variant: the raw ``CTRADER_DEMO`` value is stripped
-    before the strict boolean parse, so a rejected value reports the stripped
-    text. Preflight keeps its own resolver whose error quotes the raw value -
-    the two differ only in that edge case and both are pinned by
-    ``tests/live_runner/test_bool_env_parity.py``.
+    The daemon and preflight both resolve through here. A rejected
+    ``CTRADER_DEMO`` quotes the raw value, like every other strict boolean.
     """
     app_id = str(env_values.get(APP_ID_ENV, "")).strip()
     app_secret = str(env_values.get(APP_SECRET_ENV, "")).strip()
@@ -49,9 +46,7 @@ def resolve_credentials(
     refresh_token = str(env_values.get(REFRESH_TOKEN_ENV, "")).strip()
     if not app_id or not app_secret or not access_token:
         return None
-    raw_demo_value = env_values.get(DEMO_ENV)
-    demo_value = raw_demo_value.strip() if isinstance(raw_demo_value, str) else None
-    demo = parse_bool_env(DEMO_ENV, demo_value, default=True)
+    demo = parse_bool_env(DEMO_ENV, env_values.get(DEMO_ENV), default=True)
     return app_id, app_secret, access_token, refresh_token, demo
 
 

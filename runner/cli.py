@@ -5,9 +5,6 @@ Usage:
     python -m runner.cli run --strategy strategies/example_sma/example_sma.py \\
         --symbols AAPL MSFT --timeframe 1h --start 2023-01-01 --end 2025-01-01
 
-    python -m runner.converters.cli lean path/to/lean_result.json \\
-        --name my_strategy
-
     python -m runner.cli engines    # list available engines
 """
 
@@ -37,7 +34,7 @@ from runner.engines.rules import RULES_ARG_HELP, parse_rules_arg
 from runner.job import emit_progress_stdout
 from runner.promotion_cli import add_promote_parser
 from runner.run_request import EngineRunRequest, build_backtest_config
-from runner.slippage import SLIPPAGE_CAPABLE_ENGINES, assert_slippage_supported
+from runner.slippage import assert_slippage_supported, engine_supports_slippage
 from runner.stats import merge_canonical_stats
 from runner.universe_provenance import (
     DEFAULT_UNIVERSE_PROVIDER,
@@ -205,7 +202,7 @@ def cmd_run(args):
     }
     # #130: an engine outside the slippage scope must refuse a declared
     # model rather than run gross while the user believes it applied.
-    assert_slippage_supported(engine.name, resolved_parameters)
+    assert_slippage_supported(engine, resolved_parameters)
     if engine.name == "native":
         parameter_errors = native_strategy_parameter_errors(args.strategy, resolved_parameters)
         if parameter_errors:
@@ -244,9 +241,7 @@ def cmd_run(args):
         # run_job uses, so the CLI and the job-spec path cannot drift.
         # ``signal_exit_fill`` stays None when the operator did not pick one
         # and the builder declares the engine's default — next_open on
-        # native, the legacy close fill on the frozen engines (an explicit
-        # --signal-exit-fill still passes through and next_open on a frozen
-        # engine fails loud, same as before).
+        # native (an explicit --signal-exit-fill still passes through).
         config = build_backtest_config(
             EngineRunRequest(
                 engine_name=args.engine,
@@ -281,7 +276,6 @@ def cmd_run(args):
             logger.error("Config error: %s — %s", err["loc"], err["msg"])
         sys.exit(1)
 
-    # Validate
     errors = engine.validate_config(config)
     if errors:
         for e in errors:
@@ -321,8 +315,6 @@ def cmd_run(args):
         config.symbols,
     )
 
-    if engine.name != "native":
-        _emit_progress(progress_callback, 5.0, "Loading market data...")
     if progress_callback is None:
         result = engine.run(config, args.strategy)
     else:
@@ -339,19 +331,19 @@ def cmd_run(args):
         # #130: on slippage-capable engines the fill-price model is
         # embedded in entry/exit prices, so `pnl` is gross of fees but
         # NET of slippage; out-of-scope engines stay fully gross.
-        "slippage_embedded": engine.name in SLIPPAGE_CAPABLE_ENGINES,
+        # The engine's capability, not what was applied: see meta.data["slippage"].
+        "slippage_embedded": engine_supports_slippage(engine),
     }
-    # #130: every run records the slippage model used. The native and
-    # signal-replay adapters record their per-symbol models themselves;
-    # engines outside the #130 scope (pynecore, LEAN import-only
-    # per #318) get an explicit "not modeled" record, never silence.
+    # #130: every run records the slippage model used. The native adapter
+    # records its per-symbol models itself; engines outside the #130 scope
+    # get an explicit "not modeled" record, never silence.
     result.meta.data.setdefault(
         "slippage",
         {
             "models": {},
             "note": (
                 f"engine '{engine.name}' does not apply a slippage model "
-                "(#130 scope: native + signal replay)"
+                "(#130 scope: native)"
             ),
         },
     )
@@ -378,12 +370,9 @@ def cmd_run(args):
         "risk_config": dict(result.meta.data["risk_config"]),
     }
     result.meta.data[UNIVERSE_PROVENANCE_KEY] = provenance
-    if engine.name != "native":
-        _emit_progress(progress_callback, 90.0, "Calculating statistics...")
     attach_daily_equity(result, start=start, end=end)
     merge_canonical_stats(result)
 
-    # Save result
     _emit_progress(progress_callback, 95.0, "Saving results...")
     if args.output:
         output_path = args.output
@@ -427,16 +416,6 @@ def cmd_engines(args):
     """List available engines."""
     engines = [
         ("native", "Event-based bar-by-bar simulation engine (default)"),
-        (
-            "lean",
-            "FROZEN, import-only going forward (#318): QuantConnect LEAN "
-            "(complex event-driven strategies)",
-        ),
-        (
-            "pynecore",
-            "FROZEN, scheduled for deletion (#318): PyneCore Pine-style "
-            "Python strategies (indicator-rich strategies)",
-        ),
     ]
     print("\nAvailable engines:\n")
     for name, desc in engines:
@@ -726,13 +705,12 @@ def build_parser() -> argparse.ArgumentParser:
     parser = argparse.ArgumentParser(description="Backtest Runner")
     subparsers = parser.add_subparsers(dest="command")
 
-    # Run command
     run_p = subparsers.add_parser("run", help="Run a backtest")
     run_p.add_argument(
         "--engine",
         "-e",
         default="native",
-        help="Engine: native (default), lean, pynecore",
+        help="Engine: native (default)",
     )
     run_p.add_argument("--strategy", "-s", required=True, help="Path to strategy file")
     run_p.add_argument("--symbols", nargs="+", default=[], help="Symbols to trade")
@@ -754,9 +732,9 @@ def build_parser() -> argparse.ArgumentParser:
         default="",
         choices=["", "next_open", "close"],
         help=(
-            "Signal-exit fill convention. Default: 'next_open' on native; the "
-            "frozen engines (pynecore, lean) only implement the legacy "
-            "signal-bar fills and default to 'close' — they refuse 'next_open'"
+            "Signal-exit fill convention. Default: 'next_open' on native "
+            "(a signal with no next bar is forced out at the data end and "
+            "flagged deferred); 'close' keeps the legacy signal-bar close fill."
         ),
     )
     run_p.add_argument("--output", "-o", help="Output file path")
@@ -818,7 +796,6 @@ def build_parser() -> argparse.ArgumentParser:
     )
     run_p.set_defaults(func=cmd_run)
 
-    # Engines command
     eng_p = subparsers.add_parser("engines", help="List available engines")
     eng_p.set_defaults(func=cmd_engines)
 
@@ -857,7 +834,6 @@ def build_parser() -> argparse.ArgumentParser:
     wf_p.add_argument("--data-dir", default="", help=HELP_OVERRIDE_DATA_DIR)
     wf_p.set_defaults(func=cmd_walkforward)
 
-    # Backtest grid command
     grid_p = subparsers.add_parser("grid", help="Run one strategy across a symbol/timeframe grid")
     grid_p.add_argument("--strategy", "-s", required=True, help="Path to strategy file")
     grid_p.add_argument(
@@ -902,7 +878,6 @@ def build_parser() -> argparse.ArgumentParser:
     )
     grid_p.set_defaults(func=cmd_grid)
 
-    # Backtest matrix command
     matrix_p = subparsers.add_parser(
         "matrix", help="Run all strategies across a symbol/timeframe grid"
     )

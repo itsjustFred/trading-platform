@@ -99,6 +99,7 @@ ALPACA_OVERRIDES = frozenset(
 #: only the cTrader adapter can name a deployment's own positions.
 #: ``cancel_orders_by_symbol`` keeps its default too: the scoped sweep falls
 #: back to the per-symbol ``cancel_orders`` this adapter does implement.
+#: ``reports_late_pending_fills`` is off by default; the daemon sets it (#580).
 ALPACA_INHERITED = frozenset(
     {
         "account_type",
@@ -108,6 +109,7 @@ ALPACA_INHERITED = frozenset(
         "is_demo",
         "order_placement_account_id",
         "order_placement_lock",
+        "reports_late_pending_fills",
         "resolve_exit_position_target",
         "resolve_owned_positions",
     }
@@ -157,7 +159,8 @@ CTRADER_OVERRIDES = frozenset(
 #: methods keep their ``NotImplementedError`` defaults, and so does the #258
 #: resize of a stop that covers more than the position holds), stop prices need no
 #: rounding hook, ``backfill_commissions`` is a no-op, and the order-lock
-#: members keep the base implementation.
+#: members keep the base implementation. ``reports_late_pending_fills`` has no
+#: effect here: the broker itself enforces the expiry.
 CTRADER_INHERITED = frozenset(
     {
         "amend_protective_stop",
@@ -166,6 +169,7 @@ CTRADER_INHERITED = frozenset(
         "list_protective_stops",
         "order_placement_account_id",
         "order_placement_lock",
+        "reports_late_pending_fills",
         "resize_protective_stop",
         "round_stop_price",
         "supports_protective_stop_resize",
@@ -288,7 +292,7 @@ def test_base_default_sync_capability_raises_not_implemented(call: Any) -> None:
 def test_base_default_queries_return_cannot_say_values() -> None:
     adapter = FakeLiveAdapter()
 
-    assert adapter.supports_market_data_timeframe("1m") is True
+    assert adapter.supports_market_data_timeframe("1m") is False
     assert adapter.supports_stop_amendment is False
     assert adapter.supports_protective_stop_resize is False
     assert asyncio.run(adapter.account_type()) is None
@@ -387,6 +391,20 @@ def _keeps_identity_rounding(adapter_cls: type[BaseLiveAdapter]) -> bool:
 
 def test_live_runner_adapter_discovery_finds_the_real_adapters() -> None:
     assert set(REAL_ADAPTERS) <= set(_live_runner_adapter_classes())
+
+
+@pytest.mark.parametrize(
+    "adapter_cls", _live_runner_adapter_classes(), ids=lambda c: c.__name__
+)
+def test_every_live_adapter_names_a_registered_broker(
+    adapter_cls: type[BaseLiveAdapter],
+) -> None:
+    """``broker_name`` is the broker identity the money path keys on (the #382
+    multi-lot refusal, venue calendars, broker facts); the ``""`` default
+    matches no broker, so an adapter that forgot it would skip those gates."""
+    from shared.broker_facts import find_broker_facts
+
+    assert find_broker_facts(adapter_cls.broker_name) is not None, adapter_cls.broker_name
 
 
 @pytest.mark.parametrize(

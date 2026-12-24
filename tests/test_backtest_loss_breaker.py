@@ -829,25 +829,6 @@ def test_validate_config_accepts_a_ruled_multi_symbol_run():
 # ─── Engine that cannot apply rules ──────────────────────────────────────────
 
 
-def test_frozen_engine_refuses_a_loss_breaker_rule_set():
-    # ``build_backtest_config`` refuses a configured rule the engine does
-    # not implement — a declared breaker must never be silently ignored.
-    from runner.engines.lean_adapter import LeanAdapter
-    from runner.run_request import EngineRunRequest, build_backtest_config
-
-    request = EngineRunRequest(
-        engine_name="lean",
-        strategy_name="t",
-        symbols=("EURUSD",),
-        timeframe="1h",
-        start_date="2024-01-01",
-        end_date="2024-01-02",
-        rules={"loss_breaker": {}},
-    )
-    with pytest.raises(ValueError, match="does not apply backtest rules"):
-        build_backtest_config(request, engine=LeanAdapter())
-
-
 def test_an_engine_that_claims_rules_but_forgets_one_is_refused():
     # The coarse ``supports_rules`` flag is not enough: an engine that claims
     # rules and lists only part of the rule set would apply nothing for the

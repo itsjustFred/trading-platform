@@ -31,7 +31,6 @@ from shared.ohlcv_store import (
     timestamp_bounds_from_parquet,
 )
 
-logging.basicConfig(level=logging.INFO, format="%(levelname)s  %(message)s")
 logger = logging.getLogger(__name__)
 
 CATALOG_FILE = "catalog.json"
@@ -180,10 +179,6 @@ def _catalog_timestamp_to_epoch(value: object) -> float | None:
 
 def _mtime_to_iso(value: float) -> str:
     return datetime.fromtimestamp(value, tz=timezone.utc).isoformat()
-
-
-def _file_fingerprint(path: Path) -> tuple[int, int] | None:
-    return file_fingerprint(path)
 
 
 def _should_reuse_cached_summary(
@@ -665,7 +660,7 @@ def _summary_with_cache(
     catalog_cache: dict[str, dict],
 ) -> dict[str, Any]:
     try:
-        fingerprint = _file_fingerprint(parquet_path)
+        fingerprint = file_fingerprint(parquet_path)
     except OSError:
         fingerprint = None
     cached_entry = catalog_cache.get(_catalog_path_key(parquet_path, data_dir))
@@ -853,10 +848,8 @@ def build_catalog(data_dir: Path | None = None, include_validation: bool = False
 
     ohlcv = scan_ohlcv(root, include_validation=include_validation)
 
-    # Scan fundamentals
     fundamentals = scan_fundamentals(root)
 
-    # Build summary
     symbols = sorted(
         {str(e.get("symbol") or "") for e in ohlcv if str(e.get("symbol") or "").strip()}
     )
@@ -895,6 +888,7 @@ def build_catalog(data_dir: Path | None = None, include_validation: bool = False
 
 
 def main():
+    logging.basicConfig(level=logging.INFO, format="%(levelname)s  %(message)s")
     parser = argparse.ArgumentParser(description="Build data catalog for ~/data/")
     parser.add_argument("--output", "-o", type=str, help="Write catalog to file (default: stdout)")
     parser.add_argument("--data-dir", type=str, help="Override data directory")

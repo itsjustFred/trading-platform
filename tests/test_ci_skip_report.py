@@ -17,6 +17,7 @@ from scripts.ci.skip_report import (
     MUST_NOT_SKIP_PATTERNS,
     build_report,
     collect_skips,
+    fakes_modules_not_run,
     is_allowed_skip,
     is_money_path,
     main,
@@ -408,8 +409,9 @@ def test_collect_skips_warns_on_missing_files(tmp_path: Path) -> None:
 def test_is_money_path_covers_live_runner_and_engine_tests() -> None:
     assert is_money_path("tests.live_runner.test_loss_breaker")
     assert is_money_path("tests.test_risk_engine.TestGrouping")
-    assert is_money_path("tests.test_pynecore_sizing_semantics")
+    assert is_money_path("tests.test_native_engine_everywhere")
     assert is_money_path("tests.test_live_daemon_sizing")
+    assert is_money_path("tests.test_grid_canonical_stats")
     # The shared broker fakes' contract tests drive the real adapters; a skip
     # there must fail CI, so the classification is pinned here — including
     # the classname variants a different rootdir/import-mode can emit.
@@ -757,6 +759,11 @@ def test_is_money_path_covers_live_runner_and_engine_tests() -> None:
         check=True,
     ).stdout
     self_path = Path(__file__).resolve()
+    # The split plugin has to use a collection hook. It cannot drop the fakes
+    # unnoticed: CI's skip report fails unless every contract module ran in one
+    # of the parts (``--require-broker-contracts``, pinned in test_ci_pytest_split.py).
+    split_plugin = "scripts/ci/pytest_split.py"
+    assert (repo_root / split_plugin).is_file()
     for rel in listing.split("\0"):
         if not rel:
             continue
@@ -765,7 +772,7 @@ def test_is_money_path_covers_live_runner_and_engine_tests() -> None:
             continue  # this file names every token; gitlinks are dirs
         raw = source_path.read_text(encoding="utf-8", errors="ignore")
         collapsed = re.sub(r"\s+", " ", raw)
-        if "fakes" in collapsed:
+        if "fakes" in collapsed and rel != split_plugin:
             assert not any(
                 p.search(collapsed) for p in fakes_gate_patterns
             ), f"{rel} may deselect tests/fakes"
@@ -1111,6 +1118,45 @@ def test_main_xfail_on_also_money_path_module_is_a_violation(
     assert main(["--also-money-path", pattern, str(path)]) == 1
 
 
+def test_main_require_broker_contracts_needs_every_contract_module_to_have_run(tmp_path: Path) -> None:
+    modules = sorted(FAKES_TEST_MODULES)
+    ran = [(f"tests.fakes.{module}", "test_x", None) for module in modules]
+    first = _write(tmp_path, "first.xml", ran[:1])
+    rest = _write(tmp_path, "rest.xml", ran[1:])
+    empty = _write(tmp_path, "empty.xml", [])
+
+    # Together the parts are complete; either one alone is not.
+    assert main(["--require-broker-contracts", str(first), str(rest)]) == 0
+    assert main(["--require-broker-contracts", str(rest), str(empty)]) == 1
+    assert main([str(rest), str(empty)]) == 0
+
+
+def test_fakes_modules_not_run_does_not_count_a_skip_as_run(tmp_path: Path) -> None:
+    module = sorted(FAKES_TEST_MODULES)[0]
+    path = _write(tmp_path, "junit.xml", [(f"tests.fakes.{module}", "test_x", "no broker")])
+
+    assert module in fakes_modules_not_run([path])
+
+
+@pytest.mark.parametrize(
+    ("classname", "counts"),
+    [
+        ("tests.fakes.{}", True),
+        ("tests.fakes.{}.TestClass", True),
+        ("tests/fakes/{}.py", True),
+        ("{}.TestClass", True),
+        ("tests.other.{}", False),
+    ],
+)
+def test_fakes_modules_not_run_recognises_the_module(
+    tmp_path: Path, classname: str, counts: bool
+) -> None:
+    module = sorted(FAKES_TEST_MODULES)[0]
+    path = _write(tmp_path, "junit.xml", [(classname.format(module), "test_x", None)])
+
+    assert (module not in fakes_modules_not_run([path])) is counts
+
+
 def test_main_fails_loudly_when_a_junit_input_is_missing(tmp_path: Path) -> None:
     """A missing JUnit file must not pass silently: no report, no verdict."""
     assert main([str(tmp_path / "absent.xml")]) == 2
@@ -1128,7 +1174,7 @@ def test_main_fails_loudly_when_a_junit_input_is_missing(tmp_path: Path) -> None
 # math — engine(s), fees, slippage, and the backtest runners/optimizers that
 # MUST_NOT_SKIP_PATTERNS classifies. Both ``runner.x`` and ``from runner
 # import x`` forms are matched. Deliberately out of scope, matching the
-# MUST_NOT_SKIP_PATTERNS boundary: runner.stats/strategy_ir/converters/grid/
+# MUST_NOT_SKIP_PATTERNS boundary: runner.stats/strategy_ir/grid/
 # cli/agent_*/llm_* (reporting, codegen, plumbing), shared.* (data models —
 # the math lives in runner/risk), data_tools, validation.*, signal_bots,
 # scheduler.

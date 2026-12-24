@@ -1,8 +1,8 @@
 """
 Engine Adapter Interface — abstract base for all backtest engines.
 
-Every engine (native, LEAN, PyneCore, etc.) implements this interface
-so the Runner CLI can invoke any of them uniformly.
+Every engine implements this interface so the Runner CLI can invoke
+any of them uniformly. ``native`` is the only engine today (#318).
 """
 
 from __future__ import annotations
@@ -20,7 +20,11 @@ from runner.engines import contract
 from runner.engines.rules import BacktestRuleSet
 from shared.logging import get_logger
 from shared.models import VALID_TIMEFRAMES, BacktestResult
-from shared.strategy_registry import load_strategy_meta_strict, read_strategy_source
+from shared.strategy_registry import (
+    load_strategy_meta_strict,
+    read_strategy_source,
+    strategy_meta_from_source,
+)
 
 logger = get_logger("runner.engines.base")
 
@@ -72,36 +76,6 @@ VALID_RESOLUTIONS = (
 )
 
 ProgressCallback = Callable[[float, str], None]
-
-#: Engines frozen by the engine-consolidation decision (#318,
-#: ``docs/adr/0002-native-single-strategy-engine.md``): bug fixes only, no new
-#: features, while phase M ports the still-needed behaviour into ``native``.
-#: ``lean`` covers the LEAN *run* path only — ``LeanAdapter.import_result``
-#: and the QC/LEAN importers stay supported as oracles.
-FROZEN_ENGINES: dict[str, str] = {
-    "pynecore": "scheduled for deletion in phase L of the #318 consolidation",
-    "lean": (
-        "the LEAN run path is frozen; LEAN becomes import-only "
-        "(LeanAdapter.import_result stays supported)"
-    ),
-}
-
-
-def warn_if_engine_frozen(name: str, *, stacklevel: int = 2) -> None:
-    """Emit a ``DeprecationWarning`` when ``name`` selects a frozen engine.
-
-    No-op for ``native`` and for names outside :data:`FROZEN_ENGINES`.
-    """
-    reason = FROZEN_ENGINES.get(str(name or "").strip().lower())
-    if reason is None:
-        return
-    warnings.warn(
-        f"Backtest engine {name!r} is frozen: {reason}. Bug fixes only, no "
-        "new features (issue #318; docs/adr/0002-native-single-strategy-engine.md).",
-        DeprecationWarning,
-        stacklevel=stacklevel,
-    )
-
 
 NATIVE_TRAILING_SL_PARAM = "use_trailing_sl"
 _TRAILING_SL_TRUE_STRINGS = frozenset({"1", "true", "yes", "on"})
@@ -235,8 +209,6 @@ class BacktestConfig(BaseModel):
     # Unset means "bounded by ``max_leverage``" on the native engine — the
     # maintainer-decided semantics (improvement-run N01 follow-up): every
     # strategy may take as much as it needs, even above 100% with leverage.
-    # The frozen vectorbt/pynecore adapters resolve unset to
-    # ``risk.config.DEFAULT_MAX_NOTIONAL_PER_TRADE`` (1.0) instead.
     max_position_exposure_pct: float | None = Field(None, gt=0.0)
     max_leverage: float | None = Field(None, gt=0.0)
     # Fixed-risk (``fixed_risk_amount``) sizing policy (#279). The fixed-risk
@@ -340,10 +312,10 @@ class BacktestConfig(BaseModel):
     @field_validator("signal_exit_fill")
     @classmethod
     def _validate_signal_exit_fill(cls, v: str) -> str:
-        # D4: the fill convention switch is load-bearing across all three
-        # bar engines — a typo ("clos", "OPEN ") silently fell through to
-        # close-fill everywhere (every reader tests `== "open"`). Normalize
-        # case/whitespace so "Close"/"OPEN" keep working, reject the rest.
+        # D4: the fill convention switch is load-bearing — a typo ("clos",
+        # "OPEN ") silently fell through to close-fill. Normalize
+        # case/whitespace so "Close" and "next_open" keep working; reject
+        # the rest.
         # Issue #153: the lookahead-prone "open" mode is removed; the shared
         # gate raises a migration message for it.
         return contract.normalize_signal_exit_fill(v)
@@ -378,8 +350,15 @@ class BacktestConfig(BaseModel):
 def resolve_strategy_parameters(
     strategy_path: str | Path,
     overrides: dict[str, Any] | None,
+    *,
+    source_bytes: bytes | None = None,
 ) -> dict[str, Any]:
-    """Merge STRATEGY_META.parameters defaults with explicit overrides."""
+    """Merge STRATEGY_META.parameters defaults with explicit overrides.
+
+    Pass ``source_bytes`` (``approval_gate.strategy_source_bytes``) once the
+    strategy is loaded: the defaults then belong to the code that was checked,
+    whatever happened to the file since. Without it the file is read.
+    """
     resolved = Path(strategy_path).resolve()
     try:
         # The run already trusts this explicit path (it is about to be imported
@@ -388,7 +367,11 @@ def resolve_strategy_parameters(
         # same convention read_strategy_source documents. Metadata that cannot
         # be loaded is a hard failure: running on overrides alone would
         # silently drop every STRATEGY_META.parameters default.
-        meta = load_strategy_meta_strict(resolved, resolved.parent)
+        meta = (
+            load_strategy_meta_strict(resolved, resolved.parent)
+            if source_bytes is None
+            else strategy_meta_from_source(source_bytes, resolved)
+        )
     except ValueError:
         # Already names the strategy path and the cause; wrapping it again
         # would only duplicate both ("cannot resolve ...: cannot load ...").
@@ -440,11 +423,26 @@ class EngineAdapter(ABC):
     #: today, others later) must fail loudly on engines that do not apply it
     #: rather than pass the coarse ``supports_rules`` gate untouched.
     supported_rule_names: frozenset[str] = frozenset()
+    #: The signal-exit fill this adapter declares as its default for
+    #: ``signal_exit_fill=None`` runs (#318 pre-mortem). ``None`` declares no
+    #: default: ``runner/run_request.py::build_backtest_config`` then refuses
+    #: such a request instead of silently inheriting the native engine's
+    #: ``next_open`` — a new adapter must state its own fill semantics, not
+    #: inherit them. The declaration is read from the concrete class's own
+    #: ``__dict__``, so a subclass that does not re-declare is refused even
+    #: when its parent declares a value.
+    default_signal_exit_fill: str | None = None
+    #: Whether the adapter prices ``runner/slippage.py`` models into its fills
+    #: (#766). Read from the concrete class's own ``__dict__`` like
+    #: ``default_signal_exit_fill``: an adapter that does not declare it, or
+    #: only inherits it, refuses declared slippage, and its CLI and job
+    #: artifacts say ``slippage_embedded: false``.
+    supports_slippage: bool = False
 
     @property
     @abstractmethod
     def name(self) -> str:
-        """Short engine identifier, e.g. 'native', 'lean'."""
+        """Short engine identifier — ``"native"`` today."""
         ...
 
     @abstractmethod

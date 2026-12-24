@@ -1430,6 +1430,30 @@ def _add_live_signal_quote_snapshot_columns(connection: Connection) -> None:
 
 
 
+def _add_live_executions_pip_value(connection: Connection) -> None:
+    """Add `live_executions.pip_value`, the account-currency value of one qty
+    unit per 1.0 price move (#784).
+
+    The viewer's realized-PnL walk multiplies ``(price - avg) * filled_qty``
+    by it; cTrader ``filled_qty`` is in 0.01-lot units, so without the stored
+    value every money figure is wrong by the contract size and the
+    quote->account conversion.
+
+    Nullable with no default and no index, like the other evidence columns:
+    NULL is "no trusted value" - every row predating this column, and any fill
+    whose best-effort lookup failed - which readers must treat as unknown
+    money, never an implied 1.0. Additive only: an older daemon keeps writing
+    without knowing the column, and a reader that ignores it behaves exactly
+    as before. No-ops when the column already exists.
+    """
+    column_names = _table_column_names(connection, "live_executions")
+    if not column_names:
+        return
+    if "pip_value" not in column_names:
+        connection.execute(text("ALTER TABLE live_executions ADD COLUMN pip_value FLOAT"))
+
+
+
 def _add_live_executions_order_context_columns(connection: Connection) -> None:
     """Add the #134 order-context columns to ``live_executions``.
 
@@ -2035,6 +2059,21 @@ def _migrate_live_submission_claim_uniqueness(connection: Connection) -> None:
 
 
 
+def _add_live_balances_history_index(connection: Connection) -> None:
+    """Index ``live_balances`` the way its history reads order it (#786).
+
+    Additive, so a process still running the previous code is unaffected apart
+    from its writes waiting (``busy_timeout``) while the index is first built.
+    """
+    connection.execute(
+        text(
+            "CREATE INDEX IF NOT EXISTS ix_live_balances_account_timestamp "
+            "ON live_balances (account_id, timestamp, id)"
+        )
+    )
+
+
+
 def _migrate_schema(engine: Engine | None = None) -> None:
     with _schema_migration_connection(engine) as connection:
         # The column migrations must stay ahead of the backfill: `_backfill_smoke_deployments`
@@ -2046,6 +2085,7 @@ def _migrate_schema(engine: Engine | None = None) -> None:
         _add_backtests_tags_column(connection)
         _add_backtests_stat_columns(connection)
         _add_live_account_columns(connection)
+        _add_live_balances_history_index(connection)
         _add_service_columns(connection)
         _add_background_task_columns(connection)
         _add_trade_columns(connection)
@@ -2069,6 +2109,7 @@ def _migrate_schema(engine: Engine | None = None) -> None:
         _add_live_executions_actual_price_observed(connection)
         _add_live_executions_order_context_columns(connection)
         _add_live_executions_broker_position_id(connection)
+        _add_live_executions_pip_value(connection)
         # Last of the additive columns before the rebuild: the rebuild copies every column,
         # so the additive ones must already exist.
         _make_live_executions_commission_nullable(connection)

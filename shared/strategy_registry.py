@@ -2,13 +2,12 @@
 
 Listing/looking up strategies never executes strategy files: metadata is
 derived by parsing the module AST. Importing a strategy is reserved for the
-explicit :func:`load_strategy_module` entry point used by real backtest runs.
+explicit, approval-gated :func:`runner.approval_gate.load_strategy_module`.
 """
 
 from __future__ import annotations
 
 import ast
-import importlib.util
 import logging
 from collections.abc import Iterable
 from dataclasses import dataclass
@@ -42,9 +41,7 @@ class StrategyEntry:
     @property
     def engine(self) -> str:
         configured = str(self.meta.get("engine") or "").strip().lower()
-        if configured:
-            return configured
-        return "pynecore" if self.file_path.stem.startswith("pynecore_") else "native"
+        return configured or "native"
 
     @property
     def created_at(self) -> str:
@@ -285,24 +282,6 @@ def strategy_documentation_path(
     return None
 
 
-def load_strategy_module(path: Path, strategies_dir: Path = DEFAULT_STRATEGIES_DIR):
-    """Explicitly import a strategy module (executes the file).
-
-    Only real backtest/engine runs should call this: listing or looking up
-    strategies uses :func:`load_strategy_meta`, which parses instead.
-    """
-    from runner.approval_gate import require_generated_strategy_approval
-
-    require_generated_strategy_approval(path, strategies_root=strategies_dir)
-    module_name = f"strategy_{strategy_slug_for_path(path, strategies_dir).replace('-', '_')}"
-    spec = importlib.util.spec_from_file_location(module_name, str(path))
-    if spec is None or spec.loader is None:
-        raise ImportError(f"Could not load strategy module from {path}")
-    module = importlib.util.module_from_spec(spec)
-    spec.loader.exec_module(module)
-    return module
-
-
 def _strategy_meta_statements(tree: ast.Module) -> list[ast.stmt]:
     """Top-level statements that bind ``STRATEGY_META``, in source order.
 
@@ -438,6 +417,11 @@ def load_strategy_meta_strict(
             f"cannot load strategy metadata for {path}: strategy source is "
             "unreadable or outside its allowed directory"
         )
+    return strategy_meta_from_source(source, path)
+
+
+def strategy_meta_from_source(source: str | bytes, path: Path) -> dict[str, Any]:
+    """The strict metadata rules on source already read; ``path`` names it in errors."""
     try:
         tree = ast.parse(source)
     except SyntaxError as exc:

@@ -47,6 +47,7 @@ import hashlib
 import json
 import math
 import os
+import time
 from collections.abc import Awaitable, Callable, Iterable, Mapping, Sequence
 from dataclasses import dataclass, field
 from datetime import datetime, timedelta, timezone
@@ -80,6 +81,12 @@ from live_runner.ledger.store import (
     list_live_account_open_position_lots,
     list_live_account_order_expectations,
     list_live_broker_position_attributions,
+    stamp_live_pending_entry_ended,
+)
+from live_runner.pending_entries import (
+    PENDING_ENTRY_ENDED_AT_KEY,
+    is_pending_entry_signal,
+    pending_entry_spec,
 )
 from shared import alerts as shared_alerts
 from shared import constants as shared_constants
@@ -130,6 +137,21 @@ POSITION_READ_IN_FLIGHT_MAX_PASSES = 3
 #: bounded by the cTrader adapter's own 60 s negative cache, so one page per
 #: window is the honest cadence.
 POSITION_SKIP_RELOG_SECONDS = 60.0
+
+#: Shortest gap between two pages for a pass that crashed as a whole (#304). While
+#: every pass crashes no drift is found, so this must page, but not on each pass.
+ITERATION_FAILED_PAGE_GAP_SECONDS = 3600.0
+ITERATION_FAILED_ALERT = "broker_reconciliation_iteration_failed"
+#: A ``position_without_ledger_lot`` whose broker open time is younger than
+#: this is not paged yet (#662): a pass can see a new position before its fill
+#: is booked. A one-off follow-up re-checks the account when the grace ends.
+FRESH_POSITION_GRACE_SECONDS = 60.0
+#: How far in the future a broker open time may lie (broker clock ahead of
+#: ours) and still count as fresh. Further out it is not believed.
+FRESH_POSITION_CLOCK_SKEW_SECONDS = 5.0
+#: Added to a follow-up's due time so it lands past the grace and the page
+#: window rather than on their edges.
+FRESH_POSITION_RECHECK_MARGIN_SECONDS = 1.0
 #: How the per-position pass answered which broker position a ledger lot
 #: owns. Persisted: the ``broker_position_id`` its fills recorded (#577),
 #: trusted without an order-list cross-check (the #422 step-5 cost rule).
@@ -151,8 +173,9 @@ KNOWN_NON_HEDGED_ACCOUNT_TYPES = frozenset({"netted", "spread_betting"})
 #: forever with a stale report and no alert.
 BROKER_READ_TIMEOUT_SECONDS = 60.0
 #: How far back an unfilled signal may still count as an order the ledger
-#: expects to be working. Both live order paths are short-lived - Alpaca
-#: entries are market orders that fill at the open or are rejected (submitted
+#: expects to be working. A resting pending entry (#527) is the exception, see
+#: ``_pending_entry_may_rest``. The other order paths are short-lived - Alpaca
+#: market entries fill at the open or are rejected (submitted
 #: GTC only so the protective legs outlive the session; Alpaca's aged-order
 #: policy cancels any GTC order after 90 days; protective orders inside
 #: the lead window are re-placed, and legs or top-level stops already
@@ -544,7 +567,7 @@ def _positive_qty_metadata_value(raw: Any) -> float | None:
         return None
     try:
         value = float(raw)
-    except (TypeError, ValueError):
+    except (TypeError, ValueError, OverflowError):
         return None
     return value if math.isfinite(value) and value > 0 else None
 
@@ -689,6 +712,8 @@ _FINDING_SIGNATURE_EXCLUDED_DETAIL_KEYS = frozenset(
         "lot_qty",
         "qty_tolerance",
         "budget_cause",
+        # Decides only whether the page waits, never which set this is.
+        "open_ms",
     }
 )
 
@@ -781,6 +806,26 @@ def _net_drift(findings: list[ReconciliationFinding]) -> bool:
     call sites that read this value.
     """
     return bool(findings)
+
+
+def _position_age_seconds(open_ms: Any, now: datetime) -> float | None:
+    """Seconds since the broker opened the position; ``None`` when unusable."""
+    if open_ms is None or is_bool_value(open_ms):
+        return None
+    try:
+        opened = float(open_ms) / 1000.0
+    except (TypeError, ValueError, OverflowError):
+        return None
+    if not math.isfinite(opened) or opened <= 0:
+        return None
+    return now.timestamp() - opened
+
+
+def _unclaimed_position_id(finding: ReconciliationFinding) -> int | None:
+    """The broker position a ``position_without_ledger_lot`` finding names."""
+    if finding.kind != "position_without_ledger_lot":
+        return None
+    return finding.detail.get("broker_position_id")
 
 
 def _parse_positions(rows: Iterable[Mapping[str, Any]]) -> tuple[dict[str, float], str | None]:
@@ -915,6 +960,68 @@ def _instrument_qty_step(adapter: BaseLiveAdapter, symbol: str) -> float | None:
     return step if math.isfinite(step) and step > 0 else None
 
 
+def _row_timestamp(row: Mapping[str, Any]) -> datetime | None:
+    """The row's signal time in UTC, ``None`` when it carries none."""
+    timestamp = row.get("timestamp")
+    if not isinstance(timestamp, datetime):
+        return None
+    if timestamp.tzinfo is None:
+        return timestamp.replace(tzinfo=timezone.utc)
+    return timestamp
+
+
+def _newest_pending_entries(
+    rows: Iterable[Mapping[str, Any]],
+) -> dict[tuple[str, str], datetime]:
+    """Newest submitted pending entry per ``(deployment, symbol)`` (#579)."""
+    newest: dict[tuple[str, str], datetime] = {}
+    for row in rows:
+        timestamp = _row_timestamp(row)
+        if (
+            timestamp is None
+            or not str(row.get("broker_order_id") or "").strip()
+            or not is_pending_entry_signal(row.get("metadata"))
+        ):
+            continue
+        key = _pending_entry_key(row)
+        newest[key] = max(timestamp, newest.get(key, timestamp))
+    return newest
+
+
+def _pending_entry_key(row: Mapping[str, Any]) -> tuple[str, str]:
+    return (
+        str(row.get("deployment_id") or "").strip(),
+        str(row.get("symbol") or "").strip().upper(),
+    )
+
+
+def _pending_entry_may_rest(
+    row: Mapping[str, Any],
+    timestamp: datetime,
+    *,
+    newest: Mapping[tuple[str, str], datetime],
+    now: datetime,
+) -> bool:
+    """Whether a row past ``ORDER_EXPECTATION_MAX_AGE`` may still rest (#579).
+
+    True for a pending entry until its persisted expiry, and without limit when
+    it has none or the expiry is unreadable (fail closed). Only the newest one
+    per deployment and symbol qualifies: the runner submits a new pending entry
+    only after the older ones are proven retired, so an older row is dead and
+    would otherwise use up ``MAX_ORDER_STATE_LOOKUPS`` on every pass.
+    """
+    metadata = row.get("metadata") or {}
+    if not is_pending_entry_signal(metadata):
+        return False
+    if timestamp < newest.get(_pending_entry_key(row), timestamp):
+        return False
+    try:
+        spec = pending_entry_spec(metadata)
+    except ValueError:
+        return True
+    return spec is None or spec.expiry_time is None or now < spec.expiry_time
+
+
 def _order_expectations(
     rows: Iterable[Mapping[str, Any]],
     tolerance_for: Callable[[str], float],
@@ -930,15 +1037,19 @@ def _order_expectations(
     *expected*: the deployment must be one reconciliation is watching
     (ACTIVE/PAUSED - a STOPPED or deleted deployment's leftovers were already
     enforced away) and the signal must be younger than
-    ``ORDER_EXPECTATION_MAX_AGE``. Both live order paths expire fast (Alpaca
-    DAY, cTrader IOC), so an older unfilled row is a cancelled, expired or
-    rejected historical order - expecting it forever would pause a healthy
-    account on every pass. Inside the window the broker's own order state
-    decides: a terminal order is not a mismatch.
+    ``ORDER_EXPECTATION_MAX_AGE``, or a pending entry that may still rest
+    (``_pending_entry_may_rest``) and was not yet seen to have ended. The other
+    order paths expire fast (Alpaca market entries, cTrader IOC), so an older
+    unfilled row is a cancelled, expired or rejected historical order -
+    expecting it forever would pause a healthy account on every pass. Inside
+    the window the broker's own order state decides: a terminal order is not a
+    mismatch.
     """
     expected: list[dict[str, Any]] = []
     tracked_ids: set[str] = set()
     cutoff = now - ORDER_EXPECTATION_MAX_AGE
+    rows = list(rows)
+    newest_pending = _newest_pending_entries(rows)
     for row in rows:
         signal_id = str(row.get("signal_id") or "").strip()
         broker_order_id = str(row.get("broker_order_id") or "").strip()
@@ -949,12 +1060,20 @@ def _order_expectations(
         deployment_id = str(row.get("deployment_id") or "").strip()
         if deployment_id not in expected_deployment_ids:
             continue
-        timestamp = row.get("timestamp")
-        if isinstance(timestamp, datetime):
-            if timestamp.tzinfo is None:
-                timestamp = timestamp.replace(tzinfo=timezone.utc)
-            if timestamp < cutoff:
-                continue
+        is_pending_entry = is_pending_entry_signal(row.get("metadata"))
+        if is_pending_entry and (row.get("metadata") or {}).get(
+            PENDING_ENTRY_ENDED_AT_KEY
+        ):
+            continue
+        timestamp = _row_timestamp(row)
+        if (
+            timestamp is not None
+            and timestamp < cutoff
+            and not _pending_entry_may_rest(
+                row, timestamp, newest=newest_pending, now=now
+            )
+        ):
+            continue
         if not broker_order_id:
             continue
         requested = _requested_qty(row.get("metadata") or {})
@@ -1001,9 +1120,28 @@ def _order_expectations(
                 "requested_qty": requested,
                 "filled_qty": filled,
                 "remaining_qty": remaining,
+                "pending_entry": is_pending_entry,
             }
         )
     return expected, sorted(tracked_ids)
+
+
+def open_pending_entries(
+    rows: Iterable[Mapping[str, Any]], deployment_id: str, *, now: datetime
+) -> list[dict[str, Any]]:
+    """The deployment's pending entries reconciliation still expects to rest.
+
+    A caller that moves the deployment has no adapter, so any unfilled remainder
+    above ``DEFAULT_QTY_TOLERANCE`` counts as resting.
+    """
+    expected, _tracked = _order_expectations(
+        rows,
+        lambda _symbol: DEFAULT_QTY_TOLERANCE,
+        step_for=lambda _symbol: None,
+        expected_deployment_ids={deployment_id},
+        now=now,
+    )
+    return [entry for entry in expected if entry["pending_entry"]]
 
 
 def _finding(kind: str, **detail: Any) -> ReconciliationFinding:
@@ -1200,7 +1338,13 @@ class BrokerReconciliationManager:
         *,
         report_path: Path | None = None,
         halt_entries: HaltEntries | None = None,
+        clock: Callable[[], datetime] = _utcnow,
+        monotonic: Callable[[], float] = time.monotonic,
+        sleep: Callable[[float], Awaitable[None]] = asyncio.sleep,
     ) -> None:
+        self._clock = clock
+        self._monotonic = monotonic
+        self._sleep = sleep
         self._streaks: dict[str, int] = {}
         self._reports: dict[str, AccountReconciliationReport] = {}
         self._report_path = report_path or default_reconciliation_report_path()
@@ -1261,6 +1405,13 @@ class BrokerReconciliationManager:
         # (the first pass, an unknown type and every non-hedged account read
         # inside the phase instead, where the account-type check runs first).
         self._position_account_hedged: dict[str, bool] = {}
+        # #662, per account and broker position id: the monotonic instant a
+        # fresh position stops being fresh (set once, so later passes cannot
+        # restart the grace), and the findings whose page waits for it.
+        self._fresh_position_due: dict[str, dict[int, float]] = {}
+        self._held_position_findings: dict[
+            str, dict[int, ReconciliationFinding]
+        ] = {}
 
     @property
     def report_path(self) -> Path:
@@ -1327,6 +1478,29 @@ class BrokerReconciliationManager:
             else None
         )
 
+    @staticmethod
+    async def _remember_ended_pending_entry(account_id: str, signal_id: str) -> None:
+        """Persist that a pending entry's order is over; a failure only logs.
+
+        Without the stamp the next pass asks the broker again, so nothing is
+        lost but the lookup.
+        """
+        try:
+            await asyncio.to_thread(
+                stamp_live_pending_entry_ended, signal_id, _utcnow()
+            )
+        except Exception as exc:  # except-kind: loop-survival
+            logger.warning(
+                "Broker reconciliation could not record an ended pending entry",
+                extra={
+                    "data": {
+                        "account_id": account_id,
+                        "signal_id": signal_id,
+                        "error": str(exc),
+                    }
+                },
+            )
+
     async def _resolve_terminal_missing_orders(
         self,
         account_id: str,
@@ -1337,8 +1511,8 @@ class BrokerReconciliationManager:
     ) -> list[ReconciliationFinding]:
         """Drop ``missing_working_order`` findings the broker proves terminal.
 
-        A signal younger than ``ORDER_EXPECTATION_MAX_AGE`` whose order is
-        absent from the working list is *expected* to be working - but Alpaca
+        An order ``_order_expectations`` still expects but which is absent from
+        the working list should be working - but Alpaca
         DAY limits expire at the close, cTrader IOC remainders are cancelled
         within milliseconds, and operators can cancel. When the adapter can
         classify the order, a terminal state is not a mismatch (an unbooked
@@ -1346,7 +1520,8 @@ class BrokerReconciliationManager:
         unknown keeps the finding. Lookups share the pass's pending-read set:
         a still-running earlier read skips the rest, and a hung lookup leaves
         its task tracked so the next pass fails closed instead of stacking
-        threads.
+        threads. An ended pending entry is stamped in the ledger: it has no age
+        limit, and the broker may no longer know the order months later (#579).
         """
         if not any(f.kind == "missing_working_order" for f in findings):
             return findings
@@ -1355,6 +1530,11 @@ class BrokerReconciliationManager:
             return findings
         kept: list[ReconciliationFinding] = []
         terminal_ids: list[str] = []
+        pending_entry_ids = {
+            expected["signal_id"]
+            for expected in summary.get("expected_working_orders", ())
+            if expected.get("pending_entry")
+        }
         lookups = 0
         loop = asyncio.get_running_loop()
         deadline = loop.time() + ORDER_STATE_LOOKUP_PHASE_TIMEOUT_SECONDS
@@ -1384,6 +1564,8 @@ class BrokerReconciliationManager:
             detail["broker_order_state"] = state or "unknown"
             if state in (ORDER_STATE_TERMINAL, ORDER_STATE_FILLED):
                 terminal_ids.append(order_id or signal_id)
+                if signal_id in pending_entry_ids:
+                    await self._remember_ended_pending_entry(account_id, signal_id)
                 continue
             kept.append(ReconciliationFinding(kind=finding.kind, detail=detail))
         if terminal_ids:
@@ -2281,6 +2463,8 @@ class BrokerReconciliationManager:
                         for candidate in owner_candidates
                     ),
                 }
+            if "open_ms" in position_row:
+                detail["open_ms"] = position_row["open_ms"]
             findings.append(
                 _finding(
                     "position_without_ledger_lot",
@@ -2642,6 +2826,110 @@ class BrokerReconciliationManager:
                 # The check raised, so nothing was verified this pass.
                 position_verified = False
 
+        self._alert_position_findings(
+            account_id,
+            self._hold_fresh_positions(
+                account_id, position_findings, position_verified
+            ),
+        )
+
+        report = AccountReconciliationReport(
+            account_id=account_id,
+            generated_at=generated_at,
+            position_check_verified=position_verified,
+            # `ok`'s semantics are the PR's own: per-position FINDINGS mark it,
+            # a skipped per-position pass leaves it reporting the net floor.
+            # The skip is served as `position_check_verified: false` and paged
+            # as `broker_reconciliation_account_type_unreadable` /
+            # ..._position_check_unsupported; folding the flag into `ok` is a
+            # maintainer decision (it widens the served contract), not one a
+            # verification pass makes against the PR's pinned scope.
+            ok=(
+                not net_drift
+                and not position_findings
+                and not resume_failures
+            ),
+            unreadable=any(f.kind == "broker_state_unreadable" for f in findings),
+            findings=tuple(findings),
+            consecutive_mismatches=streak,
+            required_mismatches=config.consecutive_mismatches,
+            entries_halted_deployment_ids=tuple(halted),
+            resume_failed_deployment_ids=tuple(resume_failures),
+            position_findings=tuple(position_findings),
+        )
+        self._reports[account_id] = report
+        return report
+
+    def _hold_fresh_positions(
+        self,
+        account_id: str,
+        findings: list[ReconciliationFinding],
+        verified: bool,
+    ) -> list[ReconciliationFinding]:
+        """``findings`` minus the ones whose page waits for a follow-up (#662).
+
+        Only a ``position_without_ledger_lot`` with a believable broker open
+        time younger than ``FRESH_POSITION_GRACE_SECONDS`` waits; anything
+        unreadable pages now. The served report keeps every finding. A
+        ``verified`` pass replaces the account's held set, so a position that
+        was booked or closed is forgotten.
+        """
+        now = self._clock()
+        mono = self._monotonic()
+        due_by_id = self._fresh_position_due.setdefault(account_id, {})
+        held: dict[int, ReconciliationFinding] = {}
+        seen: set[int] = set()
+        pageable: list[ReconciliationFinding] = []
+        for finding in findings:
+            position_id = _unclaimed_position_id(finding)
+            if position_id is None:
+                pageable.append(finding)
+                continue
+            seen.add(position_id)
+            age = _position_age_seconds(finding.detail.get("open_ms"), now)
+            if age is None or not (
+                -FRESH_POSITION_CLOCK_SKEW_SECONDS
+                <= age
+                < FRESH_POSITION_GRACE_SECONDS
+            ):
+                pageable.append(finding)
+                continue
+            due = due_by_id.setdefault(
+                position_id,
+                mono
+                + FRESH_POSITION_GRACE_SECONDS
+                - max(age, 0.0)
+                + FRESH_POSITION_RECHECK_MARGIN_SECONDS,
+            )
+            if mono >= due:
+                pageable.append(finding)
+            else:
+                held[position_id] = finding
+        if verified:
+            for position_id in set(due_by_id) - seen:
+                del due_by_id[position_id]
+            self._held_position_findings[account_id] = held
+        if held:
+            logger.info(
+                "Broker reconciliation saw a newly opened position without a "
+                "ledger lot; re-checking before paging",
+                extra={
+                    "data": {
+                        "account_id": account_id,
+                        "findings": [finding.to_dict() for finding in held.values()],
+                    }
+                },
+            )
+        return pageable
+
+    def _forget_fresh_positions(self, account_id: str) -> None:
+        self._fresh_position_due.pop(account_id, None)
+        self._held_position_findings.pop(account_id, None)
+
+    def _alert_position_findings(
+        self, account_id: str, position_findings: list[ReconciliationFinding]
+    ) -> None:
+        """Page, defer or log one account's per-position finding set."""
         if position_findings:
             # Per-position drift on a hedged book (#422): reported like a
             # mismatch but deliberately outside the streak/halt path - the
@@ -2666,7 +2954,7 @@ class BrokerReconciliationManager:
             signature = _finding_signature(position_findings)
             changed = self._position_finding_signatures.get(account_id) != signature
             self._position_finding_signatures[account_id] = signature
-            loop_now = asyncio.get_running_loop().time()
+            loop_now = self._monotonic()
             unchanged_passes = 0 if changed else (
                 self._position_finding_repeats.get(account_id, 0) + 1
             )
@@ -2681,7 +2969,7 @@ class BrokerReconciliationManager:
             )
             if re_page:
                 self._position_finding_unchanged_since[account_id] = loop_now
-            page_now = asyncio.get_running_loop().time()
+            page_now = self._monotonic()
             paged = self._position_mismatch_paged_at.setdefault(account_id, {})
             # Entries older than the window can never rate-limit again, so
             # they are dropped on every pass: the map holds only the digests
@@ -2793,32 +3081,131 @@ class BrokerReconciliationManager:
             self._position_in_flight_passes.pop(account_id, None)
             self._position_mismatch_page_owed.discard(account_id)
 
-        report = AccountReconciliationReport(
-            account_id=account_id,
-            generated_at=generated_at,
-            position_check_verified=position_verified,
-            # `ok`'s semantics are the PR's own: per-position FINDINGS mark it,
-            # a skipped per-position pass leaves it reporting the net floor.
-            # The skip is served as `position_check_verified: false` and paged
-            # as `broker_reconciliation_account_type_unreadable` /
-            # ..._position_check_unsupported; folding the flag into `ok` is a
-            # maintainer decision (it widens the served contract), not one a
-            # verification pass makes against the PR's pinned scope.
-            ok=(
-                not net_drift
-                and not position_findings
-                and not resume_failures
-            ),
-            unreadable=any(f.kind == "broker_state_unreadable" for f in findings),
-            findings=tuple(findings),
-            consecutive_mismatches=streak,
-            required_mismatches=config.consecutive_mismatches,
-            entries_halted_deployment_ids=tuple(halted),
-            resume_failed_deployment_ids=tuple(resume_failures),
-            position_findings=tuple(position_findings),
+    def _recheck_at(self, account_id: str) -> float:
+        """When this account's held findings can be re-checked and paged."""
+        due = min(
+            self._fresh_position_due[account_id][position_id]
+            for position_id in self._held_position_findings[account_id]
         )
-        self._reports[account_id] = report
-        return report
+        paged = self._position_mismatch_paged_at.get(account_id)
+        if not paged:
+            return due
+        # A page that just went out would push this one to the next regular
+        # pass, so the follow-up waits for the window edge instead.
+        return max(
+            due,
+            max(paged.values())
+            + POSITION_MISMATCH_MIN_PAGE_SECONDS
+            + FRESH_POSITION_RECHECK_MARGIN_SECONDS,
+        )
+
+    def next_recheck_delay(self) -> float | None:
+        """Seconds until the next follow-up is due, or ``None`` without one."""
+        due = [
+            self._recheck_at(account_id)
+            for account_id, held in self._held_position_findings.items()
+            if held
+        ]
+        return max(0.0, min(due) - self._monotonic()) if due else None
+
+    async def recheck_fresh_positions(
+        self,
+        deployments: Iterable[LiveDeploymentConfig],
+        adapters: Mapping[str, BaseLiveAdapter],
+    ) -> None:
+        """The one-off follow-up for held positions that are now due (#662).
+
+        It reads positions and runs the per-position check only: the mismatch
+        streak, the entry halt and its release, and the served report belong to
+        the regular passes. It pages when a held position is still unclaimed,
+        or when the check cannot verify that it is not.
+        """
+        deployment_list = [
+            deployment
+            for deployment in deployments
+            if str(deployment.status or "").upper() in {"ACTIVE", "PAUSED"}
+        ]
+        for account_id in sorted(self._held_position_findings):
+            held = self._held_position_findings.get(account_id)
+            # The slack absorbs a timer that wakes a hair early.
+            if not held or self._recheck_at(account_id) > self._monotonic() + 0.01:
+                continue
+            due_by_id = self._fresh_position_due[account_id]
+            matured = {
+                position_id: held.pop(position_id)
+                for position_id in list(held)
+                if due_by_id[position_id] <= self._monotonic() + 0.01
+            }
+            account_deployments = [
+                deployment
+                for deployment in deployment_list
+                if str(deployment.account_id) == account_id
+            ]
+            config = effective_reconciliation_config(account_deployments, account_id)
+            if config is None:
+                self._forget_fresh_positions(account_id)
+                continue
+            findings: list[ReconciliationFinding] = []
+            verified = False
+            adapter = adapters.get(account_id)
+            if adapter is not None:
+                pending = self._position_pending_reads.setdefault(account_id, set())
+                try:
+                    positions = await _shielded_read(
+                        adapter.get_positions(), BROKER_READ_TIMEOUT_SECONDS, pending
+                    )
+                    findings, verified = await self._position_findings(
+                        account_id=account_id,
+                        adapter=adapter,
+                        snapshot=BrokerStateSnapshot(positions=tuple(positions)),
+                        config=config,
+                        pending=pending,
+                    )
+                except Exception as exc:  # except-kind: money-decision
+                    logger.warning(
+                        "Broker reconciliation follow-up check failed",
+                        extra={"data": {"account_id": account_id, "error": str(exc)}},
+                    )
+            if not verified:
+                findings = [*matured.values(), *findings]
+            pageable = self._hold_fresh_positions(account_id, findings, verified)
+            # Not only the ``matured`` ones: a position held beside them can come
+            # due during the read, and a row without an id cannot be matched.
+            # An older set that already paged is not a change and stays quiet.
+            if verified and not any(
+                finding.kind == "position_without_ledger_lot" for finding in pageable
+            ):
+                logger.info(
+                    "Broker reconciliation follow-up found no page to send",
+                    extra={"data": {"account_id": account_id}},
+                )
+                continue
+            self._alert_position_findings(account_id, pageable)
+
+    async def wait_for_next_pass(
+        self,
+        interval: float,
+        current_deployments: Callable[[], Iterable[LiveDeploymentConfig]],
+        adapters: Mapping[str, BaseLiveAdapter],
+    ) -> None:
+        """Sleep until the next regular pass, running due follow-ups on the way."""
+        next_pass_at = self._monotonic() + interval
+        while True:
+            delay = self.next_recheck_delay()
+            if delay is None or self._monotonic() + delay >= next_pass_at:
+                break
+            await self._sleep(delay)
+            try:
+                await self.recheck_fresh_positions(
+                    list(current_deployments()), adapters
+                )
+            except Exception as exc:  # except-kind: loop-survival
+                logger.warning(
+                    "Broker reconciliation follow-up iteration failed",
+                    extra={"data": {"error": str(exc)}},
+                )
+                break
+        await self._sleep(max(0.0, next_pass_at - self._monotonic()))
 
     async def reconcile_once(
         self,
@@ -2854,6 +3241,7 @@ class BrokerReconciliationManager:
                 self._position_mismatch_page_owed.discard(account_id)
                 self._position_in_flight_passes.pop(account_id, None)
                 self._position_account_hedged.pop(account_id, None)
+                self._forget_fresh_positions(account_id)
                 for reads in (self._pending_reads, self._position_pending_reads):
                     if all(task.done() for task in reads.get(account_id, ())):
                         reads.pop(account_id, None)
@@ -2878,6 +3266,8 @@ class BrokerReconciliationManager:
             self._streaks.pop(account_id, None)
         for account_id in [a for a in self._reports if a not in by_account]:
             self._reports.pop(account_id, None)
+        for account_id in [a for a in self._fresh_position_due if a not in by_account]:
+            self._forget_fresh_positions(account_id)
         for reads in (self._pending_reads, self._position_pending_reads):
             for account_id in [
                 a
@@ -2920,7 +3310,7 @@ class BrokerReconciliationManager:
         minimum gap (the negative-cache window it reports) has passed.
         """
         by_account = self._alert_paged_at.setdefault(marker, {})
-        now = asyncio.get_running_loop().time()
+        now = self._monotonic()
         last = by_account.get(account_id)
         if last is not None and now - last < min_gap_seconds:
             return False
@@ -2965,12 +3355,15 @@ async def run_broker_reconciliation_loop(
         except asyncio.CancelledError:
             raise
         except Exception as exc:  # except-kind: loop-survival
-            logger.warning(
-                "Broker reconciliation iteration failed",
-                extra={"data": {"error": str(exc)}},
-            )
+            data = {"error": str(exc)}
+            # Not tied to one account: the pass died before or between them.
+            if manager._page_due(ITERATION_FAILED_ALERT, "", ITERATION_FAILED_PAGE_GAP_SECONDS):
+                data["alert"] = ITERATION_FAILED_ALERT
+            logger.warning("Broker reconciliation iteration failed", extra={"data": data})
             interval = DEFAULT_RECONCILIATION_INTERVAL_SECONDS
-        await asyncio.sleep(interval)
+        await manager.wait_for_next_pass(
+            interval, current_deployments, active_adapters
+        )
 
 
 def load_reconciliation_report(path: Path | None = None) -> dict[str, Any]:

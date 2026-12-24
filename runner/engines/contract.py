@@ -61,6 +61,7 @@ __all__ = [
     "TIMEFRAME_ORDER",
     "ONE_LOWER_SPELLINGS",
     "LOSS_BREAKER_EXPAND_MULTI_SYMBOL_MESSAGE",
+    "LOSS_BREAKER_PORTFOLIO_JOB_SET_MESSAGE",
     "LOSS_BREAKER_SINGLE_SYMBOL_MESSAGE",
 ]
 
@@ -378,7 +379,7 @@ REMOVED_SIGNAL_EXIT_FILL_OPEN = "open"
 def normalize_signal_exit_fill(value: Any) -> str:
     """Return the canonical ``signal_exit_fill`` or raise ``ValueError`` loudly.
 
-    The single gate for every engine (native, pynecore) and for
+    The single gate for every engine (native) and for
     ``BacktestConfig``: unknown spellings and the removed ``open`` mode fail the
     run instead of silently falling through to another fill convention.
     """
@@ -397,31 +398,6 @@ def normalize_signal_exit_fill(value: Any) -> str:
             f"Invalid signal_exit_fill {value!r}, must be 'next_open' or 'close'"
         )
     return normalized
-
-#: Engines that do not simulate the platform's ``next_open`` signal-exit
-#: convention and REFUSE a ``next_open`` config (fail loud, not warn-and-run),
-#: so entry points that select one of these engines must declare the legacy
-#: ``close`` fill explicitly — the fill the engine actually simulates is then
-#: what the persisted meta records. ``lean`` covers the LEAN *run* path only:
-#: its fills come from LEAN itself, and the imported result records
-#: ``signal_exit_fill`` as unset ("not modelled by this platform") — see
-#: ``runner.converters.lean_converter``.
-FROZEN_SIGNAL_EXIT_ENGINES = frozenset({"pynecore", "lean"})
-
-
-def default_signal_exit_fill_for_engine(engine_name: str) -> str:
-    """The ``signal_exit_fill`` to declare when the caller did not choose one.
-
-    ``next_open`` on native (and any engine without a frozen guard); the
-    legacy ``close`` signal-bar fill on the frozen bar engines and on the
-    LEAN run path, matching the semantics they have always simulated. For
-    LEAN this is only the declared config value — the persisted result meta
-    records ``signal_exit_fill`` as unset because LEAN's own fill model is
-    not a platform convention.
-    """
-    if str(engine_name or "").strip().lower() in FROZEN_SIGNAL_EXIT_ENGINES:
-        return "close"
-    return SIGNAL_EXIT_FILL_NEXT_OPEN
 
 
 def level_gapped_at_open(
@@ -568,6 +544,23 @@ PENDING_ENTRY_ORDERS_KEY = "pending_entry_orders"
 PENDING_ENTRY_FILL_BAR_FALLBACK_KEY = "pending_entry_fill_bar_fallback"
 PENDING_ENTRY_STAT_KEYS = ("filled", "expired", "cancelled", "skipped")
 
+#: Entry signals on warm-up bars (before the trading start, #748) that
+#: ``TradeEngine`` did not trade; ``NativeAdapter`` sums it across symbols.
+#: Present only when greater than 0.
+WARMUP_ENTRIES_DROPPED_KEY = "warmup_entries_dropped"
+
+#: ``TradeEngine`` publishes the entries it refused because the sizing stop
+#: equals the entry price (#801) on ``result.stats`` as
+#: ``{"count": n, "entries": [{"time", "symbol", "reason"}, ...]}``;
+#: ``count`` is the full number of refusals, ``entries`` keeps at most the
+#: first :data:`REJECTED_SIGNALS_MAX_ENTRIES`; ``NativeAdapter`` merges the
+#: entries across symbols (same cap) and sums ``count``. Present only when
+#: at least one refusal happened, so runs without one keep byte-identical
+#: stats.
+REJECTED_SIGNALS_KEY = "rejected_signals"
+REJECTED_SIGNAL_REASON_STOP_EQUALS_ENTRY = "stop_equals_entry"
+REJECTED_SIGNALS_MAX_ENTRIES = 1000
+
 #: ``TradeEngine`` publishes the number of entries the ``broker_volume``
 #: rule refused (#431, ``rules.broker_volume.mode == "refuse"``) on
 #: ``result.stats``; ``NativeAdapter`` sums it across symbols like the
@@ -583,6 +576,12 @@ BROKER_VOLUME_REFUSALS_KEY = "broker_volume_refusals"
 #: Single-symbol ruled runs do NOT publish it (the replay only runs for
 #: ``len(symbols) > 1``) — consumers must ``.get()`` it.
 BROKER_VOLUME_DROPPED_KEY = "broker_volume_dropped"
+
+#: The same count for the strategy's own ``lot_step`` grid (#746): trades the
+#: shared-equity replay left with less than one step. Present only on
+#: multi-symbol runs where at least one trade carries a ``lot_step`` stamp in
+#: its meta, whichever sizing path set it.
+LOT_STEP_DROPPED_KEY = "lot_step_dropped"
 
 #: ``TradeEngine`` publishes the number of NEW breaker latches and the
 #: number of entry signals the ``rules.loss_breaker`` breaker refused
@@ -628,6 +627,20 @@ LOSS_BREAKER_EXPAND_MULTI_SYMBOL_MESSAGE = (
     "which under-trips once the jobs are combined into a portfolio — a "
     "together job runs the account scope on the shared-equity replay "
     "(#603)"
+)
+
+
+#: ``rules.loss_breaker`` in a portfolio job set of more than one job. The
+#: same #603 under-trip as above, reached with one single-symbol spec per
+#: symbol (or several strategies, timeframes or parameter sets): every job
+#: measures the breaker on its own curve against the full
+#: ``initial_capital``, and the combined curve is never gated (#658).
+LOSS_BREAKER_PORTFOLIO_JOB_SET_MESSAGE = (
+    "rules.loss_breaker is not supported in a portfolio of more than one "
+    "job: each job measures the breaker on its own curve against the full "
+    "initial_capital, so losses spread over the jobs never trip it for the "
+    "account. Drop the rule from the specs, or run the symbols of one "
+    "strategy as a single symbols_mode: together job (#658)"
 )
 
 
@@ -690,24 +703,3 @@ class EngineStatsKeys:
         if not stats:
             return cls.REQUIRED
         return frozenset(cls.REQUIRED - set(stats.keys()))
-
-    @classmethod
-    def merge_over_canonical(
-        cls,
-        canonical: Mapping[str, Any] | None,
-        engine_specific: Mapping[str, Any] | None,
-    ) -> dict[str, Any]:
-        """Merge engine-specific stats ON TOP of the canonical ones (contract §6).
-
-        Engine-specific stats may ADD keys but must never REMOVE or overwrite a
-        canonical one: a same-named engine key would silently replace the
-        canonical value that every consumer (viewer, walk-forward, live
-        scoring) reads uniformly. Canonical keys therefore always win a
-        collision; the engine value under a canonical name is dropped.
-        """
-        merged: dict[str, Any] = dict(engine_specific or {})
-        # `dict.update` is the same operation as the per-item loop it replaces, and
-        # it keeps the precedence the docstring promises: canonical wins on a
-        # collision, the engine value under a canonical name is dropped.
-        merged.update(canonical or {})
-        return merged

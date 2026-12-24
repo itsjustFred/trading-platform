@@ -10,7 +10,7 @@ Source semantics (NT8, Calculate.OnBarClose):
 - Bi-directional: EnableLong/EnableShort default True. Entries are STOP orders
   at the channel (long: upBound+TickSize, short: downBound-TickSize),
   approximated here as close-breakout vs PRIOR bar channel
-  (close > upper[-1] / close < lower[-1]) with next-open execution in vectorbt.
+  (close > upper[-1] / close < lower[-1]) with next-open execution.
 - Gap filter (default ON, MinGap 0.5 pts): positive gap -> longs only,
   negative gap -> shorts only, gap < MinGap (incl. gap==0) -> NO trades.
 - Channel exit (default ON): opposite-side stop (long exits at
@@ -22,9 +22,9 @@ Source semantics (NT8, Calculate.OnBarClose):
 - EMA exit (default OFF) + fixed-$ stop (default OFF, $100) are opt-in params
   defaulting to source defaults.
 
-vectorbt notes:
-- Engine supports SHORTS via the `direction` indicator (LONG/SHORT); PnL is
-  mirrored in the adapter. Shorts are therefore restored (not long-only).
+Engine notes (native engine):
+- SHORTS via the `direction` indicator (LONG/SHORT). Shorts are therefore
+  restored (not long-only).
 - Next-open execution: signals fire on bar close, fills on next open.
 - Fixed-$ stop: NT8 Currency-mode needs account/contract value unavailable in
   generate_signals; stop_loss_amount is a DOLLAR risk amount (D6) converted
@@ -41,20 +41,21 @@ import pandas as pd
 
 from shared.bar_timing import modal_bar_minutes
 from shared.strategy_markers import signal_markers
+from shared.trading_start import first_entry_bar
 
 logger = logging.getLogger(__name__)
 
 
 STRATEGY_META = {
     "name": "Intraday Channel Breakout",
-    "version": "1.2.0",
+    "version": "1.2.1",
     "source_url": "https://discord.com/channels/1230977283888648315/1383712509831155782/1388096847498707044",
     "notes": (
         "- Source: Intraday Channel Breakout nt8.txt (Length=5, EMA200 filter ON, "
         "ATR14x2.0 trailing, gap filter ON MinGap 0.5, channel exit ON, EMA exit OFF, "
         "fixed-$ stop OFF $100, session-close exit ON, longs+shorts ON).\n"
-        "- vectorbt_adapter supports SHORT entries via the `direction` indicator "
-        "(LONG/SHORT with mirrored PnL); shorts restored, not long-only.\n"
+        "- The engine supports SHORT entries via the `direction` indicator "
+        "(LONG/SHORT); shorts restored, not long-only.\n"
         "- Stop-entry orders approximated as close vs prior-bar channel with "
         "next-open execution; no intrabar stop fills.\n"
         "- Fixed-$ stop is a DOLLAR risk amount (D6): price distance = "
@@ -237,6 +238,7 @@ def generate_signals(df: pd.DataFrame, params: dict | None = None):
     active_sl = np.nan
     warmup = max(channel_length, ema_period, atr_period, 20)
 
+    first_entry = first_entry_bar(df)
     for i in range(warmup, n):
         up_prev = upper_channel.iloc[i - 1]
         dn_prev = lower_channel.iloc[i - 1]
@@ -356,7 +358,7 @@ def generate_signals(df: pd.DataFrame, params: dict | None = None):
                     in_trade = False
                     active_direction = None
                     trailing_stop_value = None
-        else:
+        elif i >= first_entry:
             # Gap gate: 1 -> longs only, -1 -> shorts only, 0 -> no trades.
             if gap_filter_active:
                 g = int(gap_direction.iloc[i])

@@ -28,13 +28,17 @@ from pathlib import Path
 import pandas as pd
 
 from data_tools import session_model
-from data_tools.auto_download import TIMEFRAME_MINUTES
+from data_tools.auto_download import (
+    TIMEFRAME_MINUTES,
+    daily_gap_is_24x5_closure,
+    entry_closure_calendar,
+)
 from data_tools.path_safety import ensure_dataset_path_within
 from shared import venue_calendar
 from shared.constants import DATA_DIR, normalize_timeframe
 from shared.ohlcv_store import DatasetEntry, entry_for_path, list_datasets
+from shared.timestamps import as_utc_timestamp
 
-logging.basicConfig(level=logging.INFO, format="%(levelname)s  %(message)s")
 logger = logging.getLogger(__name__)
 
 # Expected bars per timeframe per trading day (forex ~24h, equities ~7h)
@@ -74,13 +78,6 @@ _EQUITY_LIKE_ASSET_CLASSES = (
     venue_calendar.US_EQUITY_ASSET_CLASSES | venue_calendar.INDEX_ASSET_CLASSES
 )
 _EXPECTED_GAP_CLASSIFICATIONS = frozenset({"overnight", "weekend", "holiday"})
-
-
-def _utc_timestamp(value: object) -> pd.Timestamp:
-    timestamp = pd.Timestamp(value)
-    if timestamp.tzinfo is None:
-        return timestamp.tz_localize("UTC")
-    return timestamp.tz_convert("UTC")
 
 
 class _MalformedSession:
@@ -281,8 +278,8 @@ def _gap_classification(
         session = {"start": session_start, "end": session_end}
     if gap_end <= gap_start:
         return "data"
-    start = _utc_timestamp(gap_start)
-    end = _utc_timestamp(gap_end)
+    start = as_utc_timestamp(gap_start)
+    end = as_utc_timestamp(gap_end)
     intraday = _is_intraday_timeframe(timeframe)
     normalized_timeframe = normalize_timeframe(str(timeframe).strip())
     step_minutes = TIMEFRAME_MINUTES.get(normalized_timeframe)
@@ -355,6 +352,28 @@ def _gap_classification(
             return "data"
         cursor += pd.Timedelta(days=1)
     return "holiday" if saw_missing_day else "data"
+
+
+def _cfd_closure_explains(
+    closures: venue_calendar.FxHolidayCalendar,
+    start: pd.Timestamp,
+    end: pd.Timestamp,
+    timeframe: str,
+    threshold: pd.Timedelta,
+) -> bool:
+    """Whether a gap is a holiday closure of a 24x5 CFD (#878).
+
+    The open time left beside the closure may be no longer than any other
+    unreported gap, so a hole next to a closure is still reported.
+    """
+    start, end = as_utc_timestamp(start), as_utc_timestamp(end)
+    if not _is_intraday_timeframe(timeframe):
+        return daily_gap_is_24x5_closure(
+            {"start": start.date().isoformat(), "end": end.date().isoformat()},
+            closures,
+        )
+    open_minutes = closures.trading_minutes_between(start, end)
+    return open_minutes <= threshold.total_seconds() / 60.0
 
 
 def _gap_is_expected_nontrading(
@@ -557,7 +576,7 @@ def validate_parquet(
 
     ts = ts.dropna()
     observed_session = _observed_session_window(
-        [_utc_timestamp(value) for value in ts.tolist()], timeframe
+        [as_utc_timestamp(value) for value in ts.tolist()], timeframe
     )
     if len(ts) > 0:
         result.date_range_start = str(ts.iloc[0])
@@ -594,6 +613,8 @@ def validate_parquet(
         large_gaps = diffs[diffs > threshold]
         unexpected_gaps = 0
         unreported_gaps = 0
+        closures: venue_calendar.FxHolidayCalendar | None = None
+        closures_resolved = False
         # Classify EVERY large gap, not the first 20.
         #
         # The first 20 gaps in a multi-month intraday file are all weekends,
@@ -626,6 +647,13 @@ def validate_parquet(
                 observed_session=observed_session,
             )
             if classification in _EXPECTED_GAP_CLASSIFICATIONS:
+                continue
+            if not closures_resolved:
+                closures = entry_closure_calendar(entry)
+                closures_resolved = True
+            if closures is not None and _cfd_closure_explains(
+                closures, gap_start, gap_end, timeframe, threshold
+            ):
                 continue
 
             unexpected_gaps += 1
@@ -782,6 +810,7 @@ def _report_path(raw: str, data_dir: Path) -> Path:
 
 
 def main() -> int:
+    logging.basicConfig(level=logging.INFO, format="%(levelname)s  %(message)s")
     import argparse
 
     parser = argparse.ArgumentParser(description="Validate OHLCV data quality")

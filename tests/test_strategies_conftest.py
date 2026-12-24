@@ -17,9 +17,13 @@ These cover the three silent-skip defects of Cleanup 17-B:
 from __future__ import annotations
 
 import importlib.util
+import subprocess
+import sys
 from pathlib import Path
 
 import pytest
+
+from tests.conftest import sandboxed_env
 
 
 def _load_gate():
@@ -288,33 +292,44 @@ def test_missing_dataset_message_names_the_requested_window(gate):
     assert "2025-04-01..2025-06-30" in message
 
 
-def _pynecore_request(name: str = "test_pynecore_orb"):
-    import types
+def test_directory_conftest_gates_every_file_when_paths_are_mixed(tmp_path):
+    """A directory's conftest fixtures must reach all of its files, in any argument order.
 
-    return types.SimpleNamespace(module=types.SimpleNamespace(__name__=name))
-
-
-def test_pynecore_dependency_skip_fails_under_strict_mode(gate, monkeypatch):
-    """The strict data job sets ``FAIL_ON_MISSING_DATA=1`` so no gated module
-    can skip silently; a missing pynecore install must fail there too, not
-    take the dependency-skip escape."""
-    monkeypatch.setattr(gate.importlib.util, "find_spec", lambda _name: None)
-    monkeypatch.setattr(gate, "FAIL_ON_MISSING_DATA", True)
-    fixture = gate.skip_when_required_data_or_dependency_missing.__wrapped__
-    # Catch skip as well: a skip raised inside this test would otherwise just
-    # mark the test skipped, so a reverted fix would stay green in CI.
-    with pytest.raises((pytest.fail.Exception, pytest.skip.Exception)) as excinfo:
-        fixture(_pynecore_request())
-    assert excinfo.type is pytest.fail.Exception, (
-        "pynecore dependency skipped under FAIL_ON_MISSING_DATA=1"
+    pytest 9.1.0 and 9.1.1 lost them for ``tests/strategies/a.py tests/b.py
+    tests/strategies/c.py`` (pytest #14635): the data gate silently did not run for the
+    last file, which then errored on missing data instead of skipping.
+    """
+    suite = tmp_path / "tests"
+    gated = suite / "gated"
+    gated.mkdir(parents=True)
+    (tmp_path / "pytest.ini").write_text("[pytest]\n", encoding="utf-8")
+    (suite / "__init__.py").write_text("", encoding="utf-8")
+    (gated / "conftest.py").write_text(
+        "import pytest\n\n\n"
+        "@pytest.fixture(autouse=True, scope='module')\n"
+        "def gate():\n"
+        "    pytest.skip('gate ran')\n",
+        encoding="utf-8",
     )
-    assert "pynecore" in str(excinfo.value)
+    for name in ("test_first.py", "test_last.py"):
+        (gated / name).write_text(
+            "def test_needs_gate():\n    raise AssertionError('gate did not run')\n",
+            encoding="utf-8",
+        )
+    (suite / "test_between.py").write_text("def test_plain():\n    pass\n", encoding="utf-8")
 
+    result = subprocess.run(
+        [
+            sys.executable, "-m", "pytest", "-q", "-p", "no:cacheprovider",
+            "tests/gated/test_first.py", "tests/test_between.py", "tests/gated/test_last.py",
+        ],
+        cwd=tmp_path,
+        env=sandboxed_env(),
+        capture_output=True,
+        text=True,
+        timeout=120,
+        check=False,
+    )
 
-def test_pynecore_dependency_skip_still_skips_when_lenient(gate, monkeypatch):
-    monkeypatch.setattr(gate.importlib.util, "find_spec", lambda _name: None)
-    monkeypatch.setattr(gate, "FAIL_ON_MISSING_DATA", False)
-    fixture = gate.skip_when_required_data_or_dependency_missing.__wrapped__
-    request = _pynecore_request()
-    with pytest.raises(pytest.skip.Exception, match="pynecore"):
-        fixture(request)
+    assert result.returncode == 0, result.stdout + result.stderr
+    assert "1 passed, 2 skipped" in result.stdout

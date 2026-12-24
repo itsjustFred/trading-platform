@@ -4,6 +4,7 @@ from __future__ import annotations
 import inspect
 import json
 import math
+import statistics
 from datetime import datetime
 from pathlib import Path
 from typing import Any
@@ -411,6 +412,7 @@ def _fake_result(
 
 class _FakeEngine:
     name = "fake"
+    default_signal_exit_fill = "next_open"
 
     def __init__(self) -> None:
         self.configs: list[BacktestConfig] = []
@@ -450,6 +452,27 @@ class _FakeEngine:
                 "total_trades": 2,
             },
         )
+
+
+def test_walkforward_refuses_declared_slippage_on_a_gross_engine(tmp_path: Path) -> None:
+    """``_FakeEngine`` declares no slippage support: no fold may run gross
+    under a declared model."""
+    engine = _FakeEngine()
+    with pytest.raises(ValueError, match="does not model slippage"):
+        wf_module.run_walkforward(
+            strategy="strategies/example.py",
+            engine=engine,
+            symbols=["SPY"],
+            timeframe="1d",
+            start="2020-01-01",
+            end="2021-10-01",
+            train_months=12,
+            test_months=3,
+            step_months=3,
+            output_dir=tmp_path / "walkforward_results",
+            params={"slippage_bps": 5.0},
+        )
+    assert engine.configs == []
 
 
 def test_walkforward_anchors_embargo_to_unpurged_training_end() -> None:
@@ -497,7 +520,7 @@ def test_aggregate_oos_metrics_skips_returns_across_missing_days() -> None:
         [{"oos_equity_curve": curve}]
     )
 
-    assert sharpe == pytest.approx(0.0)
+    assert sharpe is None  # two equal returns: no dispersion, no Sharpe (#282)
     assert drawdown == pytest.approx(0.0)
 
 
@@ -512,7 +535,7 @@ def test_aggregate_oos_metrics_keeps_returns_across_weekends() -> None:
         [{"oos_equity_curve": curve}]
     )
 
-    assert sharpe == pytest.approx(0.0)
+    assert sharpe is None  # two equal returns: no dispersion, no Sharpe (#282)
     assert drawdown == pytest.approx(0.0)
 
 
@@ -565,7 +588,7 @@ def test_aggregate_oos_metrics_uses_daily_closes_and_epoch_seconds() -> None:
     ]
     returns = [110.0 / 100.0 - 1.0, 120.0 / 110.0 - 1.0, 121.0 / 120.0 - 1.0]
     mean = sum(returns) / len(returns)
-    std = math.sqrt(sum((value - mean) ** 2 for value in returns) / len(returns))
+    std = math.sqrt(sum((value - mean) ** 2 for value in returns) / (len(returns) - 1))
     expected = mean / std * math.sqrt(252.0)
 
     sharpe, drawdown = wf_module._aggregate_oos_metrics(
@@ -574,6 +597,387 @@ def test_aggregate_oos_metrics_uses_daily_closes_and_epoch_seconds() -> None:
 
     assert sharpe == pytest.approx(expected)
     assert drawdown == pytest.approx(0.0)
+
+
+_AGGREGATE_CURVE = [
+    {"time": f"2024-01-{day:02d}T23:00:00+00:00", "equity": equity}
+    for day, equity in ((1, 100.0), (2, 102.0), (3, 101.0), (4, 104.0), (5, 103.0))
+]
+
+
+@pytest.mark.parametrize(
+    ("fold_periods", "expected_periods"),
+    [
+        ([365.0, 365.0], 365.0),
+        ([252.0, 252.0], 252.0),
+        # Folds that disagree or do not say: the conservative factor.
+        ([365.0, 252.0], 252.0),
+        ([365.0, None], 252.0),
+        # Not a usable factor: a finished run must not be lost over it.
+        ([-365.0, -365.0], 252.0),
+        ([0.0, 0.0], 252.0),
+    ],
+)
+def test_aggregate_oos_sharpe_is_annualised_like_its_folds(fold_periods, expected_periods) -> None:
+    """A 24/7 book annualises at 365 days in every fold, so in the aggregate too (#282)."""
+    folds = [
+        {
+            "oos_equity_curve": _AGGREGATE_CURVE,
+            "oos_stats": {"equity_return_periods_per_year": periods},
+        }
+        for periods in fold_periods
+    ]
+    # As many folds as above: the sample deviation depends on the number of returns.
+    without_stats, _ = wf_module._aggregate_oos_metrics(
+        [{"oos_equity_curve": _AGGREGATE_CURVE} for _ in folds]
+    )
+
+    sharpe, _ = wf_module._aggregate_oos_metrics(folds)
+
+    assert sharpe == pytest.approx(without_stats * math.sqrt(expected_periods / 252.0))
+
+
+def _fold_without_some_days(periods: float, *, filled: bool) -> dict[str, Any]:
+    """Two weeks from Monday 2024-01-08; no bars on the weekend and on Wednesday the 17th."""
+    equities = [100.0, 102.0, 101.0, 104.0, 103.0, None, None, 90.0, 95.0, None, 97.0, 96.0]
+    curve = []
+    last = equities[0]
+    for offset, equity in enumerate(equities):
+        if equity is None and not filled:
+            continue
+        last = last if equity is None else equity
+        curve.append({"time": f"2024-01-{8 + offset:02d}T23:00:00+00:00", "equity": last})
+    return {
+        "oos_equity_curve": curve,
+        "oos_stats": {"equity_return_periods_per_year": periods},
+    }
+
+
+def test_missing_days_of_a_365_day_book_count_as_flat_days() -> None:
+    """Its folds fill them before they annualise at 365, so the aggregate must too (#282).
+
+    Skipping them keeps the variance of the traded days and still scales it by
+    365 days: the Sharpe comes out too high, and the move across the gap is lost.
+    """
+    gaps = wf_module._aggregate_oos_metrics([_fold_without_some_days(365.0, filled=False)])
+    filled = wf_module._aggregate_oos_metrics([_fold_without_some_days(365.0, filled=True)])
+
+    assert gaps == pytest.approx(filled)
+    # 104 -> 90, the fall over the missing weekend included.
+    assert gaps[1] == pytest.approx(14.0 / 104.0)
+
+
+def test_missing_days_of_a_252_day_book_are_still_skipped() -> None:
+    fold = _fold_without_some_days(252.0, filled=False)
+    without_stats = {"oos_equity_curve": fold["oos_equity_curve"]}
+
+    assert wf_module._aggregate_oos_metrics([fold]) == wf_module._aggregate_oos_metrics(
+        [without_stats]
+    )
+
+
+def test_a_skipped_fold_does_not_decide_the_annualisation() -> None:
+    crypto = {
+        "oos_equity_curve": _AGGREGATE_CURVE,
+        "oos_stats": {"equity_return_periods_per_year": 365.0},
+    }
+    alone, _ = wf_module._aggregate_oos_metrics([crypto])
+
+    for skipped in (
+        {"oos_status": "insufficient_oos_bars", "oos_equity_curve": _AGGREGATE_CURVE},
+        {"oos_equity_curve": []},
+        # One point gives no return, so its factor has no say either.
+        {
+            "oos_equity_curve": _AGGREGATE_CURVE[:1],
+            "oos_stats": {"equity_return_periods_per_year": 252.0},
+        },
+    ):
+        assert wf_module._aggregate_oos_metrics([crypto, skipped])[0] == pytest.approx(alone)
+
+
+@pytest.mark.parametrize("periods", [252.0, 365.0])
+def test_a_flat_aggregate_curve_has_no_sharpe(periods: float) -> None:
+    """No variance means no Sharpe, as in the fold itself (#282); the drawdown is a real 0."""
+    fold = {
+        "oos_equity_curve": [
+            {"time": day, "equity": 100.0} for day in ("2020-01-06", "2020-01-07", "2020-01-08")
+        ],
+        "oos_stats": {"equity_return_periods_per_year": periods},
+    }
+    assert wf_module._aggregate_oos_metrics([fold, fold]) == (None, 0.0)
+
+
+def test_constant_recorded_returns_have_no_aggregate_sharpe() -> None:
+    fold = {
+        "oos_equity_curve": _AGGREGATE_CURVE,
+        "oos_daily_returns": [
+            {"time": f"2024-01-{day:02d}", "return": 0.001} for day in range(2, 6)
+        ],
+        "oos_stats": {"equity_return_periods_per_year": 252.0},
+    }
+    assert wf_module._aggregate_oos_metrics([fold]) == (None, 0.0)
+
+
+def _recorded_fold(returns: list[float], **fields: Any) -> dict[str, Any]:
+    return {
+        "oos_status": "available",
+        "oos_sharpe": 1.5,
+        "oos_max_drawdown": -0.02,
+        "oos_equity_curve": _AGGREGATE_CURVE,
+        "oos_daily_returns": [
+            {"time": f"2024-01-{day:02d}", "return": value}
+            for day, value in enumerate(returns, start=2)
+        ],
+        "oos_stats": {"equity_return_periods_per_year": 252.0},
+        **fields,
+    }
+
+
+@pytest.mark.parametrize(
+    "ruin_returns",
+    [
+        [0.01, -0.5, -1.0],
+        [-1.0],  # Ruined on its first day: a single return.
+    ],
+)
+def test_a_ruined_fold_leaves_no_aggregate_sharpe_but_keeps_the_drawdown(
+    ruin_returns: list[float],
+) -> None:
+    """A mean over the surviving folds would hide the ruin (#282)."""
+    healthy = _recorded_fold([0.01, -0.005, 0.02])
+    ruined = _recorded_fold(
+        ruin_returns,
+        oos_sharpe=None,
+        oos_max_drawdown=-1.0,
+        oos_stats={"equity_return_periods_per_year": 252.0, "ruined": True},
+    )
+
+    for folds in ([healthy, ruined], [ruined]):
+        summary = wf_module._summary_from_folds(folds)
+
+        assert summary["aggregate_oos_sharpe"] is None
+        assert summary["avg_oos_sharpe"] is None
+        assert summary["aggregate_oos_max_drawdown"] == 1.0
+        assert summary["worst_oos_drawdown"] == 1.0
+
+
+def test_a_walkforward_with_a_ruined_fold_reports_no_sharpe(tmp_path: Path) -> None:
+    """The flag comes from the stats a real run stores on its folds."""
+    days = pd.bdate_range("2024-01-01T23:00:00", "2024-08-31", tz="UTC", normalize=False)
+    ruin = pd.Timestamp("2024-05-15T23:00:00", tz="UTC")
+    points = [
+        (day, 0.0 if day == ruin else 100_000.0 * (1.002 if index % 2 else 1.0))
+        for index, day in enumerate(days)
+    ]
+    result = wf_module.run_walkforward(
+        strategy="strategies/example.py",
+        engine=_CurveEngine(points),
+        symbols=["SPY"],
+        timeframe="1d",
+        start="2024-01-01",
+        end="2024-08-31",
+        train_months=2,
+        test_months=2,
+        step_months=2,
+        output_dir=tmp_path / "walkforward_results",
+    )
+
+    # Out-of-sample windows: March-April, May-June, July-August.
+    assert [fold["oos_stats"]["ruined"] for fold in result["folds"]] == [False, True, False]
+    summary = result["summary"]
+    assert summary["mean_fold_oos_sharpe"] is not None
+    assert (summary["aggregate_oos_sharpe"], summary["avg_oos_sharpe"]) == (None, None)
+    assert summary["aggregate_oos_max_drawdown"] == 1.0
+
+
+def test_a_ruined_fold_with_too_few_days_still_withholds_the_aggregate() -> None:
+    """An account that is gone after three days is no lack of data (#282)."""
+    healthy = _recorded_fold([0.01, -0.005, 0.02])
+    ruined = _recorded_fold(
+        [-0.5, -1.0],
+        oos_status="insufficient_oos_bars",
+        oos_sharpe=None,
+        oos_max_drawdown=None,
+        oos_stats={"ruined": True},
+    )
+
+    summary = wf_module._summary_from_folds([healthy, ruined])
+
+    assert summary["avg_oos_sharpe"] is None
+    # The undersized fold's own drawdown stays withheld (#133).
+    assert summary["aggregate_oos_max_drawdown"] == pytest.approx(0.005)
+
+
+@pytest.mark.parametrize(("symbol", "periods"), [("BTCUSD", 365.0), ("SPY", 252.0)])
+def test_strategy_walkforward_annualises_the_aggregate_by_asset_class(
+    tmp_path: Path, symbol: str, periods: float
+) -> None:
+    """The value a real run stores on its folds is the one the aggregate reads."""
+    result = wf_module.run_walkforward(
+        strategy="strategies/example.py",
+        engine=_FakeEngine(),
+        symbols=[symbol],
+        timeframe="1d",
+        start="2020-01-01",
+        end="2021-10-01",
+        train_months=12,
+        test_months=3,
+        step_months=3,
+        output_dir=tmp_path / "walkforward_results",
+    )
+
+    folds = result["folds"]
+    assert {fold["oos_stats"]["equity_return_periods_per_year"] for fold in folds} == {periods}
+    # The engine double has a point every few days. A 365-day book counts every
+    # calendar day between them, a 252-day book only its trading days.
+    pooled = []
+    for fold in folds:
+        observed = wf_module._daily_close_series(fold["oos_equity_curve"]).index
+        calendar_days = pd.date_range(observed[0], observed[-1], freq="D")
+        days = [pd.Timestamp(point["time"]) for point in fold["oos_daily_returns"]]
+        if periods == 365.0:
+            assert len(days) == len(calendar_days) - 1  # the first point has no return
+        else:
+            # The last observed day always counts, also on a weekend.
+            assert all(day.weekday() < 5 for day in days[:-1])
+            weekdays = sum(day.weekday() < 5 for day in calendar_days)
+            assert len(observed) < weekdays - 5 <= len(days) <= weekdays + 1
+        pooled.extend(point["return"] for point in fold["oos_daily_returns"])
+    assert result["summary"]["aggregate_oos_sharpe"] == pytest.approx(
+        statistics.mean(pooled) / statistics.stdev(pooled) * math.sqrt(periods), abs=1e-5
+    )
+
+
+class _CurveEngine:
+    """Replays the points of a fixed daily curve that fall into the requested window."""
+
+    name = "fake"
+    default_signal_exit_fill = "next_open"
+
+    def __init__(self, points: list[tuple[pd.Timestamp, float]]) -> None:
+        self._points = points
+
+    def validate_config(self, config: BacktestConfig) -> list[str]:
+        return []
+
+    def run(
+        self, config: BacktestConfig, strategy_path: str, progress_callback=None
+    ) -> BacktestResult:
+        start, end = pd.Timestamp(config.start_date), pd.Timestamp(config.end_date)
+        curve = [
+            EquityPoint(time=time.isoformat(), equity=equity)
+            for time, equity in self._points
+            if start <= time <= end
+        ]
+        return _fake_result(config, strategy_path, 1, curve, {})
+
+
+def _curve_walkforward(
+    tmp_path: Path, symbol: str, *, weekdays: set[int], missing_every: int, end: str
+) -> dict[str, Any]:
+    """Two train months, then two-month folds, over closes at 23:00 on ``weekdays``.
+
+    Every ``missing_every``-th of those days has no point.
+    """
+    moves = (0.011, -0.006, 0.004, -0.009, 0.013, 0.002, -0.003)
+    equity = 100_000.0
+    points = []
+    days = pd.date_range("2024-01-01T23:00:00", end, freq="D", tz="UTC")
+    for index, day in enumerate(day for day in days if day.weekday() in weekdays):
+        equity *= 1.0 + moves[index % len(moves)]
+        if index % missing_every:
+            points.append((day, equity))
+    return wf_module.run_walkforward(
+        strategy="strategies/example.py",
+        engine=_CurveEngine(points),
+        symbols=[symbol],
+        timeframe="1d",
+        start="2024-01-01",
+        end=end,
+        train_months=2,
+        test_months=2,
+        step_months=2,
+        output_dir=tmp_path / "walkforward_results",
+    )
+
+
+_CURVE_BOOKS = pytest.mark.parametrize(
+    ("symbol", "weekdays"),
+    [
+        ("SPY", {0, 1, 2, 3, 4}),
+        # An FX week opens on Sunday evening: that point belongs to Monday's return.
+        ("EURUSD", {0, 1, 2, 3, 4, 6}),
+        ("BTCUSD", {0, 1, 2, 3, 4, 5, 6}),
+    ],
+)
+
+
+@_CURVE_BOOKS
+def test_the_aggregate_of_one_fold_is_the_sharpe_of_that_fold(
+    tmp_path: Path, symbol: str, weekdays: set[int]
+) -> None:
+    """One fold leaves nothing to aggregate, whatever days its data misses (#282)."""
+    result = _curve_walkforward(
+        tmp_path, symbol, weekdays=weekdays, missing_every=6, end="2024-04-30"
+    )
+
+    (fold,) = result["folds"]
+    assert fold["oos_sharpe"]
+    assert result["summary"]["aggregate_oos_sharpe"] == pytest.approx(
+        fold["oos_sharpe"], abs=1e-4
+    )
+
+
+@_CURVE_BOOKS
+def test_the_aggregate_pools_the_daily_returns_the_folds_were_measured_on(
+    tmp_path: Path, symbol: str, weekdays: set[int]
+) -> None:
+    result = _curve_walkforward(
+        tmp_path, symbol, weekdays=weekdays, missing_every=6, end="2024-08-31"
+    )
+
+    folds = result["folds"]
+    assert len(folds) == 3
+    pooled = []
+    for fold in folds:
+        returns = [point["return"] for point in fold["oos_daily_returns"]]
+        periods = fold["oos_stats"]["equity_return_periods_per_year"]
+        # Each fold's list reproduces the Sharpe published for that fold.
+        assert statistics.mean(returns) / statistics.stdev(returns) * math.sqrt(
+            periods
+        ) == pytest.approx(fold["oos_sharpe"], abs=1e-4)
+        pooled.extend(returns)
+    assert result["summary"]["aggregate_oos_sharpe"] == pytest.approx(
+        statistics.mean(pooled) / statistics.stdev(pooled) * math.sqrt(periods), abs=1e-5
+    )
+
+
+def test_a_missing_weekday_keeps_its_move_in_the_aggregate(tmp_path: Path) -> None:
+    """The fall over a day without a bar used to vanish from Sharpe and drawdown."""
+    days = pd.bdate_range("2024-01-01T23:00:00", "2024-04-30", tz="UTC", normalize=False)
+    gap = pd.Timestamp("2024-04-10T23:00:00", tz="UTC")
+    points = [
+        # Up a little every other day, and a tenth lower from the missing day on.
+        (day, (90_000.0 if day > gap else 100_000.0) * (1.001 if index % 2 else 1.0))
+        for index, day in enumerate(days)
+        if day != gap
+    ]
+    result = wf_module.run_walkforward(
+        strategy="strategies/example.py",
+        engine=_CurveEngine(points),
+        symbols=["SPY"],
+        timeframe="1d",
+        start="2024-01-01",
+        end="2024-04-30",
+        train_months=2,
+        test_months=2,
+        step_months=2,
+        output_dir=tmp_path / "walkforward_results",
+    )
+
+    summary = result["summary"]
+    assert summary["aggregate_oos_max_drawdown"] == pytest.approx(0.1, abs=0.002)
+    assert summary["aggregate_oos_sharpe"] < 0
 
 
 def test_strategy_walkforward_builds_rolling_folds_and_summary(tmp_path: Path) -> None:
@@ -610,6 +1014,8 @@ def test_strategy_walkforward_builds_rolling_folds_and_summary(tmp_path: Path) -
 class _FoldRecordingEngine(_FakeEngine):
     """Like _FakeEngine but returns the caller's stats and no equity curve, so
     the canonical-stats recomputation (F15) has a stale value to override."""
+
+    default_signal_exit_fill = "next_open"
 
     def __init__(self, *, stats: dict | None = None) -> None:
         super().__init__()
@@ -718,6 +1124,8 @@ class TestWindowBuilderGuards:
 class _SparseOosEngine(_FakeEngine):
     """Engine whose OOS runs emit only 5 daily equity observations (#133)."""
 
+    default_signal_exit_fill = "next_open"
+
     def run(
         self, config: BacktestConfig, strategy_path: str, progress_callback=None
     ) -> BacktestResult:
@@ -777,6 +1185,62 @@ def test_walkforward_marks_short_oos_window_insufficient(tmp_path: Path) -> None
     assert result["summary"]["n_profitable_folds"] == 0
 
 
+#: Spelled out rather than imported, so dropping a key from the production set fails here.
+_WITHHELD_OOS_KEYS = {
+    "sharpe_ratio",
+    "sharpe",
+    "sortino_ratio",
+    "sortino",
+    "calmar_ratio",
+    "calmar",
+    "max_drawdown_pct",
+    "max_drawdown",
+    "psr",
+    "deflated_sharpe_ratio",
+}
+
+
+class _SparseOosEngineWithRiskMetrics(_SparseOosEngine):
+    """Sparse OOS engine whose stats carry every risk metric that must be withheld."""
+
+    default_signal_exit_fill = "next_open"
+
+    def run(
+        self, config: BacktestConfig, strategy_path: str, progress_callback=None
+    ) -> BacktestResult:
+        result = super().run(config, strategy_path, progress_callback)
+        result.stats = {**result.stats, **dict.fromkeys(_WITHHELD_OOS_KEYS, 0.9)}
+        return result
+
+
+def test_walkforward_withholds_every_risk_metric_the_optimizer_withholds(
+    tmp_path: Path,
+) -> None:
+    """#133: an undersized OOS fold must not leak PSR/DSR through ``oos_stats``.
+
+    The walk-forward fold and the optimizer's final holdout drop the same
+    risk-adjusted ratios: a PSR measured on five daily observations reads as a
+    measured verdict while it is noise.
+    """
+    result = wf_module.run_walkforward(
+        strategy="strategies/example.py",
+        engine=_SparseOosEngineWithRiskMetrics(),
+        symbols=["SPY"],
+        timeframe="1d",
+        start="2020-01-01",
+        end="2021-06-30",
+        train_months=12,
+        test_months=1,
+        step_months=6,
+        output_dir=tmp_path / "walkforward_results",
+    )
+
+    for fold in result["folds"]:
+        assert fold["oos_status"] == "insufficient_oos_bars"
+        assert not _WITHHELD_OOS_KEYS & fold["oos_stats"].keys()
+        assert "total_trades" in fold["oos_stats"]
+
+
 # ─── #431: per-run rule sets ────────────────────────────────────────────────
 
 _WF_RULES = {"loss_breaker": {"daily_loss_fraction": 0.03}}
@@ -785,6 +1249,7 @@ _WF_RULES = {"loss_breaker": {"daily_loss_fraction": 0.03}}
 class _RuledFakeEngine(_FakeEngine):
     supports_rules = True
     supported_rule_names = frozenset({"broker_volume", "loss_breaker"})
+    default_signal_exit_fill = "next_open"
 
 
 def _ruled_walkforward(tmp_path: Path, engine: Any, rules: Any) -> dict:

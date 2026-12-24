@@ -433,6 +433,42 @@ def test_dead_key_refusal_still_fires_for_registry_keys(monkeypatch):
         engine.run(frame, strategy_fn)
 
 
+def test_native_adapter_refuses_a_dead_key_before_loading_the_strategy(
+    monkeypatch, tmp_path
+):
+    """#766: the adapter's static scan refuses on its own. The strategy raises
+    on import, so neither its code nor the runtime backstop above is reached."""
+    import shared.strategy_registry as registry
+    from runner.engines.native_adapter import (
+        NativeAdapter,
+        native_unsupported_signal_key_errors,
+    )
+
+    strategy = tmp_path / "dead_key.py"
+    strategy.write_text(
+        "raise RuntimeError('strategy was imported')\n"
+        "def generate_signals(df, params):\n"
+        "    return df['a'], df['b'], {'entry_stop': df['close']}, []\n"
+    )
+    assert native_unsupported_signal_key_errors(str(strategy)) == []
+
+    monkeypatch.setattr(
+        registry, "VECTORBT_ONLY_SIGNAL_KEYS", frozenset({"entry_stop"})
+    )
+    (error,) = native_unsupported_signal_key_errors(str(strategy))
+    assert "no engine executes: entry_stop" in error
+    config = make_backtest_config(
+        start_date="2024-01-02",
+        end_date="2024-01-05",
+        symbols=["EURUSD"],
+        timeframe="1h",
+        data_dir=str(tmp_path),
+        parameters={"fees": "zero", "slippage": "none"},
+    )
+    with pytest.raises(ValueError, match="no engine executes: entry_stop"):
+        NativeAdapter().run(config, str(strategy))
+
+
 def test_normalize_strategy_output_does_not_refuse_dead_signal_keys():
     """The live internal runner calls ``_normalize_strategy_output``
     directly; the dead-key refusal is a backtest gate and must not fire
@@ -467,19 +503,26 @@ def test_normalize_strategy_output_does_not_refuse_dead_signal_keys():
     assert norm_exits is not None
 
 
-def test_valid_engines_excludes_vectorbt_and_registry_refuses_it():
-    """#484: 'vectorbt' is not selectable anywhere anymore."""
+def test_valid_engines_is_native_only_and_registry_refuses_the_rest():
+    """#318: 'native' is the only selectable engine; removed engines refuse."""
     from shared.constants import VALID_ENGINES
 
-    assert "vectorbt" not in VALID_ENGINES
-    assert set(VALID_ENGINES) == {"native", "lean", "pynecore"}
+    assert set(VALID_ENGINES) == {"native"}
 
     from runner.engines.registry import get_engine
 
-    with pytest.raises(ValueError, match="vectorbt") as exc_info:
-        get_engine("vectorbt")
-    # The error must name the valid engines, not claim vectorbt is available.
-    assert str(exc_info.value).count("vectorbt") == 1
+    for removed in ("vectorbt", "lean", "pynecore", "signal_replay"):
+        with pytest.raises(ValueError, match=removed) as exc_info:
+            get_engine(removed)
+        # The error must name the valid engines, not claim the removed one is available.
+        assert str(exc_info.value).count(removed) == 1
+        assert "Available: native" in str(exc_info.value)
+
+    # #318 pre-mortem: the registry normalizes spelling itself, so a
+    # mixed-case name from an edge guard, a queued child or stored JSON
+    # resolves the same adapter instead of dying in the child.
+    assert get_engine("NATIVE").name == "native"
+    assert get_engine("  Native  ").name == "native"
 
 
 def test_grid_record_defaults_to_native_engine():
@@ -514,25 +557,38 @@ def test_stored_vectorbt_artifact_still_deserializes(tmp_path: Path):
     assert loaded.meta.id == "legacy-vectorbt"
 
 
-def test_removed_engine_is_not_frozen_or_signal_exit_special():
-    """'vectorbt' is gone, not frozen: no deprecation warning, and the
-    signal-exit fill default treats it like any unknown engine."""
-    import warnings
-
-    from runner.engines.base import warn_if_engine_frozen
-    from runner.engines.contract import default_signal_exit_fill_for_engine
-
-    with warnings.catch_warnings(record=True) as caught:
-        warnings.simplefilter("always")
-        warn_if_engine_frozen("vectorbt")
-    assert not [w for w in caught if issubclass(w.category, DeprecationWarning)]
-
-    assert default_signal_exit_fill_for_engine("vectorbt") == "next_open"
-
-
 def test_agent_step_one_prompt_recommends_native_first():
     """#484: the auto-agent's framework menu leads with native."""
     from runner.agent_prompts import step_one_developer_prompt
 
     prompt = step_one_developer_prompt(requested_engine=None)
     assert "native" in prompt
+
+
+def test_native_run_uses_the_parameter_defaults_of_the_loaded_source(
+    monkeypatch, tmp_path: Path
+):
+    """A file swapped right after the load must not change the defaults (#735)."""
+    from runner.engines import native_adapter
+
+    source = (
+        "import pandas as pd\n\n"
+        "STRATEGY_META = {{'parameters': {{'lookback': {lookback}}}}}\n\n\n"
+        "def generate_signals(df, params):\n"
+        "    empty = pd.Series(False, index=df.index)\n"
+        "    return empty, empty, {{}}, []\n"
+    )
+    strategy = tmp_path / "swapped_strategy.py"
+    _write_strategy(strategy, source.format(lookback=1))
+    real_load = native_adapter.load_strategy_module
+
+    def _load_then_swap(path):
+        module = real_load(path)
+        _write_strategy(strategy, source.format(lookback=99))
+        return module
+
+    monkeypatch.setattr(native_adapter, "load_strategy_module", _load_then_swap)
+
+    result = native_adapter.NativeAdapter().run(_native_run_config(tmp_path), str(strategy))
+
+    assert result.meta.parameters["lookback"] == 1

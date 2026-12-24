@@ -29,10 +29,6 @@ def _abs_diff(a: float, b: float) -> float:
     return abs(a - b)
 
 
-def _rel_diff(expected: float, actual: float) -> float:
-    return relative_difference(expected, actual)
-
-
 def _build_field_explanation(field_delta: FieldDelta) -> str:
     """Build a human-readable explanation for a FieldDelta."""
     field = field_delta.field
@@ -126,7 +122,7 @@ class DeltaReportBuilder:
         rel_d: float | None = None
         if _is_numeric(fcr.expected) and _is_numeric(fcr.actual):
             abs_d = _abs_diff(float(fcr.expected), float(fcr.actual))
-            rel_d = _rel_diff(float(fcr.expected), float(fcr.actual))
+            rel_d = relative_difference(float(fcr.expected), float(fcr.actual))
 
         field_delta = FieldDelta(
             field=fcr.field,

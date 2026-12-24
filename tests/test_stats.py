@@ -2,11 +2,15 @@
 
 import ast
 import math
+from dataclasses import fields
 from datetime import datetime, timedelta, timezone
 
 import pytest
 
+from runner import stats as stats_module
 from runner.stats import (
+    STAT_SAMPLE_VALIDITY,
+    StatSampleValidity,
     _daily_returns,
     _daily_returns_from_equity_curve,
     _daily_returns_series_from_equity_curve,
@@ -19,8 +23,16 @@ from runner.stats import (
     _sortino_manual,
     compute_stats,
     compute_stats_for_result,
+    merge_canonical_stats,
 )
-from shared.models import BacktestMeta, BacktestResult, EquityPoint, Trade, TradeExit
+from shared.models import (
+    BacktestMeta,
+    BacktestResult,
+    BacktestStats,
+    EquityPoint,
+    Trade,
+    TradeExit,
+)
 
 # `compute_stats` publishes `cagr` rounded to six decimal places
 # (runner/stats.py: `cagr=round(float(cagr), 6)`), so an exact comparison against
@@ -869,6 +881,38 @@ class TestComputeStatsForResult:
         assert stats["total_pnl"] == 50.0
 
 
+class TestNativeStatsFractionScale:
+    """#318/#672: ``validation/reference.py::FRACTION_SCALE_FRAMEWORKS`` lists
+    ``"native"``, so a stored native artifact's stats must be fraction-scale
+    (0.01 = 1%), never percent-scale. ``merge_canonical_stats`` is the
+    finalisation step every native run goes through
+    (``runner/cli.py``, ``runner/job.py``, ``runner/backtest_grid.py``);
+    pin that it overwrites percent-scale engine stats with fractions."""
+
+    def test_native_result_stats_are_fractions_after_canonical_merge(self):
+        result = BacktestResult(
+            meta=BacktestMeta(
+                id="native-fraction",
+                created_at="2026-01-01T00:00:00Z",
+                engine="native",
+                strategies=["test"],
+                backtest_start="2021-01-01",
+                backtest_end="2021-12-31",
+                initial_capital=100000,
+            ),
+            trades=[_trade(100), _trade(-50)],
+            stats={"win_rate": 50.0, "total_return": 0.05},  # percent-scale junk
+            equity_curve=[
+                EquityPoint(time="2021-01-01", equity=100000),
+                EquityPoint(time="2021-01-02", equity=100100),
+                EquityPoint(time="2021-01-03", equity=100050),
+            ],
+        )
+        merge_canonical_stats(result)
+        assert result.stats["win_rate"] == pytest.approx(0.5)
+        assert result.stats["total_return"] == pytest.approx(0.0005)
+
+
 class TestTotalReturnDefinitionConsistency:
     """Mutation hardening (F17): total_return is the equity-endpoint ratio."""
 
@@ -1094,6 +1138,64 @@ class TestWithoutQuantStats:
             _sortino_manual(returns, 0.04, periods_per_year=periods), abs=1e-4
         )
         assert "sharpe_ratio" not in stats["undefined_metrics"]
+
+    @pytest.mark.parametrize(
+        "returns",
+        [
+            [0.004, 0.012, 0.006, 0.002, 0.003, 0.009, 0.001, 0.002, 0.005, 0.007, 0.011],
+            [0.001] * 11,
+            [0.0] * 11,
+        ],
+        ids=["no_losing_day", "constant_growth", "flat"],
+    )
+    def test_fallback_leaves_the_same_ratios_undefined_as_quantstats(self, monkeypatch, returns):
+        """A ratio without a denominator is undefined, not 0 and not 1e14.
+
+        Runs on a bare install too: there both calls take the fallback path.
+        """
+        kwargs = {
+            "trades": [],
+            "equity_curve": _equity_curve_from_returns(returns),
+            "risk_free_rate": 0.0,
+            "symbols": ["BTCUSD"],
+        }
+
+        default = compute_stats(**kwargs)
+        fallback = self._compute_without_quantstats(monkeypatch, **kwargs)
+
+        for stats in (default, fallback):
+            assert stats["sortino_ratio"] is None
+            assert "sortino_ratio" in stats["undefined_metrics"]
+            if len(set(returns)) == 1:
+                assert stats["sharpe_ratio"] is None
+                assert "sharpe_ratio" in stats["undefined_metrics"]
+        assert fallback["sharpe_ratio"] == default["sharpe_ratio"]
+        assert fallback["undefined_metrics"] == default["undefined_metrics"]
+
+    def test_fallback_publishes_the_same_risk_metrics_as_quantstats(self, monkeypatch):
+        """One definition per metric (#282), also for the skew-sensitive PSR."""
+        pytest.importorskip("quantstats.stats")
+        returns = [0.012, -0.008, 0.004, -0.031, 0.006, 0.002, -0.003, 0.009, 0.001, -0.002, 0.005]
+        kwargs = {
+            "trades": [],
+            "equity_curve": _equity_curve_from_returns(returns),
+            "risk_free_rate": 0.04,
+            "symbols": ["BTCUSD"],
+        }
+
+        with_quantstats = compute_stats(**kwargs)
+        fallback = self._compute_without_quantstats(monkeypatch, **kwargs)
+
+        assert fallback["psr"] is not None
+        for metric in (
+            "sharpe_ratio",
+            "sortino_ratio",
+            "calmar_ratio",
+            "max_drawdown_pct",
+            "psr",
+            "p_value",
+        ):
+            assert fallback[metric] == with_quantstats[metric], metric
 
     def test_fallback_declares_the_ratios_undefined_when_the_clock_is_unparseable(
         self, monkeypatch
@@ -1534,12 +1636,12 @@ def test_psr_formula_rejects_non_finite_inputs():
     """NaN skew/kurtosis must yield None, not a published NaN PSR."""
     import math
 
-    from runner.stats import _psr_formula
+    from runner.stats import psr_formula
 
-    assert _psr_formula(0.5, 0.0, 100, math.nan, 3.0) is None
-    assert _psr_formula(0.5, 0.0, 100, 0.0, math.inf) is None
-    assert _psr_formula(math.nan, 0.0, 100, 0.0, 3.0) is None
-    assert _psr_formula(0.5, 0.0, 100, 0.0, 3.0) is not None
+    assert psr_formula(0.5, 0.0, 100, math.nan, 3.0) is None
+    assert psr_formula(0.5, 0.0, 100, 0.0, math.inf) is None
+    assert psr_formula(math.nan, 0.0, 100, 0.0, 3.0) is None
+    assert psr_formula(0.5, 0.0, 100, 0.0, 3.0) is not None
 
 
 def test_psr_formula_rejects_non_finite_inputs_at_entry():
@@ -1551,10 +1653,10 @@ def test_psr_formula_rejects_non_finite_inputs_at_entry():
     """
     import math
 
-    from runner.stats import _psr_formula
+    from runner.stats import psr_formula
 
-    assert _psr_formula(0.0, 0.0, 100, math.inf, math.inf) is None
-    assert _psr_formula(math.inf, 0.0, 100, 0.0, 3.0) is None
+    assert psr_formula(0.0, 0.0, 100, math.inf, math.inf) is None
+    assert psr_formula(math.inf, 0.0, 100, 0.0, 3.0) is None
 
 
 def test_one_sided_p_value_empty_input_is_conservative_one():
@@ -1574,9 +1676,6 @@ def test_psr_helper_none_result_is_named_undefined(monkeypatch):
     import runner.stats as stats_module
 
     monkeypatch.setattr(stats_module, "_probabilistic_sharpe", lambda *a, **k: None)
-    monkeypatch.setattr(
-        stats_module, "_probabilistic_sharpe_manual", lambda *a, **k: None
-    )
     curve = _equity_curve_from_returns([0.01, -0.02, 0.03, -0.01, 0.02])
 
     stats = compute_stats([], equity_curve=curve)
@@ -1585,3 +1684,265 @@ def test_psr_helper_none_result_is_named_undefined(monkeypatch):
     # is what consumers key on, and .get() reads the absent key as null.
     assert stats.get("psr") is None
     assert "psr" in stats["undefined_metrics"]
+
+
+def test_merge_canonical_stats_overrides_what_the_engine_reported():
+    """A stale engine figure must never be published under a canonical name."""
+    result = BacktestResult(
+        meta=BacktestMeta(id="x", created_at="2021-02-01T00:00:00Z", engine="native"),
+        trades=[],
+        equity_curve=_equity_curve_from_returns([0.012, -0.008, 0.004, -0.011, 0.006]),
+    )
+    canonical = compute_stats_for_result(result)
+    stale = dict.fromkeys(("sharpe_ratio", "total_return", "max_drawdown_pct"), 123.45)
+    result.stats = {**stale, "engine_only": 7}
+
+    merge_canonical_stats(result)
+
+    assert {key: result.stats[key] for key in stale} == {key: canonical[key] for key in stale}
+    assert result.stats["engine_only"] == 7
+
+
+@pytest.mark.parametrize(("count", "defined"), [(9, False), (10, True)])
+def test_psr_needs_ten_returns(count, defined):
+    import pandas as pd
+
+    from runner.stats import _probabilistic_sharpe
+
+    returns = pd.Series([0.01, -0.004, 0.006, -0.002, 0.003] * 2)[:count]
+
+    assert (_probabilistic_sharpe(returns) is not None) is defined
+
+
+@pytest.mark.parametrize("daily_return", [0.001, -0.001, 0.1])
+def test_psr_of_a_constant_return_series_is_undefined(daily_return):
+    """Rounding leaves a constant series a standard deviation around 1e-17, not 0.
+
+    Divided by that, the Sharpe ratio is astronomic and the PSR reads as a
+    measured certainty (or impossibility) for a series without any dispersion.
+    """
+    import pandas as pd
+
+    from runner.stats import _probabilistic_sharpe
+
+    returns = pd.Series([daily_return] * 12)
+    assert 0.0 < float(returns.std()) < 1e-15  # the case an exact zero check misses
+    assert _probabilistic_sharpe(returns) is None
+
+
+def test_moments_of_a_constant_growth_curve_are_undefined():
+    """The deflated Sharpe reads these moments and must agree with the PSR."""
+    from runner.stats import daily_returns_moments
+
+    curve = [
+        EquityPoint(time=f"2024-01-{day:02d}T00:00:00+00:00", equity=10_000 * 1.001**day)
+        for day in range(1, 25)
+    ]
+    assert daily_returns_moments(curve) is None
+
+
+def _recorded_convention(datasets, **context):
+    """Periods and trading dates of January 2024 for a book with these datasets."""
+    meta = {
+        "symbols": list(datasets),
+        "source": "ohlcv",
+        "datasets": {
+            symbol: {"source": source, "asset_class": asset_class}
+            for symbol, (source, asset_class) in datasets.items()
+        },
+        "execution_context": context,
+    }
+    curve = [
+        EquityPoint(time=f"2024-01-{day:02d}T23:00:00+00:00", equity=10_000.0 + day)
+        for day in range(1, 32)
+    ]
+    return _resolve_return_convention(
+        equity_curve=curve, **stats_module.venue_context(meta)
+    )
+
+
+@pytest.mark.parametrize(
+    ("datasets", "context", "periods", "holiday_trades", "saturday_trades"),
+    [
+        ({"A": ("yfinance", "equity")}, {}, 252, False, False),
+        # Two US sources and classes in one book are still one US calendar.
+        ({"A": ("yfinance", "etf"), "B": ("dolthub", "equity")}, {}, 252, False, False),
+        # A venue that is not on US sessions keeps the US holiday a trading day.
+        ({"A": ("yfinance", "equity"), "B": ("dukascopy", "equity")}, {}, 252, True, False),
+        ({"A": ("dukascopy", "equity"), "B": ("other", "equity")}, {}, 252, True, False),
+        ({"A": ("s1", "crypto"), "B": ("s2", "crypto")}, {}, 365, True, True),
+        ({"A": ("s1", "crypto"), "B": ("yfinance", "equity")}, {}, 252, True, True),
+        # A source the run named explicitly wins over the record.
+        ({"A": ("yfinance", "equity")}, {"data_source": "dukascopy"}, 252, True, False),
+        # An unclassified dataset is unknown, never the placeholder "ohlcv".
+        ({"A": ("", "")}, {}, 252, True, False),
+    ],
+)
+def test_every_symbol_keeps_the_calendar_of_its_recorded_dataset(
+    datasets, context, periods, holiday_trades, saturday_trades
+):
+    resolved_periods, dates = _recorded_convention(datasets, **context)
+
+    assert resolved_periods == periods
+    assert (datetime(2024, 1, 15, tzinfo=timezone.utc).date() in dates) is holiday_trades  # MLK Day
+    assert (datetime(2024, 1, 13, tzinfo=timezone.utc).date() in dates) is saturday_trades
+
+
+@pytest.mark.parametrize("record", [None, "yfinance", ["yfinance"], 42])
+def test_an_unreadable_dataset_record_is_unknown(record):
+    meta = {"symbols": ["A"], "source": "ohlcv", "datasets": {"A": record}}
+
+    context = stats_module.venue_context(meta)
+
+    assert context["symbol_venues"] == {"A": (None, None)}
+    assert context["data_source"] is None
+
+
+def test_an_artifact_without_a_record_keeps_the_old_lookup():
+    context = stats_module.venue_context({"symbols": ["A"], "source": "yfinance"})
+
+    assert context["data_source"] == "yfinance"
+    assert context["symbol_venues"] == {}
+
+
+def _result_with_curve(points: list[tuple[str, float]], symbol: str = "SPY") -> BacktestResult:
+    return BacktestResult(
+        meta=BacktestMeta(
+            id="x",
+            created_at="2024-01-01T00:00:00+00:00",
+            engine="native",
+            initial_capital=100.0,
+            data={"symbols": [symbol]},
+        ),
+        trades=[],
+        equity_curve=[EquityPoint(time=time, equity=equity) for time, equity in points],
+        stats={},
+    )
+
+
+def test_daily_returns_for_result_are_the_returns_behind_its_sharpe():
+    """Tuesday has no point and Sunday is no SPY session (#282)."""
+    from runner.stats import daily_returns_for_result
+
+    returns = daily_returns_for_result(
+        _result_with_curve(
+            [
+                ("2024-01-05T21:00:00+00:00", 100.0),
+                ("2024-01-07T21:00:00+00:00", 101.0),
+                ("2024-01-08T21:00:00+00:00", 102.0),
+                ("2024-01-10T21:00:00+00:00", 51.0),
+            ]
+        )
+    )
+
+    assert returns is not None
+    assert [day.date().isoformat() for day in returns.index] == [
+        "2024-01-08",
+        "2024-01-09",
+        "2024-01-10",
+    ]
+    assert returns.tolist() == pytest.approx([0.02, 0.0, -0.5])
+
+
+def test_daily_returns_for_result_end_at_ruin():
+    from runner.stats import daily_returns_for_result
+
+    returns = daily_returns_for_result(
+        _result_with_curve(
+            [
+                ("2024-01-08T21:00:00+00:00", 100.0),
+                ("2024-01-09T21:00:00+00:00", 0.0),
+                ("2024-01-10T21:00:00+00:00", 80.0),
+            ]
+        )
+    )
+
+    assert returns is not None
+    assert returns.tolist() == [-1.0]
+
+
+@pytest.mark.parametrize(
+    "points",
+    [
+        [],
+        [("2024-01-08T21:00:00+00:00", 100.0)],
+        [("bar-1", 100.0), ("bar-2", 101.0), ("bar-3", 99.0)],
+    ],
+    ids=["empty", "one_point", "no_clock"],
+)
+def test_a_result_without_dated_returns_has_none(points):
+    from runner.stats import daily_returns_for_result
+
+    assert daily_returns_for_result(_result_with_curve(points)) is None
+
+
+# ─── #695: every published metric declares whether a short sample can carry it ───
+
+#: Three weeks of returns, so that ``psr`` (ten or more) is measured.
+_CURVE = _equity_curve_from_returns([0.012, -0.008, 0.004, -0.011, 0.006, 0.002, -0.003] * 3)
+
+#: One input per branch of ``compute_stats``: a key published on one path only
+#: still has to be declared.
+_CLASSIFICATION_INPUTS = {
+    "empty": {"trades": []},
+    "trades_and_curve": {
+        "trades": [_trade(100, holding_bars=3), _trade(-50, holding_bars=2)],
+        "equity_curve": _CURVE,
+    },
+    "trades_only": {"trades": [_trade(100), _trade(-50)]},
+    "curve_only": {"trades": [], "equity_curve": _CURVE},
+    "one_point_curve": {"trades": [], "equity_curve": _CURVE[:1]},
+    "ruined": {
+        "trades": [_trade(-100_000)],
+        "equity_curve": _equity_curve_from_returns([0.01, -1.0]),
+    },
+    "no_readable_clock": {
+        "trades": [],
+        "equity_curve": [
+            EquityPoint(time=f"bar-{index}", equity=point.equity)
+            for index, point in enumerate(_CURVE)
+        ],
+    },
+}
+
+
+@pytest.mark.parametrize("name", _CLASSIFICATION_INPUTS)
+def test_every_emitted_stat_declares_its_sample_validity(name):
+    emitted = set(compute_stats(**_CLASSIFICATION_INPUTS[name]))
+
+    assert emitted - STAT_SAMPLE_VALIDITY.keys() == set(), (
+        "compute_stats publishes keys without a declared sample validity; add "
+        "them to runner/stats.py::STAT_SAMPLE_VALIDITY and decide whether an "
+        "undersized out-of-sample holdout may show them"
+    )
+
+
+def test_every_backtest_stats_field_declares_its_sample_validity():
+    """Also covers a field ``to_dict`` publishes only conditionally."""
+    names = {field.name for field in fields(BacktestStats)} - {"extras"}
+
+    assert names - STAT_SAMPLE_VALIDITY.keys() == set()
+
+
+def test_no_sample_validity_is_declared_for_a_stat_nobody_emits():
+    emitted = set().union(
+        *(compute_stats(**kwargs) for kwargs in _CLASSIFICATION_INPUTS.values())
+    )
+
+    assert STAT_SAMPLE_VALIDITY.keys() - emitted == set()
+
+
+def test_the_open_withholding_decision_covers_exactly_these_stats():
+    """#695 decision 1: sample-size dependent, but still published today."""
+    undecided = {
+        key
+        for key, validity in STAT_SAMPLE_VALIDITY.items()
+        if validity is StatSampleValidity.SAMPLE_SIZE_DEPENDENT_UNDECIDED
+    }
+
+    assert undecided == {
+        "p_value",
+        "max_drawdown_realized_pct",
+        "cagr",
+        "max_drawdown_duration",
+    }

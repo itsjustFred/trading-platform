@@ -28,15 +28,6 @@ from validation.risk.percent_risk import PercentRiskConfig
 logger = logging.getLogger(__name__)
 
 
-def _pct_diff(a: float, b: float) -> float:
-    """Relative difference against the expected (reference) value (#128).
-
-    The old ``max(|a|, |b|)`` denominator halved real drift (100 -> 200 read
-    as 50%, not 100%). Shares one rule with the readiness validator.
-    """
-    return abs_pct_diff(a, b)
-
-
 def _abs_diff(a: float, b: float) -> float:
     return abs(a - b)
 
@@ -350,7 +341,7 @@ class RiskComparator:
                 ),
             )
 
-        diff_pct = _pct_diff(expected, actual)
+        diff_pct = abs_pct_diff(expected, actual)
         diff_abs = _abs_diff(expected, actual)
         passed_pct = diff_pct <= tolerance_pct
         passed_abs = True if tolerance_abs is None else diff_abs <= tolerance_abs

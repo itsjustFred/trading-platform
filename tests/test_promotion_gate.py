@@ -18,13 +18,13 @@ from typing import Any
 
 import pytest
 
-from live_runner import promotion as live_promotion
-from live_runner.promotion import (
+from runner import promotion_enforcement
+from runner.promotion_cli import record_promotion
+from runner.promotion_enforcement import (
     deployment_promotion_target,
     enforce_promotion_gate,
     is_real_money,
 )
-from runner.promotion_cli import record_promotion
 from runner.promotion_gate import (
     LEDGER_VERSION,
     InvalidPromotionError,
@@ -163,7 +163,7 @@ def good_evidence(
             report_sha256=_sha256(paper_report),
         ),
         parity=ParityEvidence(
-            reference="lean",
+            reference="external_framework",
             deviations={"total_return": 0.01} if deviations is None else deviations,
             report_file=parity_report.name,
             report_path=recorded_evidence_path(parity_report),
@@ -255,7 +255,7 @@ def test_strategy_target_rejects_reserved_aux_dir_name(tmp_path: Path) -> None:
     Discovery ignores ``strategies/<aux>/`` material, so promotion must refuse
     the same names instead of loading code the registry would never list.
     """
-    from live_runner.promotion import PromotionTargetError, strategy_target
+    from runner.promotion_enforcement import PromotionTargetError, strategy_target
 
     root = tmp_path / "strategies"
     reserved = root / "reference"
@@ -272,7 +272,7 @@ def test_strategy_target_rejects_symlinked_strategy_dir(tmp_path: Path) -> None:
     Discovery resolves candidates and skips anything escaping the strategies
     tree; promotion must apply the same containment before loading code.
     """
-    from live_runner.promotion import PromotionTargetError, strategy_target
+    from runner.promotion_enforcement import PromotionTargetError, strategy_target
 
     root = tmp_path / "strategies"
     root.mkdir()
@@ -287,7 +287,7 @@ def test_strategy_target_rejects_symlinked_strategy_dir(tmp_path: Path) -> None:
 
 def test_strategy_target_rejects_dir_symlinked_into_aux_dir(tmp_path: Path) -> None:
     """A strategy dir aliasing auxiliary material must not be promoted."""
-    from live_runner.promotion import PromotionTargetError, strategy_target
+    from runner.promotion_enforcement import PromotionTargetError, strategy_target
 
     root = tmp_path / "strategies"
     aux = root / "foo" / "reference"
@@ -304,7 +304,7 @@ def use_strategies_dir(tmp_path: Path, monkeypatch: pytest.MonkeyPatch) -> Path:
     root = tmp_path / "strategies"
     make_strategy(root)
     # The enforcement resolves strategies against the repository tree; point it here.
-    monkeypatch.setattr(live_promotion, "DEFAULT_STRATEGIES_DIR", root)
+    monkeypatch.setattr(promotion_enforcement, "DEFAULT_STRATEGIES_DIR", root)
     return root
 
 
@@ -320,7 +320,7 @@ def bots_root(tmp_path: Path, monkeypatch: pytest.MonkeyPatch) -> Path:
     root = make_signal_bots_root(tmp_path / "signal_bots")
     monkeypatch.setattr(registry, "_ROOT", root)
     # The throwaway bot tree sits in a throwaway repository: imports resolve there.
-    monkeypatch.setattr(live_promotion, "REPOSITORY_ROOT", tmp_path)
+    monkeypatch.setattr(promotion_enforcement, "REPOSITORY_ROOT", tmp_path)
     return root
 
 
@@ -908,7 +908,7 @@ def test_editing_a_module_the_processor_imports_makes_the_bot_experimental(
 
 def test_nitro_is_bound_to_the_ramjet_processor_it_imports() -> None:
     """Nitro imports ramjet's processor, so a ramjet edit must not leave nitro promoted."""
-    from live_runner.promotion import signal_bot_target
+    from runner.promotion_enforcement import signal_bot_target
 
     nitro = signal_bot_target("nitro")
     assert "signal_bots/ramjet/processor.py" in nitro.parameters["imported_modules_sha256"]
@@ -918,7 +918,7 @@ def test_signal_bot_variants_sharing_a_module_are_promoted_separately(bots_root:
     (bots_root / "rocketfuel").mkdir()
     (bots_root / "rocketfuel" / "processor.py").write_text("x = 1\n", encoding="utf-8")
     (bots_root / "rocketfuel" / "config.yaml").write_text("rocket_fuel: {}\n", encoding="utf-8")
-    from live_runner.promotion import signal_bot_target
+    from runner.promotion_enforcement import signal_bot_target
 
     longs = signal_bot_target("rocketfuel_longsonly")
     both = signal_bot_target("rocketfuel_longandshort")
@@ -1001,7 +1001,7 @@ def test_editing_a_processor_parent_package_init_makes_the_bot_experimental(
 def test_the_gate_and_the_model_resolve_the_same_processor() -> None:
     """The promotion gate and the deployment model share one processor resolver:
     the daemon's Discord dispatch that used to hold a second copy is gone."""
-    from live_runner.promotion import deployment_signal_processor_name
+    from runner.promotion_enforcement import deployment_signal_processor_name
 
     deployment = strategy_deployment(settings={"signal_processor": " RamJet "})
     assert deployment_signal_processor_name(deployment) == "ramjet"
@@ -1031,7 +1031,7 @@ def _cli_args(tmp_path: Path, **overrides: Any) -> argparse.Namespace:
         "paper_end": (now - timedelta(days=1)).isoformat(),
         "paper_trades": 35,
         "paper_report": str(paper_report),
-        "parity_reference": "lean",
+        "parity_reference": "external_framework",
         "parity_deviation": ["total_return=0.01", "sharpe=0.015"],
         "parity_report": str(parity_report),
     }
@@ -1104,7 +1104,7 @@ def test_cli_promote_command_is_registered_and_exits_non_zero_on_refusal(
             "--paper-account-id", "paper-1", "--paper-broker", "ctrader",
             "--paper-start", args.paper_start, "--paper-end", args.paper_end,
             "--paper-trades", "1", "--paper-report", args.paper_report,
-            "--parity-reference", "lean", "--parity-deviation", "total_return=0.01",
+            "--parity-reference", "external_framework", "--parity-deviation", "total_return=0.01",
             "--parity-report", args.parity_report]
     parsed = build_parser().parse_args(argv)
     with pytest.raises(SystemExit) as excinfo:

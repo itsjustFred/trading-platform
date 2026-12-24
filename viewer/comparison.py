@@ -11,6 +11,11 @@ from __future__ import annotations
 import math
 from typing import Any
 
+import pandas as pd
+
+from runner.stats import compute_stats
+from shared.models import EquityPoint, resolve_defined_stat
+
 
 def compute_returns(values: list[float]) -> list[float]:
     """Period-over-period returns from an equity series."""
@@ -84,33 +89,50 @@ def compute_combined_equity(
     ]
 
 
+def _equity_points(curve: list[list]) -> list[EquityPoint]:
+    """``[time, value]`` pairs as equity points; the viewer's times are Unix seconds."""
+    return [
+        EquityPoint(
+            time=(
+                pd.Timestamp(time, unit="s", tz="UTC").isoformat()
+                if isinstance(time, (int, float))
+                else time
+            ),
+            equity=value,
+        )
+        for time, value in curve
+    ]
+
+
+def _rounded(value: float | None, digits: int) -> float | None:
+    return None if value is None else round(value, digits)
+
+
 def compute_combined_stats(
     dates: list[str],
     vals_a: list[float],
     vals_b: list[float],
     combined_equity: list[list],
+    *,
+    symbols: list[str] | None = None,
 ) -> dict[str, Any]:
-    """Stats for the combined 50/50 portfolio."""
+    """Stats for the combined 50/50 portfolio.
+
+    Sharpe, Sortino and drawdown come from ``runner/stats.py::compute_stats``,
+    the same definition the single backtests report: daily returns, whatever
+    the bar size of the curves, annualised for the asset class of ``symbols``.
+    A ratio that is not defined for the curve is ``None``, and so are Sharpe
+    and Sortino without ``symbols``: the annualisation would be a guess.
+    """
     combined_vals = [v for _, v in combined_equity]
     if not combined_vals:
         return {"errors": ["No overlapping dates"]}
 
-    combined_rets = compute_returns(combined_vals)
+    canonical = compute_stats([], equity_curve=_equity_points(combined_equity), symbols=symbols)
+    sharpe = resolve_defined_stat(canonical, "sharpe_ratio") if symbols else None
+    sortino = resolve_defined_stat(canonical, "sortino_ratio") if symbols else None
+    max_dd = resolve_defined_stat(canonical, "max_drawdown_pct")
 
-    # Sharpe (annualized, ~252 trading days)
-    if combined_rets:
-        mean_r = sum(combined_rets) / len(combined_rets)
-        std_r = math.sqrt(sum((r - mean_r) ** 2 for r in combined_rets) / len(combined_rets))
-        sharpe = (mean_r / std_r * math.sqrt(252)) if std_r > 0 else 0.0
-    else:
-        sharpe = 0.0
-        mean_r = 0.0
-
-    # Max drawdown
-    dd_series = compute_drawdown_pct(combined_vals)
-    max_dd = min(dd_series) if dd_series else 0.0
-
-    # Correlations
     dd_a = compute_drawdown_pct(vals_a)
     dd_b = compute_drawdown_pct(vals_b)
     dd_corr = pearson_correlation(dd_a, dd_b)
@@ -119,21 +141,12 @@ def compute_combined_stats(
     returns_b = compute_returns(vals_b)
     return_corr = pearson_correlation(returns_a, returns_b)
 
-    # Net return
     net_return = (combined_vals[-1] - combined_vals[0]) / combined_vals[0] if combined_vals else 0.0
 
-    # Sortino
-    if combined_rets:
-        downside = [r for r in combined_rets if r < 0]
-        downside_std = math.sqrt(sum(r**2 for r in downside) / len(downside)) if downside else 0.0
-        sortino = (mean_r / downside_std * math.sqrt(252)) if downside_std > 0 else 0.0
-    else:
-        sortino = 0.0
-
     return {
-        "sharpe": round(sharpe, 3),
-        "sortino": round(sortino, 3),
-        "max_drawdown": round(max_dd, 4),
+        "sharpe": _rounded(sharpe, 3),
+        "sortino": _rounded(sortino, 3),
+        "max_drawdown": _rounded(max_dd, 4),
         "net_return_pct": round(net_return * 100, 3),
         "correlation_drawdown": round(dd_corr, 4),
         "correlation_returns": round(return_corr, 4),
@@ -167,7 +180,12 @@ def _fill_combined_view(
         return
 
     combined_eq = compute_combined_equity(dates, vals_a, vals_b)
-    combined_stats = compute_combined_stats(dates, vals_a, vals_b, combined_eq)
+    # One backtest without symbols leaves the asset class of the pair unknown.
+    known = all(s.get("symbols") for s in strategies)
+    symbols = [symbol for s in strategies for symbol in s["symbols"]] if known else None
+    combined_stats = compute_combined_stats(
+        dates, vals_a, vals_b, combined_eq, symbols=symbols
+    )
     combined_view["combined_equity_curve"] = combined_eq
     combined_view["combined_stats"] = combined_stats
 
@@ -184,6 +202,7 @@ def compare_backtests(strategies: list[dict[str, Any]]) -> dict[str, Any]:
         - drawdown_curve: [[time_str, dd_pct], ...]  (optional, computed if missing)
         - stats: dict
         - trades: dict (summary)
+        - symbols: list of str (optional; picks the annualisation convention)
 
     Returns
     -------

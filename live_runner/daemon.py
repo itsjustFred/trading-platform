@@ -46,7 +46,6 @@ from live_runner.account_order_lock import (
 from live_runner.account_routing import validate_live_account_routes
 from live_runner.accounts_env import (
     DEFAULT_ACCOUNTS_ENV,
-    parse_bool_env,
 )
 from live_runner.accounts_env import (
     load as load_accounts_env_values,
@@ -66,10 +65,6 @@ from live_runner.base_adapter import (
     EXIT_ONLY_RISK_SIZING_MODE,
     EXIT_REPROTECTION_METADATA_KEY,
     LIVE_QUOTE_FUTURE_SKEW_SECONDS,
-    QUOTE_TIME_RULE_IN_FUTURE,
-    QUOTE_TIME_RULE_INVALID,
-    QUOTE_TIME_RULE_MISSING,
-    QUOTE_TIME_RULE_STALE,
     BaseLiveAdapter,
     BrokerOrderRejectedError,
     ControlOutcome,
@@ -78,22 +73,28 @@ from live_runner.base_adapter import (
     adapter_implements,
     coerce_positive_live_qty,  # noqa: F401 - entry gate delegates via daemon attrs
     is_order_not_submitted,
-    is_unbounded_tp,  # noqa: F401 - entry gate delegates via daemon attrs
     live_quote_time_rule,
     order_not_submitted,
+    read_account_type,
     read_adapter_qty_tolerance,
     validate_live_quote_prices,
 )
 from live_runner.broker_reconciliation import run_broker_reconciliation_loop
 from live_runner.brokers import find_broker_spec
-from live_runner.brokers.ctrader import resolve_credentials as _resolve_ctrader_credentials_impl
+from live_runner.brokers.ctrader import REFRESH_TOKEN_ENV
+from live_runner.brokers.ctrader import resolve_credentials as _resolve_ctrader_credentials
 from live_runner.control_state import (
     clear_live_deployment_stopped_enforced,
     list_live_loss_breaker_states,
     list_stopped_enforced_deployment_ids,
     mark_live_deployment_stopped_enforced,
 )
-from live_runner.ctrader_adapter import CTraderAuthTerminalError
+from live_runner.ctrader_adapter import (
+    CTraderApiError,
+    CTraderAuthTerminalError,
+    CTraderLiveAdapter,
+    _is_terminal_auth_error,
+)
 from live_runner.daemon_supervisor import (
     ShutdownBudgetError,
     WorkerJoinTimeout,
@@ -113,7 +114,11 @@ from live_runner.deployment_policy import (
     normalize_signal_source,
     untradeable_signal_source_reason,
 )
-from live_runner.deployment_validation import validate_deployment
+from live_runner.deployment_validation import (
+    validate_deployment,
+    validate_live_deployment_trailing_mode,
+    validate_signal_processor_config,
+)
 from live_runner.deployments_store import (
     LIVE_DISPATCH_ENTRY_STATUSES,
     LIVE_DISPATCH_EXIT_STATUSES,
@@ -138,6 +143,7 @@ from live_runner.exit_signals import (
     ensure_ledgers_match_broker,
     exit_instruction_from_metadata,
     exit_intent_metadata,
+    floor_exit_qty_to_step,
     is_exit_intent,
     is_exit_order,
     resolve_exit_order,
@@ -185,8 +191,9 @@ from live_runner.loss_breaker import (
     account_loss_breaker_scope,  # noqa: F401 - entry gate delegates via daemon attrs
     deployment_loss_breaker_limits,  # noqa: F401 - entry gate delegates via daemon attrs
     deployment_loss_breaker_scope,
-    forget_unusable_quote_gap,
+    forget_pnl_unmeasurable_page_gaps,
     observe_account_loss_breaker_equity,
+    refuse_entry_if_loss_breaker_latched,
     refuse_entry_if_loss_breaker_tripped,  # noqa: F401 - entry gate delegates via daemon attrs
     set_accounts_env_file,
 )
@@ -200,10 +207,6 @@ from live_runner.pre_submit_caps import (
     PRE_SUBMIT_CAPS_FETCH_TIMEOUT_SECONDS,  # noqa: F401 - entry gate delegates via daemon attrs
     enforce_pre_submit_caps,  # noqa: F401 - entry gate delegates via daemon attrs
     safe_max_leverage,  # noqa: F401 - entry gate delegates via daemon attrs
-)
-from live_runner.promotion import (
-    enforce_promotion_gate,  # noqa: F401 - entry gate delegates via daemon attrs
-    is_real_money,  # noqa: F401 - entry gate delegates via daemon attrs
 )
 from live_runner.protective_stop_maintenance import (
     run_protective_stop_maintenance_loop,
@@ -252,20 +255,28 @@ from risk.live import (
     entry_gate_settings,
     resolve_live_levels,
 )
-from risk.models import realized_risk_amount, realized_risk_percent
+from risk.models import (
+    is_unbounded_tp,  # noqa: F401 - entry gate delegates via daemon attrs
+    realized_risk_amount,
+    realized_risk_percent,
+)
 from risk.signal_levels import (
     UnknownSignalLevelKeysError,
     unknown_level_keys,  # noqa: F401 - entry gate delegates via daemon attrs
 )
+from runner.promotion_enforcement import (
+    enforce_promotion_gate,  # noqa: F401 - entry gate delegates via daemon attrs
+    is_real_money,  # noqa: F401 - entry gate delegates via daemon attrs
+)
 from scheduler.scheduler import ServiceScheduler
 from shared.alerts import SHUTDOWN_FLUSH_SECONDS, close_alert_sink, install_alert_sink
 from shared.alpaca_symbols import crypto_pair_key
+from shared.booleans import parse_bool_env
 from shared.constants import normalize_timeframe
 from shared.db.core import DatabaseFileUnresolvableError
 from shared.fill_keys import canonical_utc_timestamp
 from shared.heartbeat import run_heartbeat_loop, stop_heartbeat
 from shared.logging import ensure_log_dir, get_logger
-from shared.lot_grid import floor_qty_to_step
 from shared.models import (
     LiveAccountConfig,
     LiveBalanceRecord,
@@ -289,7 +300,6 @@ from shared.single_instance import (
 from shared.trailing import (
     ANY_BROKER,
     TRAILING_SL_CONFIG_METADATA_KEY,  # noqa: F401 - entry gate delegates via daemon attrs
-    validate_live_deployment_trailing_mode,
     validate_trailing_sl_config,  # noqa: F401 - entry gate delegates via daemon attrs
 )
 
@@ -300,7 +310,16 @@ from shared.trailing import (
 # neither Sentry nor the filesystem.
 logger = get_logger("live-runner")
 
-_ACCOUNT_NOT_AUTHORIZED_LOG = "Account %s not authorized for token, skipping"
+_ACCOUNT_NOT_AUTHORIZED_LOG = (
+    "Account %s not authorized for token; blocked and retried with a backoff"
+)
+# Not named after cTrader: an "unauthorized" answer from Alpaca takes the same
+# block and backoff.
+_ACCOUNT_AUTH_OUTAGE_LOG = (
+    "The broker keeps refusing an account; it is neither traded nor monitored "
+    "until a retry succeeds"
+)
+_ACCOUNT_AUTH_OUTAGE_OVER_LOG = "The broker accepts the account again"
 
 BALANCE_POLL_INTERVAL_SECONDS = 60
 DEPLOYMENT_POLL_INTERVAL_SECONDS = 10
@@ -353,6 +372,10 @@ def initialize_runtime() -> None:
 
 def _is_terminal_ctrader_runtime_error(exc: BaseException | str) -> bool:
     if isinstance(exc, CTraderAuthTerminalError):
+        return True
+    if isinstance(exc, CTraderApiError) and _is_terminal_auth_error(
+        exc.error_code, str(exc)
+    ):
         return True
     message = str(exc).strip().lower()
     if not message:
@@ -505,12 +528,6 @@ def _recover_failed_services() -> list[Service]:
     return list_services()
 
 
-def _resolve_ctrader_credentials(
-    env_values: Mapping[str, str],
-) -> tuple[str, str, str, str, bool] | None:
-    return _resolve_ctrader_credentials_impl(env_values)
-
-
 def _ctrader_credentials_signature(env_values: Mapping[str, str]) -> str:
     credentials = _resolve_ctrader_credentials(env_values)
     if credentials is None:
@@ -552,15 +569,35 @@ def _refresh_ctrader_blocked_state_for_accounts(
         changed_account_ids.add(account_id)
         if account_id in runtime.ctrader_auth_blocked_accounts:
             logger.info(
-                "cTrader account credentials changed; clearing auth block",
+                "cTrader account credentials changed; releasing auth block",
                 extra={"data": {"account_id": account_id}},
             )
-        runtime.clear_ctrader_block(account_id)
+        # Released, not cleared: the change can be our own token refresh, made
+        # while the broker was refusing this account. A reset failure count
+        # would restart the backoff, and refresh again, on every attempt.
+        runtime.release_ctrader_block(account_id)
+        runtime.allow_refresh_for_entered_credentials(
+            account_id, str(env_values.get(REFRESH_TOKEN_ENV) or "").strip()
+        )
     return changed_account_ids
 
 
 def _clear_ctrader_blocked_state(account_id: str) -> None:
     current_runtime().clear_ctrader_block(account_id)
+
+
+def _forget_unneeded_ctrader_outages(needed_account_ids: set[str]) -> None:
+    """Drop the refusal history of accounts no deployment needs any more.
+
+    Without an adapter, ``_disconnect_inactive_adapters`` never sees them. A
+    deployment started later would inherit the old outage: a long first wait,
+    and no page because that outage already had one. ``needed_account_ids`` has
+    to include the blocked accounts that are still needed.
+    """
+    for account_id in (
+        current_runtime().ctrader_auth_failure_counts.keys() - needed_account_ids
+    ):
+        _clear_ctrader_blocked_state(account_id)
 
 
 def _block_ctrader_account(account_id: str, exc: BaseException | str) -> None:
@@ -569,7 +606,54 @@ def _block_ctrader_account(account_id: str, exc: BaseException | str) -> None:
     ):
         return
     reason = str(exc).strip() or "cTrader authorization failed"
-    current_runtime().block_ctrader_account(account_id, reason)
+    if current_runtime().block_ctrader_account(account_id, reason):
+        logger.error(
+            _ACCOUNT_AUTH_OUTAGE_LOG,
+            extra={
+                "data": {
+                    "account_id": account_id,
+                    "alert": "account_auth_outage",
+                    "error": reason,
+                }
+            },
+        )
+
+
+async def _release_due_ctrader_blocks(
+    active_tasks: dict[str, asyncio.Task[None]],
+) -> None:
+    """Let auth-blocked accounts try to connect again once their backoff is over.
+
+    A listener that is still running belongs to the adapter the block
+    discarded. It ends here: ``_start_missing_tasks`` would take it for the
+    listener of the account's next adapter and leave that one without any.
+    """
+    released = current_runtime().release_due_ctrader_blocks()
+    for account_id in released:
+        logger.info(
+            "cTrader auth block backoff elapsed; retrying the account",
+            extra={"data": {"account_id": account_id}},
+        )
+    await _cancel_listener_tasks(released, active_tasks)
+
+
+async def _cancel_listener_tasks(
+    account_ids: Iterable[str], active_tasks: dict[str, asyncio.Task[None]]
+) -> None:
+    """Cancel the accounts' execution listeners and wait until they ended.
+
+    A listener that already ended stays in the map: its exception is logged by
+    ``_cleanup_finished_listener_tasks``.
+    """
+    cancelled_tasks: list[asyncio.Task[None]] = []
+    for account_id in sorted(account_ids):
+        task = active_tasks.get(account_id)
+        if task is not None and not task.done():
+            del active_tasks[account_id]
+            task.cancel()
+            cancelled_tasks.append(task)
+    if cancelled_tasks:
+        await asyncio.gather(*cancelled_tasks, return_exceptions=True)
 
 
 def _risk_config_for_deployment(deployment: LiveDeploymentConfig) -> RiskConfig:
@@ -801,6 +885,19 @@ class PositionLimitError(ValueError):
         )
 
 
+class UnmeasurablePositionsError(ValueError):
+    """A configured position cap has no position count to check (#610)."""
+
+
+def configured_position_caps(settings: Mapping[str, Any] | None) -> list[str]:
+    """The position-cap keys the deployment's ``settings`` set explicitly.
+
+    The built-in ``max_positions`` default does not count as configured.
+    """
+    values = settings or {}
+    return [key for key in _CAP_KEYS.values() if values.get(key) is not None]
+
+
 def _check_position_caps(
     signal: LiveSignal,
     deployment: LiveDeploymentConfig,
@@ -937,7 +1034,9 @@ def size_live_signal_for_submission(
             only production caller, always passes a broker-resolved value.
         current_positions: Open-position count from the broker. ``None`` when
             the broker cannot report positions; the payload's
-            ``current_positions`` is never used in its place.
+            ``current_positions`` is never used in its place. The entry gate
+            refuses that case before sizing if a position cap is configured
+            (#610).
         deployment_positions: Open positions charged to THIS deployment
             (#422), from ``_deployment_open_positions_count`` - attributed
             plus unclassifiable on a shared hedged book. ``None`` only
@@ -1080,14 +1179,10 @@ _ENTRY_QUOTE_METADATA_KEYS = (
 )
 
 #: Rejection rules of the entry-deviation gate, checked in this order. Quote
-#: freshness comes first: a quote that is not current says nothing about where
-#: the market is, so no price rule may be judged on it. The crossed-level rules
-#: come next: they name the more specific problem when the quote has also moved
-#: further than the deviation limit.
-ENTRY_GATE_RULE_QUOTE_TIME_MISSING = QUOTE_TIME_RULE_MISSING
-ENTRY_GATE_RULE_QUOTE_TIME_INVALID = QUOTE_TIME_RULE_INVALID
-ENTRY_GATE_RULE_QUOTE_TIME_IN_FUTURE = QUOTE_TIME_RULE_IN_FUTURE
-ENTRY_GATE_RULE_QUOTE_STALE = QUOTE_TIME_RULE_STALE
+#: freshness (the ``QUOTE_TIME_RULE_*`` rules) comes first: a quote that is not
+#: current says nothing about where the market is, so no price rule may be
+#: judged on it. The crossed-level rules come next: they name the more specific
+#: problem when the quote has also moved further than the deviation limit.
 ENTRY_GATE_RULE_AT_STOP_LOSS = "quote_at_or_beyond_stop_loss"
 ENTRY_GATE_RULE_AT_TAKE_PROFIT = "quote_at_or_beyond_take_profit"
 ENTRY_GATE_RULE_TOWARD_STOP_LOSS = "deviation_toward_stop_loss"
@@ -1619,17 +1714,7 @@ def _round_exit_qty_to_adapter_step(
         raise ValueError(
             f"exit quantity step for {symbol} must be a number, got {step_raw!r}"
         )
-    step = float(step_raw)
-    rounded = floor_qty_to_step(qty, step)
-    if rounded <= 0.0:
-        raise ExitBelowStepError(
-            f"Exit for {symbol} ignored: the requested {qty:g} is below the "
-            f"instrument's quantity step {step:g}; closing one step would close more "
-            "than this deployment owns or was asked to close.",
-            requested_qty=qty,
-            qty_step=step,
-        )
-    return rounded
+    return floor_exit_qty_to_step(symbol, qty=qty, step=float(step_raw))
 
 
 def _log_exit_below_step(
@@ -1763,37 +1848,6 @@ async def _ensure_no_exit_in_flight(
     ]
 
 
-async def _adapter_account_type(adapter: BaseLiveAdapter) -> str | None:
-    """The adapter's reported account type, or ``None`` when unreadable.
-
-    ``None`` covers every non-answer: the adapter has no ``account_type``,
-    the read raised, or it returned nothing usable. Any caching of an
-    unreadable read is the adapter's own responsibility
-    (``CTraderLiveAdapter`` negatively caches for ``_ACCOUNT_TYPE_RETRY_SECONDS``);
-    this probe calls ``account_type()`` on every pass and does not cache
-    itself.
-    """
-    if not adapter_implements(adapter, BaseLiveAdapter.account_type):
-        return None
-    try:
-        account_type = await adapter.account_type()
-    except NotImplementedError:
-        return None
-    except Exception as exc:  # except-kind: money-decision
-        # WARNING, not ERROR: this probe runs on every caller (exit sizing
-        # included), so during a broker outage the ERROR channel would fill
-        # with retries of one transient read. The scoped-STOPPED path still
-        # emits its own once-per-episode ERROR via the refusal alert.
-        logger.warning(
-            "account_type() raised during the hedged-account check; treating "
-            "the account as unproven",
-            extra={"data": {"adapter": type(adapter).__name__, "error": repr(exc)}},
-        )
-        return None
-    normalized = str(account_type or "").strip()
-    return normalized or None
-
-
 async def _adapter_proven_hedged(adapter: BaseLiveAdapter) -> bool:
     """Whether ``account_type()`` proves the account hedges positions (#422).
 
@@ -1802,7 +1856,7 @@ async def _adapter_proven_hedged(adapter: BaseLiveAdapter) -> bool:
     a non-hedging account all answer ``False`` - the netted sizing behaviour
     then applies unchanged.
     """
-    return await _adapter_account_type(adapter) == "hedged"
+    return await read_account_type(adapter) == "hedged"
 
 
 def _pending_exit_position_id(row: Mapping[str, Any]) -> int | None:
@@ -2788,9 +2842,10 @@ async def _deployment_open_positions_count(
     """This deployment's open-position count and how it was measured (#422).
 
     The count is ``None`` when the account count itself is unknown (the adapter
-    cannot report positions): the caps then have nothing to check, exactly
-    as before. The basis is :data:`ACCOUNT_COUNT_BASIS` whenever the account
-    count stood in for this deployment's, and :data:`ATTRIBUTED_BASIS` once
+    cannot report positions). The entry gate has then already refused the entry
+    if a position cap is configured (#610). The basis is
+    :data:`ACCOUNT_COUNT_BASIS` whenever the account count stood in for this
+    deployment's, and :data:`ATTRIBUTED_BASIS` once
     ``resolve_owned_positions`` ran. Otherwise:
 
     * ``max_deployment_positions`` unset or >= ``max_positions``: the
@@ -3383,26 +3438,6 @@ ENTRY_DISPATCH_STATUSES = frozenset(LIVE_DISPATCH_ENTRY_STATUSES)
 #: and is absent: a stopped deployment is closed by the sweeps, not by signal.
 EXIT_DISPATCH_STATUSES = frozenset(LIVE_DISPATCH_EXIT_STATUSES)
 
-
-def _signal_is_exit(
-    action: str,
-    metadata: Mapping[str, object] | None,
-    deployment: LiveDeploymentConfig,
-) -> bool:
-    """Whether this deployment will dispatch the signal as a close (#126).
-
-    :func:`live_runner.exit_signals.is_exit_order` alone is not the whole answer: a
-    plain SELL on a deployment that cannot short is a full exit too, and that is
-    decided per deployment, in :func:`trade_signal_to_live_signal` (which stamps
-    ``exit_only``) - *after* the dispatch gates have already run. Answering it the
-    same way here is what keeps "dispatched as an exit" and "gated as an exit" from
-    drifting apart, and therefore what lets a pause reject entries while still
-    closing a position a plain sell was about to close.
-    """
-    if is_exit_order(action, metadata):
-        return True
-    closes_only = str(action or "").strip().lower() in {"sell", "short"}
-    return closes_only and not _deployment_allows_short(deployment)
 
 async def _renew_submission_claim_until_cancelled(token: str) -> None:
     """Keep a submission lease alive while the broker call is in flight.
@@ -4408,6 +4443,14 @@ async def _claim_and_submit_prepared_signal(
                         "Pre-submit hook refused the order; nothing was sent "
                         "to the broker."
                     )
+                # #605: the balance poll trips the loss breaker without the
+                # order lock, so a trip can land during any await above. Read
+                # last, after the hook's broker calls: a pending the hook just
+                # retired is one the breaker's own sweep would cancel anyway.
+                if not is_exit:
+                    await asyncio.to_thread(
+                        refuse_entry_if_loss_breaker_latched, deployment
+                    )
             broker_order_id = await adapter.submit_order(
                 prepared_signal, qty=prepared_qty
             )
@@ -4473,6 +4516,14 @@ async def _claim_and_submit_prepared_signal(
                     refusal_message,
                     extra={
                         "data": {
+                            # Every other refusal here already logged at its
+                            # origin; a malformed breaker setting did not (#605).
+                            **(
+                                {"alert": "entry_refused_loss_breaker_state_unreadable"}
+                                if isinstance(exc, LossBreakerBreachError)
+                                and exc.kind == "config_invalid"
+                                else {}
+                            ),
                             "account_id": account_id,
                             "deployment_id": str(deployment.id),
                             "symbol": prepared_signal.symbol,
@@ -4488,7 +4539,9 @@ async def _claim_and_submit_prepared_signal(
                     stage="submit_exit" if is_exit else "submit",
                     exc=exc,
                 )
-                if decision is not None:
+                if isinstance(exc, LossBreakerBreachError):
+                    _record_loss_breaker_refusal(decision, exc)
+                elif decision is not None:
                     decision.refused(refusal_reason, detail=str(exc))
                 return SUBMIT_OUTCOME_REFUSED
             # **Do not release the lease.** The broker may have accepted the
@@ -4572,11 +4625,14 @@ def _create_adapter_for_account(
             extra={"data": {"account_id": account.id, "broker": account.broker}},
         )
         return None
-    return adapter_factory(
+    adapter = adapter_factory(
         account,
         env_values=env_values,
         accounts_env_path=accounts_env_path,
     )
+    if adapter is not None:
+        adapter.reports_late_pending_fills = True
+    return adapter
 
 
 async def _run_adapter(account_id: str, adapter: BaseLiveAdapter) -> None:
@@ -4644,7 +4700,7 @@ async def _handle_terminal_balance_error(
 ) -> None:
     _block_ctrader_account(account_id, exc)
     adapters.pop(account_id, None)
-    forget_unusable_quote_gap(account_id)
+    forget_pnl_unmeasurable_page_gaps(account_id)
     _log_terminal_balance_auth_failure(account_id, adapter, exc)
     await disconnect_adapter(
         adapter,
@@ -4662,6 +4718,11 @@ async def _poll_adapter_balance(
 ) -> None:
     try:
         balance, equity = await adapter.get_balance()
+        if current_runtime().note_ctrader_session_ok(account_id):
+            logger.info(
+                _ACCOUNT_AUTH_OUTAGE_OVER_LOG,
+                extra={"data": {"account_id": account_id}},
+            )
         record = LiveBalanceRecord(
             account_id=account_id,
             timestamp=snapshot_time,
@@ -4856,7 +4917,12 @@ async def _cancel_pending_entries_for_tripped_loss_breakers(
 
     Review decision (b): entries are already refused while a loss-breaker
     scope is breached, but a pending entry resting from *before* the breach
-    would keep live exposure the breaker exists to stop. The account scope
+    would keep live exposure the breaker exists to stop. An entry already past
+    its gate when the breaker trips is refused by the latch read directly
+    before ``adapter.submit_order``
+    (``loss_breaker.refuse_entry_if_loss_breaker_latched``, #605); one whose
+    broker request was already under way is retired by the next poll, since
+    this sweep runs on every poll while the breach lasts. The account scope
     covers every deployment on the account; a deployment scope covers only
     its own. Best-effort like the runner's expiry sweep: an unreadable
     ledger or a failed cancel is logged and retried on the next poll.
@@ -5541,7 +5607,7 @@ async def _stopped_shared_account_stop(
     if not siblings:
         # Nothing else on this account could still hold a position.
         return _SharedAccountStop()
-    account_type = await _adapter_account_type(adapter)
+    account_type = await read_account_type(adapter)
     if account_type == "hedged":
         supported, reason = _stopped_scoped_capability_supported(adapter)
         if supported:
@@ -6858,6 +6924,44 @@ def _alert_quarantined_deployments(
         del alerted[deployment_id]
 
 
+def _warn_refused_processor_config(deployment: LiveDeploymentConfig) -> None:
+    """Log a stored config the row's signal processor refuses, once per reason.
+
+    Creating or re-pointing such a deployment is refused (#800). A stored row
+    is only reported, not quarantined: no live order code reads the setting.
+    That does not mean the row trades: the internal strategy runner skips every
+    deployment that names a signal processor and reports that itself.
+    """
+    warned = current_runtime().processor_config_warned
+    deployment_id = str(deployment.id)
+    try:
+        validate_signal_processor_config(
+            deployment, context=f"live deployment '{deployment.strategy_name}'"
+        )
+    except Exception as exc:  # except-kind: loop-survival
+        reason = str(exc) or type(exc).__name__
+        if warned.get(deployment_id) == reason:
+            return
+        warned[deployment_id] = reason
+        logger.warning(
+            "Stored live deployment has an invalid signal processor config: %s. "
+            "The row is not quarantined for it, but it cannot be re-pointed; "
+            "recreate it without the config. The internal strategy runner does not "
+            "evaluate a deployment with a signal processor at all.",
+            reason,
+            extra={
+                "data": {
+                    "deployment_id": deployment_id,
+                    "account_id": deployment.account_id,
+                    "strategy_name": deployment.strategy_name,
+                    "reason": reason,
+                }
+            },
+        )
+    else:
+        warned.pop(deployment_id, None)
+
+
 async def _load_db_accounts_and_deployments(
     *,
     accounts_env_values: Mapping[str, str] | None = None,
@@ -6920,6 +7024,7 @@ async def _load_db_accounts_and_deployments(
                 )
             quarantined[str(deployment.id)] = reason
             continue
+        _warn_refused_processor_config(deployment)
     # Rebuild the quarantine registry atomically on the runtime: no await
     # between the clear and the update, so the entry gate never reads a
     # half-built map.
@@ -7018,8 +7123,6 @@ def _active_deployment_untradeable_reason(
     if normalize_signal_source(deployment.signal_source) == RETIRED_DISCORD_SIGNAL_SOURCE:
         return None
     reason = untradeable_signal_source_reason(deployment.signal_source)
-    if reason is None:
-        return None
     if normalize_signal_source(deployment.signal_source) == DEFAULT_SIGNAL_SOURCE:
         return internal_runner_untradeable_reason(deployment)
     return reason
@@ -7033,7 +7136,7 @@ def _warn_untradeable_active_deployments(
 
     An ``internal`` deployment is traded by the internal strategy runner (#348) — but only when
     the deployment opted in (``settings["internal_runner_enabled"]``) and its
-    strategy name resolves through ``live_runner.promotion.strategy_target``;
+    strategy name resolves through ``runner.promotion_enforcement.strategy_target``;
     anything else, and any signal source the daemon has no runner for, can be
     ACTIVE, hold an adapter and an execution listener, and still never place an
     order. The daemon does not block on this -- the operator stops, opts in, or
@@ -7173,6 +7276,9 @@ async def _ensure_adapter_for_active_account(
             return
         active_adapters[account_id] = adapter
 
+    refresh_budget = current_runtime().token_refresh_budget(account_id)
+    if isinstance(adapter, CTraderLiveAdapter):
+        adapter.token_refresh_budget = refresh_budget
     try:
         await adapter.connect()
     except Exception as exc:  # except-kind: money-decision
@@ -7208,6 +7314,7 @@ async def _ensure_adapter_for_active_account(
         )
         return
 
+    refresh_budget.restart_quiet_period()
     logger.info(
         "Adapter started for active deployment account",
         extra={"data": {"account_id": account_id, "adapter": type(adapter).__name__}},
@@ -7258,15 +7365,7 @@ async def _rotate_changed_ctrader_adapters(
     active_adapters: dict[str, BaseLiveAdapter],
     active_tasks: dict[str, asyncio.Task[None]],
 ) -> None:
-    cancelled_tasks: list[asyncio.Task[None]] = []
-    for account_id in sorted(changed_account_ids):
-        task = active_tasks.pop(account_id, None)
-        if task is not None and not task.done():
-            task.cancel()
-            cancelled_tasks.append(task)
-
-    if cancelled_tasks:
-        await asyncio.gather(*cancelled_tasks, return_exceptions=True)
+    await _cancel_listener_tasks(changed_account_ids, active_tasks)
 
     for account_id in sorted(changed_account_ids):
         adapter = active_adapters.pop(account_id, None)
@@ -7411,6 +7510,7 @@ async def sync_deployments_loop(
                 active_adapters,
                 active_tasks,
             )
+            await _release_due_ctrader_blocks(active_tasks)
             account_lookup = {account.id: account for account in accounts}
             _cleanup_finished_listener_tasks(active_tasks)
             _log_deployment_status_observations(deployments, known_deployment_statuses)
@@ -7440,10 +7540,13 @@ async def sync_deployments_loop(
             # entry, and that is checked per signal (`_deployment_can_dispatch`) rather
             # than by which tasks run, so the task sets below use runnable alone and
             # connecting for enforcement never grants permission.
-            enforcement_account_ids = _account_ids_needing_stopped_enforcement(
+            stopped_account_ids = _account_ids_needing_stopped_enforcement(
                 deployments,
                 enforced_stopped_deployments,
-            ) - runtime.ctrader_auth_blocked_accounts
+            )
+            enforcement_account_ids = (
+                stopped_account_ids - runtime.ctrader_auth_blocked_accounts
+            )
             # A halt in a mode that has to touch the broker needs an adapter for
             # the same reason (#300). Retention only: the runnable set below is
             # what may trade. The reporting set keeps the pre-block accounts:
@@ -7462,6 +7565,11 @@ async def sync_deployments_loop(
             # B2: disconnect against retained (blocked-excluded) ids — a
             # blocked account must never keep a live adapter via either path.
             await _disconnect_inactive_adapters(active_adapters, retained_account_ids)
+            _forget_unneeded_ctrader_outages(
+                set(dispatchable_account_ids)
+                | stopped_account_ids
+                | halt_reporting_account_ids
+            )
 
             await _connect_active_accounts(
                 retained_account_ids,

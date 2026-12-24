@@ -13,8 +13,11 @@ from __future__ import annotations
 import datetime as dt
 import logging
 import math
+from collections.abc import Mapping, Sequence
+from enum import Enum
 from functools import lru_cache
 from pathlib import Path
+from types import MappingProxyType
 from typing import Any
 
 import pandas as pd
@@ -22,13 +25,14 @@ from scipy.stats import norm as _norm_dist
 from scipy.stats import ttest_1samp
 
 from shared import venue_calendar
+from shared.constants import DATA_DIR
 from shared.models import BacktestResult, BacktestStats, EquityPoint, Trade
+from shared.ohlcv_store import DatasetEntry
 
 logger = logging.getLogger(__name__)
 
 MIN_CALMAR_DRAWDOWN = 0.001
 SECONDS_PER_DAY = 24 * 60 * 60
-DAYS_PER_YEAR = 365.25
 #: Fallback annualisation density when the return series carries no readable
 #: clock. The asset-class convention (``_resolve_return_convention``) is what
 #: ``compute_stats`` actually annualises with; this constant only survives as
@@ -40,6 +44,18 @@ DAILY_RETURN_PERIODS_PER_YEAR = 252.0
 CRYPTO_RETURN_PERIODS_PER_YEAR = 365.0
 DEFAULT_RISK_FREE_RATE = 0.0
 
+#: Version of the stats convention behind published grid/matrix numbers: which
+#: function computes them and which asset class it annualises with. It is part
+#: of the grid identity (``runner.grid_identity``), so an artifact computed
+#: under another convention is never reused or ranked against a current one.
+#:
+#: Portfolio optimizations and walk-forward reports carry it too (#282). Nothing
+#: refuses an old one there; a report without it was computed under older rules.
+#:
+#: 1 (implicit): in-process grid cells annualised by symbol shape.
+#: 2: every cell uses the canonical stats with the manifest asset class (#596).
+STATS_CONVENTION_VERSION = 2
+
 #: Reported in ``extras.equity_return_frequency`` when the equity curve's
 #: timestamps cannot be resolved, i.e. when the return series has no known
 #: period length. The reason is appended (see ``_describe_return_frequency``)
@@ -48,6 +64,65 @@ DEFAULT_RISK_FREE_RATE = 0.0
 UNKNOWN_RETURN_FREQUENCY = "unknown"
 UNPARSEABLE_EQUITY_TIMESTAMPS = "unparseable_equity_timestamps"
 
+
+class StatSampleValidity(Enum):
+    """Whether a statistic still means something on a short sample (#133, #695)."""
+
+    #: Describes what happened in the run (counts, PnL, returns) or how it was
+    #: measured. True for any sample length, so it is never withheld.
+    FACTUAL = "factual"
+    #: An estimate that is noise on too few daily observations. Withheld from an
+    #: undersized out-of-sample holdout.
+    SAMPLE_SIZE_DEPENDENT = "sample_size_dependent"
+    #: Sample-size dependent too, but currently NOT withheld: withholding it
+    #: changes what the optimizer and walk-forward store. Decision open in #695.
+    SAMPLE_SIZE_DEPENDENT_UNDECIDED = "sample_size_dependent_undecided"
+
+
+#: Sample validity of every key ``compute_stats`` emits, ``extras`` included. A
+#: new metric needs an entry here; ``tests/test_stats.py`` fails without one.
+#: ``runner/portfolio_optimizer.py::OOS_RISK_METRIC_KEYS`` is derived from it.
+STAT_SAMPLE_VALIDITY: Mapping[str, StatSampleValidity] = MappingProxyType(
+    {
+        "sharpe_ratio": StatSampleValidity.SAMPLE_SIZE_DEPENDENT,
+        "sortino_ratio": StatSampleValidity.SAMPLE_SIZE_DEPENDENT,
+        "calmar_ratio": StatSampleValidity.SAMPLE_SIZE_DEPENDENT,
+        "max_drawdown_pct": StatSampleValidity.SAMPLE_SIZE_DEPENDENT,
+        "psr": StatSampleValidity.SAMPLE_SIZE_DEPENDENT,
+        # t-test on the same daily returns as the Sharpe ratio.
+        "p_value": StatSampleValidity.SAMPLE_SIZE_DEPENDENT_UNDECIDED,
+        # Balance counterpart of the withheld ``max_drawdown_pct``.
+        "max_drawdown_realized_pct": StatSampleValidity.SAMPLE_SIZE_DEPENDENT_UNDECIDED,
+        # Extrapolates a few days to a year; numerator of ``calmar_ratio``.
+        "cagr": StatSampleValidity.SAMPLE_SIZE_DEPENDENT_UNDECIDED,
+        "max_drawdown_duration": StatSampleValidity.SAMPLE_SIZE_DEPENDENT_UNDECIDED,
+        # Trade figures. ``win_rate`` and ``profit_factor`` are thin on few
+        # TRADES, which a minimum of daily observations does not measure;
+        # ``total_trades`` is published next to them.
+        "total_trades": StatSampleValidity.FACTUAL,
+        "winners": StatSampleValidity.FACTUAL,
+        "losers": StatSampleValidity.FACTUAL,
+        "win_rate": StatSampleValidity.FACTUAL,
+        "profit_factor": StatSampleValidity.FACTUAL,
+        "total_pnl": StatSampleValidity.FACTUAL,
+        "avg_winner": StatSampleValidity.FACTUAL,
+        "avg_loser": StatSampleValidity.FACTUAL,
+        "max_consecutive_wins": StatSampleValidity.FACTUAL,
+        "max_consecutive_losses": StatSampleValidity.FACTUAL,
+        "avg_holding_bars": StatSampleValidity.FACTUAL,
+        # Not annualised: the return the account really made.
+        "total_return": StatSampleValidity.FACTUAL,
+        # How the run was measured.
+        "risk_free_rate": StatSampleValidity.FACTUAL,
+        "undefined_metrics": StatSampleValidity.FACTUAL,
+        "equity_return_frequency": StatSampleValidity.FACTUAL,
+        "equity_return_periods_per_year": StatSampleValidity.FACTUAL,
+        "duplicate_equity_timestamps": StatSampleValidity.FACTUAL,
+        "ruined": StatSampleValidity.FACTUAL,
+        "ruin_time": StatSampleValidity.FACTUAL,
+    }
+)
+
 try:
     import quantstats as qs
 
@@ -55,6 +130,10 @@ try:
 except ImportError:
     HAS_QUANTSTATS = False
     logger.warning("quantstats not installed — falling back to manual calculations")
+
+
+#: ``(source, asset class)`` of the dataset behind one symbol.
+SymbolVenue = tuple[str | None, str | None]
 
 
 def compute_stats(
@@ -69,6 +148,7 @@ def compute_stats(
     data_source: str | None = None,
     asset_class: str | None = None,
     data_dir: str | Path | None = None,
+    symbol_venues: Mapping[str, SymbolVenue] | None = None,
 ) -> dict[str, Any]:
     """Compute comprehensive performance metrics from a list of trades.
 
@@ -85,6 +165,8 @@ def compute_stats(
         asset_class: Book-level asset class, forwarded to venue-calendar
             resolution.
         data_dir: Data root for cached broker venue calendars.
+        symbol_venues: Source and class per symbol; they win over the
+            book-level ``data_source`` and ``asset_class``.
 
     Returns:
         Dictionary of metric name → value.
@@ -126,7 +208,6 @@ def compute_stats(
         gross_loss = abs(sum(losers))
         profit_factor = gross_profit / gross_loss if gross_loss > 0 else float("inf")
 
-        # Holding bars
         holding_bars_list = [t.holding_bars for t in trades if t.holding_bars is not None]
         avg_holding_bars = (
             sum(holding_bars_list) / len(holding_bars_list) if holding_bars_list else None
@@ -175,6 +256,7 @@ def compute_stats(
             data_source=data_source,
             asset_class=asset_class,
             data_dir=data_dir,
+            symbol_venues=symbol_venues,
         )
         daily_returns = _daily_returns_from_equity_curve(
             equity_curve, trading_dates=trading_dates
@@ -255,6 +337,10 @@ def compute_stats(
                     rf=risk_free_rate,
                     periods=annualization_periods,
                 )
+                if float(returns_series.std()) <= _CONSTANT_RETURNS_STD:
+                    # quantstats divides by the rounding residue and returns ~1e14.
+                    sharpe_ratio = None
+                    undefined_metrics.add("sharpe_ratio")
                 sortino_ratio = _safe_qs(
                     qs.stats.sortino,
                     returns_series,
@@ -279,7 +365,7 @@ def compute_stats(
                 sortino_ratio = _sortino_manual(
                     daily_returns, risk_free_rate, periods_per_year=annualization_periods
                 )
-                psr = _probabilistic_sharpe_manual(daily_returns)
+                psr = _probabilistic_sharpe(pd.Series(daily_returns, dtype=float))
                 if psr is None:
                     undefined_metrics.add("psr")
             elif return_frequency == UNKNOWN_RETURN_FREQUENCY:
@@ -503,51 +589,101 @@ def _ohlcv_asset_class_for(
     return entry.asset_class
 
 
-#: ``execution_context`` keys that feed venue/asset-class resolution in
-#: ``_result_venue_context``/``book_asset_class``. This is the READ-side
-#: contract: guard tests pin that stats.py reads no key outside this set
-#: plus ``symbols``. The WRITE-side strip is the separate allowlist
-#: ``EXECUTION_CONTEXT_CELL_KEPT_KEYS`` — a new venue input added below
-#: must land in neither kept set nor survive the cell strip.
-VENUE_CONTEXT_KEYS = frozenset({"asset_class", "data_dir", "data_source"})
+def datasets_meta(
+    entries: Mapping[str, DatasetEntry | None],
+) -> dict[str, dict[str, str]]:
+    """``meta.data["datasets"]``: source and class of the dataset read per symbol.
 
-#: ``execution_context`` keys a routed grid cell may keep after the
-#: venue-context strip. The strip is an ALLOWLIST: any key not listed
-#: here is dropped, so a future venue input that ``_result_venue_context``
-#: starts reading cannot leak into cell stats by evading the
-#: ``VENUE_CONTEXT_KEYS`` read-guard (which only sees the literal
-#: ``execution_context.get("…")`` spellings it scans for).
-EXECUTION_CONTEXT_CELL_KEPT_KEYS = frozenset(
-    {"engine", "symbols", "timeframe", "initial_capital", "risk_config"}
-)
-
-
-def _result_venue_context(result: BacktestResult) -> dict[str, Any]:
-    """Venue/asset-class context a persisted result carries for stats (#229).
-
-    ``execution_context`` is written by the CLI at run time; top-level
-    ``meta.data`` fields are the fallback for artifacts that predate it.
+    The engine records it, because only the engine knows which dataset an
+    unfiltered lookup selected. Without it a run that names no source (the CLI,
+    the optimizer) annualises by symbol shape while a grid cell of the same
+    data uses the manifest class (#596).
     """
-    meta_data = result.meta.data or {}
-    execution_context = meta_data.get("execution_context") or {}
+    return {
+        symbol: {
+            "source": str(entry.source or "") if entry is not None else "",
+            "asset_class": str(entry.asset_class or "") if entry is not None else "",
+        }
+        for symbol, entry in entries.items()
+    }
+
+
+def _recorded_symbol_venues(
+    meta_data: Mapping[str, Any],
+    data_source: str | None,
+    asset_class: str | None,
+) -> dict[str, SymbolVenue]:
+    """Source and class per symbol from ``datasets_meta``; empty without a record.
+
+    A source the run named and an explicit book class win over the record.
+    """
+    datasets = meta_data.get("datasets")
+    if not isinstance(datasets, dict):
+        return {}
+    venues: dict[str, SymbolVenue] = {}
+    for symbol, record in datasets.items():
+        fields = record if isinstance(record, dict) else {}
+        venues[str(symbol).strip().upper()] = (
+            data_source or str(fields.get("source") or "") or None,
+            asset_class or str(fields.get("asset_class") or "") or None,
+        )
+    return venues
+
+
+def venue_context(
+    meta_data: Mapping[str, Any], trade_symbols: Sequence[str] = ()
+) -> dict[str, Any]:
+    """The venue arguments ``compute_stats`` takes, from an artifact's ``meta.data``.
+
+    ``execution_context`` is written at run time and wins; the datasets the
+    engine recorded come next, one venue per symbol, so a book that mixes
+    sources or classes keeps every symbol's own calendar. ``source`` is the
+    fallback for older artifacts only: the engines write a constant there.
+    """
+    execution_context = meta_data.get("execution_context")
+    if not isinstance(execution_context, dict):
+        execution_context = {}
     symbols = (
-        execution_context.get("symbols")
-        or meta_data.get("symbols")
-        or [trade.symbol for trade in result.trades if getattr(trade, "symbol", "")]
+        execution_context.get("symbols") or meta_data.get("symbols") or trade_symbols
     )
-    symbol_list = [str(symbol) for symbol in (symbols or []) if str(symbol or "").strip()]
-    data_source = (
-        execution_context.get("data_source") or meta_data.get("source") or None
+    symbol_list = [str(symbol) for symbol in symbols if str(symbol or "").strip()]
+    named_source = execution_context.get("data_source") or None
+    explicit_class = (
+        meta_data.get("asset_class") or execution_context.get("asset_class") or None
     )
+    symbol_venues = _recorded_symbol_venues(meta_data, named_source, explicit_class)
+    data_source = named_source
+    if data_source is None and not symbol_venues:
+        data_source = meta_data.get("source") or None
     data_dir = execution_context.get("data_dir") or meta_data.get("data_dir")
     return {
         "symbols": symbol_list or None,
         "data_source": data_source,
         "asset_class": book_asset_class(
-            meta_data, execution_context, symbol_list, data_source, data_dir
+            dict(meta_data), execution_context, symbol_list, data_source, data_dir
         ),
         "data_dir": data_dir,
+        "symbol_venues": symbol_venues,
     }
+
+
+def _result_venue_context(result: BacktestResult) -> dict[str, Any]:
+    """``venue_context`` of a result, naming its trades' symbols if no other are."""
+    return venue_context(
+        result.meta.data or {},
+        [trade.symbol for trade in result.trades if getattr(trade, "symbol", "")],
+    )
+
+
+def record_data_dir(result: BacktestResult, data_dir: str | Path) -> None:
+    """Record the store a direct ``engine.run`` read, for the stats of its result.
+
+    The engine names the dataset but not the store, and the broker schedule cached
+    for a symbol lives there. A caller that computes stats without this counts
+    Monday to Friday where the CLI and the grid count the schedule's days (#834).
+    Empty means the default store, as in ``BacktestConfig.data_dir``.
+    """
+    result.meta.data["data_dir"] = str(data_dir or DATA_DIR)
 
 
 def compute_stats_for_result(
@@ -563,6 +699,25 @@ def compute_stats_for_result(
         backtest_end=result.meta.backtest_end or None,
         **_result_venue_context(result),
     )
+
+
+def daily_returns_for_result(result: BacktestResult) -> pd.Series | None:
+    """The dated daily returns ``compute_stats_for_result`` measures its Sharpe on.
+
+    Same curve (cut at ruin), same trading days and same first-day base, for a
+    caller that pools the returns of several results (#282). ``None`` when the
+    curve has no readable clock or fewer than two points: it has no daily returns.
+    """
+    curve, _ruined, _ruin_time = _truncate_at_ruin(result.equity_curve or [])
+    if len(curve) < 2:
+        return None
+    _periods, trading_dates = _resolve_return_convention(
+        equity_curve=curve, **_result_venue_context(result)
+    )
+    returns = _daily_returns_series_from_equity_curve(curve, trading_dates=trading_dates)
+    if returns is None or not isinstance(returns.index, pd.DatetimeIndex):
+        return None
+    return returns
 
 
 def merge_canonical_stats(
@@ -718,6 +873,50 @@ def _equity_to_returns_series(equity_curve: list[EquityPoint]) -> pd.Series | No
     return returns.replace([math.inf, -math.inf], pd.NA).dropna()
 
 
+def daily_returns_from_equity_series(
+    series: pd.Series, trading_dates: set[dt.date] | None
+) -> pd.Series:
+    """Daily returns of a time-sorted equity series on ``trading_dates``.
+
+    The rules are those of ``_daily_returns_series_from_equity_curve``. Callers
+    that evaluate many curves over the same timestamps (the portfolio weight
+    search) use it directly instead of parsing the timestamps every time.
+    """
+    series = series.groupby(level=0).last()
+    daily_equity = series.resample("D").last().ffill()
+    if trading_dates is not None:
+        last_observed_day = daily_equity.index[-1]
+        keep = [
+            timestamp.date() in trading_dates or timestamp == last_observed_day
+            for timestamp in daily_equity.index
+        ]
+        daily_equity = daily_equity.loc[keep]
+    previous = daily_equity.shift(1)
+    # The curve's first observation is the OPENING equity of its first day,
+    # and therefore the base of that day's return. Resampling to the last
+    # observation of each day drops it whenever the same day also carries a
+    # close (the daily build writes an inception point at 00:00 and a close
+    # at 23:59:59.999999), which silently deleted the first day's return:
+    # three trading days produced two returns, and the one that vanished was
+    # the first — so a first-day loss never reached Sharpe or Sortino and
+    # both came out too high. Only a day that actually has a later
+    # observation gets this base; a day with a single point has no return to
+    # measure and must not be given a synthetic flat one.
+    first_day = series.index[0].normalize()
+    observations_on_first_day = int((series.index.normalize() == first_day).sum())
+    if daily_equity.index[0] == first_day:
+        if observations_on_first_day >= 2:
+            previous.iloc[0] = float(series.iloc[0])
+    else:
+        # The first kept day is not the curve's first day (leading
+        # venue-closed days were filtered out): measure its return from
+        # the curve's opening equity so P&L accrued before it is not lost.
+        previous.iloc[0] = float(series.iloc[0])
+    returns = (daily_equity - previous) / previous
+    returns.loc[previous <= 0] = pd.NA
+    return returns.replace([math.inf, -math.inf], pd.NA).dropna()
+
+
 def _daily_returns_series_from_equity_curve(
     equity_curve: list[EquityPoint],
     *,
@@ -751,39 +950,7 @@ def _daily_returns_series_from_equity_curve(
             [point.time for point in equity_curve], utc=True, format="ISO8601"
         )
         series = pd.Series(equities, index=timestamps, dtype=float).sort_index(kind="stable")
-        series = series.groupby(level=0).last()
-        daily_equity = series.resample("D").last().ffill()
-        if trading_dates is not None:
-            last_observed_day = daily_equity.index[-1]
-            keep = [
-                timestamp.date() in trading_dates or timestamp == last_observed_day
-                for timestamp in daily_equity.index
-            ]
-            daily_equity = daily_equity.loc[keep]
-        previous = daily_equity.shift(1)
-        # The curve's first observation is the OPENING equity of its first day,
-        # and therefore the base of that day's return. Resampling to the last
-        # observation of each day drops it whenever the same day also carries a
-        # close (the daily build writes an inception point at 00:00 and a close
-        # at 23:59:59.999999), which silently deleted the first day's return:
-        # three trading days produced two returns, and the one that vanished was
-        # the first — so a first-day loss never reached Sharpe or Sortino and
-        # both came out too high. Only a day that actually has a later
-        # observation gets this base; a day with a single point has no return to
-        # measure and must not be given a synthetic flat one.
-        first_day = series.index[0].normalize()
-        observations_on_first_day = int((series.index.normalize() == first_day).sum())
-        if daily_equity.index[0] == first_day:
-            if observations_on_first_day >= 2:
-                previous.iloc[0] = float(series.iloc[0])
-        else:
-            # The first kept day is not the curve's first day (leading
-            # venue-closed days were filtered out): measure its return from
-            # the curve's opening equity so P&L accrued before it is not lost.
-            previous.iloc[0] = float(series.iloc[0])
-        returns = (daily_equity - previous) / previous
-        returns.loc[previous <= 0] = pd.NA
-        returns = returns.replace([math.inf, -math.inf], pd.NA).dropna()
+        returns = daily_returns_from_equity_series(series, trading_dates)
         return returns if not returns.empty else None
     except Exception:  # except-kind: best-effort - falls back to the raw equity returns below
         logger.debug("Could not build daily returns series from equity curve", exc_info=True)
@@ -846,6 +1013,7 @@ def _resolve_return_convention(
     data_source: str | None,
     asset_class: str | None,
     data_dir: str | Path | None,
+    symbol_venues: Mapping[str, SymbolVenue] | None = None,
 ) -> tuple[float, set[dt.date] | None]:
     """Sharpe/Sortino annualisation convention for this equity curve (#229).
 
@@ -882,13 +1050,25 @@ def _resolve_return_convention(
     normalized_symbols = list(dict.fromkeys(normalized_symbols))
 
     calendars: list[venue_calendar.VenueCalendar | None] = []
+    # The declared class decides, also against a broker schedule cached for the
+    # symbol: otherwise the same dataset would annualise at 365 or 252 days
+    # depending on whether someone fetched that schedule (#596).
     for symbol in normalized_symbols:
+        symbol_source, symbol_class = (symbol_venues or {}).get(
+            symbol, (data_source, asset_class)
+        )
+        if (
+            str(symbol_class or "").strip().lower()
+            in venue_calendar.CRYPTO_ASSET_CLASSES
+        ):
+            calendars.append(venue_calendar.ContinuousCalendar())
+            continue
         try:
             calendars.append(
                 venue_calendar.resolve_venue_calendar(
                     symbol=symbol,
-                    asset_class=asset_class,
-                    source=data_source,
+                    asset_class=symbol_class,
+                    source=symbol_source,
                     data_dir=str(data_dir) if data_dir else "",
                 )
             )
@@ -949,6 +1129,26 @@ def _resolve_return_convention(
                     trading_dates.add(day)
                 day += dt.timedelta(days=1)
     return periods, trading_dates
+
+
+def portfolio_return_convention(
+    equity_curve: list[EquityPoint], venues: Sequence[Mapping[str, Any]]
+) -> tuple[float, set[dt.date] | None]:
+    """The convention of one backtest that trades the symbols of every component.
+
+    ``venues`` holds one ``_result_venue_context`` per component. As for the
+    symbols of a single book (``_resolve_return_convention``), a day counts when
+    any component trades, and 365 applies only when all of them are 24/7 (#282).
+    """
+    conventions = [
+        _resolve_return_convention(equity_curve=equity_curve, **venue) for venue in venues
+    ]
+    trading_dates: set[dt.date] = set()
+    for _periods, dates in conventions:
+        if dates is None:
+            return DAILY_RETURN_PERIODS_PER_YEAR, None
+        trading_dates |= dates
+    return min(periods for periods, _dates in conventions), trading_dates
 
 
 def net_trade_pnl(trade: Trade) -> float:
@@ -1352,8 +1552,8 @@ def _sharpe_manual(
     mean_excess = sum(excess) / len(excess)
     variance = sum((value - mean_excess) ** 2 for value in excess) / (len(excess) - 1)
     std = math.sqrt(variance) if variance > 0 else 0
-    if std == 0:
-        return 0.0
+    if std <= _CONSTANT_RETURNS_STD:
+        return math.nan  # no dispersion: undefined, as on the quantstats path
     return (mean_excess / std) * math.sqrt(periods_per_year)
 
 
@@ -1385,14 +1585,20 @@ def _sortino_manual(
     downside_variance = sum(min(value, 0.0) ** 2 for value in excess) / len(excess)
     downside_std = math.sqrt(downside_variance) if downside_variance > 0 else 0
     if downside_std == 0:
-        return 0.0
+        return math.nan  # no losing day: undefined, as on the quantstats path
     return (mean_excess / downside_std) * math.sqrt(periods_per_year)
+
+
+#: Standard deviation of daily returns at or below which the series counts as constant.
+#: Float rounding leaves a constant series around 1e-16 instead of exactly 0; a series with
+#: real dispersion is many orders of magnitude above this.
+_CONSTANT_RETURNS_STD = 1e-12
 
 
 def _probabilistic_sharpe(
     returns_series: pd.Series, sr_benchmark: float = 0.0
 ) -> float | None:
-    """Probabilistic Sharpe Ratio using returns series (QuantStats path).
+    """Probabilistic Sharpe Ratio of a returns series, with or without quantstats.
     PSR = Φ((SR - SR*) × √(n-1) / √(1 - skew×SR + ((kurt-1)/4)×SR²))
     Uses per-observation (non-annualized) SR for correct PSR calculation.
     """
@@ -1402,38 +1608,18 @@ def _probabilistic_sharpe(
             return None
         mean_r = float(returns_series.mean())
         std_r = float(returns_series.std())
-        if std_r == 0:
+        if std_r <= _CONSTANT_RETURNS_STD:
             return None
         sr_obs = mean_r / std_r  # per-observation Sharpe (NOT annualized)
         skew = float(returns_series.skew())
         kurt = float(returns_series.kurtosis()) + 3  # pandas excess → raw kurtosis
-        return _psr_formula(sr_obs, sr_benchmark, n, skew, kurt)
+        return psr_formula(sr_obs, sr_benchmark, n, skew, kurt)
     except Exception:  # except-kind: best-effort - PSR failure degrades to undefined (None)
         logger.debug("Probabilistic Sharpe computation failed", exc_info=True)
         return None
 
 
-def _probabilistic_sharpe_manual(
-    returns: list[float], sr_benchmark: float = 0.0
-) -> float | None:
-    """PSR from raw returns list (manual fallback). Uses per-observation SR."""
-    n = len(returns)
-    if n < 10:
-        return None
-    mean = sum(returns) / n
-    m2 = sum((r - mean) ** 2 for r in returns) / n
-    std = math.sqrt(m2) if m2 > 0 else 0
-    if std == 0:
-        return None
-    sr_obs = mean / std
-    m3 = sum((r - mean) ** 3 for r in returns) / n
-    m4 = sum((r - mean) ** 4 for r in returns) / n
-    skew = m3 / (std**3)
-    kurt = m4 / (std**4)  # raw kurtosis
-    return _psr_formula(sr_obs, sr_benchmark, n, skew, kurt)
-
-
-def _psr_formula(sr: float, sr_bench: float, n: int, skew: float, kurt: float) -> float | None:
+def psr_formula(sr: float, sr_bench: float, n: int, skew: float, kurt: float) -> float | None:
     """Core PSR formula: Φ((SR - SR*) × √(n-1) / √(1 - skew×SR + ((kurt-1)/4)×SR²))"""
     if not all(math.isfinite(v) for v in (sr, sr_bench, skew, kurt)):
         return None
@@ -1464,8 +1650,8 @@ def daily_returns_moments(
     DSR moments on the identical observation set.
 
     Returns ``None`` when the moments are undefined: fewer than four daily
-    returns (sample kurtosis needs four), or a standard deviation that is zero
-    or undefined. Keys:
+    returns (sample kurtosis needs four), or a standard deviation that is
+    undefined or zero up to float rounding. Keys:
 
     - ``count``: number of daily return observations
     - ``sharpe_per_obs``: per-observation Sharpe, NOT annualised
@@ -1478,8 +1664,7 @@ def daily_returns_moments(
     if returns is None or len(returns) < 2:
         return None
     std_r = float(returns.std())
-    # A standard deviation is never negative, so "<= 0" is exactly "is zero".
-    if not math.isfinite(std_r) or std_r <= 0.0:
+    if not math.isfinite(std_r) or std_r <= _CONSTANT_RETURNS_STD:
         return None
     skew = float(returns.skew())
     kurtosis = float(returns.kurtosis()) + 3.0

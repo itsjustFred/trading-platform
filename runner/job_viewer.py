@@ -380,7 +380,7 @@ def viewer_job_spec(
         return None
 
     # engine: only the platform's native engine maps onto spec engine
-    # "platform"; lean/pynecore are frozen and stay on the legacy command.
+    # "platform"; anything else stays on the legacy command.
     if str(request.engine or "").strip().casefold() != "native":
         return _decline(f"engine {request.engine!r} is not native")
     # data_source: ``runner.cli run`` has no --data-source flag (the viewer's

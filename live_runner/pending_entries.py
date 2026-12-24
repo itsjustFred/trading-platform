@@ -72,6 +72,18 @@ PENDING_ENTRY_MAX_EXPIRY_BARS = 10_000
 #: entry still retires its same-side pending (decision d).
 PENDING_ENTRY_SUPERSEDES_KEY = "pending_entry_supersedes"
 
+#: ISO-8601 instant at which reconciliation first saw the broker report this
+#: pending entry as over (cancelled, expired, rejected or filled), written by
+#: ``live_runner/ledger/store.py::stamp_live_pending_entry_ended``. A move to
+#: another account that the operator acknowledged writes it too (#835). Such a
+#: row is never expected to be working again (#579).
+PENDING_ENTRY_ENDED_AT_KEY = "pending_entry_ended_at"
+
+#: ISO-8601 instant at which the daemon alerted that this entry filled after its
+#: expiry, or at an unknown time (#580). It keeps the alert to one per order
+#: across restarts; ``live_runner/late_pending_fills.py`` is its only writer.
+PENDING_ENTRY_LATE_FILL_ALERTED_AT_KEY = "pending_entry_late_fill_alerted_at"
+
 #: Every metadata key the pending-entry contract owns. The entry gate pops
 #: all of them when a crossed stop is substituted by a market entry (#527
 #: decision d): the persisted row must read as the market order it became,

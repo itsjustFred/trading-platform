@@ -1685,6 +1685,33 @@ def test_bundle_engine_config_matches_legacy_inline_and_shared_builder(
     assert bundle.engine.config.model_dump() == shared.model_dump()
 
 
+def test_bundle_parameters_come_from_the_loaded_source(tmp_path: Path) -> None:
+    """A file swapped right after the load must not change the defaults (#735)."""
+    from runner.approval_gate import load_strategy_module
+
+    source = (
+        "STRATEGY_META = {{'parameters': {{'lookback': {lookback}}}}}\n"
+        "def generate_signals(df, params):\n"
+        "    raise RuntimeError('not evaluated here')\n"
+    )
+    path = tmp_path / "swapped.py"
+    path.write_text(source.format(lookback=1), encoding="utf-8")
+    _, submit = _collect()
+    runner = _runner(submit, path=path, module=None)
+
+    def _load_then_swap(target, strategies_dir=None):
+        module = load_strategy_module(target, tmp_path)
+        path.write_text(source.format(lookback=99), encoding="utf-8")
+        return module
+
+    runner._load_module = _load_then_swap
+
+    bundle = runner._bundle(_deployment(), "1m")
+
+    assert bundle is not None
+    assert bundle.engine.config.parameters["lookback"] == 1
+
+
 def test_bundle_engine_config_pins_first_symbol_of_multi_symbol_deployment(
     tmp_path: Path,
 ) -> None:
@@ -2294,7 +2321,7 @@ def test_run_daemon_creates_and_cancels_internal_strategy_task(
 
 
 class _AlpacaFakeAdapter(FakeAdapter):
-    """Name carries 'alpaca' so ``_adapter_calendar_source`` routes it."""
+    broker_name = "alpaca"
 
 
 def test_multi_lot_cap_is_refused_on_alpaca(tmp_path: Path) -> None:
@@ -2999,6 +3026,8 @@ def test_pending_entry_cancels_run_inside_the_mutation_gate(
             "pending_entry_order_type": "stop",
             "pending_entry_level": 105.0,
             "pending_entry_expiry_time": "2020-01-01T00:00:00+00:00",
+            # Without a readable quantity the sweeps rightly log an ERROR (#605).
+            "qty": 5.0,
         }
     )
     _patch_pending_ledger(monkeypatch, [resting])
@@ -3177,7 +3206,7 @@ def test_pending_entry_cancel_gate_verdict_is_read_after_the_account_lock(
 
 
 class _CTraderFakeAdapter(FakeAdapter):
-    """Name carries 'ctrader' so ``_adapter_calendar_source`` routes it."""
+    broker_name = "ctrader"
 
     def __init__(self, *args: Any, acct_type: Any = "hedged", **kwargs: Any) -> None:
         super().__init__(*args, **kwargs)
@@ -7486,3 +7515,203 @@ def test_the_three_supersede_call_sites_retire_the_same_pendings(
     fill_less = {sid for sid in expected if sid.endswith("-unfilled")}
     assert counted == fill_less
     assert missing == fill_less
+
+
+def test_an_adapter_that_does_not_declare_its_timeframes_is_refused_not_polled() -> None:
+    """#765: overriding ``get_market_data`` alone does not claim any timeframe."""
+    from live_runner.base_adapter import BaseLiveAdapter
+    from live_runner.internal_strategy_runner import _adapter_serves_bars
+    from tests.helpers.adapter import FakeLiveAdapter
+
+    class _UndeclaredFeed(FakeLiveAdapter):
+        async def get_market_data(self, symbol: str, timeframe: str, limit: int) -> pd.DataFrame:
+            raise AssertionError("an undeclared timeframe must never be polled")
+
+    adapter = _UndeclaredFeed()
+    assert type(adapter).supports_market_data_timeframe is (
+        BaseLiveAdapter.supports_market_data_timeframe
+    )
+    assert _adapter_serves_bars(adapter, "1h") is False
+
+
+# ── #605: stuck pending entries are named, once per episode ──────────────────
+
+
+def _no_signal_strategy(df: pd.DataFrame, params: dict[str, Any]):
+    flat = pd.Series(False, index=df.index)
+    return flat, flat, {}, []
+
+
+def _records(caplog, needle: str) -> list[Any]:
+    return [r for r in caplog.records if needle in r.getMessage()]
+
+
+def test_active_deployment_without_adapter_is_reported_once_per_outage(
+    isolated_db, tmp_path, monkeypatch, caplog: pytest.LogCaptureFixture
+) -> None:
+    """#605 item 1: the runner cannot expire, supersede or cancel an ACTIVE
+    deployment's resting pendings without an adapter. A connect gap stays
+    quiet, a lasting outage is one ERROR per deployment, and the next outage
+    is reported again."""
+    clock = {"now": 0.0}
+    deployments = [_deployment(), _deployment()]
+    path = _strategy_file(tmp_path, META)
+    _sent, submit = _collect()
+    runner = _runner(submit, path=path, module=_module_with(_pending_entry_strategy))
+    monkeypatch.setattr(runner._no_adapter_grace, "_clock", lambda: clock["now"])
+    adapter = _broker_resting_adapter(set())
+
+    def _passes(adapters: dict[str, Any], count: int) -> list[Any]:
+        caplog.clear()
+        for _ in range(count):
+            asyncio.run(
+                runner.run_once(deployments, adapters, now=BASE + timedelta(seconds=70))
+            )
+            clock["now"] += 15.0
+        return _records(caplog, "no connected adapter")
+
+    ids = sorted(str(d.id) for d in deployments)
+    with caplog.at_level("WARNING"):
+        assert _passes({}, 4) == [], "a gap below the grace must not page"
+        assert _passes({"acct-1": adapter}, 1) == []
+        assert _passes({}, 4) == [], "a reconnect restarts the grace"
+        outage = _passes({}, 20)
+        assert _passes({"acct-1": adapter}, 1) == []
+        second_outage = _passes({}, 20)
+    for reports in (outage, second_outage):
+        assert sorted(r.data["deployment_id"] for r in reports) == ids
+        assert {r.levelname for r in reports} == {"ERROR"}
+        assert {r.data["account_id"] for r in reports} == {"acct-1"}
+
+
+@pytest.mark.parametrize("away", ["paused", "opted_out"])
+def test_leaving_the_managed_path_ends_the_adapter_outage_episode(
+    tmp_path, monkeypatch, caplog: pytest.LogCaptureFixture, away: str
+) -> None:
+    """#605 item 1: a deployment that is paused or opted out while the adapter
+    is missing starts over when it returns - full grace, then a new report."""
+    clock = {"now": 0.0}
+    active = _deployment()
+    changed = active.model_copy(
+        update={"status": "PAUSED"}
+        if away == "paused"
+        else {"settings": {"internal_runner_enabled": False}}
+    )
+    path = _strategy_file(tmp_path, META)
+    _sent, submit = _collect()
+    runner = _runner(submit, path=path, module=_module_with(_no_signal_strategy))
+    monkeypatch.setattr(runner._no_adapter_grace, "_clock", lambda: clock["now"])
+
+    def _reports(deployment: LiveDeploymentConfig, count: int) -> int:
+        caplog.clear()
+        for _ in range(count):
+            asyncio.run(runner.run_once([deployment], {}))
+            clock["now"] += 15.0
+        return len(_records(caplog, "is ACTIVE but its account has no connected"))
+
+    with caplog.at_level("ERROR"):
+        assert _reports(active, 6) == 1
+        assert _reports(changed, 1) == 0
+        assert _reports(active, 4) == 0, "the grace must start over"
+        assert _reports(active, 6) == 1, "the new episode must be reported"
+
+
+def _persist_pending_qty(
+    database, deployment_id: str, qty: Any, *, symbol: str, broker_order_id: str
+) -> str:
+    """A resting pending row whose stored quantity is ``qty`` verbatim."""
+    from tests.helpers.live_ledger import persist_pending_entry
+
+    return persist_pending_entry(
+        database,
+        deployment_id,
+        account_id="acct-1",
+        action="buy",
+        timestamp=BASE - timedelta(minutes=5),
+        symbol=symbol,
+        broker_order_id=broker_order_id,
+        requested_qty=qty,
+        expiry_time=(BASE + timedelta(days=1)).isoformat(),
+    )
+
+
+@pytest.mark.parametrize(
+    "bad_qty", ["not-a-number", 10**400, True], ids=["text", "overflow", "bool"]
+)
+@pytest.mark.parametrize("status", ["ACTIVE", "PAUSED"])
+def test_unreadable_pending_quantity_is_alerted_once_and_stops_no_other_row(
+    isolated_db, tmp_path, caplog: pytest.LogCaptureFixture, bad_qty, status
+) -> None:
+    """#605 item 2: a pending row with an unreadable quantity can never be
+    shown to be done, so it stays listed (fail closed) - one ERROR names it,
+    the row is untouched, and the other rows are still handled."""
+    from live_runner.ledger.store import list_live_deployment_pending_entry_orders
+
+    database, _engine, _dir = isolated_db
+    deployment = _deployment(status=status)
+    deployment_id = str(deployment.id)
+    bad_id = _persist_pending_qty(
+        database, deployment_id, bad_qty, symbol="AAPL", broker_order_id="bad-bo"
+    )
+    # MSFT is not configured: the orphan sweep (ACTIVE) or the paused sweep
+    # must still retire it beside the unreadable row.
+    good_id = _persist_pending_qty(
+        database, deployment_id, 5.0, symbol="MSFT", broker_order_id="good-bo"
+    )
+    before = {
+        o.signal_id: o.metadata
+        for o in list_live_deployment_pending_entry_orders(deployment_id)
+    }
+    # The unreadable row's order is not working at the broker any more.
+    adapter = _broker_resting_adapter({good_id, "good-bo"})
+    path = _strategy_file(tmp_path, META)
+    _sent, submit = _collect()
+    runner = _runner(submit, path=path, module=_module_with(_no_signal_strategy))
+
+    with caplog.at_level("WARNING"):
+        for _ in range(3):
+            asyncio.run(
+                runner.run_once(
+                    [deployment],
+                    {"acct-1": adapter},
+                    now=BASE + timedelta(seconds=70),
+                )
+            )
+
+    alerts = _records(caplog, "quantity is unreadable")
+    assert [(r.levelname, r.data["signal_id"]) for r in alerts] == [("ERROR", bad_id)]
+    assert alerts[0].data["symbol"] == "AAPL"
+    assert adapter.cancelled == [{good_id, "good-bo"}]
+    after = {
+        o.signal_id: o.metadata
+        for o in list_live_deployment_pending_entry_orders(deployment_id)
+    }
+    assert after == before
+
+
+def test_a_repaired_pending_quantity_ends_the_alert_episode(
+    tmp_path, caplog: pytest.LogCaptureFixture
+) -> None:
+    """#605 item 2: once per EPISODE - a row that becomes readable re-arms."""
+    from live_runner.ledger.store import LivePendingEntryOrder
+
+    path = _strategy_file(tmp_path, META)
+    _sent, submit = _collect()
+    runner = _runner(submit, path=path, module=_module_with(_no_signal_strategy))
+
+    def _row(qty: Any) -> LivePendingEntryOrder:
+        return LivePendingEntryOrder(
+            signal_id="sig-1",
+            broker_order_id="bo-1",
+            action="buy",
+            symbol="AAPL",
+            metadata={"qty": qty},
+            filled_qty=0.0,
+        )
+
+    with caplog.at_level("ERROR"):
+        for qty in ("x", "x", 5.0, "x"):
+            runner._report_unreadable_pending_qty("dep-1", [_row(qty)])
+        runner._report_unreadable_pending_qty("dep-2", [])
+
+    assert len(_records(caplog, "quantity is unreadable")) == 2

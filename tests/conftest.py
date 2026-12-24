@@ -532,6 +532,7 @@ os.environ["OPS_ALERT_WEBHOOK_URL"] = ""
 os.environ["OPS_ALERT_MIN_LEVEL"] = ""
 os.environ["OPS_ALERT_EVENTS"] = ""
 os.environ["OPS_ALERT_IGNORE"] = ""
+os.environ["OPS_ALERT_FILL_DEVIATION_BPS"] = ""
 if _CHILD_PROCESS:
     os.environ.setdefault("LOG_DIR", str(TEST_LOG_DIR))
 else:
@@ -590,6 +591,7 @@ _SANDBOX_ENV_ALLOWLIST = frozenset(
         "LOG_DIR",
         "NoDefaultCurrentDirectoryInExePath",
         "OPS_ALERT_EVENTS",
+        "OPS_ALERT_FILL_DEVIATION_BPS",
         "OPS_ALERT_IGNORE",
         "OPS_ALERT_MIN_LEVEL",
         "OPS_ALERT_WEBHOOK_URL",
@@ -794,6 +796,7 @@ def sandboxed_env(
     env["OPS_ALERT_MIN_LEVEL"] = ""
     env["OPS_ALERT_EVENTS"] = ""
     env["OPS_ALERT_IGNORE"] = ""
+    env["OPS_ALERT_FILL_DEVIATION_BPS"] = ""
     env.pop(ACCOUNTS_ENV_ENV_VAR, None)
     env["HOME"] = str(SANDBOX_HOME)
     if os.name == "nt":
@@ -2150,6 +2153,39 @@ def patch_viewer_dir_constants(monkeypatch: pytest.MonkeyPatch, tmp_path: Path) 
             monkeypatch.setattr(module, name, dir_values[name])
 
 
+#: The real thread class, for the test that runs a harmless command through a data task.
+REAL_THREAD = threading.Thread
+
+
+def refuse_real_data_tasks(monkeypatch: pytest.MonkeyPatch) -> None:
+    """Make a viewer data task a test did not replace fail the request that starts it.
+
+    ``viewer.core._start_data_task`` runs its command on a daemon thread, so a test that
+    forgets its thread double launches a real downloader that reaches the network and
+    outlives the test. The refusal is raised in ``start()``, on the requesting thread, where
+    the test sees it. A test that installs its own ``Thread`` replaces this one; one that
+    wants the task to run a command of its own installs ``REAL_THREAD``.
+    """
+
+    class _NoDataTaskThread(REAL_THREAD):  # type: ignore[misc,valid-type]
+        def __init__(self, *args: object, **kwargs: object) -> None:
+            # Not ``super()``: ``Timer`` and ``_DummyThread`` call ``Thread.__init__`` on
+            # objects that are no instance of this class.
+            REAL_THREAD.__init__(self, *args, **kwargs)  # type: ignore[arg-type]
+            target = kwargs.get("target") or (args[1] if len(args) > 1 else None)
+            self._data_task = getattr(target, "__qualname__", "").startswith("_start_data_task.")
+
+        def start(self) -> None:
+            if self._data_task:
+                raise AssertionError(
+                    "the test would start a real viewer data task; replace "
+                    "viewer.core.threading.Thread with a double"
+                )
+            super().start()
+
+    monkeypatch.setattr(threading, "Thread", _NoDataTaskThread)
+
+
 @pytest.fixture
 def viewer_client(monkeypatch, tmp_path, viewer_app):
     """Shared viewer TestClient with DATA_DIR-scoped storage paths."""
@@ -2169,6 +2205,7 @@ def viewer_client(monkeypatch, tmp_path, viewer_app):
         lambda: {"migrated": 0, "failed": 0, "total": 0},
     )
     _reset_viewer_runtime_state(viewer_app_module)
+    refuse_real_data_tasks(monkeypatch)
     return _TestClient(viewer_app)
 
 
@@ -2372,7 +2409,7 @@ def _isolate_loss_breaker_state():
     # change a later test's behaviour.
     loss_breaker._PNL_UNMEASURABLE_ALERTED.clear()
     loss_breaker._PIP_VALUE_CACHE.clear()
-    loss_breaker._UNUSABLE_QUOTE_SINCE.clear()
+    loss_breaker._PNL_UNMEASURABLE_PAGE_GAP.clear()
     yield
 
 

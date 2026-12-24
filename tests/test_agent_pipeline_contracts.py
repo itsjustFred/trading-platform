@@ -2638,7 +2638,8 @@ def _agent_step_env(tmp_path, head: str) -> dict:
         "GITHUB_OUTPUT": str(tmp_path / "github-output"),
         "GITHUB_STEP_SUMMARY": str(tmp_path / "step-summary"),
         "PR_NUMBER": "185",
-        "BASE_SHA": "1" * 40,
+        # A readable commit: the step refuses a base it cannot find a merge base with.
+        "BASE_SHA": head,
         "HEAD_SHA": head,
         "SKILL_SOURCE": "base branch",
         "SKILL_PATH": ".agents/skills/actions-pre-mortem/SKILL.md",

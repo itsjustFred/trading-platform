@@ -1,5 +1,11 @@
 # Strategy Validation Framework — Modell-Inventur
 
+> **Historical inventory (Phase 1, 2026-06-24).** Describes the repository
+> as it stood then: the `runner/converters/` importers and the non-native
+> engine adapters it lists were removed in #318, and `BacktestMeta.engine`
+> is `"native"` for every new run. Read `validation/` and
+> `docs/cross-engine-backtest-contract.md` for the current state.
+
 **Datum:** 2026-06-24
 **Phase:** 1 — Repository Analysis & Scoping
 **Ziel:** Bestehende Modelle, Converter, Stats und Risk-Engine analysieren, um Mapping und Lücken für das Strategy Validation Framework zu identifizieren.
@@ -154,6 +160,8 @@
 | `calmar_ratio` | Equity Curve | `_safe_calmar_ratio()` |
 | `cagr` | Equity Curve + Trades | `_cagr_from_backtest_period()` |
 | `total_return` | Equity Curve | `(1 + returns_series).prod() - 1` |
+
+**Kurze Stichproben:** `runner/stats.py::STAT_SAMPLE_VALIDITY` legt für jeden Schlüssel aus `compute_stats` (auch `extras`) fest, ob er von der Stichprobengröße abhängt oder ein Fakt des Laufs ist. Daraus leitet `runner/portfolio_optimizer.py::OOS_RISK_METRIC_KEYS` ab, was Optimizer und Walk-Forward bei zu wenigen OOS-Tagen weglassen. Eine neue Metrik ohne Eintrag lässt `tests/test_stats.py` fehlschlagen. `p_value`, `max_drawdown_realized_pct`, `cagr` und `max_drawdown_duration` hängen ebenfalls von der Stichprobengröße ab, werden aber derzeit nicht weggelassen (Entscheidung offen in #695).
 
 **Hinweis:** `Recovery Factor` ist nicht in `BacktestStats` enthalten; muss ergänzt werden (entweder im Stats-Dict oder als zusätzliches Feld).
 

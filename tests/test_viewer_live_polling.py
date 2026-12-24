@@ -1,7 +1,7 @@
 """Cleanup 18-C slice 12 — live polling rate and N+1 balance access.
 
 The accounts stream refetched balances per account every second per open
-WebSocket. Balances are now fetched in one batched query and the poll rate is
+WebSocket. Balances are now fetched in one call and the poll rate is
 a few seconds, not one.
 """
 

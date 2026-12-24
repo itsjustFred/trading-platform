@@ -15,43 +15,35 @@ from pathlib import Path
 
 import pytest
 
-from validation.comparison.tolerances import relative_difference
-from validation.risk.comparison import _pct_diff
+from validation.comparison.tolerances import abs_pct_diff, relative_difference
 from validation.statistics.cross_platform import _metric_delta
 
 REPO_ROOT = Path(__file__).resolve().parents[1]
 
 
-# ── validation/risk/comparison.py::_pct_diff(expected, actual) ──────────────
+# ── validation/comparison/tolerances.py::abs_pct_diff(expected, actual) ──────────────
 
 
 def test_pct_diff_double_drift_is_100_percent() -> None:
-    assert _pct_diff(100.0, 200.0) == pytest.approx(1.0)
+    assert abs_pct_diff(100.0, 200.0) == pytest.approx(1.0)
 
 
 def test_pct_diff_uses_expected_as_base_not_the_larger_value() -> None:
     # expected 200, actual 100 -> 50% of the expected value
-    assert _pct_diff(200.0, 100.0) == pytest.approx(0.5)
+    assert abs_pct_diff(200.0, 100.0) == pytest.approx(0.5)
 
 
 def test_pct_diff_sign_flip_is_200_percent() -> None:
-    assert _pct_diff(-100.0, 100.0) == pytest.approx(2.0)
-    assert _pct_diff(100.0, -100.0) == pytest.approx(2.0)
+    assert abs_pct_diff(-100.0, 100.0) == pytest.approx(2.0)
+    assert abs_pct_diff(100.0, -100.0) == pytest.approx(2.0)
 
 
 def test_pct_diff_zero_expected_fails_closed() -> None:
-    assert _pct_diff(0.0, 0.0) == 0.0
+    assert abs_pct_diff(0.0, 0.0) == 0.0
     # No proportion exists for a zero base; any non-zero actual must not pass
     # a sub-100% tolerance.
-    assert _pct_diff(0.0, 1e-9) >= 1.0
-    assert _pct_diff(0.0, -5.0) >= 1.0
-
-
-def test_pct_diff_matches_readiness_validator() -> None:
-    from validation.readiness.validator import _abs_pct_diff
-
-    for expected, actual in [(100.0, 200.0), (-100.0, 100.0), (0.0, 0.0), (0.0, 3.0), (50.0, 49.0)]:
-        assert _pct_diff(expected, actual) == pytest.approx(_abs_pct_diff(expected, actual))
+    assert abs_pct_diff(0.0, 1e-9) >= 1.0
+    assert abs_pct_diff(0.0, -5.0) >= 1.0
 
 
 # ── validation/statistics/cross_platform.py::_metric_delta ──────────────────

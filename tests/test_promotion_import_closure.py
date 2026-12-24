@@ -2,14 +2,16 @@
 
 from __future__ import annotations
 
+import importlib.machinery
 from pathlib import Path
 
 import pytest
 
-from live_runner.promotion import (
+from runner.promotion_enforcement import (
     PromotionTargetError,
     repository_import_closure,
 )
+from shared import import_closure
 
 
 def _write(root: Path, relative: str, text: str = "") -> Path:
@@ -121,3 +123,29 @@ def test_a_module_symlinked_outside_the_repository_is_refused(tmp_path: Path) ->
 
     with pytest.raises(PromotionTargetError, match="outside the repository"):
         repository_import_closure(start, repo_root=repo)
+
+
+@pytest.mark.parametrize("content", [b"def broken(:\n", b"\xff\xfe\n"], ids=["syntax", "encoding"])
+def test_an_imported_module_that_cannot_be_read_is_refused(tmp_path: Path, content: bytes) -> None:
+    """Its own imports are unknown, so a closure without them would be incomplete."""
+    start = _write(tmp_path, "pkg_a/processor.py", "import helper\n")
+    (tmp_path / "helper.py").write_bytes(content)
+
+    with pytest.raises(PromotionTargetError, match=r"imports of helper\.py cannot be read"):
+        repository_import_closure(start, repo_root=tmp_path)
+
+
+def test_a_package_wins_over_a_module_of_the_same_name(tmp_path: Path) -> None:
+    """#737: Python imports ``foo/__init__.py`` when ``foo.py`` sits beside it."""
+    module = tmp_path / "foo.py"
+    module.write_text("", encoding="utf-8")
+    package = tmp_path / "foo"
+    package.mkdir()
+    # A directory without ``__init__.py`` is no regular package: foo.py is imported.
+    assert import_closure._module_file("foo", tmp_path) == module
+
+    init = package / "__init__.py"
+    init.write_text("", encoding="utf-8")
+    assert import_closure._module_file("foo", tmp_path) == init
+    spec = importlib.machinery.PathFinder.find_spec("foo", [str(tmp_path)])
+    assert spec is not None and spec.origin == str(init)

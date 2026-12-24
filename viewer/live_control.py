@@ -33,7 +33,7 @@ from live_runner.deployments_store import (
     LIVE_SUBMISSION_DRAIN_BUDGET_SECONDS,
 )
 from live_runner.kill_switch import kill_switch_payload
-from live_runner.promotion import enforce_promotion_gate, is_real_money
+from runner.promotion_enforcement import enforce_promotion_gate, is_real_money
 from runner.promotion_gate import StrategyNotPromotedError
 from shared.db.core import (
     utcnow_naive,
@@ -449,8 +449,12 @@ def promotion_gate_refusal(
     activate and the cTrader top-N deploy all go through here.
     """
     try:
+        # The viewer does not run the code, and its own imports say nothing
+        # about what the daemon loaded (#736).
         enforce_promotion_gate(
-            deployment, real_money=is_real_money(demo_flag)
+            deployment,
+            real_money=is_real_money(demo_flag),
+            check_loaded_code=False,
         )
     except StrategyNotPromotedError as exc:
         return str(exc)

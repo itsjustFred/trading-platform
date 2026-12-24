@@ -26,6 +26,7 @@ constant 0.5 spread; nothing depends on a generated golden.
 
 from __future__ import annotations
 
+import inspect
 from typing import Any
 
 import pandas as pd
@@ -382,6 +383,137 @@ def test_short_stop_is_not_charged_the_spread_twice():
     )
 
     assert trade.exits[0].price == pytest.approx(101.0)
+
+
+def _signal_exit_bars() -> list[tuple[float, float, float, float]]:
+    # Entry fills at bar 1's open, the exit signalled on bar 1 at bar 2's open.
+    # Every open differs, so an exit priced off the wrong bar cannot pass.
+    return [FLAT_BID, FLAT_BID, (102.0, 102.2, 101.8, 102.0), (104.0, 104.2, 103.8, 104.0)]
+
+
+def _signal_exit_leg(
+    direction: str,
+    parameters: dict[str, Any],
+    *,
+    two_sided: bool = True,
+    asset_class: str = "forex",
+):
+    engine = TradeEngine(_config(parameters), symbol="EURUSD", asset_class=asset_class)
+    result = engine.run(
+        _frame(_signal_exit_bars(), two_sided=two_sided),
+        _strategy(4, direction=direction, exit_bar=1),
+    )
+    (exit_leg,) = _single_trade(result).exits
+    assert exit_leg.reason == "signal"
+    return exit_leg
+
+
+@pytest.mark.parametrize("asset_class", ["forex", "metals", "indices", "energy"])
+@pytest.mark.parametrize(
+    ("direction", "expected"), [("LONG", 102.0), ("SHORT", 102.0 + SPREAD)]
+)
+def test_signal_exit_pays_no_fallback_bps_on_two_sided_data(
+    direction: str, expected: float, asset_class: str
+):
+    # #884: the default model got no bar for a next-open signal exit, so it
+    # charged its one-sided fallback bps on top of the bid/ask fill.
+    leg = _signal_exit_leg(direction, {"slippage": "auto"}, asset_class=asset_class)
+
+    assert leg.price == expected
+
+
+@pytest.mark.parametrize(("direction", "sign"), [("LONG", -1), ("SHORT", 1)])
+@pytest.mark.parametrize(
+    ("parameters", "two_sided", "bps"),
+    [
+        ({"slippage": "bps", "slippage_bps": 3.0}, True, 3.0),
+        ({"slippage": "bps", "slippage_bps": 3.0}, False, 3.0),
+        ({"slippage": "auto"}, False, 1.0),
+        ({"slippage": "none"}, True, 0.0),
+    ],
+    ids=["fixed-two-sided", "fixed-one-sided", "auto-one-sided", "none-two-sided"],
+)
+def test_signal_exit_keeps_the_configured_bps_where_they_are_the_cost(
+    direction: str, sign: int, parameters: dict[str, Any], two_sided: bool, bps: float
+):
+    # Fixed-bps models and frames without ask columns are not touched by #884.
+    leg = _signal_exit_leg(direction, parameters, two_sided=two_sided)
+
+    raw = 102.0 + (SPREAD if two_sided and direction == "SHORT" else 0.0)
+    assert leg.price == pytest.approx(raw * (1 + sign * bps / 10_000.0), rel=1e-12)
+
+
+class _RecordingSlippage:
+    """Zero-cost model that records the bar every fill was priced from."""
+
+    def __init__(self) -> None:
+        self.bars: list[Any] = []
+
+    def slip_price(self, price, side, bar=None, *, fill_side=None):
+        self.bars.append(bar)
+        return float(price)
+
+    def describe(self) -> dict[str, Any]:
+        return {"model": "recording"}
+
+
+@pytest.mark.parametrize("direction", ["LONG", "SHORT"])
+@pytest.mark.parametrize(
+    "minutes",
+    [(0, 1, 2, 3), (0, 1, 4321, 8000)],
+    ids=["contiguous", "gap-before-exit"],
+)
+@pytest.mark.parametrize(
+    ("reason", "strategy_kwargs", "overrides", "exit_bar"),
+    [
+        ("signal", {"exit_bar": 1}, {}, 2),
+        ("signal", {"exit_bar": 1}, {"signal_exit_fill": "close"}, 1),
+        ("stop_loss", {"stop": (99.0, 101.0)}, {}, 2),
+        ("tp", {"tp": (101.0, 99.0)}, {}, 2),
+        ("end_of_data", {}, {}, 3),
+    ],
+    ids=["signal-next-open", "signal-close", "stop", "target", "end-of-data"],
+)
+def test_every_fill_hands_its_own_bar_to_the_slippage_model(
+    direction: str,
+    minutes: tuple[int, ...],
+    reason: str,
+    strategy_kwargs: dict[str, Any],
+    overrides: dict[str, Any],
+    exit_bar: int,
+):
+    # Without the bar a spread model falls back to its fixed bps (#884), and
+    # with a neighbouring bar it would price the wrong quote. After a data gap
+    # the fill bar is the next bar that exists, not the signal bar plus 1m.
+    kwargs = {
+        key: value[direction == "SHORT"] if isinstance(value, tuple) else value
+        for key, value in strategy_kwargs.items()
+    }
+    # Every open differs. With a level set, bar 2 spans it on the bid and ask.
+    bar_2 = (100.2, 102.0, 98.0, 100.2) if {"stop", "tp"} & kwargs.keys() else (100.2,) * 4
+    frame = _frame([(100.0,) * 4, (100.1,) * 4, bar_2, (100.3,) * 4])
+    frame["timestamp"] = pd.Timestamp("2024-01-01", tz="UTC") + pd.to_timedelta(
+        list(minutes), unit="min"
+    )
+    model = _RecordingSlippage()
+    trade = _single_trade(
+        _engine({"slippage_model": model}, **overrides).run(
+            frame, _strategy(4, direction=direction, **kwargs)
+        )
+    )
+
+    assert [leg.reason for leg in trade.exits] == [reason]
+    # One entry fill on bar 1, then one exit fill on its own bar.
+    assert all(bar is not None for bar in model.bars)
+    assert [(bar["timestamp"], bar["open"], bar["ask_open"]) for bar in model.bars] == [
+        tuple(frame.loc[i, ["timestamp", "open", "ask_open"]]) for i in (1, exit_bar)
+    ]
+
+
+@pytest.mark.parametrize("method", [TradeEngine._slip, TradeEngine._close_partial])
+def test_a_fill_cannot_forget_its_bar(method):
+    # A default would let a new call site pay the fallback bps silently (#884).
+    assert inspect.signature(method).parameters["bar"].default is inspect.Parameter.empty
 
 
 # ─── no-ask fallback is explicit ────────────────────────────────────────────

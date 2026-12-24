@@ -29,7 +29,7 @@ not an unambiguous boolean or a known true/false token — while
 
 STRATEGY_META = {
     "name": "Custom Swings + Supertrend",
-    "version": "1.1.0",
+    "version": "1.1.1",
     "tags": {
         "type": ["trend-following"],
         "source": "Pine Script v5 — DTFX Structure Swings + Supertrend Strategie",
@@ -42,6 +42,7 @@ import numpy as np
 import pandas as pd
 
 from shared.indicators import presets
+from shared.trading_start import first_entry_bar
 
 
 def _coerce_bool(value):
@@ -186,8 +187,11 @@ def generate_signals(
     tp_target = np.nan
     tp_hit = False       # TP1 hit flag (used for trailing SL)
 
+    first_entry = first_entry_bar(df)
     for i in range(warmup, n):
         if not in_trade:
+            if i < first_entry:
+                continue
             # ── Check for Long entry ──────────────────────────────────────────
             if trade_direction in ("both", "long") and buy_signal[i]:
                 ema_ok = (not ema_filter_enabled) or (ema_fast_s[i] < ema_slow_s[i])

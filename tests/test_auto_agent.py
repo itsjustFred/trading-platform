@@ -4,6 +4,8 @@ from __future__ import annotations
 
 from pathlib import Path
 
+import pytest
+
 import runner.auto_agent as auto_agent
 
 STEP_ONE_MARKDOWN = """# Demo Agent
@@ -164,6 +166,52 @@ def test_run_auto_agent_writes_screened_draft_without_execution(tmp_path, monkey
     assert documentation_file.read_text().startswith("# Demo Agent")
 
 
+@pytest.mark.parametrize("engine", ["lean", "pynecore", "vectorbt"])
+def test_run_auto_agent_refuses_a_removed_engine(tmp_path, monkeypatch, engine):
+    """A removed engine must fail before any provider call (#318)."""
+    _setup_agent(monkeypatch, tmp_path)
+    llm_calls = _install_fake_provider(monkeypatch, [])
+
+    with pytest.raises(ValueError, match="Unsupported engine"):
+        auto_agent.run_auto_agent(
+            "strategy.entry('Long', strategy.long)",
+            strategy_name="Demo Agent",
+            requested_engine=engine,
+            log=lambda *args, **kwargs: None,
+        )
+
+    assert llm_calls == []
+
+
+@pytest.mark.parametrize("engine", ["", "  ", "native2"])
+def test_run_auto_agent_refuses_anything_that_is_not_native(tmp_path, monkeypatch, engine):
+    """#766: only ``None`` means "not requested"; blank is not a synonym."""
+    _setup_agent(monkeypatch, tmp_path)
+    llm_calls = _install_fake_provider(monkeypatch, [])
+
+    with pytest.raises(ValueError, match="Unsupported engine"):
+        auto_agent.run_auto_agent(
+            "strategy.entry('Long', strategy.long)",
+            requested_engine=engine,
+            log=lambda *args, **kwargs: None,
+        )
+
+    assert llm_calls == []
+
+
+def test_run_auto_agent_accepts_any_spelling_of_native(tmp_path, monkeypatch):
+    """#766: the gate normalizes case and whitespace like ``get_engine``."""
+    _setup_agent(monkeypatch, tmp_path)
+    _install_fake_provider(monkeypatch, [STEP_ONE_MARKDOWN, STEP_TWO_META, STEP_THREE_CODE])
+
+    result = auto_agent.run_auto_agent(
+        "strategy.entry('Long', strategy.long)",
+        strategy_name="Demo Agent",
+        requested_engine=" Native ",
+        log=lambda *args, **kwargs: None,
+    )
+
+    assert result["engine"] == "native"
 
 
 def test_run_auto_agent_sets_timeout_and_logs_for_long_code(tmp_path, monkeypatch):
@@ -239,6 +287,27 @@ def test_run_auto_agent_retries_only_step_three_after_screening_failure(tmp_path
     assert "screening" in str(llm_calls[3]["prompt"])
 
 
+def test_run_auto_agent_screens_the_bytes_it_writes(tmp_path, monkeypatch):
+    """Generated text can hide a call that only the coding line reveals."""
+    _setup_agent(monkeypatch, tmp_path)
+    _install_fake_provider(monkeypatch, [STEP_ONE_MARKDOWN, STEP_TWO_META, STEP_THREE_CODE])
+    monkeypatch.setattr(
+        auto_agent,
+        "_assemble_strategy_module",
+        lambda _meta, _body: "# coding: utf-7\nvalue = +AGU-val('1')\n",
+    )
+
+    with pytest.raises(RuntimeError, match="safety screening"):
+        auto_agent.run_auto_agent(
+            "strategy.entry('Long', strategy.long)",
+            strategy_name="Hidden Agent",
+            max_iterations=1,
+            log=lambda *args, **kwargs: None,
+        )
+
+    assert not list((tmp_path / "strategies").rglob("*.py"))
+
+
 def test_normalize_strategy_meta_accepts_list_tags():
     normalized = auto_agent._normalize_strategy_meta(
         {
@@ -309,15 +378,13 @@ def test_run_auto_agent_writes_artifacts_inside_patched_dirs(tmp_path, monkeypat
     strategy_file.relative_to(tmp_path)
 
 
-def test_normalize_markdown_doc_and_extract_engine_roundtrip():
+def test_normalize_markdown_doc_roundtrip():
     """Contract sanity for the parsing module split (16-D2): the helpers moved
     out of auto_agent must behave identically to their old behavior."""
-    from runner.agent_response_parsing import extract_engine, normalize_markdown_doc
+    from runner.agent_response_parsing import normalize_markdown_doc
 
     doc = normalize_markdown_doc("```markdown\n# T\n\nbody\n```", strategy_name=None)
     assert doc.startswith("# T")
-    assert extract_engine("## Framework-Empfehlung\npynecore", requested_engine=None) == "pynecore"
-    assert extract_engine("no engine here", requested_engine=None) == "native"
 
 
 def test_run_backtest_kills_child_on_timeout(tmp_path):

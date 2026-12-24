@@ -409,10 +409,13 @@ def fetch_plan(config: ParityConfig, *, source: str = "dukascopy") -> dict[str, 
 
 
 #: MT5 enum spellings a .set file may carry, mapped to the values the native
-#: strategy normalisers accept. Numeric enum values (``0``/``1``/``2``)
-#: already work on the native side and pass through untouched. Any NEW
-#: enum-typed EA input must be registered here — an unmapped name reaches
-#: the native side verbatim and fails its own validation.
+#: strategy normalisers accept. A numeric value is accepted if the EA's enum
+#: defines the code (``_SETFILE_ENUM_CODES``). Any other value of a listed key
+#: fails ``write-platform-specs``: the native normalisers return unknown values
+#: verbatim, and the strategy would silently trade both directions. An enum
+#: input that is not listed here still reaches the native side verbatim, so
+#: every new enum-typed EA input must be registered, with its codes;
+#: ``tests/test_mt5_parity_setfile_enums.py`` fails until it is.
 _SETFILE_ENUM_VALUES: dict[str, dict[str, str]] = {
     "Regime_Filter_Mode": {
         "REGIME_LOW_VOLATILITY": "low",
@@ -423,6 +426,13 @@ _SETFILE_ENUM_VALUES: dict[str, dict[str, str]] = {
         "TRADE_LONG_ONLY": "long_only",
         "TRADE_SHORT_ONLY": "short_only",
     },
+}
+
+#: Valid numeric codes for each ``_SETFILE_ENUM_VALUES`` key, mirroring the
+#: enum ranges declared in the strategy's .mq5 source.
+_SETFILE_ENUM_CODES: dict[str, frozenset[int]] = {
+    "Regime_Filter_Mode": frozenset({0, 1}),
+    "Trade_Direction": frozenset({0, 1, 2}),
 }
 
 _MT5_PERIOD_CODES = {code: tf for tf, code in MT5_PERIODS.items()}
@@ -468,7 +478,18 @@ def _setfile_native_value(key: str, value: str) -> Any:
         return _setfile_timeframe(text)
     enum_map = _SETFILE_ENUM_VALUES.get(key)
     if enum_map is not None:
-        return enum_map.get(text.upper(), text)
+        mapped = enum_map.get(text.upper())
+        if mapped is not None:
+            return mapped
+        codes = _SETFILE_ENUM_CODES.get(key, frozenset())
+        if text.isdecimal() and int(text) in codes:
+            # Canonical spelling: MT5 reads ``01`` as 1, the native side does not.
+            return str(int(text))
+        raise ParityError(
+            f"setfile {key}={text!r} is not a known MT5 enum value "
+            f"(expected one of {sorted(enum_map)} or a code in "
+            f"{sorted(codes)})"
+        )
     return text
 
 
@@ -559,7 +580,11 @@ def write_platform_specs(
                 "to": run.end.isoformat(),
             }
         )
-    payload = {"strategy": config.strategy, "runs": manifest_runs}
+    payload = {
+        "strategy": config.strategy,
+        "ohlcv_manifest_sha": manifest_sha,
+        "runs": manifest_runs,
+    }
     (out_path / "platform_manifest.json").write_text(  # NOSONAR
         json.dumps(payload, indent=2) + "\n", encoding="utf-8"
     )
@@ -659,12 +684,16 @@ def collect_platform(
                 "stats": f"run_{int(run['index']):03d}/stats.json",
             }
         )
+    payload = {
+        "strategy": manifest.get("strategy"),
+        # scripts/parity_compare.py checks it against the MT5 side's (#864).
+        "ohlcv_manifest_sha": manifest.get("ohlcv_manifest_sha"),
+        "runs": copied,
+    }
     (dest_root / "manifest.json").write_text(  # NOSONAR
-        json.dumps({"strategy": manifest.get("strategy"), "runs": copied}, indent=2)
-        + "\n",
-        encoding="utf-8",
+        json.dumps(payload, indent=2) + "\n", encoding="utf-8"
     )
-    return {"strategy": manifest.get("strategy"), "runs": copied}
+    return payload
 
 
 def _read_changed_files(path: str) -> list[str]:

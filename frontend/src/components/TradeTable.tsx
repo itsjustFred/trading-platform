@@ -5,23 +5,21 @@ import { AgGridReact } from "ag-grid-react";
 import "ag-grid-community/styles/ag-grid.css";
 import "ag-grid-community/styles/ag-theme-alpine.css";
 
+import { formatTradePrice, formatTradeSize } from "../lib/tradeFormat";
 import { formatSignedPercent, formatSignedUsd } from "../lib/statFormat";
 
 export interface TradeTableRow {
   id: string;
   date?: string;
   time: string;
+  entryTime?: string | null;
+  exitTime?: string | null;
   strategy?: string;
   symbol: string;
   side: string;
-  signalSource?: string | null;
-  signalTime?: string | null;
-  fillLagSec?: number | null;
   size?: number | null;
   entryPrice?: number | null;
   exitPrice?: number | null;
-  processorStopLoss?: number | null;
-  processorTakeProfit?: number | null;
   pnl?: number | null;
   pnlPct?: number | null;
   exitReason?: string | null;
@@ -31,7 +29,6 @@ export interface TradeTableRow {
 interface TradeTableProps {
   trades: TradeTableRow[];
   onTradeClick?: (trade: TradeTableRow) => void;
-  showSignalColumns?: boolean;
 }
 
 function toFiniteNumber(value: unknown): number | null {
@@ -47,53 +44,14 @@ function toFiniteNumber(value: unknown): number | null {
   return null;
 }
 
-function formatTimestamp(value: string): string {
+/** `2018-03-25 00:00`: UTC to the minute, the column header carries the "(UTC)". */
+function formatUtcMinute(value: string): string {
   if (!value) return "—";
   const parsed = Date.parse(value);
   if (!Number.isFinite(parsed)) {
     return value;
   }
-  return new Date(parsed).toISOString().slice(0, 19).replace("T", " ");
-}
-
-function formatDate(value: string): string {
-  if (!value) return "—";
-  const parsed = Date.parse(value);
-  if (!Number.isFinite(parsed)) {
-    return value;
-  }
-  return new Date(parsed).toISOString().slice(0, 10);
-}
-
-function formatNumber(value: unknown, digits = 2): string {
-  const numeric = toFiniteNumber(value);
-  if (numeric == null) return "—";
-  return numeric.toLocaleString("en-US", {
-    minimumFractionDigits: digits,
-    maximumFractionDigits: digits,
-  });
-}
-
-function formatPrice(value: unknown): string {
-  const numeric = toFiniteNumber(value);
-  if (numeric == null) return "—";
-  return `$${numeric.toLocaleString("en-US", {
-    minimumFractionDigits: 2,
-    maximumFractionDigits: 5,
-  })}`;
-}
-
-function formatLag(value: unknown): string {
-  const numeric = toFiniteNumber(value);
-  if (numeric == null || numeric < 0) return "—";
-  const seconds = Math.trunc(numeric);
-  if (seconds < 60) return `${seconds}s`;
-  const minutes = Math.trunc(seconds / 60);
-  const rest = seconds % 60;
-  if (minutes < 60) return `${minutes}m ${rest}s`;
-  const hours = Math.trunc(minutes / 60);
-  const restMinutes = minutes % 60;
-  return `${hours}h ${restMinutes}m`;
+  return new Date(parsed).toISOString().slice(0, 16).replace("T", " ");
 }
 
 const pnlCellStyle = (value: unknown) => {
@@ -110,69 +68,39 @@ const pnlCellStyle = (value: unknown) => {
 export function TradeTable({
   trades,
   onTradeClick,
-  showSignalColumns = false,
 }: Readonly<TradeTableProps>) {
   const columnDefs = useMemo<ColDef<TradeTableRow>[]>(
     () => {
-      const signalColumns: ColDef<TradeTableRow>[] = showSignalColumns
-        ? [
-            {
-              field: "signalSource",
-              headerName: "Signal Source",
-              minWidth: 150,
-              flex: 1.1,
-              valueFormatter: (params: ValueFormatterParams<TradeTableRow>) =>
-                String(params.value ?? "").trim() || "—",
-            },
-            {
-              field: "signalTime",
-              headerName: "Signal Time",
-              minWidth: 150,
-              flex: 1.05,
-              valueFormatter: (params: ValueFormatterParams<TradeTableRow>) =>
-                formatTimestamp(String(params.value ?? "")),
-            },
-            {
-              field: "fillLagSec",
-              headerName: "Fill Lag",
-              minWidth: 105,
-              flex: 0.8,
-              type: "numericColumn",
-              valueFormatter: (params: ValueFormatterParams<TradeTableRow>) =>
-                formatLag(params.value),
-            },
-          ]
-        : [];
-
       return [
         {
-          field: "date",
-          headerName: "Date",
-          minWidth: 120,
-          flex: 0.8,
+          field: "entryTime",
+          headerName: "Entry (UTC)",
+          minWidth: 150,
+          flex: 1,
           valueFormatter: (params: ValueFormatterParams<TradeTableRow>) =>
-            formatDate(String(params.value ?? "")),
+            formatUtcMinute(String(params.value ?? "")),
         },
         {
-          field: "time",
-          headerName: "Time",
-          minWidth: 110,
-          flex: 0.8,
+          field: "exitTime",
+          headerName: "Exit (UTC)",
+          minWidth: 150,
+          flex: 1,
           valueFormatter: (params: ValueFormatterParams<TradeTableRow>) =>
-            formatTimestamp(String(params.value ?? "")),
+            formatUtcMinute(String(params.value ?? "")),
         },
         {
           field: "strategy",
+          tooltipField: "strategy",
           headerName: "Strategy",
-          minWidth: 220,
-          flex: 1.4,
+          minWidth: 140,
+          flex: 1.6,
           valueFormatter: (params: ValueFormatterParams<TradeTableRow>) =>
             String(params.value ?? "").trim() || "—",
         },
         {
           field: "symbol",
           headerName: "Symbol",
-          minWidth: 110,
+          minWidth: 90,
           flex: 0.8,
           valueFormatter: (params: ValueFormatterParams<TradeTableRow>) =>
             String(params.value ?? "").toUpperCase(),
@@ -180,77 +108,42 @@ export function TradeTable({
         {
           field: "side",
           headerName: "Side",
-          minWidth: 100,
+          minWidth: 80,
           flex: 0.7,
           valueFormatter: (params: ValueFormatterParams<TradeTableRow>) =>
             String(params.value ?? "").toUpperCase(),
         },
-        ...signalColumns,
         {
           field: "size",
           headerName: "Size",
-          minWidth: 120,
+          minWidth: 85,
           flex: 0.9,
           type: "numericColumn",
           valueFormatter: (params: ValueFormatterParams<TradeTableRow>) =>
-            formatNumber(params.value, 4),
+            formatTradeSize(params.value),
         },
         {
           field: "entryPrice",
           headerName: "Entry Price",
-          minWidth: 130,
+          minWidth: 100,
           flex: 0.95,
           type: "numericColumn",
           valueFormatter: (params: ValueFormatterParams<TradeTableRow>) =>
-            formatPrice(params.value),
+            formatTradePrice(params.value),
         },
         {
           field: "exitPrice",
           headerName: "Exit Price",
-          minWidth: 130,
+          minWidth: 100,
           flex: 0.95,
           type: "numericColumn",
           valueFormatter: (params: ValueFormatterParams<TradeTableRow>) =>
-            formatPrice(params.value),
-        },
-        {
-          field: "processorStopLoss",
-          headerName: "Signal SL",
-          minWidth: 120,
-          flex: 0.9,
-          type: "numericColumn",
-          valueFormatter: (params: ValueFormatterParams<TradeTableRow>) =>
-            formatPrice(params.value),
-        },
-        {
-          field: "processorTakeProfit",
-          headerName: "Signal TP",
-          minWidth: 120,
-          flex: 0.9,
-          type: "numericColumn",
-          valueFormatter: (params: ValueFormatterParams<TradeTableRow>) =>
-            formatPrice(params.value),
-        },
-        {
-          field: "exitReason",
-          headerName: "Exit Reason",
-          minWidth: 180,
-          flex: 1.2,
-          valueFormatter: (params: ValueFormatterParams<TradeTableRow>) =>
-            String(params.value ?? "").trim() || "—",
-        },
-        {
-          field: "duration",
-          headerName: "Duration",
-          minWidth: 120,
-          flex: 0.9,
-          valueFormatter: (params: ValueFormatterParams<TradeTableRow>) =>
-            String(params.value ?? "").trim() || "—",
+            formatTradePrice(params.value),
         },
         {
           field: "pnl",
           headerName: "P&L",
-          minWidth: 120,
+          minWidth: 100,
           flex: 0.95,
           type: "numericColumn",
           valueFormatter: (params: ValueFormatterParams<TradeTableRow>) =>
@@ -260,22 +153,36 @@ export function TradeTable({
         {
           field: "pnlPct",
           headerName: "P&L%",
-          minWidth: 105,
+          minWidth: 80,
           flex: 0.8,
           type: "numericColumn",
           valueFormatter: (params: ValueFormatterParams<TradeTableRow>) =>
             formatSignedPercent(toFiniteNumber(params.value)),
           cellStyle: (params) => pnlCellStyle(params.value),
         },
+        {
+          field: "exitReason",
+          headerName: "Exit Reason",
+          minWidth: 100,
+          flex: 1.2,
+          valueFormatter: (params: ValueFormatterParams<TradeTableRow>) =>
+            String(params.value ?? "").trim() || "—",
+        },
       ];
     },
-    [showSignalColumns],
+    [],
   );
 
   return (
     <div
       className="ag-theme-alpine-dark"
-      style={{ width: "100%", height: "560px", borderRadius: "8px", overflow: "hidden" }}
+      style={{
+        width: "100%",
+        height: "560px",
+        borderRadius: "8px",
+        overflow: "hidden",
+        "--ag-cell-horizontal-padding": "10px",
+      } as React.CSSProperties}
     >
       <AgGridReact<TradeTableRow>
         modules={[AllCommunityModule]}
@@ -289,6 +196,7 @@ export function TradeTable({
           suppressHeaderMenuButton: true,
         }}
         animateRows
+        tooltipShowDelay={300}
         rowHeight={36}
         pagination
         paginationPageSize={50}

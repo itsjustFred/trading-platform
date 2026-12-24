@@ -16,7 +16,13 @@ from runner.approval_gate import require_generated_strategy_approval
 from runner.cli import get_engine
 from runner.engines.base import resolve_strategy_parameters
 from runner.job import ManifestMismatchError
-from runner.job_grid import cell_stats, log_pin_fallback, probe_cell_job_spec, run_cell_job
+from runner.job_grid import (
+    cell_stats,
+    legacy_cell_stats,
+    log_pin_fallback,
+    probe_cell_job_spec,
+    run_cell_job,
+)
 from runner.run_request import EngineRunRequest, build_backtest_config
 from shared.backtest_store import get_grid_results
 from shared.constants import DATA_DIR
@@ -162,18 +168,14 @@ def _run_grid_cell(
             risk_per_trade_pct=risk_per_trade_pct,
         )
         if job_result is not None:
-            # ``cell_stats`` is the engine's own stats dict — identical to
-            # what the legacy ``engine.run`` path below returns. The job
-            # path's canonical merge must not leak extra metrics into cell
-            # payloads (surfacing them deliberately is follow-up work).
             return _cell_from_stats(
                 cell_stats(job_result),
                 has_trades=job_result.trade_count > 0,
                 trade_count=job_result.trade_count,
             )
         # Shared request->config builder (#556); ``signal_exit_fill`` stays
-        # unset so the builder declares the engine default — the legacy
-        # close fill on frozen engines, next_open on native.
+        # unset so the builder applies the engine's declared default —
+        # next_open on native, the only engine since #318.
         config = build_backtest_config(
             EngineRunRequest(
                 engine_name=str(getattr(engine, "name", "") or "native"),
@@ -198,6 +200,14 @@ def _run_grid_cell(
             if errors:
                 raise ValueError("; ".join(errors))
         result = engine.run(config, strategy_path)
+        stats = legacy_cell_stats(
+            result,
+            data_root=DATA_DIR,
+            symbol=symbol,
+            timeframe=timeframe,
+            start=start,
+            end=end,
+        )
     except Exception as exc:  # noqa: BLE001  # except-kind: loop-survival - cell error row
         return _stamp_routing_markers(
             {"status": "error", "error": str(exc)},
@@ -207,7 +217,7 @@ def _run_grid_cell(
         )
 
     cell = _cell_from_stats(
-        result.stats if result.stats else {},
+        stats,
         has_trades=bool(result.trades),
         trade_count=len(result.trades),
     )
@@ -225,7 +235,7 @@ def _cell_from_stats(
     has_trades: bool,
     trade_count: int,
 ) -> dict[str, Any]:
-    """Build the cell payload from engine stats.
+    """Build the cell payload from the cell's stats.
 
     Canonical stats keys only — never fabricate zero metrics for missing keys.
     A no-trade run is distinguishable from a success (and from an error), but
@@ -253,6 +263,8 @@ def _cell_from_stats(
         if not isfinite(numeric):
             continue
         cell[canonical_key] = numeric
+    if stats:
+        cell["stats"] = stats
     return cell
 
 
