@@ -5,7 +5,12 @@ import { ArrowLeft, Radio } from "lucide-react";
 import type { Time } from "lightweight-charts";
 
 import { getLiveAccounts, getLiveDeployments, getLiveStats, getLiveTrades } from "../api/client";
-import { useLivePositions, useLiveQuotes, useLiveSignalLog } from "../api/queries";
+import {
+  useLivePositions,
+  useLiveQuotes,
+  useLiveSignalLog,
+  useLiveSignalRejections,
+} from "../api/queries";
 import { StatCard } from "../components/StatCard";
 import { liveAccountLabel } from "../lib/liveAccount";
 import { describeError } from "../lib/errorMessage";
@@ -38,11 +43,12 @@ import type {
   LiveSignalLog,
   LiveTradeSlippage,
 } from "../api/types";
+import { signalLogDescription } from "../lib/liveSignalRefusals";
 import { toLiveFillRows } from "../lib/liveTradeRows";
 import { LiveCandlestickChart, type TradeMarker } from "../features/live-viewer/LiveCandlestickChart";
 import { openPositionsSummary } from "../lib/openPositions";
 import { LivePositionsList } from "../features/live-viewer/LivePositionsList";
-import { LiveSignalLogTable } from "../features/live-viewer/LiveSignalLogTable";
+import { LiveSignalLogSection } from "../features/live-viewer/LiveSignalLogSection";
 import { LiveTradesTable } from "../features/live/LiveTradesTable";
 import { formatLivePrice, formatLiveTime } from "../features/live/liveFormat";
 import {
@@ -64,6 +70,8 @@ import {
 const LIVE_VIEWER_FALLBACK_POLL_MS = 30_000;
 /** The stats endpoint can take half a minute on a long history. */
 const LIVE_VIEWER_STATS_POLL_MS = 60_000;
+/** Newest refusals shown in the signal log. */
+const LIVE_VIEWER_REFUSAL_LIMIT = 100;
 const DAY_SECONDS = 24 * 60 * 60;
 /** Explicit neutral for balance and equity tiles, which StatCard would otherwise colour by sign. */
 const NEUTRAL_TEXT = "var(--color-foreground)";
@@ -239,6 +247,13 @@ export function LiveViewerPage() {
     refetchInterval: signalsFallbackPolling ? LIVE_VIEWER_FALLBACK_POLL_MS : false,
     staleTime: signalsFallbackPolling ? LIVE_VIEWER_FALLBACK_POLL_MS : Number.POSITIVE_INFINITY,
   });
+
+  // No stream carries refusals, so they are always polled. They go to the signal log
+  // only: the chart, the symbol list and the tiles never see them.
+  const refusalsQuery = useLiveSignalRejections(accountId, LIVE_VIEWER_REFUSAL_LIMIT, {
+    retry: false,
+  });
+  const refusals = refusalsQuery.data?.rejections;
 
   const positionsPayloadPositions = positionsPayload?.positions;
   const signalsPayloadSignals = signalsPayload?.signals;
@@ -479,13 +494,17 @@ export function LiveViewerPage() {
         </div>
 
         <Card>
-          <CardHeader title="Signal log" description={`${signals.length} entries`} />
+          <CardHeader
+            title="Signal log"
+            description={signalLogDescription(signals.length, refusals, LIVE_VIEWER_REFUSAL_LIMIT)}
+          />
           <CardBody>
-            {signals.length === 0 ? (
-              <EmptyState title="No signal entries" />
-            ) : (
-              <LiveSignalLogTable signals={signals} loading={signalsFetching} />
-            )}
+            <LiveSignalLogSection
+              signals={signals}
+              signalsFetching={signalsFetching}
+              refusals={refusals}
+              refusalsError={refusalsQuery.error}
+            />
           </CardBody>
         </Card>
 

@@ -32,6 +32,9 @@ from uuid import (
 )
 
 from sqlalchemy import (
+    Select as SaSelect,
+)
+from sqlalchemy import (
     and_,
     case,
     func,
@@ -437,6 +440,53 @@ def save_live_signal_rejection(
             )
             return False
     return True
+
+
+def list_live_signal_rejections(
+    *,
+    account_id: str | None = None,
+    deployment_id: str | None = None,
+    limit: int = 100,
+) -> list[dict[str, Any]]:
+    """Refused live signals, newest first, at most 1000 rows.
+
+    Read-only. ``account_id`` is the deployment's current account, as for the signal
+    log; the rejection row itself names only the deployment. ``reason`` is the raw
+    exception text and can quote the broker: a caller serving clients must sanitize it.
+    """
+    bounded_limit = _bounded_query_limit(limit, default=100, maximum=1000)
+    # Columns, not models: the metadata JSON of every row would be parsed for nothing.
+    statement: SaSelect[Any] = sa_select(
+        col(LiveSignalRejectionModel.id),
+        col(LiveSignalRejectionModel.signal_id),
+        col(LiveSignalRejectionModel.deployment_id),
+        col(LiveDeploymentModel.account_id),
+        col(LiveSignalRejectionModel.symbol),
+        col(LiveSignalRejectionModel.action),
+        col(LiveSignalRejectionModel.stage),
+        col(LiveSignalRejectionModel.gate_rejection_rule).label("rule"),
+        col(LiveSignalRejectionModel.reason),
+        col(LiveSignalRejectionModel.timestamp),
+    ).join(
+        LiveDeploymentModel,
+        col(LiveDeploymentModel.id) == col(LiveSignalRejectionModel.deployment_id),
+        isouter=True,
+    )
+    if account_id:
+        statement = statement.where(col(LiveDeploymentModel.account_id) == account_id)
+    if deployment_id:
+        statement = statement.where(
+            col(LiveSignalRejectionModel.deployment_id) == deployment_id
+        )
+    init_db()
+    with get_session() as session:
+        rows = session.execute(
+            statement.order_by(
+                col(LiveSignalRejectionModel.timestamp).desc(),
+                col(LiveSignalRejectionModel.id).desc(),
+            ).limit(bounded_limit)
+        ).all()
+    return [dict(row._mapping) for row in rows]
 
 
 def _auto_execution_dedupe_key(execution: LiveExecution) -> str:
@@ -1771,11 +1821,11 @@ def _unfilled_entry_signal_rows(
 
 
 def _requested_signal_qty(metadata: Mapping[str, Any]) -> float | None:
-    """The quantity an entry signal asked for, or ``None`` when unreadable.
+    """The quantity an entry or exit signal asked for, or ``None`` when unreadable.
 
-    Same source as the unfilled-exit listing: ``explicit_qty`` wins over the
-    sizing stamp's ``qty``. Non-finite and unparseable values are ``None`` —
-    callers decide whether that fails open or closed.
+    ``explicit_qty`` wins over the sizing stamp's ``qty``. Non-finite and
+    unparseable values are ``None`` — callers decide whether that fails open or
+    closed.
 
     Both adapters overwrite the two keys with the quantity they put on the wire
     (after the leverage clamp and the broker's quantity grid) *before* the row
@@ -2782,14 +2832,7 @@ def _list_unfilled_exit_orders(
         if str(metadata.get("risk_sizing_mode") or "") != EXIT_ONLY_RISK_SIZING_MODE:
             continue
         filled_qty = float(fills.get(signal_id) or 0.0)
-        requested_qty: float | None
-        raw_requested_qty = metadata.get("explicit_qty", metadata.get("qty"))
-        try:
-            requested_qty = None if raw_requested_qty is None else abs(float(raw_requested_qty))
-        except (TypeError, ValueError):
-            requested_qty = None
-        if requested_qty is not None and not math.isfinite(requested_qty):
-            requested_qty = None
+        requested_qty = _requested_signal_qty(metadata)
         if requested_qty is not None and filled_qty >= requested_qty - _EXIT_FILL_TOLERANCE:
             continue
         pending.append(
@@ -4382,3 +4425,42 @@ def load_live_account_stats_inputs(
     )
 
 
+def latest_live_signal_times(
+    deployment_ids: Iterable[str],
+) -> dict[str, tuple[datetime, bool]]:
+    """``deployment id -> (time, refused)`` of the newest signal of each deployment.
+
+    Read-only. Refused signals count: they are stored apart from ``live_signals``, and a
+    deployment whose signals are all refused still signals. A broker-side close does
+    not: its row stands for the broker's action, not for a signal of the strategy.
+    """
+    ids = sorted({str(item) for item in deployment_ids if item})
+    if not ids:
+        return {}
+    init_db()
+    with get_session() as session:
+        accepted = session.execute(
+            sa_select(col(LiveSignalModel.deployment_id), func.max(col(LiveSignalModel.timestamp)))
+            .where(
+                col(LiveSignalModel.deployment_id).in_(ids),
+                or_(
+                    col(LiveSignalModel.source).is_(None),
+                    col(LiveSignalModel.source) != BROKER_CLOSE_SIGNAL_SOURCE,
+                ),
+            )
+            .group_by(col(LiveSignalModel.deployment_id))
+        ).all()
+        refused = session.execute(
+            sa_select(
+                col(LiveSignalRejectionModel.deployment_id),
+                func.max(col(LiveSignalRejectionModel.timestamp)),
+            )
+            .where(col(LiveSignalRejectionModel.deployment_id).in_(ids))
+            .group_by(col(LiveSignalRejectionModel.deployment_id))
+        ).all()
+    latest = {str(deployment_id): (when, False) for deployment_id, when in accepted}
+    for deployment_id, when in refused:
+        known = latest.get(str(deployment_id))
+        if known is None or when > known[0]:
+            latest[str(deployment_id)] = (when, True)
+    return latest

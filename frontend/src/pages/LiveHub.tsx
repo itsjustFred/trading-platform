@@ -59,6 +59,7 @@ import {
 import { DeploymentsTable } from "../features/live/DeploymentsTable";
 import { MiniStat } from "../features/live/MiniStat";
 import { RecentFillsCard } from "../features/live/RecentFillsCard";
+import { useLiveDeploymentStats } from "../features/live/useLiveDeploymentStats";
 
 const LIVE_FALLBACK_POLL_MS = 30_000;
 const LIVE_REFRESH_DEBOUNCE_MS = 500;
@@ -349,6 +350,7 @@ export function LiveHubPage() {
 
   const accountDeploymentCounts = useMemo(() => deploymentCountsByAccount(cards), [cards]);
   const deploymentCounts = countDeployments(cards);
+  const statsOf = useLiveDeploymentStats(cards);
 
   return (
     <div className="flex min-h-full flex-col">
@@ -422,10 +424,12 @@ export function LiveHubPage() {
               ))}
             </section>
 
-            <div className="grid grid-cols-1 gap-3 xl:grid-cols-[minmax(0,1fr)_340px]">
+            {/* Beside the fills only where the deployment table still fits next to them. */}
+            <div className="grid grid-cols-1 gap-3 min-[1720px]:grid-cols-[minmax(0,1fr)_340px]">
               <DeploymentsTable
                 deployments={cards}
                 accounts={accounts}
+                statsOf={statsOf}
                 filters={filters}
                 busyIds={updatingDeploymentIds}
                 onFiltersChange={handleFiltersChange}

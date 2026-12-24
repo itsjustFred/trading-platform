@@ -13,6 +13,7 @@ import type {
   DukascopyInstrumentsResponse,
   LiveAccount,
   LiveAccountStats,
+  LiveDeploymentStatsResponse,
   LiveBalancesResponse,
   LiveDeploymentCreateRequest,
   LiveDeploymentConfig,
@@ -23,6 +24,7 @@ import type {
   LiveKillSwitchResumeResponse,
   LiveKillSwitchState,
   LiveSignalLogResponse,
+  LiveSignalRejectionsResponse,
   LivePositionsResponse,
   LiveQuoteResponse,
   LiveDeploymentStatus,
@@ -320,6 +322,11 @@ export const getLiveStats = async (accountId: string) => {
     `/live/stats/${encodeURIComponent(accountId)}`,
   );
 };
+export const getLiveDeploymentStats = (accountId: string, signal: AbortSignal) =>
+  fetchJSON<LiveDeploymentStatsResponse>(
+    `/live/deployment-stats/${encodeURIComponent(accountId)}`,
+    { signal },
+  );
 /**
  * Balance history of one account. `maxPoints` asks the server for a min/max
  * reduction (first, last and each bucket's extremes) — enough for a preview,
@@ -352,6 +359,13 @@ export const getLiveSignalLog = (accountId: string, limit = 200) => {
     withQuery(`/live/signals/${encodeURIComponent(accountId)}`, query),
   );
 };
+export const getLiveSignalRejections = (accountId: string, limit: number) =>
+  fetchJSON<LiveSignalRejectionsResponse>(
+    withQuery(
+      "/live/rejections",
+      new URLSearchParams({ account_id: accountId, limit: String(limit) }).toString(),
+    ),
+  );
 export const getSignalProcessors = () =>
   fetchJSON<SignalProcessorOption[]>("/signal-processors");
 export const createLiveDeployment = (payload: LiveDeploymentCreateRequest) =>
