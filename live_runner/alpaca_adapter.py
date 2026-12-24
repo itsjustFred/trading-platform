@@ -115,9 +115,26 @@ from live_runner.ledger.store import (
     save_live_execution_up_to_cumulative,
     save_live_signal,
     set_live_signal_broker_order_id,
+    update_exit_reprotection_marker,
 )
 from live_runner.ledger.writer import LedgerReconciliationCause
 from live_runner.pending_entries import pending_entry_spec
+from live_runner.refused_stops import (
+    DEFERRED_RESTORE_KEY,
+    EXIT_SHORTFALL_COUNTED_KEY,
+    MARKET_CLOSE_KEY,
+    REFUSED_STOPS_KEY,
+    RefusedStop,
+    StopPlacementFailure,
+    add_refused_stop,
+    exit_shortfall,
+    parse_refused_stops,
+    reduce_closed_stops,
+    refusal_says_through_market,
+    refused_stop_from_levels,
+    refused_stop_rows,
+    stop_is_through_market,
+)
 from live_runner.symbol_class import (
     UnclassifiableSymbolError,
     canonical_crypto_symbol,
@@ -246,6 +263,12 @@ _HEAL_QUOTE_MAX_AGE_SECONDS = 60.0
 #: live market close is a misleading ERROR.
 _HEAL_CLOSE_LOOKUP_ATTEMPTS = 3
 _HEAL_CLOSE_LOOKUP_RETRY_SECONDS = 0.5
+#: How long the market close of a refused stop (#770) may work before one alert says
+#: its fill is still unproven. A market order in an open session fills in seconds.
+_CLOSE_UNPROVEN_ALERT_SECONDS = 60.0
+#: How long a cancel that outlasted the exit's wait may keep listing the order as working
+#: before the order counts as protection that stayed. ``pending_cancel`` never does.
+_DEFERRED_RESTORE_SETTLE_SECONDS = 900.0
 
 #: Terminal states in which an order left the book without executing. Only these let a
 #: refuse-cancel be excused: a ``filled``/``partially_filled`` order executed (a stop that
@@ -961,6 +984,19 @@ def _is_definite_broker_rejection(exc: BaseException) -> bool:
         return False
     return isinstance(exc, APIError)
 
+
+def _broker_refused_order(exc: BaseException) -> bool:
+    """Whether ``exc`` proves no order exists: a 4xx answer that is not a timeout.
+
+    Stricter than ``_is_definite_broker_rejection``, which also counts a gateway error
+    (5xx) - there the order can still have reached the broker.
+    """
+    if not _is_definite_broker_rejection(exc):
+        return False
+    status = getattr(exc, "status_code", None)
+    return isinstance(status, int) and 400 <= status < 500 and status != 408
+
+
 def _requested_order_qty(order: Any) -> float | None:
     """The order's requested quantity as the broker stated it (#134).
 
@@ -1555,6 +1591,19 @@ class _LivePosition(NamedTuple):
     stop_side: str | None = None
 
 
+class _MarketCloseSubmit(NamedTuple):
+    """Outcome of one attributed market close; ``order`` is ``None`` when unproven.
+
+    ``failure`` is ``place_failed`` when the broker provably has no such order and
+    ``outcome_unknown`` otherwise, with what the lookup said in ``detail``.
+    """
+
+    order: Any | None
+    recovered: bool = False
+    failure: str | None = None
+    detail: Mapping[str, Any] = {}
+
+
 class _PendingStopRestore(NamedTuple):
     """A stop a flatten cancelled and could not put back yet (#621, #686).
 
@@ -1961,6 +2010,11 @@ class AlpacaLiveAdapter(BaseLiveAdapter):
         # then ``_order_book_lock``. ``_seen`` dedupes the alert per
         # (signal, order) for the process lifetime.
         self._reprotect_exit_alert_seen: set[str] = set()
+        # #770: a marker holds a stop that could not go back. While set, every
+        # maintenance tick retries it instead of every heal interval; the
+        # marker itself is in the database, so a restart loses only the pace.
+        self._refused_stops_pending = False
+        self._refused_stop_alerted: set[str] = set()
         # The tracked connect-time recovery task (scheduled by ``connect``,
         # cancelled by ``disconnect``). It is the ONLY path that replays
         # ``exit_reprotection`` markers into broker writes.
@@ -2537,17 +2591,20 @@ class AlpacaLiveAdapter(BaseLiveAdapter):
             self._bracket_leg_order_id_to_signal_id[fetched_key] = entry_signal_id
         self._register_bracket_legs(entry_signal_id, fetched)
 
-    async def _reconcile_bracket_leg_fill(self, parent_signal_id: str, leg: Any) -> bool:
+    async def _reconcile_bracket_leg_fill(
+        self, parent_signal_id: str, leg: Any, *, any_status: bool = False
+    ) -> bool:
         """Backfill one bracket leg's missed fill against the parent signal's ledger (#144).
 
         The leg's own broker cumulative is the authority. Only the slice still missing for that
         leg order is persisted, so a leg the stream already saw in full - or in part - is not
-        counted twice, and a second pass adds nothing.
+        counted twice, and a second pass adds nothing. ``any_status`` also books what an
+        order filled before it was cancelled (#770).
         """
         leg_order_id = _bracket_leg_key(_order_attr(leg, "id"))
         if leg_order_id is None:
             return False
-        if _order_status(leg) not in {"filled", "partially_filled"}:
+        if not any_status and _order_status(leg) not in {"filled", "partially_filled"}:
             return False
         # Absent reads as nothing filled; a present but unreadable quantity raises
         # MoneyParseError (#280), which the reconciliation pass skips per signal;
@@ -4238,6 +4295,29 @@ class AlpacaLiveAdapter(BaseLiveAdapter):
             )
         return None
 
+    @staticmethod
+    def _note_stop_failure(
+        failures: list[StopPlacementFailure] | None,
+        plan: Mapping[str, Any],
+        qty: float,
+        *,
+        error: BaseException | None = None,
+    ) -> None:
+        """Record a stop that did not go back; no ``error`` means dead on arrival."""
+        stop = refused_stop_from_levels(plan, qty)
+        if failures is None or stop is None:
+            return
+        definite = error is None or _broker_refused_order(error)
+        failures.append(
+            StopPlacementFailure(
+                stop=stop,
+                definite=definite,
+                says_through=error is not None
+                and definite
+                and refusal_says_through_market(error, str(plan.get("side") or "")),
+            )
+        )
+
     async def _place_exit_protection(
         self,
         client: Any,
@@ -4246,6 +4326,8 @@ class AlpacaLiveAdapter(BaseLiveAdapter):
         qty: float,
         signal_id: str | None,
         reason: str,
+        failures: list[StopPlacementFailure] | None = None,
+        quiet: bool = False,
     ) -> bool:
         """Place the recorded SL/TP for ``qty`` shares; ``True`` when complete.
 
@@ -4254,7 +4336,12 @@ class AlpacaLiveAdapter(BaseLiveAdapter):
         the position keeps its stop, but the exit the strategy chose no longer
         has its target. Either way the persisted marker stays, so the next
         ``connect`` recovery retries what is still missing.
+
+        A stop that did not go back is appended to ``failures`` (#770).
+        ``quiet`` logs a failure at WARNING: a repeated try of a stop whose
+        loss was already alerted must not page again.
         """
+        critical = logger.warning if quiet else logger.critical
         if _is_flat(qty):
             return True
         request = self._exit_protection_request(plan, qty, signal_id=signal_id)
@@ -4270,8 +4357,9 @@ class AlpacaLiveAdapter(BaseLiveAdapter):
         try:
             order = await asyncio.to_thread(client.submit_order, order_data=request)
         except Exception as exc:  # except-kind: money-decision
+            self._note_stop_failure(failures, plan, qty, error=exc)
             if plan.get("stop_price") is not None:
-                logger.critical(
+                critical(
                     "Alpaca exit re-protection failed for %s; the remaining "
                     "position is UNPROTECTED (%s)",
                     plan["symbol"],
@@ -4306,8 +4394,12 @@ class AlpacaLiveAdapter(BaseLiveAdapter):
         # not protection - verify the submitted order is actually working.
         status = _order_status(order)
         if status in {"rejected", "canceled", "expired", "done_for_day", "replaced"}:
+            if status != "done_for_day":
+                # A done-for-day order rests until the next session: it is not
+                # refused, and nothing may be sold or placed beside it.
+                self._note_stop_failure(failures, plan, qty)
             if plan.get("stop_price") is not None:
-                logger.critical(
+                critical(
                     "Alpaca exit re-protection for %s was %s on submission; "
                     "the remaining position is UNPROTECTED (%s)",
                     plan["symbol"],
@@ -4373,13 +4465,17 @@ class AlpacaLiveAdapter(BaseLiveAdapter):
         plan: Mapping[str, Any],
         *,
         reason: str,
-        signal_id: str | None = None,
+        signal_id: str,
+        exit_may_work: bool = False,
     ) -> bool:
         """Put the recorded protection back on the *current* position.
 
         Used when the exit was refused after its protection was already
         cancelled: the position is still whole, so the stop and take profit are
-        re-placed for whatever quantity the broker reports now.
+        re-placed for whatever quantity the broker reports now. A stop that
+        cannot go back is recorded for the retry and, when the market is
+        already through it, closed at market (#770) - not while
+        ``exit_may_work``, because the exit itself could still fill.
         """
         try:
             current_qty = await self._symbol_position_qty(str(plan["symbol"]))
@@ -4390,6 +4486,7 @@ class AlpacaLiveAdapter(BaseLiveAdapter):
                 reason,
                 extra={"data": {"symbol": plan.get("symbol"), "error": repr(exc)}},
             )
+            await self._defer_exit_restore(signal_id, [])
             return False
         if current_qty is None:
             logger.warning(
@@ -4398,21 +4495,42 @@ class AlpacaLiveAdapter(BaseLiveAdapter):
                 extra={"data": {"symbol": plan.get("symbol")}},
             )
             return True
+        failures: list[StopPlacementFailure] = []
         if plan.get("protection"):
-            return await self._restore_recorded_candidates(
+            placed = await self._restore_recorded_candidates(
                 client,
                 plan,
                 position_qty=abs(current_qty),
                 reason=reason,
                 signal_id=signal_id,
+                failures=failures,
             )
-        return await self._place_exit_protection(
-            client,
-            plan,
-            qty=abs(current_qty),
-            signal_id=signal_id,
-            reason=reason,
-        )
+        else:
+            placed = await self._place_exit_protection(
+                client,
+                plan,
+                qty=abs(current_qty),
+                signal_id=signal_id,
+                reason=reason,
+                failures=failures,
+            )
+        if failures:
+            try:
+                await self._after_refused_stops(
+                    client, signal_id, failures, may_close=not exit_may_work
+                )
+            except Exception as exc:  # except-kind: money-decision
+                # The refused exit is what the caller has to report; the
+                # maintenance tick and the next connect retry the stop.
+                self._refused_stops_pending = True
+                logger.exception(
+                    "Alpaca exit %s: handling the refused stop of %s failed; the "
+                    "position is unprotected until the next maintenance pass",
+                    reason,
+                    plan.get("symbol"),
+                    extra={"data": {"symbol": plan.get("symbol"), "error": repr(exc)}},
+                )
+        return placed
 
     async def _restore_recorded_candidates(
         self,
@@ -4422,6 +4540,7 @@ class AlpacaLiveAdapter(BaseLiveAdapter):
         position_qty: float,
         reason: str,
         signal_id: str | None,
+        failures: list[StopPlacementFailure] | None = None,
     ) -> bool:
         """Re-place every recorded protection candidate on the current position.
 
@@ -4433,7 +4552,8 @@ class AlpacaLiveAdapter(BaseLiveAdapter):
         would be refused - so candidates are paired by quantity into ``oco``
         orders; an unpaired candidate goes back as a lone order while the
         position's reservation budget lasts. A stop that cannot be rebuilt is
-        CRITICAL: the position would otherwise sit unprotected.
+        CRITICAL: the position would otherwise sit unprotected, and it is
+        appended to ``failures`` with the shares it was to cover (#770).
         """
         symbol = str(plan["symbol"])
         side = str(plan["side"])
@@ -4512,6 +4632,7 @@ class AlpacaLiveAdapter(BaseLiveAdapter):
             try:
                 order = await asyncio.to_thread(client.submit_order, order_data=request)
             except Exception as exc:  # except-kind: money-decision
+                self._note_stop_failure(failures, sub_plan, qty, error=exc)
                 (logger.critical if has_stop else logger.error)(
                     "Alpaca exit %s: restoring recorded protection for %s "
                     "failed (%r); the position may be unprotected",
@@ -4524,6 +4645,28 @@ class AlpacaLiveAdapter(BaseLiveAdapter):
                             "qty": qty,
                             "stop_price": sub_plan.get("stop_price"),
                             "take_profit_price": sub_plan.get("take_profit_price"),
+                        }
+                    },
+                )
+                return False
+            # Accepted and dead on arrival is a refusal too, as in
+            # ``_place_exit_protection``.
+            status = _order_status(order)
+            if status in {"rejected", "canceled", "expired", "replaced"}:
+                self._note_stop_failure(failures, sub_plan, qty)
+                (logger.critical if has_stop else logger.error)(
+                    "Alpaca exit %s: restored protection for %s was %s on "
+                    "submission; the position may be unprotected",
+                    reason,
+                    symbol,
+                    status,
+                    extra={
+                        "data": {
+                            "symbol": symbol,
+                            "qty": qty,
+                            "stop_price": sub_plan.get("stop_price"),
+                            "take_profit_price": sub_plan.get("take_profit_price"),
+                            "order_status": status,
                         }
                     },
                 )
@@ -4648,7 +4791,7 @@ class AlpacaLiveAdapter(BaseLiveAdapter):
         restores the protection for the current position and re-raises (the
         exit is then refused, never half-done); a failure to re-place after a
         successful submit alerts CRITICAL and leaves the persisted marker for
-        the next ``connect``.
+        the maintenance tick (#770) and the next ``connect``.
 
         The in-lock position re-read and ``submit_order`` are still two
         separate broker calls: a fill landing between them (a working entry
@@ -4735,6 +4878,7 @@ class AlpacaLiveAdapter(BaseLiveAdapter):
                             }
                         },
                     )
+                    await self._defer_exit_restore(signal_id, still_working)
                     raise _ExitProtectionCancelPendingError(
                         f"Alpaca exit for {symbol}: protection orders still "
                         f"working after cancel: {still_working} "
@@ -4791,7 +4935,11 @@ class AlpacaLiveAdapter(BaseLiveAdapter):
                         extra={"data": {"symbol": symbol, "error": repr(exc)}},
                     )
                 await self._restore_exit_protection(
-                    client, plan, reason=reason, signal_id=signal_id
+                    client,
+                    plan,
+                    reason=reason,
+                    signal_id=signal_id,
+                    exit_may_work=not _broker_refused_order(exc),
                 )
                 raise
             status = _order_status(order)
@@ -4801,18 +4949,37 @@ class AlpacaLiveAdapter(BaseLiveAdapter):
                     plan,
                     reason=f"exit order {status} on submission",
                     signal_id=signal_id,
+                    exit_may_work=status == "done_for_day",
                 )
                 raise RuntimeError(
                     f"Alpaca exit order for {symbol} was {status} on submission "
                     f"(signal_id={signal_id})."
                 )
+            failures: list[StopPlacementFailure] = []
             placed = await self._place_exit_protection(
                 client,
                 plan,
                 qty=plan["reprotect_qty"],
                 signal_id=signal_id,
                 reason="partial exit",
+                failures=failures,
             )
+            if failures:
+                # The exit was just accepted and may still be filling: only
+                # record the stop, the maintenance tick settles it (#770). The
+                # exit order stands either way, so nothing here may raise.
+                try:
+                    await self._after_refused_stops(
+                        client, signal_id, failures, may_close=False
+                    )
+                except Exception as exc:  # except-kind: money-decision
+                    logger.exception(
+                        "Alpaca partial exit: the refused stop of %s could not be "
+                        "recorded; the remainder is unprotected until the next "
+                        "connect",
+                        symbol,
+                        extra={"data": {"symbol": symbol, "error": repr(exc)}},
+                    )
             # The marker is deliberately NOT cleared here just because the
             # re-place succeeded: it doubles as the under-fill watchdog. But
             # when the exit order is already proven terminal AND filled for
@@ -5075,7 +5242,9 @@ class AlpacaLiveAdapter(BaseLiveAdapter):
             if order_key is not None
         )
 
-    async def _recover_exit_reprotection(self, row: Mapping[str, Any]) -> str:
+    async def _recover_exit_reprotection(
+        self, row: Mapping[str, Any], *, quiet: bool = False
+    ) -> str:
         """Replay one persisted ``exit_reprotection`` marker, if still needed.
 
         Returns a verdict for the caller's superseded-marker cleanup:
@@ -5085,6 +5254,10 @@ class AlpacaLiveAdapter(BaseLiveAdapter):
         ``"unverified"`` - the marker was cleared WITHOUT a coverage check
         (unusable record, side mismatch, unplaceable levels), so older
         markers for the symbol must NOT be spent on its say-so.
+
+        A marker that names refused stops is settled first (#770): the stop
+        goes back, or the shares are closed at market. ``quiet`` is for the
+        maintenance tick, which repeats a try that was already alerted.
         """
         signal_id = str(row.get("signal_id") or "")
         symbol = str(row.get("symbol") or "").strip().upper()
@@ -5101,6 +5274,12 @@ class AlpacaLiveAdapter(BaseLiveAdapter):
             )
             return "unverified"
         client = self._trading_client
+        if client is not None:
+            if await self._deferred_restore_is_settling(client, row):
+                return "pending"
+            settled = await self._settle_refused_stops(client, row, quiet=quiet)
+            if settled is not None:
+                return settled
         # The book is listed BEFORE the position is read (#367 review): a
         # fill landing between a position-first read and the listing would
         # leave the book quiet and the position stale-flat, spending the
@@ -5275,19 +5454,23 @@ class AlpacaLiveAdapter(BaseLiveAdapter):
                 "entry_signal_id": marker.get("entry_signal_id"),
                 "protection": recorded,
             }
+            failures: list[StopPlacementFailure] = []
             placed = await self._restore_recorded_candidates(
                 client,
                 plan,
                 position_qty=abs(position_qty),
                 reason="restart recovery",
                 signal_id=signal_id,
+                failures=failures,
             )
             if placed:
                 await _clear_exit_reprotection_marker(
                     signal_id, symbol, "recovery re-placed protection"
                 )
                 return "resolved"
-            return "pending"
+            return await self._after_refused_stops(
+                client, signal_id, failures, may_close=True
+            )
         missing_stop = (
             marker.get("stop_price") is not None and "stop" not in kinds
         )
@@ -5356,19 +5539,789 @@ class AlpacaLiveAdapter(BaseLiveAdapter):
             "take_profit_price": marker.get("take_profit_price"),
             "entry_signal_id": marker.get("entry_signal_id"),
         }
+        scalar_failures: list[StopPlacementFailure] = []
         placed = await self._place_exit_protection(
             client,
             plan,
             qty=abs(position_qty),
             signal_id=signal_id,
             reason="restart recovery",
+            failures=scalar_failures,
         )
         if placed:
             await _clear_exit_reprotection_marker(
                 signal_id, symbol, "recovery re-placed protection"
             )
             return "resolved"
+        return await self._after_refused_stops(
+            client, signal_id, scalar_failures, may_close=True
+        )
+
+    # ── Recorded stops that could not go back (#770) ──────────────────────────
+    #
+    # The exit re-protection marker carries what is still owed, so the state
+    # survives a restart: ``refused_stops`` (levels and shares), and once a
+    # close is decided ``market_close`` with its client order id - written
+    # BEFORE the submit. Every pass first resolves that order by id; a second
+    # one is only ever sent when the broker has none under the recorded id
+    # (and then under the SAME id, which Alpaca accepts once) or reports it
+    # dead. All of it runs under the account order lock and the book lock.
+
+    async def _refused_stop_alert(
+        self,
+        row: Mapping[str, Any],
+        reason: str,
+        message: str,
+        *,
+        level: int = logging.CRITICAL,
+        **detail: Any,
+    ) -> None:
+        """One alert per marker and reason for the life of the process."""
+        key = f"{row.get('signal_id')}:{reason}"
+        if key in self._refused_stop_alerted:
+            return
+        if len(self._refused_stop_alerted) > 500:
+            self._refused_stop_alerted.clear()
+        self._refused_stop_alerted.add(key)
+        logger.log(
+            level,
+            "ALERT: Alpaca %s: %s",
+            row.get("symbol"),
+            message,
+            extra={
+                "data": {
+                    "alert": "stop_through_market_close",
+                    "reason": reason,
+                    "account_id": self.account_id,
+                    "signal_id": row.get("signal_id"),
+                    "symbol": row.get("symbol"),
+                    **detail,
+                }
+            },
+        )
+
+    async def _pending_marker_row(self, signal_id: str) -> dict[str, Any] | None:
+        """The signal's marker row, when it is its symbol's newest."""
+        rows = await asyncio.to_thread(list_pending_exit_reprotections, self.account_id)
+        return next((row for row in rows if str(row.get("signal_id")) == signal_id), None)
+
+    async def _defer_exit_restore(self, signal_id: str, order_ids: Sequence[str]) -> None:
+        """Remember a restore nobody could try yet; the maintenance tick replays it.
+
+        ``order_ids`` are the cancelled orders that still worked: until they
+        leave the book they reserve the shares, so nothing is placed or sold.
+        """
+        self._refused_stops_pending = True
+        try:
+            await asyncio.to_thread(
+                update_exit_reprotection_marker,
+                signal_id,
+                {
+                    DEFERRED_RESTORE_KEY: {
+                        "order_ids": list(order_ids),
+                        "since": datetime.now(timezone.utc).isoformat(),
+                    }
+                },
+            )
+        except Exception as exc:  # except-kind: money-decision
+            logger.warning(
+                "Alpaca could not record a deferred protection restore; only the "
+                "next connect retries it",
+                extra={"data": {"signal_id": signal_id, "error": repr(exc)}},
+            )
+
+    async def _deferred_restore_is_settling(
+        self, client: Any, row: Mapping[str, Any]
+    ) -> bool:
+        """Whether the exit's own cancels may still take the protection away.
+
+        Such an order reads as working protection, and replaying the marker
+        now would spend it right before the cancel lands. An order that is
+        not ``pending_cancel`` and still rests after the settle time kept its
+        place: the cancel was lost and the normal replay judges it.
+        """
+        deferred = (row.get("marker") or {}).get(DEFERRED_RESTORE_KEY)
+        if not isinstance(deferred, Mapping):
+            return False
+        wanted = {str(order_id) for order_id in deferred.get("order_ids") or ()}
+        if not wanted:
+            return False
+        try:
+            since = datetime.fromisoformat(str(deferred.get("since")))
+            settling = (
+                datetime.now(timezone.utc) - since
+            ).total_seconds() < _DEFERRED_RESTORE_SETTLE_SECONDS
+        except (TypeError, ValueError):
+            settling = False
+        symbol = str(row.get("symbol") or "").strip().upper()
+        for order in await self._listed_working_orders(client, {symbol}):
+            for item in (order, *_order_legs(order)):
+                if _control_order_id(_order_attr(item, "id")) not in wanted:
+                    continue
+                status = _order_status(item)
+                if status == "pending_cancel" or (
+                    settling and status not in _SWEEP_GONE_LEG_STATUSES
+                ):
+                    self._refused_stops_pending = True
+                    return True
+        return False
+
+    async def _after_refused_stops(
+        self,
+        client: Any,
+        signal_id: str,
+        failures: Sequence[StopPlacementFailure],
+        *,
+        may_close: bool,
+    ) -> str:
+        """Record the stops that did not go back and close what is provably through.
+
+        A placement whose outcome is unknown forbids the close in this pass:
+        that stop may be working. Returns ``_recover_exit_reprotection``'s
+        verdict vocabulary.
+        """
+        if not failures:
+            return "pending"
+        self._refused_stops_pending = True
+        marker = await asyncio.to_thread(
+            update_exit_reprotection_marker,
+            signal_id,
+            {
+                REFUSED_STOPS_KEY: refused_stop_rows([f.stop for f in failures]),
+                DEFERRED_RESTORE_KEY: None,
+            },
+        )
+        if marker is None or not may_close or not all(f.definite for f in failures):
+            return "pending"
+        row = await self._pending_marker_row(signal_id)
+        if row is None:
+            return "pending"
+        return (
+            await self._settle_refused_stops(client, row, just_refused=failures)
+            or "pending"
+        )
+
+    async def _retry_refused_stops(self, *, full_pass: bool) -> None:
+        """Retry every marker whose protection could not go back.
+
+        Driven by the maintenance loop: each tick while the market is open,
+        each heal interval otherwise. Only markers that name such a stop are
+        touched; all others stay with the connect-time replay.
+        """
+        try:
+            rows = await asyncio.to_thread(
+                list_pending_exit_reprotections, self.account_id
+            )
+            due = [
+                row
+                for row in rows
+                if parse_refused_stops(row["marker"])
+                or DEFERRED_RESTORE_KEY in row["marker"]
+            ]
+            self._refused_stops_pending = bool(due)
+            client = await self._require_trading_client() if due else None
+        except Exception as exc:  # except-kind: money-decision
+            logger.warning(
+                "Alpaca could not list the stops still to be restored; the next "
+                "maintenance pass retries",
+                extra={"data": {"account_id": self.account_id, "error": repr(exc)}},
+            )
+            return
+        for listed in due:
+            symbol = str(listed["symbol"])
+            if not full_pass and self._heal_market_state(symbol) != "open":
+                continue
+            try:
+                async with account_order_placement(
+                    self.order_placement_account_id,
+                    timeout=_EXPIRED_STOP_HEAL_LOCK_TIMEOUT_SECONDS,
+                ), self._order_book_lock():
+                    row = await self._pending_marker_row(str(listed["signal_id"]))
+                    if row is None:
+                        continue
+                    verdict = await self._recover_exit_reprotection(row, quiet=True)
+                    if verdict == "resolved":
+                        await self._clear_superseded_markers_after_resolution(symbol, row)
+                    elif DEFERRED_RESTORE_KEY in row[
+                        "marker"
+                    ] and not await self._deferred_restore_is_settling(client, row):
+                        # The replay ran once; what it left is a refused stop
+                        # or was alerted for an operator. Not again per tick.
+                        await asyncio.to_thread(
+                            update_exit_reprotection_marker,
+                            str(row["signal_id"]),
+                            {DEFERRED_RESTORE_KEY: None},
+                        )
+            except AccountOrderLockTimeoutError as exc:
+                logger.warning(
+                    "Alpaca refused-stop retry skipped %s: the account "
+                    "order-placement lock stayed busy",
+                    symbol,
+                    extra={"data": {"account_id": self.account_id, "error": repr(exc)}},
+                )
+            except Exception as exc:  # except-kind: money-decision
+                await self._refused_stop_alert(
+                    listed,
+                    "retry_failed",
+                    "restoring or closing an unprotected position failed; every "
+                    "maintenance pass retries",
+                    error=repr(exc),
+                )
+
+    async def _marker_exit_outcome(
+        self, client: Any, row: Mapping[str, Any]
+    ) -> tuple[bool | None, float]:
+        """Whether the exit behind the marker can no longer fill, and what it filled.
+
+        ``None`` when unknown.
+
+        A refused exit never got an order id, so it is looked up by the client
+        order id it would carry - the signal id. A provable miss means the
+        broker never took it.
+        """
+        order_id = str(row.get("broker_order_id") or "").strip()
+        if not order_id:
+            order, state = await self._find_order_by_client_id(
+                client, str(row.get("signal_id") or "")
+            )
+            if state == "absent":
+                return True, 0.0
+            if order is None:
+                return None, 0.0
+        else:
+            try:
+                order = await asyncio.to_thread(client.get_order_by_id, order_id)
+            except Exception as exc:  # except-kind: money-decision
+                logger.debug("Alpaca exit order %s could not be read: %r", order_id, exc)
+                return None, 0.0
+        # An unreadable fill counts as none: the live position still bounds
+        # every quantity derived from it.
+        return _order_status(order) in _SWEEP_GONE_LEG_STATUSES, _order_filled_qty(order) or 0.0
+
+    async def _count_exit_shortfall(
+        self,
+        row: Mapping[str, Any],
+        stops: list[RefusedStop],
+        *,
+        exit_filled: float,
+        unassigned: float,
+    ) -> list[RefusedStop] | None:
+        """``stops`` plus the shares a partial exit planned to sell and did not.
+
+        The refused stop was sized for the planned remainder. An exit that
+        died short leaves more shares, which lost their stop too. They are
+        added once per marker, and only up to what the released protection
+        covered: other uncovered shares on the symbol are not this marker's.
+        ``None`` when the larger quantity could not be recorded.
+        """
+        marker = row["marker"]
+        if marker.get(EXIT_SHORTFALL_COUNTED_KEY) is True:
+            return stops
+        shortfall = min(unassigned, exit_shortfall(marker, stops, exit_filled=exit_filled))
+        if shortfall <= self.position_qty_tolerance(str(row["symbol"])):
+            return stops
+        extra = refused_stop_from_levels(marker, shortfall)
+        if extra is None:
+            await self._refused_stop_alert(
+                row,
+                "exit_shortfall_without_level",
+                "the exit sold fewer shares than planned and no single stop level "
+                "is recorded for the rest; those shares are UNPROTECTED - "
+                "reconcile manually",
+                uncovered_qty=shortfall,
+            )
+            return stops
+        combined = add_refused_stop(stops, extra)
+        stored = await asyncio.to_thread(
+            update_exit_reprotection_marker,
+            str(row["signal_id"]),
+            {
+                REFUSED_STOPS_KEY: refused_stop_rows(combined),
+                EXIT_SHORTFALL_COUNTED_KEY: True,
+            },
+        )
+        return combined if stored is not None else None
+
+    def _reducing_order_in_flight(
+        self, orders: list[Any], symbol: str, side: str, protection_ids: set[str]
+    ) -> str | None:
+        """A working order that would reduce the position and is not its protection.
+
+        Legs count only once their parent filled (or is an ``oco``): the legs
+        of a pending entry reduce nothing yet.
+        """
+        for order in orders:
+            legs = (
+                _order_legs(order)
+                if _order_status(order) == "filled" or _order_class_text(order) == "oco"
+                else []
+            )
+            for item in (order, *legs):
+                if (_order_symbol(item) or _order_symbol(order)) != symbol:
+                    continue
+                if (_order_side(item) or _order_side(order)) != side:
+                    continue
+                if _order_status(item) in _SWEEP_GONE_LEG_STATUSES:
+                    continue
+                order_id = _control_order_id(_order_attr(item, "id"))
+                if order_id is None or order_id not in protection_ids:
+                    return order_id or "?"
+        return None
+
+    async def _refused_stop_owner(
+        self, row: Mapping[str, Any], side: str, covered: float
+    ) -> tuple[str | None, float]:
+        """The entry signal a close books against and the shares it may take.
+
+        At most what the marker's own deployment holds in the ledger, less
+        what working protection already covers: on a shared symbol that can
+        be a sibling's, and selling too little is retried while selling a
+        sibling's shares is not undone.
+        """
+        symbol = str(row["symbol"])
+        deployment_id = str(row.get("deployment_id") or "")
+        ledgers = await asyncio.to_thread(
+            get_account_net_filled_qty_by_deployment, self.account_id, symbol
+        )
+        net = float(ledgers.get(deployment_id, 0.0))
+        held = net if side == "sell" else -net
+        entry = str((row.get("marker") or {}).get("entry_signal_id") or "")
+        if not entry:
+            found = await asyncio.to_thread(
+                find_latest_filled_live_entry_signals, [deployment_id], [symbol]
+            )
+            entry = str((found.get(symbol) or {}).get("signal_id") or "")
+        return await self._verified_reprotect_entry(entry), max(held - covered, 0.0)
+
+    async def _settle_refused_stops(
+        self,
+        client: Any,
+        row: Mapping[str, Any],
+        *,
+        just_refused: Sequence[StopPlacementFailure] = (),
+        quiet: bool = False,
+    ) -> str | None:
+        """Put a refused stop back, or close its shares when the market is through it.
+
+        ``None`` hands the marker to the normal replay: it names no refused
+        stop, or the position is gone or on the other side. ``just_refused``
+        are the refusals of this very pass: those stops are not tried again,
+        and the broker's stated reason stands in for a missing quote. A
+        usable quote always decides over it.
+        """
+        signal_id = str(row.get("signal_id") or "")
+        symbol = str(row.get("symbol") or "").strip().upper()
+        marker = row.get("marker") or {}
+        side = str(marker.get("side") or "")
+        stops = parse_refused_stops(marker)
+        if not stops:
+            return None
+        self._refused_stops_pending = True
+        close = marker.get(MARKET_CLOSE_KEY)
+        close_id = str(close.get("client_order_id") or "") if isinstance(close, Mapping) else ""
+        if close_id:
+            order, state = await self._find_order_by_client_id(client, close_id)
+            if order is not None:
+                return await self._resolve_refused_stop_close(client, row, order)
+            if state != "absent":
+                await self._refused_stop_alert(
+                    row,
+                    "close_outcome_unknown",
+                    "the broker could not say whether the market close was taken; "
+                    "nothing else is sent until it does",
+                    client_order_id=close_id,
+                )
+                return "pending"
+        exit_settled, exit_filled = await self._marker_exit_outcome(client, row)
+        bid, ask, quote_problem = await self._heal_usable_quote(symbol)
+        # The book before the position, as in the replay: a fill in between is
+        # then in the position that sizes the close.
+        orders = await self._listed_working_orders(client, {symbol})
+        position_qty = await self._symbol_position_qty(symbol)
+        if position_qty is None or ("sell" if position_qty > 0 else "buy") != side:
+            return None
+        candidates = self._exit_protection_candidates_from_orders(
+            orders, symbol=symbol, side=side
+        )
+        blocker = self._reducing_order_in_flight(
+            orders,
+            symbol,
+            side,
+            {
+                str(order_id)
+                for candidate in candidates
+                for order_id in (candidate["order_id"], *candidate["cancel_ids"])
+            },
+        )
+        if exit_settled is not True or blocker is not None:
+            logger.info(
+                "Alpaca %s: an exit may still work (%s); the refused stop waits",
+                symbol,
+                blocker or "exit order not settled",
+                extra={"data": {"signal_id": signal_id, "symbol": symbol}},
+            )
+            if exit_settled is True:
+                # Not this marker's exit: a resting stop entry can stay for days.
+                await self._refused_stop_alert(
+                    row,
+                    "blocked_by_other_order",
+                    "another working order on the reducing side holds back the "
+                    "refused stop; the position is UNPROTECTED until that order is "
+                    "filled or cancelled",
+                    level=logging.ERROR,
+                    broker_order_id=blocker,
+                )
+            return "pending"
+        if any(candidate.get("qty") is None for candidate in candidates):
+            await self._refused_stop_alert(
+                row,
+                "protection_unreadable",
+                "working protection has an unreadable quantity; the refused stop is "
+                "neither re-placed nor closed - reconcile manually",
+            )
+            return "pending"
+        tolerance = self.position_qty_tolerance(symbol)
+        covered = _covered_exit_protection_qty(candidates)
+        budget = abs(position_qty) - covered
+        if budget <= tolerance:
+            if any(_exit_protection_kind(c) == "stop" for c in candidates):
+                await _clear_exit_reprotection_marker(
+                    signal_id, symbol, "protection already present"
+                )
+                return "resolved"
+            await self._refused_stop_alert(
+                row,
+                "stop_missing_beside_target",
+                "a take-profit reserves the shares but no stop works; reconcile manually",
+            )
+            return "pending"
+
+        counted = await self._count_exit_shortfall(
+            row,
+            stops,
+            exit_filled=exit_filled,
+            unassigned=budget - sum(stop.qty for stop in stops),
+        )
+        if counted is None:
+            await self._refused_stop_alert(
+                row,
+                "exit_shortfall_not_recorded",
+                "the shares an exit left unsold could not be recorded; the position "
+                "is UNPROTECTED and every pass retries",
+            )
+            return "pending"
+        stops = counted
+
+        to_place: list[RefusedStop] = []
+        to_close: list[RefusedStop] = []
+        for stop in stops:
+            qty = min(stop.qty, budget)
+            if qty <= tolerance:
+                continue
+            budget -= qty
+            stop = stop._replace(qty=qty, closing=False)
+            if quote_problem is None:
+                through = stop_is_through_market(side, stop.stop_price, bid=bid, ask=ask)
+            else:
+                through = any(
+                    f.says_through and f.stop.stop_price == stop.stop_price
+                    for f in just_refused
+                )
+            (to_close if through else to_place).append(stop)
+        owed: list[RefusedStop] = []
+        ambiguous = False
+        for stop in to_place:
+            if just_refused:
+                owed.append(stop)
+                continue
+            failures: list[StopPlacementFailure] = []
+            placed = await self._place_exit_protection(
+                client,
+                {
+                    "symbol": symbol,
+                    "side": side,
+                    "stop_price": stop.stop_price,
+                    "stop_limit_price": stop.stop_limit_price,
+                    "take_profit_price": stop.take_profit_price,
+                    "entry_signal_id": marker.get("entry_signal_id"),
+                },
+                qty=stop.qty,
+                # The first try may have used up the plain id.
+                signal_id=f"{signal_id}-{uuid4().hex[:8]}",
+                reason="refused stop retry",
+                failures=failures,
+                quiet=quiet,
+            )
+            if placed:
+                covered += stop.qty
+                continue
+            ambiguous = ambiguous or not all(f.definite for f in failures)
+            if quote_problem is not None and any(f.says_through for f in failures):
+                to_close.append(stop)
+            else:
+                owed.append(stop)
+        if not to_close and not owed:
+            await _clear_exit_reprotection_marker(
+                signal_id, symbol, "refused stops re-placed"
+            )
+            return "resolved"
+
+        # ``market_close`` is dropped with nothing left to close: its id is
+        # unknown to the broker, and a stop may have just gone back.
+        changes: dict[str, Any] = {REFUSED_STOPS_KEY: refused_stop_rows([*owed, *to_close])}
+        if not to_close:
+            changes[MARKET_CLOSE_KEY] = None
+        await asyncio.to_thread(update_exit_reprotection_marker, signal_id, changes)
+        if not to_close or ambiguous:
+            return "pending"
+        stop_prices = [stop.stop_price for stop in to_close]
+        quote: dict[str, Any] = {
+            "bid": bid if quote_problem is None else None,
+            "ask": ask if quote_problem is None else None,
+        }
+        session = self._heal_market_state(symbol)
+        if session != "open":
+            await self._refused_stop_alert(
+                row,
+                "waiting_for_session",
+                "the market is through the recorded stop and the position is "
+                "UNPROTECTED; it is closed at market once the regular session is "
+                "open and that still holds",
+                level=logging.ERROR,
+                session_state=session,
+                stop_prices=stop_prices,
+                **quote,
+            )
+            return "pending"
+        entry_signal_id, own_qty = await self._refused_stop_owner(row, side, covered)
+        qty = min(sum(stop.qty for stop in to_close), own_qty)
+        if entry_signal_id is None or qty <= tolerance:
+            await self._refused_stop_alert(
+                row,
+                "close_not_attributable",
+                "the market is through the recorded stop, but the ledger does not "
+                "show the unprotected shares as this deployment's; nothing is sold - "
+                "reconcile manually",
+                stop_prices=stop_prices,
+                ledger_qty=own_qty,
+                broker_qty=position_qty,
+            )
+            return "pending"
+        qty = floor_exit_qty_to_step(symbol, qty=qty, step=self.exit_qty_step(symbol))
+        if not close_id:
+            close_id = _heal_close_client_order_id(entry_signal_id, signal_id)
+        stored = await asyncio.to_thread(
+            update_exit_reprotection_marker,
+            signal_id,
+            {
+                REFUSED_STOPS_KEY: refused_stop_rows(
+                    [*owed, *(stop._replace(closing=True) for stop in to_close)]
+                ),
+                MARKET_CLOSE_KEY: {
+                    "client_order_id": close_id,
+                    "entry_signal_id": entry_signal_id,
+                    "qty": qty,
+                    "stop_prices": stop_prices,
+                    **quote,
+                    "submitted_at": datetime.now(timezone.utc).isoformat(),
+                    "announced": False,
+                },
+            },
+        )
+        if stored is None:
+            # Without the recorded id a restart could send a second close.
+            await self._refused_stop_alert(
+                row,
+                "close_not_recorded",
+                "the market close could not be recorded and was not sent",
+            )
+            return "pending"
+        submit = await self._submit_market_close(
+            client, symbol=symbol, side=side, qty=qty, client_order_id=close_id
+        )
+        if submit.order is None:
+            refused = submit.failure == "place_failed"
+            await self._refused_stop_alert(
+                row,
+                "close_refused" if refused else "close_outcome_unknown",
+                "the market is through the recorded stop, and the market close "
+                + (
+                    "was refused; the position is UNPROTECTED and every pass retries"
+                    if refused
+                    else "has an unknown outcome; it is looked up before anything else "
+                    "is sent"
+                ),
+                qty=qty,
+                stop_prices=stop_prices,
+                client_order_id=close_id,
+                **quote,
+                **submit.detail,
+            )
+            return "pending"
+        return await self._resolve_refused_stop_close(
+            client, {**row, "marker": stored}, submit.order
+        )
+
+    async def _resolve_refused_stop_close(
+        self, client: Any, row: Mapping[str, Any], order: Any
+    ) -> str:
+        """Follow the submitted market close until the broker proves its outcome.
+
+        The marker is spent only by a ``filled`` close that covered every
+        stop it was sent for. A close that died gives its unfilled shares
+        back to ``refused_stops`` and the next pass decides again.
+        """
+        signal_id = str(row.get("signal_id") or "")
+        symbol = str(row.get("symbol") or "").strip().upper()
+        marker = row["marker"]
+        close = marker[MARKET_CLOSE_KEY]
+        entry_signal_id = str(close.get("entry_signal_id") or "")
+        order_id = _control_order_id(_order_attr(order, "id"))
+        if order_id is None or (_order_side(order) or marker["side"]) != marker["side"]:
+            await self._refused_stop_alert(
+                row,
+                "close_outcome_unknown",
+                "the recorded market close names an order that is not this close; "
+                "reconcile manually",
+                broker_order_id=order_id,
+            )
+            return "pending"
+        await self._register_reprotect_attribution(
+            client,
+            {"entry_signal_id": entry_signal_id, "symbol": symbol, "side": marker["side"]},
+            order,
+            nested_lookup=False,
+        )
+        # The submit response carries no fill and a flat status; the row the
+        # broker answers with by id does. A failed read keeps the last answer.
+        fresh, _terminal = await _reread_exit_order_until_terminal(
+            client.get_order_by_id, order_id, sleep=asyncio.sleep
+        )
+        order = fresh if fresh is not None else order
+        status = _order_status(order)
+        filled = _order_filled_qty(order) or 0.0
+        dead = status in _SWEEP_GONE_LEG_STATUSES and status != "filled"
+        detail = {
+            "qty": close.get("qty"),
+            "stop_prices": close.get("stop_prices"),
+            "bid": close.get("bid"),
+            "ask": close.get("ask"),
+            "client_order_id": close.get("client_order_id"),
+            "broker_order_id": order_id,
+            "filled_qty": filled,
+            "order_status": status,
+        }
+        if not close.get("announced") and (not dead or filled > 0.0):
+            await self._refused_stop_alert(
+                row,
+                "closing_at_market",
+                "the recorded stop could not go back because the market is through "
+                "it; the unprotected shares are closed at market",
+                **detail,
+            )
+            close = {**close, "announced": True}
+            await asyncio.to_thread(
+                update_exit_reprotection_marker, signal_id, {MARKET_CLOSE_KEY: close}
+            )
+            await asyncio.to_thread(
+                record_live_control_audit,
+                action=_EXPIRED_STOP_HEAL_AUDIT_ACTION,
+                target_type="account_symbol",
+                target_id=f"{self.account_id}:{symbol}",
+                actor="live-runner",
+                succeeded=True,
+                detail={
+                    "account_id": self.account_id,
+                    "symbol": symbol,
+                    "outcome": "refused_stop_closed_at_market",
+                    "entry_signal_id": entry_signal_id,
+                    "exit_signal_id": signal_id,
+                    "side": marker["side"],
+                    **detail,
+                },
+            )
+        if status != "filled" and not dead:
+            try:
+                age = (
+                    datetime.now(timezone.utc)
+                    - datetime.fromisoformat(str(close.get("submitted_at")))
+                ).total_seconds()
+            except (TypeError, ValueError):
+                age = math.inf
+            if age > _CLOSE_UNPROVEN_ALERT_SECONDS:
+                await self._refused_stop_alert(
+                    row,
+                    "close_unproven",
+                    "the market close is at the broker but not filled; the position "
+                    "is UNPROTECTED until it is",
+                    **detail,
+                )
+            return "pending"
+        if filled > 0.0:
+            await self._book_refused_stop_close(row, entry_signal_id, order)
+        if status == "filled" and filled <= 0.0:
+            # The shares are gone, but without a fill there is nothing to book.
+            filled = float(close.get("qty") or 0.0)
+            await self._refused_stop_alert(
+                row,
+                "close_not_booked",
+                "the market close filled but the broker names no filled quantity, so "
+                "it is not in the ledger; the next connect reconciles it",
+                **detail,
+            )
+        owed = reduce_closed_stops(parse_refused_stops(marker), filled)
+        if status == "filled" and not owed:
+            await _clear_exit_reprotection_marker(
+                signal_id, symbol, "refused stop closed at market"
+            )
+            return "resolved"
+        await asyncio.to_thread(
+            update_exit_reprotection_marker,
+            signal_id,
+            {REFUSED_STOPS_KEY: refused_stop_rows(owed), MARKET_CLOSE_KEY: None},
+        )
+        if dead:
+            await self._refused_stop_alert(
+                row,
+                "close_failed",
+                "the market close died before it filled; the rest of the position is "
+                "UNPROTECTED and the next pass decides again",
+                **detail,
+            )
         return "pending"
+
+    async def _book_refused_stop_close(
+        self, row: Mapping[str, Any], entry_signal_id: str, order: Any
+    ) -> None:
+        """Book the close's fill against its entry, unless the stream already did.
+
+        The insert is capped at the order's cumulative fill, so the two never
+        add up. A failure does not keep the marker: the close is proven, and
+        the connect-time reconcile finds the order by its ``-reprotect`` id.
+        """
+        try:
+            await self._reconcile_bracket_leg_fill(
+                entry_signal_id, order, any_status=True
+            )
+            booked = await asyncio.to_thread(
+                get_live_signal_filled_qty_for_broker_order,
+                broker_close_signal_id(entry_signal_id),
+                _bracket_leg_key(_order_attr(order, "id")) or "",
+            )
+            error = None
+        except Exception as exc:  # except-kind: money-decision
+            booked, error = 0.0, repr(exc)
+        filled = _order_filled_qty(order) or 0.0
+        if booked + self.position_qty_tolerance(str(row["symbol"])) < filled:
+            await self._refused_stop_alert(
+                row,
+                "close_not_booked",
+                "the market close filled but its fill is not in the ledger yet; the "
+                "next connect reconciles it",
+                filled_qty=filled,
+                booked_qty=booked,
+                error=error,
+            )
 
     async def _reprotect_exit_terminal(
         self, row: Mapping[str, Any], client: Any
@@ -5496,19 +6449,23 @@ class AlpacaLiveAdapter(BaseLiveAdapter):
                 signal_id, symbol, "no recorded levels"
             )
             return "unverified"
+        failures: list[StopPlacementFailure] = []
         placed = await self._place_exit_protection(
             client,
             plan,
             qty=uncovered,
             signal_id=signal_id,
             reason="exit under-fill top-up",
+            failures=failures,
         )
         if placed:
             await _clear_exit_reprotection_marker(
                 signal_id, symbol, "under-fill topped up"
             )
             return "resolved"
-        return "pending"
+        return await self._after_refused_stops(
+            client, signal_id, failures, may_close=True
+        )
 
     async def _recover_exit_reprotections(self) -> None:
         """Replay persisted exit re-protection markers after a restart (#145).
@@ -9131,11 +10088,14 @@ class AlpacaLiveAdapter(BaseLiveAdapter):
 
     async def _maintain_protective_stops_pass(self, *, force: bool) -> None:
         now = time.monotonic()
-        if (
-            not force
-            and now - self._expired_stop_heal_last_run
-            < _EXPIRED_STOP_HEAL_INTERVAL_SECONDS
-        ):
+        due = (
+            force
+            or now - self._expired_stop_heal_last_run
+            >= _EXPIRED_STOP_HEAL_INTERVAL_SECONDS
+        )
+        if due or self._refused_stops_pending:
+            await self._retry_refused_stops(full_pass=due)
+        if not due:
             return
         try:
             client = await self._require_trading_client()
@@ -9899,10 +10859,7 @@ class AlpacaLiveAdapter(BaseLiveAdapter):
                 },
             )
             return "place"
-        through = (side == "sell" and stop_price >= bid) or (
-            side == "buy" and stop_price <= ask
-        )
-        if not through:
+        if not stop_is_through_market(side, stop_price, bid=bid, ask=ask):
             return "place"
         state = self._heal_market_state(symbol)
         if state != "open":
@@ -10044,84 +11001,22 @@ class AlpacaLiveAdapter(BaseLiveAdapter):
                 },
             )
             return
-        order_side, time_in_force, market_request_cls = (
-            self._load_alpaca_order_types()
+        submit = await self._submit_market_close(
+            client, symbol=symbol, side=side, qty=qty, client_order_id=client_order_id
         )
-        request = market_request_cls(
-            symbol=symbol,
-            qty=abs(qty),
-            side=order_side.SELL if side == "sell" else order_side.BUY,
-            time_in_force=time_in_force.DAY,
-            extended_hours=False,
-            client_order_id=client_order_id,
-        )
-        submit_error: Exception | None = None
-        try:
-            order = await asyncio.to_thread(client.submit_order, order_data=request)
-        except Exception as exc:  # except-kind: money-decision
-            submit_error = exc
-            order = None
-        recovered_submit = False
+        order, recovered_submit = submit.order, submit.recovered
         if order is None:
-            # A submit that raised may still have been accepted (lost
-            # response): resolve the outcome by client order id BEFORE any
-            # other action - re-submitting or restoring beside a live close
-            # would double-sell the position.
-            found = None
-            lookup_state = "unknown"
-            for attempt in range(_HEAL_CLOSE_LOOKUP_ATTEMPTS):
-                found, lookup_state = await self._find_order_by_client_id(
-                    client, client_order_id
-                )
-                if lookup_state == "found":
-                    break
-                if attempt + 1 < _HEAL_CLOSE_LOOKUP_ATTEMPTS:
-                    await asyncio.sleep(_HEAL_CLOSE_LOOKUP_RETRY_SECONDS)
-            if (
-                lookup_state == "found"
-                and found is not None
-                and self._heal_close_order_matches(
-                    found, symbol=symbol, side=side, qty=qty
-                )
-            ):
-                order = found
-                recovered_submit = True
-            elif lookup_state == "found":
-                # The id answered, but with an order that is NOT this
-                # close - a dead earlier attempt the broker canceled, or
-                # a foreign order under a reused id. That is no proof the
-                # close landed: outcome unknown, and the next pass retries
-                # under a fresh client order id.
-                await self._expired_stop_heal_alert(
-                    symbol,
-                    "heal_close_outcome_unknown",
-                    {
-                        "leg_order_ids": leg_ids,
-                        "entry_signal_id": entry_signal_id,
-                        "client_order_id": client_order_id,
-                        "submit_error": repr(submit_error),
-                        "lookup_state": lookup_state,
-                        "looked_up_order_id": _control_order_id(
-                            _order_attr(found, "id")
-                        ),
-                    },
-                )
-                return
-            else:
-                await self._expired_stop_heal_alert(
-                    symbol,
-                    "heal_close_place_failed"
-                    if lookup_state == "absent"
-                    else "heal_close_outcome_unknown",
-                    {
-                        "leg_order_ids": leg_ids,
-                        "entry_signal_id": entry_signal_id,
-                        "client_order_id": client_order_id,
-                        "submit_error": repr(submit_error),
-                        "lookup_state": lookup_state,
-                    },
-                )
-                return
+            await self._expired_stop_heal_alert(
+                symbol,
+                f"heal_close_{submit.failure}",
+                {
+                    "leg_order_ids": leg_ids,
+                    "entry_signal_id": entry_signal_id,
+                    "client_order_id": client_order_id,
+                    **submit.detail,
+                },
+            )
+            return
         await self._register_reprotect_attribution(
             client,
             {"entry_signal_id": entry_signal_id, "symbol": symbol, "side": side},
@@ -10168,6 +11063,67 @@ class AlpacaLiveAdapter(BaseLiveAdapter):
                     "cancelled_orders": cancelled_orders,
                 }
             },
+        )
+
+    async def _submit_market_close(
+        self,
+        client: Any,
+        *,
+        symbol: str,
+        side: str,
+        qty: float,
+        client_order_id: str,
+    ) -> _MarketCloseSubmit:
+        """Send one DAY market close and resolve a lost response by lookup.
+
+        Shared by the lost-stop heal and the close of a refused stop (#770).
+        """
+        order_side, time_in_force, market_request_cls = (
+            self._load_alpaca_order_types()
+        )
+        request = market_request_cls(
+            symbol=symbol,
+            qty=abs(qty),
+            side=order_side.SELL if side == "sell" else order_side.BUY,
+            time_in_force=time_in_force.DAY,
+            extended_hours=False,
+            client_order_id=client_order_id,
+        )
+        try:
+            return _MarketCloseSubmit(
+                await asyncio.to_thread(client.submit_order, order_data=request)
+            )
+        except Exception as exc:  # except-kind: money-decision
+            submit_error = exc
+        # A submit that raised may still have been accepted (lost response):
+        # resolve the outcome by client order id BEFORE any other action -
+        # re-submitting or restoring beside a live close would double-sell
+        # the position.
+        found = None
+        lookup_state = "unknown"
+        for attempt in range(_HEAL_CLOSE_LOOKUP_ATTEMPTS):
+            found, lookup_state = await self._find_order_by_client_id(
+                client, client_order_id
+            )
+            if lookup_state == "found":
+                break
+            if attempt + 1 < _HEAL_CLOSE_LOOKUP_ATTEMPTS:
+                await asyncio.sleep(_HEAL_CLOSE_LOOKUP_RETRY_SECONDS)
+        detail: dict[str, Any] = {
+            "submit_error": repr(submit_error),
+            "lookup_state": lookup_state,
+        }
+        if lookup_state == "found" and found is not None:
+            if self._heal_close_order_matches(found, symbol=symbol, side=side, qty=qty):
+                return _MarketCloseSubmit(found, recovered=True)
+            # The id answered, but with an order that is NOT this close - a
+            # dead earlier attempt the broker canceled, or a foreign order
+            # under a reused id. That is no proof the close landed.
+            detail["looked_up_order_id"] = _control_order_id(_order_attr(found, "id"))
+        return _MarketCloseSubmit(
+            None,
+            failure="place_failed" if lookup_state == "absent" else "outcome_unknown",
+            detail=detail,
         )
 
     def _heal_close_order_matches(
@@ -10763,9 +11719,7 @@ class AlpacaLiveAdapter(BaseLiveAdapter):
         bid, ask, quote_unusable = await self._heal_usable_quote(symbol)
         if quote_unusable is not None:
             defer_reason = f"no usable quote ({quote_unusable})"
-        elif (position[1] == "sell" and stop_price >= bid) or (
-            position[1] == "buy" and stop_price <= ask
-        ):
+        elif stop_is_through_market(position[1], stop_price, bid=bid, ask=ask):
             defer_reason = "recorded stop is through the market"
         elif self._heal_market_state(symbol) != "open":
             defer_reason = "venue session is not open"
