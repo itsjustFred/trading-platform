@@ -197,6 +197,19 @@ def test_a_portfolio_fold_without_dispersion_has_no_sharpe_but_a_drawdown(
     assert result["summary"]["avg_oos_sharpe"] is None
 
 
+def test_a_portfolio_without_a_sharpe_does_not_meet_its_target(stored) -> None:
+    for name in ("a", "b"):
+        stored[name] = _backtest(name, _WEEKDAYS, [100.0] * len(_WEEKDAYS), "AAPL")
+
+    result = portfolio_optimizer.optimize_portfolio_allocation(
+        ["a", "b"], n_trials=3, target_sharpe=1.5
+    )
+
+    assert result["sharpe"] is None
+    assert result["target_met"] is False
+    assert result["target_shortfall"] == 1.5
+
+
 def test_the_search_ranks_weights_by_the_daily_sharpe() -> None:
     """Intraday noise that is gone by the close must not decide the weights."""
     basis = portfolio_optimizer._return_basis(
