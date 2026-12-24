@@ -7,7 +7,6 @@ from pathlib import Path
 
 from live_runner.accounts_env import (
     DEFAULT_ACCOUNTS_ENV,
-    parse_bool_env,
     resolve_env_value,
 )
 from live_runner.accounts_env import (
@@ -15,6 +14,7 @@ from live_runner.accounts_env import (
 )
 from live_runner.alpaca_adapter import AlpacaLiveAdapter
 from live_runner.brokers.alpaca import API_KEY_ENV, PAPER_ENV, SECRET_KEY_ENV
+from shared.booleans import parse_bool_env
 from shared.models import LiveSignal
 
 

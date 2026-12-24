@@ -36,7 +36,7 @@ from typing import Any, Iterable, Mapping, Sequence
 
 import pandas as pd
 
-from runner.stats import _psr_formula
+from runner.stats import psr_formula
 
 __all__ = [
     "EmbargoSplit",
@@ -1137,7 +1137,7 @@ def deflated_sharpe_ratio(
         )
     # One PSR formula for the whole code base: the DSR must agree with the
     # PSR reported in the stats for the same returns.
-    return _psr_formula(float(sr), sr0, int(t), float(skew), float(kurt))
+    return psr_formula(float(sr), sr0, int(t), float(skew), float(kurt))
 
 
 def overfitting_verdict(

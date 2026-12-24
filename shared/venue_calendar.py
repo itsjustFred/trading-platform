@@ -24,7 +24,6 @@ import datetime as dt
 import json
 import logging
 import math
-import re
 from dataclasses import dataclass
 from functools import lru_cache
 from pathlib import Path
@@ -35,11 +34,13 @@ import pandas as pd
 from pandas.tseries.holiday import GoodFriday
 
 from shared import market_calendar
+from shared.alpaca_symbols import ALPACA_CRYPTO_BASES, US_EQUITY_TICKER_RE, split_crypto_pair
+from shared.dukascopy_symbols import SYMBOL_CONFIG
+from shared.timestamps import as_utc_timestamp
 
 logger = logging.getLogger(__name__)
 
 UTC = dt.timezone.utc
-SECONDS_PER_WEEK = 7 * 24 * 60 * 60
 
 
 @dataclass(frozen=True)
@@ -73,7 +74,7 @@ class VenueCalendar:
         raise NotImplementedError
 
     def is_trading_instant(self, ts: pd.Timestamp) -> bool:
-        ts = _as_utc(ts)
+        ts = as_utc_timestamp(ts)
         # trading_intervals() returns [] for an empty [start, end) range, so a
         # point query needs a small window around the instant. Two microseconds
         # is enough: every implementation clips intervals to [start, end) and
@@ -88,8 +89,8 @@ class VenueCalendar:
     def trading_minutes_between(
         self, start: pd.Timestamp, end: pd.Timestamp
     ) -> float:
-        start = _as_utc(start)
-        end = _as_utc(end)
+        start = as_utc_timestamp(start)
+        end = as_utc_timestamp(end)
         if end <= start:
             return 0.0
         total = 0.0
@@ -114,8 +115,8 @@ class VenueCalendar:
         dates, matching the stamped-date convention used by the repo's daily
         series.
         """
-        start = _as_utc(start)
-        end = _as_utc(end)
+        start = as_utc_timestamp(start)
+        end = as_utc_timestamp(end)
         if end < start or step_minutes <= 0:
             return 0
         if step_minutes >= 10080.0:
@@ -192,8 +193,8 @@ class VenueCalendar:
 
     def daily_bar_dates(self, start: pd.Timestamp, end: pd.Timestamp) -> set[dt.date]:
         """Trading dates that own a daily bar inside ``[start, end]``."""
-        start = _as_utc(start)
-        end = _as_utc(end)
+        start = as_utc_timestamp(start)
+        end = as_utc_timestamp(end)
         dates: set[dt.date] = set()
         probe = start.normalize()
         while probe <= end.normalize():
@@ -210,7 +211,7 @@ class VenueCalendar:
 
     def daily_bar_date(self, ts: pd.Timestamp) -> dt.date | None:
         """The daily-bar identity of a bar stamped ``ts`` (``None`` = surplus)."""
-        return _as_utc(ts).date()
+        return as_utc_timestamp(ts).date()
 
     grid_anchor: str = "utc"
 
@@ -226,7 +227,7 @@ class VenueCalendar:
 
     def covers_instant(self, ts: pd.Timestamp) -> bool:
         """Whether this calendar is authoritative at ``ts``."""
-        return self.covers_window(_as_utc(ts), _as_utc(ts))
+        return self.covers_window(as_utc_timestamp(ts), as_utc_timestamp(ts))
 
     def session_state(self, now: pd.Timestamp) -> str:
         """``open``/``closed``/``unknown`` for live staleness checks.
@@ -235,7 +236,7 @@ class VenueCalendar:
         a session cache whose fetched range does not reach it); callers must
         treat it like an unresolved venue, never like ``closed``.
         """
-        now = _as_utc(now)
+        now = as_utc_timestamp(now)
         if not self.covers_instant(now):
             return "unknown"
         return "open" if self.is_trading_instant(now) else "closed"
@@ -255,8 +256,8 @@ class ContinuousCalendar(VenueCalendar):
     def trading_intervals(
         self, start: pd.Timestamp, end: pd.Timestamp
     ) -> list[TradingInterval]:
-        start = _as_utc(start)
-        end = _as_utc(end)
+        start = as_utc_timestamp(start)
+        end = as_utc_timestamp(end)
         if end <= start:
             return []
         return [TradingInterval(start, end)]
@@ -274,8 +275,8 @@ class FxWeekCalendar(VenueCalendar):
     def trading_intervals(
         self, start: pd.Timestamp, end: pd.Timestamp
     ) -> list[TradingInterval]:
-        start = _as_utc(start)
-        end = _as_utc(end)
+        start = as_utc_timestamp(start)
+        end = as_utc_timestamp(end)
         if end <= start:
             return []
         intervals: list[TradingInterval] = []
@@ -303,8 +304,8 @@ class FxWeekCalendar(VenueCalendar):
         # the 24h ending at 17:00 ET and is labelled by that close's NY date,
         # giving exactly five bars per week (Mon-Fri).  Sunday 17:00 ET opens
         # the week; the partial Sunday UTC session is NOT a sixth bar.
-        start = _as_utc(start)
-        end = _as_utc(end)
+        start = as_utc_timestamp(start)
+        end = as_utc_timestamp(end)
         dates: set[dt.date] = set()
         first = start.tz_convert(self.zone).date() - dt.timedelta(days=2)
         last = end.tz_convert(self.zone).date() + dt.timedelta(days=2)
@@ -329,7 +330,7 @@ class FxWeekCalendar(VenueCalendar):
         return dates
 
     def daily_bar_date(self, ts: pd.Timestamp) -> dt.date | None:
-        ts = _as_utc(ts)
+        ts = as_utc_timestamp(ts)
         local = ts.tz_convert(self.zone)
         # The trading week runs Sunday 17:00 -> Friday 17:00 ET.  Check this
         # week's Sunday and the previous one (``ts`` may precede this Sunday's
@@ -555,8 +556,8 @@ class FxHolidayCalendar(FxWeekCalendar):
         self, start: pd.Timestamp, end: pd.Timestamp
     ) -> list[TradingInterval]:
         """The closures around ``[start, end]``, not clipped to it."""
-        first = _as_utc(start).tz_convert(self.zone).date() - dt.timedelta(days=2)
-        last = _as_utc(end).tz_convert(self.zone).date() + dt.timedelta(days=2)
+        first = as_utc_timestamp(start).tz_convert(self.zone).date() - dt.timedelta(days=2)
+        last = as_utc_timestamp(end).tz_convert(self.zone).date() + dt.timedelta(days=2)
         intervals: list[TradingInterval] = []
         for day in sorted(fx_week_closure_dates(first, last, self.group)):
             open_local = dt.datetime.combine(
@@ -580,7 +581,7 @@ class FxHolidayCalendar(FxWeekCalendar):
         that stops before it has a hole, and one that trades after it contradicts
         the half day. Neither must be hidden.
         """
-        last_bar = _as_utc(last_bar)
+        last_bar = as_utc_timestamp(last_bar)
         for close in _EARLY_CLOSES.get(self.group, ()):
             day_end = pd.Timestamp(
                 dt.datetime.combine(close.date(), dt.time(17, 0), tzinfo=self.zone)
@@ -605,8 +606,8 @@ class FxHolidayCalendar(FxWeekCalendar):
 
     def closure_dates(self, start: pd.Timestamp, end: pd.Timestamp) -> frozenset[dt.date]:
         """The closure dates of the group around ``[start, end]``."""
-        first = _as_utc(start).date() - dt.timedelta(days=2)
-        last = _as_utc(end).date() + dt.timedelta(days=2)
+        first = as_utc_timestamp(start).date() - dt.timedelta(days=2)
+        last = as_utc_timestamp(end).date() + dt.timedelta(days=2)
         return fx_week_closure_dates(first, last, self.group)
 
 
@@ -669,8 +670,8 @@ class NyseCalendar(VenueCalendar):
     def trading_intervals(
         self, start: pd.Timestamp, end: pd.Timestamp
     ) -> list[TradingInterval]:
-        start = _as_utc(start)
-        end = _as_utc(end)
+        start = as_utc_timestamp(start)
+        end = as_utc_timestamp(end)
         if end <= start:
             return []
         first_day = start.tz_convert(market_calendar.US_EASTERN).date() - dt.timedelta(days=1)
@@ -741,8 +742,8 @@ class ExchangeSessionCalendar(VenueCalendar):
             )
 
     def covers_window(self, start: pd.Timestamp, end: pd.Timestamp) -> bool:
-        start = _as_utc(start)
-        end = _as_utc(end)
+        start = as_utc_timestamp(start)
+        end = as_utc_timestamp(end)
         # A window is covered only when ONE fetched range contains it whole;
         # spanning two disjoint ranges proves nothing about the gap between.
         return any(
@@ -752,8 +753,8 @@ class ExchangeSessionCalendar(VenueCalendar):
     def trading_intervals(
         self, start: pd.Timestamp, end: pd.Timestamp
     ) -> list[TradingInterval]:
-        start = _as_utc(start)
-        end = _as_utc(end)
+        start = as_utc_timestamp(start)
+        end = as_utc_timestamp(end)
         if end <= start or not self.sessions:
             return []
         first_day = start.tz_convert(self.zone).date() - dt.timedelta(days=1)
@@ -966,8 +967,8 @@ class BrokerScheduleCalendar(VenueCalendar):
     def trading_intervals(
         self, start: pd.Timestamp, end: pd.Timestamp
     ) -> list[TradingInterval]:
-        start = _as_utc(start)
-        end = _as_utc(end)
+        start = as_utc_timestamp(start)
+        end = as_utc_timestamp(end)
         if end <= start or not self.intervals:
             return []
         holidays = self._holiday_blocks(start, end)
@@ -1036,8 +1037,8 @@ class BrokerScheduleCalendar(VenueCalendar):
         )
 
     def daily_bar_dates(self, start: pd.Timestamp, end: pd.Timestamp) -> set[dt.date]:
-        start = _as_utc(start)
-        end = _as_utc(end)
+        start = as_utc_timestamp(start)
+        end = as_utc_timestamp(end)
         dates: set[dt.date] = set()
         first_day = start.tz_convert(self.zone).date() - dt.timedelta(days=2)
         last_day = end.tz_convert(self.zone).date() + dt.timedelta(days=2)
@@ -1055,7 +1056,7 @@ class BrokerScheduleCalendar(VenueCalendar):
         return dates
 
     def daily_bar_date(self, ts: pd.Timestamp) -> dt.date | None:
-        ts = _as_utc(ts)
+        ts = as_utc_timestamp(ts)
         local_day = ts.tz_convert(self.zone).date()
         for day in (
             local_day - dt.timedelta(days=2),
@@ -1140,20 +1141,13 @@ def us_holiday_tolerant_calendar(
     """
     if not isinstance(calendar, BrokerScheduleCalendar):
         return calendar
-    first = _as_utc(start).date() - dt.timedelta(days=1)
-    last = _as_utc(end).date() + dt.timedelta(days=1)
+    first = as_utc_timestamp(start).date() - dt.timedelta(days=1)
+    last = as_utc_timestamp(end).date() + dt.timedelta(days=1)
     plausible = market_calendar.holidays(first, last) - exclude
     if not plausible:
         return calendar
     tolerant = calendar.with_extra_closures(plausible)
     return tolerant
-
-
-def _as_utc(ts: pd.Timestamp) -> pd.Timestamp:
-    ts = pd.Timestamp(ts)
-    if ts.tzinfo is None:
-        return ts.tz_localize(UTC)
-    return ts.tz_convert(UTC)
 
 
 def _normalise_holidays(raw: Iterable[Any]) -> list[dict[str, Any]]:
@@ -1235,10 +1229,9 @@ BROKER_CFD_ASSET_CLASSES = frozenset(
     | {"volatility", "commodity", "commodities"}
 )
 
-#: ISO-4217-style currency codes for strict FX pair shapes.  Mirrors the
-#: cTrader fallback table in ``live_runner/ctrader_adapter.py``; a six-letter
-#: symbol is FX only when BOTH halves are currency codes, so ``NVIDIA`` or
-#: ``GOLD`` can never pass.
+#: ISO-4217-style currency codes for strict FX pair shapes, also the cTrader
+#: adapter's fallback scale table; a six-letter symbol is FX only when BOTH
+#: halves are currency codes, so ``NVIDIA`` or ``GOLD`` can never pass.
 FX_CURRENCY_CODES = frozenset(
     {
         "AUD", "BRL", "CAD", "CHF", "CNH", "CNY", "CZK", "DKK", "EUR",
@@ -1248,50 +1241,27 @@ FX_CURRENCY_CODES = frozenset(
     }
 )
 
-#: Known crypto bases for strict crypto-pair shapes: the union of the Alpaca
-#: allowlist (``live_runner/symbol_class.py``) and the cTrader fallback bases.
-#: ``split_crypto_pair`` alone accepts ANY ``XXX/USD`` shape, which would
-#: classify ``EUR/USD`` and ``XAUUSD`` as crypto.
-CRYPTO_BASES = frozenset(
+#: Crypto bases cTrader brokers list as six-letter pairs (``BTCUSD``, ``ETHUSD``).
+CTRADER_CRYPTO_BASES = frozenset(
     {
-        "AAVE", "ADA", "ALGO", "APT", "ARB", "ATOM", "AVAX", "BAT", "BCH",
-        "BNB", "BTC", "CRV", "DASH", "DOGE", "DOT", "EOS", "ETC", "ETH",
-        "FIL", "GRT", "HBAR", "INJ", "LTC", "LINK", "MANA", "MATIC", "MKR",
-        "NEAR", "OP", "PEPE", "SHIB", "SNX", "SOL", "SUI", "SUSHI", "SAND",
-        "TRUMP", "TRX", "UNI", "USDT", "VET", "XLM", "XMR", "XRP", "XTZ",
-        "YFI", "ZEC",
+        "BTC", "ETH", "XRP", "LTC", "BCH", "DOT", "LINK", "XLM", "ADA",
+        "DOGE", "SOL", "AVAX", "MATIC", "TRX", "ETC", "FIL", "ATOM",
+        "NEAR", "ARB", "OP", "INJ", "SUI", "UNI", "APT", "HBAR", "VET",
+        "ALGO", "SAND", "MANA", "XTZ", "EOS", "AAVE", "SNX", "ZEC",
+        "DASH", "XMR", "BNB",
     }
 )
 
-_US_EQUITY_TICKER_RE = re.compile(r"^[A-Z]{1,5}(?:[.\-][A-Z]{1,2})?$")
-
-
-def _dukascopy_symbol_config() -> Mapping[str, Any]:
-    """``SYMBOL_CONFIG`` from the Dukascopy downloader, or ``{}`` on failure.
-
-    The import is lazy and failures are logged rather than swallowed: a
-    missing config degrades symbol-shape resolution to the strict heuristics
-    below instead of silently changing the venue.
-    """
-    try:
-        from data_tools.dukascopy.native import SYMBOL_CONFIG
-    except Exception:
-        logger.warning(
-            "dukascopy SYMBOL_CONFIG unavailable; venue resolution uses "
-            "symbol-shape heuristics only",
-            exc_info=True,
-        )
-        return {}
-    return SYMBOL_CONFIG
+#: Known crypto bases for strict crypto-pair shapes: every base a broker adapter
+#: trades, plus ``USDT``. ``split_crypto_pair`` alone accepts ANY ``XXX/USD``
+#: shape, which would classify ``EUR/USD`` and ``XAUUSD`` as crypto.
+CRYPTO_BASES = ALPACA_CRYPTO_BASES | CTRADER_CRYPTO_BASES | {"USDT"}
 
 
 def _config_asset_class(symbol: str) -> str:
     """Declared asset class for ``symbol`` in Dukascopy's SYMBOL_CONFIG."""
-    config = _dukascopy_symbol_config()
-    entry = config.get(symbol) or config.get(symbol.replace("/", ""))
-    if not isinstance(entry, Mapping):
-        return ""
-    return str(entry.get("asset_class") or "").strip().lower()
+    entry = SYMBOL_CONFIG.get(symbol) or SYMBOL_CONFIG.get(symbol.replace("/", ""))
+    return entry["asset_class"] if entry else ""
 
 
 def dukascopy_asset_class(symbol: str) -> str:
@@ -1357,8 +1327,6 @@ def closure_group(symbol: str, asset_classes: Iterable[str]) -> ClosureGroup | N
 
 
 def _is_crypto_symbol(symbol: str) -> bool:
-    from shared.alpaca_symbols import split_crypto_pair
-
     pair = split_crypto_pair(symbol)
     return pair is not None and pair[0] in CRYPTO_BASES
 
@@ -1380,7 +1348,7 @@ def is_fx_pair(symbol: str) -> bool:
 
 
 def _is_us_equity_symbol(symbol: str) -> bool:
-    return _US_EQUITY_TICKER_RE.fullmatch(str(symbol or "").strip().upper()) is not None
+    return US_EQUITY_TICKER_RE.fullmatch(str(symbol or "").strip().upper()) is not None
 
 
 #: Only broker sources with a cache writer may appear in cache paths; the

@@ -1687,7 +1687,7 @@ def test_bundle_engine_config_matches_legacy_inline_and_shared_builder(
 
 def test_bundle_parameters_come_from_the_loaded_source(tmp_path: Path) -> None:
     """A file swapped right after the load must not change the defaults (#735)."""
-    from shared.strategy_registry import load_strategy_module
+    from runner.approval_gate import load_strategy_module
 
     source = (
         "STRATEGY_META = {{'parameters': {{'lookback': {lookback}}}}}\n"
@@ -2321,7 +2321,7 @@ def test_run_daemon_creates_and_cancels_internal_strategy_task(
 
 
 class _AlpacaFakeAdapter(FakeAdapter):
-    """Name carries 'alpaca' so ``_adapter_calendar_source`` routes it."""
+    broker_name = "alpaca"
 
 
 def test_multi_lot_cap_is_refused_on_alpaca(tmp_path: Path) -> None:
@@ -3206,7 +3206,7 @@ def test_pending_entry_cancel_gate_verdict_is_read_after_the_account_lock(
 
 
 class _CTraderFakeAdapter(FakeAdapter):
-    """Name carries 'ctrader' so ``_adapter_calendar_source`` routes it."""
+    broker_name = "ctrader"
 
     def __init__(self, *args: Any, acct_type: Any = "hedged", **kwargs: Any) -> None:
         super().__init__(*args, **kwargs)

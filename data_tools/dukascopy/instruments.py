@@ -36,6 +36,9 @@ from functools import lru_cache
 from pathlib import Path
 from typing import Any
 
+from shared.dukascopy_symbols import SYMBOL_CONFIG
+from shared.venue_calendar import CRYPTO_BASES
+
 # Dukascopy datafeed instrument code -> (canonical symbol, decimal factor).
 # The canonical names and factors mirror manifest.json in the published dataset.
 INSTRUMENTS: dict[str, tuple[str, int]] = {
@@ -115,26 +118,13 @@ class Instrument:
     start_tick: date | None
 
 
-def _symbol_config() -> dict[str, dict[str, str]]:
-    """Declared asset classes from the native downloader's SYMBOL_CONFIG."""
-    try:
-        from data_tools.dukascopy.native import SYMBOL_CONFIG
-    except Exception:  # pragma: no cover - defensive; config is in-repo
-        return {}
-    return SYMBOL_CONFIG
-
-
 def _crypto_bases() -> frozenset[str]:
-    try:
-        from shared.venue_calendar import CRYPTO_BASES
-    except Exception:  # pragma: no cover - defensive
-        CRYPTO_BASES = frozenset()
     return CRYPTO_BASES | _CRYPTO_EXTRA_BASES
 
 
 def _asset_class(code: str, symbol: str, name: str) -> str:
     """Asset class for ``code``: declared config first, then name-derived."""
-    config = _symbol_config()
+    config = SYMBOL_CONFIG
     for key in (code, symbol):
         entry = config.get(key)
         if isinstance(entry, dict) and entry.get("asset_class"):

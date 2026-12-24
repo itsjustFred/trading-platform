@@ -15,8 +15,7 @@ database:
 
 * the daemon single-instance lock (PR #313, ``shared/single_instance.py``, ``<db>.lock`` next to
   the database file) is probed and then *held* for the whole restore - a daemon that starts
-  afterwards fails its own acquire. Until that module exists on main the same ``flock`` is held
-  inline on the same file;
+  afterwards fails its own acquire;
 * the process table is scanned for a ``live_runner.daemon`` command line (``ps`` on POSIX,
   PowerShell CIM on Windows). A found process refuses the restore whatever the lock reports:
   during the first release after #313 the running daemon is an old build that never takes the
@@ -45,7 +44,6 @@ from __future__ import annotations
 
 import argparse
 import contextlib
-import errno
 import os
 import re
 import sqlite3
@@ -55,7 +53,6 @@ from collections.abc import Iterator
 from dataclasses import dataclass
 from datetime import datetime, timezone
 from pathlib import Path
-from typing import IO
 
 # isort: split
 
@@ -82,14 +79,11 @@ _guard.ensure_own_checkout("db_backup")
 # dropping it would take this script off the roster and out of the gate that keeps it alive.
 import shared  # noqa: F401
 from live_runner.preflight_db import resolve_db_path
+from shared.single_instance import SingleInstanceError, SingleInstanceLock
 
 #: Backups kept per database by default: two weeks of daily backups plus headroom for the ad-hoc
 #: pre-deploy snapshots the release procedure takes.
 DEFAULT_KEEP = 14
-
-#: Errnos that mean "someone else holds it" rather than "this call is broken" - the same set
-#: ``shared/single_instance.py`` treats as busy on both lock primitives.
-_BUSY_ERRNOS = frozenset({errno.EACCES, errno.EAGAIN, errno.EDEADLOCK, errno.EWOULDBLOCK})
 
 #: A daemon command line: ``python -m live_runner.daemon``, ``live_runner/daemon.py`` and the
 #: ``daemon_cli`` entry point all match; ``live_runner/daemon.log`` or ``daemon2`` do not. The
@@ -111,10 +105,6 @@ class BackupVerificationError(ValueError):
     """A backup file failed verification (missing, unreadable, or failed ``quick_check``)."""
 
 
-class _LockBusy(Exception):
-    """The platform lock primitive reported the file already locked."""
-
-
 @dataclass(frozen=True)
 class BackupInfo:
     path: Path
@@ -131,9 +121,6 @@ class DaemonCheck:
     #: ``True``/``False`` when the single-instance lock could be probed, ``None`` when it could
     #: not (unwritable directory, unsupported platform primitive).
     lock_held: bool | None
-    #: ``True`` when ``shared.single_instance`` answered the probe, i.e. the daemon itself holds
-    #: ``<db>.lock`` and the lock - not the process scan - is the authority on "a daemon runs".
-    lock_authoritative: bool
     #: Daemon command lines found in the process table; ``None`` when the scan could not run.
     processes: tuple[str, ...] | None
     notes: tuple[str, ...] = ()
@@ -319,101 +306,19 @@ def daemon_lock_path(db_path: Path) -> Path:
     return database_lock_path(db_path)
 
 
-def _lock_exclusive_nonblocking(handle: IO[bytes]) -> None:
-    """Take the platform's exclusive non-blocking lock on ``handle``.
-
-    ``flock`` on POSIX, ``msvcrt`` byte-range locking on Windows - the same primitives
-    ``shared/single_instance.py`` uses on the same lock file, released by the OS when the holder
-    dies. Raises ``_LockBusy`` when another process holds it and ``OSError`` for anything else.
-    """
-    if os.name == "nt":
-        import msvcrt
-
-        handle.seek(0, os.SEEK_END)
-        if handle.tell() == 0:
-            handle.write(b"\0")
-            handle.flush()
-        handle.seek(0)
-        try:
-            msvcrt.locking(handle.fileno(), msvcrt.LK_NBLCK, 1)
-        except OSError as exc:
-            if exc.errno in _BUSY_ERRNOS:
-                raise _LockBusy(str(exc)) from exc
-            raise
-    else:
-        import fcntl
-
-        try:
-            fcntl.flock(handle.fileno(), fcntl.LOCK_EX | fcntl.LOCK_NB)
-        except OSError as exc:
-            if exc.errno in _BUSY_ERRNOS:
-                raise _LockBusy(str(exc)) from exc
-            raise
-
-
-def _probe_flock(lock_path: Path) -> bool:
-    """Inline equivalent of ``shared/single_instance.py``'s non-blocking probe.
-
-    Used only until that module exists on main (#313): same file, same primitives, released by
-    the OS when the holder dies. Creating the file when absent is what the daemon itself does on
-    acquire, so an empty ``<db>.lock`` left behind is expected, not litter.
-    """
-    lock_path = Path(lock_path)
-    lock_path.parent.mkdir(parents=True, exist_ok=True)
-    handle: IO[bytes] = open(lock_path, "a+b")
-    try:
-        _lock_exclusive_nonblocking(handle)
-    except _LockBusy:
-        return True
-    finally:
-        # Closing the handle releases the lock on both platforms.
-        handle.close()
-    return False
-
-
 @contextlib.contextmanager
 def _hold_single_instance_lock(db_path: Path, *, force: bool) -> Iterator[None]:
     """Hold the daemon's single-instance lock for the whole restore.
 
     Holding - not just probing - is what closes the window between the daemon check and
-    ``os.replace``: a daemon that starts afterwards fails its own acquire.
-    ``shared.single_instance`` is used when it exists (#313); until then the inline ``flock``
-    the probe uses is held on the same file. ``--force`` proceeds without the lock, with a
-    warning, when it turns out held.
+    ``os.replace``: a daemon that starts afterwards fails its own acquire. ``--force`` proceeds
+    without the lock, with a warning, when it turns out held.
     """
     lock_path = daemon_lock_path(db_path)
+    lock = SingleInstanceLock(lock_path)
     try:
-        from shared import single_instance
-    except ImportError:
-        single_instance = None
-    if single_instance is not None:
-        lock = single_instance.SingleInstanceLock(lock_path)
-        try:
-            lock.acquire()
-        except single_instance.SingleInstanceError as exc:
-            if not force:
-                raise DaemonRunningError(
-                    f"refusing to restore {db_path}: the single-instance lock is held: "
-                    f"{lock_path}. If this is a false positive re-run with --force."
-                ) from exc
-            print(
-                "WARNING: --force used; the single-instance lock is held, so the restore "
-                "runs without the lock that would block a starting daemon.",
-                file=sys.stderr,
-            )
-            yield
-            return
-        try:
-            yield
-        finally:
-            lock.release()
-        return
-    lock_path.parent.mkdir(parents=True, exist_ok=True)
-    handle: IO[bytes] = open(lock_path, "a+b")
-    try:
-        _lock_exclusive_nonblocking(handle)
-    except _LockBusy as exc:
-        handle.close()
+        lock.acquire()
+    except SingleInstanceError as exc:
         if not force:
             raise DaemonRunningError(
                 f"refusing to restore {db_path}: the single-instance lock is held: "
@@ -426,40 +331,21 @@ def _hold_single_instance_lock(db_path: Path, *, force: bool) -> Iterator[None]:
         )
         yield
         return
-    except Exception:
-        handle.close()
-        raise
     try:
         yield
     finally:
-        handle.close()
+        lock.release()
 
 
-def probe_single_instance_lock(lock_path: Path) -> tuple[bool | None, bool]:
-    """``(held, authoritative)`` for the daemon's single-instance lock.
-
-    ``held`` is ``True``/``False`` when the probe ran, ``None`` when it could not. ``authoritative``
-    is ``True`` only when ``shared.single_instance`` answered - i.e. the daemon build that holds
-    this lock is deployed, so a free lock really does mean no daemon trades this database. The
-    inline ``flock`` probe detects the same held lock but cannot distinguish "no daemon" from "a
-    pre-#313 daemon that never takes a lock", which is what the process scan covers.
-    """
+def probe_single_instance_lock(lock_path: Path) -> bool | None:
+    """Whether the daemon's single-instance lock is held; ``None`` when the probe cannot run."""
     try:
-        from shared import single_instance
-    except ImportError:
-        single_instance = None
-    if single_instance is not None:
-        try:
-            single_instance.SingleInstanceLock(lock_path).acquire().release()
-        except single_instance.SingleInstanceError:
-            return True, True
-        except Exception:
-            return None, True
-        return False, True
-    try:
-        return _probe_flock(lock_path), False
-    except OSError:
-        return None, False
+        SingleInstanceLock(lock_path).acquire().release()
+    except SingleInstanceError:
+        return True
+    except Exception:
+        return None
+    return False
 
 
 def _iter_process_cmdlines() -> Iterator[tuple[int, str]]:
@@ -502,8 +388,8 @@ def _iter_process_cmdlines() -> Iterator[tuple[int, str]]:
 def find_daemon_processes() -> list[str]:
     """Command lines that look like a running ``live_runner.daemon`` (best effort).
 
-    Cannot tell which database the daemon trades - that is why the single-instance lock is
-    preferred once it exists, and why ``--force`` exists for the fallback's false positives.
+    Cannot tell which database the daemon trades - that is why ``--force`` exists for its false
+    positives.
     """
     own_pid = os.getpid()
     found: list[str] = []
@@ -518,7 +404,7 @@ def find_daemon_processes() -> list[str]:
 def check_daemon(db_path: Path) -> DaemonCheck:
     """Observe everything the restore guard knows about a possibly-running daemon."""
     lock_path = daemon_lock_path(db_path)
-    held, authoritative = probe_single_instance_lock(lock_path)
+    held = probe_single_instance_lock(lock_path)
     notes: list[str] = []
     try:
         processes: tuple[str, ...] | None = tuple(find_daemon_processes())
@@ -527,7 +413,6 @@ def check_daemon(db_path: Path) -> DaemonCheck:
         notes.append(f"process scan unavailable: {exc}")
     return DaemonCheck(
         lock_held=held,
-        lock_authoritative=authoritative,
         processes=processes,
         notes=tuple(notes),
     )
@@ -867,10 +752,7 @@ def _cmd_status(args: argparse.Namespace) -> int:
     check = check_daemon(db_path)
     print(f"database: {db_path}")
     print(f"lock file: {daemon_lock_path(db_path)}")
-    print(
-        f"lock held: {check.lock_held} "
-        f"(authoritative={check.lock_authoritative})"
-    )
+    print(f"lock held: {check.lock_held}")
     if check.processes is None:
         print("daemon processes: <scan unavailable>")
     elif check.processes:

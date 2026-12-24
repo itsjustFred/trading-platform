@@ -14,7 +14,8 @@ import numpy as np
 import pandas as pd
 import pytest
 
-from shared.strategy_registry import DEFAULT_STRATEGIES_DIR, load_strategy_module
+from runner.approval_gate import load_strategy_module
+from shared.strategy_registry import DEFAULT_STRATEGIES_DIR
 from shared.trading_start import TRADING_START_ATTR, first_entry_bar
 
 

@@ -43,16 +43,6 @@ class RiskParitySelection:
     risk_contributions: dict[str, float]
 
 
-def returns_from_equity_matrix(equity_matrix: np.ndarray) -> np.ndarray:
-    """Convert aligned equity curves into percentage returns."""
-    if equity_matrix.size == 0 or equity_matrix.shape[0] < 2:
-        columns = equity_matrix.shape[1] if equity_matrix.ndim == 2 else 0
-        return np.array([]).reshape(0, columns)
-    previous = np.maximum(equity_matrix[:-1], 1e-12)
-    returns = np.diff(equity_matrix, axis=0) / previous
-    return np.nan_to_num(returns, nan=0.0, posinf=0.0, neginf=0.0)
-
-
 def _is_daily_spaced(index: pd.DatetimeIndex) -> bool:
     """Whether the median observation spacing is about one day.
 
