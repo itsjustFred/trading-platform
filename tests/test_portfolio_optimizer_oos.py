@@ -748,6 +748,41 @@ def test_optimize_portfolio_allocation_refuses_a_stored_loss_breaker_run(
         po_module.optimize_portfolio_allocation(["plain", "gated"], n_trials=1, **window)
 
 
+@pytest.mark.parametrize(
+    ("rules_meta", "refusal"),
+    [
+        ({"rules_config": {"loss_breaker": {"enabled": False}}}, None),
+        ({"rules": "garbage"}, r"Cannot tell whether backtest 'run' ran with rules\.loss_breaker"),
+    ],
+    ids=["disabled", "unreadable"],
+)
+def test_load_strategy_equity_reads_whether_the_loss_breaker_was_active(
+    isolated_db_sandbox, rules_meta, refusal
+) -> None:
+    """#901: a disabled breaker gated nothing; unreadable rules are not "no breaker"."""
+    import runner.portfolio_optimizer as po_module
+
+    _backtest_store.save_result_to_sqlite(
+        BacktestResult(
+            meta=BacktestMeta(
+                id="run",
+                created_at="2026-01-01T00:00:00+00:00",
+                engine="native",
+                strategies=["run"],
+                data={"symbols": ["SYM"], "timeframes": ["1d"], **rules_meta},
+            ),
+            trades=[],
+            equity_curve=[EquityPoint(time="2024-01-01T00:00:00+00:00", equity=1000.0)],
+        )
+    )
+
+    if refusal is None:
+        assert po_module._load_strategy_equity("run")
+    else:
+        with pytest.raises(ValueError, match=refusal):
+            po_module._load_strategy_equity("run")
+
+
 def _job_spec(index: int):
     from runner.job import JobSpec
 
