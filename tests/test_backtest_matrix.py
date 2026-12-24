@@ -396,8 +396,8 @@ def test_matrix_summary_counts_reused_unpinned_cells(tmp_path, monkeypatch):
     import pandas as pd
 
     import runner.backtest_grid as bg
-    from shared import ohlcv_store
     from shared.models import BacktestMeta, BacktestResult
+    from tests.helpers import write_ohlcv
 
     strategies_dir = tmp_path / "strategies"
     _write_strategy(strategies_dir / "demo", "demo")
@@ -405,11 +405,9 @@ def test_matrix_summary_counts_reused_unpinned_cells(tmp_path, monkeypatch):
 
     data_dir = tmp_path / "data"
     closes = [float(index + 1) for index in range(5)]
-    ohlcv_store.write_frame(
+    write_ohlcv(
         data_dir,
-        "testsrc",
         "AAPL",
-        "1d",
         pd.DataFrame(
             {
                 "timestamp": pd.date_range(
@@ -422,8 +420,9 @@ def test_matrix_summary_counts_reused_unpinned_cells(tmp_path, monkeypatch):
                 "volume": [1.0] * 5,
             }
         ),
+        timeframe="1d",
+        source="testsrc",
         asset_class="equity",
-        region="US",
     )
 
     output_dir = tmp_path / "matrix_out"

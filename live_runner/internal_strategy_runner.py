@@ -825,6 +825,12 @@ class InternalStrategyRunner:
                 max_gap_seconds=_LOT_MAP_GRACE_MAX_GAP_SECONDS
             )
         )
+        # #605: an ACTIVE deployment's account may lack a ready adapter for a
+        # moment (daemon start, reconnect). Only a gap that outlasts the grace
+        # is reported. Keys are deployment ids.
+        self._no_adapter_grace: UnresolvedFlagGrace[str] = UnresolvedFlagGrace(
+            max_gap_seconds=_LOT_MAP_GRACE_MAX_GAP_SECONDS
+        )
 
     # ── strategy resolution ──────────────────────────────────────────────
 
@@ -845,6 +851,56 @@ class InternalStrategyRunner:
         getattr(logger, level)(
             message, extra={"data": extra}, exc_info=exc_info
         )
+
+    def _report_missing_adapter(self, deployment: LiveDeploymentConfig) -> None:
+        """Report an ACTIVE deployment without an adapter, once per outage (#605)."""
+        deployment_id = str(deployment.id)
+        if not self._no_adapter_grace.observe(deployment_id):
+            return
+        self._report_once(
+            deployment_id,
+            "active_no_adapter",
+            "Internal deployment is ACTIVE but its account has no connected "
+            "adapter; signals and exits are not evaluated and resting pending "
+            "entries cannot be expired or cancelled and may fill unmanaged",
+            deployment_id=deployment_id,
+            account_id=str(deployment.account_id),
+        )
+
+    def _report_unreadable_pending_qty(
+        self, deployment_id: str, orders: list[LivePendingEntryOrder]
+    ) -> None:
+        """Name each pending row whose quantity cannot be read, once (#605).
+
+        ``orders`` is the deployment's whole pending listing: a row that left
+        it, or became readable, ends its episode. Report only - the row stays
+        listed and is swept like any other.
+        """
+        prefix = "pending_qty_unreadable:"
+        unreadable = {
+            f"{prefix}{order.signal_id}": order
+            for order in orders
+            if order.quantity_unreadable
+        }
+        self._reported -= {
+            (key, category)
+            for key, category in self._reported
+            if key == deployment_id
+            and category.startswith(prefix)
+            and category not in unreadable
+        }
+        for category, order in unreadable.items():
+            self._report_once(
+                deployment_id,
+                category,
+                "Persisted pending entry's quantity is unreadable; it can never "
+                "be shown to be filled, so it stays listed as possibly resting "
+                "until the stored row is repaired",
+                deployment_id=deployment_id,
+                symbol=order.symbol,
+                signal_id=order.signal_id,
+                broker_order_id=order.broker_order_id,
+            )
 
     def _note_submit_failure(
         self,
@@ -1340,6 +1396,7 @@ class InternalStrategyRunner:
                 error=str(exc),
             )
             return False
+        self._report_unreadable_pending_qty(deployment_id, orders)
         if not orders:
             return False
         working = await self._working_order_ids(adapter, deployment)
@@ -1452,6 +1509,7 @@ class InternalStrategyRunner:
                 error=str(exc),
             )
             return
+        self._report_unreadable_pending_qty(deployment_id, orders)
         configured = {str(symbol).strip().upper() for symbol in symbols}
         orphans = [
             order
@@ -3405,6 +3463,16 @@ class InternalStrategyRunner:
         # pinned and whose single lots the orphan guard must prove.
         symbol_coverage = _account_symbol_coverage(deployments)
         for deployment in deployments:
+            if (
+                adapters.get(str(deployment.account_id)) is not None
+                or not _deployment_is_active_internal(deployment)
+                or not _internal_runner_opted_in(deployment)
+            ):
+                # The outage episode is over (#605): the adapter is back or the
+                # runner no longer manages the deployment. The next one starts
+                # with a full grace and is reported again.
+                self._no_adapter_grace.discard(str(deployment.id))
+                self._reported.discard((str(deployment.id), "active_no_adapter"))
             if not _deployment_is_active_internal(deployment):
                 # #562 decision (e): a non-ACTIVE internal deployment's
                 # resting pendings are still live exposure — a PAUSED
@@ -3480,6 +3548,7 @@ class InternalStrategyRunner:
                 continue
             adapter = adapters.get(str(deployment.account_id))
             if adapter is None:
+                self._report_missing_adapter(deployment)
                 continue
             deployment_id = str(deployment.id)
             try:

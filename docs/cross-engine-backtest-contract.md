@@ -246,7 +246,13 @@ unprotected and is refused loudly at the gate's capability check, before
 the crossed-stop market substitution can apply (an Alpaca stop pending is
 refused whether or not its level is already crossed), and crypto stays
 refused under the #241
-split. Lifecycle mirrors the engine: a new pending entry supersedes every
+split. The substitution
+(`live_runner/entry_gate.py::EntryGate._maybe_mark_pending_market_substitution`)
+is decided on one quote and not re-checked before the submit. That race is
+accepted (#605): if the price moves back, the market entry was still bounded
+by the deviation gate on that quote and carries its SL/TP; if it crosses
+afterwards, the broker triggers or rejects the stop. A re-check would only
+shorten the window. Lifecycle mirrors the engine: a new pending entry supersedes every
 resting pending for the symbol and a MARKET entry cancels only opposite-side
 pendings — the runner cancels the superseded refs INSIDE the submission
 section, immediately before ``adapter.submit_order`` and after every
@@ -468,6 +474,13 @@ is `start_date` in UTC (a date-only value means 00:00).
   the first tester bar it acts on the last warm-up bar and can fill on that
   bar, one bar earlier than native. Record this as a parity deviation if it
   shows.
+- **Viewer.** Indicator lines the viewer computes itself start at the same first
+  bar as the strategy: the recorded `risk_config.warmup_start`, else the
+  backtest start (`viewer/routers/backtests.py::_strategy_bars`). Two
+  exceptions: a result that records neither starts at the first stored bar, and
+  when a file is too large to load back to the warm-up, the lines start at the
+  first bar of the loaded window
+  (`viewer/routers/backtests.py::_load_backtest_ohlcv_df`).
 
 **Signal exit fill convention (owner decision 2026-11-13; supersedes
 A-M1/D4 "Fill-zum-Trigger-Close").** A signal exit (not a protective level

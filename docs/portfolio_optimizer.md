@@ -43,6 +43,11 @@ Zeitstempeln — `train_months`/`test_months` teilen die gemeinsame Spanne
 aller Curves (globaler erster/letzter Zeitstempel), nicht absolute
 Datenfenster.
 
+`rules.loss_breaker` wird abgelehnt, sobald das Set mehr als einen Job ergibt:
+Jeder Job misst die Verlustgrenze an seiner eigenen Kurve gegen das volle
+Startkapital, die Verluste mehrerer Jobs zusammen lösen sie nie aus. Ein
+einzelner Job, auch ein `symbols_mode: together`-Basket, bleibt erlaubt.
+
 Die Einzelläufe der Specs können auch auf GitHub Actions laufen, die
 Gewichtssuche nicht: Sie braucht die Equity-Kurve pro Bar, die im öffentlichen
 Artefakt fehlt. Siehe `docs/backtest_job_spec.md` "Job sets".

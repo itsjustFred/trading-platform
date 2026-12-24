@@ -2281,6 +2281,7 @@ def _strategy_backtests(entry: StrategyEntry) -> list[dict]:
             backtests.append(
                 {
                     "id": bt_file.name.removesuffix(BACKTEST_TRADES_SUFFIX),
+                    "run_id": str(bt_meta.get("id") or "").strip() or None,
                     "title": notes or strategy_display_name,
                     "notes": notes,
                     "strategy_slug": strategy_slug,

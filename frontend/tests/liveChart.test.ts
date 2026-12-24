@@ -3,6 +3,8 @@ import test from "node:test";
 
 import type { LiveSignalLog, LiveTradeSlippage } from "../src/api/types.ts";
 import {
+  liveBarsNote,
+  liveBarsNoteClass,
   liveBarsWindow,
   liveChartMarkers,
   markersInWindow,
@@ -139,18 +141,38 @@ test("stop and target lines end with the broker close", () => {
   );
 });
 
-test("bars from Friday are stale on Monday, a bar that just closed is not", () => {
+test("the bars window ends one interval after the newest bar", () => {
   const bars = [0, 300, 600].map((offset) => ({ time: 1_000_000 + offset }));
 
-  const live = liveBarsWindow(bars, 1_000_000 + 960);
-  assert.equal(live?.stale, false);
-  assert.equal(live?.endTime, 1_000_900);
-  assert.equal(liveBarsWindow(bars, 1_000_000 + 3 * 86_400)?.stale, true);
-  assert.equal(liveBarsWindow([], 1), null);
+  assert.equal(liveBarsWindow(bars)?.endTime, 1_000_900);
+  assert.equal(liveBarsWindow([]), null);
+});
+
+test("the chart note states source and age as the server judged them", () => {
+  const threeDaysAgo = new Date(Date.now() - 3 * 86_400_000).toISOString();
+  const quote = { source: "live_stream", stale: false, last_bar_at: threeDaysAgo } as const;
+
+  // The page does not judge the age itself, however old the bar is.
+  assert.equal(liveBarsNote(quote), "");
+  assert.equal(liveBarsNote({ ...quote, stale: true }), " · 3 days ago");
+  assert.equal(
+    liveBarsNote({ ...quote, source: "stored" }),
+    " · stored bars, not live prices",
+  );
+  assert.equal(
+    liveBarsNote({ ...quote, source: "stored", stale: true }),
+    " · 3 days ago · stored bars, not live prices",
+  );
+});
+
+test("stored bars stand out, an old bar of the live stream does not", () => {
+  assert.equal(liveBarsNoteClass({ source: "stored" }), "text-warning");
+  // An old streamed bar is what a closed market looks like.
+  assert.equal(liveBarsNoteClass({ source: "live_stream" }), "text-muted-foreground");
 });
 
 test("a fill outside the loaded bars is not pinned to the last candle", () => {
-  const window = liveBarsWindow([{ time: 900 }, { time: 960 }], 2_000);
+  const window = liveBarsWindow([{ time: 900 }, { time: 960 }]);
 
   assert.deepEqual(markersInWindow(liveChartMarkers([signal(), brokerClose]), window).map((m) => m.id), [
     "entry",

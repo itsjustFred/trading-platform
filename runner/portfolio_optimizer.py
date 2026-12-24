@@ -24,7 +24,8 @@ import numpy as np
 import optuna
 import pandas as pd
 
-from runner.job import JobResult, JobSpec, load_spec, run_jobs
+from runner.engines.contract import LOSS_BREAKER_PORTFOLIO_JOB_SET_MESSAGE
+from runner.job import JobResult, JobSpec, expand_job_set, load_spec, run_jobs
 from runner.stats import return_periods_per_year
 from shared.atomic_io import write_text_atomically
 from shared.constants import OPTIMIZATIONS_DIR
@@ -1097,6 +1098,8 @@ def optimize_portfolio_job_specs(
     supplies the equity curve, and the persisted optimization keys weights by
     the deterministic job directory name so a weight can be traced back to
     the exact spec that produced it.
+
+    A set of more than one job refuses ``rules.loss_breaker``.
     """
     _validate_portfolio_optimizer_arguments(target_sharpe, min_oos_daily_observations)
     spec_list = [
@@ -1104,6 +1107,12 @@ def optimize_portfolio_job_specs(
     ]
     if not spec_list:
         raise ValueError("optimize_portfolio_job_specs requires at least one spec")
+    # Each job gates only its own curve, never the combined account (#658).
+    jobs = expand_job_set(spec_list)
+    if len(jobs) > 1 and any(
+        job.rules is not None and job.rules.loss_breaker is not None for job in jobs
+    ):
+        raise ValueError(LOSS_BREAKER_PORTFOLIO_JOB_SET_MESSAGE)
     # Refuse a bad date before the job set runs, not after every job (#650).
     _equity_window_bounds(start_date, end_date)
     _explicit_boundary_timestamps(train_start, train_end, test_start, test_end)
