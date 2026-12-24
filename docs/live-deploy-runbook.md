@@ -278,6 +278,13 @@ retirement WARNING. That is safe because nothing can dispatch their entries — 
 ingestion was removed — so the settings validators that quarantine entries have nothing to protect.
 Their STOP/PAUSE enforcement, exits and reconciliation work like any other row's.
 
+**Unknown settings (#862).** A `settings` key that no live reader knows, such as a mistyped limit, is
+refused at every one of these points, and a stored row with one is quarantined: the limit its
+operator set would not apply. The reason names the key and the likely spelling. Allowed in a stored
+row are only the notes in `live_runner/deployment_settings.py::STORED_NOTE_SETTINGS_KEYS`, for
+example `paper_soak`; the create endpoint refuses those too. A new setting needs an entry in
+`live_runner/deployment_settings.py::KNOWN_DEPLOYMENT_SETTINGS_KEYS`.
+
 **Signal processor config (#800).** A `signal_config.signal_processor_config` that the deployment's
 own signal processor refuses, for example `trailing_percent` together with `trailing_mode: none`, is
 refused at create, re-point and YAML load
@@ -1580,7 +1587,8 @@ with the folder on `sys.path` and could not be bound, so it is refused.
 `POST /api/live/deployments` refuses a `settings` key that no live reader knows
 (`live_runner/deployment_settings.py::KNOWN_DEPLOYMENT_SETTINGS_KEYS`) and names
 a similar known key when there is one, so a mistyped risk limit cannot be stored
-as if it applied (#755). Rows already stored are not re-checked.
+as if it applied (#755). Rows already stored are judged by the validation rules, see
+"Unknown settings (#862)" above.
 
 No live code path applies per-deployment strategy parameters, so a strategy is
 promoted with its `STRATEGY_META` defaults: write optimised parameters into the
