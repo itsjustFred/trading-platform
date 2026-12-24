@@ -792,6 +792,16 @@ def test_risk_config_refuses_numpy_boolean_settings(value):
         coerce_setting_float(value, field_name="pip_value", minimum=0.0)
 
 
+@pytest.mark.parametrize("field_name", ["entry_price", "stop_loss", "take_profit"])
+def test_a_zero_price_is_refused_at_the_model(field_name):
+    """Zero is no price: a 0.0 stop would size the trade on the full entry price."""
+    prices = {"entry_price": 100.0, "stop_loss": 95.0, "take_profit": 110.0}
+    prices[field_name] = 0.0
+
+    with pytest.raises(ValueError, match=f"{field_name} must be > 0"):
+        TradeSignal(action="buy", symbol="AAPL", timeframe="1h", **prices)
+
+
 def test_a_non_finite_stop_is_refused_before_the_distance_is_computed():
     """A stop the fallback path rewrote to a non-finite value never gets sized.
 

@@ -26,6 +26,10 @@ from live_runner.deployments_store import (
 )
 from shared.models import STORED_ROW_CONTEXT, LiveAccountConfig, LiveDeploymentConfig
 
+#: An override the RamJet processor refuses although its trailing mode is valid
+#: on every live broker (#800).
+REFUSED_PROCESSOR_CONFIG = {"trailing_mode": "none", "trailing_percent": 0.02}
+
 ACCOUNT_ID = "acc-matrix"
 TARGET_ACCOUNT_ID = "acc-matrix-target"
 
@@ -290,6 +294,40 @@ CASES: dict[str, dict[str, Any]] = {
         ),
         "refusal": "supertrend_flip",
     },
+    "processor_refuses_its_config": {
+        "spec": _deployment_spec(
+            signal_config={
+                "signal_processor": "ramjet",
+                "signal_processor_config": REFUSED_PROCESSOR_CONFIG,
+            }
+        ),
+        "refusal": "'trailing_percent' is only valid with trailing_mode 'percent'",
+        # #800: refused where a deployment is written, never for a stored row -
+        # see test_a_stored_row_with_a_refused_processor_config_keeps_trading.
+        "entries": {
+            "api_create",
+            "api_reassign",
+            "yaml_load",
+            "db_create",
+            "db_repoint",
+        },
+    },
+    "processor_config_is_no_mapping": {
+        "spec": _deployment_spec(
+            signal_config={
+                "signal_processor": "ramjet",
+                "signal_processor_config": ["trailing_mode"],
+            }
+        ),
+        "refusal": "signal_processor_config must be a mapping",
+        "entries": {
+            "api_create",
+            "api_reassign",
+            "yaml_load",
+            "db_create",
+            "db_repoint",
+        },
+    },
     "empty_symbols": {
         "spec": _deployment_spec(symbols=[]),
         "refusal": "symbol",
@@ -445,6 +483,152 @@ def test_quarantine_clears_and_alert_dedups_across_daemon_loads(
     _loaded_ids, _errors, quarantine_fixed = _daemon_load(monkeypatch, valid)
     assert quarantine_fixed == {}
     assert current_runtime().deployment_entry_quarantine == {}
+
+
+# ── #800: a processor config the processor refuses, on a stored row ───────────
+
+
+def _refused_config_spec(**overrides: Any) -> dict[str, Any]:
+    return _deployment_spec(
+        signal_config={
+            "signal_processor": "ramjet",
+            "signal_processor_config": dict(REFUSED_PROCESSOR_CONFIG),
+        },
+        **overrides,
+    )
+
+
+def _stored_load_warnings(
+    monkeypatch, caplog, *deployments: LiveDeploymentConfig
+) -> tuple[dict[str, str], list[Any]]:
+    """One daemon load tick: the quarantine map and the #800 log records."""
+    from live_runner import daemon
+    from live_runner.runtime import current_runtime
+
+    monkeypatch.setattr(
+        daemon,
+        "list_live_accounts",
+        lambda: [LiveAccountConfig(id=ACCOUNT_ID, broker="alpaca")],
+    )
+    monkeypatch.setattr(daemon, "list_live_deployments", lambda: list(deployments))
+    monkeypatch.setattr(daemon.logger, "propagate", True)
+    caplog.clear()
+    _accounts, loaded = asyncio.run(daemon._load_db_accounts_and_deployments())
+    assert [item.id for item in loaded] == [item.id for item in deployments]
+    return dict(current_runtime().deployment_entry_quarantine), [
+        record
+        for record in caplog.records
+        if "signal processor config" in record.getMessage()
+    ]
+
+
+def test_a_config_the_processor_accepts_passes_every_entry_point(
+    monkeypatch, tmp_path, isolated_db_sandbox, caplog
+) -> None:
+    """Control for the refusal: an explicit, complete override passes."""
+    database, _engine, _data_dir = isolated_db_sandbox
+    _seed_accounts(database)
+    spec = _deployment_spec(
+        signal_config={
+            "signal_processor": "ramjet",
+            "signal_processor_config": {
+                "trailing_mode": "percent",
+                "trailing_percent": 0.02,
+            },
+        }
+    )
+
+    assert _create_api(monkeypatch, spec) is None
+    assert _reassign_api(monkeypatch, database, spec) is None
+    assert _db_create(database, spec) is None
+    assert _db_repoint(database, spec) is None
+    _yaml_load(tmp_path, spec)
+    quarantine, warnings = _stored_load_warnings(
+        monkeypatch, caplog, _stored_deployment(spec)
+    )
+    assert quarantine == {}
+    assert warnings == []
+
+
+def test_a_stored_row_with_a_refused_processor_config_keeps_trading(
+    monkeypatch, isolated_db_sandbox, caplog
+) -> None:
+    """#800: nothing live reads the override, so a row that trades today is
+    never quarantined for it - it is logged once, not once per sync tick."""
+    active = _stored_deployment(_refused_config_spec(status="ACTIVE"))
+
+    quarantine, warnings = _stored_load_warnings(monkeypatch, caplog, active)
+    assert quarantine == {}
+    assert [record.levelname for record in warnings] == ["WARNING"]
+    assert "trailing_percent" in warnings[0].getMessage()
+    assert warnings[0].data["deployment_id"] == str(active.id)
+
+    quarantine, warnings = _stored_load_warnings(monkeypatch, caplog, active)
+    assert quarantine == {}
+    assert warnings == []
+
+    # A second row is reported on its own; the first one stays quiet.
+    other = _stored_deployment(_refused_config_spec(status="ACTIVE"))
+    _quarantine, warnings = _stored_load_warnings(monkeypatch, caplog, active, other)
+    assert [record.data["deployment_id"] for record in warnings] == [str(other.id)]
+
+
+def test_an_unexpected_error_in_the_stored_config_check_does_not_stop_the_load(
+    monkeypatch, isolated_db_sandbox, caplog
+) -> None:
+    """The check only reports, so a defect in it must cost neither the sync
+    tick nor the row its entries."""
+    from live_runner import daemon
+
+    def _boom(*args, **kwargs):
+        raise RuntimeError("check exploded")
+
+    monkeypatch.setattr(daemon, "validate_signal_processor_config", _boom)
+    quarantine, warnings = _stored_load_warnings(
+        monkeypatch, caplog, _stored_deployment(_refused_config_spec(status="ACTIVE"))
+    )
+    assert quarantine == {}
+    assert len(warnings) == 1
+    assert "check exploded" in warnings[0].getMessage()
+
+
+def test_a_stored_row_with_a_refused_processor_config_can_be_paused_and_resumed(
+    monkeypatch, isolated_db_sandbox
+) -> None:
+    """#800: a status change does not touch the processor config, so it must not
+    be refused for it - resuming runs the full deployment validator."""
+    from fastapi.testclient import TestClient
+
+    import viewer.main as viewer_main_module
+
+    database, _engine, _data_dir = isolated_db_sandbox
+    _seed_accounts(database)
+    deployment = _stored_deployment(
+        _refused_config_spec(
+            status="ACTIVE",
+            strategy_name="example_sma",
+            settings={"internal_runner_enabled": True},
+        )
+    )
+    _insert_stored(database, deployment)
+
+    async def _verified(_account_id: str) -> bool:
+        return True
+
+    monkeypatch.setattr(
+        viewer.routers.live, "_reverify_account_against_broker", _verified
+    )
+    client = TestClient(viewer_main_module.app)
+    for status in ("PAUSED", "ACTIVE"):
+        response = client.put(
+            f"/api/live/deployments/{deployment.id}/status",
+            json={
+                "status": status,
+                "confirmation": {"confirmed_deployment_id": str(deployment.id)},
+            },
+        )
+        assert response.status_code == 200, response.text
+        assert database.get_live_deployment(str(deployment.id)).status == status
 
 
 # ── mutation coverage: env threading, daemon resilience, DB write path ────────
