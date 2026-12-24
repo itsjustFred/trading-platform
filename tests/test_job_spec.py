@@ -36,7 +36,11 @@ from runner.job import (
 from runner.run_request import EngineRunRequest, build_engine_run
 from shared import ohlcv_store
 from shared.models import BacktestResult, Trade, TradeExit
-from tests.helpers import deterministic_ohlcv_frame, two_sided_ohlcv_frame
+from tests.helpers import (
+    deterministic_ohlcv_frame,
+    two_sided_ohlcv_frame,
+    write_ohlcv,
+)
 
 
 def _deterministic_ohlcv(periods: int = 1500) -> pd.DataFrame:
@@ -74,12 +78,12 @@ def store(tmp_path: Path) -> tuple[Path, str]:
 @pytest.fixture
 def single_price_store(tmp_path: Path) -> tuple[Path, str]:
     """A single-price OHLCV store: plain OHLC, no ``ask_*`` columns."""
-    ohlcv_store.write_frame(
+    write_ohlcv(
         tmp_path,
-        "testsrc",
         "PARITY",
-        "1h",
         _deterministic_ohlcv(),
+        timeframe="1h",
+        source="testsrc",
         asset_class="equities",
     )
     return tmp_path, manifest_sha256(tmp_path, "testsrc")
@@ -1491,12 +1495,12 @@ def test_run_job_together_refuses_single_price_second_member(
     """Every basket member is probed for ``fills: bid_ask``, not just the
     first: a single-price second member must refuse before the engine runs."""
     data_root, _sha = store
-    ohlcv_store.write_frame(
+    write_ohlcv(
         data_root,
-        "testsrc",
         "PARITY2",
-        "1h",
         _deterministic_ohlcv(),
+        timeframe="1h",
+        source="testsrc",
         asset_class="equities",
     )
     sha = manifest_sha256(data_root, "testsrc")
