@@ -257,6 +257,7 @@ _QUIET_EXACT_PATHS = {
     "/api/live/accounts",
     _vh.LIVE_DEPLOYMENTS_PATH,
     "/api/live/reconciliation",
+    "/api/live/rejections",
 }
 _QUIET_PREFIX_PATHS = (
     "/api/tasks/",

@@ -660,6 +660,14 @@
   "APIRoute"
  ],
  [
+  "/api/live/rejections",
+  [
+   "GET"
+  ],
+  "get_live_signal_rejections",
+  "APIRoute"
+ ],
+ [
   "/api/live/balances/{account_id}",
   [
    "GET"

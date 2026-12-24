@@ -1113,6 +1113,30 @@ export interface LiveSignalLogResponse {
   signals: LiveSignalLog[];
 }
 
+/**
+ * One refused attempt to submit a signal. It placed no order, so it is never a
+ * `LiveSignalLog`; an earlier delivery of the same signal may still have one.
+ */
+export interface LiveSignalRejection {
+  id: string;
+  signal_id: string;
+  deployment_id: string;
+  account_id: string | null;
+  symbol: string;
+  action: string;
+  /** Where it was refused: `prepare`, `prepare_exit`, `submit` or `submit_exit`. */
+  stage: string;
+  /** Rule name of the entry deviation gate; null when something else refused. */
+  rule: string | null;
+  reason: string;
+  timestamp: string;
+  time: number;
+}
+
+export interface LiveSignalRejectionsResponse {
+  rejections: LiveSignalRejection[];
+}
+
 export interface BacktestListItem {
   id: string;
   title?: string;

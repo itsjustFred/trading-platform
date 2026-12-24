@@ -23,6 +23,7 @@ import type {
   LiveKillSwitchResumeResponse,
   LiveKillSwitchState,
   LiveSignalLogResponse,
+  LiveSignalRejectionsResponse,
   LivePositionsResponse,
   LiveQuoteResponse,
   LiveDeploymentStatus,
@@ -352,6 +353,13 @@ export const getLiveSignalLog = (accountId: string, limit = 200) => {
     withQuery(`/live/signals/${encodeURIComponent(accountId)}`, query),
   );
 };
+export const getLiveSignalRejections = (accountId: string, limit: number) =>
+  fetchJSON<LiveSignalRejectionsResponse>(
+    withQuery(
+      "/live/rejections",
+      new URLSearchParams({ account_id: accountId, limit: String(limit) }).toString(),
+    ),
+  );
 export const getSignalProcessors = () =>
   fetchJSON<SignalProcessorOption[]>("/signal-processors");
 export const createLiveDeployment = (payload: LiveDeploymentCreateRequest) =>
