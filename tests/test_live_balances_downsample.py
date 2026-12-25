@@ -140,6 +140,18 @@ def test_a_history_is_reduced_only_above_max_points(isolated_db, count, returned
     assert len(list_live_balances("acct", max_points=4)) == returned
 
 
+def test_a_history_of_exactly_max_points_is_returned_in_full(isolated_db):
+    """Reducing it would drop a row: equal equities leave one row per bucket."""
+    _seed([10.0, 20.0, 20.0, 30.0])
+
+    assert [row.equity for row in list_live_balances("acct", max_points=4)] == [
+        10.0,
+        20.0,
+        20.0,
+        30.0,
+    ]
+
+
 def test_a_reduced_history_is_not_fetched_in_full(isolated_db):
     """SQLite takes the interpreter lock once per fetched row, so fetching 140,000 rows to
     draw 500 points took 10 to 20 s next to other requests (#786)."""
