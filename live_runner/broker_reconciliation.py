@@ -52,7 +52,7 @@ from collections.abc import Awaitable, Callable, Iterable, Mapping, Sequence
 from dataclasses import dataclass, field
 from datetime import datetime, timedelta, timezone
 from pathlib import Path
-from typing import Any
+from typing import Any, NamedTuple
 
 from live_runner.base_adapter import (
     ORDER_STATE_FILLED,
@@ -314,7 +314,8 @@ class AccountReconciliationReport:
     #: netted, unproven and Alpaca have nothing to verify). A proven-hedged
     #: account whose per-position pass was skipped - an unreadable account type,
     #: an adapter without the resolver, a read still in flight - is ``False``,
-    #: so a skipped pass cannot read identical to a verified-clean one.
+    #: so a skipped pass cannot read identical to a verified-clean one. So is
+    #: one whose pass ran but could not check a single open lot (#631).
     position_check_verified: bool = True
     #: Per-deployment, per-position findings on proven-hedged accounts (#422
     #: step 5). Report-only by design: they alert and mark the pass not-ok
@@ -1330,6 +1331,18 @@ class _LotClaimPass:
     claims_via_resolver: int
 
 
+class _PositionPass(NamedTuple):
+    """What ``_position_findings`` hands back for one pass."""
+
+    findings: list[ReconciliationFinding]
+    #: The pass ran to its end, or had nothing to check: ``findings`` is the
+    #: account's complete current set and may replace what an earlier pass held.
+    completed: bool
+    #: Served as ``position_check_verified``: ``completed``, and not a book of
+    #: which the pass could not check a single lot (#631).
+    verified: bool
+
+
 class BrokerReconciliationManager:
     """Holds consecutive-mismatch streaks and the latest report per account."""
 
@@ -1974,7 +1987,7 @@ class BrokerReconciliationManager:
         config: BrokerReconciliationConfig,
         pending: set[asyncio.Task[Any]],
         ledger_reads: tuple[asyncio.Task[Any], asyncio.Task[Any]] | None = None,
-    ) -> tuple[list[ReconciliationFinding], bool]:
+    ) -> _PositionPass:
         """Per-deployment, per-position check on proven-hedged accounts (#422).
 
         The net-per-symbol floor cannot see a same-side position attributed
@@ -1995,7 +2008,9 @@ class BrokerReconciliationManager:
         "nothing to verify" (netted, unproven, Alpaca); ``False`` covers every
         path that ran but could not verify - an unreadable snapshot or account
         type, an unknown type, an adapter without the resolver, a read that
-        failed or is still in flight.
+        failed or is still in flight, or a book of which not one lot could be
+        checked. Only that last one is still ``completed``: its findings are the
+        whole current set.
         """
         # One deadline for the WHOLE phase - the account-type read and both
         # ledger reads share it - because accounts reconcile sequentially in
@@ -2035,11 +2050,11 @@ class BrokerReconciliationManager:
                 account_id=account_id, pending=pending, prefetched=prefetched
             )
             if in_flight is not None:
-                return [in_flight], False
+                return _PositionPass([in_flight], completed=False, verified=False)
 
         if not snapshot.readable:
             # The whole account is unreadable, so nothing was verified.
-            return [], False
+            return _PositionPass([], completed=False, verified=False)
         try:
             # A broker read like any other: bounded by its own timeout and
             # tracked in the report-only phase's in-flight set. An unshielded
@@ -2083,7 +2098,7 @@ class BrokerReconciliationManager:
                         }
                     },
                 )
-            return [], False
+            return _PositionPass([], completed=False, verified=False)
         # The verdict ``reconcile_account`` gates the ledger-read prefetch on:
         # only an account ALREADY proven hedged pays for the two reads ahead of
         # the slow phases. An unreadable read (``None`` above, which returned
@@ -2120,7 +2135,7 @@ class BrokerReconciliationManager:
                         }
                     },
                 )
-                return [], False
+                return _PositionPass([], completed=False, verified=False)
             elif account_type is not None:
                 # netted / spread_betting: documented per-symbol-only scope, so
                 # nothing to verify and THIS pass verified.
@@ -2134,7 +2149,7 @@ class BrokerReconciliationManager:
             # returned None - returned unverified above, which is exactly the
             # overwrite that once served a verified-clean report for a skipped
             # pass.
-            return [], True
+            return _PositionPass([], completed=True, verified=True)
         if not adapter_implements(
             adapter, BaseLiveAdapter.resolve_exit_position_target
         ):
@@ -2162,7 +2177,7 @@ class BrokerReconciliationManager:
                     }
                 },
             )
-            return [], False
+            return _PositionPass([], completed=False, verified=False)
         # The in-flight guard runs again now that the account is proven
         # hedged: an account the cached verdict called non-hedged skipped the
         # guard at the top of the phase, and a stale read must still stop the
@@ -2171,7 +2186,7 @@ class BrokerReconciliationManager:
             account_id=account_id, pending=pending, prefetched=prefetched
         )
         if in_flight is not None:
-            return [in_flight], False
+            return _PositionPass([in_flight], completed=False, verified=False)
         try:
             # Database reads, bounded like the broker ones: a blocked
             # query (lock contention, a scan on a grown ledger) must not hang
@@ -2226,13 +2241,17 @@ class BrokerReconciliationManager:
             )
         except Exception as exc:  # except-kind: money-decision
             # A read that failed mapped no lot, so nothing was verified.
-            return [
-                _finding(
-                    "position_attribution_unreadable",
-                    account_id=account_id,
-                    error=f"ledger read failed: {exc!r}",
-                )
-            ], False
+            return _PositionPass(
+                [
+                    _finding(
+                        "position_attribution_unreadable",
+                        account_id=account_id,
+                        error=f"ledger read failed: {exc!r}",
+                    )
+                ],
+                completed=False,
+                verified=False,
+            )
 
         persisted_by_signal: dict[str, set[int]] = {}
         deployments_by_position: dict[int, set[str]] = {}
@@ -2499,6 +2518,8 @@ class BrokerReconciliationManager:
                 ),
             )
         )
+        # A lot whose position is missing or ambiguous was checked and counts.
+        verified = not lots or len(unverified_lots) < len(lots)
         # The per-pass shape of the check, so a long-lived ledger that grows
         # the query and the pass with it is visible in the log rather than
         # silently delaying every other account's pass.
@@ -2519,12 +2540,12 @@ class BrokerReconciliationManager:
                     "phase_seconds": round(
                         asyncio.get_running_loop().time() - phase_started, 3
                     ),
-                    "verified": True,
+                    "verified": verified,
                 }
             },
         )
         self._position_in_flight_passes.pop(account_id, None)
-        return findings, True
+        return _PositionPass(findings, completed=True, verified=verified)
 
     async def reconcile_account(
         self,
@@ -2536,9 +2557,6 @@ class BrokerReconciliationManager:
     ) -> AccountReconciliationReport:
         generated_at = _utcnow()
         resume_failures: list[str] = []
-        position_findings: list[ReconciliationFinding] = []
-        # Local to THIS pass: the served flag is never read off a previous one.
-        position_verified = True
         if adapter is None:
             findings = [
                 _finding("broker_state_unreadable", account_id=account_id, error="no adapter")
@@ -2787,18 +2805,17 @@ class BrokerReconciliationManager:
         ):
             # No adapter, or the whole account was unreadable: the per-position
             # phase never ran, so nothing was verified this pass.
-            position_findings, position_verified = [], False
+            # Local to THIS pass: the served flag is never read off a previous one.
+            position_pass = _PositionPass([], completed=False, verified=False)
         else:
             try:
-                position_findings, position_verified = await (
-                    self._position_findings(
-                        account_id=account_id,
-                        adapter=adapter,
-                        snapshot=snapshot,
-                        config=config,
-                        pending=position_pending,
-                        ledger_reads=ledger_reads,
-                    )
+                position_pass = await self._position_findings(
+                    account_id=account_id,
+                    adapter=adapter,
+                    snapshot=snapshot,
+                    config=config,
+                    pending=position_pending,
+                    ledger_reads=ledger_reads,
                 )
             except Exception as exc:  # except-kind: money-decision
                 if self._page_due(
@@ -2816,27 +2833,30 @@ class BrokerReconciliationManager:
                         }
                     },
                 )
-                position_findings = [
-                    _finding(
-                        "position_attribution_unreadable",
-                        account_id=account_id,
-                        error=f"position check failed: {exc}",
-                    )
-                ]
                 # The check raised, so nothing was verified this pass.
-                position_verified = False
+                position_pass = _PositionPass(
+                    [
+                        _finding(
+                            "position_attribution_unreadable",
+                            account_id=account_id,
+                            error=f"position check failed: {exc}",
+                        )
+                    ],
+                    completed=False,
+                    verified=False,
+                )
 
         self._alert_position_findings(
             account_id,
             self._hold_fresh_positions(
-                account_id, position_findings, position_verified
+                account_id, position_pass.findings, position_pass.completed
             ),
         )
 
         report = AccountReconciliationReport(
             account_id=account_id,
             generated_at=generated_at,
-            position_check_verified=position_verified,
+            position_check_verified=position_pass.verified,
             # `ok`'s semantics are the PR's own: per-position FINDINGS mark it,
             # a skipped per-position pass leaves it reporting the net floor.
             # The skip is served as `position_check_verified: false` and paged
@@ -2846,7 +2866,7 @@ class BrokerReconciliationManager:
             # verification pass makes against the PR's pinned scope.
             ok=(
                 not net_drift
-                and not position_findings
+                and not position_pass.findings
                 and not resume_failures
             ),
             unreadable=any(f.kind == "broker_state_unreadable" for f in findings),
@@ -2855,7 +2875,7 @@ class BrokerReconciliationManager:
             required_mismatches=config.consecutive_mismatches,
             entries_halted_deployment_ids=tuple(halted),
             resume_failed_deployment_ids=tuple(resume_failures),
-            position_findings=tuple(position_findings),
+            position_findings=tuple(position_pass.findings),
         )
         self._reports[account_id] = report
         return report
@@ -2864,14 +2884,14 @@ class BrokerReconciliationManager:
         self,
         account_id: str,
         findings: list[ReconciliationFinding],
-        verified: bool,
+        completed: bool,
     ) -> list[ReconciliationFinding]:
         """``findings`` minus the ones whose page waits for a follow-up (#662).
 
         Only a ``position_without_ledger_lot`` with a believable broker open
         time younger than ``FRESH_POSITION_GRACE_SECONDS`` waits; anything
         unreadable pages now. The served report keeps every finding. A
-        ``verified`` pass replaces the account's held set, so a position that
+        ``completed`` pass replaces the account's held set, so a position that
         was booked or closed is forgotten.
         """
         now = self._clock()
@@ -2905,7 +2925,7 @@ class BrokerReconciliationManager:
                 pageable.append(finding)
             else:
                 held[position_id] = finding
-        if verified:
+        if completed:
             for position_id in set(due_by_id) - seen:
                 del due_by_id[position_id]
             self._held_position_findings[account_id] = held
@@ -3146,7 +3166,7 @@ class BrokerReconciliationManager:
                 self._forget_fresh_positions(account_id)
                 continue
             findings: list[ReconciliationFinding] = []
-            verified = False
+            completed = False
             adapter = adapters.get(account_id)
             if adapter is not None:
                 pending = self._position_pending_reads.setdefault(account_id, set())
@@ -3154,7 +3174,7 @@ class BrokerReconciliationManager:
                     positions = await _shielded_read(
                         adapter.get_positions(), BROKER_READ_TIMEOUT_SECONDS, pending
                     )
-                    findings, verified = await self._position_findings(
+                    findings, completed, _ = await self._position_findings(
                         account_id=account_id,
                         adapter=adapter,
                         snapshot=BrokerStateSnapshot(positions=tuple(positions)),
@@ -3166,13 +3186,13 @@ class BrokerReconciliationManager:
                         "Broker reconciliation follow-up check failed",
                         extra={"data": {"account_id": account_id, "error": str(exc)}},
                     )
-            if not verified:
+            if not completed:
                 findings = [*matured.values(), *findings]
-            pageable = self._hold_fresh_positions(account_id, findings, verified)
+            pageable = self._hold_fresh_positions(account_id, findings, completed)
             # Not only the ``matured`` ones: a position held beside them can come
             # due during the read, and a row without an id cannot be matched.
             # An older set that already paged is not a change and stays quiet.
-            if verified and not any(
+            if completed and not any(
                 finding.kind == "position_without_ledger_lot" for finding in pageable
             ):
                 logger.info(

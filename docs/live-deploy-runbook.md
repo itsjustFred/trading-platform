@@ -1426,6 +1426,13 @@ true` on its own means this pass found drift and nothing more, and a pass
 logs its shape (open lots, attribution rows, resolver lookups, findings) at
 INFO so a growing ledger is visible.
 
+`position_check_verified: false` also marks a pass that ran but could not check
+a single open lot of the account: every lot is a `position_attribution_unreadable`
+finding, the account is `ok: false`, and the page is the ordinary
+`alert=broker_reconciliation_position_mismatch`. As soon as one lot is checked,
+even with the result that its position is missing, the flag is `true` and the
+findings name the lots that were not.
+
 The whole per-position phase - the account-type read, both ledger reads and the
 resolver lookups - shares ONE deadline, so one account cannot spend twice the
 bound while later accounts' halts wait behind it; the pass's INFO line records

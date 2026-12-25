@@ -3303,7 +3303,7 @@ def test_a_stalled_read_does_not_brick_the_phase(
     steady state."""
     database, _engine, _data_dir = isolated_db
     _seed_db(database)
-    _entry_signal(
+    signal_id = _entry_signal(
         DEPLOYMENT_ID, qty=10.0, broker_order_id="ord-a", position_id=None
     )
 
@@ -3312,6 +3312,8 @@ def test_a_stalled_read_does_not_brick_the_phase(
         positions=[_position_row(101, 10.0)],
         orders=[],
         stops_supported=False,
+        # Attributed to a position that is no longer open.
+        position_targets={signal_id: 999},
     )
     manager = _manager(tmp_path, [])
 
@@ -3459,7 +3461,7 @@ def test_unreadable_position_rows_are_reported(isolated_db, tmp_path) -> None:
         )
     )
 
-    findings, _verified = asyncio.run(
+    findings, *_ = asyncio.run(
         manager._position_findings(
             account_id=ACCOUNT_ID,
             adapter=adapter,
@@ -4341,15 +4343,10 @@ def test_a_budget_exhausted_book_reports_every_skipped_lot(
     and exceed the resolver cap is the degraded mode the runbook names, and
     it is LOUD rather than silent: every lot the budget could not reach is
     reported by symbol and signal id, every unclaimed position names its
-    possible owners, the account is ``ok: false``, the net floor stays clean
-    and ``position_check_verified`` stays ``True`` because the pass RAN - the
-    flag's own contract is "this pass verified the book" (the skip paths are
-    what make it ``False``), not "every lot was attributed".
+    possible owners, the account is ``ok: false`` and the net floor stays clean.
 
-    That last point is deliberately pinned: folding an unverified lot into
-    the flag's value is a maintainer decision (it widens the served contract
-    and contradicts the runbook's "``position_check_verified: false`` is what
-    marks the skip"), not one this pass makes.
+    The pass could attribute none of the lots, so ``position_check_verified``
+    is ``False`` although it ran (maintainer decision, #631).
     """
     database, _engine, _data_dir = isolated_db
     _seed_db(database)
@@ -4397,12 +4394,49 @@ def test_a_budget_exhausted_book_reports_every_skipped_lot(
     for orphan in orphans:
         assert orphan.detail["possible_owner_signal_ids"]
         assert orphan.detail["reason"] in {"unverified_attribution", "resolver_no_match"}
-    # The pass ran, so the flag stays ``True``; the degradation is carried by
-    # the findings and by ``ok``, which is the net floor's verdict.
-    assert report.position_check_verified is True
+    assert report.position_check_verified is False
     assert report.ok is False
     assert report.consecutive_mismatches == 0
     assert report.entries_halted_deployment_ids == ()
+
+
+def test_one_attributed_lot_keeps_the_book_verified(isolated_db, tmp_path) -> None:
+    """Only a book without a single attributed lot reads as unverified (#631):
+    the lots the pass could not attribute are named in the findings."""
+    database, _engine, _data_dir = isolated_db
+    _seed_db(database)
+    _entry_signal(DEPLOYMENT_ID, qty=10.0, broker_order_id="ord-a", position_id=101)
+    _entry_signal(DEPLOYMENT_ID, qty=10.0, broker_order_id="ord-b", position_id=None)
+    adapter = FakeHedgedAdapter(
+        positions=[_position_row(101, 10.0), _position_row(102, 10.0)],
+        orders=[],
+        stops_supported=False,
+    )
+
+    report = _reconcile(_manager(tmp_path, []), [_deployment()], {ACCOUNT_ID: adapter})[
+        ACCOUNT_ID
+    ]
+
+    assert [finding.kind for finding in report.position_findings] == [
+        "position_attribution_unreadable",
+        "position_without_ledger_lot",
+    ]
+    assert report.position_check_verified is True
+
+
+def test_a_lot_whose_position_is_gone_is_a_verified_result(isolated_db, tmp_path) -> None:
+    """A missing position is an answer, not a lot the pass could not check."""
+    database, _engine, _data_dir = isolated_db
+    _seed_db(database)
+    _entry_signal(DEPLOYMENT_ID, qty=10.0, broker_order_id="ord-a", position_id=101)
+    adapter = FakeHedgedAdapter(positions=[], orders=[], stops_supported=False)
+
+    report = _reconcile(_manager(tmp_path, []), [_deployment()], {ACCOUNT_ID: adapter})[
+        ACCOUNT_ID
+    ]
+
+    assert [finding.kind for finding in report.position_findings] == ["position_lot_missing"]
+    assert report.position_check_verified is True
 
 
 def test_a_timestamp_bearing_error_text_does_not_re_page(
@@ -4793,7 +4827,7 @@ def test_a_failed_first_ledger_read_leaves_no_unawaited_coroutine(
     snapshot = BrokerStateSnapshot(positions=(_position_row(101, 10.0),))
 
     async def per_position() -> list:
-        findings, _verified = await manager._position_findings(
+        findings, *_ = await manager._position_findings(
             account_id=ACCOUNT_ID,
             adapter=adapter,
             snapshot=snapshot,
@@ -4872,7 +4906,7 @@ def test_a_skipped_pass_serves_position_check_verified_false(
     account has nothing to verify and stays True."""
     database, _engine, _data_dir = isolated_db
     _seed_db(database)
-    _entry_signal(
+    signal_id = _entry_signal(
         DEPLOYMENT_ID, qty=10.0, broker_order_id="ord-a", position_id=None
     )
 
@@ -4906,7 +4940,10 @@ def test_a_skipped_pass_serves_position_check_verified_false(
         manager,
         [deployment],
         {ACCOUNT_ID: FakeHedgedAdapter(
-            positions=[_position_row(101, 10.0)], orders=[], stops_supported=False
+            positions=[_position_row(101, 10.0)],
+            orders=[],
+            stops_supported=False,
+            position_targets={signal_id: 101},
         )},
     )[ACCOUNT_ID]
     assert verified.position_check_verified is True
@@ -5321,7 +5358,7 @@ def test_per_position_defensive_branches_fail_closed(isolated_db, tmp_path, monk
     manager = _manager(tmp_path, [])
 
     async def per_position(adapter, snapshot, *, pending=None):
-        findings, _verified = await manager._position_findings(
+        findings, *_ = await manager._position_findings(
             account_id=ACCOUNT_ID,
             adapter=adapter,
             snapshot=snapshot,
@@ -5462,7 +5499,7 @@ def test_per_position_defensive_branches_fail_closed(isolated_db, tmp_path, monk
             asyncio.ensure_future(asyncio.Event().wait())
         }
         try:
-            findings, _verified = await manager._position_findings(
+            findings, *_ = await manager._position_findings(
                 account_id=ACCOUNT_ID,
                 adapter=hedged,
                 snapshot=snapshot,
@@ -5510,7 +5547,7 @@ def test_a_position_qty_at_the_tolerance_is_not_a_mismatch(
     )
 
     async def per_position(adapter, snapshot):
-        findings, _verified = await manager._position_findings(
+        findings, *_ = await manager._position_findings(
             account_id=ACCOUNT_ID,
             adapter=adapter,
             snapshot=snapshot,
@@ -5689,7 +5726,7 @@ def test_the_lot_claim_pass_is_wired_to_the_phase_deadline_pending_set_and_order
 
     async def run() -> tuple[list, float]:
         started = asyncio.get_running_loop().time()
-        findings, _verified = await manager._position_findings(
+        findings, *_ = await manager._position_findings(
             account_id=ACCOUNT_ID,
             adapter=adapter,
             snapshot=BrokerStateSnapshot(positions=rows),
