@@ -378,6 +378,29 @@ def test_follow_up_that_cannot_verify_pages_the_held_finding(
     assert harness.manager.next_recheck_delay() is None
 
 
+def test_a_held_position_that_closed_is_forgotten_on_an_unverified_book(harness, caplog) -> None:
+    """A follow-up that ran to its end answers for the held position, also when it could
+    check none of the account's lots and the book reads as unverified (#631)."""
+    _entry_signal(DEPLOYMENT_ID, qty=10.0, broker_order_id="ord-old", position_id=None)
+    old = harness.position(101, age=600.0)
+    harness.adapter.positions = [old, harness.position(102, age=1.0, qty=7.0)]
+    report = harness.scheduled_pass()
+    assert report.position_check_verified is False
+    assert harness.manager.next_recheck_delay() is not None
+
+    harness.adapter.positions = [old]
+    caplog.clear()
+    harness.run_recheck()
+
+    logged = [
+        finding["detail"].get("broker_position_id")
+        for record in caplog.records
+        for finding in getattr(record, "data", {}).get("findings", [])
+    ]
+    assert 101 in logged
+    assert 102 not in logged
+
+
 def test_follow_up_leaves_the_streak_and_the_entry_halt_alone(harness) -> None:
     """The fresh position is also net drift. The net floor counts it exactly as
     before: one streak step per regular pass, a halt on the second, and the

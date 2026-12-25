@@ -1359,7 +1359,7 @@ is younger than
 `live_runner/broker_reconciliation.py::FRESH_POSITION_GRACE_SECONDS` (60 s) is
 logged at INFO without an alert marker, and one follow-up check of that account
 runs when the grace ends. If the position is still unclaimed, or the follow-up
-cannot verify the book, it pages at ERROR as usual - about a minute after the
+cannot run to its end, it pages at ERROR as usual - about a minute after the
 position opened (up to about two when another per-position page has just gone
 out, because of the page bound below). The grace counts from the broker's open
 time, so later passes and daemon restarts do not restart it. A missing or
@@ -1425,6 +1425,14 @@ matches the cTrader adapter's own 60 s negative cache for an unreadable read. Th
 true` on its own means this pass found drift and nothing more, and a pass
 logs its shape (open lots, attribution rows, resolver lookups, findings) at
 INFO so a growing ledger is visible.
+
+`position_check_verified: false` also marks a pass that ran but could not
+attribute a single open lot of the account: every lot is a
+`position_attribution_unreadable` or `position_attribution_ambiguous` finding, the
+account is `ok: false`, and the page is the ordinary
+`alert=broker_reconciliation_position_mismatch`. As soon as one lot is attributed,
+even to a position that is missing, the flag is `true` and the findings name the
+lots that were not.
 
 The whole per-position phase - the account-type read, both ledger reads and the
 resolver lookups - shares ONE deadline, so one account cannot spend twice the
