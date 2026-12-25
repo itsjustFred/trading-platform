@@ -71,7 +71,7 @@ def _seed(records: list[LiveBalanceRecord]) -> None:
         session.commit()
 
 
-def _full_records(account_id: str) -> list[LiveBalanceRecord]:
+def _full_records(account_id: str, *, max_points: int | None = None) -> list[LiveBalanceRecord]:
     """The previous read path: one ORM object and one record per row."""
     with Session(db_core.get_engine()) as session:
         rows = session.exec(

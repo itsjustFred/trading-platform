@@ -1768,34 +1768,6 @@ async def get_live_signal_rejections(
     return {"rejections": rejections}
 
 
-def _min_max_bucket_indices(values: list[float], max_points: int) -> list[int]:
-    """Indices of a min/max reduction of ``values`` to at most ``max_points``.
-
-    The first and last row are kept on their own; every bucket in between
-    contributes its lowest and highest value in time order, so the curve's
-    start, end and extremes survive.
-    """
-    last = len(values) - 1
-    if len(values) <= max_points:
-        return list(range(len(values)))
-    bucket_count = (max_points - 2) // 2
-    if bucket_count == 0:
-        return [0, last]
-    step = (len(values) - 2) / bucket_count
-    kept = [0]
-    for bucket in range(bucket_count):
-        start = 1 + int(bucket * step)
-        end = last if bucket == bucket_count - 1 else 1 + int((bucket + 1) * step)
-        if start >= end:
-            continue
-        window = range(start, end)
-        low = min(window, key=values.__getitem__)
-        high = max(window, key=values.__getitem__)
-        kept.extend(sorted({low, high}))
-    kept.append(last)
-    return kept
-
-
 @router.get("/api/live/balances/{account_id}")
 async def get_live_balances(
     account_id: str,
@@ -1813,10 +1785,7 @@ async def get_live_balances(
         "/api/live/balances/{account_id}",
         account_id=account_id,
     )
-    records = await asyncio.to_thread(list_live_balances, account_id)
-    if max_points is not None and len(records) > max_points:
-        equities = [float(record.equity) for record in records]
-        records = [records[index] for index in _min_max_bucket_indices(equities, max_points)]
+    records = await asyncio.to_thread(list_live_balances, account_id, max_points=max_points)
     series: list[dict[str, Any]] = []
     for record in records:
         iso_ts, unix_ts = _vh._serialize_live_timestamp(record.timestamp)
