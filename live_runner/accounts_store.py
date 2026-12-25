@@ -14,6 +14,7 @@ from typing import (
     Any,
 )
 
+from sqlalchemy import case, func, or_
 from sqlalchemy import select as sa_select
 from sqlalchemy.engine import Row
 from sqlmodel import (
@@ -395,30 +396,92 @@ def upsert_live_accounts(accounts: list[LiveAccountConfig]) -> None:
 
 
 
-def list_live_balances(account_id: str) -> Sequence[Row[tuple[str, str, datetime, float, float]]]:
-    """An account's whole balance history, oldest first, as plain column rows.
+def list_live_balances(
+    account_id: str, *, max_points: int | None = None
+) -> Sequence[Row[tuple[str, str, datetime, float, float]]]:
+    """An account's balance history, oldest first, as plain column rows.
 
     An account accumulates well over 100k snapshots, so no ORM object or
     ``LiveBalanceRecord`` is built per row (#786). Each row has the record's
     attributes; ``id`` is the stored string form of its UUID.
+
+    A history longer than ``max_points`` (at least 2) is reduced to at most that many rows:
+    the first and the last one, and from each of the equal buckets in between the first row
+    with its lowest and with its highest equity, so the curve's ends and extremes survive.
+    SQLite picks them, because fetching the whole history takes the interpreter lock per row.
     """
     init_db()
+    row_columns = (
+        col(LiveBalanceModel.id),
+        col(LiveBalanceModel.account_id),
+        col(LiveBalanceModel.timestamp),
+        col(LiveBalanceModel.balance),
+        col(LiveBalanceModel.equity),
+    )
+    oldest_first = (col(LiveBalanceModel.timestamp).asc(), col(LiveBalanceModel.id).asc())
+    of_account = col(LiveBalanceModel.account_id) == account_id
     with get_session() as session:
         # SQLAlchemy's select: SQLModel's has no overload for five columns.
-        return session.connection().execute(
+        connection = session.connection()
+        if max_points is None or (
+            connection.execute(
+                sa_select(func.count()).select_from(LiveBalanceModel).where(of_account)
+            ).scalar_one()
+            <= max_points
+        ):
+            return connection.execute(
+                sa_select(*row_columns).where(of_account).order_by(*oldest_first)
+            ).all()
+
+        buckets = (max_points - 2) // 2
+        numbered = (
             sa_select(
-                col(LiveBalanceModel.id),
-                col(LiveBalanceModel.account_id),
-                col(LiveBalanceModel.timestamp),
-                col(LiveBalanceModel.balance),
-                col(LiveBalanceModel.equity),
+                *row_columns,
+                (func.row_number().over(order_by=oldest_first) - 1).label("position"),
+                (func.count().over() - 1).label("last"),
             )
-            .where(col(LiveBalanceModel.account_id) == account_id)
-            .order_by(col(LiveBalanceModel.timestamp).asc(), col(LiveBalanceModel.id).asc())
+            .where(of_account)
+            .subquery()
+        )
+        position, last = numbered.c.position, numbered.c.last
+        # Integer division: bucket b holds the rows from 1 + b * (last - 1) // buckets on.
+        bucketed = sa_select(
+            numbered,
+            case(
+                (position == 0, -1),
+                (position == last, buckets),
+                else_=(position * buckets - 1) // (last - 1),
+            ).label("bucket"),
+        ).subquery()
+        ranked = sa_select(
+            bucketed,
+            func.row_number()
+            .over(
+                partition_by=bucketed.c.bucket,
+                order_by=(bucketed.c.equity.asc(), bucketed.c.position),
+            )
+            .label("low_rank"),
+            func.row_number()
+            .over(
+                partition_by=bucketed.c.bucket,
+                order_by=(bucketed.c.equity.desc(), bucketed.c.position),
+            )
+            .label("high_rank"),
+        ).subquery()
+        kept = or_(ranked.c.low_rank == 1, ranked.c.high_rank == 1)
+        if buckets == 0:
+            kept = ranked.c.position.in_((0, ranked.c.last))
+        return connection.execute(
+            sa_select(
+                ranked.c.id,
+                ranked.c.account_id,
+                ranked.c.timestamp,
+                ranked.c.balance,
+                ranked.c.equity,
+            )
+            .where(kept)
+            .order_by(ranked.c.position)
         ).all()
-
-
-
 
 
 def _latest_live_balance(session: Session, account_id: str) -> LiveBalanceRecord | None:

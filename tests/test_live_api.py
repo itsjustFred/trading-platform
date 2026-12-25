@@ -128,7 +128,7 @@ def test_live_endpoints_return_expected_payloads(monkeypatch, isolated_db):
         "list_live_deployments_for_account",
         lambda _account_id: deployments if _account_id == account_id else [],
     )
-    monkeypatch.setattr(viewer.routers.live, "list_live_balances", lambda _account_id: [balance])
+    monkeypatch.setattr(viewer.routers.live, "list_live_balances", lambda _account_id, **_kwargs: [balance])
     monkeypatch.setattr(
         viewer.http_helpers,
         "list_live_signal_executions_for_deployments",
