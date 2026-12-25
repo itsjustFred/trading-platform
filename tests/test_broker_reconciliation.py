@@ -4425,7 +4425,7 @@ def test_one_attributed_lot_keeps_the_book_verified(isolated_db, tmp_path) -> No
 
 
 def test_a_lot_whose_position_is_gone_is_a_verified_result(isolated_db, tmp_path) -> None:
-    """A missing position is an answer, not a lot the pass could not check."""
+    """A missing position is an answer, not a lot the pass could not attribute."""
     database, _engine, _data_dir = isolated_db
     _seed_db(database)
     _entry_signal(DEPLOYMENT_ID, qty=10.0, broker_order_id="ord-a", position_id=101)
@@ -5153,6 +5153,36 @@ def test_position_attribution_ambiguous_is_reported(isolated_db, tmp_path) -> No
     assert ambiguous[0].detail["signal_id"] == signal_id
     assert ambiguous[0].detail["broker_position_ids"] == [101, 102]
     assert report.ok is False
+    # The account's only lot is not attributed, so the book is not verified (#631).
+    assert report.position_check_verified is False
+
+
+def test_ambiguous_and_unreadable_lots_together_leave_the_book_unverified(
+    isolated_db, tmp_path
+) -> None:
+    database, _engine, _data_dir = isolated_db
+    _seed_db(database)
+    signal_id = _entry_signal(
+        DEPLOYMENT_ID, qty=10.0, broker_order_id="ord-a", position_id=101
+    )
+    _fill_position(signal_id, broker_order_id="ord-a2", qty=10.0, position_id=102)
+    _entry_signal(DEPLOYMENT_ID, qty=10.0, broker_order_id="ord-b", position_id=None)
+    adapter = FakeHedgedAdapter(
+        positions=[_position_row(position_id, 10.0) for position_id in (101, 102, 103)],
+        orders=[],
+        stops_supported=False,
+    )
+
+    report = _reconcile(_manager(tmp_path, []), [_deployment()], {ACCOUNT_ID: adapter})[
+        ACCOUNT_ID
+    ]
+
+    assert {finding.kind for finding in report.position_findings} == {
+        "position_attribution_ambiguous",
+        "position_attribution_unreadable",
+        "position_without_ledger_lot",
+    }
+    assert report.position_check_verified is False
 
 
 def test_persisted_fills_naming_another_deployment_is_cross_attribution(

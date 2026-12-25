@@ -315,7 +315,7 @@ class AccountReconciliationReport:
     #: account whose per-position pass was skipped - an unreadable account type,
     #: an adapter without the resolver, a read still in flight - is ``False``,
     #: so a skipped pass cannot read identical to a verified-clean one. So is
-    #: one whose pass ran but could not check a single open lot (#631).
+    #: one whose pass ran but could not attribute a single open lot (#631).
     position_check_verified: bool = True
     #: Per-deployment, per-position findings on proven-hedged accounts (#422
     #: step 5). Report-only by design: they alert and mark the pass not-ok
@@ -1326,6 +1326,9 @@ class _LotClaimPass:
     findings: list[ReconciliationFinding]
     claims: dict[int, list[dict[str, Any]]]
     unverified_lots: list[dict[str, Any]]
+    #: Lots with several recorded position ids. Not in ``unverified_lots``: the
+    #: finding names their positions, so none of them needs a possible owner.
+    ambiguous_lots: int
     resolver_lookups: int
     claims_via_persisted: int
     claims_via_resolver: int
@@ -1339,7 +1342,7 @@ class _PositionPass(NamedTuple):
     #: account's complete current set and may replace what an earlier pass held.
     completed: bool
     #: Served as ``position_check_verified``: ``completed``, and not a book of
-    #: which the pass could not check a single lot (#631).
+    #: which the pass could not attribute a single lot (#631).
     verified: bool
 
 
@@ -1714,6 +1717,7 @@ class BrokerReconciliationManager:
         loop_now = asyncio.get_running_loop().time
         findings: list[ReconciliationFinding] = []
         claims: dict[int, list[dict[str, Any]]] = {}
+        ambiguous_lots = 0
         resolver_lookups = 0
         claims_via_persisted = 0
         claims_via_resolver = 0
@@ -1752,6 +1756,7 @@ class BrokerReconciliationManager:
             position_id: int | None = None
             resolved_via = RESOLVED_VIA_PERSISTED
             if len(persisted) > 1:
+                ambiguous_lots += 1
                 findings.append(
                     _finding(
                         "position_attribution_ambiguous",
@@ -1973,6 +1978,7 @@ class BrokerReconciliationManager:
             findings=findings,
             claims=claims,
             unverified_lots=unverified_lots,
+            ambiguous_lots=ambiguous_lots,
             resolver_lookups=resolver_lookups,
             claims_via_persisted=claims_via_persisted,
             claims_via_resolver=claims_via_resolver,
@@ -2009,7 +2015,7 @@ class BrokerReconciliationManager:
         path that ran but could not verify - an unreadable snapshot or account
         type, an unknown type, an adapter without the resolver, a read that
         failed or is still in flight, or a book of which not one lot could be
-        checked. Only that last one is still ``completed``: its findings are the
+        attributed. Only that last one is still ``completed``: its findings are the
         whole current set.
         """
         # One deadline for the WHOLE phase - the account-type read and both
@@ -2518,8 +2524,9 @@ class BrokerReconciliationManager:
                 ),
             )
         )
-        # A lot whose position is missing or ambiguous was checked and counts.
-        verified = not lots or len(unverified_lots) < len(lots)
+        # A lot whose position is missing was attributed: that is an answer.
+        unattributed_lots = len(unverified_lots) + lot_pass.ambiguous_lots
+        verified = not lots or unattributed_lots < len(lots)
         # The per-pass shape of the check, so a long-lived ledger that grows
         # the query and the pass with it is visible in the log rather than
         # silently delaying every other account's pass.
