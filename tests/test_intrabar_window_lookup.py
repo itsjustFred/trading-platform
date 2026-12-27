@@ -242,7 +242,8 @@ def test_window_lookup_matches_mask_on_seeded_frames(seed: int) -> None:
     rng = np.random.default_rng(seed)
     engine = _engine(_seeded_intrabar(rng))
     prepared = engine._intrabar
-    assert prepared is not None and not prepared.empty
+    assert prepared is not None
+    assert not prepared.empty
 
     for _ in range(60):
         start, next_time = _window_bounds(prepared, rng)
@@ -491,7 +492,8 @@ def test_window_lookup_never_builds_a_full_length_mask(
         assert window is not None
         assert len(window) == 60
         tail = engine._intrabar_window_since(mid, None)
-        assert tail is not None and len(tail) == n - n // 2
+        assert tail is not None
+        assert len(tail) == n - n // 2
 
 
 # ─── Full-engine differential runs ───────────────────────────────────────────
