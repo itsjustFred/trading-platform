@@ -1,6 +1,6 @@
 """Differential tests for the fast per-bar row path in ``TradeEngine.run``.
 
-``runner/engine_pkg/bar_row.py`` replaces the per-bar ``frame.iloc[i]``
+``runner/engine_pkg/_bar_row.py`` replaces the per-bar ``frame.iloc[i]``
 pandas Series with a lightweight row backed by per-column ExtensionArray
 views, and ``combine_first`` with a proven-equivalent dict row. These tests
 pin the contract: the lazy (fast-row) path and the eager reference path —
@@ -25,15 +25,17 @@ import pandas as pd
 import pytest
 
 from runner.engine import TradeEngine
-from runner.engine_pkg.bar_row import (
+from runner.engine_pkg._time import iso_utc_column, to_iso_utc
+from runner.engine_pkg._bar_row import (
     BarRowSource,
     MergedRow,
     UnsupportedFrameError,
 )
 from runner.engine_pkg.orders import Order, OrderType
+from runner.engine_pkg.result import build_indicator_series
+from runner.engines._shared import bar_price
 from runner.engines.base import BacktestConfig
 from tests.helpers import with_zero_fees
-
 
 # ─── serialization helpers (same shape as test_engine_merged_row_lazy) ────────
 
@@ -65,7 +67,11 @@ def _dump(result) -> dict:
         "stats": _plain(result.stats),
         "drawings": _plain(result.drawings),
         "indicators": _plain(result.indicators),
-        "meta": _plain(result.meta),
+        "meta": {
+            key: value
+            for key, value in _plain(result.meta).items()
+            if key not in ("id", "created_at")  # new for every run
+        },
     }
 
 
@@ -184,18 +190,18 @@ def _signal_frame(
     else:
         out["direction"] = direction
     keys = sorted(
-        {key for fields in list(signal_bars.values()) + list((exit_bars or {}).values())
-         for key in fields}
+        {key for levels in list(signal_bars.values()) + list((exit_bars or {}).values())
+         for key in levels}
     )
     for key in keys:
         out[key] = pd.Series(index=df.index, dtype=object)
-    for idx, fields in signal_bars.items():
+    for idx, levels in signal_bars.items():
         out.loc[idx, "entries"] = True
-        for key, value in fields.items():
+        for key, value in levels.items():
             out.loc[idx, key] = value
-    for idx, fields in (exit_bars or {}).items():
+    for idx, levels in (exit_bars or {}).items():
         out.loc[idx, "exits"] = True
-        for key, value in fields.items():
+        for key, value in levels.items():
             out.loc[idx, key] = value
     return out
 
@@ -331,9 +337,10 @@ def _scenario_signal_exits() -> tuple:
 
 def _scenario_loss_breaker() -> tuple:
     data = _swing_frame(seed=47)
-    # Always-long entries with stops far away and tiny TP -> steady bleed.
-    signals = {i: _entry({"sl_price": 50.0, "take_profit": float(data.iloc[i]["close"]) + 0.05})
-               for i in range(5, 140, 9)}
+    # Close stops and far targets: a run of stopped trades trips the breaker.
+    signals = {i: _entry({"sl_price": float(data.iloc[i]["close"]) - 0.4,
+                          "take_profit": 500.0})
+               for i in range(5, 140, 2)}
     cfg = _cfg(rules={"loss_breaker": {"daily_loss_fraction": 0.02,
                                       "flatten_on_trip": True}})
     return data, _strategy_from(signals), cfg, None, None
@@ -375,7 +382,7 @@ def _scenario_warmup() -> tuple:
     data = _swing_frame(seed=67)
     signals = {i: _entry() for i in range(5, 150, 12)}
     exits = {i + 6: {} for i in range(5, 150, 12)}
-    cfg = _cfg(warmup_start="2024-01-10", start_date="2024-01-15")
+    cfg = _cfg(warmup_start="2024-01-01", start_date="2024-01-03")
     return data, _strategy_from(signals, exit_bars=exits), cfg, None, None
 
 
@@ -501,11 +508,20 @@ def test_lazy_and_eager_runs_identical(name: str):
     pair = _pair(data, strategy, cfg, intrabar=intrabar,
                  pending_orders=pending)
     _assert_identical(pair)
+    # A scenario that trades nothing would prove nothing.
+    assert pair[0]["trades"]
+
+
+def test_loss_breaker_scenario_trips():
+    data, strategy, cfg, _, _ = SCENARIOS["loss_breaker"]()
+    engine = TradeEngine(cfg, symbol="TEST")
+    engine.run(data, strategy)
+    assert engine._loss_breaker_trips > 0
 
 
 def test_signal_exit_fill_close_mode_identical():
     """``signal_exit_fill="close"`` exercises the same-bar exit path."""
-    data, strategy, cfg, intrabar, pending = _scenario_signal_exits()
+    data, strategy, _, intrabar, pending = _scenario_signal_exits()
     cfg2 = _cfg(signal_exit_fill="close")
     pair = _pair(data, strategy, cfg2, intrabar=intrabar,
                  pending_orders=pending)
@@ -514,7 +530,7 @@ def test_signal_exit_fill_close_mode_identical():
 
 def test_fast_row_path_actually_engaged():
     """Guard against a vacuous pass: the lazy run must really use BarRow."""
-    data, strategy, cfg, intrabar, pending = _scenario_long_market()
+    data, strategy, cfg, _intrabar, _pending = _scenario_long_market()
     engine = TradeEngine(cfg, symbol="TEST")
     engine._eager_signal_rows = False
     engine.run(data, strategy)
@@ -531,10 +547,11 @@ def _corrupt_frame(cell: Any, column: str = "close") -> pd.DataFrame:
     return data
 
 
-def _flat_strategy(df: pd.DataFrame, params: dict):
-    entries = pd.Series(False, index=df.index)
-    exits = pd.Series(False, index=df.index)
-    return entries, exits, {}, []
+def _holding_strategy(df: pd.DataFrame, params: dict):
+    """Long from bar 3 with far levels: every later bar reads its OHLC cells."""
+    return _signal_frame(
+        df, signal_bars={2: {"sl_price": 10.0, "take_profit": 900.0}}
+    )
 
 
 @pytest.mark.parametrize(
@@ -558,7 +575,7 @@ def test_corrupt_bar_cell_same_error(cell: Any, column: str):
         engine = TradeEngine(cfg, symbol="TEST")
         engine._eager_signal_rows = eager
         try:
-            engine.run(data, _flat_strategy)
+            engine.run(data, _holding_strategy)
         except Exception as exc:  # noqa: BLE001 - comparing exact refusal
             errors.append((type(exc).__name__, str(exc)))
         else:
@@ -629,15 +646,13 @@ def test_bar_row_matches_series_cells():
             assert repr(actual) == repr(expected)
         # .get / in / items parity
         for column in frame.columns:
-            assert row.get(column) == series.get(column) or (
-                pd.isna(row.get(column)) and pd.isna(series.get(column))
-            )
+            assert repr(row.get(column)) == repr(series.get(column))
             assert (column in row) == (column in series)
         assert dict(row.items()).keys() == dict(series.items()).keys()
-        for (k1, v1), (k2, v2) in zip(row.items(), series.items()):
+        for (k1, v1), (k2, v2) in zip(row.items(), series.items(), strict=False):
             assert k1 == k2
-            assert (pd.isna(v1) and pd.isna(v2)) or (v1 == v2 and type(v1) is type(v2))
-        assert list(row) == list(series)
+            assert type(v1) is type(v2) and repr(v1) == repr(v2)
+        assert repr(list(row)) == repr(list(series))
         assert len(row) == len(series)
         assert row["timestamp"] is series["timestamp"] or row["timestamp"] == series["timestamp"]
         assert isinstance(row["timestamp"], pd.Timestamp)
@@ -663,6 +678,7 @@ def test_bar_row_source_rejects_duplicate_columns():
     dup = frame.copy()
     dup.columns = ["timestamp", "open", "high", "low", "close", "volume",
                    "flag", "note", "nullable", "boolnull", "string", "open"]
+    assert not dup.columns.is_unique
     with pytest.raises(UnsupportedFrameError):
         BarRowSource(dup, ask_columns=(), signals_unique=True)
 
@@ -709,7 +725,7 @@ def test_merged_row_parity_across_signal_dtypes():
         "ints": {"count": pd.Series([1, 2, 3, 4]), "flag2": pd.Series([True] * 4)},
         "timestamps": {"when": pd.Series(pd.date_range("2025", periods=4, tz="UTC"))},
     }
-    for name, cols in variants.items():
+    for cols in variants.values():
         sig_frame = pd.DataFrame(index=idx)
         for key, values in cols.items():
             sig_frame[key] = values
@@ -746,8 +762,6 @@ def test_merged_row_empty_other():
 
 def test_merged_row_falls_back_for_nonunique_signal_columns():
     frame = _mixed_frame()
-    dup = frame.iloc[0].to_frame().T
-    dup.columns = ["a", "a"]
     source = BarRowSource(frame, ask_columns=(), signals_unique=False)
     row = source.row(0)
     other = pd.Series({"x": 1.0})
@@ -779,3 +793,71 @@ def test_merged_row_has_ask_columns():
     sig["ask_open"] = [1.0] * 4
     merged = row.combine_first(sig.iloc[0])
     assert merged.has_ask_columns() is True
+
+
+# ─── column-wise timestamp text and the float price cell ──────────────────────
+
+
+@pytest.mark.parametrize("unit", ["s", "ms", "us", "ns"])
+def test_iso_utc_column_matches_scalar(unit: str):
+    values = pd.Series(
+        pd.to_datetime(
+            ["1969-12-31T23:59:59Z", "2024-02-29T00:00:00Z", "2024-12-31T23:59:59Z"]
+        ).as_unit(unit)
+    )
+    assert iso_utc_column(values) == [to_iso_utc(v) for v in values]
+
+
+@pytest.mark.parametrize(
+    "values",
+    [
+        pd.to_datetime(["2024-01-01T00:00:00.5Z", "2024-01-01T00:00:01.0Z"]),
+        pd.to_datetime(["2024-01-01T00:00:00Z", None]),
+        pd.to_datetime(["2024-01-01T00:00:00"]),
+        pd.to_datetime(["2024-01-01T00:00:00+02:00"]),
+        ["2024-01-01T00:00:00Z"],
+    ],
+    ids=["sub_second", "missing", "naive", "other_zone", "text"],
+)
+def test_iso_utc_column_declines_what_it_cannot_prove(values):
+    assert iso_utc_column(pd.Series(values)) is None
+
+
+def test_sub_second_run_identical():
+    """Sub-second bars use the per-value timestamp text on both paths."""
+    data, strategy, cfg, _, _ = _scenario_long_market()
+    data["timestamp"] += pd.to_timedelta(np.arange(len(data)) % 3 * 250, unit="ms")
+    pair = _pair(data, strategy, cfg)
+    _assert_identical(pair)
+    assert any("." in point[0] for point in pair[0]["equity"])
+
+
+@pytest.mark.parametrize("kind", [float, np.float64])
+def test_bar_price_float_cells(kind):
+    price = bar_price({"close": kind(1.25)}, "close")
+    assert price == 1.25 and type(price) is float
+    assert math.isnan(bar_price({"close": kind("nan")}, "close"))
+    for bad in ("inf", "-inf"):
+        with pytest.raises(ValueError, match="close"):
+            bar_price({"close": kind(bad)}, "close")
+
+
+def test_indicator_series_points():
+    """Points keep bar order, drop missing values and align on the index."""
+    data = _swing_frame(n=4)
+    times = [to_iso_utc(ts) for ts in data["timestamp"]]
+    series = build_indicator_series(
+        {
+            "gaps": pd.Series([1.0, np.nan, 3.0, 4.0]),
+            "ints": (pd.Series([1, 2], index=[2, 0]), "rsi"),
+            "nullable": pd.Series([1, None, 3, 4], dtype="Int64"),
+            "empty": pd.Series([np.nan] * 4),
+        },
+        data,
+    )
+    points = {s.name: [(p["time"], p["value"]) for p in _plain(s)["data"]] for s in series}
+    assert points == {
+        "gaps": [(times[0], 1.0), (times[2], 3.0), (times[3], 4.0)],
+        "ints": [(times[0], 2.0), (times[2], 1.0)],
+        "nullable": [(times[0], 1.0), (times[2], 3.0), (times[3], 4.0)],
+    }

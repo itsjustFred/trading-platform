@@ -12,13 +12,15 @@ from uuid import uuid4
 
 import pandas as pd
 
-from runner.engine_pkg._time import to_iso_utc
+from runner.engine_pkg._time import iso_utc_column, to_iso_utc
 from shared.models import BacktestMeta, BacktestResult, IndicatorSeries
 
 
 def build_indicator_series(indicators: dict[str, Any], data: pd.DataFrame) -> list[IndicatorSeries]:
     """Convert strategy indicator output into viewer IndicatorSeries payloads."""
-    points_time = [to_iso_utc(ts) for ts in data["timestamp"]]
+    points_time = iso_utc_column(data["timestamp"])
+    if points_time is None:
+        points_time = [to_iso_utc(ts) for ts in data["timestamp"]]
     output: list[IndicatorSeries] = []
 
     for name, value in (indicators or {}).items():
@@ -33,9 +35,9 @@ def build_indicator_series(indicators: dict[str, Any], data: pd.DataFrame) -> li
             continue
         numeric = pd.to_numeric(series.reindex(data.index), errors="coerce")
         data_points = [
-            {"time": points_time[idx], "value": float(val)}
-            for idx, val in enumerate(numeric)
-            if pd.notna(val)
+            {"time": time, "value": float(val)}
+            for time, val, present in zip(points_time, numeric, numeric.notna(), strict=True)
+            if present
         ]
         if not data_points:
             continue

@@ -162,6 +162,14 @@ def _read_bar_cell(row: Any, column: str, raw: Any) -> float | None:
     same parse. A ``None`` cell is the caller's call (absent versus
     refused differs per reader), so callers handle it before this runs.
     """
+    if isinstance(raw, float):
+        # Same verdicts as below for a real float (``np.float64`` included),
+        # without the generic coercion: this runs several times per bar.
+        if math.isfinite(raw):
+            return float(raw)
+        if raw != raw:
+            return None
+        raise _bar_price_error(column, row, raw)
     if is_bool_value(raw):
         raise _bar_price_error(column, row, raw)
     try:
@@ -245,6 +253,10 @@ def has_ask_side(row: Any) -> bool:
     rather than counting as absent; :func:`frame_has_ask_side` is the
     frame-level presence probe and documents why it stays coarser.
     """
+    # The engine's own rows know whether the frame has ask columns at all.
+    has_ask_columns = getattr(type(row), "has_ask_columns", None)
+    if has_ask_columns is not None and not has_ask_columns(row):
+        return False
     return any(_row_value(row, column) is not None for column in ASK_COLUMNS)
 
 

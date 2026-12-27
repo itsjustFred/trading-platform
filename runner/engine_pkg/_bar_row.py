@@ -3,17 +3,16 @@
 ``frame.iloc[i]`` materializes a pandas Series per bar — by far the dominant
 cost of an idle bar. ``BarRow`` answers the same lookups (``row[col]``,
 ``row.get``, ``in``, ``row.index``, ``row.items()``, ``row.name``,
-``row["timestamp"]`` staying a ``pd.Timestamp``) from per-column
-:class:`pandas.api.extensions.ExtensionArray` views built once per run —
-zero-copy, so peak memory stays flat where per-column Python lists would not.
+``row["timestamp"]`` staying a ``pd.Timestamp``) from per-column arrays taken
+once per run: the plain NumPy array where pandas stores one (its scalars keep
+the ``np.float64``/``np.int64`` types a row cell has), the pandas extension
+array otherwise, and one list of boxed ``Timestamp`` objects.
 
-Fidelity contract: ``frame[col].array[i]`` yields exactly the scalar
-``frame.iloc[i][col]`` yields for every dtype pandas boxes (verified for
-numpy, nullable, string, categorical, datetime, period, interval and sparse
-dtypes); :class:`BarRowSource` re-verifies that on row 0 at construction and
-the engine falls back to the ``frame.iloc`` path for the whole run when it
-does not hold — duplicate column labels included, which a dict cannot
-represent.
+Fidelity contract: the column array yields the scalar ``frame.iloc[i][col]``
+yields. :class:`BarRowSource` checks type and repr of every cell of row 0 at
+construction and raises :class:`UnsupportedFrameError` when they differ, or
+when column labels repeat; the engine then keeps ``frame.iloc`` for the whole
+run.
 
 ``BarRow.combine_first`` reproduces ``Series.combine_first`` for the inputs
 the engine can produce: the bar row is always object dtype (the ``timestamp``
@@ -34,7 +33,7 @@ import numpy as np
 import pandas as pd
 from pandas.api.types import is_bool, is_float, is_integer
 
-from runner.engine_pkg._time import to_iso_utc
+from runner.engine_pkg._time import iso_utc_column, to_iso_utc
 
 
 class UnsupportedFrameError(Exception):
@@ -84,16 +83,17 @@ class BarRowSource:
     """Per-run column views shared by every :class:`BarRow` of one frame."""
 
     __slots__ = (
-        "frame",
-        "columns",
-        "cols",
-        "index_values",
-        "has_ask_columns",
+        "_union_for",
+        "_union_index",
         "ask_columns",
+        "cols",
+        "columns",
+        "frame",
+        "has_ask_columns",
+        "index_values",
+        "iso_times",
         "row_is_object",
         "signals_unique",
-        "_union_index",
-        "_union_for",
     )
 
     def __init__(
@@ -107,8 +107,14 @@ class BarRowSource:
             raise UnsupportedFrameError("duplicate column labels")
         self.frame = frame
         self.columns = frame.columns
-        self.cols = {column: frame[column].array for column in frame.columns}
-        self.index_values = frame.index
+        self.cols = {
+            column: self._column_values(frame[column]) for column in frame.columns
+        }
+        self.index_values = frame.index.tolist()
+        #: ``to_iso_utc`` text per bar, or ``None`` to format on demand.
+        self.iso_times = (
+            iso_utc_column(frame["timestamp"]) if "timestamp" in self.cols else None
+        )
         self.ask_columns = ask_columns
         self.has_ask_columns = any(c in ask_columns for c in self.columns)
         self.signals_unique = signals_unique
@@ -127,6 +133,16 @@ class BarRowSource:
                 raise UnsupportedFrameError(
                     f"column {column!r}: {actual!r} != {expected!r}"
                 )
+
+    @staticmethod
+    def _column_values(series: pd.Series) -> Any:
+        """Random-access cells of one column with ``frame.iloc`` scalar types."""
+        dtype = series.dtype
+        if isinstance(dtype, np.dtype) and dtype.kind in "fiubO":
+            return series.to_numpy()
+        if isinstance(dtype, pd.DatetimeTZDtype):
+            return series.tolist()
+        return series.array
 
     def row(self, i: int) -> "BarRow":
         return BarRow(self, i)
@@ -177,22 +193,23 @@ class BarRowSource:
 class BarRow:
     """The ``frame.iloc[i]`` stand-in: same scalars, dict-speed lookups."""
 
-    __slots__ = ("_src", "_i", "name", "_iso")
+    __slots__ = ("_cols", "_i", "_src")
 
     def __init__(self, src: BarRowSource, i: int) -> None:
         self._src = src
+        self._cols = src.cols
         self._i = i
-        self.name = src.index_values[i]
-        self._iso: str | None = None
+
+    @property
+    def name(self) -> Any:
+        return self._src.index_values[self._i]
 
     def __getitem__(self, key: Any) -> Any:
-        return self._src.cols[key][self._i]
+        return self._cols[key][self._i]
 
     def get(self, key: Any, default: Any = None) -> Any:
-        try:
-            return self._src.cols[key][self._i]
-        except KeyError:
-            return default
+        values = self._cols.get(key)
+        return default if values is None else values[self._i]
 
     def __contains__(self, key: Any) -> bool:
         return key in self._src.cols
@@ -222,23 +239,22 @@ class BarRow:
         return self._src.has_ask_columns
 
     def iso_timestamp(self) -> str:
-        """``to_iso_utc(row["timestamp"])``, computed at most once per bar."""
-        iso = self._iso
-        if iso is None:
-            iso = to_iso_utc(self["timestamp"])
-            self._iso = iso
-        return iso
+        """``to_iso_utc(row["timestamp"])``."""
+        iso_times = self._src.iso_times
+        if iso_times is None:
+            return to_iso_utc(self["timestamp"])
+        return iso_times[self._i]
 
     def combine_first(self, other: Any) -> Any:
         src = self._src
         try:
             return src.merged_row(self, other)
         except _MergedRowUnsupported:
-            return src.frame.iloc(self._i).combine_first(other)
+            return src.frame.iloc[self._i].combine_first(other)
 
     def _to_series(self) -> pd.Series:
         """Real pandas row — the fallback ``combine_first`` and tests use."""
-        return self._src.frame.iloc(self._i)
+        return self._src.frame.iloc[self._i]
 
 
 class MergedRow:
@@ -249,7 +265,7 @@ class MergedRow:
     pandas' own union index order); anything else is a real Series.
     """
 
-    __slots__ = ("_d", "_index", "name", "_ask_columns")
+    __slots__ = ("_ask_columns", "_d", "_index", "name")
 
     def __init__(
         self, data: dict[Any, Any], index: pd.Index, name: Any,
