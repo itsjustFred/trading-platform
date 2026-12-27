@@ -62,8 +62,12 @@ class Check:
 
 
 def parse_checks(rollup: list[dict[str, Any]]) -> list[Check]:
-    """The newest run of every check in a ``statusCheckRollup``, by name."""
-    newest: dict[tuple[str, str], tuple[str, Check]] = {}
+    """The run that counts for every check in a ``statusCheckRollup``, by name.
+
+    That is the newest one that was not skipped: a label event starts the agent workflows
+    again and skips their jobs, which must not hide the result of the run before.
+    """
+    chosen: dict[tuple[str, str], tuple[tuple[bool, str, int], Check]] = {}
     for item in rollup:
         if item.get("__typename") == "StatusContext" or "context" in item:
             name = str(item.get("context") or "?")
@@ -77,9 +81,14 @@ def parse_checks(rollup: list[dict[str, Any]]) -> list[Check]:
             check = Check(name, (conclusion or "UNKNOWN") if done else None)
         key = (str(item.get("workflowName") or ""), name)
         started = str(item.get("startedAt") or "")
-        if key not in newest or started >= newest[key][0]:
-            newest[key] = (started, check)
-    return sorted((check for _, check in newest.values()), key=lambda c: c.name)
+        if check.conclusion is None and (not started or started.startswith("0001-")):
+            started = "9999"  # queued, no start time yet: newer than any that has one
+        # In the same second a failure outranks a running check, and that one a pass.
+        urgency = 2 if check.failed else int(check.conclusion is None)
+        rank = (check.conclusion != "SKIPPED", started, urgency)
+        if key not in chosen or rank > chosen[key][0]:
+            chosen[key] = (rank, check)
+    return sorted((check for _, check in chosen.values()), key=lambda c: c.name)
 
 
 def read_pr(pr: str, repo: str | None) -> tuple[str, list[Check]]:

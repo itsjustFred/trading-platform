@@ -165,6 +165,46 @@ def test_parse_reads_both_kinds_and_keeps_the_newest_run() -> None:
     }
 
 
+def _run(conclusion: str | None, started: str | None) -> dict[str, Any]:
+    return {
+        "__typename": "CheckRun",
+        "name": "mutate",
+        "workflowName": "Agent Mutation Testing",
+        "status": "COMPLETED" if conclusion else "QUEUED",
+        "conclusion": conclusion or "",
+        "startedAt": started,
+    }
+
+
+@pytest.mark.parametrize("newest_first", [False, True])
+@pytest.mark.parametrize(
+    ("older", "newer", "expected"),
+    [
+        # A label event starts the workflow again and skips its jobs. That run has not
+        # looked at the code, so it must not hide the one that has.
+        (("FAILURE", "2026-12-27T19:53:48Z"), ("SKIPPED", "2026-12-27T20:01:28Z"), "FAILURE"),
+        ((None, "2026-12-27T19:53:48Z"), ("SKIPPED", "2026-12-27T20:01:28Z"), None),
+        # A real rerun does replace the older result.
+        (("FAILURE", "2026-12-27T19:53:48Z"), ("SUCCESS", "2026-12-27T20:01:28Z"), "SUCCESS"),
+        # Same second: the result that needs action wins, whatever the order.
+        (("FAILURE", "2026-12-27T19:53:48Z"), ("SUCCESS", "2026-12-27T19:53:48Z"), "FAILURE"),
+        # Queued runs may have no start time yet; they are the newest.
+        (("SUCCESS", "2026-12-27T19:53:48Z"), (None, None), None),
+        (("SUCCESS", "2026-12-27T19:53:48Z"), (None, "0001-01-01T00:00:00Z"), None),
+    ],
+)
+def test_parse_picks_the_run_that_counts(
+    older: tuple[str | None, str | None],
+    newer: tuple[str | None, str | None],
+    expected: str | None,
+    newest_first: bool,
+) -> None:
+    rollup = [_run(*older), _run(*newer)]
+    if newest_first:
+        rollup.reverse()
+    assert wfc.parse_checks(rollup) == [wfc.Check("mutate", expected)]
+
+
 def test_the_required_check_exists_in_the_ci_workflow() -> None:
     workflow = Path(__file__).resolve().parents[1] / ".github" / "workflows" / "ci.yml"
     text = workflow.read_text(encoding="utf-8")
