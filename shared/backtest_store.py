@@ -18,9 +18,11 @@ from __future__ import annotations
 
 import json
 import math
+from collections.abc import Collection, Sequence
 from pathlib import Path
 from typing import (
     Any,
+    NamedTuple,
 )
 
 from sqlalchemy import (
@@ -28,6 +30,9 @@ from sqlalchemy import (
     delete,
     func,
     text,
+)
+from sqlalchemy import (
+    select as select_columns,
 )
 from sqlmodel import (
     Session,
@@ -49,10 +54,12 @@ from shared.db.models import (
 from shared.logging import get_logger
 from shared.models import (
     LEGACY_SIGNAL_EXIT_FILL,
+    VALID_DIRECTIONS,
     BacktestMeta,
     BacktestResult,
     IndicatorSeries,
     Trade,
+    TradeContractError,
     TradeExit,
     resolve_defined_stat,
 )
@@ -1030,43 +1037,80 @@ def _unwrap_model_row(row: Any) -> Any:
     if row is None:
         return None
     if hasattr(row, "_mapping"):
-        mapping = row._mapping
-        values = list(mapping.values())
-        return values[0] if values else None
+        if len(row) > 1:  # a column read: the row itself carries the fields
+            return row
+        return row[0] if row else None
     if isinstance(row, (tuple, list)):
         return row[0] if row else None
     return row
 
 
 
-def _load_backtest_child_rows(
-    session: Session, backtest_id: str
-) -> tuple[
-    list[TradeRecord],
-    list[EquityPoint],
-    list[DrawingRecord],
-    list[IndicatorRecord],
-]:
-    trade_rows = session.exec(
-        select(TradeRecord)
+#: Largest offset SQLite can bind.
+_SQLITE_MAX_INT = 2**63 - 1
+
+#: What :func:`load_backtest_result` can load besides the backtest row itself.
+BACKTEST_PARTS = frozenset({"trades", "equity_curve", "indicators", "drawings"})
+
+
+def _trade_rows_query(backtest_id: str) -> Any:
+    # Columns instead of model objects: building one tracked object per row
+    # costs more than the query itself.
+    return (
+        select_columns(*TradeRecord.__table__.columns)
         .where(TradeRecord.backtest_id == backtest_id)
         .order_by(TradeRecord.trade_nr.asc(), TradeRecord.id.asc())
-    ).all()
-    equity_rows = session.exec(
-        select(EquityPoint)
-        .where(EquityPoint.backtest_id == backtest_id)
-        .order_by(EquityPoint.time.asc(), EquityPoint.id.asc())
-    ).all()
-    drawing_rows = session.exec(
-        select(DrawingRecord)
-        .where(DrawingRecord.backtest_id == backtest_id)
-        .order_by(DrawingRecord.id.asc())
-    ).all()
-    indicator_rows = session.exec(
-        select(IndicatorRecord)
-        .where(IndicatorRecord.backtest_id == backtest_id)
-        .order_by(IndicatorRecord.series_nr.asc(), IndicatorRecord.id.asc())
-    ).all()
+    )
+
+
+def _refuse_stored_bad_direction(session: Session, backtest_id: str) -> None:
+    """Raise what building every trade would raise, without building them.
+
+    A reader that skips the trades must still treat a backtest that breaks the
+    Trade contract as unavailable.
+    """
+    direction = session.execute(
+        select_columns(TradeRecord.direction)
+        .where(TradeRecord.backtest_id == backtest_id)
+        .where(TradeRecord.direction.not_in(VALID_DIRECTIONS))
+        .order_by(TradeRecord.trade_nr.asc(), TradeRecord.id.asc())
+        .limit(1)
+    ).scalar_one_or_none()
+    if direction is not None:
+        raise TradeContractError(
+            f"direction must be one of {VALID_DIRECTIONS}, got {direction!r}"
+        )
+
+
+def _load_backtest_child_rows(
+    session: Session, backtest_id: str, parts: Collection[str] = BACKTEST_PARTS
+) -> tuple[Sequence[Any], Sequence[Any], Sequence[Any], Sequence[Any]]:
+    trade_rows: Sequence[Any] = []
+    equity_rows: Sequence[Any] = []
+    drawing_rows: Sequence[Any] = []
+    indicator_rows: Sequence[Any] = []
+    if "trades" in parts:
+        trade_rows = session.execute(_trade_rows_query(backtest_id)).all()
+    else:
+        _refuse_stored_bad_direction(session, backtest_id)
+    if "equity_curve" in parts:
+        equity_rows = session.execute(
+            select_columns(EquityPoint.time, EquityPoint.equity)
+            .where(EquityPoint.backtest_id == backtest_id)
+            .order_by(EquityPoint.time.asc(), EquityPoint.id.asc())
+        ).all()
+    if "drawings" in parts:
+        drawing_rows = session.execute(
+            select_columns(*DrawingRecord.__table__.columns)
+            .where(DrawingRecord.backtest_id == backtest_id)
+            .order_by(DrawingRecord.id.asc())
+        ).all()
+    if "indicators" in parts:
+        indicator_rows = session.execute(
+            select_columns(*IndicatorRecord.__table__.columns)
+            .where(IndicatorRecord.backtest_id == backtest_id)
+            .order_by(IndicatorRecord.series_nr.asc(), IndicatorRecord.id.asc())
+        ).all()
     return trade_rows, equity_rows, drawing_rows, indicator_rows
 
 
@@ -1148,14 +1192,10 @@ def _build_backtest_trades(trade_rows: list[Any]) -> list[Trade]:
 
 
 
-def _build_backtest_equity_curve(equity_rows: list[Any]) -> list[EquityPointModel]:
-    equity_curve = []
-    for raw_row in equity_rows:
-        row = _unwrap_model_row(raw_row)
-        if row is None:
-            continue
-        equity_curve.append(EquityPointModel(time=row.time, equity=row.equity))
-    return equity_curve
+def _build_backtest_equity_curve(
+    equity_rows: Sequence[tuple[str, float]],
+) -> list[EquityPointModel]:
+    return [EquityPointModel(time=time, equity=equity) for time, equity in equity_rows]
 
 
 
@@ -1207,7 +1247,56 @@ def _collect_backtest_data_payloads(raw_rows: list[Any]) -> list[dict[str, Any]]
 
 
 
-def load_backtest_result(backtest_id: str) -> BacktestResult | None:
+class BacktestChildSummary(NamedTuple):
+    """What a reader needs to know about child rows it did not load."""
+
+    trade_count: int
+    has_equity_curve: bool
+
+
+def load_backtest_child_summary(backtest_id: str) -> BacktestChildSummary | None:
+    """Counted by SQLite; ``None`` when the backtest has no stored row."""
+    init_db()
+    with get_session() as session:
+        if session.get(BacktestRecord, backtest_id) is None:
+            return None
+        trade_count = session.execute(
+            select_columns(func.count()).select_from(TradeRecord).where(
+                TradeRecord.backtest_id == backtest_id
+            )
+        ).scalar_one()
+        first_point = session.execute(
+            select_columns(EquityPoint.id).where(EquityPoint.backtest_id == backtest_id).limit(1)
+        ).first()
+    return BacktestChildSummary(int(trade_count), first_point is not None)
+
+
+def load_backtest_trades_page(backtest_id: str, *, offset: int, limit: int) -> list[Trade] | None:
+    """``load_backtest_result(backtest_id).trades[offset : offset + limit]``.
+
+    ``None`` when the backtest has no stored row. A trade that breaks the Trade
+    contract raises on every page, also on pages it is not part of.
+    """
+    init_db()
+    with get_session() as session:
+        if session.get(BacktestRecord, backtest_id) is None:
+            return None
+        _refuse_stored_bad_direction(session, backtest_id)
+        rows = session.execute(
+            _trade_rows_query(backtest_id).offset(min(offset, _SQLITE_MAX_INT)).limit(limit)
+        ).all()
+    return _build_backtest_trades(rows)
+
+
+def load_backtest_result(
+    backtest_id: str, *, parts: Collection[str] = BACKTEST_PARTS
+) -> BacktestResult | None:
+    """The stored backtest, ``None`` when it has no row.
+
+    A part left out of ``parts`` is not read and stays empty on the result.
+    Trades are the largest part next to the equity curve, so a reader of a
+    huge backtest should name what it needs.
+    """
     init_db()
     with get_session() as session:
         backtest = session.get(BacktestRecord, backtest_id)
@@ -1215,7 +1304,7 @@ def load_backtest_result(backtest_id: str) -> BacktestResult | None:
             return None
 
         trade_rows, equity_rows, drawing_rows, indicator_rows = _load_backtest_child_rows(
-            session, backtest_id
+            session, backtest_id, parts
         )
 
     trades = _build_backtest_trades(trade_rows)
