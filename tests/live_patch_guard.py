@@ -77,6 +77,7 @@ import importlib
 import inspect
 import json
 import os
+import pwd
 import sys
 import tempfile
 import time
@@ -297,9 +298,17 @@ _CACHE_MAX_AGE_SECONDS = 14 * 24 * 3600
 
 
 def _cache_dir() -> Path:
-    # In the checkout (git-ignored), not under HOME: conftest points HOME at a directory
-    # that is thrown away with the session.
-    return _REPO_ROOT / ".cache" / "live-patch-guard"
+    # Not in the checkout: agent worktrees can lie inside the real DATA_DIR, where the
+    # sandbox refuses every write. The home directory comes from the user database because
+    # conftest points HOME at a directory that is thrown away with the session. Checkouts
+    # share the cache; every entry is keyed by content, so they cannot mislead each other.
+    return Path(pwd.getpwuid(os.getuid()).pw_dir) / ".cache" / "tp-live-patch-guard"
+
+
+def _cache_is_allowed(directory: Path) -> bool:
+    """Whether the sandbox lets this process write there; a refused try fails the session."""
+    conftest = sys.modules.get("tests.conftest")
+    return conftest is None or conftest._real_data_dir_violation(directory) is None
 
 
 def _file_set_digest(files: list[Path]) -> str:
@@ -325,7 +334,8 @@ class _ScanCache:
         self._entries: dict[str, list[Any]] = {}
         self._hashes: dict[Path, str] = {}
         self._changed = False
-        if os.environ.get(_RESCAN_ENV):
+        self._writable = _cache_is_allowed(self._path)
+        if os.environ.get(_RESCAN_ENV) or not self._writable:
             return
         with contextlib.suppress(OSError, ValueError):
             loaded = json.loads(self._path.read_text(encoding="utf-8"))
@@ -353,7 +363,7 @@ class _ScanCache:
 
     def save(self) -> None:
         """Write new entries atomically: xdist workers write at the same time."""
-        if not self._changed:
+        if not self._changed or not self._writable:
             return
         with contextlib.suppress(OSError):
             self._path.parent.mkdir(parents=True, exist_ok=True)

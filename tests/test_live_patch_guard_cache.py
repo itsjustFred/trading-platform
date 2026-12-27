@@ -7,6 +7,7 @@ from pathlib import Path
 
 import pytest
 
+from tests import conftest
 from tests import live_patch_guard as guard
 
 
@@ -21,6 +22,7 @@ def repo(tmp_path: Path, monkeypatch: pytest.MonkeyPatch) -> Path:
         "from live_runner import daemon\n\n\ndef f():\n    return daemon.a()\n", encoding="utf-8"
     )
     monkeypatch.setattr(guard, "_REPO_ROOT", root)
+    monkeypatch.setattr(guard, "_cache_dir", lambda: tmp_path / "cache")
     monkeypatch.setattr(guard, "_MODULE_ATTR_ALIASES", {})
     monkeypatch.setattr(guard, "_UNPARSEABLE", frozenset())
     monkeypatch.delenv(guard._RESCAN_ENV, raising=False)
@@ -108,7 +110,7 @@ def test_a_damaged_cache_means_a_fresh_scan(repo, monkeypatch, content: str) -> 
 
 
 def test_an_unwritable_cache_is_not_an_error(repo, monkeypatch) -> None:
-    (repo / ".cache").write_text("", encoding="utf-8")
+    guard._cache_dir().write_text("", encoding="utf-8")
     assert "live_runner.daemon.a" in _reads(monkeypatch)[0]
 
 
@@ -125,3 +127,23 @@ def test_the_cache_leaves_no_temporary_files(repo, monkeypatch) -> None:
     assert {path.suffix for path in files} == {".json"}
     for path in files:
         json.loads(path.read_text(encoding="utf-8"))
+
+
+def test_the_cache_lives_outside_the_checkout() -> None:
+    """A checkout can lie inside the real DATA_DIR, where the sandbox refuses every write."""
+    assert not guard._cache_dir().is_relative_to(guard._REPO_ROOT)
+
+
+def test_a_cache_inside_the_real_data_dir_is_not_touched(repo, monkeypatch) -> None:
+    """Even a refused write fails the session, so there must be no attempt."""
+    monkeypatch.setattr(conftest, "_REAL_DATA_DIRS", frozenset({guard._cache_dir()}))
+    seen = len(conftest._REAL_DATA_DIR_VIOLATIONS)
+    try:
+        for _ in range(2):
+            reads, scanned = _reads(monkeypatch)
+            assert "live_runner.daemon.a" in reads
+            assert sorted(scanned) == ["daemon.py", "use.py"]
+        assert len(conftest._REAL_DATA_DIR_VIOLATIONS) == seen
+    finally:
+        del conftest._REAL_DATA_DIR_VIOLATIONS[seen:]
+    assert not guard._cache_dir().exists()
