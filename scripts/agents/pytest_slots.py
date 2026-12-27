@@ -135,9 +135,23 @@ def acquire(
     wait_seconds = _number(environ, WAIT_ENV_VAR, DEFAULT_WAIT_SECONDS)
     if directory is None:
         directory = Path(tempfile.gettempdir()) / f"tp-test-slots-{os.getuid()}"
-    directory.mkdir(mode=0o700, exist_ok=True)
+    try:
+        directory.mkdir(mode=0o700, exist_ok=True)
+        return _wait(directory, slots_needed(workers, total), total, wait_seconds, sleep, clock)
+    except OSError as exc:  # the queue is a courtesy, so it must never stop a test run
+        print(f"test slots: cannot use {directory}, not queuing: {exc}", file=sys.stderr, flush=True)
+        return []
+
+
+def _wait(
+    directory: Path,
+    needed: int,
+    total: int,
+    wait_seconds: float,
+    sleep: Callable[[float], None],
+    clock: Callable[[], float],
+) -> list[int]:
     paths = [directory / f"slot-{number}" for number in range(total)]
-    needed = slots_needed(workers, total)
     started = clock()
     announced = False
     while True:

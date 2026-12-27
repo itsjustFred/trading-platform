@@ -6,10 +6,12 @@ import os
 import subprocess
 import sys
 from pathlib import Path
+from types import SimpleNamespace
 
 import pytest
 
 from scripts.agents import pytest_slots
+from tests import conftest
 from tests.conftest import sandboxed_env
 
 ROOT = Path(__file__).resolve().parents[2]
@@ -160,3 +162,34 @@ def test_a_wrong_setting_is_refused(value: str) -> None:
 @pytest.mark.parametrize(("workers", "total", "needed"), [(1, 1, 1), (4, 1, 1), (4, 4, 3), (2, 4, 2)])
 def test_slots_needed(workers: int, total: int, needed: int) -> None:
     assert pytest_slots.slots_needed(workers, total) == needed
+
+
+def test_without_a_setting_a_run_waits_fifteen_minutes(tmp_path: Path, other_run) -> None:
+    other_run(3, 4)
+    clock = _Clock()
+    slots = pytest_slots.acquire(
+        2, environ={"TP_TEST_SLOTS": "4"}, directory=tmp_path, sleep=clock.sleep, clock=clock
+    )
+    assert (slots, clock.now) == ([], 900.0)
+
+
+def test_an_unusable_slot_directory_does_not_stop_the_run(tmp_path: Path, capsys) -> None:
+    (tmp_path / "slots").write_text("a file, not a directory", encoding="utf-8")
+    clock = _Clock()
+    assert _acquire(tmp_path / "slots", 1, 4, clock) == []
+    assert clock.now == 0.0
+    assert "cannot use" in capsys.readouterr().err
+
+
+@pytest.mark.parametrize(("settings", "niced"), [({"TP_TEST_SLOTS": "4"}, [10]), ({"CI": "true"}, [])])
+def test_a_run_that_got_no_slot_still_yields_to_the_daemon(
+    settings: dict[str, str], niced: list[int], monkeypatch
+) -> None:
+    calls: list[int] = []
+    monkeypatch.setattr(conftest, "_CHILD_PROCESS", False)
+    monkeypatch.setattr(conftest, "_TEST_SLOTS", [])
+    monkeypatch.setattr(conftest, "_TEST_SLOT_SETTINGS", settings)
+    monkeypatch.setattr(conftest.os, "nice", calls.append)
+    monkeypatch.setattr(pytest_slots, "acquire", lambda workers, *, environ: [])
+    conftest._wait_for_test_slots(SimpleNamespace(option=SimpleNamespace(collectonly=False)))
+    assert calls == niced

@@ -1486,7 +1486,7 @@ def _wait_for_test_slots(config: pytest.Config) -> None:
 
     workers = getattr(config.option, "numprocesses", None)  # absent without pytest-xdist
     _TEST_SLOTS.extend(pytest_slots.acquire(workers or 1, environ=_TEST_SLOT_SETTINGS))
-    if _TEST_SLOTS:
+    if pytest_slots.slot_count(_TEST_SLOT_SETTINGS):
         # The live daemon and the agents themselves go first.
         os.nice(10)
 
