@@ -319,14 +319,29 @@ class TestDifferential:
             "2024-01-04T00:00:01.000000001Z",
         ]
         table = pa.table(
-            {"timestamp": pa.array([pd.Timestamp(s) for s in stamps], type=pa.timestamp("ns", tz="UTC"))}
+            {
+                "timestamp": pa.array(
+                    [pd.Timestamp(s) for s in stamps],
+                    type=pa.timestamp("ns", tz="UTC"),
+                )
+            }
         )
         _write_table(path, table)
         _assert_same(path)
 
     def test_float_threshold(self, tmp_path):
         path = tmp_path / "float_thr.parquet"
-        _write_pandas(path, _ts(["2024-01-01T00:00:00Z", "2024-01-01T12:00:00Z", "2024-01-08T00:00:00Z", "2024-01-08T12:00:00Z"]))
+        _write_pandas(
+            path,
+            _ts(
+                [
+                    "2024-01-01T00:00:00Z",
+                    "2024-01-01T12:00:00Z",
+                    "2024-01-08T00:00:00Z",
+                    "2024-01-08T12:00:00Z",
+                ]
+            ),
+        )
         _assert_same(path, threshold_days=2.5)
         _assert_same(path, threshold_days=6.9)
 
