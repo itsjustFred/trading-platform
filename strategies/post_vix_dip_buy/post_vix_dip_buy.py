@@ -142,6 +142,9 @@ def generate_signals(df: pd.DataFrame, params: dict | None = None):
     low = df["low"].astype(float)
     open_ = df["open"].astype(float) if "open" in df.columns else close
     volume = df["volume"].astype(float) if "volume" in df.columns else None
+    close_a = close.to_numpy(dtype=float)
+    high_a = high.to_numpy(dtype=float)
+    low_a = low.to_numpy(dtype=float)
 
     # TZ guard: bar dates are matched against the UTC VIX daily closes.
     if "timestamp" in df.columns:
@@ -175,14 +178,17 @@ def generate_signals(df: pd.DataFrame, params: dict | None = None):
     daily_close_by_date: dict = {}
     daily_low_by_date: dict = {}
     date_order: list = []
+    rows_by_date: dict = {}
     for i in range(n):
         d = utc_arr[i]
         if pd.isna(d):
             continue
         if d not in daily_close_by_date:
             date_order.append(d)
-        daily_close_by_date[d] = float(close.iloc[i])  # last close wins
-        li = float(low.iloc[i])
+            rows_by_date[d] = []
+        rows_by_date[d].append(i)
+        daily_close_by_date[d] = float(close_a[i])  # last close wins
+        li = float(low_a[i])
         daily_low_by_date[d] = li if d not in daily_low_by_date else min(
             daily_low_by_date[d], li
         )
@@ -251,31 +257,36 @@ def generate_signals(df: pd.DataFrame, params: dict | None = None):
         days_since_by_date[d] = cur
         prev = d
 
-    # Broadcast per-bar regime.
-    in_regime = pd.Series(False, index=df.index)
-    bull_market = pd.Series(True, index=df.index)
-    days_since_bar = pd.Series(np.nan, index=df.index, dtype=float)
-    panic_low_bar = pd.Series(np.nan, index=df.index, dtype=float)
-    sma200_bar = pd.Series(np.nan, index=df.index, dtype=float)
+    # Broadcast per-bar regime: write arrays once per bar, wrap into Series.
+    in_regime_a = np.zeros(n, dtype=bool)
+    bull_a = np.ones(n, dtype=bool)
+    days_since_a = np.full(n, np.nan, dtype=float)
+    panic_low_a = np.full(n, np.nan, dtype=float)
+    sma200_a = np.full(n, np.nan, dtype=float)
     for i in range(n):
         d = utc_arr[i]
         if pd.isna(d):
             continue
         ds = days_since_by_date.get(d)
         if ds is not None:
-            in_regime.iloc[i] = True
-            days_since_bar.iloc[i] = float(ds)
+            in_regime_a[i] = True
+            days_since_a[i] = float(ds)
         if use_htf_filter:
             # A-C1: prior-day close vs prior-day SMA200 (no same-day lookahead).
             sma = daily_sma200_prev_s.get(d, np.nan)
             dc = daily_prev_s.get(d, np.nan)
-            sma200_bar.iloc[i] = float(sma) if pd.notna(sma) else np.nan
-            bull_market.iloc[i] = bool(
+            sma200_a[i] = float(sma) if pd.notna(sma) else np.nan
+            bull_a[i] = bool(
                 pd.notna(sma) and pd.notna(dc) and dc > sma
             )
         pl = daily_low_prev_s.get(d, np.nan)
         if pd.notna(pl):
-            panic_low_bar.iloc[i] = float(pl)
+            panic_low_a[i] = float(pl)
+    in_regime = pd.Series(in_regime_a, index=df.index)
+    bull_market = pd.Series(bull_a, index=df.index)
+    days_since_bar = pd.Series(days_since_a, index=df.index, dtype=float)
+    panic_low_bar = pd.Series(panic_low_a, index=df.index, dtype=float)
+    sma200_bar = pd.Series(sma200_a, index=df.index, dtype=float)
     active = in_regime & bull_market & vix_data_available
 
     # Intraday indicators.
@@ -285,9 +296,7 @@ def generate_signals(df: pd.DataFrame, params: dict | None = None):
     if volume is not None:
         vol = volume.fillna(0.0)
         for d in date_order:
-            idx = np.nonzero(utc_arr == d)[0]
-            if len(idx) == 0:
-                continue
+            idx = np.asarray(rows_by_date[d])
             pv = (hlc3.iloc[idx].to_numpy() * vol.iloc[idx].to_numpy()).cumsum()
             vv = vol.iloc[idx].to_numpy().cumsum()
             with np.errstate(divide="ignore", invalid="ignore"):
@@ -299,9 +308,7 @@ def generate_signals(df: pd.DataFrame, params: dict | None = None):
             vwap.iloc[idx] = v
     else:
         for d in date_order:
-            idx = np.nonzero(utc_arr == d)[0]
-            if len(idx) == 0:
-                continue
+            idx = np.asarray(rows_by_date[d])
             vwap.iloc[idx] = hlc3.iloc[idx].expanding().mean().to_numpy()
 
     near_support = (low <= panic_low_bar * (1 + support_buffer / 100)).fillna(False)
@@ -324,26 +331,40 @@ def generate_signals(df: pd.DataFrame, params: dict | None = None):
     # OR range per UTC date from 9:30-9:59 NY bars.
     or_high_by_date: dict = {}
     for d in date_order:
-        idx = np.nonzero((utc_arr == d) & orb_form_mask)[0]
+        idx = np.asarray(rows_by_date[d])
+        idx = idx[orb_form_mask[idx]]
         if len(idx):
             or_high_by_date[d] = float(high.iloc[idx].max())
-    or_high_bar = pd.Series(np.nan, index=df.index, dtype=float)
+    or_high_a = np.full(n, np.nan, dtype=float)
     for i in range(n):
         d = utc_arr[i]
         if pd.isna(d):
             continue
         if d in or_high_by_date:
-            or_high_bar.iloc[i] = or_high_by_date[d]
+            or_high_a[i] = or_high_by_date[d]
+    or_high_bar = pd.Series(or_high_a, index=df.index, dtype=float)
 
     bull_candle = close > open_
 
-    entries = pd.Series(False, index=df.index)
-    exits = pd.Series(False, index=df.index)
-    sl_price = pd.Series(np.nan, index=df.index)
-    tp_price = pd.Series(np.nan, index=df.index)
-    exit_price = pd.Series(np.nan, index=df.index)
-    exit_reason = pd.Series(index=df.index, dtype="object")
-    bars_held_at_exit = pd.Series(np.nan, index=df.index)
+    # Read-only cells taken once before the loop; the loop itself is untouched.
+    active_a = active.to_numpy(dtype=bool)
+    rsi_a = rsi.to_numpy(dtype=float)
+    vwap_a = vwap.to_numpy(dtype=float)
+    near_support_a = near_support.to_numpy(dtype=bool)
+    bull_candle_a = bull_candle.to_numpy(dtype=bool)
+    in_early_a = in_early.to_numpy(dtype=bool)
+    in_orb_session_a = in_orb_session.to_numpy(dtype=bool)
+    power_hour_a = power_hour.to_numpy(dtype=bool)
+    eod_a = eod.to_numpy(dtype=bool)
+
+    entries_a = np.zeros(n, dtype=bool)
+    exits_a = np.zeros(n, dtype=bool)
+    sl_price_a = np.full(n, np.nan, dtype=float)
+    tp_price_a = np.full(n, np.nan, dtype=float)
+    exit_price_a = np.full(n, np.nan, dtype=float)
+    exit_reason_a = np.empty(n, dtype=object)
+    exit_reason_a[:] = np.nan
+    bars_held_at_exit_a = np.full(n, np.nan, dtype=float)
 
     in_trade = False
     entry_idx = -1
@@ -355,78 +376,86 @@ def generate_signals(df: pd.DataFrame, params: dict | None = None):
         if in_trade:
             bars_held = i - entry_idx
             stale = ny_date_arr[i] != ny_date_arr[entry_idx]
-            sl_hit = pd.notna(stop_loss) and float(low.iloc[i]) <= float(stop_loss)
-            tp_hit = pd.notna(take_profit) and float(high.iloc[i]) >= float(take_profit)
+            sl_hit = pd.notna(stop_loss) and float(low_a[i]) <= float(stop_loss)
+            tp_hit = pd.notna(take_profit) and float(high_a[i]) >= float(take_profit)
             # Stop-first on same-bar ambiguity (conservative).
             if sl_hit:
-                exits.iloc[i] = True
-                exit_price.iloc[i] = float(stop_loss)
-                exit_reason.iloc[i] = "stop_loss"
-                bars_held_at_exit.iloc[i] = bars_held
+                exits_a[i] = True
+                exit_price_a[i] = float(stop_loss)
+                exit_reason_a[i] = "stop_loss"
+                bars_held_at_exit_a[i] = bars_held
                 in_trade = False
                 continue
             if tp_hit:
-                exits.iloc[i] = True
-                exit_price.iloc[i] = float(take_profit)
-                exit_reason.iloc[i] = "take_profit"
-                bars_held_at_exit.iloc[i] = bars_held
+                exits_a[i] = True
+                exit_price_a[i] = float(take_profit)
+                exit_reason_a[i] = "take_profit"
+                bars_held_at_exit_a[i] = bars_held
                 in_trade = False
                 continue
             if stale:
                 # Still open on a later NY day (the 14:00/15:50 bars were missing).
-                exits.iloc[i] = True
-                exit_reason.iloc[i] = "eod_flatten"
-                bars_held_at_exit.iloc[i] = bars_held
+                exits_a[i] = True
+                exit_reason_a[i] = "eod_flatten"
+                bars_held_at_exit_a[i] = bars_held
                 in_trade = False
                 continue
-            if bool(power_hour.iloc[i]):
-                exits.iloc[i] = True
-                exit_reason.iloc[i] = "scale_50pct_power_hour"
-                bars_held_at_exit.iloc[i] = bars_held
+            if bool(power_hour_a[i]):
+                exits_a[i] = True
+                exit_reason_a[i] = "scale_50pct_power_hour"
+                bars_held_at_exit_a[i] = bars_held
                 in_trade = False
                 continue
-            if bool(eod.iloc[i]):
-                exits.iloc[i] = True
-                exit_reason.iloc[i] = "eod_flatten"
-                bars_held_at_exit.iloc[i] = bars_held
+            if bool(eod_a[i]):
+                exits_a[i] = True
+                exit_reason_a[i] = "eod_flatten"
+                bars_held_at_exit_a[i] = bars_held
                 in_trade = False
                 continue
             continue
 
         # Flat: evaluate entries.
-        if i < first_entry or not bool(active.iloc[i]):
+        if i < first_entry or not bool(active_a[i]):
             continue
-        rsi_v = rsi.iloc[i]
+        rsi_v = rsi_a[i]
         if pd.isna(rsi_v):
             continue
         dip = (
-            bool(in_early.iloc[i])
-            and pd.notna(vwap.iloc[i])
-            and float(close.iloc[i]) < float(vwap.iloc[i])
+            bool(in_early_a[i])
+            and pd.notna(vwap_a[i])
+            and float(close_a[i]) < float(vwap_a[i])
             and float(rsi_v) < rsi_oversold
         )
         if dip:
-            if require_bull_candle and not bool(bull_candle.iloc[i]):
+            if require_bull_candle and not bool(bull_candle_a[i]):
                 dip = False
-            if use_near_support and not bool(near_support.iloc[i]):
+            if use_near_support and not bool(near_support_a[i]):
                 dip = False
         orb = False
-        if use_orb_mode and bool(in_orb_session.iloc[i]) and i > 0:
-            oh = or_high_bar.iloc[i]
-            oh_prev = or_high_bar.iloc[i - 1]
+        if use_orb_mode and bool(in_orb_session_a[i]) and i > 0:
+            oh = or_high_a[i]
+            oh_prev = or_high_a[i - 1]
             if pd.notna(oh) and pd.notna(oh_prev):
-                orb = float(close.iloc[i]) > float(oh) and float(
-                    close.iloc[i - 1]
+                orb = float(close_a[i]) > float(oh) and float(
+                    close_a[i - 1]
                 ) <= float(oh_prev)
         if dip or orb:
-            entries.iloc[i] = True
+            entries_a[i] = True
             in_trade = True
             entry_idx = i
-            entry_price = float(close.iloc[i])
+            entry_price = float(close_a[i])
             take_profit = entry_price * (1 + profit_pct / 100)
             stop_loss = entry_price * (1 - stop_pct / 100)
-            sl_price.iloc[i] = float(stop_loss)
-            tp_price.iloc[i] = float(take_profit)
+            sl_price_a[i] = float(stop_loss)
+            tp_price_a[i] = float(take_profit)
+
+    entries = pd.Series(entries_a, index=df.index)
+    exits = pd.Series(exits_a, index=df.index)
+    sl_price = pd.Series(sl_price_a, index=df.index)
+    tp_price = pd.Series(tp_price_a, index=df.index)
+    exit_price = pd.Series(exit_price_a, index=df.index)
+    exit_reason = pd.Series(exit_reason_a, index=df.index, dtype="object")
+    bars_held_at_exit = pd.Series(bars_held_at_exit_a, index=df.index)
 
     indicators_dict = {
         "VIX": vix_aligned,

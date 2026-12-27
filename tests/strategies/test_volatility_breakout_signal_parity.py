@@ -203,10 +203,9 @@ class TestEdgeFrames:
     @pytest.mark.parametrize("size", [0, 1, 3])
     def test_tiny_frames(self, size):
         days = pc.weekdays("2024-03-04", 2)
-        ts = pc.session_timestamps(days, freq="30min")[: max(size, 0)]
-        df = pc.make_ohlcv_frame(ts, np.full(len(ts), 100.0))
-        old, new = _run_both(df, {})
-        pc.assert_signal_outputs_equal(old, new)
+        ts = pc.session_timestamps(days, freq="30min")
+        df = pc.make_ohlcv_frame(ts, np.full(len(ts), 100.0)).iloc[:size]
+        pc.assert_same_outcome(lambda: OLD.generate_signals(df, {}), lambda: NEW_FN(df, {}))
 
     def test_daily_bars_in_session(self):
         # 1d bars stamped inside the NY session still take the entry path.

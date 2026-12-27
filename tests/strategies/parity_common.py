@@ -61,6 +61,10 @@ def assert_signal_outputs_equal(old, new) -> None:
         f"indicator keys differ: {sorted(set(old_ind) ^ set(new_ind))}"
     )
     for key in old_ind:
+        if not isinstance(old_ind[key], pd.Series):
+            assert type(old_ind[key]) is type(new_ind[key])
+            assert old_ind[key] == new_ind[key], f"indicator {key!r}"
+            continue
         tm.assert_series_equal(
             old_ind[key],
             new_ind[key],
@@ -74,6 +78,24 @@ def assert_signal_outputs_equal(old, new) -> None:
                 new_ind[key]
             ), f"indicator {key!r}: missing-value sentinel changed"
     assert old_draw == new_draw
+
+
+def assert_same_outcome(old_call, new_call) -> None:
+    """Same signals, or the same refusal (very short frames raise)."""
+
+    def _outcome(call):
+        try:
+            return "signals", call()
+        except Exception as exc:  # noqa: BLE001 - the refusal is what is compared
+            return "refused", (type(exc), str(exc))
+
+    old_kind, old = _outcome(old_call)
+    new_kind, new = _outcome(new_call)
+    assert new_kind == old_kind
+    if old_kind == "signals":
+        assert_signal_outputs_equal(old, new)
+    else:
+        assert new == old
 
 
 def session_timestamps(
