@@ -556,6 +556,36 @@ def test_loop_reads_every_bar_through_the_fast_row(monkeypatch):
     monkeypatch.setattr(BarRowSource, "row", _spy)
     TradeEngine(cfg, symbol="TEST").run(data, strategy)
     assert served == list(range(len(data)))
+    # The reference run of every comparison here must not use them at all.
+    served.clear()
+    reference = TradeEngine(cfg, symbol="TEST")
+    reference._eager_signal_rows = True
+    reference.run(data, strategy)
+    assert served == []
+    assert reference._bar_row_source is None
+
+
+def test_duplicate_signal_columns_same_outcome():
+    """A strategy frame that names a column twice goes through pandas' own merge."""
+    data, strategy, cfg, _, _ = _scenario_long_market()
+
+    def _duplicated(df, params):
+        out = strategy(df, params)
+        return pd.concat([out, pd.DataFrame({"note": 1.0}, index=df.index),
+                          pd.DataFrame({"note": 2.0}, index=df.index)], axis=1)
+
+    def _outcome(eager):
+        try:
+            return _run_engine(cfg, eager, data, _duplicated)
+        except Exception as exc:
+            return type(exc), str(exc)
+
+    assert _outcome(False) == _outcome(True)
+    engine = TradeEngine(cfg, symbol="TEST")
+    engine._signals_frame = _duplicated(data, {})
+    source = engine._build_bar_row_source(data)
+    assert source is not None
+    assert source.signals_unique is False
 
 
 @pytest.mark.parametrize(
