@@ -19,6 +19,8 @@ It fails (exit 1, with the fix in the message) when:
   ``$VIRTUAL_ENV``, the interpreter running this script, ``<worktree>/.venv``
   or the main worktree's ``.venv`` that exists.
 
+It only warns when the disk is nearly full.
+
 Prints ``OK`` plus a short summary and exits 0 otherwise.
 """
 
@@ -36,6 +38,8 @@ from typing import NoReturn
 _GIT_TIMEOUT = 30
 _FETCH_TIMEOUT = 60
 _UV_TIMEOUT = 180
+#: Delegate worktrees with copied test data have reached 9-13 GB each.
+_LOW_DISK_GB = 15
 
 
 def _git(
@@ -202,6 +206,16 @@ def _check_venv(root: Path) -> str | None:
     return None
 
 
+def _warn_when_disk_is_low(root: Path) -> None:
+    """A full disk stops every session and the live daemon, so say it before the work starts."""
+    free_gb = shutil.disk_usage(root).free / 1e9
+    if free_gb < _LOW_DISK_GB:
+        print(
+            f"WARNING: only {free_gb:.0f} GB free on the disk of {root}. "
+            "`python scripts/agents/prune_worktrees.py` lists finished worktrees to remove"
+        )
+
+
 def main() -> int:
     parser = argparse.ArgumentParser(description=__doc__.splitlines()[0])
     parser.add_argument(
@@ -223,6 +237,7 @@ def main() -> int:
     _check_not_main_checkout(root)
     branch, behind = _check_freshness(root, args.max_behind)
     venv = _check_venv(root)
+    _warn_when_disk_is_low(root)
 
     print(
         f"OK: worktree {root} on `{branch}`, {behind} commit(s) behind "

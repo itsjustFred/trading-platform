@@ -9,6 +9,7 @@ exercised for its graceful-skip paths here (a temp repo has no ``uv.lock`` /
 
 from __future__ import annotations
 
+import shutil
 import subprocess
 import sys
 from pathlib import Path
@@ -219,3 +220,17 @@ def test_check_venv_skips_without_uv(
     monkeypatch.setattr(worktree_preflight.shutil, "which", lambda _name: None)
     assert worktree_preflight._check_venv(root) is None
     assert "uv" in capsys.readouterr().out
+
+
+@pytest.mark.parametrize(("free_gb", "warns"), [(14, True), (15, False)])
+def test_a_nearly_full_disk_warns(
+    monkeypatch: pytest.MonkeyPatch,
+    tmp_path: Path,
+    capsys: pytest.CaptureFixture[str],
+    free_gb: int,
+    warns: bool,
+) -> None:
+    usage = shutil.disk_usage(tmp_path)._replace(free=free_gb * 10**9)
+    monkeypatch.setattr(worktree_preflight.shutil, "disk_usage", lambda _path: usage)
+    worktree_preflight._warn_when_disk_is_low(tmp_path)
+    assert ("prune_worktrees.py" in capsys.readouterr().out) is warns
