@@ -90,7 +90,8 @@ def test_a_grouped_sum_would_not_keep_the_bits() -> None:
 
 def test_all_missing_buckets_stay_missing() -> None:
     bars = resample_with_origin(_frame(1, volume="missing"), "1h")
-    assert bars["volume"].isna().any() and bars["volume"].notna().any()
+    assert bars["volume"].isna().any()
+    assert bars["volume"].notna().any()
 
 
 @pytest.mark.parametrize("cells", [1, 7, 64])
@@ -121,7 +122,8 @@ def test_origin_and_zero_volume_flag() -> None:
     df["zero_volume_bar"] = df["volume"] <= 0
     new = resample_with_origin(df, "1h", origin="start")
     _assert_same_bits(new, _reference(df, "1h", origin="start"))
-    assert new["zero_volume_bar"].any() and not new["zero_volume_bar"].all()
+    assert new["zero_volume_bar"].any()
+    assert not new["zero_volume_bar"].all()
     # The origin moves the buckets, so this case differs from the default one.
     assert new["timestamp"].iloc[0] != resample_with_origin(df, "1h")["timestamp"].iloc[0]
 
