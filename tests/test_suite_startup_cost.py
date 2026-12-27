@@ -55,10 +55,22 @@ def _assert_stubbed():
 '''
 
 
-def test_the_viewer_is_imported_only_by_tests_that_use_it(tmp_path: Path) -> None:
+_CHILD_THAT_DROPS_THE_HOOK = '''
+import sys
+
+
+def test_drops_the_import_hook(monkeypatch):
+    kept = [f for f in sys.meta_path if type(f).__name__ != "_ViewerMainImportHook"]
+    assert len(kept) == len(sys.meta_path) - 1
+    monkeypatch.setattr(sys, "meta_path", kept)
+    import viewer.main  # noqa: F401
+'''
+
+
+def _run_child(tmp_path: Path, source: str) -> subprocess.CompletedProcess[str]:
     child = tmp_path / "test_child.py"
-    child.write_text(_CHILD_TESTS, encoding="utf-8")
-    result = subprocess.run(
+    child.write_text(source, encoding="utf-8")
+    return subprocess.run(
         [
             sys.executable,
             "-m",
@@ -80,5 +92,15 @@ def test_the_viewer_is_imported_only_by_tests_that_use_it(tmp_path: Path) -> Non
         timeout=170,
         check=False,
     )
+
+
+def test_the_viewer_is_imported_only_by_tests_that_use_it(tmp_path: Path) -> None:
+    result = _run_child(tmp_path, _CHILD_TESTS)
     assert result.returncode == 0, result.stdout + result.stderr
     assert "4 passed" in result.stdout
+
+
+def test_a_viewer_imported_past_the_hook_fails_the_test(tmp_path: Path) -> None:
+    result = _run_child(tmp_path, _CHILD_THAT_DROPS_THE_HOOK)
+    assert result.returncode == 1, result.stdout + result.stderr
+    assert "imported without the task-resume stub" in result.stdout

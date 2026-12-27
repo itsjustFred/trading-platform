@@ -1917,8 +1917,10 @@ def _no_viewer_interrupted_task_resume():
     every one-file run several seconds, whether or not it touches the viewer.
     """
     undo: list[Callable[[], None]] = []
+    wrapped: list[ModuleType] = []
 
     def _wrap_lifespan(viewer_main_module: ModuleType) -> None:
+        wrapped.append(viewer_main_module)
         app = viewer_main_module.app
         original_lifespan = app.router.lifespan_context
 
@@ -1954,6 +1956,11 @@ def _no_viewer_interrupted_task_resume():
             sys.meta_path.remove(hook)
         for restore in reversed(undo):
             restore()
+        # ... and then its viewer import went past the hook: say so, because the
+        # lifespan would have resumed real downloads without any other sign.
+        current = sys.modules.get("viewer.main")
+        if hasattr(current, "app") and not any(module is current for module in wrapped):
+            pytest.fail("viewer.main was imported without the task-resume stub", pytrace=False)
 
 
 @pytest.fixture
