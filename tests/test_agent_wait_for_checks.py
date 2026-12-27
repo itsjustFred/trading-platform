@@ -119,6 +119,22 @@ def test_a_single_gh_error_is_retried_but_a_series_is_not() -> None:
     assert "HTTP 502" in world.output
 
 
+def test_the_fifth_gh_error_in_a_row_ends_the_wait() -> None:
+    error = subprocess.CalledProcessError(1, ["gh"], stderr="HTTP 502")
+    assert _World(*[error] * 4, GREEN).wait() == wfc.EXIT_GREEN
+    world = _World(*[error] * 5, GREEN)
+    assert world.wait() == wfc.EXIT_NO_ANSWER
+    assert world.now == 60.0
+
+
+def test_a_gh_error_between_two_finished_reads_restarts_the_confirmation() -> None:
+    """Green needs two finished reads in a row; one before an error does not count."""
+    error = subprocess.CalledProcessError(1, ["gh"], stderr="HTTP 502")
+    world = _World(GREEN, error, GREEN, GREEN)
+    assert world.wait() == wfc.EXIT_GREEN
+    assert world.now == 45.0
+
+
 def test_parse_reads_both_kinds_and_keeps_the_newest_run() -> None:
     def run(name: str, started: str, status: str, conclusion: str) -> dict[str, str]:
         return {
