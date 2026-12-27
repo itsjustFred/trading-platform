@@ -10,6 +10,7 @@ null, NaN, Unicode, column order, autoincrement ids) fails here.
 
 from __future__ import annotations
 
+import json
 import sqlite3
 from pathlib import Path
 from typing import Any
@@ -458,3 +459,24 @@ def test_exit_reason_falls_back_to_the_last_exit(isolated_db) -> None:
     stored = backtest_store.load_backtest_result("bt-reason")
     assert stored is not None
     assert stored.trades[0].exit_reason == "sl"
+
+
+def test_curve_drawings_and_indicators_reach_their_columns(isolated_db) -> None:
+    result = _make_result("bt-children", n_trades=1, n_points=4, n_drawings=4, n_indicators=3)
+    save_result_to_sqlite(result)
+    _mod, engine, _data_dir = isolated_db
+    with engine.connect() as connection:
+
+        def _rows(query: str) -> list[tuple[Any, ...]]:
+            return [tuple(row) for row in connection.exec_driver_sql(query)]
+
+        points = _rows("SELECT backtest_id, time, equity FROM equity_points ORDER BY id")
+        drawings = _rows("SELECT backtest_id, trade_nr, type, data FROM drawings ORDER BY id")
+        series = _rows("SELECT backtest_id, series_nr, data FROM indicators ORDER BY id")
+    assert points == [("bt-children", p.time, p.equity) for p in result.equity_curve]
+    assert [(b, nr, kind, json.loads(data)) for b, nr, kind, data in drawings] == [
+        ("bt-children", d.get("trade_nr"), d["type"], d) for d in result.drawings
+    ]
+    assert [(b, nr, json.loads(data)) for b, nr, data in series] == [
+        ("bt-children", nr, item.to_dict()) for nr, item in enumerate(result.indicators)
+    ]
