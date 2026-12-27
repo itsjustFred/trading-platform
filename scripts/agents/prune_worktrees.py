@@ -237,14 +237,14 @@ def main(argv: list[str] | None = None) -> int:
             size = _size_mb(tree.path)
             if args.apply:
                 keep, error = _remove(tree, repo, args.idle_hours)
-                failed = failed or error
+                failed |= error
         if keep is not None:
             print(f"keep    {tree.path}: {keep}")
             continue
         done_mb += size
         print(f"{'removed' if args.apply else 'done   '} {tree.path}: {size} MB")
     print(f"{done_mb} MB {'freed' if args.apply else 'would be freed; --apply removes them'}")
-    return 1 if failed else 0
+    return int(failed)
 
 
 if __name__ == "__main__":
