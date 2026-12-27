@@ -393,6 +393,14 @@ class TradeEngine:
             == SIGNAL_EXIT_FILL_NEXT_OPEN
         )
         self._intrabar = self._prepare_intrabar(intrabar_data)
+        # Sorted-timestamp index backing the O(log n) window lookup in
+        # ``_intrabar_window_since``. Built lazily on first use and keyed on
+        # the frame/column objects so a caller that swaps ``self._intrabar``
+        # never reads a stale index; ``None`` means "use the mask path".
+        self._intrabar_ts: pd.DatetimeIndex | None = None
+        self._intrabar_ts_frame: pd.DataFrame | None = None
+        self._intrabar_ts_col: pd.Series | None = None
+        self._intrabar_ts_len = -1
         self._progress_callback = progress_callback
         self._progress_start = float(progress_start)
         self._progress_end = float(progress_end)
@@ -3777,14 +3785,51 @@ class TradeEngine:
     ) -> pd.DataFrame | None:
         """Sub-bars in ``[start, next_time)`` — ``_intrabar_window`` generalized
         to an arbitrary window start (#528: the pending-entry trigger time)."""
-        if self._intrabar is None or self._intrabar.empty:
+        frame = self._intrabar
+        if frame is None or frame.empty:
             return None
+        col = frame["timestamp"]
+        if (
+            self._intrabar_ts_frame is not frame
+            or self._intrabar_ts_col is not col
+            or self._intrabar_ts_len != len(col)
+        ):
+            self._intrabar_ts_frame = frame
+            self._intrabar_ts_col = col
+            self._intrabar_ts_len = len(col)
+            self._intrabar_ts = self._sorted_intrabar_ts(col)
+        ts = self._intrabar_ts
+        if ts is not None and isinstance(start, pd.Timestamp) and (
+            next_time is None or isinstance(next_time, pd.Timestamp)
+        ):
+            # ``_prepare_intrabar`` sorts ascending, so the window is a
+            # positional slice: [first >= start, first >= next_time).
+            # ``NaT``/non-Timestamp bounds fall through to the mask path,
+            # which reproduces the old comparison semantics exactly.
+            lo = int(ts.searchsorted(start, "left"))
+            hi = len(ts) if next_time is None else int(ts.searchsorted(next_time, "left"))
+            return frame.iloc[lo:max(lo, hi)]
         if next_time is None:
-            return self._intrabar[self._intrabar["timestamp"] >= start]
-        return self._intrabar[
-            (self._intrabar["timestamp"] >= start)
-            & (self._intrabar["timestamp"] < next_time)
-        ]
+            return frame[col >= start]
+        return frame[(col >= start) & (col < next_time)]
+
+    @staticmethod
+    def _sorted_intrabar_ts(col: pd.Series) -> pd.DatetimeIndex | None:
+        """Sorted timestamp index for ``_intrabar_window_since``, or ``None``.
+
+        Only a datetime column that is already sorted ascending qualifies —
+        anything else keeps the exact boolean-mask semantics (foreign frames
+        assigned to ``self._intrabar`` directly, unsorted data, NaT rows).
+        """
+        if not isinstance(col, pd.Series):
+            return None
+        if not pd.api.types.is_datetime64_any_dtype(col.dtype):
+            return None
+        try:
+            idx = pd.DatetimeIndex(col)
+        except (TypeError, ValueError):
+            return None
+        return idx if idx.is_monotonic_increasing else None
 
     def _intrabar_first_trigger(
         self,
