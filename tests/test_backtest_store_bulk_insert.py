@@ -16,8 +16,8 @@ from typing import Any
 
 import pytest
 from sqlalchemy import delete
+from sqlalchemy.exc import StatementError
 
-import shared.backtest_store as backtest_store
 from shared.backtest_store import (
     _BULK_INSERT_CHUNK,
     _scalar_stats_for_save,
@@ -36,12 +36,13 @@ from shared.db.models import (
 from shared.models import (
     BacktestMeta,
     BacktestResult,
-    EquityPoint as EquityPointModel,
     IndicatorSeries,
     Trade,
     TradeExit,
 )
-
+from shared.models import (
+    EquityPoint as EquityPointModel,
+)
 
 # ─── Frozen pre-change implementation ────────────────────────────────────────
 
@@ -454,8 +455,12 @@ def test_failed_save_rolls_back_everything(isolated_db, saver: str) -> None:
         n_points=_BULK_INSERT_CHUNK + 3,
         bad_trade_index=_BULK_INSERT_CHUNK,
     )
-    with pytest.raises(TypeError):
+    # SQLAlchemy wraps the bind-side ``TypeError`` in ``StatementError``; the
+    # cause is the original serialization error either way.
+    with pytest.raises(StatementError) as exc_info:
         fn(bad)
+    assert isinstance(exc_info.value.__cause__, TypeError)
+    assert "not JSON serializable" in str(exc_info.value.__cause__)
 
     after = _dump_database(data_dir / "backtests.db")
     assert after == before
@@ -498,16 +503,18 @@ def test_child_insert_statement_count_is_per_chunk_not_per_row(isolated_db) -> N
     finally:
         event.remove(engine, "before_cursor_execute", _listener)
 
-    # trades doubled -> exactly one extra chunk; every other table unchanged.
-    assert counts_b == {
-        "trades": 1,
-        "equity_points": 0,
-        "drawings": 0,
-        "indicators": 0,
-    }
-    # And the base save itself was one INSERT per table, not per row.
+    # The base save (one chunk per child table) is one INSERT per table.
     assert counts_a == {
         "trades": 1,
+        "equity_points": 1,
+        "drawings": 1,
+        "indicators": 1,
+    }
+    # Doubling the trades adds exactly one chunk's worth of statements:
+    # one statement per chunk, constant per chunk, not per row. Every other
+    # table is unchanged, so it still fires exactly one statement.
+    assert counts_b == {
+        "trades": 2,
         "equity_points": 1,
         "drawings": 1,
         "indicators": 1,

@@ -361,6 +361,12 @@ def save_result_to_sqlite(
             equity_curve=[point.to_dict() for point in result.equity_curve],
         )
         session.merge(backtest_record)
+        # Flush the parent row before the children: the ORM path used to rely
+        # on flush-at-commit topological sorting to order the backtests INSERT
+        # ahead of the trades/equity/drawing/indicator rows. Bulk inserts go
+        # straight to the driver, so the parent must be physically present
+        # first (foreign_keys=ON). Still one transaction, still one commit.
+        session.flush()
 
         _bulk_insert(session, TradeRecord, _trade_records(backtest_id, result))
         _bulk_insert(session, EquityPoint, _equity_records(backtest_id, result))
