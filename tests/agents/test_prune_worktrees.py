@@ -171,3 +171,17 @@ def test_a_process_that_arrives_after_the_scan_keeps_the_worktree(
     assert prune.main(["--idle-hours", "0", "--apply"]) == 0
     assert worktree.is_dir()
     assert "a process works in it" in capsys.readouterr().out
+
+
+def test_a_worktree_without_a_trace_of_its_last_use_is_kept(
+    repo: Path, tmp_path: Path, monkeypatch
+) -> None:
+    empty = tmp_path / "empty"
+    empty.mkdir()
+    real = prune._run
+    monkeypatch.setattr(
+        prune,
+        "_run",
+        lambda args, cwd: str(empty) if "--absolute-git-dir" in args else real(args, cwd),
+    )
+    assert "cannot tell when it was last used" in (_reason(repo) or "")
