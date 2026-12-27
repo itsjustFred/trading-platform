@@ -464,6 +464,20 @@ def test_appended_rows_rebuild_the_index() -> None:
     _assert_matches_reference(engine)
 
 
+def test_rows_added_to_the_same_frame_object_are_seen() -> None:
+    engine = _engine(_seeded_intrabar(np.random.default_rng(9)))
+    frame = engine._intrabar
+    assert frame is not None
+    last = frame["timestamp"].iloc[-1]
+    assert engine._intrabar_window_since(last, None) is not None
+    row = frame.iloc[-1].copy()
+    row["timestamp"] = last + pd.Timedelta(minutes=1)
+    frame.loc[frame.index.max() + 1] = row
+    assert engine._intrabar is frame
+    window = engine._intrabar_window_since(last + pd.Timedelta(seconds=1), None)
+    assert window is not None and len(window) == 1
+
+
 # ─── Structural: no full-length mask is ever built ───────────────────────────
 
 
