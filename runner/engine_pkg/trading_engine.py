@@ -25,8 +25,8 @@ import pandas as pd
 from risk.config import DEFAULT_MAX_NOTIONAL_PER_TRADE, RiskConfig
 from risk.engine import RiskEngine
 from risk.models import SizedOrder, TradeSignal
-from runner.engine_pkg._time import to_iso_utc
 from runner.engine_pkg._bar_row import BarRow, BarRowSource, UnsupportedFrameError
+from runner.engine_pkg._time import to_iso_utc
 from runner.engine_pkg.execution_model import ExecutionModelSettings
 from runner.engine_pkg.orders import (
     Order,

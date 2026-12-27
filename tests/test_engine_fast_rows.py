@@ -25,12 +25,12 @@ import pandas as pd
 import pytest
 
 from runner.engine import TradeEngine
-from runner.engine_pkg._time import iso_utc_column, to_iso_utc
 from runner.engine_pkg._bar_row import (
     BarRowSource,
     MergedRow,
     UnsupportedFrameError,
 )
+from runner.engine_pkg._time import iso_utc_column, to_iso_utc
 from runner.engine_pkg.orders import Order, OrderType
 from runner.engine_pkg.result import build_indicator_series
 from runner.engines._shared import bar_price
@@ -360,9 +360,15 @@ def _scenario_bid_ask() -> tuple:
     data = _swing_frame(seed=59)
     for name in ("open", "high", "low", "close"):
         data[f"ask_{name}"] = data[name] + 0.5
-    signals = {i: _entry() for i in (10, 45, 80, 115)}
-    exits = {i + 6: {} for i in (10, 45, 80, 115)}
-    return data, _strategy_from(signals, exit_bars=exits), _cfg(), None, None
+    # Shorts included: their stops and targets trigger on the ask side.
+    direction = pd.Series("LONG", index=data.index)
+    signals = {}
+    for j, i in enumerate((10, 30, 50, 70, 90, 110)):
+        close = float(data["close"].iloc[i])
+        sign = -1.0 if j % 2 else 1.0
+        direction.iloc[i] = "SHORT" if j % 2 else "LONG"
+        signals[i] = {"sl_price": close - sign * 1.5, "take_profit": close + sign * 1.5}
+    return data, _strategy_from(signals, direction=direction), _cfg(), None, None
 
 
 def _scenario_nan_gaps() -> tuple:
@@ -741,7 +747,8 @@ def test_merged_row_nan_and_none_fills():
     source = BarRowSource(frame, ask_columns=(), signals_unique=True)
     idx = frame.index
     sig = pd.DataFrame(index=idx)
-    sig["open"] = pd.Series([np.nan, 8.0, np.nan, 9.0])  # collides, fills NaN bar cells
+    sig["open"] = pd.Series([np.nan, 8.0, 7.5, 9.0])  # fills the NaN bar cell of row 2
+    sig["note"] = pd.Series(["w", "x", "y", "z"], dtype=object)  # fills the None of row 1
     sig["close"] = pd.Series([5.0, np.nan, 6.0, np.nan])
     sig["newcol"] = pd.Series([None, "s", np.nan, 3.0], dtype=object)
     sig["entries"] = [True, False, True, False]
@@ -750,6 +757,8 @@ def test_merged_row_nan_and_none_fills():
         other = sig.iloc[i]
         row = source.row(i)
         _assert_merged_equal(row, other, row.combine_first(other))
+    assert source.row(2).combine_first(sig.iloc[2])["open"] == 7.5
+    assert source.row(1).combine_first(sig.iloc[1])["note"] == "x"
 
 
 def test_merged_row_empty_other():
