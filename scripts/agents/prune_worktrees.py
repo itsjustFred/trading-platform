@@ -224,6 +224,13 @@ def main(argv: list[str] | None = None) -> int:
         size = _size_mb(tree.path)
         if args.apply:
             try:
+                # Asked again: work may have started since the scan at the top.
+                keep = reason_to_keep(
+                    tree, idle_hours=args.idle_hours, busy=_busy_directories(), now=time.time()
+                )
+                if keep is not None:
+                    print(f"keep    {tree.path}: {keep}")
+                    continue
                 _run(["git", "worktree", "remove", str(tree.path)], repo)
             except Unknown as exc:
                 print(f"keep    {tree.path}: {exc}")

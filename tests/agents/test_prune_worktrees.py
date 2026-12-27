@@ -160,3 +160,14 @@ def test_the_report_removes_nothing_and_apply_removes_only_what_is_done(
     assert prune.main(["--idle-hours", "0", "--apply"]) == 0
     assert not worktree.exists()
     assert _git(repo, "branch", "--list", "work"), "the branch stays"
+
+
+def test_a_process_that_arrives_after_the_scan_keeps_the_worktree(
+    repo: Path, monkeypatch, capsys
+) -> None:
+    worktree = repo.parent / "wt"
+    scans = iter([set(), {worktree.resolve()}])
+    monkeypatch.setattr(prune, "_busy_directories", lambda: next(scans))
+    assert prune.main(["--idle-hours", "0", "--apply"]) == 0
+    assert worktree.is_dir()
+    assert "a process works in it" in capsys.readouterr().out
