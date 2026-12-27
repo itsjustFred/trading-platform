@@ -185,3 +185,14 @@ def test_a_worktree_without_a_trace_of_its_last_use_is_kept(
         lambda args, cwd: str(empty) if "--absolute-git-dir" in args else real(args, cwd),
     )
     assert "cannot tell when it was last used" in (_reason(repo) or "")
+
+
+def test_git_refuses_work_that_appears_after_the_last_check(
+    repo: Path, monkeypatch, capsys
+) -> None:
+    worktree = repo.parent / "wt"
+    (worktree / "new.py").write_text("work", encoding="utf-8")
+    monkeypatch.setattr(prune, "reason_to_keep", lambda tree, **_: None)
+    assert prune.main(["--apply"]) == 1
+    assert (worktree / "new.py").is_file()
+    assert "keep " in capsys.readouterr().out
