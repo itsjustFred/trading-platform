@@ -224,11 +224,12 @@ def _bulk_insert(session: Session, model: Any, rows: Iterable[dict[str, Any]]) -
     statement = insert(table)
     pending = iter(rows)
     while chunk := list(islice(pending, _BULK_INSERT_CHUNK)):
-        if chunk[0].keys() != expected:
-            raise ValueError(
-                f"{table.name}: row columns do not match the table: "
-                f"{sorted(expected ^ chunk[0].keys())}"
-            )
+        for row in chunk:
+            if row.keys() != expected:
+                raise ValueError(
+                    f"{table.name}: row columns do not match the table: "
+                    f"{sorted(expected ^ row.keys())}"
+                )
         session.execute(statement, chunk)
 
 

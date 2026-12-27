@@ -428,13 +428,33 @@ def test_child_insert_statement_count_is_per_chunk_not_per_row(isolated_db) -> N
     }
 
 
-def test_a_row_missing_a_column_is_refused(isolated_db, monkeypatch) -> None:
-    """A column added to the model but not to the row builder must not be stored empty."""
+@pytest.mark.parametrize("good_rows", [0, 1, 1500])
+def test_a_row_missing_a_column_is_refused(isolated_db, monkeypatch, good_rows) -> None:
+    """A column the row builder leaves out must not be stored empty, wherever the row is."""
 
     def _rows(backtest_id, result):
-        return iter([{"backtest_id": backtest_id, "time": "2024-01-01"}])
+        for i in range(good_rows):
+            yield {"backtest_id": backtest_id, "time": f"t{i:05d}", "equity": 1.0}
+        yield {"backtest_id": backtest_id, "time": "2024-01-01"}
 
     monkeypatch.setattr(backtest_store, "_equity_rows", _rows)
+    _mod, _engine, data_dir = isolated_db
+    before = _dump_database(data_dir / "backtests.db")
     result = _make_result("bt-missing", n_trades=1, n_points=1)
     with pytest.raises(ValueError, match=r"equity_points.*equity"):
         save_result_to_sqlite(result)
+    assert _dump_database(data_dir / "backtests.db") == before
+
+
+def test_exit_reason_falls_back_to_the_last_exit(isolated_db) -> None:
+    result = _make_result("bt-reason", n_trades=1, n_points=1)
+    trade = result.trades[0]
+    trade.exit_reason = None
+    trade.exits = [
+        TradeExit(time="2024-01-01T01:00:00+00:00", price=1.0, quantity=0.5, reason="tp1"),
+        TradeExit(time="2024-01-01T02:00:00+00:00", price=1.0, quantity=0.5, reason="sl"),
+    ]
+    save_result_to_sqlite(result)
+    stored = backtest_store.load_backtest_result("bt-reason")
+    assert stored is not None
+    assert stored.trades[0].exit_reason == "sl"
