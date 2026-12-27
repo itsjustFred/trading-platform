@@ -1,7 +1,7 @@
 """Differential tests for the bulk child-row insert in ``save_result_to_sqlite``.
 
-``_save_result_to_sqlite_row_by_row`` below is a frozen copy of the pre-bulk
-implementation (one ``session.add`` per row). The differential tests save the
+``_save_result_to_sqlite_row_by_row`` below stores the children the way it was
+done before batching (one ``session.add`` per row). The differential tests save the
 same ``BacktestResult`` through it and through the current implementation into
 two separate SQLite databases, then compare every row of every touched table
 as raw DBAPI values — so any drift in stored bytes (JSON text, NULL vs JSON
@@ -15,23 +15,17 @@ from pathlib import Path
 from typing import Any
 
 import pytest
-from sqlalchemy import delete
 from sqlalchemy.exc import StatementError
+from sqlmodel import select
 
 import shared.backtest_store as backtest_store
 from shared.backtest_store import (
     _BULK_INSERT_CHUNK,
-    _scalar_stats_for_save,
-    _take_write_lock,
     save_result_to_sqlite,
 )
 from shared.db import core as _db_core
-from shared.db.core import get_session, init_db
+from shared.db.core import get_session
 from shared.db.models import (
-    BacktestRecord,
-    DrawingRecord,
-    EquityPoint,
-    IndicatorRecord,
     TradeRecord,
 )
 from shared.models import (
@@ -45,127 +39,19 @@ from shared.models import (
     EquityPoint as EquityPointModel,
 )
 
-# ─── Frozen pre-change implementation ────────────────────────────────────────
+# ─── Reference: one ORM object per row ────────────────────────────────────────
 
 
-def _save_result_to_sqlite_row_by_row(
-    result: BacktestResult, *, only_if_absent: bool = False
-) -> bool:
-    """Write the backtest row and its children; return whether a row was written.
+def _add_row_by_row(session, model, rows) -> None:
+    """The insert before batching: one model object per row, flushed by the ORM."""
+    for row in rows:
+        session.add(model(**row))
 
-    With ``only_if_absent`` the existence check runs *inside* the write
-    transaction, so two concurrent writers cannot both pass it: the second
-    one blocks on the first one's write lock and then sees the row. The row
-    is still written with :meth:`session.merge`, so an ordinary call is an
-    upsert either way — ``only_if_absent`` is about not redoing work, and is
-    the JSON→SQLite import path's contract.
-    """
-    init_db()
-    with get_session() as session:
-        backtest_id = result.meta.id
-        if only_if_absent:
-            # WAL lets a reader run beside a writer, so a plain check inside a
-            # deferred transaction does not block anyone. Take the write lock
-            # first: the second importer waits here (busy_timeout) and then
-            # sees the row the first one committed.
-            _take_write_lock(session)
-            if session.get(BacktestRecord, backtest_id) is not None:
-                return False
-        session.exec(delete(TradeRecord).where(TradeRecord.backtest_id == backtest_id))
-        session.exec(delete(EquityPoint).where(EquityPoint.backtest_id == backtest_id))
-        session.exec(delete(DrawingRecord).where(DrawingRecord.backtest_id == backtest_id))
-        session.exec(delete(IndicatorRecord).where(IndicatorRecord.backtest_id == backtest_id))
 
-        stored_data = dict(result.meta.data or {})
-        stored_data["_backtest_config"] = {
-            "risk_per_trade_pct": result.meta.risk_per_trade_pct,
-            "max_position_exposure_pct": result.meta.max_position_exposure_pct,
-            "max_leverage": result.meta.max_leverage,
-            "modeling_resolution": result.meta.modeling_resolution,
-            "signal_exit_fill": result.meta.signal_exit_fill,
-            "allow_fallback_stop": result.meta.allow_fallback_stop,
-            "reject_missing_stop": result.meta.reject_missing_stop,
-            "require_explicit_column_roles": result.meta.require_explicit_column_roles,
-            "currency": result.meta.currency,
-            "duration_days": result.meta.duration_days,
-            "total_bars": result.meta.total_bars,
-        }
-        scalar_stats = _scalar_stats_for_save(session, backtest_id, result.stats or {})
-
-        backtest_record = BacktestRecord(
-            id=backtest_id,
-            **scalar_stats,
-            strategies=result.meta.strategies,
-            engine=result.meta.engine,
-            backtest_start=result.meta.backtest_start,
-            backtest_end=result.meta.backtest_end,
-            data=stored_data,
-            initial_capital=result.meta.initial_capital,
-            parameters=result.meta.parameters,
-            tags_json=result.meta.tags or [],
-            stats=result.stats or {},
-            notes=result.meta.notes,
-            created_at=result.meta.created_at,
-            equity_curve=[point.to_dict() for point in result.equity_curve],
-        )
-        session.merge(backtest_record)
-
-        for trade in result.trades:
-            exit_reason = trade.exit_reason
-            if exit_reason is None and trade.exits:
-                exit_reason = trade.exits[-1].reason
-            session.add(
-                TradeRecord(
-                    backtest_id=backtest_id,
-                    trade_nr=trade.id,
-                    symbol=trade.symbol,
-                    direction=trade.direction,
-                    entry_time=trade.entry_time,
-                    entry_price=trade.entry_price,
-                    quantity=trade.quantity,
-                    position_size=trade.position_size,
-                    risk_amount=trade.risk_amount,
-                    risk_percent=trade.risk_percent,
-                    exits=[exit_item.to_dict() for exit_item in trade.exits],
-                    pnl=trade.pnl,
-                    pnl_pct=trade.pnl_pct,
-                    fees=trade.fees,
-                    net_pnl=trade.net_pnl,
-                    r_multiple=trade.r_multiple,
-                    mae=trade.mae,
-                    mfe=trade.mfe,
-                    holding_bars=trade.holding_bars,
-                    exit_reason=exit_reason,
-                    meta=trade.meta,
-                    tags=trade.tags,
-                )
-            )
-
-        for point in result.equity_curve:
-            session.add(EquityPoint(backtest_id=backtest_id, time=point.time, equity=point.equity))
-
-        for drawing in result.drawings:
-            drawing_payload = dict(drawing)
-            session.add(
-                DrawingRecord(
-                    backtest_id=backtest_id,
-                    trade_nr=drawing_payload.get("trade_nr"),
-                    type=str(drawing_payload.get("type", "")),
-                    data=drawing_payload,
-                )
-            )
-
-        for idx, indicator in enumerate(result.indicators):
-            session.add(
-                IndicatorRecord(
-                    backtest_id=backtest_id,
-                    series_nr=idx,
-                    data=indicator.to_dict(),
-                )
-            )
-
-        session.commit()
-    return True
+def _save_result_to_sqlite_row_by_row(result: BacktestResult) -> bool:
+    with pytest.MonkeyPatch.context() as patch:
+        patch.setattr(backtest_store, "_bulk_insert", _add_row_by_row)
+        return save_result_to_sqlite(result)
 
 
 # ─── Fixtures / helpers ──────────────────────────────────────────────────────
@@ -317,8 +203,8 @@ def _dump_database(db_path: Path) -> dict[str, list[tuple[Any, ...]]]:
 def second_database(isolated_db, tmp_path: Path, monkeypatch: pytest.MonkeyPatch):
     """A second throwaway database the current ``get_session`` can be pointed at.
 
-    Yields ``(db_a_path, db_b_path)``. Saves must go to A while ``ENGINE`` is
-    the sandbox engine and to B inside the yielded context manager.
+    Returns ``(db_a_path, db_b_path)``. Saves must go to A while ``ENGINE`` is
+    the sandbox engine and to B inside the returned context manager.
     """
     _mod, _engine_a, data_dir_a = isolated_db
     db_a = data_dir_a / "backtests.db"
@@ -343,7 +229,7 @@ def second_database(isolated_db, tmp_path: Path, monkeypatch: pytest.MonkeyPatch
             engine_b.dispose()
             return False
 
-    yield db_a, db_b, _Redirect()
+    return db_a, db_b, _Redirect()
 
 
 # ─── Differential tests ──────────────────────────────────────────────────────
@@ -392,6 +278,26 @@ def test_bulk_insert_stores_identical_rows(second_database, shape) -> None:
         assert dump_b[table] == dump_a[table], (
             f"table {table}: {len(dump_b[table])} vs {len(dump_a[table])} rows differ"
         )
+
+
+def test_every_trade_field_reaches_its_column(isolated_db) -> None:
+    result = _make_result("bt-fields", n_trades=6, n_points=1)
+    assert save_result_to_sqlite(result) is True
+    renamed = {"id", "backtest_id", "trade_nr", "exits", "exit_reason"}
+    same_name = {c.name for c in TradeRecord.__table__.columns} - renamed
+    with get_session() as session:
+        stored = session.exec(select(TradeRecord).order_by(TradeRecord.trade_nr)).all()
+    assert len(stored) == 6
+    for row, trade in zip(stored, result.trades, strict=True):
+        # repr: the JSON column holds a NaN, which never equals itself.
+        assert {n: repr(getattr(row, n)) for n in same_name - {"meta"}} == {
+            n: repr(getattr(trade, n)) for n in same_name - {"meta"}
+        }
+        assert row.meta["nested"]["x"] == trade.meta["nested"]["x"]
+        assert row.trade_nr == trade.id
+        assert row.exits == [item.to_dict() for item in trade.exits]
+        last_exit = trade.exits[-1].reason if trade.exits else None
+        assert row.exit_reason == (trade.exit_reason or last_exit)
 
 
 def test_bulk_insert_overwrite_with_fewer_rows(isolated_db) -> None:
@@ -529,5 +435,6 @@ def test_a_row_missing_a_column_is_refused(isolated_db, monkeypatch) -> None:
         return iter([{"backtest_id": backtest_id, "time": "2024-01-01"}])
 
     monkeypatch.setattr(backtest_store, "_equity_rows", _rows)
+    result = _make_result("bt-missing", n_trades=1, n_points=1)
     with pytest.raises(ValueError, match=r"equity_points.*equity"):
-        save_result_to_sqlite(_make_result("bt-missing", n_trades=1, n_points=1))
+        save_result_to_sqlite(result)
