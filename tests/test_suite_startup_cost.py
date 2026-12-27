@@ -86,7 +86,8 @@ def _run_child(tmp_path: Path, source: str) -> subprocess.CompletedProcess[str]:
             str(child),
         ],
         cwd=REPO_ROOT,
-        env=sandboxed_env(),
+        # A pytest child builds its own sandbox instead of sharing this session's.
+        env=sandboxed_env(shares_sandbox=False),
         capture_output=True,
         text=True,
         timeout=170,
