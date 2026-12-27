@@ -108,7 +108,8 @@ def test_a_waiting_run_holds_nothing(tmp_path: Path, other_run) -> None:
                 os.close(fd)
 
     _acquire(tmp_path, 2, 4, Probe())
-    assert seen and all(seen)
+    assert seen
+    assert all(seen)
 
 
 def test_a_killed_run_frees_its_cores(tmp_path: Path, other_run) -> None:
@@ -139,7 +140,9 @@ def _pid_of(directory: Path) -> int:
 
 
 def test_the_ancestors_include_the_parent_process() -> None:
-    assert {os.getpid(), os.getppid()} <= pytest_slots._ancestors()
+    ancestors = pytest_slots._ancestors()
+    assert os.getpid() in ancestors
+    assert os.getppid() in ancestors
 
 
 @pytest.mark.parametrize("environ", [{"CI": "true"}, {"TP_TEST_SLOTS": "0"}])

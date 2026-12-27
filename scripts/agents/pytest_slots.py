@@ -103,6 +103,19 @@ def release(slots: list[int]) -> None:
         os.close(fd)
 
 
+def _take(paths: list[Path], needed: int) -> list[int]:
+    """Lock ``needed`` slots now, or none of them."""
+    held: list[int] = []
+    for path in paths:
+        fd = _try_lock(path)
+        if fd is not None:
+            held.append(fd)
+        if len(held) == needed:
+            return held
+    release(held)
+    return []
+
+
 def acquire(
     workers: int,
     *,
@@ -128,14 +141,9 @@ def acquire(
     started = clock()
     announced = False
     while True:
-        held: list[int] = []
-        for path in paths:
-            fd = _try_lock(path)
-            if fd is not None:
-                held.append(fd)
-                if len(held) == needed:
-                    return held
-        release(held)
+        held = _take(paths, needed)
+        if held:
+            return held
         # A test that starts pytest itself would wait for the slot of its own parent.
         if _holders(paths) & (_ancestors() - {os.getpid()}):
             return []
