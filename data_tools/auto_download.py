@@ -574,16 +574,24 @@ def _find_gaps_inside_file(
     column_index = lowered.index("timestamp")
     threshold = pd.Timedelta(days=threshold_days)
 
-    timestamps: list[pd.Timestamp] = []
+    timestamp_parts: list[pd.Series] = []
+    row_count = 0
     for group_index in range(metadata.num_row_groups):
         group = parquet_file.read_row_group(group_index, columns=[columns[column_index]])
-        parsed = pd.to_datetime(group.column(0).to_pandas(), utc=True, errors="coerce").dropna()
-        timestamps.extend(pd.Timestamp(value) for value in parsed)
+        parsed = pd.to_datetime(
+            group.column(0).to_pandas(), utc=True, errors="coerce"
+        ).dropna()
+        timestamp_parts.append(parsed)
+        row_count += len(parsed)
 
-    if len(timestamps) < 2:
+    if row_count < 2:
         return []
 
-    series = pd.Series(pd.to_datetime(sorted(set(timestamps)), utc=True))
+    # Vectorised equivalent of ``sorted(set(timestamps))``: dedupe and order
+    # the whole column without materialising one pd.Timestamp per row. The
+    # final ``pd.to_datetime`` mirrors the old pipeline's normalisation pass.
+    unique_sorted = pd.DatetimeIndex(pd.concat(timestamp_parts)).unique().sort_values()
+    series = pd.Series(pd.to_datetime(unique_sorted, utc=True))
     diffs = series.diff().dropna()
     large = diffs[diffs > threshold]
     gaps: list[InternalGap] = []
