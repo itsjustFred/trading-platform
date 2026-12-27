@@ -46,6 +46,13 @@ Engine notes:
   removed.
 """
 
+import numpy as np
+import pandas as pd
+
+from shared.bar_timing import modal_bar_minutes_by_group
+from shared.strategy_markers import entry_exit_markers
+from shared.trading_start import first_entry_bar
+
 STRATEGY_META = {
     "name": "Post VIX Dip Buy",
     "version": "1.2.1",
@@ -78,13 +85,6 @@ STRATEGY_META = {
         }
     },
 }
-
-import numpy as np
-import pandas as pd
-
-from shared.bar_timing import modal_bar_minutes_by_group
-from shared.strategy_markers import entry_exit_markers
-from shared.trading_start import first_entry_bar
 
 
 def _load_vix_data(start: str | None = None, end: str | None = None) -> pd.Series | None:

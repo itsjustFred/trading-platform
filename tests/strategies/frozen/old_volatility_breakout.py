@@ -49,6 +49,13 @@ Notes on fidelity:
   after the session / on a new day (data gap) is flattened on that bar.
 """
 
+import numpy as np
+import pandas as pd
+
+from shared.bar_timing import clock_exit_signal_mask, modal_bar_minutes
+from shared.strategy_markers import entry_exit_markers
+from shared.trading_start import first_entry_bar
+
 STRATEGY_META = {
     "name": "Volatility Breakout",
     "version": "1.2.1",
@@ -75,13 +82,6 @@ STRATEGY_META = {
         "complexity": "simple",
     },
 }
-
-import numpy as np
-import pandas as pd
-
-from shared.bar_timing import clock_exit_signal_mask, modal_bar_minutes
-from shared.strategy_markers import entry_exit_markers
-from shared.trading_start import first_entry_bar
 
 
 def _wilder_rma(series: pd.Series, length: int) -> pd.Series:
