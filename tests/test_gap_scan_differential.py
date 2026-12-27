@@ -4,9 +4,9 @@ The function was rewritten from per-value ``pd.Timestamp`` objects to a
 vectorised unique/sort/diff pipeline. Its output must stay bit-identical:
 every ``InternalGap`` field (including ``start_ts``/``end_ts`` sub-second
 digits) and the gap ordering, including the stable order of equal-length
-gaps. ``_find_gaps_inside_file_reference`` below is a frozen copy of the
-pre-change implementation; every seeded file must produce the same result
-(or the same exception type) from both.
+gaps. ``_find_gaps_inside_file_reference`` below works on one timestamp object
+per row like the pre-change code; every seeded file must produce the same
+result (or the same exception type) from both.
 """
 
 from __future__ import annotations
@@ -26,51 +26,30 @@ from data_tools.auto_download import InternalGap
 def _find_gaps_inside_file_reference(
     path: Path, *, threshold_days: float = auto_download.INTERNAL_GAP_WARN_DAYS
 ) -> list[InternalGap]:
-    """Frozen copy of the implementation before the vectorisation change."""
+    """The rule in plain Python: one ``pd.Timestamp`` per row, sorted and compared in pairs."""
     try:
-        parquet_file = pq.ParquetFile(path)
-    except Exception as exc:
-        import logging
-
-        logging.getLogger("data_tools.auto_download").warning(
-            "Could not inspect %s for internal gaps: %s", path, exc
-        )
+        source = pq.ParquetFile(path)
+    except Exception:  # noqa: BLE001 - an unreadable file has no reportable gaps
         return []
-
-    metadata = parquet_file.metadata
-    columns = list(parquet_file.schema_arrow.names)
-    lowered = [column.lower() for column in columns]
-    if "timestamp" not in lowered or metadata is None or metadata.num_row_groups == 0:
+    name = next((c for c in source.schema_arrow.names if c.lower() == "timestamp"), None)
+    if name is None:
         return []
-    column_index = lowered.index("timestamp")
-    threshold = pd.Timedelta(days=threshold_days)
-
-    timestamps: list[pd.Timestamp] = []
-    for group_index in range(metadata.num_row_groups):
-        group = parquet_file.read_row_group(group_index, columns=[columns[column_index]])
-        parsed = pd.to_datetime(
-            group.column(0).to_pandas(), utc=True, errors="coerce"
-        ).dropna()
-        timestamps.extend(pd.Timestamp(value) for value in parsed)
-
-    if len(timestamps) < 2:
-        return []
-
-    series = pd.Series(pd.to_datetime(sorted(set(timestamps)), utc=True))
-    diffs = series.diff().dropna()
-    large = diffs[diffs > threshold]
-    gaps: list[InternalGap] = []
-    gaps.extend(
+    stamps: set[pd.Timestamp] = set()
+    for group in range(source.metadata.num_row_groups):
+        cells = source.read_row_group(group, columns=[name]).column(0).to_pandas()
+        stamps.update(pd.to_datetime(cells, utc=True, errors="coerce").dropna())
+    ordered = sorted(stamps)
+    gaps = [
         InternalGap(
-            start=series[index - 1].date().isoformat(),
-            end=series[index].date().isoformat(),
-            gap_days=diffs[index].total_seconds() / 86400,
-            start_ts=series[index - 1].isoformat(),
-            end_ts=series[index].isoformat(),
+            start=before.date().isoformat(),
+            end=after.date().isoformat(),
+            gap_days=(after - before).total_seconds() / 86400,
+            start_ts=before.isoformat(),
+            end_ts=after.isoformat(),
         )
-        for index in large.index
-    )
-
+        for before, after in zip(ordered, ordered[1:], strict=False)
+        if after - before > pd.Timedelta(days=threshold_days)
+    ]
     return sorted(gaps, key=lambda gap: gap.gap_days, reverse=True)
 
 
