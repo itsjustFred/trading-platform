@@ -222,3 +222,13 @@ def test_the_default_timeout_fits_a_foreground_tool_call(monkeypatch: pytest.Mon
     monkeypatch.setattr(wfc, "wait", fake_wait)
     assert wfc.main(["12"]) == 0
     assert seen["timeout"] < 600
+
+
+@pytest.mark.parametrize("arguments", [["--timeout", "-1"], ["--interval", "0"]])
+def test_main_rejects_a_wait_that_cannot_work(
+    arguments: list[str], monkeypatch: pytest.MonkeyPatch
+) -> None:
+    monkeypatch.setattr(wfc, "wait", lambda *args, **kwargs: wfc.EXIT_GREEN)
+    with pytest.raises(SystemExit) as error:
+        wfc.main(["123", *arguments])
+    assert error.value.code == 2
