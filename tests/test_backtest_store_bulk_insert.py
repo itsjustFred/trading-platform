@@ -18,6 +18,7 @@ import pytest
 from sqlalchemy import delete
 from sqlalchemy.exc import StatementError
 
+import shared.backtest_store as backtest_store
 from shared.backtest_store import (
     _BULK_INSERT_CHUNK,
     _scalar_stats_for_save,
@@ -519,3 +520,14 @@ def test_child_insert_statement_count_is_per_chunk_not_per_row(isolated_db) -> N
         "drawings": 1,
         "indicators": 1,
     }
+
+
+def test_a_row_missing_a_column_is_refused(isolated_db, monkeypatch) -> None:
+    """A column added to the model but not to the row builder must not be stored empty."""
+
+    def _rows(backtest_id, result):
+        return iter([{"backtest_id": backtest_id, "time": "2024-01-01"}])
+
+    monkeypatch.setattr(backtest_store, "_equity_rows", _rows)
+    with pytest.raises(ValueError, match=r"equity_points.*equity"):
+        save_result_to_sqlite(_make_result("bt-missing", n_trades=1, n_points=1))
