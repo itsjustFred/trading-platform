@@ -7,6 +7,8 @@ the moved names, so a stale old-spelling read or patch fails loudly with
 ``AttributeError`` instead of silently shadowing the real state.
 """
 
+import unicodedata
+
 # Scalars that were rebound via ``global`` in the pre-move ``viewer.main``.
 # They must only be touched as ``viewer.state._X`` attribute access:
 # ``from viewer.state import <scalar>`` freezes the value at import time and
@@ -49,6 +51,24 @@ def _iter_first_party_python(repo_root):
         yield path
 
 
+def _may_spell_one_of(source: str, names) -> bool:
+    """Whether ``source`` could contain one of the ASCII identifiers ``names``.
+
+    Parsing every file of the repo is the cost of the scans below, and nearly no file
+    names viewer state. Python reads identifiers in their NFKC form, so the source is
+    normalised the same way before the search; a file without a hit cannot match.
+    """
+    normalised = unicodedata.normalize("NFKC", source)
+    return any(name in normalised for name in names)
+
+
+def test_the_name_prefilter_only_drops_sources_that_cannot_match():
+    assert _may_spell_one_of("viewer.main._X = 1\n", {"_X"})
+    assert not _may_spell_one_of("import viewer  # \u2014 a dash\n", {"_X"})
+    # NFKC turns the fullwidth letter into "X", so Python assigns ``_X`` here.
+    assert _may_spell_one_of("viewer.main._\uff38 = 1\n", {"_X"})
+
+
 def test_rebound_state_scalars_never_imported_or_globalized_by_value():
     """Rebound ``viewer.state`` scalars must be attribute-accessed only.
 
@@ -72,7 +92,10 @@ def test_rebound_state_scalars_never_imported_or_globalized_by_value():
     for path in _iter_first_party_python(repo_root):
         rel_parts = path.relative_to(repo_root).parts
         try:
-            tree = ast.parse(path.read_text(encoding="utf-8"))
+            source = path.read_text(encoding="utf-8")
+            if not _may_spell_one_of(source, _REBOUND_STATE_SCALARS):
+                continue
+            tree = ast.parse(source)
         except (OSError, UnicodeDecodeError, SyntaxError):
             continue
         rel = path.relative_to(repo_root)
@@ -160,7 +183,10 @@ def test_state_names_never_assigned_on_other_modules():
     offenders = []
     for path in _iter_first_party_python(repo_root):
         try:
-            tree = ast.parse(path.read_text(encoding="utf-8"))
+            source = path.read_text(encoding="utf-8")
+            if not _may_spell_one_of(source, moved):
+                continue
+            tree = ast.parse(source)
         except (OSError, UnicodeDecodeError, SyntaxError):
             continue
         state_aliases = set()

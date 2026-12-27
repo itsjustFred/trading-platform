@@ -1528,7 +1528,7 @@ def _accounts_env_readers() -> list[str]:
     """
     offenders: list[str] = []
     for module_name, module in list(sys.modules.items()):
-        if module is None or _is_suite_module(module):
+        if module is None:
             continue
         try:
             attributes = list(vars(module).items())
@@ -1545,7 +1545,8 @@ def _accounts_env_readers() -> list[str]:
                 resolved = candidate.resolve()
             except OSError:
                 continue
-            if resolved == REPO_ACCOUNTS_ENV:
+            # Asked last: it resolves the module's path, too slow for thousands of modules.
+            if resolved == REPO_ACCOUNTS_ENV and not _is_suite_module(module):
                 offenders.append(f"{module_name}.{name}")
     return offenders
 
