@@ -198,6 +198,20 @@ def _size_mb(path: Path) -> int:
     return total // 1_000_000
 
 
+def _remove(tree: Worktree, repo: Path, idle_hours: float) -> tuple[str | None, bool]:
+    """Remove the tree; else why it stays, and whether that is an error."""
+    try:
+        # Asked again: work may have started since `main` looked at all worktrees.
+        keep = reason_to_keep(
+            tree, idle_hours=idle_hours, busy=_busy_directories(), now=time.time()
+        )
+        if keep is None:
+            _run(["git", "worktree", "remove", str(tree.path)], repo)
+    except Unknown as exc:
+        return str(exc), True
+    return keep, False
+
+
 def main(argv: list[str] | None = None) -> int:
     parser = argparse.ArgumentParser(description=(__doc__ or "").splitlines()[0])
     parser.add_argument("--apply", action="store_true", help="remove the finished worktrees")
@@ -218,24 +232,15 @@ def main(argv: list[str] | None = None) -> int:
     done_mb = 0
     for tree in trees:
         keep = reason_to_keep(tree, idle_hours=args.idle_hours, busy=busy, now=time.time())
+        size = 0
+        if keep is None:
+            size = _size_mb(tree.path)
+            if args.apply:
+                keep, error = _remove(tree, repo, args.idle_hours)
+                failed = failed or error
         if keep is not None:
             print(f"keep    {tree.path}: {keep}")
             continue
-        size = _size_mb(tree.path)
-        if args.apply:
-            try:
-                # Asked again: work may have started since the scan at the top.
-                keep = reason_to_keep(
-                    tree, idle_hours=args.idle_hours, busy=_busy_directories(), now=time.time()
-                )
-                if keep is not None:
-                    print(f"keep    {tree.path}: {keep}")
-                    continue
-                _run(["git", "worktree", "remove", str(tree.path)], repo)
-            except Unknown as exc:
-                print(f"keep    {tree.path}: {exc}")
-                failed = True
-                continue
         done_mb += size
         print(f"{'removed' if args.apply else 'done   '} {tree.path}: {size} MB")
     print(f"{done_mb} MB {'freed' if args.apply else 'would be freed; --apply removes them'}")
