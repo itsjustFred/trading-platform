@@ -297,12 +297,16 @@ def _is_module_path(dotted: str) -> bool:
 _CACHE_MAX_AGE_SECONDS = 14 * 24 * 3600
 
 
-def _cache_dir() -> Path:
+def _cache_dir() -> Path | None:
     # Not in the checkout: agent worktrees can lie inside the real DATA_DIR, where the
     # sandbox refuses every write. The home directory comes from the user database because
     # conftest points HOME at a directory that is thrown away with the session. Checkouts
     # share the cache; every entry is keyed by content, so they cannot mislead each other.
-    return Path(pwd.getpwuid(os.getuid()).pw_dir) / ".cache" / "tp-live-patch-guard"
+    try:
+        home = pwd.getpwuid(os.getuid()).pw_dir
+    except KeyError:  # a container uid without a user entry
+        return None
+    return Path(home) / ".cache" / "tp-live-patch-guard"
 
 
 def _cache_is_allowed(directory: Path) -> bool:
@@ -330,11 +334,12 @@ class _ScanCache:
         digest = hashlib.sha256(Path(__file__).read_bytes())
         for part in (sys.version, *context):
             digest.update(b"\0" + part.encode())
-        self._path = _cache_dir() / f"{kind}-{digest.hexdigest()}.json"
+        directory = _cache_dir()
+        self._writable = directory is not None and _cache_is_allowed(directory)
+        self._path = (directory or Path()) / f"{kind}-{digest.hexdigest()}.json"
         self._entries: dict[str, list[Any]] = {}
         self._hashes: dict[Path, str] = {}
         self._changed = False
-        self._writable = _cache_is_allowed(self._path)
         if os.environ.get(_RESCAN_ENV) or not self._writable:
             return
         with contextlib.suppress(OSError, ValueError):

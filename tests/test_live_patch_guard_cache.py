@@ -10,6 +10,8 @@ import pytest
 from tests import conftest
 from tests import live_patch_guard as guard
 
+_REAL_CACHE_DIR = guard._cache_dir
+
 
 @pytest.fixture
 def repo(tmp_path: Path, monkeypatch: pytest.MonkeyPatch) -> Path:
@@ -147,3 +149,17 @@ def test_a_cache_inside_the_real_data_dir_is_not_touched(repo, monkeypatch) -> N
     finally:
         del conftest._REAL_DATA_DIR_VIOLATIONS[seen:]
     assert not guard._cache_dir().exists()
+
+
+def test_a_user_without_a_home_directory_gets_a_fresh_scan(repo, monkeypatch) -> None:
+    """A container can run under a uid that the user database does not know."""
+
+    def _unknown(uid: int) -> None:
+        raise KeyError(f"getpwuid(): uid not found: {uid}")
+
+    monkeypatch.setattr(guard, "_cache_dir", _REAL_CACHE_DIR)
+    monkeypatch.setattr(guard.pwd, "getpwuid", _unknown)
+    for _ in range(2):
+        reads, scanned = _reads(monkeypatch)
+        assert "live_runner.daemon.a" in reads
+        assert sorted(scanned) == ["daemon.py", "use.py"]
