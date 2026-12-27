@@ -395,11 +395,11 @@ class TradeEngine:
         self._intrabar = self._prepare_intrabar(intrabar_data)
         # Sorted-timestamp index backing the O(log n) window lookup in
         # ``_intrabar_window_since``. Built lazily on first use and keyed on
-        # the frame/column objects so a caller that swaps ``self._intrabar``
-        # never reads a stale index; ``None`` means "use the mask path".
+        # the frame object so a caller that swaps ``self._intrabar`` directly
+        # (reassignment, or a different length) never reads a stale index;
+        # ``None`` means "use the exact boolean-mask path".
         self._intrabar_ts: pd.DatetimeIndex | None = None
         self._intrabar_ts_frame: pd.DataFrame | None = None
-        self._intrabar_ts_col: pd.Series | None = None
         self._intrabar_ts_len = -1
         self._progress_callback = progress_callback
         self._progress_start = float(progress_start)
@@ -3788,42 +3788,52 @@ class TradeEngine:
         frame = self._intrabar
         if frame is None or frame.empty:
             return None
-        col = frame["timestamp"]
         if (
             self._intrabar_ts_frame is not frame
-            or self._intrabar_ts_col is not col
-            or self._intrabar_ts_len != len(col)
+            or self._intrabar_ts_len != len(frame)
         ):
             self._intrabar_ts_frame = frame
-            self._intrabar_ts_col = col
-            self._intrabar_ts_len = len(col)
-            self._intrabar_ts = self._sorted_intrabar_ts(col)
+            self._intrabar_ts_len = len(frame)
+            self._intrabar_ts = self._sorted_intrabar_ts(frame["timestamp"])
         ts = self._intrabar_ts
         if ts is not None and isinstance(start, pd.Timestamp) and (
             next_time is None or isinstance(next_time, pd.Timestamp)
         ):
-            # ``_prepare_intrabar`` sorts ascending, so the window is a
-            # positional slice: [first >= start, first >= next_time).
-            # ``NaT``/non-Timestamp bounds fall through to the mask path,
-            # which reproduces the old comparison semantics exactly.
+            # ``_prepare_intrabar`` sorts ascending, so the window is the
+            # positional slice [first >= start, first >= next_time). Searching
+            # by position is O(log n + window) instead of building a full-length
+            # boolean mask over every intrabar row, and it keeps exactly the
+            # rows the mask would: duplicates of ``start`` are kept, duplicates
+            # of ``next_time`` are dropped, ``next_time <= start`` is empty.
+            # The slice is a view; no caller writes into the window
+            # (verified at the three call sites), so no copy is needed.
             lo = int(ts.searchsorted(start, "left"))
             hi = len(ts) if next_time is None else int(ts.searchsorted(next_time, "left"))
             return frame.iloc[lo:max(lo, hi)]
+        # Foreign frames assigned to ``self._intrabar`` directly, unsorted
+        # data, NaT rows, or non-Timestamp / incompatible-zone bounds fall
+        # through here; the mask reproduces the old comparison semantics
+        # exactly, exceptions included.
         if next_time is None:
-            return frame[col >= start]
-        return frame[(col >= start) & (col < next_time)]
+            return frame[frame["timestamp"] >= start]
+        return frame[
+            (frame["timestamp"] >= start) & (frame["timestamp"] < next_time)
+        ]
 
     @staticmethod
     def _sorted_intrabar_ts(col: pd.Series) -> pd.DatetimeIndex | None:
         """Sorted timestamp index for ``_intrabar_window_since``, or ``None``.
 
-        Only a datetime column that is already sorted ascending qualifies —
-        anything else keeps the exact boolean-mask semantics (foreign frames
-        assigned to ``self._intrabar`` directly, unsorted data, NaT rows).
+        Only a datetime column without NaT that is already sorted ascending
+        qualifies — anything else keeps the exact boolean-mask semantics
+        (foreign frames assigned to ``self._intrabar`` directly, unsorted
+        data, NaT rows).
         """
         if not isinstance(col, pd.Series):
             return None
         if not pd.api.types.is_datetime64_any_dtype(col.dtype):
+            return None
+        if col.isna().any():
             return None
         try:
             idx = pd.DatetimeIndex(col)

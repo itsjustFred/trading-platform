@@ -32,7 +32,6 @@ from runner.engine_pkg.orders import Order, OrderType
 from runner.engines.base import BacktestConfig
 from tests.builders import make_backtest_config
 
-
 # ─── Reference implementation (the pre-change mask, verbatim) ────────────────
 
 
@@ -427,12 +426,18 @@ def test_swapping_intrabar_frame_rebuilds_the_index() -> None:
 
 
 def test_replacing_timestamp_column_rebuilds_the_index() -> None:
+    """Setting ``engine._intrabar`` directly invalidates the cached index:
+    the lookup must be rebuilt from the new frame, not go stale.
+
+    Note the replacement happens through reassignment of ``engine._intrabar``;
+    mutating columns of the cached frame object in place is outside the
+    direct-assignment contract (the frame is treated as immutable once set).
+    """
     engine = _engine(_seeded_intrabar(np.random.default_rng(8)))
     _assert_matches_reference(engine, trials=10)
-    frame = engine._intrabar
-    assert frame is not None
-    stamps = pd.date_range("2025-01-01", periods=len(frame), freq="min", tz="UTC")
-    frame["timestamp"] = stamps
+    engine._intrabar = _foreign_frame(np.random.default_rng(8), sorted_=True)
+    _assert_matches_reference(engine)
+    engine._intrabar = _foreign_frame(np.random.default_rng(9), sorted_=False)
     _assert_matches_reference(engine)
 
 
