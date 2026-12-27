@@ -694,6 +694,10 @@ def _enforce_env_allowlist() -> None:
             os.environ.pop("USERPROFILE", None)
 
 
+# Read before the sweep: they steer this run's place in the queue, no test may see them.
+_TEST_SLOT_SETTINGS = {
+    name: os.environ[name] for name in ("CI", "TP_TEST_SLOTS", "TP_TEST_SLOT_WAIT") if name in os.environ
+}
 _enforce_env_allowlist()
 SANDBOX_HOME.mkdir(parents=True, exist_ok=True)
 # Holds the ``sitecustomize`` a sandboxed child imports at startup - inside the session sandbox,
@@ -1470,6 +1474,23 @@ def diff_snapshots(
 _REPO_TREES_BEFORE: dict[str, dict[str, tuple[int, int]]] = {}
 
 
+#: Held until this process ends; closing them would hand the cores to the next run.
+_TEST_SLOTS: list[int] = []
+
+
+def _wait_for_test_slots(config: pytest.Config) -> None:
+    """Queue for cores behind the other test runs of this machine (scripts/agents/pytest_slots.py)."""
+    if _CHILD_PROCESS or config.option.collectonly:
+        return
+    from scripts.agents import pytest_slots
+
+    workers = getattr(config.option, "numprocesses", None)  # absent without pytest-xdist
+    _TEST_SLOTS.extend(pytest_slots.acquire(workers or 1, environ=_TEST_SLOT_SETTINGS))
+    if _TEST_SLOTS:
+        # The live daemon and the agents themselves go first.
+        os.nice(10)
+
+
 def pytest_configure(config: pytest.Config) -> None:
     # G28 patch guard: install the session-level MonkeyPatch recorder before
     # any fixture runs - autouse fixtures execute in name order, so a
@@ -1481,6 +1502,7 @@ def pytest_configure(config: pytest.Config) -> None:
     # Controller only: xdist workers would each snapshot a tree the others are racing against.
     if hasattr(config, "workerinput"):
         return
+    _wait_for_test_slots(config)
     global _REPO_TREES_BEFORE
     _REPO_TREES_BEFORE = {str(root): snapshot_tree(root) for root in WATCHED_REPO_DIRS}
 
