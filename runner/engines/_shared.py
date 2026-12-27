@@ -167,7 +167,7 @@ def _read_bar_cell(row: Any, column: str, raw: Any) -> float | None:
         # without the generic coercion: this runs several times per bar.
         if math.isfinite(raw):
             return float(raw)
-        if raw != raw:
+        if math.isnan(raw):
             return None
         raise _bar_price_error(column, row, raw)
     if is_bool_value(raw):

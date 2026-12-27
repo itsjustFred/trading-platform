@@ -170,7 +170,6 @@ class BarRowSource:
         i = row._i
         cols = self.cols
         other_is_object = other.dtype == object
-        other_getitem = other.__getitem__
         other_index = other.index
         data: dict[Any, Any] = {}
         for key in union:
@@ -180,13 +179,11 @@ class BarRowSource:
             # ``this`` unless ``this`` isna there.
             if key in cols:
                 value = cols[key][i]
-                if key in other_index and _scalar_isna(value):
-                    raw = other_getitem(key)
-                    value = raw if other_is_object else _box_signal_value(raw)
-            else:
-                raw = other_getitem(key)
-                value = raw if other_is_object else _box_signal_value(raw)
-            data[key] = value
+                if key not in other_index or not _scalar_isna(value):
+                    data[key] = value
+                    continue
+            raw = other[key]
+            data[key] = raw if other_is_object else _box_signal_value(raw)
         return MergedRow(data, union, row.name, self.ask_columns)
 
 

@@ -543,6 +543,42 @@ def test_fast_row_path_actually_engaged():
     assert engine._bar_row_source is not None
 
 
+def test_loop_reads_every_bar_through_the_fast_row(monkeypatch):
+    """The loop itself must use the fast rows, not only build their source."""
+    data, strategy, cfg, _, _ = _scenario_long_market()
+    served: list[int] = []
+    original = BarRowSource.row
+
+    def _spy(self, i):
+        served.append(i)
+        return original(self, i)
+
+    monkeypatch.setattr(BarRowSource, "row", _spy)
+    TradeEngine(cfg, symbol="TEST").run(data, strategy)
+    assert served == list(range(len(data)))
+
+
+@pytest.mark.parametrize(
+    "wrong",
+    [lambda s: s.to_numpy().astype("float32"), lambda s: s.to_numpy() + 1.0],
+    ids=["other_type", "other_value"],
+)
+def test_unfaithful_column_keeps_the_pandas_rows(monkeypatch, wrong):
+    """A column array that disagrees with ``iloc`` on row 0 is refused, and the
+    run then falls back to pandas rows with the same result."""
+    data, strategy, cfg, _, _ = _scenario_long_market()
+    expected = _run_engine(cfg, True, data, strategy)
+    original = BarRowSource._column_values
+
+    def _values(series):
+        return wrong(series) if series.name == "close" else original(series)
+
+    monkeypatch.setattr(BarRowSource, "_column_values", staticmethod(_values))
+    with pytest.raises(UnsupportedFrameError, match="close"):
+        BarRowSource(data, ask_columns=(), signals_unique=True)
+    assert _run_engine(cfg, False, data, strategy) == expected
+
+
 # ─── corrupt cells: identical refusal text on both paths ─────────────────────
 
 
@@ -657,7 +693,8 @@ def test_bar_row_matches_series_cells():
         assert dict(row.items()).keys() == dict(series.items()).keys()
         for (k1, v1), (k2, v2) in zip(row.items(), series.items(), strict=False):
             assert k1 == k2
-            assert type(v1) is type(v2) and repr(v1) == repr(v2)
+            assert type(v1) is type(v2)
+            assert repr(v1) == repr(v2)
         assert repr(list(row)) == repr(list(series))
         assert len(row) == len(series)
         assert row["timestamp"] is series["timestamp"] or row["timestamp"] == series["timestamp"]
@@ -817,6 +854,13 @@ def test_iso_utc_column_matches_scalar(unit: str):
     assert iso_utc_column(values) == [to_iso_utc(v) for v in values]
 
 
+def test_iso_utc_column_at_the_ends_of_the_calendar():
+    values = pd.Series(
+        pd.DatetimeIndex(np.array(["0001-01-01", "9999-12-31T23:59:59"], "M8[s]"), tz="UTC")
+    )
+    assert iso_utc_column(values) == [to_iso_utc(v) for v in values]
+
+
 @pytest.mark.parametrize(
     "values",
     [
@@ -844,11 +888,13 @@ def test_sub_second_run_identical():
 @pytest.mark.parametrize("kind", [float, np.float64])
 def test_bar_price_float_cells(kind):
     price = bar_price({"close": kind(1.25)}, "close")
-    assert price == 1.25 and type(price) is float
+    assert price == 1.25
+    assert type(price) is float
     assert math.isnan(bar_price({"close": kind("nan")}, "close"))
     for bad in ("inf", "-inf"):
+        row = {"close": kind(bad)}
         with pytest.raises(ValueError, match="close"):
-            bar_price({"close": kind(bad)}, "close")
+            bar_price(row, "close")
 
 
 def test_indicator_series_points():
@@ -864,7 +910,8 @@ def test_indicator_series_points():
         },
         data,
     )
-    points = {s.name: [(p["time"], p["value"]) for p in _plain(s)["data"]] for s in series}
+    points = {s.name: [(p["time"], p["value"]) for p in s.data] for s in series}
+    assert {type(value) for named in points.values() for _, value in named} == {float}
     assert points == {
         "gaps": [(times[0], 1.0), (times[2], 3.0), (times[3], 4.0)],
         "ints": [(times[0], 2.0), (times[2], 1.0)],
