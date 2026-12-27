@@ -11,6 +11,7 @@ result (or the same exception type) from both.
 
 from __future__ import annotations
 
+import itertools
 import random
 from pathlib import Path
 
@@ -47,7 +48,7 @@ def _find_gaps_inside_file_reference(
             start_ts=before.isoformat(),
             end_ts=after.isoformat(),
         )
-        for before, after in zip(ordered, ordered[1:], strict=False)
+        for before, after in itertools.pairwise(ordered)
         if after - before > pd.Timedelta(days=threshold_days)
     ]
     return sorted(gaps, key=lambda gap: gap.gap_days, reverse=True)
