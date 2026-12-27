@@ -346,7 +346,7 @@ def generate_signals(df: pd.DataFrame, params: dict | None = None):
 
     bull_candle = close > open_
 
-    # Read-only cells taken once before the loop; the loop itself is untouched.
+    # Read-only cells taken once before the loop; the loop's decisions are unchanged.
     active_a = active.to_numpy(dtype=bool)
     rsi_a = rsi.to_numpy(dtype=float)
     vwap_a = vwap.to_numpy(dtype=float)

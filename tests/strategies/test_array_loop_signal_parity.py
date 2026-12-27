@@ -18,6 +18,8 @@ CHANNEL_OLD = pc.load_frozen("old_channel_breakout")
 CHANNEL_NEW = importlib.import_module("strategies.channel_breakout.channel_breakout")
 VIX_OLD = pc.load_frozen("old_post_vix_dip_buy")
 VIX_NEW = importlib.import_module("strategies.post_vix_dip_buy.post_vix_dip_buy")
+VOLATILITY_OLD = pc.load_frozen("old_volatility_breakout")
+VOLATILITY_NEW = importlib.import_module("strategies.volatility_breakout.volatility_breakout")
 
 FAST = {"ema_period": 20, "min_gap_size": 0.01}
 
@@ -216,3 +218,93 @@ def test_short_frames(vix, old, new, size: int) -> None:
     pc.assert_same_outcome(
         lambda: old.generate_signals(df, {}), lambda: new.generate_signals(df, {})
     )
+
+
+# ─── Prices that land exactly on a level ─────────────────────────────────────
+
+
+def _tied_walk(seed: int, freq: str = "15min", days: int = 14) -> pd.DataFrame:
+    """Whole-number prices in a narrow band: closes meet channels, stops, EMA and VWAP exactly."""
+    stamps = pc.session_timestamps(pc.weekdays("2024-03-04", days), freq=freq)
+    rng = np.random.default_rng(seed)
+    closes = 100.0 + np.cumsum(rng.choice([-1, 0, 0, 1], size=len(stamps)))
+    df = pc.make_ohlcv_frame(stamps, closes, spread=0.0, seed=seed)
+    day = pd.factorize(stamps.tz_convert("America/New_York").date)[0]
+    first = np.r_[False, day[1:] != day[:-1]]
+    df.loc[first, "open"] = df.loc[first, "close"]
+    df["high"] = df[["open", "close"]].max(axis=1)
+    df["low"] = df[["open", "close"]].min(axis=1)
+    df["volume"] = 1.0
+    return df
+
+
+@pytest.mark.parametrize(
+    "params",
+    [
+        {"use_gap_filter": False, "use_ema_filter": False},
+        {"use_gap_filter": False, "use_ema_filter": False, "use_channel_exit": False,
+         "use_ema_exit": True, "ema_period": 1, "atr_multiplier": 50.0},
+        {"use_gap_filter": False, "use_ema_filter": False, "use_channel_exit": False,
+         "use_fixed_stop_loss": True, "stop_loss_amount": 40.0, "atr_multiplier": 50.0},
+    ],
+)
+def test_channel_breakout_ties(params: dict) -> None:
+    traded = 0
+    for seed in range(12):
+        df = _tied_walk(seed)
+        new = CHANNEL_NEW.generate_signals(df, params)
+        pc.assert_signal_outputs_equal(CHANNEL_OLD.generate_signals(df, params), new)
+        traded += int(new[0].sum())
+    assert traded > 20
+
+
+def test_channel_breakout_refuses_a_close_on_the_ema() -> None:
+    """With a period of 1 the EMA is the close itself, so the strict filter lets nothing in."""
+    params = {"use_gap_filter": False, "use_ema_filter": True, "ema_period": 1}
+    for seed in range(4):
+        df = _tied_walk(seed)
+        new = CHANNEL_NEW.generate_signals(df, params)
+        pc.assert_signal_outputs_equal(CHANNEL_OLD.generate_signals(df, params), new)
+        assert not new[0].any()
+
+
+@pytest.mark.parametrize("orb", [True, False])
+def test_post_vix_ties(vix, orb: bool) -> None:
+    params = {**VIX_BASE, "rsi_oversold": 90.0, "stop_pct": 1.0, "profit_pct": 2.0,
+              "use_orb_mode": orb}
+    traded = 0
+    for seed in range(16):
+        df = _tied_walk(seed)
+        new = VIX_NEW.generate_signals(df, params)
+        pc.assert_signal_outputs_equal(VIX_OLD.generate_signals(df, params), new)
+        traded += int(new[0].sum())
+    assert traded > 20
+
+
+@pytest.mark.parametrize(("force_close", "atr_mult"), [(0, 1.0), (60, 1.0), (60, 0.2)])
+def test_volatility_breakout_ties(force_close: int, atr_mult: float) -> None:
+    params = {"atr_period": 1, "daily_atr_period": 1, "atr_mult": atr_mult,
+              "force_close_in_min": force_close}
+    traded = 0
+    for seed in range(24):
+        df = _tied_walk(seed)
+        new = VOLATILITY_NEW.generate_signals(df, params)
+        pc.assert_signal_outputs_equal(VOLATILITY_OLD.generate_signals(df, params), new)
+        traded += int(new[0].sum())
+    assert traded > 20
+
+
+@pytest.mark.parametrize("strategy", ["channel", "vix", "volatility"])
+def test_the_first_bar_after_the_warm_up_may_enter(vix, strategy: str) -> None:
+    old, new, params = {
+        "channel": (CHANNEL_OLD, CHANNEL_NEW, {"use_gap_filter": False, "use_ema_filter": False}),
+        "vix": (VIX_OLD, VIX_NEW, {**VIX_BASE, "rsi_oversold": 90.0}),
+        "volatility": (VOLATILITY_OLD, VOLATILITY_NEW, {"daily_atr_period": 1, "atr_mult": 0.2}),
+    }[strategy]
+    df = _tied_walk(3)
+    entries = old.generate_signals(df, params)[0]
+    first = int(np.flatnonzero(entries)[-1])
+    df.attrs["trading_start"] = df["timestamp"].iloc[first].tz_convert("UTC").isoformat()
+    result = new.generate_signals(df, params)
+    pc.assert_signal_outputs_equal(old.generate_signals(df, params), result)
+    assert int(np.flatnonzero(result[0])[0]) == first
