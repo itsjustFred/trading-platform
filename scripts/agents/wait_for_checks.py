@@ -39,10 +39,10 @@ EXIT_FAILED = 1
 EXIT_NO_ANSWER = 2
 EXIT_STILL_RUNNING = 3
 
-#: The check the ruleset on main requires. Its job starts only after the other Python
-#: jobs, so it is missing from the list until then: "nothing is running" does not mean
-#: "finished" as long as it has not reported.
-REQUIRED_CHECKS = ("Python ubuntu-latest",)
+#: The checks the ruleset on main requires (``gh api repos/OWNER/REPO/rules/branches/main``).
+#: The Python one starts only after the other Python jobs, so it is missing from the list
+#: until then: "nothing is running" does not mean "finished" while one has not reported.
+REQUIRED_CHECKS = ("Python ubuntu-latest", "Frontend focused checks", "gitleaks")
 
 _PASSING = frozenset({"SUCCESS", "NEUTRAL", "SKIPPED"})
 _RUNNING_STATES = frozenset({"PENDING", "EXPECTED"})

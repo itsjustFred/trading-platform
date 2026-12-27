@@ -10,7 +10,8 @@ import pytest
 
 from scripts.agents import wait_for_checks as wfc
 
-REQUIRED = wfc.REQUIRED_CHECKS[0]
+REQUIRED = "Python ubuntu-latest"
+OTHER_REQUIRED = ("Frontend focused checks", "gitleaks")
 
 
 class _World:
@@ -43,7 +44,10 @@ class _World:
 
 
 def _state(head: str = "a" * 40, **checks: str | None) -> tuple[str, list[wfc.Check]]:
+    """Checks by name; ``required`` names one required check and passes the others."""
     named = {REQUIRED if name == "required" else name: value for name, value in checks.items()}
+    if "required" in checks:
+        named.update(dict.fromkeys(OTHER_REQUIRED, "SUCCESS"))
     return head, [wfc.Check(name, value) for name, value in named.items()]
 
 
@@ -54,7 +58,7 @@ def test_returns_green_once_two_reads_agree() -> None:
     world = _World(GREEN)
     assert world.wait() == wfc.EXIT_GREEN
     assert world.now == 15.0
-    assert "GREEN: 3 checks" in world.output
+    assert "GREEN: 5 checks" in world.output
 
 
 def test_a_failure_ends_the_wait_while_other_checks_still_run() -> None:
@@ -83,6 +87,14 @@ def test_a_missing_required_check_is_never_green() -> None:
     world = _World(_state(tests="SUCCESS"))
     assert world.wait() == wfc.EXIT_STILL_RUNNING
     assert f"{REQUIRED} (not started)" in world.output
+
+
+@pytest.mark.parametrize("missing", [REQUIRED, *OTHER_REQUIRED])
+def test_every_check_the_ruleset_requires_is_waited_for(missing: str) -> None:
+    head, checks = GREEN
+    world = _World((head, [check for check in checks if check.name != missing]))
+    assert world.wait() == wfc.EXIT_STILL_RUNNING
+    assert f"{missing} (not started)" in world.output
 
 
 def test_no_checks_at_all_is_never_green() -> None:
@@ -205,9 +217,9 @@ def test_parse_picks_the_run_that_counts(
     assert wfc.parse_checks(rollup) == [wfc.Check("mutate", expected)]
 
 
-def test_the_required_check_exists_in_the_ci_workflow() -> None:
-    workflow = Path(__file__).resolve().parents[1] / ".github" / "workflows" / "ci.yml"
-    text = workflow.read_text(encoding="utf-8")
+def test_the_required_checks_exist_in_the_workflows() -> None:
+    workflows = Path(__file__).resolve().parents[1] / ".github" / "workflows"
+    text = "\n".join(path.read_text(encoding="utf-8") for path in workflows.glob("*.yml"))
     for name in wfc.REQUIRED_CHECKS:
         assert f"name: {name}\n" in text
 
