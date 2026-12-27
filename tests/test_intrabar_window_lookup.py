@@ -417,6 +417,20 @@ def test_foreign_frame_with_nat_and_non_datetime_ts_falls_back() -> None:
     _assert_matches_reference(engine)
 
 
+def test_fallback_keeps_the_exact_window_borders() -> None:
+    """The first border belongs to the window, the last one does not."""
+    stamps = pd.date_range("2024-03-01", periods=6, freq="min", tz="UTC")
+    frame = pd.DataFrame({"timestamp": stamps, "close": np.arange(6.0)})
+    frame.loc[5, "timestamp"] = pd.NaT  # forces the comparison path
+    engine = _engine()
+    engine._intrabar = frame
+    tail = engine._intrabar_window_since(stamps[2], None)
+    window = engine._intrabar_window_since(stamps[1], stamps[3])
+    assert engine._intrabar_ts is None
+    assert tail is not None and tail["close"].tolist() == [2.0, 3.0, 4.0]
+    assert window is not None and window["close"].tolist() == [1.0, 2.0]
+
+
 def test_swapping_intrabar_frame_rebuilds_the_index() -> None:
     engine = _engine(_seeded_intrabar(np.random.default_rng(5)))
     _assert_matches_reference(engine, trials=10)
