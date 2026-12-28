@@ -26,7 +26,11 @@ from pydantic import ValidationError
 from data_tools.auto_download import ensure_backtest_data
 from runner.agent_process import build_backtest_child_env
 from runner.approval_gate import require_generated_strategy_approval
-from runner.daily_equity import attach_daily_equity
+from runner.daily_equity import (
+    apply_equity_resolution,
+    attach_daily_equity,
+    check_equity_resolution,
+)
 from runner.engines.base import (
     native_strategy_parameter_errors,
     resolve_legacy_max_position_kwarg,
@@ -70,7 +74,11 @@ from runner.stats import merge_canonical_stats
 from shared import backtest_store, loaded_code, ohlcv_store
 from shared.constants import DATA_DIR, GRID_TIMEFRAME_ALIASES, normalize_timeframe
 from shared.logging import ensure_log_dir, get_logger
-from shared.models import BacktestResult, StrategyType
+from shared.models import (
+    EQUITY_STORAGE_META_KEY,
+    BacktestResult,
+    StrategyType,
+)
 from shared.strategy_registry import detect_strategy_type
 
 GRID_SYMBOLS = ["XAUUSD", "SP500", "NAS100", "EURUSD", "USDJPY", "OIL"]
@@ -259,6 +267,9 @@ def build_cli_command(
         cmd.extend(["--data-dir", data_dir])
     if not save_sqlite:
         cmd.append("--skip-sqlite")
+    # The child always saves every bar: the parent recomputes the stats with
+    # the venue context and only then applies the requested resolution.
+    cmd.extend(["--equity-resolution", "full"])
     if keep_indicators:
         cmd.append("--keep-indicators")
     if result_id:
@@ -413,6 +424,7 @@ def _stamp_cell_identity(
     *,
     data_root: str = "",
     save_sqlite: bool = False,
+    equity_resolution: str = "daily",
 ) -> bool | None:
     """Write a cell's identity into its persisted artifact.
 
@@ -451,6 +463,7 @@ def _stamp_cell_identity(
             timeframe=config["timeframe"],
         )
         merge_canonical_stats(backtest_result)
+        apply_equity_resolution(backtest_result, equity_resolution)
         backtest_store.save(backtest_result, path=path, sqlite=save_sqlite)
     except backtest_store.BacktestSqlitePersistError as exc:
         logger.warning("Stamped %s, but its SQLite row was not written: %s", path, exc)
@@ -567,6 +580,7 @@ def _reuse_existing_cell_result(
                 "reused_unpinned": True,
             }
             existing_meta = backtest_result.meta.data
+        apply_equity_resolution(backtest_result, request.equity_resolution)
         backtest_result.save(path)
         result.update(read_backtest_stats(path))
         # Routing provenance lives on the artifact (``pin_fallback``
@@ -689,6 +703,10 @@ def _stale_cell_reason(
     if (backtest_result.meta.data or {}).get(COLLECTED_KEY):
         # Reuse recomputes the stats, and this artifact lacks the bar-level curve.
         return "collected from GitHub Actions without its bar-level equity curve"
+    if request.equity_resolution == "full" and (backtest_result.meta.data or {}).get(
+        EQUITY_STORAGE_META_KEY
+    ):
+        return "its equity curve was saved daily and every bar is requested"
     if identity["config"]["strategy_sha256"] is None:
         # Two unknown sources compare equal, but unknown is not unchanged.
         return "the strategy source could not be read; pass the strategy as a file path"
@@ -717,6 +735,7 @@ class CellRequest:
     skip_existing: bool = False
     save_sqlite: bool = True
     keep_indicators: bool = False
+    equity_resolution: str = "daily"
     max_position_pct: float | None = None
     #: #431 rule set, already normalised (``None`` = rule-free). Part of the
     #: cell identity, the job spec and the legacy ``EngineRunRequest`` alike.
@@ -913,6 +932,7 @@ def _finalize_cell_artifact(
 
 def _save_cell_artifact(backtest_result: BacktestResult, request: CellRequest) -> bool:
     """Persist a cell artifact; False when only its SQLite row is missing."""
+    apply_equity_resolution(backtest_result, request.equity_resolution)
     # Save to the exact path the cell record reports (result["output"]), so the
     # persisted artifact and the grid row can never diverge.
     try:
@@ -1162,6 +1182,7 @@ def run_one_backtest(
     keep_indicators: bool = False,
     rules: RuleSetInput = None,
     load_result: CellResultLoader | None = None,
+    equity_resolution: str = "daily",
 ) -> dict[str, Any]:
     # start/end are resolve-or-detect as a pair: _resolve_dates_for_equity fills
     # both-or-neither from the same detection, so the reported window and the
@@ -1185,6 +1206,7 @@ def run_one_backtest(
         skip_existing=skip_existing,
         save_sqlite=save_sqlite,
         keep_indicators=keep_indicators,
+        equity_resolution=equity_resolution,
         rules=normalize_rule_set(rules),
         load_result=load_result,
     )
@@ -1263,6 +1285,7 @@ def run_one_backtest(
                 extra_meta={"subprocess_unpinned": True},
                 data_root=data_dir,
                 save_sqlite=save_sqlite,
+                equity_resolution=equity_resolution,
             )
             if sqlite_persisted is None:
                 result["status"] = "failed"
@@ -1433,6 +1456,7 @@ def run_backtest_grid(
     max_position_pct: float | None = None,
     rules: RuleSetInput = None,
     load_result: CellResultLoader | None = None,
+    equity_resolution: str = "daily",
 ) -> dict[str, Any]:
     """Run one strategy across every symbol/timeframe combination.
 
@@ -1454,6 +1478,7 @@ def run_backtest_grid(
     it has verified against both.
     """
     refuse_loader_in_subprocess(load_result, use_subprocess)
+    check_equity_resolution(equity_resolution)
     max_position_exposure_pct = resolve_legacy_max_position_kwarg(
         max_position_exposure_pct,
         max_position_pct,
@@ -1528,6 +1553,7 @@ def run_backtest_grid(
             "use_subprocess": use_subprocess,
             "save_sqlite": save_sqlite,
             "keep_indicators": keep_indicators,
+            "equity_resolution": equity_resolution,
             "rules": rule_set,
             "load_result": load_result,
         }

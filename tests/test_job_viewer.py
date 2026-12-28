@@ -141,6 +141,8 @@ def _cli_namespace(**overrides: Any) -> SimpleNamespace:
         "result_id": "",
         "skip_sqlite": True,
         "keep_indicators": False,
+        # The differentials below compare every bar against ``run_job``.
+        "equity_resolution": "full",
         "progress_stdout": False,
         "params": json.dumps(_VIEWER_PARAMS),
         "data_dir": "",
@@ -1508,3 +1510,28 @@ def test_job_viewer_survives_a_sqlite_persist_failure(store, tmp_path, monkeypat
     assert any(
         record.getMessage().startswith("Saved to: ") for record in records
     )
+
+
+@pytest.mark.parametrize("resolution", ["daily", "full"])
+def test_cmd_run_stores_the_requested_equity_resolution(store, tmp_path, resolution):
+    """The stored curve follows ``--equity-resolution``; the stats never do."""
+    data_root, _sha = store
+    outputs = {}
+    for name in (resolution, "full"):
+        output = tmp_path / f"{name}-{len(outputs)}.json"
+        cmd_run(
+            _cli_namespace(
+                data_dir=str(data_root), output=str(output), equity_resolution=name
+            )
+        )
+        outputs[len(outputs)] = BacktestResult.load(output)
+    stored, full = outputs[0], outputs[1]
+
+    days = {point.time[:10] for point in full.equity_curve}
+    assert len(full.equity_curve) > len(days) + 1
+    if resolution == "full":
+        assert _equity_signature(stored) == _equity_signature(full)
+    else:
+        assert len(stored.equity_curve) <= len(days) + 1
+        assert set(_equity_signature(stored)) <= set(_equity_signature(full))
+    assert stored.stats == full.stats

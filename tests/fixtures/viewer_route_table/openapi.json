@@ -313,6 +313,20 @@
       "default": "1d",
       "title": "Timeframe",
       "type": "string"
+     },
+     "equity_resolution": {
+      "type": "string",
+      "enum": [
+       "daily",
+       "full"
+      ],
+      "title": "Equity Resolution",
+      "default": "daily"
+     },
+     "keep_indicators": {
+      "type": "boolean",
+      "title": "Keep Indicators",
+      "default": false
      }
     },
     "required": [

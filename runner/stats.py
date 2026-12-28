@@ -26,7 +26,13 @@ from scipy.stats import ttest_1samp
 
 from shared import venue_calendar
 from shared.constants import DATA_DIR
-from shared.models import BacktestResult, BacktestStats, EquityPoint, Trade
+from shared.models import (
+    EQUITY_STORAGE_META_KEY,
+    BacktestResult,
+    BacktestStats,
+    EquityPoint,
+    Trade,
+)
 from shared.ohlcv_store import DatasetEntry
 
 logger = logging.getLogger(__name__)
@@ -690,7 +696,14 @@ def record_data_dir(result: BacktestResult, data_dir: str | Path) -> None:
 def compute_stats_for_result(
     result: BacktestResult, risk_free_rate: float = DEFAULT_RISK_FREE_RATE
 ) -> dict[str, Any]:
-    """Convenience: compute stats from a BacktestResult."""
+    """Convenience: compute stats from a BacktestResult.
+
+    A result whose curve was compacted for storage returns its stored stats:
+    they were computed from the full curve, and recomputing them from the
+    daily one would shrink the drawdown and could lose a ruin.
+    """
+    if (result.meta.data or {}).get(EQUITY_STORAGE_META_KEY):
+        return dict(result.stats or {})
     return compute_stats(
         trades=result.trades,
         initial_capital=result.meta.initial_capital,

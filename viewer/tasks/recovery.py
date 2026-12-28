@@ -125,6 +125,9 @@ class BacktestRecoveryParameters(BaseModel):
     # #431: the request's rule set in the ``BacktestRuleSet`` shape
     # (``BacktestRunRequest`` re-validates it on recovery).
     rules: dict[str, Any] | None = None
+    # What the saved backtest keeps (``BacktestRunRequest`` re-validates).
+    equity_resolution: str = "daily"
+    keep_indicators: bool = False
 
     @field_validator(
         "capital",
@@ -373,6 +376,9 @@ def backtest_request_from_recovery_spec(
             payload, "slippage_default_bps"
         ),
         rules=payload.get("rules"),
+        # Absent on specs stored before these options existed.
+        equity_resolution=str(payload.get("equity_resolution") or "daily"),
+        keep_indicators=_helpers()._recovery_bool(payload, "keep_indicators"),
     )
 
 

@@ -11,7 +11,12 @@ import pandas as pd
 
 from shared import ohlcv_store
 from shared.logging import get_logger
-from shared.models import BacktestResult, EquityPoint, Trade
+from shared.models import (
+    EQUITY_STORAGE_META_KEY,
+    BacktestResult,
+    EquityPoint,
+    Trade,
+)
 
 logger = get_logger("runner.daily_equity")
 
@@ -56,6 +61,9 @@ DAILY_EQUITY_META_KEYS = (
     "window_start_basis",
     ENGINE_CURVE_RECONCILIATION_KEY,
 )
+
+#: How much of the equity curve a saved backtest keeps.
+EQUITY_RESOLUTIONS = ("daily", "full")
 
 WindowStartBasis = Literal["engine", "net_ledger", "ledger_only", "initial_capital"]
 
@@ -1008,4 +1016,56 @@ def attach_daily_equity(
     result.equity_curve = daily_points
     _attach_daily_stats(result, daily_returns, equity_frequency="daily")
 
+    return result
+
+
+def compact_equity_for_storage(result: BacktestResult) -> BacktestResult:
+    """Reduce ``result.equity_curve`` to what a saved daily backtest keeps.
+
+    Kept: the first point, the last point of each UTC day and the first
+    non-positive point (ruin that recovers within its day must stay visible).
+    Call it after the stats are computed, right before persisting: a curve
+    that lost points is marked so nothing recomputes stats from it. A curve
+    with an unreadable timestamp is left whole.
+    """
+    curve = result.equity_curve
+    last_of_day: dict[date, int] = {}
+    for index, point in enumerate(curve):
+        parsed = _parse_ts(point.time)
+        if parsed is None:
+            logger.warning(
+                "Keeping the full equity curve of %s: unreadable timestamp %r",
+                result.meta.id,
+                point.time,
+            )
+            return result
+        last_of_day[parsed.astimezone(timezone.utc).date()] = index
+    keep = {0, *last_of_day.values()}
+    ruin = next((i for i, point in enumerate(curve) if not point.equity > 0), None)
+    if ruin is not None:
+        keep.add(ruin)
+    if len(keep) >= len(curve):
+        return result
+
+    result.equity_curve = [curve[index] for index in sorted(keep)]
+    result.meta.data = {
+        **(result.meta.data or {}),
+        EQUITY_STORAGE_META_KEY: {"resolution": "daily", "original_points": len(curve)},
+        "equity_frequency": "daily",
+    }
+    return result
+
+
+def check_equity_resolution(resolution: str) -> str:
+    if resolution not in EQUITY_RESOLUTIONS:
+        raise ValueError(
+            f"equity_resolution must be one of {EQUITY_RESOLUTIONS}, got {resolution!r}"
+        )
+    return resolution
+
+
+def apply_equity_resolution(result: BacktestResult, resolution: str) -> BacktestResult:
+    """Apply the requested storage resolution right before persisting."""
+    if check_equity_resolution(resolution) == "daily":
+        compact_equity_for_storage(result)
     return result
