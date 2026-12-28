@@ -41,7 +41,7 @@ def _environment() -> dict[str, str]:
 
 def _socket_path() -> Path:
     """One socket per interpreter, checkout and environment, in a private directory."""
-    identity = json.dumps([sys.executable, sys.flags.__repr__(), str(ROOT), _environment()])
+    identity = json.dumps([sys.executable, repr(sys.flags), str(ROOT), sorted(_environment().items())])
     digest = hashlib.sha256(identity.encode()).hexdigest()[:20]
     base = Path(os.environ.get("XDG_RUNTIME_DIR") or "/tmp")
     folder = base / f"tp-warm-run-{os.getuid()}"
