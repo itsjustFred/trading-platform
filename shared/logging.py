@@ -159,11 +159,12 @@ def _redact_authorization(match: re.Match[str]) -> str:
 
 def _may_hold_secret(text: str) -> bool:
     """False only for a text that no redaction pattern can match."""
-    if not text.isascii():
+    # ``str.`` calls, so that a subclass with methods of its own cannot answer.
+    if not str.isascii(text):
         # The patterns ignore case the Unicode way ("\u017f" is an "s"), which
         # ``str.lower`` does not follow. Such a text takes the full check.
         return True
-    lowered = text.lower()
+    lowered = str.lower(text)
     for piece in _REDACTABLE_PIECES:
         if piece in lowered:
             return True

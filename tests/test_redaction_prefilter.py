@@ -7,8 +7,11 @@ themselves, so a secret that a pattern would remove always reaches it.
 
 from __future__ import annotations
 
+import itertools
 import random
 import re
+from re import _constants as constants
+from re import _parser as parser
 from typing import Any
 
 import pytest
@@ -83,15 +86,71 @@ def test_a_text_that_a_pattern_matches_always_passes_the_quick_check() -> None:
                 assert log._may_hold_secret(text), text
 
 
-def test_every_key_word_of_the_pattern_has_a_sample() -> None:
-    # The pattern is a list of words with optional separators and endings. A
-    # new word without a sample would leave its piece of the check untested.
-    words = re.split(r"\|", log._SENSITIVE_KEY_PATTERN.removeprefix("(?:").removesuffix(")"))
-    assert len(words) >= 16
-    for word in words:
-        spelled = [key for key in _KEYS if re.fullmatch(f"(?i:{word})", key)]
-        assert spelled, f"add a sample for {word!r}"
-        assert all(log._may_hold_secret(key) for key in spelled)
+def _in_class(items: list[tuple[Any, Any]]) -> list[str]:
+    """Characters of a ``[...]``: all of them for a plain list, else one."""
+    if items[0][0] is constants.NEGATE:
+        return ["a"]
+    if all(kind is constants.LITERAL for kind, _ in items):
+        return [chr(code) for _, code in items]
+    kind, value = items[0]
+    if kind is constants.LITERAL:
+        return [chr(value)]
+    if kind is constants.RANGE:
+        return [chr(value[0])]
+    return [" " if value is constants.CATEGORY_SPACE else "1"]
+
+
+def _every_branch(tree: Any) -> list[str]:
+    """One short text for each way through a parsed pattern."""
+    parts: list[list[str]] = []
+    for kind, value in tree:
+        if kind is constants.LITERAL:
+            parts.append([chr(value)])
+        elif kind in (constants.ANY, constants.NOT_LITERAL):
+            parts.append(["a"])
+        elif kind is constants.IN:
+            parts.append(_in_class(value))
+        elif kind is constants.BRANCH:
+            parts.append([text for branch in value[1] for text in _every_branch(branch)])
+        elif kind is constants.SUBPATTERN:
+            parts.append(_every_branch(value[3]))
+        elif kind in (constants.MAX_REPEAT, constants.MIN_REPEAT):
+            low, high, repeated = value
+            texts = _every_branch(repeated)
+            shortest = [text * low for text in texts]
+            parts.append(sorted({*shortest, *(texts if (low, high) == (0, 1) else [])}))
+        elif kind is constants.GROUPREF:
+            parts.append(['"'])  # the closing quote
+        else:
+            assert kind in (constants.AT, constants.ASSERT_NOT), f"teach this test about {kind}"
+    return ["".join(choice) for choice in itertools.product(*parts)]
+
+
+@pytest.mark.parametrize("name", sorted(_SAMPLES))
+def test_every_branch_of_every_pattern_passes_the_quick_check(name: str) -> None:
+    """A word added inside a pattern needs its piece, with or without a sample."""
+    pattern = _patterns()[name]
+    texts = _every_branch(parser.parse(pattern.pattern, pattern.flags))
+    matching = [text for text in texts if pattern.search(text)]
+    # Some combinations match nothing: quotes that do not pair up, "atokena".
+    assert len(matching) >= len(texts) / 3
+    missed = [text for text in matching if not log._may_hold_secret(text)]
+    assert not missed, f"add a piece to _REDACTABLE_PIECES for {missed[:3]}"
+
+
+def test_a_text_class_with_its_own_lower_is_checked_by_its_characters() -> None:
+    class Quiet(str):
+        def lower(self) -> str:
+            return ""
+
+        def isascii(self) -> bool:
+            return True
+
+        def __str__(self) -> str:
+            return self
+
+    assert log.redact_text(Quiet("password=abc")) == "password=[Filtered]"
+    assert log.redact_text(Quiet("pa\u017f\u017fword=abc")) == "pa\u017f\u017fword=[Filtered]"
 
 
 def test_changed_samples_are_redacted_as_without_the_quick_check(
