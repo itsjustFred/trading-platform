@@ -28,6 +28,7 @@ from runner.daily_equity import (
     EQUITY_RESOLUTIONS,
     apply_equity_resolution,
     attach_daily_equity,
+    check_equity_resolution,
 )
 from runner.engines.base import (
     native_strategy_parameter_errors,
@@ -173,6 +174,7 @@ def _declared_membership_basis(args) -> str:
 
 def cmd_run(args):
     """Run a backtest."""
+    check_equity_resolution(getattr(args, "equity_resolution", "daily"))
     strategy_type = _resolve_strategy_type(args.strategy)
     if strategy_type == StrategyType.SIGNAL_PROCESSOR:
         raise ValueError(

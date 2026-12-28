@@ -11,13 +11,18 @@ from datetime import date, datetime, timedelta, timezone
 from pathlib import Path
 from types import SimpleNamespace
 
+import pandas as pd
 import pytest
 
 import runner.backtest_grid as bg
 import runner.cli as runner_cli
 import runner.job_viewer as job_viewer
 from runner.daily_equity import compact_equity_for_storage
-from runner.stats import compute_stats_for_result, merge_canonical_stats
+from runner.stats import (
+    compute_stats_for_result,
+    daily_returns_for_result,
+    merge_canonical_stats,
+)
 from scripts import recalculate_backtest_stats as recalc
 from shared import backtest_store
 from shared.models import BacktestMeta, BacktestResult, EquityPoint, IndicatorSeries
@@ -360,3 +365,49 @@ def test_job_viewer_run_applies_storage_options(tmp_path, monkeypatch, flags, po
     assert len(stored["equity_curve"]) == points
     assert len(stored.get("indicators") or []) == indicators
     assert stored["stats"]["max_drawdown_pct"] == _full_drawdown()
+
+
+@pytest.mark.parametrize("stored", ["not-a-number", None, 10**400, float("inf"), "-5"])
+def test_compaction_reads_stored_equity_like_the_stats_do(stored):
+    """A legacy artifact can hold anything; what counts as ruin there is kept here."""
+    result = _result(_intraday_dip)
+    result.equity_curve[30] = EquityPoint(time=result.equity_curve[30].time, equity=stored)
+    compact_equity_for_storage(result)
+    assert stored in [point.equity for point in result.equity_curve]
+    assert len(result.equity_curve) == 6
+
+
+def test_out_of_order_curve_is_left_untouched():
+    result = _result(_intraday_dip)
+    result.equity_curve[3], result.equity_curve[60] = (
+        result.equity_curve[60],
+        result.equity_curve[3],
+    )
+    before = result.to_dict()
+    compact_equity_for_storage(result)
+    assert result.to_dict() == before
+
+
+def test_unknown_resolution_is_refused_before_the_backtest_runs(tmp_path, monkeypatch):
+    def not_reached(*args, **kwargs):
+        raise AssertionError("the run started")
+
+    monkeypatch.setattr(job_viewer, "load_spec", not_reached)
+    with pytest.raises(ValueError, match="equity_resolution"):
+        job_viewer.run_spec_backtest(
+            tmp_path / "spec.json", name="demo", equity_resolution="weekly"
+        )
+    monkeypatch.setattr(runner_cli, "_resolve_strategy_type", not_reached)
+    with pytest.raises(ValueError, match="equity_resolution"):
+        runner_cli.cmd_run(SimpleNamespace(strategy="demo", equity_resolution="weekly"))
+
+
+@pytest.mark.parametrize("curve", [_intraday_dip, _intraday_ruin])
+def test_daily_returns_are_the_same_from_a_compacted_curve(curve):
+    """They use each UTC day's last point up to a ruin, and compaction keeps both."""
+    result = _result(curve)
+    full = daily_returns_for_result(result)
+    assert full is not None and len(full) > 0
+    compact_equity_for_storage(result)
+    assert MARKER in result.meta.data
+    pd.testing.assert_series_equal(daily_returns_for_result(result), full)

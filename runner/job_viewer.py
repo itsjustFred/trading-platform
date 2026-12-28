@@ -45,7 +45,11 @@ import pandas as pd
 
 from data_tools.auto_download import check_backtest_data_gaps
 from runner import job as _job
-from runner.daily_equity import EQUITY_RESOLUTIONS, apply_equity_resolution
+from runner.daily_equity import (
+    EQUITY_RESOLUTIONS,
+    apply_equity_resolution,
+    check_equity_resolution,
+)
 from runner.engines._shared import ASK_COLUMNS, frame_has_ask_side
 from runner.engines.contract import is_plain_bar_modeling_resolution
 from runner.job import (
@@ -472,6 +476,7 @@ def run_spec_backtest(
     viewer's task wrapper records the failure exactly like a non-zero CLI
     exit.
     """
+    check_equity_resolution(equity_resolution)
     spec = load_spec(spec_path)
     if not spec.is_single_job:
         raise JobSpecError(

@@ -9,6 +9,7 @@ from typing import Any, Literal, NamedTuple
 
 import pandas as pd
 
+from runner.stats import _as_readable_equity_point
 from shared import ohlcv_store
 from shared.logging import get_logger
 from shared.models import (
@@ -1026,24 +1027,27 @@ def compact_equity_for_storage(result: BacktestResult) -> BacktestResult:
     non-positive point (ruin that recovers within its day must stay visible).
     Call it after the stats are computed, right before persisting: a curve
     that lost points is marked so nothing recomputes stats from it. A curve
-    with an unreadable timestamp is left whole.
+    with an unreadable or out-of-order timestamp is left whole.
     """
     curve = result.equity_curve
     last_of_day: dict[date, int] = {}
+    previous: datetime | None = None
     for index, point in enumerate(curve):
         parsed = _parse_ts(point.time)
-        if parsed is None:
+        if parsed is None or (previous is not None and parsed < previous):
             logger.warning(
-                "Keeping the full equity curve of %s: unreadable timestamp %r",
+                "Keeping the full equity curve of %s: unreadable or out-of-order timestamp %r",
                 result.meta.id,
                 point.time,
             )
             return result
+        previous = parsed
         last_of_day[parsed.astimezone(timezone.utc).date()] = index
     keep = {0, *last_of_day.values()}
+    # Read like the stats read it: an unreadable or non-finite value is a ruin too.
+    values = [_as_readable_equity_point(point).equity for point in curve]
     ruin = next(
-        (i for i, point in enumerate(curve) if point.equity <= 0 or math.isnan(point.equity)),
-        None,
+        (i for i, value in enumerate(values) if value <= 0 or not math.isfinite(value)), None
     )
     if ruin is not None:
         keep.add(ruin)
