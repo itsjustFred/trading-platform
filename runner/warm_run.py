@@ -203,9 +203,11 @@ def _finish(code: int) -> None:
 
 
 def _serve() -> int:
+    # Before the import: it adds settings from ``.env`` to the environment, and a
+    # client that is compared with this server has not imported anything.
+    path = _socket_path()
     from runner import cli  # noqa: F401 - the import is what the server is for
 
-    path = _socket_path()
     with contextlib.suppress(FileNotFoundError):
         path.unlink()
     listener = socket.socket(socket.AF_UNIX, socket.SOCK_STREAM)
