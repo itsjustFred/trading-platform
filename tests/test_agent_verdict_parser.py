@@ -74,6 +74,33 @@ def test_extract_report_is_empty_without_a_summary_line() -> None:
     assert parse_verdict.extract_report("no report here\n**Verdict: PASS**\n") == ""
 
 
+@pytest.mark.parametrize(
+    "decoy",
+    [
+        "The bot wrote **Summary:** earlier",
+        "> **Summary:** quoted",
+        "  **Summary:** indented",
+    ],
+    ids=["mid-line", "quoted", "indented"],
+)
+def test_extract_report_ignores_a_summary_line_that_is_not_at_column_zero(
+    decoy: str,
+) -> None:
+    """Only a column-0 ``**Summary:**`` line starts the report: a mid-line,
+    quoted or indented mention later in the body must not cut it off."""
+    raw = (
+        "some preamble chatter\n"
+        "**Summary:** the real report\nbody line\n"
+        f"{decoy}\n"
+        "**Verdict: PASS**\n"
+    )
+    assert parse_verdict.extract_report(raw) == (
+        "**Summary:** the real report\nbody line\n"
+        f"{decoy}\n"
+        "**Verdict: PASS**\n"
+    )
+
+
 # ---------------------------------------------------------------------------
 # parse_verdict: verdict must be last, token must be exact
 # ---------------------------------------------------------------------------
