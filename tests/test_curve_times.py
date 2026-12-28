@@ -1,0 +1,100 @@
+"""``curve_times`` returns what ``pd.to_datetime(times, utc=True, …)`` returns."""
+
+from __future__ import annotations
+
+import random
+from datetime import datetime, timedelta, timezone
+
+import pandas as pd
+import pytest
+
+from runner import curve_times as module
+from runner import daily_equity, stats
+from runner.curve_times import curve_times
+from shared.models import EquityPoint
+
+ENGINE = "2026-04-06T13:30:00+00:00"
+#: Each one alone, and once among engine timestamps.
+OTHER_SHAPES = [
+    "2026-04-06T13:30:00Z", "2026-04-06T13:30:00", "2026-04-06 13:30:00+00:00", "2026-04-06",
+    "2026-04-06T13:30:00.000001+00:00", "2026-04-06T13:30:00+02:00", "2026-04-06T13:30:00-00:00",
+    "2026-13-06T13:30:00+00:00", "2026-02-29T13:30:00+00:00", "2026-04-06T24:00:00+00:00",
+    "2026-04-06T13:60:00+00:00", "2026-04-06T13:30:60+00:00", "0000-04-06T13:30:00+00:00",
+    "0001-01-01T00:00:00+00:00", "9999-12-31T23:59:59+00:00", "2024-02-29T23:59:59+00:00",
+    "+026-04-06T13:30:00+00:00", "2026-04-06T13:30:0٣+00:00", "2026-04-06T13:30:00+00:0\x00",
+    "2026-04-06t13:30:00+00:00", "", "x" * 25, "NaT", None, 5, 1.5, float("nan"),
+    datetime(2026, 4, 6, tzinfo=timezone.utc), pd.Timestamp("2026-04-06", tz="UTC"),
+]
+
+
+def _outcome(call):
+    try:
+        return call()
+    except Exception as error:  # except-kind: the error type and text are the outcome compared
+        return type(error), str(error)
+
+
+def _assert_same(times, **kwargs):
+    expected = _outcome(lambda: pd.DatetimeIndex(pd.to_datetime(times, utc=True, **kwargs)))
+    actual = _outcome(lambda: curve_times(times, **kwargs))
+    if isinstance(expected, tuple):
+        assert actual == expected
+    else:
+        pd.testing.assert_index_equal(actual, expected, exact=True)
+        assert actual.dtype == expected.dtype
+        assert actual.freq == expected.freq
+
+
+@pytest.mark.parametrize("errors", ["raise", "coerce"])
+@pytest.mark.parametrize("format", ["ISO8601", "mixed"])
+@pytest.mark.parametrize("other", OTHER_SHAPES, ids=repr)
+def test_every_shape_gives_what_pandas_gives(other, format, errors):
+    for times in ([other], [ENGINE, other], [other, ENGINE], [ENGINE, other, ENGINE]):
+        _assert_same(times, format=format, errors=errors)
+
+
+@pytest.mark.parametrize("format", ["ISO8601", "mixed"])
+def test_engine_timestamps_are_read_in_one_step(format, monkeypatch):
+    rng = random.Random(4)
+    start = datetime(1700, 1, 1, tzinfo=timezone.utc)
+    times = [(start + timedelta(seconds=rng.randrange(2 * 10**10))).isoformat() for _ in range(3000)]
+    expected = pd.to_datetime(times, utc=True, format=format)
+
+    def refuse(*args, **kwargs):
+        raise AssertionError("pandas parsed the strings")
+
+    monkeypatch.setattr(module.pd, "to_datetime", refuse)
+    pd.testing.assert_index_equal(curve_times(times, format=format), expected, exact=True)
+
+
+@pytest.mark.parametrize("format", ["ISO8601", "mixed"])
+def test_no_timestamps(format):
+    _assert_same([], format=format)
+
+
+def test_out_of_order_points_are_still_sorted_stably():
+    clock = ["2026-04-06T13:32:00+00:00", ENGINE, "2026-04-06T13:31:00+00:00", ENGINE]
+    curve = [EquityPoint(time=time, equity=float(i)) for i, time in enumerate(clock)]
+    assert [p.equity for p in stats._equity_curve_in_time_order(curve)] == [1.0, 3.0, 2.0, 0.0]
+    assert [p.equity for p in stats._equity_curve_in_time_order(curve[1:3])] == [1.0, 2.0]
+
+
+def test_stats_and_daily_curve_do_not_parse_an_engine_curve_with_pandas(monkeypatch):
+    begin = datetime(2026, 4, 6, tzinfo=timezone.utc)
+    curve = [
+        EquityPoint(time=(begin + timedelta(minutes=i)).isoformat(), equity=100.0 + i % 7)
+        for i in range(500)
+    ]
+    original, sizes = pd.to_datetime, []
+
+    def record(value, *args, **kwargs):
+        sizes.append(len(value) if isinstance(value, list) else 1)
+        return original(value, *args, **kwargs)
+
+    monkeypatch.setattr(pd, "to_datetime", record)
+    stats._truncate_at_ruin(curve)
+    stats._duplicate_timestamp_count(curve)
+    stats._daily_returns_series_from_equity_curve(curve)
+    daily_equity._preserves_engine_curve(curve, curve, [])
+    daily_equity._curve_frequency(curve)
+    assert max(sizes, default=0) <= 1
