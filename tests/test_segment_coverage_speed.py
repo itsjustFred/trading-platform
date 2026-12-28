@@ -1,0 +1,218 @@
+"""The segment coverage gate works on arrays and must answer like the loops did.
+
+The ``_reference_*`` functions are the per-bar loops the gate used before. They
+define the expected answer here and are not used by the application.
+"""
+
+from __future__ import annotations
+
+from datetime import date
+from itertools import pairwise
+from pathlib import Path
+
+import numpy as np
+import pandas as pd
+import pytest
+
+from data_tools import auto_download, session_model
+from shared import ohlcv_store, venue_calendar
+
+START = pd.Timestamp("2024-03-01", tz="UTC")
+SESSION = (570, 960)
+HOLIDAYS = frozenset({date(2024, 3, 6)})
+
+CALENDARS = {
+    "fx": venue_calendar.FxWeekCalendar,
+    "crypto": venue_calendar.ContinuousCalendar,
+    "fx-holidays": lambda: venue_calendar.FxHolidayCalendar("fx"),
+    "nyse": venue_calendar.NyseCalendar,
+    # Daily break of an hour, New York time, over the clock change of 10 March.
+    "broker": lambda: venue_calendar.BrokerScheduleCalendar(
+        {
+            "schedule_timezone": "America/New_York",
+            "schedule": [
+                {"start_second": 86400 * d + 64800, "end_second": 86400 * (d + 1) + 61200}
+                for d in range(5)
+            ],
+        }
+    ),
+    # A broken schedule: the windows of two days overlap by half an hour.
+    "broker-overlap": lambda: venue_calendar.BrokerScheduleCalendar(
+        {
+            "schedule_timezone": "UTC",
+            "schedule": [
+                {"start_second": 86400 * d + 79200, "end_second": 86400 * (d + 1) + 81000}
+                for d in range(5)
+            ],
+        }
+    ),
+}
+
+
+def _reference_expected_bars(
+    calendar: venue_calendar.VenueCalendar,
+    start: pd.Timestamp,
+    end: pd.Timestamp,
+    step_minutes: float,
+) -> int:
+    epoch = pd.Timestamp(0, tz="UTC")
+    step = pd.Timedelta(minutes=step_minutes)
+    count = 0
+    for index, iv in enumerate(calendar.trading_intervals(start, end)):
+        last = min(end, iv.close - pd.Timedelta(microseconds=1))
+        anchor = epoch
+        if calendar.grid_anchor == "session_open":
+            anchor = (
+                calendar._session_open_anchor(iv.open)
+                if index == 0 and iv.open == start
+                else iv.open
+            )
+        instant = anchor + step * int(np.ceil((iv.open - anchor) / step))
+        while instant <= last:
+            count += 1
+            instant += step
+    return count
+
+
+def _reference_measure(
+    calendar: venue_calendar.VenueCalendar,
+    stamps: pd.DatetimeIndex,
+    end: pd.Timestamp,
+    step_minutes: float,
+) -> tuple[float, list[float]]:
+    """Density and every bar-to-bar gap, in bar slots."""
+    if step_minutes == 1440:
+        expected = calendar.daily_bar_dates(START, end)
+        days = [d for s in stamps if (d := calendar.daily_bar_date(s)) in expected]
+        return len(set(days)) / len(expected), [
+            sum(1 for day in expected if prev < day < cur) + 1 for prev, cur in pairwise(days)
+        ]
+    step = pd.Timedelta(minutes=step_minutes)
+    intervals = calendar.trading_intervals(START, end)
+    opens = [iv.open for iv in intervals]
+
+    def minutes(lo: pd.Timestamp, hi: pd.Timestamp) -> float:
+        return auto_download._interval_overlap_minutes(lo, hi, intervals, opens)
+
+    present = [s for s in stamps if minutes(s, s + step) > 0]
+    return len(present) / _reference_expected_bars(calendar, START, end, step_minutes), [
+        minutes(prev, cur) / step_minutes for prev, cur in pairwise(present)
+    ]
+
+
+def _stamps(rng: np.random.Generator, end: pd.Timestamp, step: float) -> pd.DatetimeIndex:
+    """Bars of the whole window with random holes, one longer hole and odd times."""
+    stamps = pd.date_range(START, end, freq=pd.Timedelta(minutes=step)).as_unit("ns")
+    stamps = stamps[rng.random(len(stamps)) >= rng.choice([0.0, 0.01, 0.05])]
+    cut = int(rng.integers(1, len(stamps) - 5))
+    stamps = stamps.delete(range(cut, cut + int(rng.integers(0, 5))))
+    if rng.random() < 0.2:
+        # Below a microsecond, where the measured minutes are rounded.
+        stamps = stamps + pd.to_timedelta(rng.integers(-1500, 1500, len(stamps)), unit="ns")
+    return stamps[stamps >= START].unique().sort_values()
+
+
+@pytest.mark.filterwarnings("ignore:Discarding nonzero nanoseconds")
+@pytest.mark.parametrize("step", [30.0, 60.0, 1440.0])
+@pytest.mark.parametrize("name", CALENDARS)
+def test_gate_answers_like_the_per_bar_loops(name: str, step: float) -> None:
+    calendar = CALENDARS[name]()
+    rng = np.random.default_rng(int(step))
+    answers = set()
+    for _ in range(8):
+        days, minutes = int(rng.integers(8, 20)), int(rng.integers(0, 1440))
+        end = START + pd.Timedelta(days=days, minutes=minutes)
+        stamps = _stamps(rng, end, step)
+        measured, gaps = _reference_measure(calendar, stamps, end, step)
+        for density in (0.0, 0.6, 0.95):
+            for gap in (1.0, 2.0, 3.0):
+                expected = measured >= density and not any(g > gap for g in gaps)
+                assert expected == auto_download._calendar_segment_coverage_passes(
+                    calendar,
+                    start_ts=START,
+                    end_ts=end,
+                    stamps=stamps,
+                    step_minutes=step,
+                    min_density=density,
+                    max_gap_multiplier=gap,
+                )
+                answers.add(expected)
+    assert answers == {True, False}
+
+
+@pytest.mark.parametrize("step", [7.0, 60.0, 20 / 3])
+@pytest.mark.parametrize("name", CALENDARS)
+def test_expected_bars_equals_counting_them(name: str, step: float) -> None:
+    calendar = CALENDARS[name]()
+    for seconds in (0, 1, 59, 3_600, 52_200, 52_201, 180_000, 777_777):
+        end = START + pd.Timedelta(days=11, seconds=seconds)
+        start = START + pd.Timedelta(seconds=seconds // 2)
+        assert calendar.expected_bars(start, end, step) == _reference_expected_bars(
+            calendar, start, end, step
+        )
+
+
+@pytest.mark.parametrize("step", [30.0, 60.0, 240.0])
+def test_session_window_gaps_and_counts_equal_the_loops(step: float) -> None:
+    rng = np.random.default_rng(int(step))
+    answers = set()
+    for _ in range(15):
+        end = START + pd.Timedelta(days=9, minutes=int(rng.integers(0, 1440)))
+        stamps = _stamps(rng, end, step)
+        for gap in (1.0, 3.0):
+            limit = step * gap
+            expected = any(
+                session_model.session_trading_minutes_between(a, b, SESSION, HOLIDAYS) > limit
+                for a, b in pairwise(stamps)
+            )
+            assert expected == auto_download._has_gap_above(
+                stamps,
+                auto_download._session_day_intervals(stamps, SESSION, HOLIDAYS),
+                limit,
+                lambda a, b: session_model.session_trading_minutes_between(
+                    a, b, SESSION, HOLIDAYS
+                ),
+            )
+            answers.add(expected)
+        grid = [
+            day + pd.Timedelta(minutes=SESSION[0] + k * step)
+            for day in pd.date_range(START, end, freq="D")
+            if day.weekday() < 5 and day.date() not in HOLIDAYS
+            for k in range(int((SESSION[1] - SESSION[0] - 1) // step) + 1)
+        ]
+        assert session_model.expected_trading_bars(
+            START, end, step, SESSION, HOLIDAYS
+        ) == sum(1 for instant in grid if instant <= end)
+    assert answers == {True, False}
+
+
+def _store(root: Path, stamps: pd.DatetimeIndex) -> None:
+    frame = pd.DataFrame({"timestamp": stamps})
+    for column in ("open", "high", "low", "close", "volume"):
+        frame[column] = 1.0
+    ohlcv_store.write_frame(
+        root, "yfinance", "BTCUSDT", "1m", frame, asset_class="crypto"
+    )
+
+
+@pytest.mark.parametrize("session", [None, ("08:00", "16:00")])
+def test_no_work_per_bar(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch, session: tuple[str, str] | None
+) -> None:
+    """Thirty days of minutes: the measure is asked for a handful of pairs only."""
+    end = START + pd.Timedelta(days=30)
+    _store(tmp_path, pd.date_range(START, end, freq="min"))
+    calls = {"n": 0}
+    for name in ("_interval_overlap_minutes", "_session_trading_minutes_between"):
+        real = getattr(auto_download, name)
+
+        def counted(*args: object, _real=real) -> float:  # noqa: ANN001
+            calls["n"] += 1
+            return _real(*args)
+
+        monkeypatch.setattr(auto_download, name, counted)
+    window = {"symbol": "BTCUSDT", "timeframe": "1m", "data_dir": tmp_path, "session": session}
+    assert auto_download.has_sufficient_segment_coverage(
+        start=str(START), end=str(end), **window
+    )
+    assert calls["n"] < 10

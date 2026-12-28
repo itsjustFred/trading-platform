@@ -159,9 +159,8 @@ class VenueCalendar:
                     (first - epoch).total_seconds() / (step_minutes * 60.0)
                 )
                 instant = epoch + pd.Timedelta(minutes=offset * step_minutes)
-            while instant <= last:
-                count += 1
-                instant += step
+            if instant <= last:
+                count += (last - instant) // step + 1
         return count
 
     def _session_open_anchor(self, clipped_open: pd.Timestamp) -> pd.Timestamp:
