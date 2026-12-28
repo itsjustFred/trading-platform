@@ -144,3 +144,42 @@ def test_a_failed_build_is_not_remembered(store: Path, monkeypatch: pytest.Monke
         with pytest.raises(OSError, match="disk gone"):
             _check("AAA")
     assert _check("AAA")["available"] is True
+
+
+def test_dropping_the_data_views_does_not_wait_for_a_build(
+    store: Path, builds: list[str], monkeypatch: pytest.MonkeyPatch
+) -> None:
+    """Routes drop them on the event loop, which must not stand still for a build."""
+    build = helpers._build_ohlcv_availability_index
+    started, finish = threading.Event(), threading.Event()
+
+    def held() -> dict[tuple[str, str], dict[str, Any]]:
+        started.set()
+        assert finish.wait(30)
+        return build()
+
+    monkeypatch.setattr(helpers, "_build_ohlcv_availability_index", held)
+    with ThreadPoolExecutor(2) as pool:
+        try:
+            check = pool.submit(helpers._cached_ohlcv_availability_index)
+            assert started.wait(30)
+            pool.submit(helpers._invalidate_data_views_cache).result(timeout=5)
+            assert not check.done()
+        finally:
+            finish.set()
+        assert check.result(timeout=30)
+    # The build began before the drop, so its result is not kept.
+    helpers._cached_ohlcv_availability_index()
+    assert len(builds) == 2
+
+
+def test_an_empty_index_is_not_remembered(store: Path, monkeypatch: pytest.MonkeyPatch) -> None:
+    """The scan turns a passing disk error into an empty listing."""
+    with monkeypatch.context() as patch:
+
+        def broken(*_args: Any, **_kwargs: Any) -> list[Any]:
+            raise OSError("too many open files")
+
+        patch.setattr(ohlcv_store, "list_datasets", broken)
+        assert _check("AAA")["available"] is False
+    assert _check("AAA")["available"] is True

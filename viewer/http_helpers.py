@@ -4467,8 +4467,8 @@ def _invalidate_data_views_cache() -> None:
         _viewer_state._DATA_VIEWS_CACHE["overview_categories"] = []
         _viewer_state._DATA_VIEWS_CACHE["category_symbols"] = {}
         _viewer_state._DATA_VIEWS_CACHE["symbols_payload"] = {"symbols": [], "categories": {}}
-    with _viewer_state._DATA_AVAILABILITY_LOCK:
-        _viewer_state._DATA_AVAILABILITY_CACHE.update(key=None, index={})
+    # Without the lock: a build holds it for seconds and routes call this on the event loop.
+    _viewer_state._DATA_AVAILABILITY_CACHE["generation"] = object()
 
 def _get_data_views() -> dict[str, Any]:
     key = _data_views_cache_key()
@@ -4570,11 +4570,13 @@ def _cached_ohlcv_availability_index() -> dict[tuple[str, str], dict[str, Any]]:
     """
     with _viewer_state._DATA_AVAILABILITY_LOCK:
         # Read before building: a change during the build is seen next time.
-        key = _data_views_cache_key()
-        if _viewer_state._DATA_AVAILABILITY_CACHE["key"] != key:
+        cache = _viewer_state._DATA_AVAILABILITY_CACHE
+        key = (cache["generation"], _data_views_cache_key())
+        if cache["key"] != key:
             index = _build_ohlcv_availability_index()
-            _viewer_state._DATA_AVAILABILITY_CACHE.update(key=key, index=index)
-        return _viewer_state._DATA_AVAILABILITY_CACHE["index"]
+            # Empty can also mean that the scan failed, so it is built again.
+            cache.update(key=key if index else None, index=index)
+        return cache["index"]
 
 def _check_entry_range_coverage(
     entry: dict[str, Any] | None,
