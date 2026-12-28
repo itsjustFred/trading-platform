@@ -389,7 +389,7 @@ def cmd_run(args):
         # Default is indicator-stripped output (F3): strip BEFORE saving so the
         # serialized JSON omits indicators. ``--keep-indicators`` opts in.
         result.indicators = []
-    # After the stats: they are computed from every bar.
+    # After the stats, so the choice cannot change them.
     apply_equity_resolution(result, getattr(args, "equity_resolution", "daily"))
     try:
         backtest_store.save(
@@ -716,7 +716,8 @@ def add_equity_resolution_arg(parser: argparse.ArgumentParser) -> None:
         default="daily",
         help=(
             "Equity curve points to save: one per UTC day (default) or every "
-            "bar. Stats are computed from every bar either way"
+            "bar. Does not change the stats. A run whose curve became daily "
+            "before the stats (see docs/backtest_grid.md) stays daily"
         ),
     )
 

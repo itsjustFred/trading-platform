@@ -857,7 +857,7 @@ are computed from. What `runner.cli run`/`grid`/`matrix`, `runner.job_viewer`
 and the viewer save by default is one point per UTC day: the first point, each
 day's last point and the first non-positive one
 (`runner/daily_equity.py::compact_equity_for_storage`), applied after the
-stats. `--equity-resolution full` (API: `equity_resolution`) saves every point.
+stats. `--equity-resolution full` (API: `equity_resolution`) saves every point of the curve the run ended with.
 A curve that lost points is marked `meta.data["equity_storage"]`, and
 `runner/stats.py::compute_stats_for_result` returns the stored stats for it
 instead of recomputing them (`scripts/recalculate_backtest_stats.py` reports

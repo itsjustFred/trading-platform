@@ -11,12 +11,12 @@ export function StorageSection({
   return (
     <FormSection
       title="Storage"
-      description="What the saved backtest keeps. The metrics are computed from every bar either way."
+      description="What the saved backtest keeps. These options do not change the metrics."
     >
       <div className="grid gap-3 sm:grid-cols-2">
         <Field
           label="Equity curve"
-          help="Every bar uses far more disk space, especially on intraday timeframes."
+          help="Every bar uses far more disk space. Some runs only produce a daily curve and keep that."
         >
           {(id) => (
             <Select

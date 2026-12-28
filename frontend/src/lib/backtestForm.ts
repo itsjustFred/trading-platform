@@ -141,7 +141,7 @@ export interface BacktestFormState {
   slippageBps: string;
   parameters: Record<string, ParameterInput>;
   rules: BacktestRulesForm;
-  /** Points of the equity curve to save; the metrics always use every bar. */
+  /** Points of the equity curve to save; does not change the metrics. */
   equityResolution: EquityResolution;
   keepIndicators: boolean;
 }
