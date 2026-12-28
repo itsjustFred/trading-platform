@@ -1164,13 +1164,26 @@ class MT5HTMLImporter(BaseImporter):
             ),
         )
 
+        positions = list(closed_positions(position_fills))
+        # Every time cell of a deals table is converted once, in one pass: a
+        # report has thousands of fills and one broker-clock conversion per
+        # cell costs a pandas round trip each (``_to_iso`` is that conversion
+        # for a single value, and goes through the same map).
+        iso_times = MT5HTMLImporter._iso_time_map(
+            [
+                view._text(row, view.col_time, "")
+                for fills in positions
+                for row in (*fills.entries, *fills.exits)
+            ],
+            source_timezone,
+            broker_clock,
+        )
+
         trades = [
             MT5HTMLImporter._trade_from_fills(
-                fills, view, sltp_map, source_timezone, broker_clock, trade_id
+                fills, view, sltp_map, iso_times, trade_id
             )
-            for trade_id, fills in enumerate(
-                closed_positions(position_fills), start=1
-            )
+            for trade_id, fills in enumerate(positions, start=1)
         ]
         return trades, position_fill_summary(position_fills)
 
@@ -1179,15 +1192,12 @@ class MT5HTMLImporter(BaseImporter):
         fills: Any,
         view: _DealsView,
         sltp_map: dict[str, dict[str, float | None]],
-        source_timezone: str | tzinfo | None,
-        broker_clock: BrokerClock | None,
+        iso_times: dict[str, str],
         trade_id: int,
     ) -> Trade:
         entry_row = fills.entries[0]
         exit_rows = fills.exits
-        exits = MT5HTMLImporter._build_exits(
-            exit_rows, view, source_timezone, broker_clock
-        )
+        exits = MT5HTMLImporter._build_exits(exit_rows, view, iso_times)
         entry_price, entry_volume = MT5HTMLImporter._entry_price_volume(
             fills.entries, view
         )
@@ -1214,11 +1224,7 @@ class MT5HTMLImporter(BaseImporter):
             id=trade_id,
             symbol=view.symbol_of(entry_row),
             direction=direction_str,
-            entry_time=MT5HTMLImporter._to_iso(
-                view._text(entry_row, view.col_time, ""),
-                source_timezone,
-                broker_clock,
-            ),
+            entry_time=iso_times[view._text(entry_row, view.col_time, "")],
             entry_price=entry_price,
             quantity=entry_volume,
             exits=exits,
@@ -1243,19 +1249,14 @@ class MT5HTMLImporter(BaseImporter):
     def _build_exits(
         exit_rows: list[Any],
         view: _DealsView,
-        source_timezone: str | tzinfo | None,
-        broker_clock: BrokerClock | None,
+        iso_times: dict[str, str],
     ) -> list[TradeExit]:
         exits: list[TradeExit] = []
         for exit_row in exit_rows:
             exit_comment = view._text(exit_row, view.col_comment, "")
             exits.append(
                 TradeExit(
-                    time=MT5HTMLImporter._to_iso(
-                        view._text(exit_row, view.col_time, ""),
-                        source_timezone,
-                        broker_clock,
-                    ),
+                    time=iso_times[view._text(exit_row, view.col_time, "")],
                     price=view.req_num(
                         exit_row, view.col_price, "exit price", positive=True
                     ),
@@ -1482,42 +1483,78 @@ class MT5HTMLImporter(BaseImporter):
         return default
 
     @staticmethod
-    def _to_iso(
-        raw: str,
+    def _iso_time_map(
+        raw_texts: list[str],
         source_tz: str | tzinfo | None = None,
         broker_clock: BrokerClock | None = None,
-    ) -> str:
-        """Convert an MT5 datetime string to an ISO-8601 UTC string.
+    ) -> dict[str, str]:
+        """ISO-8601 UTC strings for the MT5 datetime strings in ``raw_texts``.
 
         The report prints server wall time with no zone. ``source_tz`` reads it
         as a civil zone's wall time; ``broker_clock`` reads it on the broker's
         server clock, which is the only correct reading for a report that spans
         the broker's offset changes.
+
+        The conversion is made for the whole column at once: a broker-clock
+        conversion is one vectorised ``BrokerClock.to_utc`` call for the table
+        instead of one pandas round trip per fill (thousands per report), and
+        identical cells collapse to one conversion. ``_to_iso`` is the same
+        conversion for a single value.
         """
-        text = raw.strip() if raw else ""
         tz = _resolve_source_timezone(source_tz)
-        for fmt in ("%Y.%m.%d %H:%M:%S", "%Y-%m-%d %H:%M:%S"):
-            try:
-                # The report carries no zone in the string itself; `tz` is
-                # resolved explicitly above and the naive value is then
-                # converted, so a `%z` in the format would reject the input.
-                dt = datetime.strptime(text, fmt)  # noqa: DTZ007
-            except ValueError:
-                continue
-            # Only the format probe is guarded. A wall time the broker clock refuses
-            # (ValueError: skipped hour) must propagate, not fall through to `return text`.
-            if broker_clock is not None:
-                return broker_clock.to_utc([pd.Timestamp(dt)])[0].isoformat().replace("+00:00", "Z")
-            if tz:
-                dt = dt.replace(tzinfo=tz)
-                dt = dt.astimezone(timezone.utc)
+        parsed: dict[str, datetime] = {}
+        for raw in dict.fromkeys(raw_texts):
+            text = raw.strip() if raw else ""
+            for fmt in ("%Y.%m.%d %H:%M:%S", "%Y-%m-%d %H:%M:%S"):
+                try:
+                    # The report carries no zone in the string itself; `tz` is
+                    # resolved explicitly above and the naive value is then
+                    # converted, so a `%z` in the format would reject the
+                    # input.
+                    parsed[raw] = datetime.strptime(text, fmt)  # noqa: DTZ007
+                except ValueError:
+                    continue
+                break
             else:
-                dt = dt.replace(tzinfo=timezone.utc)
-            return dt.isoformat().replace("+00:00", "Z")
-        raise ValueError(
-            f"Unrecognised MT5 report timestamp {raw!r}; expected "
-            "YYYY.MM.DD HH:MM:SS or YYYY-MM-DD HH:MM:SS."
-        )
+                raise ValueError(
+                    f"Unrecognised MT5 report timestamp {raw!r}; expected "
+                    "YYYY.MM.DD HH:MM:SS or YYYY-MM-DD HH:MM:SS."
+                )
+        if not parsed:
+            return {}
+        if broker_clock is not None:
+            # Only the format probe is guarded above. A wall time the broker
+            # clock refuses (ValueError: skipped hour) propagates from `to_utc`
+            # here rather than falling through to a returned raw string.
+            instants = broker_clock.to_utc(
+                [pd.Timestamp(moment) for moment in parsed.values()]
+            )
+            return {
+                raw: instant.isoformat().replace("+00:00", "Z")
+                for raw, instant in zip(parsed, instants, strict=True)
+            }
+        iso: dict[str, str] = {}
+        for raw, moment in parsed.items():
+            if tz:
+                moment = moment.replace(tzinfo=tz).astimezone(timezone.utc)
+            else:
+                moment = moment.replace(tzinfo=timezone.utc)
+            iso[raw] = moment.isoformat().replace("+00:00", "Z")
+        return iso
+
+    @staticmethod
+    def _to_iso(
+        raw: str,
+        source_tz: str | tzinfo | None = None,
+        broker_clock: BrokerClock | None = None,
+    ) -> str:
+        """Convert one MT5 datetime string to an ISO-8601 UTC string.
+
+        See ``_iso_time_map`` for the reading of the report's zone-free wall
+        time; the parse, the conversion and the error text live there and this
+        delegates to it.
+        """
+        return MT5HTMLImporter._iso_time_map([raw], source_tz, broker_clock)[raw]
 
     @staticmethod
     def _infer_exit_reason(comment: str) -> str | None:
