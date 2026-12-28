@@ -1099,6 +1099,11 @@ class _LogCapture:
         return self.records[-n:]
 
 
+def _db_is_inside(scenario_dir: Path) -> bool:
+    """Whether the database globals still point into ``scenario_dir``."""
+    return Path(_db_core.DB_PATH).resolve().is_relative_to(scenario_dir.resolve())
+
+
 def run_scenario(name: str, work_root: Path) -> dict[str, Any]:
     scenario = _SCENARIOS[name]
     scenario_dir = Path(work_root) / name
@@ -1108,6 +1113,15 @@ def run_scenario(name: str, work_root: Path) -> dict[str, Any]:
             result = scenario(scenario_dir)
         except Exception:
             result = {"ok": False, "error": traceback.format_exc()}
+    # Several scenarios share one process here. A scenario that did not point
+    # the database globals at its own directory would run on (or leave behind)
+    # another scenario's ledger, so fail loudly instead of leaking state.
+    if not _db_is_inside(scenario_dir):
+        raise AssertionError(
+            f"scenario {name!r} left the database outside its own directory "
+            f"({_db_core.DB_PATH} is not under {scenario_dir}); scenarios "
+            "would share state in one process"
+        )
     result["log_tail"] = logs.tail()
     return result
 
