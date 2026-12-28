@@ -113,6 +113,8 @@ export function isCostParameterKey(key: string): boolean {
   return COST_PARAMETER_KEYS.has(key);
 }
 
+export type EquityResolution = "daily" | "full";
+
 export interface BacktestFormState {
   /** Strategy identifier (the registry slug or relative file). */
   strategy: string;
@@ -139,6 +141,9 @@ export interface BacktestFormState {
   slippageBps: string;
   parameters: Record<string, ParameterInput>;
   rules: BacktestRulesForm;
+  /** Points of the equity curve to save; the metrics always use every bar. */
+  equityResolution: EquityResolution;
+  keepIndicators: boolean;
 }
 
 export type ParameterKind = "number" | "boolean" | "string" | "null";
@@ -173,6 +178,8 @@ export function createDefaultForm(defaults: BacktestFormDefaults = {}): Backtest
     slippageBps: "",
     parameters: {},
     rules: EMPTY_RULES_FORM,
+    equityResolution: "daily",
+    keepIndicators: false,
   };
 }
 
@@ -658,6 +665,8 @@ export function buildBacktestPayload(
   if (form.slippage !== "") payload.slippage = form.slippage;
   if (slippageBps !== undefined) payload.slippage_bps = slippageBps;
   if (builtRules !== undefined) payload.rules = builtRules;
+  if (form.equityResolution === "full") payload.equity_resolution = "full";
+  if (form.keepIndicators) payload.keep_indicators = true;
   return { ok: true, payload };
 }
 

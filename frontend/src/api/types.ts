@@ -64,6 +64,10 @@ export interface RunBacktestRequest {
    * or `{"loss_breaker": {}}`. Omit (or `{}`) for a rule-free run; an unknown
    * rule or field is refused with a 422. */
   rules?: Record<string, unknown>;
+  /** Equity points saved; omit for one per UTC day. */
+  equity_resolution?: "daily" | "full";
+  /** Save indicator series; omit to drop them. */
+  keep_indicators?: boolean;
 }
 
 export interface RunBacktestResponse {
@@ -271,6 +275,11 @@ export interface BacktestInfo {
   rules_unrecoverable?: boolean;
   /** True when `rules` was rebuilt from a legacy run's resolved values (approximate). */
   rules_rebuilt?: boolean;
+  /**
+   * Set when the saved equity curve holds one point per day; the metrics were
+   * computed from every bar. Absent or null: the curve is as the run made it.
+   */
+  equity_storage?: { resolution: "daily"; original_points?: number } | null;
   /** Resolved slippage models per symbol (`meta.data.slippage`). */
   slippage?: Record<string, unknown>;
   has_equity_curve: boolean;
