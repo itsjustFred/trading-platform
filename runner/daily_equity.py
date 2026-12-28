@@ -1041,7 +1041,10 @@ def compact_equity_for_storage(result: BacktestResult) -> BacktestResult:
             return result
         last_of_day[parsed.astimezone(timezone.utc).date()] = index
     keep = {0, *last_of_day.values()}
-    ruin = next((i for i, point in enumerate(curve) if not point.equity > 0), None)
+    ruin = next(
+        (i for i, point in enumerate(curve) if point.equity <= 0 or math.isnan(point.equity)),
+        None,
+    )
     if ruin is not None:
         keep.add(ruin)
     if len(keep) >= len(curve):

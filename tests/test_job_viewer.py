@@ -1535,3 +1535,59 @@ def test_cmd_run_stores_the_requested_equity_resolution(store, tmp_path, resolut
         assert len(stored.equity_curve) <= len(days) + 1
         assert set(_equity_signature(stored)) <= set(_equity_signature(full))
     assert stored.stats == full.stats
+
+
+@pytest.mark.parametrize("keep", [False, True])
+def test_every_entry_point_saves_indicators_only_when_asked(store, tmp_path, keep):
+    """The real engine behind each entry point, not a stand-in result (#756)."""
+    from runner import backtest_grid
+    from runner.job_viewer import run_spec_backtest, viewer_job_spec
+
+    data_root, _sha = store
+    params = {**_VIEWER_PARAMS, "fee_rate": 0.001}
+    spec = viewer_job_spec(_request(parameters=params), data_dir=data_root)
+    assert spec is not None
+    spec_path = tmp_path / "spec.json"
+    spec_path.write_text(spec.model_dump_json(by_alias=True), encoding="utf-8")
+    viewer_out = run_spec_backtest(
+        spec_path,
+        name="kept",
+        data_dir=data_root,
+        backtests_dir=data_root / "backtests",
+        keep_indicators=keep,
+    )
+
+    cli_out = tmp_path / "cli.trades.json"
+    cmd_run(
+        _cli_namespace(
+            data_dir=str(data_root),
+            output=str(cli_out),
+            fee_rate=None,
+            params=json.dumps(params),
+            keep_indicators=keep,
+        )
+    )
+
+    cell = backtest_grid.run_one_backtest_in_process(
+        backtest_grid.CellRequest(
+            strategy=str(STRATEGY_PATH),
+            symbol="PARITY",
+            timeframe="1h",
+            start="2024-01-01",
+            end="2024-03-01",
+            engine="native",
+            capital=50_000.0,
+            risk_pct=0.005,
+            params=params,
+            output_dir=tmp_path / "grid",
+            data_dir=str(data_root),
+            save_sqlite=False,
+            keep_indicators=keep,
+        )
+    )
+    assert cell["status"] == "ok", cell.get("error")
+
+    for path in (viewer_out, cli_out, cell["output"]):
+        saved = BacktestResult.load(path).indicators
+        assert bool(saved) is keep, path
+        assert all(series.data and series.style["symbol"] == "PARITY" for series in saved)

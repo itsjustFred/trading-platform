@@ -4,10 +4,10 @@ import { Checkbox, Field, FormSection, Select } from "../../ui";
 export function StorageSection({
   form,
   onChange,
-}: {
+}: Readonly<{
   form: BacktestFormState;
   onChange: (patch: Partial<BacktestFormState>) => void;
-}) {
+}>) {
   return (
     <FormSection
       title="Storage"

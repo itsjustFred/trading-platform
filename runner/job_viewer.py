@@ -514,6 +514,7 @@ def run_spec_backtest(
             data_dir=data_dir,
             strategies_dir=strategies_dir,
             progress_callback=progress,
+            keep_indicators=keep_indicators,
         )
 
         result = BacktestResult.load(job_result.result_path)

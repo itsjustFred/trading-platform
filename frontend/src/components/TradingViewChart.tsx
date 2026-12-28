@@ -329,6 +329,10 @@ export function TradingViewChart({
           priceLineVisible: false,
           lastValueVisible: indicator.pane === "panel",
           crosshairMarkerVisible: false,
+          // Recorded overlays can hold values that are no prices (a direction of 1/-1);
+          // scaling to them would flatten the candles.
+          autoscaleInfoProvider:
+            indicator.pane === "overlay" && !indicator.autoDetected ? () => null : undefined,
           title: indicator.pane === "panel" ? indicator.name : "",
           // Panel values (ATR) are price-sized; RSI-like oscillators are 0-100.
           priceFormat:

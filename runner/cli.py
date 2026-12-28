@@ -272,6 +272,7 @@ def cmd_run(args):
                 data_dir=args.data_dir or "",
                 parameters=resolved_parameters,
                 rules=rules,
+                keep_indicators=getattr(args, "keep_indicators", False),
             ),
             engine=engine,
         )

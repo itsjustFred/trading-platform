@@ -225,6 +225,8 @@ export interface IndicatorStyle {
   lineStyle?: number;
   width?: number;
   pane?: string;
+  /** Symbol a recorded series was computed on. */
+  symbol?: string;
 }
 
 export interface IndicatorSeriesView {

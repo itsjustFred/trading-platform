@@ -744,7 +744,13 @@ class CellRequest:
 
 
 def _run_routed_cell_spec(
-    spec: Any, data_dir: str, symbol: str, timeframe: str, routing: dict[str, bool]
+    spec: Any,
+    data_dir: str,
+    symbol: str,
+    timeframe: str,
+    routing: dict[str, bool],
+    *,
+    keep_indicators: bool = False,
 ) -> BacktestResult | None:
     """Run an expressible cell through ``run_job``; None means legacy path.
 
@@ -758,7 +764,9 @@ def _run_routed_cell_spec(
     # viewers and --resume see an identical artifact either way.
     with tempfile.TemporaryDirectory(prefix="tp_grid_cell_") as scratch:
         try:
-            job_result = run_job(spec, scratch, data_dir=data_dir)
+            job_result = run_job(
+                spec, scratch, data_dir=data_dir, keep_indicators=keep_indicators
+            )
         except ManifestMismatchError as exc:
             # A sibling cell's auto-download rewrote the manifest
             # between this cell's pin and run_job's re-verify. The
@@ -811,6 +819,7 @@ def _run_legacy_cell(
             data_dir=data_dir,
             parameters=resolved_parameters,
             rules=request.rules,
+            keep_indicators=request.keep_indicators,
         ),
         engine=engine_adapter,
     )
@@ -1075,7 +1084,14 @@ def _run_backtest_in_process_body(
     backtest_result = (
         None
         if spec is None
-        else _run_routed_cell_spec(spec, data_dir, symbol, timeframe, routing)
+        else _run_routed_cell_spec(
+            spec,
+            data_dir,
+            symbol,
+            timeframe,
+            routing,
+            keep_indicators=request.keep_indicators,
+        )
     )
     pin_fallback = bool(routing.get("pin_fallback"))
     if backtest_result is None:
