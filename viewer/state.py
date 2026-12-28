@@ -147,6 +147,8 @@ _BACKTEST_META_CACHE: dict[str, dict[str, Any]] = {}
 _BACKTEST_META_CACHE_SOURCE_MTIME_NS = 0
 _BACKTEST_EQUITY_PREVIEW_CACHE_LOCK = threading.RLock()
 _BACKTEST_EQUITY_PREVIEW_CACHE: dict[tuple[str, int], list[float]] = {}
+# What the cached previews were read from: revision of the curve and metadata row.
+_BACKTEST_EQUITY_PREVIEW_SOURCES: dict[str, tuple[tuple[Any, ...], dict[str, Any]]] = {}
 _PORTFOLIO_META_CACHE_LOCK = threading.RLock()
 _PORTFOLIO_META_CACHE: dict[str, dict[str, Any]] = {}
 _PORTFOLIO_META_CACHE_WARMED = False
