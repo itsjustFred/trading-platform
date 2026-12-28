@@ -47,6 +47,7 @@ from __future__ import annotations
 import logging
 import math
 from collections.abc import Mapping, Sequence
+from typing import NamedTuple
 
 import numpy as np
 import pandas as pd
@@ -109,26 +110,23 @@ def _lookup_close(closes: Mapping[str, pd.Series], symbol: str) -> pd.Series | N
     return None
 
 
-def build_mark_to_market_curve(
+class MarkToMarketPath(NamedTuple):
+    """Unthinned, unrounded equity on every grid observation."""
+
+    grid: pd.DatetimeIndex
+    equity: np.ndarray
+    open_count: np.ndarray
+    unmarked: list[str]
+
+
+def mark_to_market_path(
     trades: Sequence[Trade],
     closes: Mapping[str, pd.Series],
     initial_capital: float,
     *,
     start_time: str,
-    thin: bool = True,
-) -> tuple[list[EquityPoint], list[str]]:
-    """Build the MTM reporting curve; returns ``(curve, unmarked_symbols)``.
-
-    ``closes`` maps a symbol to its UTC-indexed close series. A traded symbol
-    without a series cannot be marked; its open positions then stay at the
-    entry price between legs and the symbol is returned in ``unmarked_symbols``.
-    Callers pass bar series already restricted to the backtest window.
-
-    ``thin=False`` keeps every grid observation (the account loss breaker's
-    input, #603): the reporting thinning is lossless for the daily-resampled
-    ratios but drops flat-at-peak interior points whose timestamps still
-    carry UTC-day-boundary information the breaker needs.
-    """
+) -> MarkToMarketPath:
+    """The arrays behind :func:`build_mark_to_market_curve`, see there."""
     capital = float(initial_capital)
     if not math.isfinite(capital) or capital <= 0:
         raise ValueError("initial_capital must be finite and > 0")
@@ -170,10 +168,6 @@ def build_mark_to_market_curve(
         grid = grid.union(part)
     grid = grid[grid >= start_ts]
     grid = grid.sort_values().unique()
-
-    start_point = EquityPoint(time=start_time, equity=round(capital, 2))
-    if len(grid) == 0:
-        return [start_point], unmarked
 
     pnl = np.zeros(len(grid), dtype=float)
     open_count = np.zeros(len(grid), dtype=int)
@@ -217,7 +211,38 @@ def build_mark_to_market_curve(
         open_count[entry_idx:final_idx] += 1
         pnl[final_idx:] += _net_pnl(trade)
 
-    equity = capital + pnl
+    return MarkToMarketPath(grid, capital + pnl, open_count, unmarked)
+
+
+def build_mark_to_market_curve(
+    trades: Sequence[Trade],
+    closes: Mapping[str, pd.Series],
+    initial_capital: float,
+    *,
+    start_time: str,
+    thin: bool = True,
+) -> tuple[list[EquityPoint], list[str]]:
+    """Build the MTM reporting curve; returns ``(curve, unmarked_symbols)``.
+
+    ``closes`` maps a symbol to its UTC-indexed close series. A traded symbol
+    without a series cannot be marked; its open positions then stay at the
+    entry price between legs and the symbol is returned in ``unmarked_symbols``.
+    Callers pass bar series already restricted to the backtest window.
+
+    ``thin=False`` keeps every grid observation (the account loss breaker's
+    input, #603): the reporting thinning is lossless for the daily-resampled
+    ratios but drops flat-at-peak interior points whose timestamps still
+    carry UTC-day-boundary information the breaker needs.
+    """
+    capital = float(initial_capital)
+    grid, equity, open_count, unmarked = mark_to_market_path(
+        trades, closes, capital, start_time=start_time
+    )
+    start_ts = pd.Timestamp(pd.to_datetime(start_time, utc=True))
+    start_point = EquityPoint(time=start_time, equity=round(capital, 2))
+    if len(grid) == 0:
+        return [start_point], unmarked
+
     keep = np.ones(len(grid), dtype=bool)
     if thin and len(grid) > 2:
         flat = open_count == 0

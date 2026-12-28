@@ -25,6 +25,7 @@ from fastapi import (
 from pydantic import Field as PydanticField
 from sqlmodel import SQLModel
 
+from runner import stats as runner_stats
 from shared.backtest_store import (
     load_portfolio as load_portfolio_record,
 )
@@ -36,6 +37,15 @@ from shared.models import Portfolio as PortfolioModel
 from viewer import http_helpers as _vh
 from viewer import state as _viewer_state
 from viewer.http_helpers import logger
+from viewer.portfolio_drawdown import (
+    BASIS_BARS,
+    BASIS_DAILY,
+    DRAWDOWN_BASIS_KEY,
+    BarPathUnavailable,
+    ComponentPath,
+    component_path,
+    portfolio_max_drawdown,
+)
 
 router = APIRouter()
 
@@ -1063,8 +1073,12 @@ def _build_portfolio_components_from_backtests(
     component_payloads: list[dict[str, Any]],
     *,
     account_capital: float,
+    bar_paths: dict[str, ComponentPath | str] | None = None,
 ) -> tuple[list[dict[str, Any]], list[pd.Series], list[dict[str, Any]]]:
     """Load each component backtest and derive its returns, trades and stats.
+
+    ``bar_paths`` receives each component's equity on its bars, or the reason
+    why there is none.
 
     More than one component refuses runs that used ``rules.loss_breaker``: each
     gated only its own curve, never the combined account (#901).
@@ -1125,6 +1139,24 @@ def _build_portfolio_components_from_backtests(
         weighted_returns = daily_returns * weight
         weighted_returns.name = component_id
         component_returns.append(weighted_returns)
+        if bar_paths is not None:
+            try:
+                bar_paths[component_id] = component_path(
+                    result,
+                    equity_df["equity"],
+                    daily_equity,
+                    weight=weight,
+                    initial_capital=initial_capital,
+                    data_root=_vh.DATA_DIR,
+                )
+            except BarPathUnavailable as exc:
+                bar_paths[component_id] = str(exc)
+            except (ValueError, KeyError, OSError) as exc:
+                # A damaged dataset or an odd old trade must not block the portfolio.
+                logger.warning("No bar equity for %s: %s", _vh._log_safe(backtest_id), exc)
+                bar_paths[component_id] = (
+                    f"its trades or price data cannot be read ({type(exc).__name__})"
+                )
 
         component_equity = account_capital
         for component_return in weighted_returns:
@@ -1279,6 +1311,31 @@ def _portfolio_combined_metrics(
 
     return correlation_matrix, combined_equity_points, stats_result
 
+
+def _apply_bar_drawdown(
+    stats_result: dict[str, Any],
+    bar_paths: dict[str, ComponentPath | str],
+    *,
+    account_capital: float,
+) -> dict[str, Any]:
+    """Replace the daily drawdown by the one on bars; returns what it is based on.
+
+    All components or none: with one of them on daily closes, a loss of the
+    others inside a day would be shown without the gain that offset it.
+    """
+    daily = _vh.resolve_defined_stat(stats_result, "max_drawdown_pct", None)
+    reasons = {key: path for key, path in bar_paths.items() if isinstance(path, str)}
+    paths = [path for path in bar_paths.values() if isinstance(path, ComponentPath)]
+    if reasons or not paths or daily is None:
+        return {"basis": BASIS_DAILY, "reasons": reasons}
+    drawdown = portfolio_max_drawdown(paths, account_capital)
+    stats_result["max_drawdown_pct"] = drawdown
+    cagr = _vh.resolve_defined_stat(stats_result, "cagr", None)
+    if cagr is not None:
+        stats_result["calmar_ratio"] = runner_stats._safe_calmar_ratio(float(cagr), drawdown)
+    return {"basis": BASIS_BARS, "reasons": {}, "daily_max_drawdown": daily}
+
+
 _PORTFOLIO_NOT_FOUND_DETAIL = "Portfolio not found"
 
 @router.post(
@@ -1307,9 +1364,13 @@ async def create_portfolio(payload: CreatePortfolioRequest) -> dict[str, Any]:
     components: list[dict[str, Any]] = []
     all_trades_timed: list[dict[str, Any]] = []
 
-    components, component_returns, all_trades_timed = _build_portfolio_components_from_backtests(
+    bar_paths: dict[str, ComponentPath | str] = {}
+    # In a thread: rebuilding the components' equity reads their price data.
+    components, component_returns, all_trades_timed = await asyncio.to_thread(
+        _build_portfolio_components_from_backtests,
         component_payloads,
         account_capital=account_capital,
+        bar_paths=bar_paths,
     )
 
     if not component_returns and not allows_empty_portfolio:
@@ -1320,6 +1381,12 @@ async def create_portfolio(payload: CreatePortfolioRequest) -> dict[str, Any]:
         component_returns,
         account_capital=account_capital,
         now=now,
+    )
+    drawdown_basis = await asyncio.to_thread(
+        _apply_bar_drawdown,
+        stats_result,
+        bar_paths,
+        account_capital=account_capital,
     )
 
     correlations_to_portfolio = _component_correlations_to_portfolio(component_returns)
@@ -1366,6 +1433,7 @@ async def create_portfolio(payload: CreatePortfolioRequest) -> dict[str, Any]:
             psr=stats_result.get("psr"),
             p_value=_vh.resolve_defined_stat(stats_result, "p_value", None),
             correlation_matrix=correlation_matrix,
+            extras={DRAWDOWN_BASIS_KEY: drawdown_basis},
         ).to_dict(),
         "combined_equity": [point.to_dict() for point in combined_equity_points],
         "trades": all_trades_timed,

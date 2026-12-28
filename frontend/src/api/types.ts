@@ -1794,6 +1794,8 @@ export interface PortfolioDetail {
     profit_factor?: number | null;
     calmar?: number | null;
     max_drawdown: number | null;
+    /** What `max_drawdown` was measured on; absent on portfolios saved before it was recorded. */
+    max_drawdown_basis?: PortfolioDrawdownBasis;
     net_profit: number;
     psr?: number | null;
     p_value?: number | null;
@@ -1807,6 +1809,14 @@ export interface PortfolioDetail {
   }[];
   component_contributions: PortfolioContribution[];
   trades: PortfolioTrade[];
+}
+
+/** viewer/routers/portfolios.py::_apply_bar_drawdown */
+export interface PortfolioDrawdownBasis {
+  basis: "bars" | "daily";
+  /** Component id to the reason why it could not be measured on bars. */
+  reasons: Record<string, string>;
+  daily_max_drawdown?: number;
 }
 
 export interface PortfolioStrategy {
