@@ -176,6 +176,35 @@ def _path_within(root: Path, candidate: Path) -> bool:
     return True
 
 
+def _protected_real_data_dir(resolved: Path) -> Path | None:
+    """``resolved`` back if a protected root guards it, or ``None``.
+
+    A root that merely *contains* the checkout (a host whose DATA_DIR holds the
+    agent worktrees) protects real data below it, but it must not make the
+    checkout read as real data: the suite legitimately writes its own files
+    there - pytest's cache directory sits at the checkout's top, so the top
+    itself is a target too - and every run in such a worktree would fail
+    falsely. One root is therefore exempt for the checkout and everything
+    inside it when the root is a *strict ancestor* of the checkout. A checkout
+    outside every DATA_DIR protects nothing of its own either, so both
+    locations behave the same. A root equal to the checkout, a root configured
+    inside it and the checkout's own ``data/`` stay protected, and each root is
+    judged on its own: a path another root protects is still refused.
+
+    Both arguments are resolved, so a link in the checkout that points at real
+    data is refused like the path it names.
+    """
+    for root in _REAL_DATA_DIRS:
+        if not _path_within(root, resolved):
+            continue
+        if root == PROJECT_ROOT or not _path_within(root, PROJECT_ROOT):
+            return resolved
+        if _path_within(PROJECT_ROOT, resolved):
+            continue
+        return resolved
+    return None
+
+
 def _real_data_dir_violation(
     raw_path: object, dir_fd: object = None
 ) -> Path | None:
@@ -193,13 +222,16 @@ def _real_data_dir_violation(
         # through /proc so a mutation through an already-open handle into
         # the real DATA_DIR is refused the same way (#514 pre-mortem).
         try:
-            resolved = Path(os.readlink(f"/proc/self/fd/{raw_path}")).resolve()
+            target = os.readlink(f"/proc/self/fd/{raw_path}")
         except OSError:
             return None
-        for root in _REAL_DATA_DIRS:
-            if _path_within(root, resolved):
-                return resolved
-        return None
+        if not target.startswith("/"):
+            # A pipe, socket or anon_inode descriptor's link text is
+            # ``pipe:[123]``, not a path. Resolving it would invent a file
+            # under the cwd - which is inside the checkout, and so inside a
+            # DATA_DIR that contains the worktrees.
+            return None
+        return _protected_real_data_dir(Path(target).resolve())
     if raw_path is None:
         return None
     try:
@@ -218,10 +250,7 @@ def _real_data_dir_violation(
         resolved = candidate.resolve()
     except OSError:
         resolved = candidate.absolute()
-    for root in _REAL_DATA_DIRS:
-        if _path_within(root, resolved):
-            return resolved
-    return None
+    return _protected_real_data_dir(resolved)
 
 
 _REAL_DATA_DIR_VIOLATIONS: list[str] = []
