@@ -7,6 +7,7 @@ from collections import defaultdict
 from datetime import date, datetime, timedelta, timezone
 from typing import Any, Literal, NamedTuple
 
+import numpy as np
 import pandas as pd
 
 from shared import ohlcv_store
@@ -49,12 +50,17 @@ FLOAT64_ACCUMULATION_SAFETY = 8.0
 #: ``meta.data`` key under which the accepted engine-curve drift is published.
 ENGINE_CURVE_RECONCILIATION_KEY = "engine_curve_reconciliation"
 
+#: ``meta.data`` key naming why the engine's curve was replaced by a daily one.
+#: Max drawdown is then measured on daily closes. Absent when it was kept.
+ENGINE_CURVE_REJECTED_KEY = "engine_curve_rejected"
+
 #: ``meta.data`` keys :func:`attach_daily_equity` writes besides the curve.
 DAILY_EQUITY_META_KEYS = (
     "equity_frequency",
     "daily_return_count",
     "window_start_basis",
     ENGINE_CURVE_RECONCILIATION_KEY,
+    ENGINE_CURVE_REJECTED_KEY,
 )
 
 WindowStartBasis = Literal["engine", "net_ledger", "ledger_only", "initial_capital"]
@@ -213,7 +219,7 @@ def _reconciliation_tolerance(*, expected_final: float, trade_count: int) -> flo
     same disagreement from two angles, and the per-trade term already contains
     the endpoint quantisation for the first trade. That keeps the single-trade
     bound at exactly one cent — the same absolute cliff
-    ``_preserves_engine_curve`` applies — while a twenty-trade ledger still gets
+    ``_engine_curve_rejection`` applies — while a twenty-trade ledger still gets
     its twenty-cent allowance.
 
     A genuine contradiction — an engine curve ending somewhere the trades cannot
@@ -630,12 +636,74 @@ def _windowed_curve(
     return _scoped_view(result, start_bound, end_bound).equity_curve
 
 
-def _preserves_engine_curve(
+def _utc_index(values: list[Any]) -> pd.DatetimeIndex:
+    """Timestamps in UTC at nanosecond resolution; ``NaT`` where unreadable."""
+    parsed = pd.to_datetime(values, utc=True, errors="coerce", format="mixed")
+    return pd.DatetimeIndex(parsed).as_unit("ns")
+
+
+def _no_position_between(
+    starts: pd.DatetimeIndex, ends: pd.DatetimeIndex, trades: list[Trade]
+) -> np.ndarray:
+    """For each span, whether no trade was open strictly between its two ends.
+
+    A trade with an unreadable entry or without a readable exit counts as open
+    from the beginning or to the end of time.
+    """
+    if not trades:
+        return np.ones(len(starts), dtype=bool)
+    limits = np.iinfo(np.int64)
+    entries = _utc_index([trade.entry_time for trade in trades])
+    entry_ns = np.where(entries.isna(), limits.min, entries.asi8)
+    exit_ns = np.full(len(trades), limits.max)
+    for index, trade in enumerate(trades):
+        exits = _utc_index([leg.time for leg in trade.exits]) if trade.exits else None
+        if exits is not None and not exits.hasnans:
+            exit_ns[index] = exits.asi8.max()
+    order = np.argsort(entry_ns, kind="stable")
+    entry_ns = entry_ns[order]
+    # The latest exit among all trades entered so far.
+    latest_exit = np.maximum.accumulate(exit_ns[order])
+    entered = np.searchsorted(entry_ns, ends.asi8, side="left")
+    return (entered == 0) | (latest_exit[np.maximum(entered, 1) - 1] <= starts.asi8)
+
+
+def _with_flat_window_edges(
+    curve: list[EquityPoint] | None,
+    daily_points: list[EquityPoint],
+    trades: list[Trade],
+) -> list[EquityPoint] | None:
+    """Restore the window's first / last point where a flat stretch was cut.
+
+    The engine thins a stretch without a position to its two end points. A
+    window that begins or ends inside a long one leaves one of them outside,
+    and the curve seems to start late or stop early. The daily build has the
+    missing point; it is used only if the equity is the same and no trade was
+    open in between.
+    """
+    if not curve or not daily_points:
+        return curve
+    first, last = daily_points[0], daily_points[-1]
+    times = _utc_index([first.time, curve[0].time, curve[-1].time, last.time])
+    if times.hasnans:
+        return curve
+    idle = _no_position_between(times[[0, 2]], times[[1, 3]], trades)
+    lead_in, tail = times[1] - times[0], times[3] - times[2]
+    extended = list(curve)
+    if lead_in > MAX_PRESERVED_BOUNDARY_GAP and idle[0] and curve[0].equity == first.equity:
+        extended.insert(0, first)
+    if tail > MAX_PRESERVED_BOUNDARY_GAP and idle[1] and curve[-1].equity == last.equity:
+        extended.append(last)
+    return extended
+
+
+def _engine_curve_rejection(
     preserved_curve: list[EquityPoint] | None,
     daily_points: list[EquityPoint],
     trades: list[Trade],
-) -> bool:
-    """Whether the engine curve may replace the net-PnL daily build.
+    all_trades: list[Trade],
+) -> str | None:
+    """Why the engine curve may not replace the net-PnL daily build, or None.
 
     The engine curve is only kept when it is dense enough to describe the same
     window (coverage, gaps, boundaries), is ordered and finite, reaches at
@@ -644,30 +712,23 @@ def _preserves_engine_curve(
     would silently accept large absolute errors on high-priced or leveraged
     accounts.
 
+    A gap is missing data only if something can have happened in it. The engine
+    leaves out bars without a position and with unchanged equity
+    (``runner/engines/mtm_equity.py::build_mark_to_market_curve``), so a gap
+    with equal equity at both ends and no open trade counts as observed, for
+    the gap limit and for the day coverage. ``trades`` are the ones that exit in the window;
+    ``all_trades`` also has those that are open in it but exit later.
+
     Only the endpoint is reconciled.  Interior points stay engine-owned: an
     intraday curve carries unrealized PnL for positions that are still open at
     a bar close, so comparing interior values against the realized ledger would
     reject legitimate curves.
     """
-    if len(preserved_curve or ()) < 2 or not daily_points:
-        return False
+    if preserved_curve is None or len(preserved_curve) < 2 or not daily_points:
+        return "too_few_points"
     try:
-        preserved_index = pd.DatetimeIndex(
-            pd.to_datetime(
-                [point.time for point in preserved_curve],
-                utc=True,
-                errors="coerce",
-                format="mixed",
-            )
-        )
-        daily_index = pd.DatetimeIndex(
-            pd.to_datetime(
-                [point.time for point in daily_points],
-                utc=True,
-                errors="coerce",
-                format="mixed",
-            )
-        )
+        preserved_index = _utc_index([point.time for point in preserved_curve])
+        daily_index = _utc_index([point.time for point in daily_points])
         preserved_values = pd.Series(
             pd.to_numeric(
                 [point.equity for point in preserved_curve], errors="coerce"
@@ -677,7 +738,7 @@ def _preserves_engine_curve(
         daily_final = float(daily_points[-1].equity)
         preserved_final = float(preserved_values.iloc[-1])
     except (TypeError, ValueError, OverflowError):
-        return False
+        return "unreadable"
     if (
         preserved_index.hasnans
         or daily_index.hasnans
@@ -686,26 +747,31 @@ def _preserves_engine_curve(
         or not math.isfinite(preserved_final)
         or not math.isfinite(daily_final)
     ):
-        return False
+        return "unreadable"
     if not preserved_index.is_monotonic_increasing or preserved_index.has_duplicates:
-        return False
+        return "not_in_time_order"
     preserved_start = preserved_index[0].normalize()
     daily_start = daily_index[0].normalize()
     preserved_end = preserved_index[-1].normalize()
     daily_end = daily_index[-1].normalize()
     if preserved_start < daily_start or preserved_end > daily_end:
-        return False
+        return "outside_window"
     if preserved_start - daily_start > MAX_PRESERVED_BOUNDARY_GAP:
-        return False
+        return "window_not_covered"
     if daily_end - preserved_end > MAX_PRESERVED_BOUNDARY_GAP:
-        return False
-    preserved_days = preserved_index.normalize().nunique()
+        return "window_not_covered"
+    gaps = preserved_index[1:] - preserved_index[:-1]
+    flat = (preserved_values.diff().iloc[1:] == 0).to_numpy() & _no_position_between(
+        preserved_index[:-1], preserved_index[1:], all_trades
+    )
+    days = preserved_index.normalize()
+    skipped_days = np.maximum((days[1:] - days[:-1]).days.to_numpy() - 1, 0)
+    observed_days = days.nunique() + int(skipped_days[flat].sum())
     daily_days = daily_index.normalize().nunique()
-    if preserved_days / max(daily_days, 1) < MIN_PRESERVED_DAY_COVERAGE:
-        return False
-    gaps = preserved_index.to_series().diff().dropna()
-    if gaps.empty or gaps.max() > MAX_PRESERVED_CURVE_GAP:
-        return False
+    if observed_days / max(daily_days, 1) < MIN_PRESERVED_DAY_COVERAGE:
+        return "too_few_days"
+    if bool(((gaps > MAX_PRESERVED_CURVE_GAP) & ~flat).any()):
+        return "gap"
     trade_exits = [
         parsed
         for trade in trades
@@ -713,8 +779,10 @@ def _preserves_engine_curve(
     ]
     if trade_exits and preserved_index[-1] < max(trade_exits):
         # The curve stops before the last trade it is supposed to describe.
-        return False
-    return abs(preserved_final - daily_final) <= 0.01
+        return "ends_before_last_exit"
+    if abs(preserved_final - daily_final) > 0.01:
+        return "final_equity_differs"
+    return None
 
 
 def _curve_frequency(points: list[EquityPoint]) -> str:
@@ -896,6 +964,7 @@ def attach_daily_equity(
         result.meta.data.pop("daily_return_count", None)
         result.meta.data.pop("window_start_basis", None)
         result.meta.data.pop(ENGINE_CURVE_RECONCILIATION_KEY, None)
+        result.meta.data.pop(ENGINE_CURVE_REJECTED_KEY, None)
         result.stats = result.stats or {}
         result.stats["daily_return_count"] = 0
         result.stats["daily_returns"] = []
@@ -918,6 +987,7 @@ def attach_daily_equity(
     result.meta.data["window_start_basis"] = window_start.basis
     # Re-attaching must not leave a previous run's reconciliation behind.
     result.meta.data.pop(ENGINE_CURVE_RECONCILIATION_KEY, None)
+    result.meta.data.pop(ENGINE_CURVE_REJECTED_KEY, None)
     daily_points, daily_returns = build_daily_equity_curve(
         scoped_result,
         start=effective_start,
@@ -952,7 +1022,9 @@ def attach_daily_equity(
     # curve next to window-scoped daily_returns would make the curve and the
     # reported daily returns describe different periods (pre-mortem 16-B #7).
     # _scoped_view computes exactly this view; reuse it instead of re-filtering.
-    preserved_curve = _windowed_curve(result, effective_start, effective_end)
+    preserved_curve = _with_flat_window_edges(
+        _windowed_curve(result, effective_start, effective_end), daily_points, result.trades
+    )
     result.meta.data = result.meta.data or {}
     result.meta.data["daily_equity_curve"] = [point.to_dict() for point in daily_points]
     # An engine curve is mark-to-market. Compact it to the published daily
@@ -972,7 +1044,10 @@ def attach_daily_equity(
         starting_equity=window_start.equity,
         reconciliation=engine_reconciliation,
     )
-    if _preserves_engine_curve(preserved_curve, daily_points, scoped_result.trades):
+    rejection = _engine_curve_rejection(
+        preserved_curve, daily_points, scoped_result.trades, result.trades
+    )
+    if rejection is None and preserved_curve is not None:
         result.equity_curve = preserved_curve
         published_returns = daily_returns
         if engine_daily is not None:
@@ -987,6 +1062,9 @@ def attach_daily_equity(
             equity_frequency=_curve_frequency(preserved_curve),
         )
         return result
+
+    if result.equity_curve:
+        result.meta.data[ENGINE_CURVE_REJECTED_KEY] = rejection
 
     # The engine curve may still be worth adopting even when it is too sparse
     # to pass the density gate above: a reconciling curve carries the
