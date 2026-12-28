@@ -121,6 +121,35 @@ def test_a_window_edge_inside_a_flat_stretch(entry_days, start, end):
     _assert_same_ratios(stats, reference)
 
 
+@pytest.mark.parametrize(("offset", "kept"), [(-0.01, True), (0.004, True), (0.02, False)])
+@pytest.mark.parametrize(
+    ("entry_days", "start", "end"),
+    [
+        pytest.param([1, 30, 32], "2025-01-15", END, id="starts-inside"),
+        pytest.param([10, 12, 40], START, "2025-01-31", id="ends-inside"),
+    ],
+)
+def test_a_window_edge_tolerates_one_cent_of_rounding(entry_days, start, end, offset, kept):
+    """Engine and ledger round separately, so the same equity can differ by a cent."""
+    result = _run(entry_days)
+    entry, last_exit = result.trades[1].entry_time, result.trades[1].exits[0].time
+    edge_points = [
+        point
+        for point in result.equity_curve
+        if (start <= point.time < entry if start != START else last_exit <= point.time < end)
+    ]
+    assert edge_points
+    for point in edge_points:
+        point.equity += offset
+
+    attach_daily_equity(result, start=start, end=end)
+
+    assert (REJECTED not in result.meta.data) is kept
+    if kept:
+        edge = result.equity_curve[0 if start != START else -1]
+        assert edge.equity == edge_points[0].equity
+
+
 def _without(result: BacktestResult, first: str, last: str) -> BacktestResult:
     low, high = pd.Timestamp(first, tz="UTC"), pd.Timestamp(last, tz="UTC")
     result.equity_curve = [
@@ -140,15 +169,18 @@ def _long_hold(exit_: str = "2025-01-30") -> BacktestResult:
     return result
 
 
-def test_missing_bars_of_an_open_position_are_still_rejected():
+def test_missing_bars_of_an_open_position_are_still_rejected(caplog):
     """Equal equity at both ends proves nothing while a position is open."""
     complete, holed = _long_hold(), _without(_long_hold(), "2025-01-10", "2025-01-16")
 
     attach_daily_equity(complete, start=START, end=END)
-    attach_daily_equity(holed, start=START, end=END)
+    with caplog.at_level("INFO"):
+        attach_daily_equity(holed, start=START, end=END)
 
     assert REJECTED not in complete.meta.data
     assert holed.meta.data[REJECTED] == "gap"
+    (record,) = [r for r in caplog.records if "max drawdown" in r.getMessage()]
+    assert "(gap)" in record.getMessage()
 
 
 def test_a_gap_over_changed_equity_is_still_rejected():

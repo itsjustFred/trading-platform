@@ -858,7 +858,8 @@ consumers must account for the different curve basis of stored
   closes and `meta.data["engine_curve_rejected"]` names the reason: `gap`,
   `too_few_days`, `window_not_covered`, `outside_window`, `too_few_points`,
   `not_in_time_order`, `unreadable`, `ends_before_last_exit` or
-  `final_equity_differs`. Runs with an accounting version below 6 do not record it.
+  `final_equity_differs`. Artifacts
+  saved before #960 lack the key even when their curve was replaced.
 
 **Headline vs balance drawdown (MT5 reports both).** `max_drawdown_pct` is the
 *equity* drawdown on the MTM curve. `max_drawdown_realized_pct` (extras) is the

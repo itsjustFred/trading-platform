@@ -678,8 +678,9 @@ def _with_flat_window_edges(
     The engine thins a stretch without a position to its two end points. A
     window that begins or ends inside a long one leaves one of them outside,
     and the curve seems to start late or stop early. The daily build has the
-    missing point; it is used only if the equity is the same and no trade was
-    open in between.
+    missing point; its time is used only if no trade was open in between and the
+    two equities agree within the cent the window base is reconciled to. The
+    point carries the engine's own equity, so the stretch stays flat.
     """
     if not curve or not daily_points:
         return curve
@@ -690,11 +691,39 @@ def _with_flat_window_edges(
     idle = _no_position_between(times[[0, 2]], times[[1, 3]], trades)
     lead_in, tail = times[1] - times[0], times[3] - times[2]
     extended = list(curve)
-    if lead_in > MAX_PRESERVED_BOUNDARY_GAP and idle[0] and curve[0].equity == first.equity:
-        extended.insert(0, first)
-    if tail > MAX_PRESERVED_BOUNDARY_GAP and idle[1] and curve[-1].equity == last.equity:
-        extended.append(last)
+    for at_end, edge, gap in ((False, first, lead_in), (True, last, tail)):
+        own = curve[-1 if at_end else 0]
+        if (
+            gap > MAX_PRESERVED_BOUNDARY_GAP
+            and idle[int(at_end)]
+            and abs(own.equity - edge.equity) <= EQUITY_CENT
+        ):
+            extended.insert(
+                len(extended) if at_end else 0, EquityPoint(time=edge.time, equity=own.equity)
+            )
     return extended
+
+
+def _gap_rejection(
+    index: pd.DatetimeIndex,
+    values: pd.Series,
+    daily_index: pd.DatetimeIndex,
+    all_trades: list[Trade],
+) -> str | None:
+    """Whether observations are missing between the points of an ordered curve."""
+    gaps = index[1:] - index[:-1]
+    flat = (values.diff().iloc[1:] == 0).to_numpy() & _no_position_between(
+        index[:-1], index[1:], all_trades
+    )
+    days = index.normalize()
+    skipped_days = np.maximum((days[1:] - days[:-1]).days.to_numpy() - 1, 0)
+    observed_days = days.nunique() + int(skipped_days[flat].sum())
+    daily_days = daily_index.normalize().nunique()
+    if observed_days / max(daily_days, 1) < MIN_PRESERVED_DAY_COVERAGE:
+        return "too_few_days"
+    if bool(((gaps > MAX_PRESERVED_CURVE_GAP) & ~flat).any()):
+        return "gap"
+    return None
 
 
 def _engine_curve_rejection(
@@ -760,18 +789,9 @@ def _engine_curve_rejection(
         return "window_not_covered"
     if daily_end - preserved_end > MAX_PRESERVED_BOUNDARY_GAP:
         return "window_not_covered"
-    gaps = preserved_index[1:] - preserved_index[:-1]
-    flat = (preserved_values.diff().iloc[1:] == 0).to_numpy() & _no_position_between(
-        preserved_index[:-1], preserved_index[1:], all_trades
-    )
-    days = preserved_index.normalize()
-    skipped_days = np.maximum((days[1:] - days[:-1]).days.to_numpy() - 1, 0)
-    observed_days = days.nunique() + int(skipped_days[flat].sum())
-    daily_days = daily_index.normalize().nunique()
-    if observed_days / max(daily_days, 1) < MIN_PRESERVED_DAY_COVERAGE:
-        return "too_few_days"
-    if bool(((gaps > MAX_PRESERVED_CURVE_GAP) & ~flat).any()):
-        return "gap"
+    gap_rejection = _gap_rejection(preserved_index, preserved_values, daily_index, all_trades)
+    if gap_rejection is not None:
+        return gap_rejection
     trade_exits = [
         parsed
         for trade in trades
@@ -1065,6 +1085,12 @@ def attach_daily_equity(
 
     if result.equity_curve:
         result.meta.data[ENGINE_CURVE_REJECTED_KEY] = rejection
+        logger.info(
+            "Replaced the engine equity curve of %s by a daily one (%s); "
+            "max drawdown is measured on daily closes",
+            result.meta.id,
+            rejection,
+        )
 
     # The engine curve may still be worth adopting even when it is too sparse
     # to pass the density gate above: a reconciling curve carries the
