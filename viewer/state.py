@@ -135,6 +135,9 @@ _DATA_VIEWS_CACHE: dict[str, Any] = {
     "symbols_payload": {"symbols": [], "categories": {}},
 }
 _DATA_VIEWS_PREWARM_DONE = False
+# Held while the index is built, so parallel checks wait for one build.
+_DATA_AVAILABILITY_LOCK = threading.Lock()
+_DATA_AVAILABILITY_CACHE: dict[str, Any] = {"key": None, "index": {}}
 _LIVE_ACCOUNTS_CACHE_LOCK = threading.RLock()
 _LIVE_ACCOUNTS_CACHE: dict[str, Any] = {"expires_at": 0.0, "payload": [], "provider_marker": None}
 _LIVE_ACCOUNTS_CACHE_TTL_SECONDS = 30.0
