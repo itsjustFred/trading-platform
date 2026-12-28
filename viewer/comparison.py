@@ -71,7 +71,7 @@ def _align_series(
     The viewer's times are Unix seconds. Curves of which one is daily are
     matched by UTC day, see ``runner/daily_equity.py::align_to_common_days``.
     """
-    if all(isinstance(time, int) for time, _ in [*series_a, *series_b]):
+    if all(isinstance(time, (int, float)) for time, _ in [*series_a, *series_b]):
         series_a, series_b = align_to_common_days([series_a, series_b])
     dict_a = dict(series_a)
     dict_b = dict(series_b)

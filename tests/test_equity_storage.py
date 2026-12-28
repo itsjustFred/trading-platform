@@ -27,7 +27,7 @@ from runner.stats import (
 from scripts import recalculate_backtest_stats as recalc
 from shared import backtest_store
 from shared.models import BacktestMeta, BacktestResult, EquityPoint, IndicatorSeries
-from viewer.comparison import compare_backtests
+from viewer.routers import backtests as backtests_router
 
 MARKER = "equity_storage"
 
@@ -484,16 +484,23 @@ def test_optimizer_combines_a_daily_curve_with_another_timeframe(
 
 
 @pytest.mark.parametrize("other_step", [900, 4 * 3600, DAY])
-def test_comparison_combines_daily_curves_of_different_timeframes(other_step):
-    first = _bar_curve(3600, daily=True)
-    second = _bar_curve(other_step, daily=True)
-    compared = compare_backtests(
-        [
-            {"name": name, "equity_curve": [list(p) for p in curve], "stats": {}, "trades": {}}
-            for name, curve in (("a", first), ("b", second))
+def test_comparison_combines_daily_curves_of_different_timeframes(monkeypatch, other_step):
+    """Through the endpoint's own payload: the viewer hands the times on as floats."""
+    results = {}
+    for name, step in (("a", 3600), ("b", other_step)):
+        results[name] = _result(lambda _hour: 0.0, hours=0, run_id=name)
+        results[name].equity_curve = [
+            EquityPoint(
+                time=datetime.fromtimestamp(time, tz=timezone.utc).isoformat(), equity=equity
+            )
+            for time, equity in _bar_curve(step, daily=True)
         ]
-    )
-    assert compared["combined_view"]["combined_stats"]["overlapping_days"] == COMBINED_DAYS
+    monkeypatch.setattr(backtests_router._vh, "_load_result", results.get)
+
+    combined = backtests_router._compare_backtests_payload("a,b")["combined_view"]
+
+    assert combined["errors"] == []
+    assert combined["combined_stats"]["overlapping_days"] == COMBINED_DAYS
 
 
 def test_common_days_keep_each_close_and_a_ruin_within_the_day():
@@ -504,6 +511,12 @@ def test_common_days_keep_each_close_and_a_ruin_within_the_day():
         [(0, 11.0), (DAY, -1.0), (2 * DAY, 13.0)],
         [(0, 120.0), (DAY, 144.0), (2 * DAY, 168.0)],
     ]
+
+
+def test_common_days_keep_a_ruin_at_exactly_zero_and_sort_the_points():
+    first = [(DAY + 7200, 9.0), (DAY + 3600, 0.0), (3600, 10.0), (2 * DAY + 3600, 11.0)]
+    second = [(day * DAY, 100.0 + day) for day in range(3)]
+    assert align_to_common_days([first, second])[0] == [(0, 10.0), (DAY, 0.0), (2 * DAY, 11.0)]
 
 
 def test_curves_that_need_no_common_days_are_left_alone():
