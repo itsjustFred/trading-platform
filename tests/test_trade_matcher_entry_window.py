@@ -83,7 +83,8 @@ def test_same_pairs_as_comparing_everything(tolerance: int, match_symbol: bool) 
     rng = np.random.default_rng(tolerance % 1000)
     span = min(300, 10 + 4 * tolerance)
     matched = 0
-    for _ in range(25):
+    # Equal to the microsecond is rare, so that case needs more lists to say anything.
+    for _ in range(100 if tolerance == 0 else 25):
         refs = _trades(rng, int(rng.integers(0, 40)), span)
         acts = _trades(rng, int(rng.integers(0, 40)), span)
         result = TradeMatcher.match(
@@ -95,6 +96,55 @@ def test_same_pairs_as_comparing_everything(tolerance: int, match_symbol: bool) 
         assert {t.id for t in result.extra} == {t.id for t in acts} - set(pairs.values())
         matched += len(pairs)
     assert matched > 50
+
+
+@pytest.mark.parametrize("side", [-1, 1])
+@pytest.mark.parametrize(
+    ("offset", "expected"),
+    [
+        (timedelta(seconds=5), 1),
+        (timedelta(seconds=5, microseconds=1), 0),
+        (timedelta(seconds=7), 0),
+    ],
+)
+def test_the_window_ends_exactly_at_the_tolerance(
+    side: int, offset: timedelta, expected: int
+) -> None:
+    def trade(entry: datetime) -> Trade:
+        leave = TradeExit(time=(START + timedelta(minutes=5)).isoformat(), price=1.0, quantity=1.0)
+        return Trade(
+            id=1,
+            symbol="A",
+            direction="LONG",
+            entry_time=entry.isoformat(),
+            entry_price=1.0,
+            quantity=1.0,
+            exits=[leave],
+            pnl=0.0,
+        )
+
+    result = TradeMatcher.match(
+        [trade(START)], [trade(START + side * offset)], time_tolerance_seconds=5
+    )
+    assert len(result.matched) == expected
+    assert len(result.missing) == len(result.extra) == 1 - expected
+
+
+def test_trades_are_ordered_by_entry_time_first() -> None:
+    # The entry window is a slice of the canonical order, so nothing may come before it.
+    trades = _trades(np.random.default_rng(3), 60, 300)
+    keys = [
+        matcher._canonical_key(
+            {
+                "trade": trade,
+                "entry": matcher.parse_utc_timestamp(trade.entry_time),
+                "exit": matcher._exit_timestamp(trade),
+            }
+        )
+        for trade in trades
+    ]
+    entries = [key[0] for key in sorted(keys)]
+    assert entries == sorted(matcher.parse_utc_timestamp(trade.entry_time) for trade in trades)
 
 
 def test_far_away_trades_are_not_compared(monkeypatch: pytest.MonkeyPatch) -> None:
