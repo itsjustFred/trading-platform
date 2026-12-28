@@ -83,6 +83,17 @@ def test_a_text_that_a_pattern_matches_always_passes_the_quick_check() -> None:
                 assert log._may_hold_secret(text), text
 
 
+def test_every_key_word_of_the_pattern_has_a_sample() -> None:
+    # The pattern is a list of words with optional separators and endings. A
+    # new word without a sample would leave its piece of the check untested.
+    words = re.split(r"\|", log._SENSITIVE_KEY_PATTERN.removeprefix("(?:").removesuffix(")"))
+    assert len(words) >= 16
+    for word in words:
+        spelled = [key for key in _KEYS if re.fullmatch(f"(?i:{word})", key)]
+        assert spelled, f"add a sample for {word!r}"
+        assert all(log._may_hold_secret(key) for key in spelled)
+
+
 def test_changed_samples_are_redacted_as_without_the_quick_check(
     monkeypatch: pytest.MonkeyPatch,
 ) -> None:
