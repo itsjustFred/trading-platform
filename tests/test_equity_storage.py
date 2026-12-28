@@ -17,7 +17,8 @@ import pytest
 import runner.backtest_grid as bg
 import runner.cli as runner_cli
 import runner.job_viewer as job_viewer
-from runner.daily_equity import compact_equity_for_storage
+from runner import portfolio_optimizer
+from runner.daily_equity import align_to_common_days, compact_equity_for_storage
 from runner.stats import (
     compute_stats_for_result,
     daily_returns_for_result,
@@ -26,6 +27,7 @@ from runner.stats import (
 from scripts import recalculate_backtest_stats as recalc
 from shared import backtest_store
 from shared.models import BacktestMeta, BacktestResult, EquityPoint, IndicatorSeries
+from viewer.comparison import compare_backtests
 
 MARKER = "equity_storage"
 
@@ -426,3 +428,87 @@ def test_two_points_at_the_same_time_are_not_out_of_order():
     result.equity_curve.insert(10, result.equity_curve[10])
     compact_equity_for_storage(result)
     assert len(result.equity_curve) == 5
+
+
+# --------------------------------------------------------------------------
+# Combining saved curves: the last bar of a day has another time per timeframe
+# --------------------------------------------------------------------------
+
+DAY = 86_400
+COMBINED_DAYS = 40
+
+
+def _bar_curve(step: int, *, daily: bool, sign: float = 1.0) -> list[tuple[int, float]]:
+    """Unix-second curve with bars every ``step`` seconds, as saved."""
+    start = int(datetime(2024, 1, 1, tzinfo=timezone.utc).timestamp())
+    result = _result(lambda _hour: 0.0, hours=0)
+    result.equity_curve = [
+        EquityPoint(
+            time=datetime.fromtimestamp(start + offset, tz=timezone.utc).isoformat(),
+            equity=10_000.0 + offset / DAY * 10 + sign * 50 * (offset // DAY % 3),
+        )
+        for offset in range(0, COMBINED_DAYS * DAY, step)
+    ]
+    if daily:
+        compact_equity_for_storage(result)
+    return [
+        (int(datetime.fromisoformat(point.time).timestamp()), point.equity)
+        for point in result.equity_curve
+    ]
+
+
+@pytest.mark.parametrize("other_step", [900, 4 * 3600, DAY])
+@pytest.mark.parametrize("other_daily", [True, False])
+def test_optimizer_combines_a_daily_curve_with_another_timeframe(
+    monkeypatch, tmp_path, other_step, other_daily
+):
+    curves = {
+        "a": _bar_curve(3600, daily=True),
+        "b": _bar_curve(other_step, daily=other_daily, sign=-1.0),
+    }
+    monkeypatch.setattr(
+        portfolio_optimizer,
+        "_load_strategy_equity",
+        lambda name: [
+            portfolio_optimizer.StrategyEquityPoint(time=time, equity=equity)
+            for time, equity in curves[name]
+        ],
+    )
+    monkeypatch.setattr(portfolio_optimizer, "OPTIMIZATIONS_DIR", tmp_path)
+
+    result = portfolio_optimizer.optimize_portfolio_allocation(["a", "b"], n_trials=2)
+
+    assert result.get("status") != "error", result.get("message")
+    assert result["equity_window"]["fit_first"].startswith("2024-01-01")
+    assert result["equity_window"]["fit_last"].startswith("2024-02-09")
+
+
+@pytest.mark.parametrize("other_step", [900, 4 * 3600, DAY])
+def test_comparison_combines_daily_curves_of_different_timeframes(other_step):
+    first = _bar_curve(3600, daily=True)
+    second = _bar_curve(other_step, daily=True)
+    compared = compare_backtests(
+        [
+            {"name": name, "equity_curve": [list(p) for p in curve], "stats": {}, "trades": {}}
+            for name, curve in (("a", first), ("b", second))
+        ]
+    )
+    assert compared["combined_view"]["combined_stats"]["overlapping_days"] == COMBINED_DAYS
+
+
+def test_common_days_keep_each_close_and_a_ruin_within_the_day():
+    first = [(0, 10.0), (DAY - 3600, 11.0), (DAY + 3600, -1.0), (2 * DAY - 3600, 12.0),
+             (3 * DAY - 3600, 13.0)]
+    second = [(hour * 3600, 100.0 + hour) for hour in range(0, 72, 4)]
+    assert align_to_common_days([first, second]) == [
+        [(0, 11.0), (DAY, -1.0), (2 * DAY, 13.0)],
+        [(0, 120.0), (DAY, 144.0), (2 * DAY, 168.0)],
+    ]
+
+
+def test_curves_that_need_no_common_days_are_left_alone():
+    hourly = _bar_curve(3600, daily=False)
+    four_hourly = _bar_curve(4 * 3600, daily=False)
+    assert align_to_common_days([hourly, four_hourly]) == [hourly, four_hourly]
+    same_times = _bar_curve(3600, daily=True)
+    assert align_to_common_days([same_times, same_times]) == [same_times, same_times]

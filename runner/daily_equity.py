@@ -63,6 +63,8 @@ DAILY_EQUITY_META_KEYS = (
     ENGINE_CURVE_RECONCILIATION_KEY,
 )
 
+_SECONDS_PER_DAY = 86_400
+
 #: How much of the equity curve a saved backtest keeps.
 EQUITY_RESOLUTIONS = ("daily", "full")
 
@@ -1061,6 +1063,44 @@ def compact_equity_for_storage(result: BacktestResult) -> BacktestResult:
         "equity_frequency": "daily",
     }
     return result
+
+
+#: Days of a daily curve that may carry a second point: the start of the
+#: window and a ruin inside a day (see :func:`compact_equity_for_storage`).
+_DAILY_CURVE_EXTRA_POINTS = 2
+
+
+def align_to_common_days(
+    curves: list[list[tuple[int, float]]],
+) -> list[list[tuple[int, float]]]:
+    """Put ``(unix seconds, equity)`` curves on UTC days if one of them is daily.
+
+    The point a daily curve keeps carries the time of the day's last bar: 23:00
+    for hourly bars, 20:00 for four-hourly ones. Matching such curves by time
+    finds next to no common point. Each curve is then reduced to one value per
+    UTC day, stamped at its midnight: the day's last one, or the first
+    non-positive one so that a ruin stays visible. Curves that all have the
+    same times, or of which none is daily, are returned unchanged.
+    """
+    times = [{time for time, _ in curve} for curve in curves]
+    if all(other == times[0] for other in times[1:]):
+        return curves
+    if not any(_is_daily_curve(own) for own in times):
+        return curves
+    aligned = []
+    for curve in curves:
+        by_day: dict[int, float] = {}
+        for time, equity in sorted(curve, key=lambda point: point[0]):
+            day = time - time % _SECONDS_PER_DAY
+            if by_day.get(day, 1.0) > 0:
+                by_day[day] = equity
+        aligned.append(list(by_day.items()))
+    return aligned
+
+
+def _is_daily_curve(times: set[int]) -> bool:
+    days = len({time // _SECONDS_PER_DAY for time in times})
+    return days > _DAILY_CURVE_EXTRA_POINTS and len(times) - days <= _DAILY_CURVE_EXTRA_POINTS
 
 
 def check_equity_resolution(resolution: str) -> str:

@@ -24,6 +24,7 @@ import numpy as np
 import optuna
 import pandas as pd
 
+from runner.daily_equity import align_to_common_days
 from runner.engines.contract import LOSS_BREAKER_PORTFOLIO_JOB_SET_MESSAGE
 from runner.job import JobResult, JobSpec, expand_job_set, load_spec, run_jobs
 from runner.stats import (
@@ -419,6 +420,17 @@ def _common_timestamps(
             if window_start <= point.time <= window_end
         }
     )
+
+
+def _with_common_days(
+    curves: list[list[StrategyEquityPoint]],
+) -> list[list[StrategyEquityPoint]]:
+    """Make curves saved at different resolutions or bar sizes share their times."""
+    pairs = [[(point.time, point.equity) for point in curve] for curve in curves]
+    return [
+        [StrategyEquityPoint(time=time, equity=equity) for time, equity in curve]
+        for curve in align_to_common_days(pairs)
+    ]
 
 
 def _aligned_curve_values(
@@ -962,7 +974,11 @@ def _optimize_portfolio_curves(
     else:
         train_curves, test_curves = _split_equity_curves_by_time(curves, train_months, test_months)
 
-    curves_to_optimize = train_curves if has_explicit_boundaries or train_curves else curves
+    # After the split: a curve's day must not carry a value from the other side.
+    curves_to_optimize = _with_common_days(
+        train_curves if has_explicit_boundaries or train_curves else curves
+    )
+    test_curves = _with_common_days(test_curves)
     equity_matrix = _align_equity_curves(curves_to_optimize, require_overlap=True)
 
     # Weight sum guard: ensure we have valid, non-zero weight capacity

@@ -864,7 +864,11 @@ instead of recomputing them (`scripts/recalculate_backtest_stats.py` reports
 such results as skipped). `run_job`'s `result.json` is not compacted.
 Indicator series are saved only with `--keep-indicators` (API:
 `keep_indicators`). Views that derive figures from the saved curve (drawdown
-pane, benchmark comparison, portfolio combination) see daily points.
+pane, benchmark comparison, portfolio optimizer) see daily points. The portfolio
+page has always combined its components from daily closes. When one of the
+combined curves is daily, the optimizer and the backtest comparison match them
+by UTC day (`runner/daily_equity.py::align_to_common_days`), because the last
+bar of a day has another time on every timeframe.
 
 **Headline vs balance drawdown (MT5 reports both).** `max_drawdown_pct` is the
 *equity* drawdown on the MTM curve. `max_drawdown_realized_pct` (extras) is the
