@@ -2,6 +2,8 @@
 
 from __future__ import annotations
 
+import json
+
 import pandas as pd
 import pytest
 
@@ -175,6 +177,28 @@ def test_a_damaged_dataset_does_not_block_the_portfolio(viewer_client, tmp_path)
     assert basis["basis"] == "daily"
     [reason] = basis["reasons"].values()
     assert "AAA" in reason or "cannot be read" in reason
+
+
+def test_a_trade_without_a_price_does_not_block_the_portfolio(viewer_client, tmp_path):
+    _save(tmp_path, "aaa", _prices({}))
+    path = tmp_path / "backtests" / "aaa.trades.json"
+    payload = json.loads(path.read_text())
+    payload["trades"][0]["exits"][0]["price"] = None
+    path.write_text(json.dumps(payload))
+    basis = _create(viewer_client, aaa=1.0)["combined_stats"]["max_drawdown_basis"]
+    assert basis["basis"] == "daily"
+    assert list(basis["reasons"].values()) == [
+        "its trades or price data cannot be read (TypeError)"
+    ]
+
+
+def test_a_daily_bar_run_needs_no_price_data(viewer_client, tmp_path):
+    """Its daily closes are its bars."""
+    prices = _prices({"2024-01-05": 80.0}, freq="D")
+    _save(tmp_path, "aaa", prices, timeframe="1d", data=False)
+    stats = _create(viewer_client, aaa=1.0)["combined_stats"]
+    assert stats["max_drawdown_basis"]["basis"] == "bars"
+    assert stats["max_drawdown"] == pytest.approx(-0.20)
 
 
 def test_changed_prices_are_noticed_on_the_day_they_differ(viewer_client, tmp_path):

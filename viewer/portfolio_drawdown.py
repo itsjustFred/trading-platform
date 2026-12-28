@@ -130,10 +130,11 @@ def _moves_since_previous_close(path: ComponentPath, days: pd.DatetimeIndex) -> 
     # The first day has no previous close and counts as 0, as in the daily returns.
     move = np.where(np.isfinite(move), move, 0.0)
     # A bar is stamped with its start, its close is known at its end.
-    known = np.minimum(path.bars.index + path.bar, day + _DAY - pd.Timedelta(microseconds=2))
-    series = pd.concat(
-        [pd.Series(0.0, index=days), pd.Series(move, index=pd.DatetimeIndex(known))]
-    )
+    # It counts for the day of that stamp, also for a weekly bar, as in the daily returns.
+    known = path.bars.index + path.bar
+    day_end = day + _DAY - pd.Timedelta(microseconds=2)
+    known = known.where(known < day_end, day_end)
+    series = pd.concat([pd.Series(0.0, index=days), pd.Series(move, index=known)])
     series = series.sort_index(kind="stable")
     return series[~series.index.duplicated(keep="last")]
 

@@ -1151,7 +1151,7 @@ def _build_portfolio_components_from_backtests(
                 )
             except BarPathUnavailable as exc:
                 bar_paths[component_id] = str(exc)
-            except (ValueError, KeyError, OSError) as exc:
+            except (ValueError, TypeError, KeyError, OSError) as exc:
                 # A damaged dataset or an odd old trade must not block the portfolio.
                 logger.warning("No bar equity for %s: %s", _vh._log_safe(backtest_id), exc)
                 bar_paths[component_id] = (
