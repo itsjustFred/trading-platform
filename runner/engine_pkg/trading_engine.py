@@ -5041,9 +5041,16 @@ class TradeEngine:
         A configured loss breaker observes equity on every bar, and a
         ``spread_price_col`` prices SHORT exits off another side per bar, so
         both keep the full walk, like the ``_eager_signal_rows`` test hook.
+        So does an engine whose bar steps were replaced or overridden: only
+        the steps of this class are known to do nothing on a quiet bar.
         """
+        own_steps = all(
+            getattr(getattr(self, step), "__func__", None) is getattr(TradeEngine, step)
+            for step in ("_check_stops", "_fill_pending_orders", "_update_equity")
+        )
         if (
-            self._bar_row_source is None
+            not own_steps
+            or self._bar_row_source is None
             or self._loss_breaker_limits is not None
             or self._account_loss_breaker is not None
             or (self.config.parameters or {}).get("spread_price_col")

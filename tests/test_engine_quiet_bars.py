@@ -168,6 +168,45 @@ def test_a_touch_of_the_exact_level_ends_the_stretch(passed, column, price, bar)
 
 
 @pytest.mark.parametrize("side", ["LONG", "SHORT"])
+def test_a_ladder_keeps_its_remaining_targets(passed, side):
+    """Each filled target leaves a smaller position with the next target ahead."""
+    base = _strategy(side, every=300, stop=0.8)
+    sign = 1.0 if side == "LONG" else -1.0
+
+    def laddered(df, params):
+        entries, exits, signals, drawings = base(df, params)
+        del signals["take_profit"]
+        for level, distance in enumerate((0.1, 0.3, 0.9), start=1):
+            signals[f"tp{level}"] = df["close"] + sign * distance
+        return entries, exits, signals, drawings
+
+    results = [_assert_same(_frame(seed=seed), laddered, _config()) for seed in range(3)]
+    assert max(len(trade.exits) for result in results for trade in result.trades) >= 3
+    assert sum(map(len, passed)) > 1500
+
+
+@pytest.mark.parametrize("side", ["LONG", "SHORT"])
+def test_replay_minutes_beyond_their_bar_change_nothing(passed, side):
+    """Sub-bars are read only on bars that touch a level themselves."""
+    minutes = _frame(9000)
+    bars = (
+        minutes.set_index("timestamp")
+        .resample("5min")
+        .agg({"open": "first", "high": "max", "low": "min", "close": "last", "volume": "sum"})
+        .reset_index()
+    )
+    minutes["high"] += 0.3
+    minutes["low"] -= 0.3
+    minutes = minutes.drop(index=range(2000, 6000)).reset_index(drop=True)
+    config = _config(timeframe="5m", modeling_resolution="1m")
+    result = _assert_same(
+        bars, _strategy(side, every=60, stop=0.06, target=0.06), config, intrabar=minutes
+    )
+    assert any("same_bar_priority" in (trade.meta or {}) for trade in result.trades)
+    assert sum(map(len, passed)) > 500
+
+
+@pytest.mark.parametrize("side", ["LONG", "SHORT"])
 def test_same_result_with_a_warm_up_window(passed, side):
     """The first signal falls on the first traded bar."""
     start = 510
@@ -244,6 +283,24 @@ def test_unproven_inputs_walk_every_bar(passed, case):
         except ValueError as error:
             outcomes.append(str(error))
     assert outcomes[0] == outcomes[1]
+    assert passed == []
+
+
+@pytest.mark.parametrize("step", ["_check_stops", "_fill_pending_orders", "_update_equity"])
+def test_a_replaced_bar_step_still_sees_every_bar(passed, step):
+    """Quiet means quiet for the engine's own steps, not for somebody else's."""
+    frame, calls = _frame(300), []
+
+    class Counting(TradeEngine):
+        pass
+
+    def count(self, *args, **kwargs):
+        calls.append(1)
+        return getattr(TradeEngine, step)(self, *args, **kwargs)
+
+    setattr(Counting, step, count)
+    Counting(_config(), symbol="X").run(frame, _strategy("LONG"))
+    assert len(calls) >= len(frame)
     assert passed == []
 
 
