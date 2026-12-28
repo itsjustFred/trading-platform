@@ -150,6 +150,14 @@ def test_the_first_day_counts(viewer_client, tmp_path, curve):
     assert stats["max_drawdown_basis"]["daily_max_drawdown"] == pytest.approx(0.0)
 
 
+def test_a_loss_on_the_very_first_bar_counts(viewer_client, tmp_path):
+    """Bought at 100 on the first bar, which closes at 99.5 and is never seen again."""
+    _save(tmp_path, "aaa", _prices({"2024-01-01T00:00": 99.5}), entry="2024-01-01T00:00")
+    stats = _create(viewer_client, aaa=1.0)["combined_stats"]
+    assert stats["max_drawdown_basis"]["basis"] == "bars"
+    assert stats["max_drawdown"] == pytest.approx(-0.005)
+
+
 def test_a_leveraged_portfolio_can_lose_more_than_everything(viewer_client, tmp_path):
     """As for a single backtest, the figure is not cut off at -100 %."""
     _save(tmp_path, "aaa", _prices({"2024-01-04T12:00": 80.0}))
