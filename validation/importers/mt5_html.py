@@ -1165,7 +1165,7 @@ class MT5HTMLImporter(BaseImporter):
         )
 
         positions = list(closed_positions(position_fills))
-        # Every time cell of a deals table is converted once, in one pass: a
+        # Every time cell the trades report is converted once, in one pass: a
         # report has thousands of fills and one broker-clock conversion per
         # cell costs a pandas round trip each (``_to_iso`` is that conversion
         # for a single value, and goes through the same map).
@@ -1173,7 +1173,9 @@ class MT5HTMLImporter(BaseImporter):
             [
                 view._text(row, view.col_time, "")
                 for fills in positions
-                for row in (*fills.entries, *fills.exits)
+                # A trade reports only its first entry's time; the time of a
+                # scale-in is not read and must not be able to fail the import.
+                for row in (*fills.exits, fills.entries[0])
             ],
             source_timezone,
             broker_clock,
@@ -1256,7 +1258,7 @@ class MT5HTMLImporter(BaseImporter):
     ) -> str:
         """``row``'s UTC time from ``iso_times``, refusing an absent cell.
 
-        ``iso_times`` is built from every entry and exit row by
+        ``iso_times`` is built from every reported time cell by
         ``_iso_time_map``; a lookup that misses means the map and the rows
         diverged, so say which cell is missing instead of raising a bare
         ``KeyError``.

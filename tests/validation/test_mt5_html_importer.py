@@ -1624,6 +1624,35 @@ class TestReportTimesInOnePass:
             MT5HTMLImporter._build_trades(table, {})
         assert str(batched.value) == str(single.value)
 
+    def test_only_the_first_entry_time_of_a_position_is_read(self):
+        """A trade reports its first entry time; a scale-in's time is not used,
+        so a value the clock refuses there must not fail the import."""
+        from shared.broker_clock import DUKASCOPY_MT5_INDEX
+
+        def row(when, kind, direction, volume, order):
+            return (
+                f"<tr><td>{when}</td><td>{order}</td><td>EURUSD</td><td>{kind}</td>"
+                f"<td>{direction}</td><td>{volume}</td><td>1.08</td><td>{order}</td>"
+                "<td>0</td><td>0</td><td>0</td><td></td></tr>"
+            )
+
+        table = self._table()
+        rows = BeautifulSoup(
+            "<table><tbody>"
+            + row("2024.04.05 12:00:00", "buy", "in", "0.10", 1)
+            # 02:00-02:59 server wall time never happened on 2024-04-06.
+            + row("2024.04.06 02:30:00", "buy", "in", "0.10", 2)
+            + row("2024.04.08 12:00:00", "sell", "out", "0.20", 3)
+            + "</tbody></table>",
+            "lxml",
+        ).find("tbody")
+        table.find("tbody").replace_with(rows)
+        trades, _ = MT5HTMLImporter._build_trades(
+            table, {}, broker_clock=DUKASCOPY_MT5_INDEX
+        )
+        assert [trade.entry_time for trade in trades] == ["2024-04-05T10:00:00Z"]
+        assert [e.time for e in trades[0].exits] == ["2024-04-08T09:00:00Z"]
+
     def test_the_broker_clock_converts_a_table_in_one_call(self, monkeypatch):
         from shared.broker_clock import DUKASCOPY_MT5_INDEX, BrokerClock
 
