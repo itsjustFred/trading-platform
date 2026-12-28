@@ -215,11 +215,12 @@ def test_grid_resume_keeps_the_stored_stats(grid):
     _assert_daily_with_full_stats(record)
 
 
-def test_recalculate_script_keeps_the_stored_stats(grid):
+def test_recalculate_script_keeps_the_stored_stats(grid, capsys):
     record = grid.run()
     recalc._recalculate_json_backtests(grid.out, dry_run=False)
     recalc._recalculate_sqlite_backtests(dry_run=False)
     _assert_daily_with_full_stats(record)
+    assert "saved with one point per day" in capsys.readouterr().out
 
 
 def test_grid_full_resolution_keeps_every_point(grid):

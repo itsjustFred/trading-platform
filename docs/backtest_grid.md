@@ -40,6 +40,11 @@ artifact path per cell (`--resume` still recomputes correctly, because the
 rules are part of the cell identity), so use a separate `--output-dir` per
 rule set if you want to keep both results.
 
+`python -m runner.cli grid` and `matrix` save one equity point per UTC day and
+no indicator series; `--equity-resolution full` and `--keep-indicators` override
+that. The stats are computed from every bar either way. `python -m
+runner.backtest_grid` has neither flag and uses the defaults.
+
 To run a grid or the matrix on GitHub Actions instead of this machine, see
 `docs/backtest_job_spec.md` "Grids and the strategy matrix". For a grid over
 parameter sets, see "Job sets" there.
