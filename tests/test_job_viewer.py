@@ -1538,7 +1538,9 @@ def test_cmd_run_stores_the_requested_equity_resolution(store, tmp_path, resolut
 
 
 @pytest.mark.parametrize("keep", [False, True])
-def test_every_entry_point_saves_indicators_only_when_asked(store, tmp_path, keep):
+def test_every_entry_point_saves_indicators_only_when_asked(
+    store, tmp_path, monkeypatch, keep
+):
     """The real engine behind each entry point, not a stand-in result (#756)."""
     from runner import backtest_grid
     from runner.job_viewer import run_spec_backtest, viewer_job_spec
@@ -1568,8 +1570,8 @@ def test_every_entry_point_saves_indicators_only_when_asked(store, tmp_path, kee
         )
     )
 
-    cell = backtest_grid.run_one_backtest_in_process(
-        backtest_grid.CellRequest(
+    def run_cell(output_dir: Path) -> str:
+        request = backtest_grid.CellRequest(
             strategy=str(STRATEGY_PATH),
             symbol="PARITY",
             timeframe="1h",
@@ -1579,15 +1581,23 @@ def test_every_entry_point_saves_indicators_only_when_asked(store, tmp_path, kee
             capital=50_000.0,
             risk_pct=0.005,
             params=params,
-            output_dir=tmp_path / "grid",
+            output_dir=output_dir,
             data_dir=str(data_root),
             save_sqlite=False,
             keep_indicators=keep,
         )
-    )
-    assert cell["status"] == "ok", cell.get("error")
+        cell = backtest_grid.run_one_backtest_in_process(request)
+        assert cell["status"] == "ok", cell.get("error")
+        return cell["output"]
 
-    for path in (viewer_out, cli_out, cell["output"]):
+    routed_out = run_cell(tmp_path / "routed")
+    # A cell no job spec can express runs the engine directly.
+    monkeypatch.setattr(
+        backtest_grid, "probe_cell_job_spec", lambda **kwargs: (None, "test_forced")
+    )
+    legacy_out = run_cell(tmp_path / "legacy")
+
+    for path in (viewer_out, cli_out, routed_out, legacy_out):
         saved = BacktestResult.load(path).indicators
         assert bool(saved) is keep, path
         assert all(series.data and series.style["symbol"] == "PARITY" for series in saved)

@@ -407,7 +407,22 @@ def test_daily_returns_are_the_same_from_a_compacted_curve(curve):
     """They use each UTC day's last point up to a ruin, and compaction keeps both."""
     result = _result(curve)
     full = daily_returns_for_result(result)
-    assert full is not None and len(full) > 0
+    assert full is not None
+    assert len(full) > 0
     compact_equity_for_storage(result)
     assert MARKER in result.meta.data
     pd.testing.assert_series_equal(daily_returns_for_result(result), full)
+
+
+def test_compaction_keeps_a_point_at_exactly_zero():
+    result = _result(lambda hour: 0.0 if hour == 36 else 10_000.0)
+    full = _points(result)
+    compact_equity_for_storage(result)
+    assert full[36] in _points(result)
+
+
+def test_two_points_at_the_same_time_are_not_out_of_order():
+    result = _result(_intraday_dip)
+    result.equity_curve.insert(10, result.equity_curve[10])
+    compact_equity_for_storage(result)
+    assert len(result.equity_curve) == 5
