@@ -1147,7 +1147,8 @@ def run_all(work_root: Path, names: Iterable[str] = _SCENARIOS) -> dict[str, Any
     fork = multiprocessing.get_context("fork")
     payloads = {}
     for name in names:
-        with ProcessPoolExecutor(max_workers=1, mp_context=fork) as pool:
+        # This process was started with sandboxed_env(); the fork inherits it.
+        with ProcessPoolExecutor(1, mp_context=fork) as pool:  # sandbox-env: no env parameter
             payloads[name] = pool.submit(run_scenario, name, work_root).result()
     return payloads
 
