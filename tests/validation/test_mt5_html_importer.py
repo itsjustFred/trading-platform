@@ -2,6 +2,8 @@
 
 from __future__ import annotations
 
+import re
+
 from pathlib import Path
 
 import pytest
@@ -1645,3 +1647,32 @@ class TestReportTimesInOnePass:
         # Four time cells, one conversion for the whole table.
         assert len(calls) == 1
         assert calls[0] == 4
+
+    @staticmethod
+    def _map_without(monkeypatch, dropped: str):
+        original = MT5HTMLImporter._iso_time_map
+
+        def partial(raw_texts, source_tz=None, broker_clock=None):
+            full = original(raw_texts, source_tz, broker_clock)
+            return {k: v for k, v in full.items() if k != dropped}
+
+        monkeypatch.setattr(
+            MT5HTMLImporter, "_iso_time_map", staticmethod(partial)
+        )
+
+    def test_a_map_missing_an_entry_cell_refuses_it_by_name(self, monkeypatch):
+        """A time map that does not cover a row fails loudly, naming the cell."""
+        table = self._table(("2024.01.02 08:00:00", "2024.01.02 16:00:00"))
+        self._map_without(monkeypatch, "2024.01.02 08:00:00")
+        with pytest.raises(
+            ValueError, match=re.escape("MT5 report entry time '2024.01.02 08:00:00'")
+        ):
+            MT5HTMLImporter._build_trades(table, {})
+
+    def test_a_map_missing_an_exit_cell_refuses_it_by_name(self, monkeypatch):
+        table = self._table(("2024.01.02 08:00:00", "2024.01.02 16:00:00"))
+        self._map_without(monkeypatch, "2024.01.02 16:00:00")
+        with pytest.raises(
+            ValueError, match=re.escape("MT5 report exit time '2024.01.02 16:00:00'")
+        ):
+            MT5HTMLImporter._build_trades(table, {})

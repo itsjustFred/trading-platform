@@ -1224,7 +1224,9 @@ class MT5HTMLImporter(BaseImporter):
             id=trade_id,
             symbol=view.symbol_of(entry_row),
             direction=direction_str,
-            entry_time=iso_times[view._text(entry_row, view.col_time, "")],
+            entry_time=MT5HTMLImporter._converted_time(
+                iso_times, entry_row, view, "entry"
+            ),
             entry_price=entry_price,
             quantity=entry_volume,
             exits=exits,
@@ -1246,6 +1248,29 @@ class MT5HTMLImporter(BaseImporter):
         )
 
     @staticmethod
+    def _converted_time(
+        iso_times: dict[str, str],
+        row: Any,
+        view: _DealsView,
+        what: str,
+    ) -> str:
+        """``row``'s UTC time from ``iso_times``, refusing an absent cell.
+
+        ``iso_times`` is built from every entry and exit row by
+        ``_iso_time_map``; a lookup that misses means the map and the rows
+        diverged, so say which cell is missing instead of raising a bare
+        ``KeyError``.
+        """
+        raw = view._text(row, view.col_time, "")
+        converted = iso_times.get(raw)
+        if converted is None:
+            raise ValueError(
+                f"MT5 report {what} time {raw!r} was not converted; the "
+                "conversion map is incomplete."
+            )
+        return converted
+
+    @staticmethod
     def _build_exits(
         exit_rows: list[Any],
         view: _DealsView,
@@ -1256,7 +1281,9 @@ class MT5HTMLImporter(BaseImporter):
             exit_comment = view._text(exit_row, view.col_comment, "")
             exits.append(
                 TradeExit(
-                    time=iso_times[view._text(exit_row, view.col_time, "")],
+                    time=MT5HTMLImporter._converted_time(
+                        iso_times, exit_row, view, "exit"
+                    ),
                     price=view.req_num(
                         exit_row, view.col_price, "exit price", positive=True
                     ),
