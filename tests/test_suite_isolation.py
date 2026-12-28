@@ -689,13 +689,15 @@ def test_writes_under_tmp_path_are_not_refused(tmp_path: Path) -> None:
 # checkout is nowhere near a DATA_DIR (CI). ``_real_data_dir_violation`` writes nothing.
 
 
-def _containing_root(monkeypatch: pytest.MonkeyPatch) -> Path:
+def _containing_root(monkeypatch: pytest.MonkeyPatch, *, containing_first: bool = True) -> Path:
     """Protect the checkout's parent plus the repo's own data dir."""
-    monkeypatch.setattr(
-        suite_conftest,
-        "_REAL_DATA_DIRS",
-        frozenset({suite_conftest.PROJECT_ROOT.parent, suite_conftest.REPO_DATA_DIR}),
-    )
+    roots = [suite_conftest.PROJECT_ROOT.parent, suite_conftest.REPO_DATA_DIR]
+    if not containing_first:
+        roots.reverse()
+    # A tuple, not the frozenset the guard really holds: the guard iterates its
+    # roots, and a set's order is randomised per process, so an ordered
+    # sequence is what lets a test pin the outcome for either order.
+    monkeypatch.setattr(suite_conftest, "_REAL_DATA_DIRS", tuple(roots))
     return suite_conftest.PROJECT_ROOT
 
 
@@ -712,13 +714,23 @@ def test_a_write_in_a_checkout_inside_the_real_data_dir_is_allowed(
     assert suite_conftest._real_data_dir_violation(project_root) is None  # noqa: SLF001
 
 
+@pytest.mark.parametrize(
+    "containing_first",
+    (True, False),
+    ids=("containing-root-first", "repo-data-dir-first"),
+)
 def test_a_containing_root_still_protects_everything_but_the_checkout(
-    monkeypatch: pytest.MonkeyPatch,
+    monkeypatch: pytest.MonkeyPatch, containing_first: bool
 ) -> None:
     """Only the checkout and what is inside it is exempt: the checkout's own
     ``data/``, a sibling worktree and a file beside the checkout all stay
-    refused."""
-    project_root = _containing_root(monkeypatch)
+    refused.
+
+    Both root orders are pinned: exempting the checkout for one root must not
+    end the scan, or the other root - the checkout's own ``data/`` here - would
+    lose its protection.
+    """
+    project_root = _containing_root(monkeypatch, containing_first=containing_first)
     refused = (
         suite_conftest.REPO_DATA_DIR / "catalog.json",  # its own root
         project_root.parent / "sibling-worktree",
