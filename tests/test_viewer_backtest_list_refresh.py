@@ -201,3 +201,26 @@ def test_ruin_of_old_rows_still_comes_from_their_curve(engine) -> None:
     assert {row["id"]: row for row in rows} == {
         row["id"]: store.load_backtest_metadata_row(row["id"]) for row in rows
     }
+
+
+def test_a_deletion_while_the_list_is_read_does_not_break_it(engine) -> None:
+    """The rows and the curves of old rows are two reads; both see one state."""
+    for name in ("kept", "deleted"):
+        store.save_result_to_sqlite(_result(name, [1.0, 0.0]))
+    with engine.begin() as connection:
+        connection.execute(text("UPDATE backtests SET stats = json_remove(stats, '$.ruined')"))
+    deleted: list[bool] = []
+
+    def delete_after_the_list(_conn, _cursor, statement: str, *_rest: Any) -> None:
+        if "trade_count" in statement and not deleted:
+            deleted.append(True)
+            deleted[0] = store.delete_backtest("deleted")
+
+    event.listen(engine, "after_cursor_execute", delete_after_the_list)
+    try:
+        rows = store.list_backtest_metadata_rows()
+    finally:
+        event.remove(engine, "after_cursor_execute", delete_after_the_list)
+    assert deleted == [True]
+    assert {row["id"]: row["ruined"] for row in rows} == {"kept": True, "deleted": True}
+    assert [row["id"] for row in store.list_backtest_metadata_rows()] == ["kept"]

@@ -773,6 +773,8 @@ def list_backtest_metadata_rows() -> list[dict[str, Any]]:
         .subquery()
     )
     with get_session() as session:
+        # One read snapshot: a row deleted after the list still has its curve below.
+        session.connection().exec_driver_sql("BEGIN")
         rows = session.exec(
             select(BacktestRecord, trade_counts.c.trade_count)
             .outerjoin(trade_counts, trade_counts.c.backtest_id == BacktestRecord.id)
@@ -813,7 +815,6 @@ def _load_curves_of_unflagged(session: Session, backtests: list[BacktestRecord])
             )
         ):
             set_committed_value(unflagged[backtest_id], "equity_curve", curve)
-
 
 
 def list_backtest_fingerprint_rows() -> list[dict[str, Any]]:
