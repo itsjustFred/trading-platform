@@ -238,13 +238,17 @@ def test_grid_resume_with_full_reruns_a_compacted_cell(grid):
     assert len(BacktestResult.load(record["output"]).equity_curve) == 96
 
 
-def test_grid_resume_compacts_a_reused_full_artifact(grid):
+def test_grid_resume_keeps_every_point_of_a_reused_full_artifact(grid):
+    """A plain ``--resume`` must not discard data an earlier run asked to keep."""
     grid.run(equity_resolution="full")
     record = grid.run(skip_existing=True)
     assert record["status"] == "skipped_existing"
+    assert len(grid.engine_runs) == 1
     artifact = BacktestResult.load(record["output"])
-    assert len(artifact.equity_curve) == 5
+    assert _points(artifact) == _points(_result(_intraday_dip))
+    assert MARKER not in artifact.meta.data
     assert artifact.stats["max_drawdown_pct"] == _full_drawdown()
+    assert record["max_drawdown_pct"] == _full_drawdown()
 
 
 def test_grid_rejects_an_unknown_resolution(grid):

@@ -580,7 +580,6 @@ def _reuse_existing_cell_result(
                 "reused_unpinned": True,
             }
             existing_meta = backtest_result.meta.data
-        apply_equity_resolution(backtest_result, request.equity_resolution)
         backtest_result.save(path)
         result.update(read_backtest_stats(path))
         # Routing provenance lives on the artifact (``pin_fallback``

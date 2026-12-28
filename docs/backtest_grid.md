@@ -44,6 +44,8 @@ rule set if you want to keep both results.
 no indicator series; `--equity-resolution full` and `--keep-indicators` override
 that. The stats are computed from every bar either way. `python -m
 runner.backtest_grid` has neither flag and uses the defaults.
+`--resume` leaves a reused artifact at the resolution it was saved with, except
+that `full` reruns a cell that was saved daily.
 
 To run a grid or the matrix on GitHub Actions instead of this machine, see
 `docs/backtest_job_spec.md` "Grids and the strategy matrix". For a grid over

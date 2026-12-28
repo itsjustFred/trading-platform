@@ -386,8 +386,7 @@ def cmd_run(args):
 
     if not getattr(args, "keep_indicators", False):
         # Default is indicator-stripped output (F3): strip BEFORE saving so the
-        # serialized JSON omits indicators. The flag exists only on the
-        # grid/matrix commands, which opt in explicitly.
+        # serialized JSON omits indicators. ``--keep-indicators`` opts in.
         result.indicators = []
     # After the stats: they are computed from every bar.
     apply_equity_resolution(result, getattr(args, "equity_resolution", "daily"))
