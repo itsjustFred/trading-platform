@@ -8,8 +8,8 @@ is provably behaviour-identical.
 The adapter binds the asyncio reactor during ``_load_openapi_types``, so the
 scenarios run in a ``sandboxed_env`` subprocess (the shared
 ``FakeCTraderBroker`` transport stands in for the real client). One module-scoped
-child runs every scenario once (``scenario_payloads``); each scenario gets its
-own directory under that child's temp root and its own throwaway SQLite ledger.
+child imports the adapter once and runs every scenario in its own fork
+(``scenario_payloads``), each with its own directory and throwaway SQLite ledger.
 Results are returned as JSON and asserted here.
 """
 
@@ -58,11 +58,9 @@ def _run(work_root: Path, *scenario_names: str) -> dict[str, Any]:
 def scenario_payloads(tmp_path_factory: pytest.TempPathFactory) -> dict[str, Any]:
     """Every scenario's payload, from one harness child.
 
-    The harness isolates each scenario in its own directory of the temp root
-    (its own SQLite ledger and fake broker), so scenarios cannot see each
-    other's state; run one at a time in a fresh child they give identical
-    payloads. A child that dies fails this fixture, so every test reports its
-    stderr rather than hanging or silently skipping.
+    The child forks once per scenario after its imports, so scenarios share
+    neither files nor process state. A child that dies fails this fixture, so
+    every test reports its stderr rather than hanging or silently skipping.
     """
     work_root = tmp_path_factory.mktemp("ctrader_reconcile")
     payloads = _run(work_root)
@@ -77,6 +75,14 @@ def _single(payloads: dict[str, Any], name: str) -> dict[str, Any]:
 def _assert_ok(result: dict[str, Any]) -> dict[str, Any]:
     assert result.get("ok") is True, json.dumps(result, indent=2, default=str)[:8000]
     return result
+
+
+def test_no_two_scenarios_share_a_process(scenario_payloads: dict[str, Any]) -> None:
+    """State one scenario leaves behind (database globals, daemon runtime, a
+    reactor on a closed loop) must not be able to make another one pass."""
+    pids = [payload["pid"] for payload in scenario_payloads.values()]
+    assert len(pids) > 1
+    assert len(set(pids)) == len(pids)
 
 
 def test_old_close_beyond_seven_days_is_booked(scenario_payloads: dict[str, Any]) -> None:
