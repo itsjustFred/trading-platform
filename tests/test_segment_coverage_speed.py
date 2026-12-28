@@ -242,3 +242,40 @@ def test_the_measure_decides_at_the_edges_of_the_rounding_band(
     assert auto_download._has_gap_above(stamps, open_all_day, 3.0, lambda _a, _b: measured) == (
         measured > 3.0
     )
+
+
+@pytest.mark.parametrize(("missing", "passes"), [(24, True), (25, False)])
+def test_a_density_equal_to_the_limit_passes(missing: int, passes: bool) -> None:
+    calendar = venue_calendar.ContinuousCalendar()
+    end = START + pd.Timedelta(hours=480)
+    stamps = pd.date_range(START, periods=480, freq="h").as_unit("ns")
+    assert len(stamps) == calendar.expected_bars(START, end, 60.0) == 480
+    # Every tenth bar, so that no gap is longer than the limit.
+    stamps = stamps.delete(np.arange(1, missing + 1) * 10)
+    assert passes == auto_download._calendar_segment_coverage_passes(
+        calendar,
+        start_ts=START,
+        end_ts=end,
+        stamps=stamps,
+        step_minutes=60.0,
+        min_density=0.95,
+        max_gap_multiplier=3.0,
+    )
+
+
+def test_bars_at_both_ends_of_the_window_count(tmp_path: Path) -> None:
+    stamps = pd.date_range(START, periods=50, freq="h").as_unit("ns")
+    _store(tmp_path, stamps)
+    entries = ohlcv_store.list_datasets(tmp_path)
+    assert entries
+    found = auto_download._timestamps_in_entries(entries, stamps[10], stamps[20])
+    assert list(found) == list(stamps[10:21])
+
+
+def test_unsorted_intervals_are_not_measured_with_arrays() -> None:
+    end = START + pd.Timedelta(days=30)
+    intervals = venue_calendar.NyseCalendar().trading_intervals(START, end)
+    lo = pd.date_range(START, end, freq="h").as_unit("ns").asi8
+    assert auto_download._open_ns_between(lo[:-1], lo[1:], intervals) is not None
+    for wrong in (intervals[::-1], [intervals[1], intervals[0], *intervals[2:]]):
+        assert auto_download._open_ns_between(lo[:-1], lo[1:], wrong) is None
