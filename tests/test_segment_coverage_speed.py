@@ -216,3 +216,29 @@ def test_no_work_per_bar(
         start=str(START), end=str(end), **window
     )
     assert calls["n"] < 10
+
+
+def test_no_bars_in_the_window_is_refused(tmp_path: Path) -> None:
+    _store(tmp_path, pd.date_range(START, periods=60, freq="min"))
+    later = START + pd.Timedelta(days=5)
+    assert not auto_download.has_sufficient_segment_coverage(
+        symbol="BTCUSDT",
+        timeframe="1m",
+        start=str(later),
+        end=str(later + pd.Timedelta(minutes=30)),
+        data_dir=tmp_path,
+        min_density=0.0,
+    )
+
+
+@pytest.mark.parametrize("measured", [3.0, 3.0 + 1e-9])
+@pytest.mark.parametrize("side", [-1, 0, 1])
+def test_the_measure_decides_at_the_edges_of_the_rounding_band(
+    side: int, measured: float
+) -> None:
+    gap = pd.Timedelta(minutes=3) + side * pd.Timedelta(auto_download._ROUNDING_NS, unit="ns")
+    stamps = pd.DatetimeIndex([START, START + gap]).as_unit("ns")
+    open_all_day = [venue_calendar.TradingInterval(START, START + pd.Timedelta(days=1))]
+    assert auto_download._has_gap_above(stamps, open_all_day, 3.0, lambda _a, _b: measured) == (
+        measured > 3.0
+    )
