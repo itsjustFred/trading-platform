@@ -37,19 +37,20 @@ def _prices(moves: dict[str, float], freq: str = "h") -> pd.Series:
 
 
 def _save(tmp_path, name: str, prices: pd.Series, *, curve="daily", timeframe="1h", data=True,
-          quantity=1000.0, basis=BASIS_MARK_TO_MARKET, exit_price=100.0) -> None:
-    """A run that holds ``quantity`` from the 2nd to the 9th, saved as the store saves it."""
+          quantity=1000.0, basis=BASIS_MARK_TO_MARKET, exit_price=100.0,
+          entry="2024-01-02") -> None:
+    """A run that holds ``quantity`` from ``entry`` to the 9th, saved as the store saves it."""
     symbol = name.upper()
     if data:
         frame = pd.DataFrame({"timestamp": prices.index, "volume": 1.0})
         for column in ("open", "high", "low", "close"):
             frame[column] = prices.to_numpy()
         write_ohlcv(tmp_path, symbol, frame, timeframe=timeframe)
-    entry, leave = pd.Timestamp("2024-01-02", tz="UTC"), pd.Timestamp("2024-01-09", tz="UTC")
+    opened, leave = pd.Timestamp(entry, tz="UTC"), pd.Timestamp("2024-01-09", tz="UTC")
     pnl = (exit_price - 100.0) * quantity
     trades = [
         Trade(
-            id=1, symbol=symbol, direction="LONG", entry_time=entry.isoformat(),
+            id=1, symbol=symbol, direction="LONG", entry_time=opened.isoformat(),
             entry_price=100.0, quantity=quantity,
             exits=[TradeExit(time=leave.isoformat(), price=exit_price, quantity=quantity, pnl=pnl)],
             pnl=pnl, fees=0.0, net_pnl=pnl,
@@ -134,6 +135,26 @@ def test_the_path_starts_each_day_at_the_previous_close(viewer_client, tmp_path)
     # Close of the 4th: 1 - 0.5 * 10 % = 0.95; noon of the 5th: 0.95 * (1 - 0.5 * 20 %).
     assert stats["max_drawdown"] == pytest.approx(0.95 * 0.90 - 1.0)
     assert stats["max_drawdown_basis"]["daily_max_drawdown"] == pytest.approx(-0.05)
+
+
+@pytest.mark.parametrize("curve", ["daily", "full"])
+def test_the_first_day_counts(viewer_client, tmp_path, curve):
+    """Down to 80 within the first day, which then closes at 90."""
+    prices = _prices({"2024-01-01T12:00": 80.0, "2024-01-01T23:00": 90.0})
+    _save(tmp_path, "aaa", prices, curve=curve, entry="2024-01-01T05:00")
+    _save(tmp_path, "slump", _prices({"2024-01-01T23:00": 90.0}), curve=curve,
+          entry="2024-01-01T05:00")
+    assert _create(viewer_client, aaa=1.0)["combined_stats"]["max_drawdown"] == pytest.approx(-0.20)
+    stats = _create(viewer_client, slump=1.0)["combined_stats"]
+    assert stats["max_drawdown"] == pytest.approx(-0.10)
+    assert stats["max_drawdown_basis"]["daily_max_drawdown"] == pytest.approx(0.0)
+
+
+def test_a_leveraged_portfolio_can_lose_more_than_everything(viewer_client, tmp_path):
+    """As for a single backtest, the figure is not cut off at -100 %."""
+    _save(tmp_path, "aaa", _prices({"2024-01-04T12:00": 80.0}))
+    stats = _create(viewer_client, aaa=6.0)["combined_stats"]
+    assert stats["max_drawdown"] == pytest.approx(-1.20)
 
 
 def test_bars_of_different_length_are_compared_when_they_close(viewer_client, tmp_path):

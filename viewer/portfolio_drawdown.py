@@ -62,6 +62,8 @@ class ComponentPath:
     weight: float
     #: One value per calendar day at midnight UTC.
     daily: pd.Series
+    #: Equity before the first day.
+    start: float
     #: Equity by bar time; the bar closes ``bar`` later.
     bars: pd.Series
     bar: pd.Timedelta
@@ -85,8 +87,9 @@ def component_path(
     marked = data.get(EQUITY_CURVE_BASIS_KEY) == BASIS_MARK_TO_MARKET
     has_bars = len(curve) > curve.index.normalize().nunique() + 2
     if marked and (has_bars or bar >= _DAY):
-        bars = curve
+        bars, start = curve, float(curve.iloc[0])
     else:
+        start = initial_capital
         bars = _rebuilt_bars(result, timeframe, initial_capital, data_root)
         by_day = bars.groupby(bars.index.normalize()).last()
         # Before the first bar the account is untouched.
@@ -94,14 +97,16 @@ def component_path(
         _check_closes(rebuilt, daily, None if marked else _days_with_open_trades(result))
         daily = rebuilt
         bars = bars[(bars.index >= daily.index[0]) & (bars.index < daily.index[-1] + _DAY)]
-    return ComponentPath(weight=weight, daily=daily, bars=bars, bar=bar)
+    return ComponentPath(weight=weight, daily=daily, start=start, bars=bars, bar=bar)
 
 
 def portfolio_max_drawdown(paths: Sequence[ComponentPath], account_capital: float) -> float:
     """Max drawdown of the weighted sum of ``paths`` as a negative fraction."""
-    # Combined as the portfolio's stored curve is: a component adds nothing on
-    # its first day and on days it does not cover.
-    returns = pd.concat([path.weight * path.daily.pct_change() for path in paths], axis=1)
+    # Combined as the portfolio's stored curve is, except for a component's first
+    # day: that curve leaves its move out, which would hide a loss on it.
+    returns = pd.concat(
+        [path.weight * (path.daily / _previous_closes(path) - 1.0) for path in paths], axis=1
+    )
     returns = returns.replace([np.inf, -np.inf], np.nan).fillna(0.0).sum(axis=1)
     closes = account_capital * (1.0 + returns).cumprod()
 
@@ -118,16 +123,19 @@ def portfolio_max_drawdown(paths: Sequence[ComponentPath], account_capital: floa
     path = pd.concat([pd.Series(inside, index=times), pd.Series(closes.to_numpy(), index=ends)])
     equity = path.sort_index(kind="stable").to_numpy(dtype=float)
     peak = np.maximum.accumulate(equity)
-    return float(max(-1.0, np.min(equity / peak - 1.0)))
+    return float(np.min(equity / peak - 1.0))
+
+
+def _previous_closes(path: ComponentPath) -> pd.Series:
+    return path.daily.shift(1, fill_value=path.start)
 
 
 def _moves_since_previous_close(path: ComponentPath, days: pd.DatetimeIndex) -> pd.Series:
     """Weighted move since the previous daily close, by the time it was known."""
     day = path.bars.index.normalize()
-    base = path.daily.shift(1).reindex(day).to_numpy(dtype=float)
+    base = _previous_closes(path).reindex(day).to_numpy(dtype=float)
     with np.errstate(divide="ignore", invalid="ignore"):
         move = path.weight * (path.bars.to_numpy(dtype=float) / base - 1.0)
-    # The first day has no previous close and counts as 0, as in the daily returns.
     move = np.where(np.isfinite(move), move, 0.0)
     # A bar is stamped with its start, its close is known at its end.
     # It counts for the day of that stamp, also for a weekly bar, as in the daily returns.

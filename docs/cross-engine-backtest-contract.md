@@ -868,8 +868,9 @@ OHLCV data, which is dropped after use. A rebuilt curve must reproduce the saved
 day closes. For a run saved before the equity was marked to market it must do so
 on days that end without an open trade, and the price data must contain the
 run's fills; the drawdown then includes open positions, while the portfolio's
-curve, Sharpe and CAGR still come from the saved closes. If one component cannot
-be rebuilt, the whole portfolio keeps the drawdown of the daily closes.
+curve, Sharpe and CAGR still come from the saved closes. A component's first
+day counts for the drawdown, although the portfolio's curve leaves its move
+out. If one component cannot be rebuilt, the whole portfolio keeps the drawdown of the daily closes.
 `combined_stats["max_drawdown_basis"]` says which one it is and why. Saved
 portfolios are not recalculated.
 
