@@ -5,7 +5,7 @@
       "avg_loser": -424.02,
       "avg_winner": 764.0,
       "cagr": 0.141373,
-      "calmar_ratio": 12.7244,
+      "calmar_ratio": 7.6794,
       "daily_return_count": 90,
       "daily_returns": [
         {
@@ -465,8 +465,8 @@
       "losers": 3,
       "max_consecutive_losses": 3,
       "max_consecutive_wins": 3,
-      "max_drawdown_duration": 43,
-      "max_drawdown_pct": -0.01111,
+      "max_drawdown_duration": 902,
+      "max_drawdown_pct": -0.018409,
       "max_drawdown_realized_pct": -0.012468,
       "p_value": 0.03953,
       "pending_entry_fill_bar_fallback": 0,
@@ -997,6 +997,12 @@
       "1h"
     ],
     "version": 1
+  },
+  "regenerated": {
+    "date": "2026-12-28",
+    "reason": "Max drawdown is measured per bar instead of on daily closes for a run that is flat for more than four days (#960)",
+    "trades_after": 9,
+    "trades_before": 9
   },
   "slice": {
     "end": "2025-03-31",
