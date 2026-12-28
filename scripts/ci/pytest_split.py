@@ -8,6 +8,10 @@ serial-only guard in ``tests/fakes/conftest.py`` still holds.
 The split works per file and hooks into pytest's own collection. Each file
 pytest finds is mapped to exactly one part by :func:`part_for`, so a new test
 file always runs somewhere without being listed anywhere.
+
+``--ci-lane 1/4`` splits the files of a part once more, by the same rule, for the
+processes that ``scripts/ci/pytest_lanes.py`` starts side by side on one runner,
+each in a checkout of its own.
 """
 
 from __future__ import annotations
@@ -102,31 +106,53 @@ def part_for(path: str, total: int) -> int:
     return int(hashlib.sha256(path.encode()).hexdigest(), 16) % total + 1
 
 
+def lane_for(path: str, part: int, total: int, lanes: int) -> int:
+    """The lane, 1 to ``lanes``, that runs a file of ``part`` (of ``total``)."""
+    parts = _slow_file_parts(SLOW_FILES, total)
+    slow = {p: seconds for p, seconds in SLOW_FILES.items() if parts[p] == part}
+    lane = _slow_file_parts(slow, lanes).get(path)
+    if lane is not None:
+        return lane
+    # Not the hash part_for uses: its remainder is the same for every file of a part.
+    return int(hashlib.sha256(f"lane:{path}".encode()).hexdigest(), 16) % lanes + 1
+
+
 def pytest_addoption(parser: pytest.Parser) -> None:
     parser.addoption(
         "--ci-split",
         metavar="PART/TOTAL",
         help="collect only the test files of this part, e.g. 2/5",
     )
+    parser.addoption(
+        "--ci-lane",
+        metavar="LANE/TOTAL",
+        help="of the part's test files, collect only those of this lane, e.g. 1/4",
+    )
 
 
 def pytest_configure(config: pytest.Config) -> None:
-    value = config.getoption("--ci-split")
-    if value is None:
-        return
-    try:
-        parse_split(value)
-    except ValueError as exc:
-        raise pytest.UsageError(f"--ci-split: {exc}") from exc
+    for option in ("--ci-split", "--ci-lane"):
+        value = config.getoption(option)
+        if value is None:
+            continue
+        try:
+            parse_split(value)
+        except ValueError as exc:
+            raise pytest.UsageError(f"{option}: {exc}") from exc
 
 
 def pytest_ignore_collect(collection_path: Path, config: pytest.Config) -> bool | None:
-    value = config.getoption("--ci-split")
-    if value is None or collection_path.suffix != ".py" or not collection_path.is_file():
+    split = config.getoption("--ci-split")
+    lane_split = config.getoption("--ci-lane")
+    if split is None and lane_split is None:
+        return None
+    if collection_path.suffix != ".py" or not collection_path.is_file():
         return None
     if collection_path.name in ("__init__.py", "conftest.py"):
         return None  # shared by every part
-    part, total = parse_split(value)
+    part, total = parse_split(split or "1/1")
+    lane, lanes = parse_split(lane_split or "1/1")
     path = collection_path.relative_to(config.rootpath).as_posix()
+    here = part_for(path, total) == part and lane_for(path, part, total, lanes) == lane
     # None, not False: other hooks (--ignore, the virtualenv check) still decide.
-    return None if part_for(path, total) == part else True
+    return None if here else True
