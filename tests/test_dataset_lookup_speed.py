@@ -16,7 +16,7 @@ from shared.ohlcv_store import DatasetEntry
 @pytest.fixture(autouse=True)
 def _empty_caches(monkeypatch: pytest.MonkeyPatch) -> None:
     monkeypatch.setattr(ohlcv_store, "_LIST_DATASETS_CACHE", {})
-    monkeypatch.setattr(ohlcv_store, "_UNMANIFESTED_CHECKED", {})
+    monkeypatch.setattr(ohlcv_store, "_UNMANIFESTED_CHECKED", {}, raising=False)
 
 
 def _meta(symbol: str, timeframes: tuple[str, ...], asset_class: str) -> dict[str, Any]:
