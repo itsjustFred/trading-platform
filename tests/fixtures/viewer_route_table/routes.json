@@ -676,6 +676,14 @@
   "APIRoute"
  ],
  [
+  "/api/live/balances/{account_id}/curve",
+  [
+   "GET"
+  ],
+  "get_live_balance_curve",
+  "APIRoute"
+ ],
+ [
   "/api/live/trades/{account_id}",
   [
    "GET"

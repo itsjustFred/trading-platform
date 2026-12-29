@@ -14,6 +14,7 @@ import type {
   LiveAccount,
   LiveAccountStats,
   LiveDeploymentStatsResponse,
+  LiveBalanceCurveResponse,
   LiveBalancesResponse,
   LiveDeploymentCreateRequest,
   LiveDeploymentConfig,
@@ -336,6 +337,12 @@ export const getLiveBalances = (accountId: string, options: { maxPoints?: number
   fetchJSON<LiveBalancesResponse>(
     `/live/balances/${encodeURIComponent(accountId)}` +
       (options.maxPoints == null ? "" : `?max_points=${encodeURIComponent(String(options.maxPoints))}`),
+  );
+/** The whole balance history, or with the `cursor` of an earlier answer only what is new. */
+export const getLiveBalanceCurve = (accountId: string, after: string | null) =>
+  fetchJSON<LiveBalanceCurveResponse>(
+    `/live/balances/${encodeURIComponent(accountId)}/curve` +
+      (after === null ? "" : `?after=${encodeURIComponent(after)}`),
   );
 export const getLiveTrades = (accountId: string) =>
   fetchJSON<LiveTradesResponse>(

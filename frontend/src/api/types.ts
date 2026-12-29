@@ -1026,6 +1026,18 @@ export interface LiveBalancesResponse {
   series: LiveBalanceRecord[];
 }
 
+/** Balance snapshots as columns, oldest first. */
+export interface LiveBalanceCurveResponse {
+  account_id: string;
+  /** False: the whole history. True: only the snapshots after the cursor that was sent. */
+  continues: boolean;
+  cursor: string | null;
+  /** Unix seconds. */
+  time: number[];
+  balance: Array<number | null>;
+  equity: Array<number | null>;
+}
+
 export interface LiveTradesResponse {
   account_id: string;
   deployment_ids: string[];

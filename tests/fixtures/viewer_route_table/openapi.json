@@ -5219,6 +5219,63 @@
     "summary": "Get Live Balances"
    }
   },
+  "/api/live/balances/{account_id}/curve": {
+   "get": {
+    "description": "Every balance snapshot as columns, built and compressed outside the event loop.",
+    "operationId": "get_live_balance_curve_api_live_balances__account_id__curve_get",
+    "parameters": [
+     {
+      "in": "path",
+      "name": "account_id",
+      "required": true,
+      "schema": {
+       "title": "Account Id",
+       "type": "string"
+      }
+     },
+     {
+      "description": "The `cursor` of an earlier answer: return only newer snapshots. `continues` is false when the answer is the whole history again.",
+      "in": "query",
+      "name": "after",
+      "required": false,
+      "schema": {
+       "anyOf": [
+        {
+         "maxLength": 200,
+         "type": "string"
+        },
+        {
+         "type": "null"
+        }
+       ],
+       "description": "The `cursor` of an earlier answer: return only newer snapshots. `continues` is false when the answer is the whole history again.",
+       "title": "After"
+      }
+     }
+    ],
+    "responses": {
+     "200": {
+      "content": {
+       "application/json": {
+        "schema": {}
+       }
+      },
+      "description": "Successful Response"
+     },
+     "422": {
+      "content": {
+       "application/json": {
+        "schema": {
+         "$ref": "#/components/schemas/HTTPValidationError"
+        }
+       }
+      },
+      "description": "Validation Error"
+     }
+    },
+    "summary": "Get Live Balance Curve"
+   }
+  },
   "/api/live/dashboard": {
    "get": {
     "operationId": "get_live_dashboard_api_live_dashboard_get",
