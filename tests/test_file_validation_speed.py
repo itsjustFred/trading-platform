@@ -67,3 +67,10 @@ def test_no_work_per_bar(tmp_path: Path, monkeypatch: pytest.MonkeyPatch) -> Non
     assert result.total_rows == 7700
     assert [gap["gap_minutes"] for gap in result.gaps] == [101.0]
     assert calls < 200
+
+
+@pytest.mark.parametrize(("timeframe", "found"), [("1h", True), ("1d", False), ("odd", False)])
+def test_only_known_timeframes_below_a_day_have_a_window(timeframe: str, found: bool) -> None:
+    hours = pd.date_range("2024-01-02 09:00", periods=8, freq="h", tz="UTC")
+    window = validate._observed_session_window(hours, timeframe)
+    assert window == ((540, 1020) if found else None)
