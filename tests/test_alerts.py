@@ -154,6 +154,34 @@ class TestSinkDelivery:
             gate.set()
             sink.close()
 
+    def test_closing_an_idle_sink_wakes_the_worker(self):
+        """``close`` must not sit out a poll interval: 20 idle closes took 4 s."""
+        started = time.monotonic()
+        for _ in range(20):  # one after the other, or their polls would overlap
+            sink = _sink(FakeBackend())
+            sink.close()
+            assert not sink._worker.is_alive()
+        assert time.monotonic() - started < 2.0
+
+    def test_closing_with_a_full_queue_still_delivers_everything(self):
+        """No room for the wake-up: the worker must notice the stop by itself."""
+        gate, started = threading.Event(), threading.Event()
+        backend = FakeBackend(gate=gate, started=started)
+        sink = _sink(backend, queue_size=2)
+        try:
+            sink.submit({"message": "m0"}, dedup_key="k0")
+            assert started.wait(5.0)
+            for i in (1, 2):
+                sink.submit({"message": f"m{i}"}, dedup_key=f"k{i}")
+            assert sink._queue.full()
+            sink.close(timeout=0.05)  # worker still busy: close gives up waiting
+            assert sink._worker.is_alive()
+        finally:
+            gate.set()
+        sink._worker.join(timeout=5.0)
+        assert not sink._worker.is_alive()
+        assert [alert["message"] for alert in backend.sent] == ["m0", "m1", "m2"]
+
     def test_dropped_count_is_folded_into_next_alert(self):
         backend = FakeBackend()
         sink = AlertSink(backend, max_per_minute=1, dedup_seconds=0.0, rate_window_seconds=0.2)
@@ -269,7 +297,7 @@ class TestLogHandler:
         try:
             logger.info("routine heartbeat")
             logger.warning("still routine")
-            time.sleep(0.2)
+            sink.close()  # drained: nothing more can arrive
             assert backend.sent == []
         finally:
             sink.close()
@@ -448,7 +476,7 @@ class TestFiltering:
             logger.error("routine error")
             logger.critical("real emergency")
             backend.wait_for(1)
-            time.sleep(0.2)
+            sink.close()  # drained: nothing more can arrive
             assert [a["level"] for a in backend.sent] == ["CRITICAL"]
         finally:
             logger.removeHandler(handler)
@@ -494,7 +522,7 @@ class TestFiltering:
                 "ledger gap", extra={"data": {"alert": "exit_ledger_mismatch"}}
             )
             backend.wait_for(1)
-            time.sleep(0.2)
+            sink.close()  # drained: nothing more can arrive
             assert [a.get("alert") for a in backend.sent] == [
                 "exit_ledger_mismatch"
             ]
@@ -521,7 +549,7 @@ class TestFiltering:
             other.error("filtered out")
             allowed.error("pages")
             backend.wait_for(1)
-            time.sleep(0.2)
+            sink.close()  # drained: nothing more can arrive
             assert [a["message"] for a in backend.sent] == ["pages"]
         finally:
             for logger in (allowed, other):
@@ -546,7 +574,7 @@ class TestFiltering:
             logger.error("broker heartbeat %s", "ok")
             logger.error("real failure")
             backend.wait_for(1)
-            time.sleep(0.2)
+            sink.close()  # drained: nothing more can arrive
             assert [a["message"] for a in backend.sent] == ["real failure"]
         finally:
             logger.removeHandler(handler)
@@ -573,7 +601,7 @@ class TestFiltering:
             )
             logger.error("not ignored", extra={"data": {"alert": "flap"}})
             backend.wait_for(1)
-            time.sleep(0.2)
+            sink.close()  # drained: nothing more can arrive
             assert [a.get("message") for a in backend.sent] == ["not ignored"]
         finally:
             logger.removeHandler(handler)
@@ -604,7 +632,7 @@ class TestFiltering:
             logger.error("quote stale for %s", "EURUSD")
             logger.error("real failure")
             backend.wait_for(1)
-            time.sleep(0.2)
+            sink.close()  # drained: nothing more can arrive
             assert [a["message"] for a in backend.sent] == ["real failure"]
         finally:
             logger.removeHandler(handler)
@@ -623,7 +651,7 @@ class TestFiltering:
         logger.addHandler(handler)
         try:
             logger.warning("ops alert backend send failed: RuntimeError")
-            time.sleep(0.3)
+            sink.close()  # drained: nothing more can arrive
             assert backend.sent == []
             assert sink.stats()["sent"] == 0
         finally:
@@ -649,7 +677,7 @@ class TestFiltering:
             sibling.error("filtered out")
             child.error("pages via parent entry")
             backend.wait_for(1)
-            time.sleep(0.2)
+            sink.close()  # drained: nothing more can arrive
             assert [a["message"] for a in backend.sent] == [
                 "pages via parent entry"
             ]
@@ -679,7 +707,7 @@ class TestFiltering:
                 extra={"data": {"alert": "exit_ledger_mismatch"}},
             )
             backend.wait_for(2)
-            time.sleep(0.2)
+            sink.close()  # drained: nothing more can arrive
             assert sorted(a.get("alert") or a["level"] for a in backend.sent) == [
                 "CRITICAL",
                 "exit_ledger_mismatch",
@@ -705,7 +733,7 @@ class TestFiltering:
             noisy.error("routine poll failed")
             quiet.error("real failure")
             backend.wait_for(1)
-            time.sleep(0.2)
+            sink.close()  # drained: nothing more can arrive
             assert [a["message"] for a in backend.sent] == ["real failure"]
         finally:
             alerts._reset_for_tests()
@@ -788,7 +816,7 @@ class TestFiltering:
             allowed.error("filtered by level? no - ERROR < CRITICAL")
             allowed.critical("pages")
             backend.wait_for(1)
-            time.sleep(0.2)
+            sink.close()  # drained: nothing more can arrive
             assert [a["message"] for a in backend.sent] == ["pages"]
         finally:
             alerts._reset_for_tests()
@@ -904,7 +932,8 @@ class TestInstall:
         import live_runner.daemon as daemon_module
 
         backend = FakeBackend()
-        assert install_alert_sink(sink=_sink(backend)) is not None
+        sink = install_alert_sink(sink=_sink(backend))
+        assert sink is not None
 
         def _boom(*args, **kwargs):
             raise RuntimeError("accounts database is on fire")
@@ -917,7 +946,7 @@ class TestInstall:
                 daemon_module.run_daemon(accounts_env=tmp_path / "accounts.env")
             )
         backend.wait_for(1)
-        time.sleep(0.2)
+        assert not sink._worker.is_alive()  # drained: nothing more can arrive
         assert len(backend.sent) == 1
         assert backend.sent[0]["message"] == "Live daemon failed to start"
         assert "RuntimeError" in backend.sent[0]["exception"]
@@ -1026,7 +1055,7 @@ class TestDaemonAlertChain:
 
         # WARNING without an alert marker stays below the ERROR floor.
         daemon_module.logger.warning("e2e routine warning")
-        time.sleep(0.4)
+        sink._queue.join()  # drained: whatever was queued is delivered by now
         assert len(discord.calls) == 1
 
         # A failing transport is counted and logged, never raised into the
