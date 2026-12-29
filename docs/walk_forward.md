@@ -37,6 +37,10 @@ records it. An engine that cannot apply it is refused before any fold runs.
 Portfolio walk-forward (`backtest_ids`) runs no engine and refuses a rule set.
 See `docs/backtest_job_spec.md` "Rule sets per entry point".
 
+`--max-workers N` (default 1) runs the folds side by side in N processes
+(`runner/walkforward.py::_measure_runs`). The report is the same for every value, and a
+fold that fails raises the same error. Each process needs about 5 seconds to start.
+
 ## Parameter
 
 | Parameter | Beschreibung | Default |

@@ -454,6 +454,7 @@ def cmd_walkforward(args):
         purge_days=getattr(args, "purge_days", 0),
         embargo_days=getattr(args, "embargo_days", 0),
         rules=parse_rules_arg(getattr(args, "rules", "")),
+        max_workers=getattr(args, "max_workers", 1),
     )
     print(json.dumps(result, indent=2, ensure_ascii=False))
 
@@ -832,6 +833,12 @@ def build_parser() -> argparse.ArgumentParser:
     wf_p.add_argument("--params", default="", help="Strategy params JSON")
     wf_p.add_argument("--rules", default="", help=RULES_ARG_HELP)
     wf_p.add_argument("--data-dir", default="", help=HELP_OVERRIDE_DATA_DIR)
+    wf_p.add_argument(
+        "--max-workers",
+        type=int,
+        default=1,
+        help="Processes that run the folds side by side; the report is the same for every value",
+    )
     wf_p.set_defaults(func=cmd_walkforward)
 
     grid_p = subparsers.add_parser("grid", help="Run one strategy across a symbol/timeframe grid")
