@@ -255,7 +255,7 @@ def _answer(run: Measurable, recorder: _Recorder) -> MeasuredRun | None:
     try:
         with job_trials.routing_ledger(), job_trials.routing_delta() as routing:
             outcome = run.measure()
-    except Exception:  # noqa: BLE001  # except-kind: propagate - raised again by the study's own run
+    except Exception:  # noqa: BLE001  # except-kind: best-effort - the study runs it itself
         return None
     logs: list[tuple[str, int, str]] = []
     for name, level, message in recorder.records:
