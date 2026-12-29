@@ -29,6 +29,9 @@ from sqlalchemy import (
     func,
     text,
 )
+from sqlalchemy import (
+    select as select_columns,
+)
 from sqlmodel import (
     Session,
     select,
@@ -1368,6 +1371,44 @@ def list_portfolios() -> list[PortfolioModel]:
             component.settings = settings
         payload.append(portfolio)
     return payload
+
+
+
+def load_portfolio_identities() -> dict[str, tuple[Any, ...]]:
+    """What tells stored portfolios apart, per id, without their large columns.
+
+    Name, creation time, capital and the components with their weights. Trades
+    and the combined equity are not read, so this costs about the same for a
+    portfolio of any size.
+    """
+    init_db()
+    with get_session() as session:
+        portfolio_rows = session.execute(
+            select_columns(
+                PortfolioRecord.id,
+                PortfolioRecord.name,
+                PortfolioRecord.created_at,
+                PortfolioRecord.account_capital,
+            )
+        ).all()
+        component_rows = session.execute(
+            select_columns(
+                PortfolioComponentRecord.portfolio_id,
+                PortfolioComponentRecord.id,
+                PortfolioComponentRecord.strategy_name,
+                PortfolioComponentRecord.symbol,
+                PortfolioComponentRecord.timeframe,
+                PortfolioComponentRecord.weight,
+                PortfolioComponentRecord.backtest_id,
+            ).order_by(PortfolioComponentRecord.id.asc())
+        ).all()
+    components: dict[str, list[tuple[Any, ...]]] = {}
+    for portfolio_id, *component in component_rows:
+        components.setdefault(portfolio_id, []).append(tuple(component))
+    return {
+        portfolio_id: (*fields, tuple(components.get(portfolio_id, ())))
+        for portfolio_id, *fields in portfolio_rows
+    }
 
 
 
