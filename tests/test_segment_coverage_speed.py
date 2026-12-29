@@ -454,14 +454,20 @@ def test_a_last_day_with_one_bar_is_a_hole_in_a_session_window(tmp_path: Path) -
     assert not _covered(tmp_path, days[-1] + pd.Timedelta(hours=16), ("08:00", "16:00"))
 
 
-@pytest.mark.parametrize("density", [0.4, 0.95])
-def test_a_session_window_answers_like_the_per_bar_loops(tmp_path: Path, density: float) -> None:
-    window = (480, 960)
+@pytest.mark.parametrize(
+    ("step", "density", "gap"), [(60, 0.4, 3.0), (30, 0.95, 2.0), (60, 0.95, 5.0)]
+)
+def test_a_session_window_answers_like_the_per_bar_loops(
+    tmp_path: Path, step: int, density: float, gap: float
+) -> None:
+    window, timeframe = (480, 960), {30: "30m", 60: "1h"}[step]
     rng = np.random.default_rng(int(density * 100))
     outcomes = set()
     for number in range(40):
         days = pd.date_range(START, periods=int(rng.integers(2, 25)), freq="B")
-        grid = pd.DatetimeIndex([d + pd.Timedelta(hours=h) for d in days for h in range(8, 16)])
+        grid = pd.DatetimeIndex(
+            [d + pd.Timedelta(minutes=m) for d in days for m in range(*window, step)]
+        )
         keep = rng.random(len(grid)) >= rng.choice([0.0, 0.02, 0.5])
         # One run of missing bars, often next to the first or the last bar.
         size = int(rng.integers(0, 8))
@@ -469,25 +475,26 @@ def test_a_session_window_answers_like_the_per_bar_loops(tmp_path: Path, density
         keep[at : at + size] = False
         keep[[0, -1]] = True
         stamps, end = grid[keep], days[-1] + pd.Timedelta(hours=16)
-        _store(tmp_path / str(number), stamps, "1h")
+        _store(tmp_path / str(number), stamps, timeframe)
         dense = len(stamps) / len(grid) >= density
         no_hole = all(
-            session_model.session_trading_minutes_between(a, b, window, frozenset()) <= 180
+            session_model.session_trading_minutes_between(a, b, window, frozenset()) <= step * gap
             for a, b in pairwise(stamps)
         )
         assert (dense and no_hole) == auto_download.has_sufficient_segment_coverage(
             symbol="BTCUSDT",
-            timeframe="1h",
+            timeframe=timeframe,
             start=str(START),
             end=str(end),
             data_dir=tmp_path / str(number),
             session=("08:00", "16:00"),
             min_density=density,
+            max_gap_multiplier=gap,
         )
         outcomes.add((dense, no_hole))
     assert {(True, True), (True, False)} <= outcomes
-    # Too few bars without a hole: only possible with the strict limit.
-    assert ((False, True) in outcomes) == (density == 0.95)
+    # Too few bars without a hole needs a strict density and a wide gap limit.
+    assert ((False, True) in outcomes) == (gap == 5.0)
 
 
 @pytest.mark.parametrize(("missing", "passes"), [(4, True), (5, False)])
@@ -500,20 +507,23 @@ def test_a_session_density_equal_to_the_limit_passes(
     assert _covered(tmp_path, days[-1] + pd.Timedelta(hours=16), ("08:00", "16:00")) == passes
 
 
-@pytest.mark.parametrize(("closed", "passes"), [("2024-03-29", True), ("2024-03-28", False)])
+@pytest.mark.parametrize(
+    ("missing", "passes"),
+    [
+        # Good Friday, 29 March, owes a US stock no bars. The Thursday before does.
+        ((), True),
+        (("03-28 14", "03-28 15", "03-28 16", "03-28 17", "03-28 18", "03-28 19"), False),
+        # The open time around the closed day: exactly three hours, then four.
+        (("03-28 19", "04-01 14"), True),
+        (("03-28 18", "03-28 19", "04-01 14"), False),
+    ],
+)
 def test_a_holiday_is_no_hole_in_a_session_window(
-    tmp_path: Path, closed: str, passes: bool
+    tmp_path: Path, missing: tuple[str, ...], passes: bool
 ) -> None:
-    """Good Friday owes a US stock no bars, the Thursday before does."""
-    days = pd.date_range(START, periods=40, freq="B")
-    stamps = pd.DatetimeIndex(
-        [
-            d + pd.Timedelta(hours=h)
-            for d in days
-            if str(d.date()) not in ("2024-03-29", closed)
-            for h in range(14, 20)
-        ]
-    )
+    days = [d for d in pd.date_range(START, periods=40, freq="B") if d.date() != date(2024, 3, 29)]
+    stamps = pd.DatetimeIndex([d + pd.Timedelta(hours=h) for d in days for h in range(14, 20)])
+    stamps = stamps.drop([pd.Timestamp(f"2024-{hour}:00", tz="UTC") for hour in missing])
     frame = pd.DataFrame({"timestamp": stamps}).assign(
         open=1.0, high=1.0, low=1.0, close=1.0, volume=1.0
     )
