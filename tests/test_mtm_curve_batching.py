@@ -109,3 +109,12 @@ def test_times_of_a_run_are_parsed_in_one_batch(monkeypatch):
     build_mark_to_market_curve(trades, _closes(minutes, [10.0] * 9), 100.0, start_time=minutes[0])
 
     assert calls == [16]
+
+
+def test_points_are_rounded_to_cents():
+    bars = [f"{DAY}10:00:00{UTC}", f"{DAY}10:01:00{UTC}", f"{DAY}10:02:00{UTC}"]
+    trade = _long(1, bars[0], 10.0, [(bars[2], 10.12345)])
+
+    points = _points([trade], _closes(bars, [10.0, 10.03789, 10.12345]), bars[0])
+
+    assert [equity for _, equity in points] == [100.0, 100.04, 100.12]
