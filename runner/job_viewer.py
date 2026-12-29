@@ -32,6 +32,12 @@ preserves today's behaviour, including today's error surface.
 
 from __future__ import annotations
 
+# ruff: noqa: E402 - the collector has to pause before the imports below.
+from shared.startup_gc import pause_collection, resume_without_loaded_objects
+
+if __name__ == "__main__":
+    pause_collection()
+
 import argparse
 import shutil
 import sys
@@ -613,4 +619,5 @@ def main(argv: list[str] | None = None) -> int:
 
 
 if __name__ == "__main__":
+    resume_without_loaded_objects()
     sys.exit(main())
