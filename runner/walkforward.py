@@ -591,7 +591,8 @@ def run_walkforward(
 
     ``max_workers`` processes run the folds side by side
     (``runner.window_workers``). The report is the same for every value; 1 runs
-    everything in this process.
+    everything in this process. The portfolio-allocation mode runs no engine and
+    ignores it.
     """
     if (
         isinstance(max_workers, bool)

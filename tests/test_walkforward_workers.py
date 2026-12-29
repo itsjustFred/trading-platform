@@ -2,6 +2,7 @@
 
 from __future__ import annotations
 
+import inspect
 import json
 import logging
 from pathlib import Path
@@ -97,6 +98,33 @@ def test_folds_in_workers_give_the_same_report(pools: list[Any], tmp_path: Path)
     assert len(pool.answers) == 2 * len(alone["folds"])
     assert None not in pool.answers, "the workers must have measured every fold"
     assert all(worker._process.poll() is not None for worker in pool._workers)
+
+
+def test_every_setting_of_a_fold_is_passed_on(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    """A new fold setting that ``run_walkforward`` forgets would keep its default."""
+    received: list[set[str]] = []
+    expected = set(inspect.signature(wf_module._run_fold_backtest).parameters)
+
+    def fold(**kwargs: Any) -> dict[str, Any]:
+        received.append(set(kwargs))
+        return {}
+
+    monkeypatch.setattr(wf_module, "_run_fold_backtest", fold)
+    wf_module.run_walkforward(
+        strategy="strategies/example_sma/example_sma.py",
+        symbols=[SYMBOL],
+        start="2024-01-01",
+        end="2024-06-30",
+        train_months=1,
+        test_months=1,
+        output_dir=tmp_path,
+    )
+
+    # The ledger is the active one of the run, so worker processes can have their own.
+    assert received
+    assert all(names == expected - {"ledger"} for names in received)
 
 
 def test_a_fold_that_fails_raises_the_same_error(pools: list[Any], tmp_path: Path) -> None:
