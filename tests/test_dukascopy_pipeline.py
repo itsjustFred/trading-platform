@@ -8,6 +8,7 @@ writes them into the raw cache exactly like ``fetch.fetch_bi5_range`` would.
 from __future__ import annotations
 
 import asyncio
+import functools
 import hashlib
 import inspect
 import json
@@ -124,21 +125,22 @@ def _trading_minutes(day: date) -> list[int]:
     return minutes
 
 
+@functools.lru_cache(maxsize=None)
+def _day_payloads(day: date) -> tuple[bytes, bytes]:
+    """Compressed (BID, ASK) of one synthetic day; most tests use the same few days."""
+    records = _minute_records(day, _trading_minutes(day))
+    tick = FACTOR // 10
+    ask = [(s, o + tick, c + tick, lw + tick, h + tick, v) for (s, o, c, lw, h, v) in records]
+    return _encode_bi5(records), _encode_bi5(ask)
+
+
 def _fixture_days(start: date, ndays: int, *, duk: str = "EURUSD") -> dict:
     """Synthetic two-sided fixture: ``ndays`` consecutive days from ``start``."""
     days: dict[date, dict[str, bytes | None]] = {}
     for i in range(ndays):
         day = start + timedelta(days=i)
-        minutes = _trading_minutes(day)
-        days[day] = {
-            "BID": _encode_bi5(_minute_records(day, minutes)),
-            "ASK": _encode_bi5(
-                [
-                    (s, o + FACTOR // 10, c + FACTOR // 10, lw + FACTOR // 10, h + FACTOR // 10, v)
-                    for (s, o, c, lw, h, v) in _minute_records(day, minutes)
-                ]
-            ),
-        }
+        bid, ask = _day_payloads(day)
+        days[day] = {"BID": bid, "ASK": ask}
     return days
 
 
