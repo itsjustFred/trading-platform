@@ -111,6 +111,44 @@ def test_a_corrected_old_snapshot_starts_the_walk_over(isolated_db):
     assert _summary() == _walked()
 
 
+def test_a_moved_old_snapshot_starts_the_walk_over(isolated_db):
+    """The walk goes by time: the same balances in another order have another drawdown."""
+    for minute, balance in enumerate([100.0, 400.0, 200.0, 300.0]):
+        save_live_balance(_record(minute, balance))
+    assert _summary() == LiveBalanceSummary(300.0, 301.0, 200.0, 50.0)
+    with Session(db_core.get_engine()) as session:
+        row = session.exec(select(LiveBalanceModel).where(col(LiveBalanceModel.balance) == 400.0)).one()
+        row.timestamp += timedelta(minutes=1.5)
+        session.add(row)
+        session.commit()
+    assert _summary() == _walked() == LiveBalanceSummary(300.0, 301.0, 100.0, 25.0)
+
+
+@pytest.mark.parametrize("swapped", ["balance", "timestamp"])
+def test_two_swapped_old_snapshots_start_the_walk_over(isolated_db, swapped):
+    """Every sum over a single column is the same afterwards."""
+    for minute, balance in enumerate([100.0, 400.0, 200.0, 300.0]):
+        save_live_balance(_record(minute, balance))
+    before = _summary()
+    with Session(db_core.get_engine()) as session:
+        rows = session.exec(select(LiveBalanceModel).order_by(col(LiveBalanceModel.balance))).all()
+        low, high = rows[1], rows[3]
+        first, second = getattr(low, swapped), getattr(high, swapped)
+        setattr(low, swapped, second)
+        setattr(high, swapped, first)
+        session.add_all([low, high])
+        session.commit()
+    assert _summary() == _walked() != before
+
+
+def test_there_is_no_drawdown_without_a_positive_peak(isolated_db):
+    for minute, balance in enumerate([0.0, -50.0]):
+        save_live_balance(_record(minute, balance))
+        assert _summary() == LiveBalanceSummary(balance, balance + 1.0, 0.0, 0.0)
+    save_live_balance(_record(2, -80.0))
+    assert _summary() == LiveBalanceSummary(-80.0, -79.0, 0.0, 0.0)
+
+
 def test_accounts_do_not_share_a_walk(isolated_db):
     for minute, balance in enumerate([100.0, 50.0]):
         save_live_balance(_record(minute, balance))

@@ -4530,11 +4530,14 @@ class _BalanceWalk:
     max_drawdown_pct: float
 
 
-#: A number per snapshot from its row and values. Their sum tells a late, a removed and a
-#: corrected snapshot apart, also when the number of rows stays the same.
+#: A number per snapshot from its row, time and balance. Their sum tells a late, a removed, a
+#: corrected and a moved snapshot apart, also when the number of rows stays the same. Times the
+#: row, so that two snapshots cannot swap their values unnoticed.
 _BALANCE_CONTENT: ColumnElement[int] = literal_column(
-    "(live_balances.rowid * 1000003 + CAST(live_balances.balance * 1000000 AS INTEGER))"
-    " % 2147483647",
+    "(live_balances.rowid % 65521 + 1) * ("
+    "(CAST(live_balances.balance * 1000000 AS INTEGER)"
+    " + CAST(julianday(live_balances.timestamp) * 86400000 AS INTEGER) * 1009)"
+    " % 2147483647) % 2147483647",
     Integer,
 )
 
