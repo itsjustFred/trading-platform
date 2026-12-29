@@ -42,6 +42,7 @@ from dataclasses import dataclass
 from enum import Enum
 from functools import lru_cache
 
+import numpy as np
 import pandas as pd
 
 from shared import market_calendar
@@ -317,7 +318,7 @@ def resolve_session_window(value: object) -> SessionWindowResolution:
 
 
 def observed_session_window_median_of_days(
-    timestamps: list[pd.Timestamp], step_minutes: float
+    timestamps: pd.DatetimeIndex | list[pd.Timestamp], step_minutes: float
 ) -> SessionWindow | None:
     """Infer a session window from the median of per-day observed windows.
 
@@ -327,18 +328,11 @@ def observed_session_window_median_of_days(
     """
     if step_minutes >= 1440.0 or len(timestamps) < 2:
         return None
-    by_day: dict[pd.Timestamp, list[pd.Timestamp]] = {}
-    for timestamp in timestamps:
-        by_day.setdefault(timestamp.normalize(), []).append(timestamp)
-    starts = [
-        min(int(point.hour * 60 + point.minute) for point in points)
-        for points in by_day.values()
-    ]
-    ends = [
-        max(int(point.hour * 60 + point.minute) for point in points)
-        + int(step_minutes)
-        for points in by_day.values()
-    ]
+    index = pd.DatetimeIndex(timestamps)
+    minutes = pd.Series(np.asarray(index.hour * 60 + index.minute))
+    by_day = minutes.groupby(index.normalize().asi8)
+    starts = by_day.min().tolist()
+    ends = (by_day.max() + int(step_minutes)).tolist()
     start_minutes = round(float(sorted(starts)[len(starts) // 2]))
     end_minutes = round(float(sorted(ends)[len(ends) // 2]))
     if end_minutes <= start_minutes or end_minutes - start_minutes < step_minutes * 2:
