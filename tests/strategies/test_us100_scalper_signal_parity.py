@@ -114,3 +114,24 @@ def test_unusual_frames(kind: str) -> None:
         params = {"reference_price": 1000.0} if kind == "whole_numbers" else PARAMS
         traded += int(_compare(df, params)[0].sum())
     assert traded > 0
+
+
+def test_prices_that_land_exactly_on_a_level() -> None:
+    """All prices and level distances are eighths, so equality really happens."""
+    params = {
+        "reference_price": 100.0,
+        "entry_offset_percent": 0.25,
+        "stop_loss_percent": 0.5,
+        "breakout_buffer_percent": 0.5,
+    }
+    prices = ["open", "high", "low", "close"]
+    armed_on_the_level = filled_on_the_level = 0
+    for seed in range(12):
+        df = _frame("15min", seed=seed)
+        df[prices] = (df[prices] * 8).round() / 8
+        _, _, signals, _ = _compare(df, params)
+        level = signals["midnight_close"] + 0.5
+        armed_on_the_level += int(((df["high"] == level) & ~signals["armed"]).sum())
+        filled_on_the_level += int((df["high"] == signals["entry_stop"].shift(1)).sum())
+    assert armed_on_the_level > 0
+    assert filled_on_the_level > 0
