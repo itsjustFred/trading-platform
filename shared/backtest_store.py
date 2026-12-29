@@ -29,6 +29,7 @@ from sqlalchemy import (
     func,
     text,
 )
+from sqlalchemy.orm import defer
 from sqlmodel import (
     Session,
     select,
@@ -623,6 +624,11 @@ def _stat_number_or_undefined(
 
 
 
+#: The curve copy in the backtest's own row is megabytes of JSON for a long run. A query with
+#: this option leaves it out; reading the attribute inside the session still loads it.
+_WITHOUT_CURVE = defer(BacktestRecord.equity_curve)  # type: ignore[arg-type]
+
+
 def _backtest_is_ruined(backtest: BacktestRecord, stats: dict[str, Any]) -> bool:
     """Whether a stored backtest's account reached zero (#132).
 
@@ -774,15 +780,17 @@ def list_backtest_metadata_rows() -> list[dict[str, Any]]:
         rows = session.exec(
             select(BacktestRecord, trade_counts.c.trade_count)
             .outerjoin(trade_counts, trade_counts.c.backtest_id == BacktestRecord.id)
+            .options(_WITHOUT_CURVE)
             .order_by(BacktestRecord.created_at.desc(), BacktestRecord.id.desc())
         ).all()
 
-    payload: list[dict[str, Any]] = []
-    for row in rows:
-        backtest, trade_count = _extract_backtest_and_trade_count(row)
-        if backtest is None:
-            continue
-        payload.append(_backtest_metadata_payload(backtest, trade_count))
+        # Inside the session: a run without the ruin flag loads its curve here.
+        payload: list[dict[str, Any]] = []
+        for row in rows:
+            backtest, trade_count = _extract_backtest_and_trade_count(row)
+            if backtest is None:
+                continue
+            payload.append(_backtest_metadata_payload(backtest, trade_count))
     return payload
 
 
@@ -791,7 +799,9 @@ def list_backtest_fingerprint_rows() -> list[dict[str, Any]]:
     init_db()
     with get_session() as session:
         rows = session.exec(
-            select(BacktestRecord).order_by(BacktestRecord.created_at.desc(), BacktestRecord.id.desc())
+            select(BacktestRecord)
+            .options(_WITHOUT_CURVE)
+            .order_by(BacktestRecord.created_at.desc(), BacktestRecord.id.desc())
         ).all()
 
     payload: list[dict[str, Any]] = []
@@ -817,13 +827,13 @@ def load_backtest_metadata_row(backtest_id: str) -> dict[str, Any] | None:
 
     init_db()
     with get_session() as session:
-        backtest = session.get(BacktestRecord, normalized_id)
+        backtest = session.get(BacktestRecord, normalized_id, options=[_WITHOUT_CURVE])
         if backtest is None:
             return None
         trade_count = session.exec(
             select(func.count(TradeRecord.id)).where(TradeRecord.backtest_id == normalized_id)
         ).one()
-    return _backtest_metadata_payload(backtest, int(trade_count or 0))
+        return _backtest_metadata_payload(backtest, int(trade_count or 0))
 
 
 
