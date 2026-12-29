@@ -81,6 +81,17 @@ def test_another_window_is_checked(
     assert len(checks) == 2
 
 
+def test_the_same_window_in_another_data_folder_is_checked(
+    checks: list[Any], tmp_path: Path
+) -> None:
+    other = tmp_path / "other"
+    _write(other, "AAA")
+    for folder in (tmp_path, other, tmp_path, other):
+        optimizer_module._ensure_window_data(_config(tmp_path, data_dir=str(folder)))
+
+    assert [check["data_dir"] for check in checks] == [str(tmp_path), str(other)]
+
+
 def test_changed_data_is_checked_again(checks: list[Any], tmp_path: Path) -> None:
     optimizer_module._ensure_window_data(_config(tmp_path))
     _write(tmp_path, "AAA", bars=40)
