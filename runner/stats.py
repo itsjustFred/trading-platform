@@ -18,8 +18,9 @@ from enum import Enum
 from functools import lru_cache
 from pathlib import Path
 from types import MappingProxyType
-from typing import Any
+from typing import Any, NamedTuple
 
+import numpy as np
 import pandas as pd
 from scipy.stats import norm as _norm_dist
 from scipy.stats import ttest_1samp
@@ -916,6 +917,50 @@ def daily_returns_from_equity_series(
     returns = (daily_equity - previous) / previous
     returns.loc[previous <= 0] = pd.NA
     return returns.replace([math.inf, -math.inf], pd.NA).dropna()
+
+
+class DailyReturnRows(NamedTuple):
+    """Rows of an equity curve that its daily returns are measured between."""
+
+    close: np.ndarray
+    base: np.ndarray
+
+    def returns(self, equity: np.ndarray) -> np.ndarray:
+        """The values of ``daily_returns_from_equity_series`` for ``equity``.
+
+        Only for a curve that is finite and positive on every row: a gap would
+        have to be filled from an earlier row.
+        """
+        base = equity[self.base]
+        returns = (equity[self.close] - base) / base
+        return returns[np.isfinite(returns)]
+
+
+def daily_return_rows(
+    index: pd.DatetimeIndex, trading_dates: set[dt.date] | None
+) -> DailyReturnRows:
+    """The rows ``daily_returns_from_equity_series`` reads for this index.
+
+    They depend on the timestamps alone, so a caller that evaluates many curves
+    over the same strictly increasing ``index`` finds them once.
+    """
+    rows = pd.Series(np.arange(len(index), dtype=float), index=index)
+    daily = rows.resample("D").last().ffill()
+    if trading_dates is not None:
+        last_observed_day = daily.index[-1]
+        daily = daily.loc[
+            [
+                timestamp.date() in trading_dates or timestamp == last_observed_day
+                for timestamp in daily.index
+            ]
+        ]
+    close = daily.to_numpy(dtype=np.intp)
+    # The first day is measured from the opening equity, see
+    # ``daily_returns_from_equity_series``; a single opening point has no return.
+    base = np.concatenate(([0], close[:-1])).astype(np.intp)
+    if daily.index[0] == index[0].normalize() and close[0] == 0:
+        close, base = close[1:], base[1:]
+    return DailyReturnRows(close=close, base=base)
 
 
 def _daily_returns_series_from_equity_curve(
