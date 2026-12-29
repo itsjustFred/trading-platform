@@ -320,3 +320,128 @@ def test_a_hole_on_any_day_of_a_session_window_is_seen(tmp_path: Path, day: int)
     hole = (grid > days[day] + pd.Timedelta(hours=8)) & (grid < days[day] + pd.Timedelta(hours=15))
     _store(tmp_path / "hole", grid[~hole], "1h")
     assert not _covered(tmp_path / "hole", end, ("08:00", "16:00"))
+
+
+def _passes(
+    calendar: venue_calendar.VenueCalendar,
+    stamps: pd.DatetimeIndex,
+    end: pd.Timestamp,
+    step: float,
+) -> bool:
+    return auto_download._calendar_segment_coverage_passes(
+        calendar,
+        start_ts=START,
+        end_ts=end,
+        stamps=stamps,
+        step_minutes=step,
+        min_density=0.0,
+        max_gap_multiplier=3.0,
+    )
+
+
+def test_a_bar_outside_the_session_does_not_hide_a_hole() -> None:
+    calendar = venue_calendar.FxWeekCalendar()
+    end = START + pd.Timedelta(days=7)
+    close, reopen = (
+        calendar.trading_intervals(START, end)[0].close,
+        calendar.trading_intervals(START, end)[1].open,
+    )
+    grid = pd.date_range(START, end, freq="h").as_unit("ns")
+    grid = grid[(grid < close) | (grid >= reopen)]
+    two_hours = pd.Timedelta(hours=2)
+    # Two open hours are missing on each side of the weekend.
+    holed = grid[(grid < close - two_hours) | (grid >= reopen + two_hours)]
+    assert _passes(calendar, grid, end, 60.0)
+    assert not _passes(calendar, holed, end, 60.0)
+    saturday = pd.DatetimeIndex([close + pd.Timedelta(hours=20)])
+    assert not _passes(calendar, holed.append(saturday).sort_values(), end, 60.0)
+
+
+@pytest.mark.parametrize("first_missing", [1, 7, 15])
+def test_a_daily_hole_next_to_either_end_is_seen(first_missing: int) -> None:
+    calendar = venue_calendar.ContinuousCalendar()
+    days = pd.date_range(START, periods=20, freq="D").as_unit("ns")
+    for missing, passes in ((2, True), (3, False), (4, False)):
+        if first_missing + missing > 19:
+            continue
+        holed = days.delete(range(first_missing, first_missing + missing))
+        assert _passes(calendar, holed, days[-1], 1440.0) == passes
+
+
+@pytest.mark.parametrize("name", ["crypto", "broker-overlap"])
+@pytest.mark.parametrize("from_end", [False, True])
+def test_an_hourly_hole_next_to_either_end_is_seen(name: str, from_end: bool) -> None:
+    calendar = CALENDARS[name]()
+    # Monday 23:00 to Wednesday 12:00, open all the time in both calendars.
+    start, end = START + pd.Timedelta(hours=95), START + pd.Timedelta(hours=132)
+    # A bar at the very end of the window has no open time left and is not measured.
+    grid = pd.date_range(start, end, freq="h", inclusive="left").as_unit("ns")
+    for missing, passes in ((1, True), (4, False)):
+        first = len(grid) - 1 - missing if from_end else 1
+        holed = grid.delete(range(first, first + missing))
+        assert passes == auto_download._calendar_segment_coverage_passes(
+            calendar,
+            start_ts=start,
+            end_ts=end,
+            stamps=holed,
+            step_minutes=60.0,
+            min_density=0.0,
+            max_gap_multiplier=3.0,
+        )
+
+
+@pytest.mark.parametrize(
+    ("minute", "bars"), [(569, 0), (570, 1), (629, 1), (630, 2), (930, 7), (959, 7), (1000, 7)]
+)
+def test_a_window_ending_inside_a_session_counts_the_bars_until_then(
+    minute: int, bars: int
+) -> None:
+    # Friday: seven hourly bars from 9:30 until the close at 16:00.
+    end = START + pd.Timedelta(minutes=minute)
+    assert session_model.expected_trading_bars(START, end, 60.0, SESSION, HOLIDAYS) == bars
+
+
+def test_a_bar_with_less_than_a_millisecond_of_open_time_counts() -> None:
+    end = START + pd.Timedelta(hours=10)
+    late = pd.DatetimeIndex([end - pd.Timedelta(microseconds=500)])
+    stamps = pd.date_range(START, periods=9, freq="h").append(late).as_unit("ns")
+    assert auto_download._calendar_segment_coverage_passes(
+        venue_calendar.ContinuousCalendar(),
+        start_ts=START,
+        end_ts=end,
+        stamps=stamps,
+        step_minutes=60.0,
+        min_density=0.95,
+        max_gap_multiplier=3.0,
+    )
+
+
+@pytest.mark.parametrize(("missing", "passes"), [(2, True), (3, False)])
+def test_a_hole_in_a_session_window_is_measured_against_the_limit(
+    tmp_path: Path, missing: int, passes: bool
+) -> None:
+    days = pd.date_range(START, periods=30, freq="B")
+    grid = pd.DatetimeIndex([d + pd.Timedelta(hours=h) for d in days for h in range(8, 16)])
+    _store(tmp_path, grid.delete(range(82, 82 + missing)), "1h")
+    assert _covered(tmp_path, days[-1] + pd.Timedelta(hours=16), ("08:00", "16:00")) == passes
+
+
+def test_a_first_day_with_one_bar_is_a_hole_in_a_session_window(tmp_path: Path) -> None:
+    days = pd.date_range(START, periods=30, freq="B")
+    grid = pd.DatetimeIndex([d + pd.Timedelta(hours=h) for d in days for h in range(8, 16)])
+    _store(tmp_path, grid.delete(range(1, 8)), "1h")
+    assert not _covered(tmp_path, days[-1] + pd.Timedelta(hours=16), ("08:00", "16:00"))
+
+
+@pytest.mark.parametrize(("missing", "passes"), [(1, True), (2, False)])
+def test_a_daily_density_equal_to_the_limit_passes(missing: int, passes: bool) -> None:
+    days = pd.date_range(START, periods=20, freq="D").as_unit("ns")
+    assert passes == auto_download._calendar_segment_coverage_passes(
+        venue_calendar.ContinuousCalendar(),
+        start_ts=START,
+        end_ts=days[-1] + pd.Timedelta(hours=1),
+        stamps=days.delete(np.arange(1, missing + 1) * 5),
+        step_minutes=1440.0,
+        min_density=0.95,
+        max_gap_multiplier=3.0,
+    )
