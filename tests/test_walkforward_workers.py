@@ -10,6 +10,7 @@ from typing import Any
 
 import pytest
 
+import runner.cli as runner_cli
 import runner.engines.native_adapter as native_adapter
 import runner.job as rjob
 import runner.job_trials as job_trials
@@ -202,3 +203,18 @@ def test_a_senseless_worker_count_is_refused(count: Any) -> None:
         wf_module.run_walkforward(
             strategy="x", symbols=[SYMBOL], start="2024-01-01", end="2024-12-31", max_workers=count
         )
+
+
+@pytest.mark.parametrize(("flags", "count"), [([], 1), (["--max-workers", "3"], 3)])
+def test_the_command_line_flag_reaches_the_run(
+    monkeypatch: pytest.MonkeyPatch, flags: list[str], count: int
+) -> None:
+    received: dict[str, Any] = {}
+    monkeypatch.setattr(
+        runner_cli, "run_walkforward", lambda **kwargs: received.update(kwargs) or {}
+    )
+    command = ["walkforward", "-s", "x", "--symbols", SYMBOL, "--start", "2024-01-01"]
+    args = runner_cli.build_parser().parse_args([*command, "--end", "2024-12-31", *flags])
+    args.func(args)
+
+    assert received["max_workers"] == count
