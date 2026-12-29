@@ -14,6 +14,7 @@ import shared.backtest_store as store
 import viewer.http_helpers as helpers
 import viewer.state as state
 from shared.models import BacktestMeta, BacktestResult, EquityPoint
+from viewer.routers import backtests as backtests_router
 
 #: The query the previews were read with before; it defines which points are shown.
 _REFERENCE_QUERY = text(
@@ -224,3 +225,13 @@ def test_a_deletion_while_the_list_is_read_does_not_break_it(engine) -> None:
     assert deleted == [True]
     assert {row["id"]: row["ruined"] for row in rows} == {"kept": True, "deleted": True}
     assert [row["id"] for row in store.list_backtest_metadata_rows()] == ["kept"]
+
+
+def test_a_dropped_preview_of_an_unchanged_backtest_is_read_again(engine) -> None:
+    """A deletion that stops at a left-over file drops the entry but keeps the row."""
+    store.save_result_to_sqlite(_result("kept", [1.0, 2.0, 3.0]))
+    assert _shown() == _fresh()
+    backtests_router._remove_backtest_meta_cache("kept")
+    _file_changed()
+    assert _shown() == _fresh()
+    assert _shown()["kept"][1] == [1.0, 2.0, 3.0]
