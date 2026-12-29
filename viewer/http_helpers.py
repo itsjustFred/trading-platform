@@ -5497,21 +5497,40 @@ def _execution_risk_value(
     return None
 
 async def _live_trades_payload(account_id: str) -> dict[str, Any]:
-    deployments = await asyncio.to_thread(list_live_deployments_for_account, account_id)
+    return await asyncio.to_thread(_build_live_trades_payload, account_id)
+
+def _build_live_trades_payload(account_id: str) -> dict[str, Any]:
+    deployments = list_live_deployments_for_account(account_id)
     deployment_ids = _deployment_ids_for_account(account_id, deployments)
-    rows = await asyncio.to_thread(list_live_signal_executions_for_deployments, deployment_ids)
+    rows = list_live_signal_executions_for_deployments(deployment_ids)
     # #784: the client-side P&L walks need the same pip-value rule the stats
     # endpoint applies, so the payload carries the per-fill stored value and
     # whether this account's broker requires it.
-    broker = await asyncio.to_thread(_live_stats.get_live_account_broker, account_id)
+    broker = _live_stats.get_live_account_broker(account_id)
     pip_value_required = _live_stats.pip_value_required_for_broker(broker)
+    trades = _live_stats.remembered(
+        rows,
+        ("trades payload", account_id, broker),
+        lambda: _live_trades_from_rows(account_id, rows, broker),
+    )
+    return {
+        "account_id": account_id,
+        "deployment_ids": deployment_ids,
+        # A new list: the rows in it are shared with later answers.
+        "trades": list(trades),
+        "pip_value_required": pip_value_required,
+    }
+
+def _live_trades_from_rows(
+    account_id: str, rows: list[dict[str, Any]], broker: str | None
+) -> list[dict[str, Any]]:
     # #799: the same round-trip walk the stats endpoint uses also yields what
     # each fill's closing part realized, so the Live pages show realized PnL
     # instead of a second client-side calculation (and broker-side closes are
     # priced like any other closing fill).
     realized = _live_stats.calculate_realized_live_pnl(
         rows,
-        pip_value_required=pip_value_required,
+        pip_value_required=_live_stats.pip_value_required_for_broker(broker),
         per_deployment=_live_stats.deployment_books_for_broker(broker),
     )
 
@@ -5597,12 +5616,7 @@ async def _live_trades_payload(account_id: str) -> dict[str, Any]:
                 "signal_metadata": metadata,
             }
         )
-    return {
-        "account_id": account_id,
-        "deployment_ids": deployment_ids,
-        "trades": trades,
-        "pip_value_required": pip_value_required,
-    }
+    return trades
 
 async def _live_signals_payload(account_id: str, *, limit: int = 200) -> dict[str, Any]:
     deployments = await asyncio.to_thread(list_live_deployments_for_account, account_id)
