@@ -15,6 +15,7 @@ its comparisons are ``False`` here exactly as in the per-bar code.
 
 from __future__ import annotations
 
+import math
 from collections.abc import Sequence
 from typing import Any
 
@@ -112,7 +113,7 @@ class QuietBars:
     def mark_after(self, end: int, previous: float | None) -> float | None:
         """The last valid close once bar ``end - 1`` has been seen."""
         mark = float(self._marks[end - 1])
-        return previous if mark != mark else mark
+        return previous if math.isnan(mark) else mark
 
     def equity_points(
         self, start: int, end: int, cash: float, positions: Sequence[Any]
