@@ -24,14 +24,14 @@ def _test_files() -> list[str]:
     return [p.relative_to(ROOT).as_posix() for p in (ROOT / "tests").rglob("test_*.py")]
 
 
-def test_every_file_of_a_part_is_in_one_lane_and_no_lane_is_empty() -> None:
-    files = _test_files()
+@pytest.mark.parametrize("total", [4, 5])
+def test_every_file_of_a_part_is_in_one_lane_and_no_lane_is_empty(total: int) -> None:
     parts: dict[int, list[str]] = {}
-    for path in files:
-        parts.setdefault(pytest_split.part_for(path, 5), []).append(path)
+    for path in _test_files():
+        parts.setdefault(pytest_split.part_for(path, total), []).append(path)
     for part, members in parts.items():
-        lanes = [pytest_split.lane_for(path, part, 5, 4) for path in members]
-        # The hash that chose the part would put all its files into few lanes.
+        lanes = [pytest_split.lane_for(path, part, total, 4) for path in members]
+        # With 4 parts, the hash that chose the part would put all its files into one lane.
         assert set(lanes) == {1, 2, 3, 4}, part
         assert max(lanes.count(n) for n in (1, 2, 3, 4)) < len(members) / 2, part
 
