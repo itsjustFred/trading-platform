@@ -79,6 +79,19 @@ def test_out_of_order_points_are_still_sorted_stably():
     assert [p.equity for p in stats._equity_curve_in_time_order(curve[1:3])] == [1.0, 2.0]
 
 
+def test_a_curve_in_reverse_order_is_sorted():
+    """Ordered the wrong way round is not ordered: ruin must be first in time."""
+    curve = [
+        EquityPoint(time=f"2026-04-06T13:3{minute}:00+00:00", equity=equity)
+        for minute, equity in ((3, 120.0), (2, 0.0), (1, 90.0), (0, 100.0))
+    ]
+    ordered = stats._equity_curve_in_time_order(curve)
+    assert [p.equity for p in ordered] == [100.0, 90.0, 0.0, 120.0]
+    kept, ruined, when = stats._truncate_at_ruin(curve)
+    assert [p.equity for p in kept] == [100.0, 90.0, 0.0]
+    assert (ruined, when) == (True, "2026-04-06T13:32:00+00:00")
+
+
 def test_stats_and_daily_curve_do_not_parse_an_engine_curve_with_pandas(monkeypatch):
     begin = datetime(2026, 4, 6, tzinfo=timezone.utc)
     curve = [
