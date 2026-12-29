@@ -17,7 +17,9 @@ from __future__ import annotations
 
 import logging
 import math
+import re
 import warnings
+from functools import lru_cache
 from typing import Any, Callable, ClassVar
 
 import pandas as pd
@@ -282,6 +284,26 @@ def _armable_take_profit(value: Any) -> float | None:
     if not math.isfinite(price) or price <= 0:
         return None
     return price
+
+
+_FULL_DATE = re.compile(r"[0-9]{4}-[0-9]{2}-[0-9]{2}")
+
+
+@lru_cache(maxsize=256)
+def _dated_expiry_time(text: str) -> Any:
+    return pd.to_datetime(text, utc=True)
+
+
+def _expiry_time(raw: Any) -> Any:
+    """``pd.to_datetime(raw, utc=True)``, read once per text.
+
+    A strategy that re-places its order names the same expiry on many bars.
+    Only text that starts with a full date is remembered: ``"now"`` or
+    ``"16:00"`` means another instant each time it is read.
+    """
+    if type(raw) is str and _FULL_DATE.match(raw):
+        return _dated_expiry_time(raw)
+    return pd.to_datetime(raw, utc=True)
 
 
 class TradeEngine:
@@ -2231,7 +2253,7 @@ class TradeEngine:
         expiry_time_raw = self._entry_signal_raw(row, "entry_expiry_time")
         if expiry_time_raw is not None:
             try:
-                expires_time = pd.to_datetime(expiry_time_raw, utc=True)
+                expires_time = _expiry_time(expiry_time_raw)
             except (TypeError, ValueError) as exc:
                 raise ValueError(
                     f"entry_expiry_time must be an ISO 8601 timestamp, "
