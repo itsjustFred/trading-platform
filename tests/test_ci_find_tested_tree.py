@@ -90,9 +90,10 @@ def test_no_artifact_and_a_differently_named_artifact_find_nothing() -> None:
 
 @pytest.mark.parametrize("tree", ["", "HEAD^{tree}", "a" * 39, f"{'a' * 40}&name=x"])
 def test_something_that_is_no_tree_hash_is_refused(tree: str) -> None:
+    fetch = _api([RUN])
     with pytest.raises(ValueError, match="not a tree hash"):
         find_tested_tree.find_run(
-            _api([RUN]),
+            fetch,
             repository=REPOSITORY,
             workflow="ci.yml",
             prefix="ci-tested-tree",
