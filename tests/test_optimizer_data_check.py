@@ -1,0 +1,142 @@
+"""The stored data of a window is checked once per study, and again when it changed."""
+
+from __future__ import annotations
+
+from pathlib import Path
+from typing import Any
+
+import pytest
+
+import runner.optimizer as optimizer_module
+from runner.engines.base import BacktestConfig
+from shared import ohlcv_store
+from tests.test_job_spec_window_routing import _deterministic_two_sided_ohlcv
+
+
+def _write(root: Path, symbol: str, timeframe: str = "1h", bars: int = 30) -> None:
+    ohlcv_store.write_frame(
+        root,
+        "synthetic",
+        symbol,
+        timeframe,
+        _deterministic_two_sided_ohlcv(bars),
+        asset_class="equities",
+    )
+
+
+def _config(tmp_path: Path, **overrides: Any) -> BacktestConfig:
+    values: dict[str, Any] = {
+        "strategy_name": "s",
+        "symbols": ["AAA"],
+        "timeframe": "1h",
+        "start_date": "2024-01-01",
+        "end_date": "2024-01-02",
+        "initial_capital": 1000.0,
+        "data_dir": str(tmp_path),
+    }
+    return BacktestConfig(**{**values, **overrides})
+
+
+@pytest.fixture
+def checks(monkeypatch: pytest.MonkeyPatch, tmp_path: Path) -> list[Any]:
+    """The answers still to give (default: complete); every check made is logged."""
+    made: list[Any] = []
+
+    def ensure(**kwargs: Any) -> list[dict[str, Any]]:
+        made.append(kwargs)
+        return []
+
+    monkeypatch.setattr(optimizer_module, "ensure_backtest_data", ensure)
+    optimizer_module._CHECKED_WINDOWS.clear()
+    _write(tmp_path, "AAA")
+    return made
+
+
+def test_an_unchanged_window_is_checked_once(checks: list[Any], tmp_path: Path) -> None:
+    for _ in range(3):
+        optimizer_module._ensure_window_data(_config(tmp_path))
+
+    assert len(checks) == 1
+    assert checks[0]["symbols"] == ["AAA"]
+    assert (checks[0]["start"], checks[0]["end"]) == ("2024-01-01", "2024-01-02")
+
+
+@pytest.mark.parametrize(
+    "change",
+    [
+        {"end_date": "2024-01-03"},
+        {"start_date": "2023-12-31"},
+        {"timeframe": "1d"},
+        {"modeling_resolution": "open_close"},
+        {"symbols": ["AAA", "BBB"]},
+    ],
+)
+def test_another_window_is_checked(
+    checks: list[Any], tmp_path: Path, change: dict[str, Any]
+) -> None:
+    _write(tmp_path, "BBB")
+    optimizer_module._ensure_window_data(_config(tmp_path))
+    optimizer_module._ensure_window_data(_config(tmp_path, **change))
+
+    assert len(checks) == 2
+
+
+def test_changed_data_is_checked_again(checks: list[Any], tmp_path: Path) -> None:
+    optimizer_module._ensure_window_data(_config(tmp_path))
+    _write(tmp_path, "AAA", bars=40)
+    optimizer_module._ensure_window_data(_config(tmp_path))
+    assert len(checks) == 2
+
+    path = ohlcv_store.list_datasets(tmp_path, symbol="AAA")[0].path
+    copy = tmp_path / "copy.tmp"
+    copy.write_bytes(path.read_bytes())
+    copy.replace(path)
+    optimizer_module._ensure_window_data(_config(tmp_path))
+    assert len(checks) == 3
+
+
+def test_a_check_that_failed_or_downloaded_is_repeated(
+    checks: list[Any], tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    calls: list[int] = []
+
+    def ensure(**kwargs: Any) -> list[dict[str, Any]]:
+        calls.append(1)
+        if len(calls) <= 2:
+            raise RuntimeError("OHLCV coverage has internal gaps")
+        return [{"symbol": "AAA"}] if len(calls) == 3 else []
+
+    monkeypatch.setattr(optimizer_module, "ensure_backtest_data", ensure)
+    for _ in range(2):
+        with pytest.raises(RuntimeError, match="internal gaps"):
+            optimizer_module._ensure_window_data(_config(tmp_path))
+    for _ in range(4):
+        optimizer_module._ensure_window_data(_config(tmp_path))
+
+    assert len(calls) == 4
+
+
+def test_a_symbol_without_stored_data_is_always_checked(
+    checks: list[Any], tmp_path: Path
+) -> None:
+    for _ in range(2):
+        optimizer_module._ensure_window_data(_config(tmp_path, symbols=["AAA", "NONE"]))
+
+    assert len(checks) == 2
+
+
+def test_a_new_study_checks_again(
+    checks: list[Any], tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    optimizer_module._ensure_window_data(_config(tmp_path))
+    monkeypatch.setattr(optimizer_module, "_run_optimization", lambda *args, **kwargs: {})
+    optimizer_module.run_optimization(
+        optimizer_module.OptimizationConfig(
+            base_backtest_id="x",
+            target_metric="sharpe",
+            parameter_ranges={"window": {"type": "int", "min": 2, "max": 3}},
+        )
+    )
+    optimizer_module._ensure_window_data(_config(tmp_path))
+
+    assert len(checks) == 2
