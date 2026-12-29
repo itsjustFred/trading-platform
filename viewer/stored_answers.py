@@ -8,7 +8,6 @@ request, so a rename, a new save or a delete is seen at once.
 
 from __future__ import annotations
 
-import asyncio
 import gzip
 import hashlib
 import threading
@@ -98,15 +97,16 @@ def keep_for_stored_backtest[T](backtest_id: str, name: object, build: Callable[
     return value
 
 
-async def answer_for_stored_backtest(
+def answer_for_stored_backtest(
     request: Request, backtest_id: str, name: object, model: Any, build: Callable[[], Any]
 ) -> Response:
     """``build()`` as JSON of the type ``model``, or an empty 304 when the browser has it.
 
     ``name`` tells the answers of one backtest apart and has to hold every parameter that
-    ``build`` uses. ``build`` may depend on nothing but the stored backtest.
+    ``build`` uses. ``build`` may depend on nothing but the stored backtest. Reads the store, so
+    it belongs in a worker thread.
     """
-    answer = await asyncio.to_thread(_answer, backtest_id, name, model, build)
+    answer = _answer(backtest_id, name, model, build)
     headers = {"ETag": answer.etag, "Cache-Control": "no-cache", "Vary": "Accept-Encoding"}
     known = [tag.strip() for tag in request.headers.get("if-none-match", "").split(",")]
     if answer.etag in known:

@@ -1721,8 +1721,13 @@ def _backtest_info(backtest_id: str) -> dict[str, Any]:
 @router.get("/api/backtest/{backtest_id}/stats", response_model=dict[str, Any])
 @router.get("/api/backtests/{backtest_id}/stats", response_model=dict[str, Any])
 async def get_backtest_stats(request: Request, backtest_id: str) -> Response:
-    return await answer_for_stored_backtest(
-        request, backtest_id, "stats", dict[str, Any], lambda: _stats_payload(backtest_id)
+    return await asyncio.to_thread(
+        answer_for_stored_backtest,
+        request,
+        backtest_id,
+        "stats",
+        dict[str, Any],
+        lambda: _stats_payload(backtest_id),
     )
 
 def _stats_payload(backtest_id: str) -> dict[str, Any]:
@@ -1744,7 +1749,8 @@ async def get_equity_curve(
     max_points: int = Query(default=0, ge=0, le=20000),
     sampling: str = Query(default="none"),
 ) -> Response:
-    return await answer_for_stored_backtest(
+    return await asyncio.to_thread(
+        answer_for_stored_backtest,
         request,
         backtest_id,
         ("equity", max_points, sampling),
@@ -2011,7 +2017,8 @@ async def get_backtest_trades(
     offset: int = Query(default=0, ge=0),
     limit: int = Query(default=100, ge=1, le=100),
 ) -> Response:
-    return await answer_for_stored_backtest(
+    return await asyncio.to_thread(
+        answer_for_stored_backtest,
         request,
         backtest_id,
         ("trades", offset, limit),
