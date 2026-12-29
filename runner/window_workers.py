@@ -1,9 +1,12 @@
 """Worker processes that measure a study's window runs ahead of time.
 
-``runner.optimizer`` decides which runs a study needs, in which order, and what
-follows from them; it does so alone and in one thread. A worker only fills in a
-run's outcome early. An outcome that is missing, late or failed is measured by
-the study itself, so workers change when a run happens and never its result.
+The study (``runner.optimizer`` or ``runner.walkforward``) decides which runs it
+needs, in which order, and what follows from them; it does so alone and in one
+thread. A worker only fills in a run's outcome early. An outcome that is
+missing, late or failed is measured by the study itself, so workers change when
+a run happens and never its result.
+
+A run is any object that pickles and has a ``measure()`` method.
 
 A worker is a fresh interpreter (``python -m runner.window_workers``) that talks
 pickle over its own pipes. The viewer starts studies from a thread, where a
@@ -22,7 +25,7 @@ import time
 from concurrent.futures import Future, ThreadPoolExecutor
 from dataclasses import dataclass
 from pathlib import Path
-from typing import IO, Any
+from typing import IO, Any, Protocol
 
 from shared import constants
 
@@ -35,6 +38,12 @@ _IMPORTED_AT = time.time()
 WORKER_NICENESS = 10
 
 
+class Measurable(Protocol):
+    """A window run: everything it depends on, and how to measure it."""
+
+    def measure(self) -> Any: ...
+
+
 @dataclass(frozen=True)
 class MeasuredRun:
     """A worker's answer: the pickled outcome and what the run left behind."""
@@ -43,6 +52,11 @@ class MeasuredRun:
     routing: dict[str, Any]
     #: ``(logger name, level, message)`` of everything the run logged.
     logs: list[tuple[str, int, str]]
+
+    def relay_logs(self) -> None:
+        """Log in this process what the run logged in the worker."""
+        for name, level, message in self.logs:
+            logging.getLogger(name).log(level, "%s", message)
 
 
 def code_changed_since_start() -> bool:
@@ -103,7 +117,7 @@ class _Worker:
         if pickle.load(stdout) != "ready":  # noqa: S301 - our own child's pipe
             raise OSError("window worker did not start")
 
-    def measure(self, run: Any) -> MeasuredRun | None:
+    def measure(self, run: Measurable) -> MeasuredRun | None:
         stdin, stdout = self._pipes()
         pickle.dump(run, stdin)
         stdin.flush()
@@ -154,12 +168,12 @@ class WindowWorkers:
     def knows(self, key: str) -> bool:
         return key in self._pending
 
-    def submit(self, key: str, run: Any) -> None:
+    def submit(self, key: str, run: Measurable) -> None:
         with self._lock:
             self._unfinished += 1
         self._pending[key] = self._threads.submit(self._measure, run)
 
-    def _measure(self, run: Any) -> MeasuredRun | None:
+    def _measure(self, run: Measurable) -> MeasuredRun | None:
         try:
             with self._lock:
                 # Empty only after a worker died: there is a thread per worker.
@@ -181,9 +195,19 @@ class WindowWorkers:
                 self._unfinished -= 1
 
     def take(self, key: str) -> MeasuredRun | None:
-        """The answer for a submitted run, waiting for it; ``None`` without one."""
+        """The answer for a submitted run, waiting for it; ``None`` without one.
+
+        A run no worker has begun is withdrawn: the caller, who needs it now,
+        is free to measure it at once.
+        """
         pending = self._pending.pop(key, None)
-        return pending.result() if pending is not None else None
+        if pending is None:
+            return None
+        if pending.cancel():
+            with self._lock:
+                self._unfinished -= 1
+            return None
+        return pending.result()
 
     def close(self) -> None:
         """Stop every process; runs still going are abandoned."""
@@ -193,6 +217,19 @@ class WindowWorkers:
         for worker in workers:
             worker.stop()
         self._threads.shutdown(wait=True, cancel_futures=True)
+
+
+def open_workers(count: int) -> WindowWorkers | None:
+    """``count`` worker processes, or ``None`` to run everything here."""
+    if count <= 1:
+        return None
+    if code_changed_since_start():
+        logger.warning(
+            "Runs stay in one process: platform code on disk is newer than the "
+            "code this process runs. Restart it to use workers."
+        )
+        return None
+    return WindowWorkers(count)
 
 
 class _Recorder(logging.Handler):
@@ -206,18 +243,18 @@ class _Recorder(logging.Handler):
         self.records.append((record.name, record.levelno, record.getMessage()))
 
 
-def _answer(run: Any, recorder: _Recorder) -> MeasuredRun | None:
+def _answer(run: Measurable, recorder: _Recorder) -> MeasuredRun | None:
     """Measure ``run``; ``None`` when the study has to do it itself.
 
     A run that raises is one, so its error, traceback and log lines come from
     the study's own process, as without workers.
     """
-    from runner import job_trials, optimizer
+    from runner import job_trials
 
     recorder.records = []
     try:
         with job_trials.routing_ledger(), job_trials.routing_delta() as routing:
-            outcome = optimizer._measure_window_run(run)
+            outcome = run.measure()
     except Exception:  # noqa: BLE001  # except-kind: propagate - raised again by the study's own run
         return None
     logs: list[tuple[str, int, str]] = []

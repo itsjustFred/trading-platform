@@ -3,6 +3,7 @@
 from __future__ import annotations
 
 import logging
+import threading
 import time
 from pathlib import Path
 from typing import Any
@@ -89,7 +90,7 @@ def started(monkeypatch: pytest.MonkeyPatch) -> list[window_workers.WindowWorker
             self.answers.append(answer)
             return answer
 
-    monkeypatch.setattr(optimizer_module, "WindowWorkers", _ReadyWorkers)
+    monkeypatch.setattr(window_workers, "WindowWorkers", _ReadyWorkers)
     return pools
 
 
@@ -183,26 +184,58 @@ def test_a_run_that_fails_in_a_worker_is_left_to_the_study(
         pool.close()
 
 
-def test_a_worker_keeps_the_log_lines_of_a_run(monkeypatch: pytest.MonkeyPatch) -> None:
-    def measure(run: Any) -> str:
-        logging.getLogger("some.engine").warning("sized on %s", run)
-        logging.getLogger("runner.job_trials").warning("kept on the legacy path")
-        return "outcome"
+def test_a_run_no_worker_has_begun_is_handed_back(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    release = threading.Event()
 
-    monkeypatch.setattr(optimizer_module, "_measure_window_run", measure)
-    recorder = window_workers._Recorder()
-    logging.getLogger().addHandler(recorder)
+    class _Slow:
+        def wait_until_ready(self, log_level: int) -> None:
+            pass
+
+        def measure(self, run: Any) -> str:
+            assert release.wait(60)
+            return "measured"
+
+        def stop(self) -> None:
+            release.set()
+
+    monkeypatch.setattr(window_workers, "_Worker", _Slow)
+    pool = window_workers.WindowWorkers(1)
     try:
-        answer = window_workers._answer("fallback", recorder)
-        assert answer is not None
-        assert answer.logs == [("some.engine", logging.WARNING, "sized on fallback")]
+        _wait_for_workers(pool, 1)
+        pool.submit("running", _run(tmp_path))
+        pool.submit("queued", _run(tmp_path))
+        while pool._threads._work_queue.qsize() > 1:
+            time.sleep(0.01)
+        assert pool.take("queued") is None
+        assert pool.free() == 0
+        release.set()
+        assert pool.take("running") == "measured"
+        assert pool.free() == 1
+    finally:
+        pool.close()
 
-        def routing_bug(run: Any) -> str:
+
+def test_a_worker_keeps_the_log_lines_of_a_run() -> None:
+    class _Sized:
+        def measure(self) -> str:
+            logging.getLogger("some.engine").warning("sized on %s", "fallback")
+            logging.getLogger("runner.job_trials").warning("kept on the legacy path")
+            return "outcome"
+
+    class _RoutingBug:
+        def measure(self) -> str:
             logging.getLogger("runner.job_trials").error("bug")
             return "outcome"
 
-        monkeypatch.setattr(optimizer_module, "_measure_window_run", routing_bug)
-        assert window_workers._answer("x", recorder) is None
+    recorder = window_workers._Recorder()
+    logging.getLogger().addHandler(recorder)
+    try:
+        answer = window_workers._answer(_Sized(), recorder)
+        assert answer is not None
+        assert answer.logs == [("some.engine", logging.WARNING, "sized on fallback")]
+        assert window_workers._answer(_RoutingBug(), recorder) is None
     finally:
         logging.getLogger().removeHandler(recorder)
 

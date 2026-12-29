@@ -60,7 +60,7 @@ from runner.universe_provenance import (
     survivorship_bias_diagnostic,
     unknown_universe_provenance,
 )
-from runner.window_workers import WindowWorkers, code_changed_since_start
+from runner.window_workers import WindowWorkers, open_workers
 from shared import backtest_store, ohlcv_store
 from shared.atomic_io import write_text_atomically
 from shared.backtest_store import BACKTESTS_DIR
@@ -1367,6 +1367,9 @@ class _WindowRun:
     #: Daily-return moments, which only the validation segment reports.
     with_moments: bool = False
 
+    def measure(self) -> _WindowOutcome:
+        return _measure_window_run(self)
+
 
 @dataclass
 class _WindowOutcome:
@@ -1507,15 +1510,7 @@ class _WindowRuns:
 
     def start_workers(self, count: int) -> None:
         """Let ``count`` processes measure runs ahead of time (1: none)."""
-        if count <= 1:
-            return
-        if code_changed_since_start():
-            logger.warning(
-                "Optimization runs in one process: platform code on disk is newer "
-                "than the code this process runs. Restart it to use workers."
-            )
-            return
-        self._workers = WindowWorkers(count)
+        self._workers = open_workers(count)
 
     def close(self) -> None:
         if self._workers is not None:
@@ -1533,7 +1528,7 @@ class _WindowRuns:
             outcome: _WindowOutcome = pickle.loads(blob)  # noqa: S301 - written by this study
             return outcome
         with routing_delta() as routing:
-            outcome = _measure_window_run(run)
+            outcome = run.measure()
         if key is not None:
             # Pickled, so no caller can change what the next one gets.
             self._outcomes[key] = (pickle.dumps(outcome), routing)
@@ -1543,8 +1538,7 @@ class _WindowRuns:
         measured = self._workers.take(key) if self._workers is not None else None
         if measured is None:
             return None
-        for name, level, message in measured.logs:
-            logging.getLogger(name).log(level, "%s", message)
+        measured.relay_logs()
         self._outcomes[key] = (measured.outcome, measured.routing)
         return self._outcomes[key]
 
