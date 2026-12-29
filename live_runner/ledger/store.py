@@ -32,15 +32,18 @@ from uuid import (
 )
 
 from sqlalchemy import (
-    Select as SaSelect,
-)
-from sqlalchemy import (
+    ColumnElement,
+    Integer,
     and_,
     case,
     func,
     literal,
+    literal_column,
     or_,
     tuple_,
+)
+from sqlalchemy import (
+    Select as SaSelect,
 )
 from sqlalchemy import (
     select as sa_select,
@@ -4515,9 +4518,10 @@ class LiveBalanceSummary:
 class _BalanceWalk:
     """The drawdown over an account's history up to and including one snapshot."""
 
-    #: Snapshots walked, and the newest of them. The history only grows at its end, so the walk
-    #: is still valid while exactly this many rows are at or before that snapshot.
+    #: Number and content of the snapshots walked, and the newest of them. The walk is still
+    #: valid while the rows at or before that snapshot have the same number and content.
     rows: int
+    content: int
     timestamp: datetime
     id: str
     #: Highest balance so far; at or below zero there is no peak to fall from.
@@ -4525,6 +4529,14 @@ class _BalanceWalk:
     max_drawdown: float
     max_drawdown_pct: float
 
+
+#: A number per snapshot from its row and values. Their sum tells a late, a removed and a
+#: corrected snapshot apart, also when the number of rows stays the same.
+_BALANCE_CONTENT: ColumnElement[int] = literal_column(
+    "(live_balances.rowid * 1000003 + CAST(live_balances.balance * 1000000 AS INTEGER))"
+    " % 2147483647",
+    Integer,
+)
 
 #: ``(database, account) -> walk`` of the latest read, so the next one only walks new snapshots.
 _BALANCE_WALKS: dict[tuple[str, str], _BalanceWalk] = {}
@@ -4550,6 +4562,7 @@ def _walk_balances(
             balance.label("balance"),
             # SQLite's two-argument max is the larger of the two values.
             (running if after is None else func.max(running, after.peak)).label("peak"),
+            _BALANCE_CONTENT.label("content"),
         )
         .where(col(LiveBalanceModel.account_id) == account_id)
         .where(position <= tuple_(literal(upto[0]), literal(upto[1])))
@@ -4558,9 +4571,10 @@ def _walk_balances(
         rows = rows.where(position > tuple_(literal(after.timestamp), literal(after.id)))
     walk = rows.subquery()
     drop = case((walk.c.peak > 0.0, walk.c.peak - walk.c.balance))
-    count, peak, max_drawdown, max_drawdown_pct = session.execute(
+    count, content, peak, max_drawdown, max_drawdown_pct = session.execute(
         sa_select(
             func.count(),
+            func.coalesce(func.sum(walk.c.content), 0),
             func.max(walk.c.peak),
             func.max(drop),
             func.max(drop / walk.c.peak * 100.0),
@@ -4568,10 +4582,11 @@ def _walk_balances(
     ).one()
     if after is None:
         return _BalanceWalk(
-            count, *upto, peak, float(max_drawdown or 0.0), float(max_drawdown_pct or 0.0)
+            count, content, *upto, peak, float(max_drawdown or 0.0), float(max_drawdown_pct or 0.0)
         )
     return _BalanceWalk(
         after.rows + count,
+        after.content + content,
         *upto,
         after.peak if peak is None else peak,
         max(after.max_drawdown, float(max_drawdown or 0.0)),
@@ -4583,7 +4598,8 @@ def _live_balance_summary(session: Session, account_id: str) -> LiveBalanceSumma
     """The account's balance summary, ``None`` without a snapshot.
 
     The newest snapshot is read on every call. The drawdown continues from the previous call and
-    starts over when a snapshot was added or removed before the point that call had reached.
+    starts over when a snapshot was added, removed or changed before the point that call had
+    reached.
     """
     timestamp, row_id = col(LiveBalanceModel.timestamp), col(LiveBalanceModel.id)
     latest = session.execute(
@@ -4598,14 +4614,14 @@ def _live_balance_summary(session: Session, account_id: str) -> LiveBalanceSumma
     known = _BALANCE_WALKS.get(key)
     if known is not None:
         walked = session.execute(
-            sa_select(func.count())
+            sa_select(func.count(), func.coalesce(func.sum(_BALANCE_CONTENT), 0))
             .select_from(LiveBalanceModel)
             .where(col(LiveBalanceModel.account_id) == account_id)
             .where(
                 tuple_(timestamp, row_id) <= tuple_(literal(known.timestamp), literal(known.id))
             )
-        ).scalar_one()
-        if walked != known.rows:
+        ).one()
+        if tuple(walked) != (known.rows, known.content):
             known = None
     walk = _walk_balances(session, account_id, (latest.timestamp, latest.id), known)
     _BALANCE_WALKS[key] = walk

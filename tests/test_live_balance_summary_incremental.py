@@ -87,6 +87,30 @@ def test_removed_and_late_snapshots_start_the_walk_over(isolated_db):
     assert _summary() == _walked() == LiveBalanceSummary(300.0, 301.0, 400.0, 400.0 / 600.0 * 100.0)
 
 
+def test_a_removed_and_a_late_snapshot_at_once_start_the_walk_over(isolated_db):
+    """The number of rows is the same afterwards."""
+    for minute, balance in enumerate([100.0, 400.0, 200.0, 300.0]):
+        save_live_balance(_record(minute, balance))
+    _summary()
+    with Session(db_core.get_engine()) as session:
+        session.exec(delete(LiveBalanceModel).where(col(LiveBalanceModel.balance) == 400.0))
+        session.commit()
+    save_live_balance(_record(1.5, 600.0))
+    assert _summary() == _walked() == LiveBalanceSummary(300.0, 301.0, 400.0, 400.0 / 600.0 * 100.0)
+
+
+def test_a_corrected_old_snapshot_starts_the_walk_over(isolated_db):
+    for minute, balance in enumerate([100.0, 400.0, 200.0, 300.0]):
+        save_live_balance(_record(minute, balance))
+    _summary()
+    with Session(db_core.get_engine()) as session:
+        row = session.exec(select(LiveBalanceModel).where(col(LiveBalanceModel.balance) == 400.0)).one()
+        row.balance = 400.01
+        session.add(row)
+        session.commit()
+    assert _summary() == _walked()
+
+
 def test_accounts_do_not_share_a_walk(isolated_db):
     for minute, balance in enumerate([100.0, 50.0]):
         save_live_balance(_record(minute, balance))
