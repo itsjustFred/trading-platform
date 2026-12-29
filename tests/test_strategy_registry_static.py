@@ -831,6 +831,10 @@ def test_unchanged_strategies_are_parsed_once_and_an_edit_is_seen(
     path.write_text(
         'STRATEGY_META = {"name": "Parse Once", "parameters": {"length": 10}}\n', encoding="utf-8"
     )
+    # A cache with room for one strategy would parse both again on every lookup.
+    other = tmp_path / "other_one" / "other_one.py"
+    other.parent.mkdir()
+    other.write_text('STRATEGY_META = {"name": "Other One"}\n', encoding="utf-8")
     before = path.stat()
     parsed: list[str] = []
     real_parse = strategy_registry.ast.parse
@@ -848,7 +852,7 @@ def test_unchanged_strategies_are_parsed_once_and_an_edit_is_seen(
     second = strategy_registry.find_strategy_entry("parse_once", tmp_path)
     assert second is not None
     assert second.meta["parameters"] == {"length": 10}
-    assert len(parsed) == 1
+    assert len(parsed) == 2  # each of the two files once
 
     path.write_text(
         'STRATEGY_META = {"name": "Parse Once", "parameters": {"length": 20}}\n', encoding="utf-8"
