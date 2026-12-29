@@ -36,6 +36,15 @@ def curve_times(
     return pd.DatetimeIndex(pd.to_datetime(times, utc=True, format=format, errors=errors))
 
 
+def text_order_is_time_order(times: list[Any]) -> bool:
+    """True when every item is a real time in the engine's shape.
+
+    The shape has a fixed width, runs from year to second and is always UTC, so
+    comparing two such strings compares the times.
+    """
+    return _engine_times(times) is not None
+
+
 def _engine_times(times: list[Any]) -> pd.DatetimeIndex | None:
     """The index when every item has the engine's shape, else ``None``."""
     if not times or set(map(type, times)) != {str} or set(map(len, times)) != {_WIDTH}:

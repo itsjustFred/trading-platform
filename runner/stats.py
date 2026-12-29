@@ -24,7 +24,7 @@ import pandas as pd
 from scipy.stats import norm as _norm_dist
 from scipy.stats import ttest_1samp
 
-from runner.curve_times import curve_times
+from runner.curve_times import curve_times, text_order_is_time_order
 from shared import venue_calendar
 from shared.constants import DATA_DIR
 from shared.models import BacktestResult, BacktestStats, EquityPoint, Trade
@@ -1423,17 +1423,22 @@ def _realized_max_drawdown_pct(trades: list[Trade], initial_capital: float) -> f
     """
     if not trades:
         return None
-    ordered = sorted(
-        trades,
-        key=lambda t: (
-            # ``last_exit_time`` raises on an exit-less trade (#123); those
-            # sort last, after every exited trade.
-            pd.to_datetime(t.last_exit_time, utc=True, format="mixed", errors="coerce")
-            if t.exits
-            else pd.Timestamp.max.tz_localize("UTC"),
-            t.id,
-        ),
-    )
+    if all(t.exits for t in trades) and text_order_is_time_order(
+        [t.last_exit_time for t in trades]
+    ):
+        ordered = sorted(trades, key=lambda t: (t.last_exit_time, t.id))
+    else:
+        ordered = sorted(
+            trades,
+            key=lambda t: (
+                # ``last_exit_time`` raises on an exit-less trade (#123); those
+                # sort last, after every exited trade.
+                pd.to_datetime(t.last_exit_time, utc=True, format="mixed", errors="coerce")
+                if t.exits
+                else pd.Timestamp.max.tz_localize("UTC"),
+                t.id,
+            ),
+        )
     balance = float(initial_capital)
     balances = [balance]
     for trade in ordered:
