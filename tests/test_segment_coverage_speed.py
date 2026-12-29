@@ -445,3 +445,84 @@ def test_a_daily_density_equal_to_the_limit_passes(missing: int, passes: bool) -
         min_density=0.95,
         max_gap_multiplier=3.0,
     )
+
+
+def test_a_last_day_with_one_bar_is_a_hole_in_a_session_window(tmp_path: Path) -> None:
+    days = pd.date_range(START, periods=30, freq="B")
+    grid = pd.DatetimeIndex([d + pd.Timedelta(hours=h) for d in days for h in range(8, 16)])
+    _store(tmp_path, grid.delete(range(len(grid) - 8, len(grid) - 1)), "1h")
+    assert not _covered(tmp_path, days[-1] + pd.Timedelta(hours=16), ("08:00", "16:00"))
+
+
+@pytest.mark.parametrize("density", [0.4, 0.95])
+def test_a_session_window_answers_like_the_per_bar_loops(tmp_path: Path, density: float) -> None:
+    window = (480, 960)
+    rng = np.random.default_rng(int(density * 100))
+    outcomes = set()
+    for number in range(40):
+        days = pd.date_range(START, periods=int(rng.integers(2, 25)), freq="B")
+        grid = pd.DatetimeIndex([d + pd.Timedelta(hours=h) for d in days for h in range(8, 16)])
+        keep = rng.random(len(grid)) >= rng.choice([0.0, 0.02, 0.5])
+        # One run of missing bars, often next to the first or the last bar.
+        size = int(rng.integers(0, 8))
+        at = int(rng.choice([1, len(grid) - 1 - size, rng.integers(1, len(grid) - size)]))
+        keep[at : at + size] = False
+        keep[[0, -1]] = True
+        stamps, end = grid[keep], days[-1] + pd.Timedelta(hours=16)
+        _store(tmp_path / str(number), stamps, "1h")
+        dense = len(stamps) / len(grid) >= density
+        no_hole = all(
+            session_model.session_trading_minutes_between(a, b, window, frozenset()) <= 180
+            for a, b in pairwise(stamps)
+        )
+        assert (dense and no_hole) == auto_download.has_sufficient_segment_coverage(
+            symbol="BTCUSDT",
+            timeframe="1h",
+            start=str(START),
+            end=str(end),
+            data_dir=tmp_path / str(number),
+            session=("08:00", "16:00"),
+            min_density=density,
+        )
+        outcomes.add((dense, no_hole))
+    assert {(True, True), (True, False)} <= outcomes
+    # Too few bars without a hole: only possible with the strict limit.
+    assert ((False, True) in outcomes) == (density == 0.95)
+
+
+@pytest.mark.parametrize(("missing", "passes"), [(4, True), (5, False)])
+def test_a_session_density_equal_to_the_limit_passes(
+    tmp_path: Path, missing: int, passes: bool
+) -> None:
+    days = pd.date_range(START, periods=10, freq="B")
+    grid = pd.DatetimeIndex([d + pd.Timedelta(hours=h) for d in days for h in range(8, 16)])
+    _store(tmp_path, grid.delete(np.arange(1, missing + 1) * 10), "1h")
+    assert _covered(tmp_path, days[-1] + pd.Timedelta(hours=16), ("08:00", "16:00")) == passes
+
+
+@pytest.mark.parametrize(("closed", "passes"), [("2024-03-29", True), ("2024-03-28", False)])
+def test_a_holiday_is_no_hole_in_a_session_window(
+    tmp_path: Path, closed: str, passes: bool
+) -> None:
+    """Good Friday owes a US stock no bars, the Thursday before does."""
+    days = pd.date_range(START, periods=40, freq="B")
+    stamps = pd.DatetimeIndex(
+        [
+            d + pd.Timedelta(hours=h)
+            for d in days
+            if str(d.date()) not in ("2024-03-29", closed)
+            for h in range(14, 20)
+        ]
+    )
+    frame = pd.DataFrame({"timestamp": stamps}).assign(
+        open=1.0, high=1.0, low=1.0, close=1.0, volume=1.0
+    )
+    ohlcv_store.write_frame(tmp_path, "yfinance", "AAPL", "1h", frame, asset_class="stock")
+    assert passes == auto_download.has_sufficient_segment_coverage(
+        symbol="AAPL",
+        timeframe="1h",
+        start=str(START),
+        end=str(days[-1] + pd.Timedelta(hours=20)),
+        data_dir=tmp_path,
+        session=("14:00", "20:00"),
+    )
