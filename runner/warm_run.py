@@ -17,6 +17,7 @@ from __future__ import annotations
 
 import array
 import contextlib
+import gc
 import hashlib
 import json
 import os
@@ -210,6 +211,10 @@ def _serve() -> int:
     path = _socket_path()
     from runner import cli  # noqa: F401 - the import is what the server is for
 
+    # The children inherit every loaded object; do not let each of them walk through
+    # all of these again on every collection.
+    gc.collect()
+    gc.freeze()
     with contextlib.suppress(FileNotFoundError):
         path.unlink()
     listener = socket.socket(socket.AF_UNIX, socket.SOCK_STREAM)
