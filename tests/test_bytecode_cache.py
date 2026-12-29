@@ -4,6 +4,7 @@ from __future__ import annotations
 
 import hashlib
 import importlib.util
+import marshal
 import os
 import subprocess
 import sys
@@ -11,6 +12,7 @@ import threading
 import time
 import traceback
 from collections.abc import Callable
+from concurrent.futures import ThreadPoolExecutor
 from pathlib import Path
 from types import CodeType, SimpleNamespace
 
@@ -89,6 +91,37 @@ def test_a_damaged_entry_is_compiled_again(tmp_path: Path, damage: bytes | str |
     assert len(built) == 2, "the damaged entry was used, or not replaced"
 
 
+def test_an_entry_whose_content_does_not_match_its_digest_never_runs(tmp_path: Path) -> None:
+    """Loadable code is not enough: these bytes are not what was written."""
+    cache, built = BytecodeCache(tmp_path / "cache"), []
+    _load(cache, SOURCE, "/a/m.py", built)
+    (entry,) = [p for p in (tmp_path / "cache").iterdir() if p.name != "pruned"]
+    other = marshal.dumps(compile("def answer():\n    return 0\n", "/a/m.py", "exec"))
+    entry.write_bytes(entry.read_bytes()[:32] + other)
+    assert _load(cache, SOURCE, "/a/m.py", built)["answer"]() == 42  # type: ignore[operator]
+    assert len(built) == 2
+
+
+def test_an_entry_that_holds_no_code_is_compiled_again(tmp_path: Path) -> None:
+    cache, built = BytecodeCache(tmp_path / "cache"), []
+    _load(cache, SOURCE, "/a/m.py", built)
+    (entry,) = [p for p in (tmp_path / "cache").iterdir() if p.name != "pruned"]
+    body = marshal.dumps(42)
+    entry.write_bytes(hashlib.sha256(body).digest() + body)
+    assert _load(cache, SOURCE, "/a/m.py", built)["answer"]() == 42  # type: ignore[operator]
+    assert len(built) == 2
+
+
+def test_another_interpreter_gets_its_own_entry(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    cache, built = BytecodeCache(tmp_path / "cache"), []
+    _load(cache, SOURCE, "/a/m.py", built)
+    monkeypatch.setattr(bytecode_cache, "_INTERPRETER", "another build")
+    _load(cache, SOURCE, "/a/m.py", built)
+    assert len(built) == 2
+
+
 def test_an_unusable_directory_only_costs_the_compile(tmp_path: Path) -> None:
     blocker = tmp_path / "file"
     blocker.write_text("not a directory")
@@ -100,21 +133,17 @@ def test_an_unusable_directory_only_costs_the_compile(tmp_path: Path) -> None:
 
 def test_concurrent_writers_leave_one_good_entry(tmp_path: Path) -> None:
     source = SOURCE + b"\n".join(b"x%d = %d" % (i, i) for i in range(5000))
-    failures: list[BaseException] = []
+    start = threading.Barrier(8)
 
-    def _work() -> None:
-        try:
-            for _ in range(5):
-                assert _load(BytecodeCache(tmp_path / "c"), source, "/a/m.py", [])["x4999"] == 4999
-        except BaseException as exc:
-            failures.append(exc)
+    def _work(_: int) -> list[object]:
+        start.wait(timeout=30)
+        return [
+            _load(BytecodeCache(tmp_path / "c"), source, "/a/m.py", [])["x4999"]
+            for _ in range(5)
+        ]
 
-    threads = [threading.Thread(target=_work) for _ in range(8)]
-    for thread in threads:
-        thread.start()
-    for thread in threads:
-        thread.join()
-    assert not failures
+    with ThreadPoolExecutor(max_workers=8) as pool:
+        assert list(pool.map(_work, range(8))) == [[4999] * 5] * 8
     assert len([p for p in (tmp_path / "c").iterdir() if p.name != "pruned"]) == 1
 
 

@@ -114,10 +114,9 @@ import sys
 
 
 def test_the_platform_is_importable_and_leaves_no_bytecode_behind():
-    import live_runner.accounts_env
-
+    # Imported by conftest itself, which is where the refused write ended the session.
+    assert "live_runner.accounts_env" in sys.modules
     assert sys.dont_write_bytecode
-    assert live_runner.accounts_env.DEFAULT_ACCOUNTS_ENV
 '''
 
 
