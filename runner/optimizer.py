@@ -1527,7 +1527,7 @@ class _WindowRuns:
             blob, routing = kept
             # The payload's routing block counts a study's window runs.
             replay_routing(routing)
-            outcome: _WindowOutcome = pickle.loads(blob)  # noqa: S301 - written by this study
+            outcome: _WindowOutcome = pickle.loads(blob)  # noqa: S301 - from this study or its workers
             return outcome
         with routing_delta() as routing:
             outcome = run.measure()
