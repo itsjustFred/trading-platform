@@ -331,10 +331,10 @@ def observed_session_window_median_of_days(
     index = pd.DatetimeIndex(timestamps)
     minutes = pd.Series(np.asarray(index.hour * 60 + index.minute))
     by_day = minutes.groupby(index.normalize().asi8)
-    starts = by_day.min().tolist()
-    ends = (by_day.max() + int(step_minutes)).tolist()
-    start_minutes = round(float(sorted(starts)[len(starts) // 2]))
-    end_minutes = round(float(sorted(ends)[len(ends) // 2]))
+    starts = sorted(by_day.min().tolist())
+    last_bars = sorted(by_day.max().tolist())
+    start_minutes = int(starts[len(starts) // 2])
+    end_minutes = int(last_bars[len(last_bars) // 2]) + int(step_minutes)
     if end_minutes <= start_minutes or end_minutes - start_minutes < step_minutes * 2:
         return None
     return start_minutes, end_minutes
