@@ -91,6 +91,9 @@ def test_folds_in_workers_give_the_same_report(pools: list[Any], tmp_path: Path)
 
     assert json.dumps(together, default=str) == json.dumps(alone, default=str)
     assert len(alone["folds"]) >= 2
+    # Both sides lose the test curve together when a fold drops it.
+    assert all(fold["oos_equity_curve"] for fold in alone["folds"])
+    assert all(fold["oos_daily_observations"] > 0 for fold in alone["folds"])
     assert sum(fold["is_stats"]["total_trades"] for fold in alone["folds"]) > 0
     assert sum(alone["job_routing"][key] for key in ("job_spec", "legacy")) == 2 * len(
         alone["folds"]
