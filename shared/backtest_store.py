@@ -16,6 +16,7 @@ and the last one wins. Nothing in the store arbitrates that.
 
 from __future__ import annotations
 
+import hashlib
 import json
 import math
 from collections.abc import Collection, Sequence
@@ -1269,6 +1270,54 @@ def load_backtest_child_summary(backtest_id: str) -> BacktestChildSummary | None
             select_columns(EquityPoint.id).where(EquityPoint.backtest_id == backtest_id).limit(1)
         ).first()
     return BacktestChildSummary(int(trade_count), first_point is not None)
+
+
+#: Which stored content a backtest has: its own row without the copy of the curve (megabytes
+#: of JSON that the child rows hold too), and per child table the ids, sums and sizes.
+_BACKTEST_REVISION_QUERIES = (
+    text(
+        "SELECT {} FROM backtests WHERE id = :id".format(
+            ", ".join(
+                f'"{column.name}"'
+                for column in BacktestRecord.__table__.columns  # type: ignore[attr-defined]
+                if column.name != "equity_curve"
+            )
+        )
+    ),
+    text(
+        "SELECT count(*), min(id), max(id), min(entry_time), max(entry_time), sum(trade_nr), "
+        "total(entry_price), total(quantity), total(position_size), total(risk_amount), "
+        "total(risk_percent), total(pnl), total(pnl_pct), total(fees), total(net_pnl), "
+        "total(r_multiple), total(mae), total(mfe), total(holding_bars), sum(length(symbol)), "
+        "sum(direction = 'LONG'), sum(direction = 'SHORT'), sum(length(exit_reason)), "
+        "sum(length(exits)), sum(length(meta)), sum(length(tags)) "
+        "FROM trades WHERE backtest_id = :id"
+    ),
+    text(
+        "SELECT count(*), min(id), max(id), min(time), max(time), total(equity), "
+        "total(equity * equity) FROM equity_points WHERE backtest_id = :id"
+    ),
+)
+
+
+def load_backtest_revision(backtest_id: str) -> str | None:
+    """A value that changes when the stored backtest changes; ``None`` without a stored row.
+
+    A save replaces all child rows and gets new ids, except after a delete, when SQLite can
+    hand out the same ones again: the sums are there for that and for edits by hand. Costs one
+    pass over the rows inside SQLite, without building a Python object per row.
+    """
+    init_db()
+    with get_session() as session:
+        connection = session.connection()
+        parts = [
+            tuple(row)
+            for query in _BACKTEST_REVISION_QUERIES
+            for row in connection.execute(query, {"id": backtest_id})
+        ]
+    if len(parts) < len(_BACKTEST_REVISION_QUERIES):
+        return None
+    return hashlib.sha256(repr(parts).encode()).hexdigest()
 
 
 def load_backtest_trades_page(backtest_id: str, *, offset: int, limit: int) -> list[Trade] | None:
