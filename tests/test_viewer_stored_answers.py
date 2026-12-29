@@ -171,6 +171,24 @@ def test_an_answer_from_a_json_file_is_not_kept(client, tmp_path) -> None:
     assert not stored_answers._ANSWERS
 
 
+def test_requests_with_other_parameters_do_not_share_an_answer(client) -> None:
+    """Every order: whichever came first must not be handed out for the others."""
+    paths = [
+        "/equity",
+        "/equity?max_points=20&sampling=minmax",
+        "/equity?max_points=10&sampling=minmax",
+        "/trades",
+        "/trades?limit=3",
+        "/trades?limit=3&offset=2",
+    ]
+    fresh = {path: _fresh(client, path) for path in paths}
+    assert all(fresh[one] != fresh[two] for one in paths for two in paths if one < two)
+    for order in (paths, paths[::-1]):
+        stored_answers._ANSWERS.clear()
+        for path in order * 2:
+            assert client.get(f"/api/backtest/bt{path}").json() == fresh[path], path
+
+
 def test_the_kept_answers_stay_within_their_limit(client, monkeypatch) -> None:
     client.get("/api/backtest/bt/stats")
     size = sum(len(kept.compressed) for kept in stored_answers._ANSWERS.values())
