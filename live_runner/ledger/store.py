@@ -38,7 +38,9 @@ from sqlalchemy import (
     and_,
     case,
     func,
+    literal,
     or_,
+    tuple_,
 )
 from sqlalchemy import (
     select as sa_select,
@@ -4509,51 +4511,109 @@ class LiveBalanceSummary:
     max_drawdown_pct: float
 
 
-def _live_balance_summary(session: Session, account_id: str) -> LiveBalanceSummary | None:
-    """The account's balance summary, ``None`` without a snapshot.
+@dataclass(frozen=True)
+class _BalanceWalk:
+    """The drawdown over an account's history up to and including one snapshot."""
+
+    #: Snapshots walked, and the newest of them. The history only grows at its end, so the walk
+    #: is still valid while exactly this many rows are at or before that snapshot.
+    rows: int
+    timestamp: datetime
+    id: str
+    #: Highest balance so far; at or below zero there is no peak to fall from.
+    peak: float
+    max_drawdown: float
+    max_drawdown_pct: float
+
+
+#: ``(database, account) -> walk`` of the latest read, so the next one only walks new snapshots.
+_BALANCE_WALKS: dict[tuple[str, str], _BalanceWalk] = {}
+
+
+def _walk_balances(
+    session: Session, account_id: str, upto: tuple[datetime, str], after: _BalanceWalk | None
+) -> _BalanceWalk:
+    """Extend ``after`` (``None``: start at the first snapshot) to the snapshot ``upto``.
 
     Computed by SQLite: it then runs outside the interpreter lock. Fetching a history of well
     over 100k rows takes the lock once per row, so one busy thread stretched a one-second read
     to minutes, and the reads slowed every other request down (#786).
     """
     balance = col(LiveBalanceModel.balance)
-    newest = (col(LiveBalanceModel.timestamp).desc(), col(LiveBalanceModel.id).desc())
-    latest = session.execute(
-        sa_select(balance, col(LiveBalanceModel.equity))
+    position = tuple_(col(LiveBalanceModel.timestamp), col(LiveBalanceModel.id))
+    running = func.max(balance).over(
+        order_by=(col(LiveBalanceModel.timestamp).asc(), col(LiveBalanceModel.id).asc()),
+        rows=(None, 0),
+    )
+    rows: SaSelect[Any] = (
+        sa_select(
+            balance.label("balance"),
+            # SQLite's two-argument max is the larger of the two values.
+            (running if after is None else func.max(running, after.peak)).label("peak"),
+        )
         .where(col(LiveBalanceModel.account_id) == account_id)
-        .order_by(*newest)
+        .where(position <= tuple_(literal(upto[0]), literal(upto[1])))
+    )
+    if after is not None:
+        rows = rows.where(position > tuple_(literal(after.timestamp), literal(after.id)))
+    walk = rows.subquery()
+    drop = case((walk.c.peak > 0.0, walk.c.peak - walk.c.balance))
+    count, peak, max_drawdown, max_drawdown_pct = session.execute(
+        sa_select(
+            func.count(),
+            func.max(walk.c.peak),
+            func.max(drop),
+            func.max(drop / walk.c.peak * 100.0),
+        ).select_from(walk)
+    ).one()
+    if after is None:
+        return _BalanceWalk(
+            count, *upto, peak, float(max_drawdown or 0.0), float(max_drawdown_pct or 0.0)
+        )
+    return _BalanceWalk(
+        after.rows + count,
+        *upto,
+        after.peak if peak is None else peak,
+        max(after.max_drawdown, float(max_drawdown or 0.0)),
+        max(after.max_drawdown_pct, float(max_drawdown_pct or 0.0)),
+    )
+
+
+def _live_balance_summary(session: Session, account_id: str) -> LiveBalanceSummary | None:
+    """The account's balance summary, ``None`` without a snapshot.
+
+    The newest snapshot is read on every call. The drawdown continues from the previous call and
+    starts over when a snapshot was added or removed before the point that call had reached.
+    """
+    timestamp, row_id = col(LiveBalanceModel.timestamp), col(LiveBalanceModel.id)
+    latest = session.execute(
+        sa_select(timestamp, row_id, col(LiveBalanceModel.balance), col(LiveBalanceModel.equity))
+        .where(col(LiveBalanceModel.account_id) == account_id)
+        .order_by(timestamp.desc(), row_id.desc())
         .limit(1)
     ).first()
     if latest is None:
         return None
-    walk = (
-        sa_select(
-            balance.label("balance"),
-            func.max(balance)
-            .over(
-                order_by=(
-                    col(LiveBalanceModel.timestamp).asc(),
-                    col(LiveBalanceModel.id).asc(),
-                ),
-                rows=(None, 0),
+    key = (str(session.get_bind().engine.url), account_id)
+    known = _BALANCE_WALKS.get(key)
+    if known is not None:
+        walked = session.execute(
+            sa_select(func.count())
+            .select_from(LiveBalanceModel)
+            .where(col(LiveBalanceModel.account_id) == account_id)
+            .where(
+                tuple_(timestamp, row_id) <= tuple_(literal(known.timestamp), literal(known.id))
             )
-            .label("peak"),
-        )
-        .where(col(LiveBalanceModel.account_id) == account_id)
-        .subquery()
-    )
-    drawdown = walk.c.peak - walk.c.balance
-    # Before the first positive balance there is no peak to fall from.
-    max_drawdown, max_drawdown_pct = session.execute(
-        sa_select(func.max(drawdown), func.max(drawdown / walk.c.peak * 100.0)).where(
-            walk.c.peak > 0.0
-        )
-    ).one()
+        ).scalar_one()
+        if walked != known.rows:
+            known = None
+    walk = _walk_balances(session, account_id, (latest.timestamp, latest.id), known)
+    _BALANCE_WALKS[key] = walk
     return LiveBalanceSummary(
         balance=float(latest.balance),
         equity=float(latest.equity),
-        max_drawdown=float(max_drawdown or 0.0),
-        max_drawdown_pct=float(max_drawdown_pct or 0.0),
+        max_drawdown=walk.max_drawdown,
+        max_drawdown_pct=walk.max_drawdown_pct,
     )
 
 
