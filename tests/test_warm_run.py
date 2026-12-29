@@ -142,3 +142,9 @@ def test_a_directory_others_can_enter_is_refused(monkeypatch, tmp_path):
     (tmp_path / f"tp-warm-run-{os.getuid()}").mkdir(mode=0o755)
     with pytest.raises(PermissionError):
         warm_run._socket_path()
+
+
+def test_without_a_private_directory_there_is_no_server(monkeypatch):
+    monkeypatch.delenv("XDG_RUNTIME_DIR", raising=False)
+    with pytest.raises(PermissionError):
+        warm_run._socket_path()

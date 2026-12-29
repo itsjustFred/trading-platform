@@ -43,8 +43,10 @@ def _socket_path() -> Path:
     """One socket per interpreter, checkout and environment, in a private directory."""
     identity = json.dumps([sys.executable, repr(sys.flags), str(ROOT), sorted(_environment().items())])
     digest = hashlib.sha256(identity.encode()).hexdigest()[:20]
-    base = Path(os.environ.get("XDG_RUNTIME_DIR") or "/tmp")
-    folder = base / f"tp-warm-run-{os.getuid()}"
+    base = os.environ.get("XDG_RUNTIME_DIR")
+    if not base:
+        raise PermissionError("XDG_RUNTIME_DIR is not set, so there is no private place")
+    folder = Path(base) / f"tp-warm-run-{os.getuid()}"
     folder.mkdir(mode=0o700, exist_ok=True)
     info = folder.lstat()
     if not stat.S_ISDIR(info.st_mode) or info.st_uid != os.getuid() or info.st_mode & 0o077:
