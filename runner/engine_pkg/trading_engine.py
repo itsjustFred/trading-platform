@@ -5022,11 +5022,14 @@ class TradeEngine:
             return None
         signals = self._signals_frame
         try:
-            return BarRowSource(
+            source = BarRowSource(
                 frame,
                 ask_columns=ASK_COLUMNS,
                 signals_unique=signals is None or signals.columns.is_unique,
             )
+            if signals is not None:
+                source.attach_signals(signals)
+            return source
         except UnsupportedFrameError as exc:
             logger.debug("%s: per-bar pandas rows (%s)", self.symbol, exc)
             return None
@@ -5370,12 +5373,14 @@ class TradeEngine:
                 # is built lazily on signal bars only (combine_first is pure —
                 # no observable difference from building it on every bar, ~85%
                 # of the old per-bar cost).
-                signal_row = (
-                    self._signals_frame.iloc[i]
-                    if self._signals_frame is not None
-                    else pd.Series()
-                )
-                merged_row = row.combine_first(signal_row)
+                merged_row = None if bar_rows is None else bar_rows.signal_row(i)
+                if merged_row is None:
+                    signal_row = (
+                        self._signals_frame.iloc[i]
+                        if self._signals_frame is not None
+                        else pd.Series()
+                    )
+                    merged_row = row.combine_first(signal_row)
 
             if entry_fired:
                 direction = self._resolve_direction(merged_row)
