@@ -1417,6 +1417,15 @@ def _measure_window_run(run: _WindowRun) -> _WindowOutcome:
     )
 
 
+def _files_state(paths: Sequence[Path]) -> list[tuple[str, int, int, int]]:
+    """What changes when one of ``paths`` is edited or replaced."""
+    return [
+        (str(path), state.st_mtime_ns, state.st_size, state.st_ino)
+        for path in sorted(set(paths))
+        for state in [path.stat()]
+    ]
+
+
 class _WindowRuns:
     """The window runs of ONE study; a repeated run is measured once.
 
@@ -1425,10 +1434,13 @@ class _WindowRuns:
     the first run.
 
     The key is the complete engine request (the segment's bounds included, so
-    a train outcome can never answer for validation or test), the strategy
-    file's state and the data store's state: a file that changes during the
-    study is read again, as without this class. A failed run is not kept: it
-    runs, fails and is logged again. Nothing outlives the study.
+    a train outcome can never answer for validation or test) and the state of
+    the files a run reads: the strategy's folder, the store's manifests and the
+    price files of its symbols. A file that changes during the study is read
+    again, as without this class. Not in the key, because every run of a study
+    shares them: imported platform code and the environment of this process. A
+    failed run is not kept: it runs, fails and is logged again. Nothing
+    outlives the study.
     """
 
     def __init__(self) -> None:
@@ -1454,9 +1466,20 @@ class _WindowRuns:
         """Everything a run's result depends on, or ``None`` to run it anyway."""
         root = Path(run.request.data_dir) if run.request.data_dir else DATA_DIR
         try:
-            # ``repr`` is exact for JSON types only (an array's is shortened).
+            # Refuse parameters whose ``repr`` could hide a difference (a long
+            # array's is shortened): for JSON types it is exact.
             json.dumps(dict(run.request.parameters))
-            source = Path(run.strategy_path).stat()
+            files = _files_state(
+                [
+                    *(path for path in Path(run.strategy_path).parent.iterdir() if path.is_file()),
+                    *(
+                        path
+                        for symbol in run.request.symbols
+                        for entry in ohlcv_store.list_datasets(root, symbol=symbol)
+                        for path in (entry.path, *entry.segments)
+                    ),
+                ]
+            )
             store = ohlcv_store.store_signature(root)
         except (OSError, TypeError, ValueError):
             return None
@@ -1464,7 +1487,7 @@ class _WindowRuns:
             (
                 run.request,
                 str(run.strategy_path),
-                (source.st_mtime_ns, source.st_size),
+                files,
                 store,
                 list(run.subperiods),
                 run.with_moments,

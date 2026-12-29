@@ -239,6 +239,46 @@ def test_an_edited_strategy_or_store_is_measured_again(
     assert len(measured) == 3
 
 
+def test_a_changed_file_next_to_the_strategy_is_noticed(
+    measured: list[Any], tmp_path: Path
+) -> None:
+    runs = optimizer_module._WindowRuns()
+    runs.measure(_run(tmp_path))
+    (tmp_path / "levels.csv").write_text("1\n", encoding="utf-8")
+    runs.measure(_run(tmp_path))
+    assert len(measured) == 2
+
+    (tmp_path / "levels.csv").write_text("2,3\n", encoding="utf-8")
+    runs.measure(_run(tmp_path))
+    runs.measure(_run(tmp_path))
+    assert len(measured) == 3
+
+
+def test_a_price_file_replaced_without_its_manifest_is_noticed(
+    measured: list[Any], tmp_path: Path
+) -> None:
+    root = tmp_path / "data"
+    for symbol in ("AAA", "BBB"):
+        ohlcv_store.write_frame(
+            root,
+            "synthetic",
+            symbol,
+            "1h",
+            _deterministic_two_sided_ohlcv(30),
+            asset_class="equities",
+        )
+    paths = {entry.symbol: entry.path for entry in ohlcv_store.list_datasets(root)}
+    runs = optimizer_module._WindowRuns()
+    runs.measure(_run(tmp_path))
+
+    for symbol, expected in (("BBB", 1), ("AAA", 2)):
+        copy = tmp_path / "copy.tmp"
+        copy.write_bytes(paths[symbol].read_bytes())
+        copy.replace(paths[symbol])
+        runs.measure(_run(tmp_path))
+        assert len(measured) == expected
+
+
 def test_a_caller_cannot_change_what_the_next_one_gets(
     measured: list[Any], tmp_path: Path
 ) -> None:
