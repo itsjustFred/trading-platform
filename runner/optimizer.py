@@ -785,7 +785,7 @@ def _run_optimization(
     study = optuna.create_study(direction=_study_direction(config.target_metric))
     window_runs.start_workers(config.max_workers)
 
-    def suggest_train_run(trial: optuna.Trial) -> _WindowRun:
+    def suggest_run(trial: optuna.Trial, period: Mapping[str, str]) -> _WindowRun:
         """Draw a trial's symbols and parameters; the run that scores them."""
         trial_symbols = _trial_symbols(trial, symbols, candidate_universes)
         combined_params = dict(base_parameters)
@@ -796,7 +796,7 @@ def _run_optimization(
             strategy_path=strategy_path,
             symbols=trial_symbols,
             timeframe=timeframe,
-            period=train_period,
+            period=period,
             initial_capital=initial_capital,
             parameters=combined_params,
             base_runtime=base_runtime,
@@ -809,10 +809,12 @@ def _run_optimization(
             for t in study.get_trials(deepcopy=False, states=(optuna.trial.TrialState.COMPLETE,))
             if t.value is not None and not bool(t.user_attrs.get("penalty_applied", False))
         ]
-        train_run = suggest_train_run(trial)
+        train_run = suggest_run(trial, train_period)
         trial_symbols = list(train_run.request.symbols)
         combined_params = dict(train_run.request.parameters)
-        window_runs.plan_search(study, suggest_train_run, config.n_trials)
+        window_runs.plan_search(
+            study, lambda ahead: suggest_run(ahead, train_period), config.n_trials
+        )
 
         try:
             train = window_runs.measure(train_run)
