@@ -161,6 +161,7 @@ class TestSinkDelivery:
             sink = _sink(FakeBackend())
             sink.close()
             assert not sink._worker.is_alive()
+            assert sink.stats()["failed"] == 0  # the wake-up is not an alert
         assert time.monotonic() - started < 2.0
 
     def test_closing_with_a_full_queue_still_delivers_everything(self):
