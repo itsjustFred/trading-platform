@@ -27,7 +27,7 @@ from dataclasses import dataclass
 from pathlib import Path
 from typing import IO, Any, Protocol
 
-from shared import constants
+from shared import constants, loaded_code
 
 logger = logging.getLogger(__name__)
 
@@ -152,6 +152,11 @@ class WindowWorkers:
                 worker = _Worker()
                 self._workers.append(worker)
             worker.wait_until_ready(logging.getLogger().getEffectiveLevel())
+            # An edit between the check in ``open_workers`` and the worker's
+            # imports: it would run newer code than the study.
+            if code_changed_since_start():
+                worker.stop()
+                raise OSError("platform code changed on disk while it started")
         except Exception as exc:  # noqa: BLE001  # except-kind: best-effort - the study runs without it
             if not self._closed:
                 logger.warning("Window worker did not start: %s: %s", type(exc).__name__, exc)
@@ -276,6 +281,10 @@ def main() -> None:
     log_level = pickle.load(requests)  # noqa: S301 - the parent's pipe
 
     from runner import optimizer  # noqa: F401 - the slow part of the start
+
+    # What this process runs, for the code identity a grid cell is saved with.
+    # Taken before "ready": the study then checks that no file changed meanwhile.
+    loaded_code.install()
 
     recorder = _Recorder()
     logging.basicConfig(handlers=[recorder], level=log_level, force=True)

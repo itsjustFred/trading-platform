@@ -2,10 +2,13 @@
 
 from __future__ import annotations
 
+import hashlib
 import logging
 import threading
 import time
+from functools import partial
 from pathlib import Path
+from types import SimpleNamespace
 from typing import Any
 
 import optuna
@@ -13,7 +16,7 @@ import pytest
 
 import runner.optimizer as optimizer_module
 import runner.window_workers as window_workers
-from shared import constants
+from shared import constants, loaded_code
 from tests.conftest import sandboxed_env
 from tests.test_optimizer_repeated_window_runs import (
     _published,
@@ -162,6 +165,50 @@ def test_workers_are_not_used_after_the_code_on_disk_changed(
     assert payload["best_params"]
     assert not started
     assert "platform code on disk is newer" in caplog.text
+
+
+def test_a_worker_that_started_during_an_edit_is_not_used(
+    worker_env: list[optuna.Study],
+    tmp_path: Path,
+    monkeypatch: pytest.MonkeyPatch,
+    caplog: pytest.LogCaptureFixture,
+) -> None:
+    """The edit comes after the check of ``open_workers`` and before the imports end."""
+    answers = iter([False])
+    monkeypatch.setattr(
+        window_workers, "code_changed_since_start", lambda: next(answers, True)
+    )
+    pool = window_workers.open_workers(2)
+    assert pool is not None
+    try:
+        for key in ("one", "two"):
+            pool.submit(key, _run(tmp_path))
+        assert [pool._pending[key].result(timeout=120) for key in ("one", "two")] == [None, None]
+        pool._threads.shutdown(wait=True)  # both starts are over
+        assert pool.free(queued=5) <= 0
+        assert all(worker._process.poll() is not None for worker in pool._workers)
+        assert "platform code changed on disk while it started" in caplog.text
+    finally:
+        pool.close()
+
+
+def test_a_worker_knows_the_code_it_runs_before_its_first_run(
+    worker_env: list[optuna.Study],
+) -> None:
+    source = Path(optimizer_module.__file__)
+    pool = window_workers.WindowWorkers(1)
+    try:
+        _wait_for_workers(pool, 1)
+        pool.submit(
+            "hash", SimpleNamespace(measure=partial(loaded_code.loaded_sha256, source))
+        )
+        answer = pool._pending["hash"].result(timeout=120)
+        assert answer is not None
+        assert optimizer_module.pickle.loads(answer.outcome) == {
+            hashlib.sha256(source.read_bytes()).hexdigest()
+        }
+    finally:
+        pool.close()
 
 
 def test_unchanged_code_is_recognised(monkeypatch: pytest.MonkeyPatch) -> None:
