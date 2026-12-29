@@ -10,9 +10,12 @@ from typing import Any
 
 import pytest
 from fastapi.testclient import TestClient
+from sqlalchemy import update
 
 import viewer.http_helpers as helpers
 from shared.backtest_store import load_portfolio, save_portfolio
+from shared.db.core import get_session
+from shared.db.models import PortfolioComponentRecord
 from shared.models import Portfolio, PortfolioComponent
 from viewer.routers import portfolios
 
@@ -161,10 +164,14 @@ def test_a_changed_weight_ends_the_duplicate(client, monkeypatch):
         _record(portfolio_id, day=20 - number, components=1)
 
     def reweigh() -> None:
-        changed = load_portfolio("oldest")
-        assert changed is not None
-        changed.components[0].weight = 2.0
-        save_portfolio(changed)
+        # In place: a save would also give the component a new id.
+        with get_session() as session:
+            session.execute(
+                update(PortfolioComponentRecord)
+                .where(PortfolioComponentRecord.portfolio_id == "oldest")
+                .values(weight=2.0)
+            )
+            session.commit()
 
     _change_during_first_delete(monkeypatch, reweigh)
 
