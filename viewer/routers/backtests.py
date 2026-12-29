@@ -2425,9 +2425,46 @@ def _trade_context_payload(backtest_id: str, trade_nr: int) -> dict[str, Any]:
         )
         raise HTTPException(status_code=500, detail="Failed to load trade context") from exc
 
-@router.get("/api/backtest/{backtest_id}/replay")
-async def get_backtest_replay(backtest_id: str) -> dict[str, Any]:
-    return await asyncio.to_thread(_replay_payload, backtest_id)
+@router.get("/api/backtest/{backtest_id}/replay", response_model=dict[str, Any])
+async def get_backtest_replay(request: Request, backtest_id: str) -> Response:
+    return await asyncio.to_thread(_replay_answer, request, backtest_id)
+
+def _replay_answer(request: Request, backtest_id: str) -> Response:
+    # Everything the replay is made from besides the stored rows is in the name.
+    return answer_for_stored_backtest(
+        request,
+        backtest_id,
+        _replay_sources(backtest_id),
+        dict[str, Any],
+        lambda: _replay_payload(backtest_id),
+    )
+
+def _replay_sources(backtest_id: str) -> tuple[object, ...] | None:
+    """What a replay is made from besides the backtest's own row and its trades.
+
+    Candle files, the indicators in the strategy's source, stored drawings and indicators.
+
+    ``None`` when a symbol has no candles: what the answer then says depends on more than these.
+    """
+
+    def head() -> tuple[_vh.BacktestResult, list[str]] | None:
+        result, _counts = _vh._load_result_parts(backtest_id, ())
+        if result is None:
+            return None
+        symbols = backtest_store.load_backtest_trade_symbols(backtest_id)
+        return result, symbols or _replay_symbols(result)
+
+    stored = keep_for_stored_backtest(backtest_id, "replay head", head)
+    if stored is None:
+        return None
+    result, symbols = stored
+    timeframe = _replay_timeframe(result)
+    candles = [_vh.legacy_viewer.ohlcv_source_state(symbol, timeframe) for symbol in symbols]
+    if not candles or None in candles:
+        return None
+    detected = json.dumps(_detect_indicators_for_result(result), default=repr)
+    overlays = backtest_store.load_backtest_overlay_revision(backtest_id)
+    return ("replay", timeframe, tuple(zip(symbols, candles, strict=True)), detected, overlays)
 
 def _replay_symbols(result: _vh.BacktestResult) -> list[str]:
     """Symbols to load for a replay: from trades, else the configured ones."""
@@ -2481,7 +2518,7 @@ def _replay_indicators(
     return _vh.legacy_viewer._compute_indicators(df, detected, ohlcv_times)
 
 def _replay_payload(backtest_id: str) -> dict[str, Any]:
-    result = _vh._load_result(backtest_id)
+    result, _counts = _vh._load_result_parts(backtest_id, ("trades", "drawings", "indicators"))
     if result is None:
         raise HTTPException(status_code=404, detail=NOT_FOUND_DETAIL)
     try:

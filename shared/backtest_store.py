@@ -1300,6 +1300,29 @@ _BACKTEST_REVISION_QUERIES = (
 )
 
 
+_BACKTEST_OVERLAY_REVISION_QUERIES = (
+    text(
+        "SELECT count(*), min(id), max(id), sum(trade_nr), sum(length(type)), sum(length(data)) "
+        "FROM drawings WHERE backtest_id = :id"
+    ),
+    text(
+        "SELECT count(*), min(id), max(id), sum(series_nr), sum(length(data)) "
+        "FROM indicators WHERE backtest_id = :id"
+    ),
+)
+
+
+def load_backtest_overlay_revision(backtest_id: str) -> tuple[tuple[Any, ...], ...]:
+    """Like :func:`load_backtest_revision`, for the drawings and indicators it leaves out."""
+    init_db()
+    with get_session() as session:
+        connection = session.connection()
+        return tuple(
+            tuple(connection.execute(query, {"id": backtest_id}).one())
+            for query in _BACKTEST_OVERLAY_REVISION_QUERIES
+        )
+
+
 def load_backtest_revision(backtest_id: str) -> str | None:
     """A value that changes when the stored backtest changes; ``None`` without a stored row.
 
@@ -1335,6 +1358,16 @@ def load_backtest_trades_page(backtest_id: str, *, offset: int, limit: int) -> l
             _trade_rows_query(backtest_id).offset(min(offset, _SQLITE_MAX_INT)).limit(limit)
         ).all()
     return _build_backtest_trades(rows)
+
+
+def load_backtest_trade_symbols(backtest_id: str) -> list[str]:
+    """The symbols of the stored trades, sorted; without reading the trades."""
+    init_db()
+    with get_session() as session:
+        rows = session.execute(
+            select_columns(TradeRecord.symbol).where(TradeRecord.backtest_id == backtest_id).distinct()
+        ).all()
+    return sorted(symbol for (symbol,) in rows if symbol)
 
 
 def load_backtest_result(
