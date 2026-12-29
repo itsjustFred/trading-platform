@@ -1300,27 +1300,26 @@ _BACKTEST_REVISION_QUERIES = (
 )
 
 
-_BACKTEST_OVERLAY_REVISION_QUERIES = (
-    text(
-        "SELECT count(*), min(id), max(id), sum(trade_nr), sum(length(type)), sum(length(data)) "
-        "FROM drawings WHERE backtest_id = :id"
-    ),
-    text(
-        "SELECT count(*), min(id), max(id), sum(series_nr), sum(length(data)) "
-        "FROM indicators WHERE backtest_id = :id"
-    ),
+_BACKTEST_OVERLAY_QUERIES = (
+    text("SELECT id, trade_nr, type, data FROM drawings WHERE backtest_id = :id ORDER BY id"),
+    text("SELECT id, series_nr, data FROM indicators WHERE backtest_id = :id ORDER BY id"),
 )
 
 
-def load_backtest_overlay_revision(backtest_id: str) -> tuple[tuple[Any, ...], ...]:
-    """Like :func:`load_backtest_revision`, for the drawings and indicators it leaves out."""
+def load_backtest_overlay_revision(backtest_id: str) -> str:
+    """A hash of the stored drawings and indicators, which `load_backtest_revision` leaves out.
+
+    Reads their whole text, so every change counts, but parses none of it.
+    """
     init_db()
+    digest = hashlib.sha256()
     with get_session() as session:
         connection = session.connection()
-        return tuple(
-            tuple(connection.execute(query, {"id": backtest_id}).one())
-            for query in _BACKTEST_OVERLAY_REVISION_QUERIES
-        )
+        for query in _BACKTEST_OVERLAY_QUERIES:
+            for row in connection.execute(query, {"id": backtest_id}):
+                digest.update(repr(tuple(row)).encode())
+            digest.update(b"|")
+    return digest.hexdigest()
 
 
 def load_backtest_revision(backtest_id: str) -> str | None:

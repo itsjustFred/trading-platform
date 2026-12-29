@@ -169,16 +169,17 @@ def test_a_changed_drawing_or_indicator_is_in_the_next_answer(
         with db_core.get_engine().begin() as connection:
             connection.execute(text(statement))
 
+    # The change keeps the length of the stored text.
     stamp = 1704103200
     first, later = (
         (
             f'{{"type": "marker", "time": {stamp}, "price": 1.0}}',
-            f'{{"type": "marker", "time": {stamp}, "price": 1.25}}',
+            f'{{"type": "marker", "time": {stamp}, "price": 1.5}}',
         )
         if table == "drawings"
         else (
             f'{{"name": "A", "type": "overlay", "data": [{{"time": {stamp}, "value": 1.0}}]}}',
-            f'{{"name": "A", "type": "overlay", "data": [{{"time": {stamp}, "value": 1.25}}]}}',
+            f'{{"name": "A", "type": "overlay", "data": [{{"time": {stamp}, "value": 1.5}}]}}',
         )
     )
     extra = ("type", "'marker'") if table == "drawings" else ("series_nr", "0")
