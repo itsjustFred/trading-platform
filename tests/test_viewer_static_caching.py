@@ -50,6 +50,11 @@ def test_an_unchanged_file_is_answered_without_a_body(viewer_client, dist, path)
     assert again.headers["cache-control"] == first.headers["cache-control"]
 
 
+def test_a_proxy_that_weakened_the_tag_still_gets_no_body(viewer_client, dist):
+    tag = viewer_client.get(BUNDLE).headers["etag"].removeprefix("W/")
+    assert viewer_client.get(BUNDLE, headers={"If-None-Match": f"W/{tag}"}).status_code == 304
+
+
 def test_a_new_build_reaches_a_browser_that_has_the_old_page(viewer_client, dist):
     first = viewer_client.get("/strategies")
     index = dist / "index.html"
