@@ -67,6 +67,15 @@ def test_any_set_of_quote_columns_gives_the_general_result() -> None:
         assert repr(bar_spread_units(row)) == repr(_general(row))
 
 
+@pytest.mark.parametrize("ask_open", [100.0, 99.9], ids=["equal", "below"])
+def test_an_ask_that_is_not_above_the_bid_is_no_spread(ask_open: float) -> None:
+    """It is left out of the median instead of pulling it down."""
+    row = pd.Series({**_BID, "ask_open": ask_open, "ask_high": 103.0}, dtype=object)
+    assert bar_spread_units(row) == _general(row) == 2.0
+    alone = pd.Series({**_BID, "ask_open": ask_open}, dtype=object)
+    assert bar_spread_units(alone) is _general(alone) is None
+
+
 @pytest.mark.parametrize("labels", [("ASK_HIGH", "ask_high"), ("ask_high", "Ask_High")])
 def test_labels_in_another_case_still_count(labels: tuple[str, str]) -> None:
     values = {**_BID, labels[0]: 102.0, labels[1]: 103.0}
