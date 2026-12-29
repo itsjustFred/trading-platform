@@ -679,7 +679,7 @@ def test_no_launcher_the_scan_names_is_lost_before_the_parse(tmp_path: Path) -> 
     """A file is skipped unparsed only when none of the launcher words is in it."""
     calls = [f"{module}.{name}()" for module, name in sorted(_SPAWN_CALLS)]
     calls += [f"loop.{name}()" for name in sorted(_ASYNCIO_SPAWN_TAILS | _LAUNCHER_ATTR_NAMES)]
-    calls += ["client.respawn_all()", "Prefork()"]
+    calls += ["client.respawn_all()", "ForkServer()"]
     sample = tmp_path / "test_sample.py"
     for call in calls:
         sample.write_text(f"def test_starts():\n    {call}\n", encoding="utf-8")
