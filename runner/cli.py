@@ -22,7 +22,13 @@ from pydantic import ValidationError
 
 from data_tools.auto_download import ensure_backtest_data
 from runner.approval_gate import require_generated_strategy_approval
-from runner.backtest_grid import DEFAULT_OUTPUT_DIR, parse_csv_list, parse_params, run_backtest_grid
+from runner.backtest_grid import (
+    DEFAULT_OUTPUT_DIR,
+    PROCESSES_ARG_HELP,
+    parse_csv_list,
+    parse_params,
+    run_backtest_grid,
+)
 from runner.backtest_matrix import MATRIX_OUTPUT_DIR, run_backtest_matrix
 from runner.daily_equity import attach_daily_equity
 from runner.engines.base import (
@@ -483,6 +489,7 @@ def cmd_grid(args):
         timeout_seconds=args.timeout_seconds,
         skip_existing=args.resume,
         use_subprocess=args.subprocess,
+        use_processes=getattr(args, "processes", False),
         save_sqlite=not args.skip_sqlite,
         keep_indicators=args.keep_indicators,
         rules=parse_rules_arg(getattr(args, "rules", "")),
@@ -859,6 +866,7 @@ def build_parser() -> argparse.ArgumentParser:
     grid_p.add_argument("--output-dir", type=Path, default=DEFAULT_OUTPUT_DIR)
     grid_p.add_argument("--data-dir", default="", help=HELP_OVERRIDE_DATA_DIR)
     grid_p.add_argument("--max-workers", type=int, default=1, help="Parallel grid cells")
+    grid_p.add_argument("--processes", action="store_true", help=PROCESSES_ARG_HELP)
     grid_p.add_argument("--timeout-seconds", type=int, default=1800, help="Timeout per grid cell")
     grid_p.add_argument(
         "--resume", action="store_true", help="Skip cells with existing output JSON"

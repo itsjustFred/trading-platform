@@ -40,6 +40,13 @@ artifact path per cell (`--resume` still recomputes correctly, because the
 rules are part of the cell identity), so use a separate `--output-dir` per
 rule set if you want to keep both results.
 
+`--max-workers N` runs N cells at the same time. By default they are threads, which take
+turns on one processor core, so a grid gets no faster. Add `--processes` to run the cells
+in N worker processes instead (`runner/backtest_grid.py::_run_cells_in_processes`): rows
+and artifacts are the same, each process needs about 5 seconds to start, and a cell whose
+process dies runs again in the grid's own process. `--processes` cannot be combined with
+`--subprocess`, which starts a new interpreter for every cell and leaves the data unpinned.
+
 To run a grid or the matrix on GitHub Actions instead of this machine, see
 `docs/backtest_job_spec.md` "Grids and the strategy matrix". For a grid over
 parameter sets, see "Job sets" there.

@@ -10,12 +10,14 @@ from __future__ import annotations
 import argparse
 import csv
 import json
+import pickle
 import re
 import subprocess
 import sys
 import tempfile
 import traceback
 from concurrent.futures import ThreadPoolExecutor, as_completed
+from contextlib import closing
 from dataclasses import dataclass
 from datetime import datetime, timezone
 from pathlib import Path
@@ -67,6 +69,7 @@ from runner.run_request import (
 )
 from runner.slippage import assert_slippage_supported, engine_supports_slippage
 from runner.stats import merge_canonical_stats
+from runner.window_workers import open_workers
 from shared import backtest_store, loaded_code, ohlcv_store
 from shared.constants import DATA_DIR, GRID_TIMEFRAME_ALIASES, normalize_timeframe
 from shared.logging import ensure_log_dir, get_logger
@@ -81,6 +84,9 @@ logger = get_logger("runner.grid")
 # One definition, in shared.constants. Kept as a module-level name because the
 # grid CLI and its tests read it from here.
 TIMEFRAME_ALIASES = GRID_TIMEFRAME_ALIASES
+PROCESSES_ARG_HELP = (
+    "Run the --max-workers cells in processes instead of threads, which share one core"
+)
 #: Returns the finished result of a cell that ran elsewhere (#651).
 CellResultLoader = Callable[[JobSpec], BacktestResult]
 
@@ -91,6 +97,14 @@ def refuse_loader_in_subprocess(
     """A subprocess cell runs the engine itself and would ignore the loader."""
     if load_result is not None and use_subprocess:
         raise ValueError("load_result cannot be combined with use_subprocess")
+
+
+def refuse_unusable_processes(
+    use_processes: bool, load_result: CellResultLoader | None, use_subprocess: bool
+) -> None:
+    """Worker processes run the engine in-process; the other two modes do not."""
+    if use_processes and (load_result is not None or use_subprocess):
+        raise ValueError("use_processes cannot be combined with load_result or use_subprocess")
 
 
 def parse_csv_list(raw: str | Iterable[str]) -> list[str]:
@@ -1296,6 +1310,42 @@ def run_one_backtest(
     return result
 
 
+@dataclass(frozen=True)
+class _CellRun:
+    """One grid cell for a worker process; the cell saves its own artifact."""
+
+    cell: dict[str, Any]
+
+    def measure(self) -> dict[str, Any]:
+        # The cell identity compares the code this process loaded with the
+        # files on disk, as in ``run_backtest_grid``.
+        loaded_code.install()
+        return run_one_backtest(**self.cell)
+
+
+def _run_cells_in_processes(tasks: list[dict[str, Any]], count: int) -> list[dict[str, Any]]:
+    """The row of every cell, measured by up to ``count`` worker processes.
+
+    A cell a worker did not deliver runs here. It writes the same paths, so
+    it replaces whatever a lost worker left behind.
+    """
+    workers = open_workers(min(count, len(tasks)))
+    if workers is None:
+        return [run_one_backtest(**task) for task in tasks]
+    rows: list[dict[str, Any]] = []
+    with closing(workers):
+        for index, task in enumerate(tasks):
+            workers.submit(str(index), _CellRun(task))
+        for index, task in enumerate(tasks):
+            answer = workers.take(str(index))
+            if answer is None:
+                rows.append(run_one_backtest(**task))
+                continue
+            answer.relay_logs()
+            rows.append(pickle.loads(answer.outcome))  # noqa: S301 - from our own worker
+    return rows
+
+
 def write_matrix_csv(output_dir: Path, rows: list[dict[str, Any]]) -> Path:
     path = output_dir / "grid_matrix.csv"
     fieldnames = [
@@ -1433,6 +1483,7 @@ def run_backtest_grid(
     max_position_pct: float | None = None,
     rules: RuleSetInput = None,
     load_result: CellResultLoader | None = None,
+    use_processes: bool = False,
 ) -> dict[str, Any]:
     """Run one strategy across every symbol/timeframe combination.
 
@@ -1452,8 +1503,13 @@ def run_backtest_grid(
     grid that ran on GitHub Actions this way (#651). The cell gets the identity
     of this checkout's code and data, so the callable must return only results
     it has verified against both.
+
+    ``use_processes`` runs the ``max_workers`` cells in worker processes
+    instead of threads, which take turns on one core. Rows and artifacts are
+    the same (``runner.window_workers``).
     """
     refuse_loader_in_subprocess(load_result, use_subprocess)
+    refuse_unusable_processes(use_processes, load_result, use_subprocess)
     max_position_exposure_pct = resolve_legacy_max_position_kwarg(
         max_position_exposure_pct,
         max_position_pct,
@@ -1540,7 +1596,9 @@ def run_backtest_grid(
     # either silently serialized or exploded thread counts; one escaping
     # cell exception no longer aborts the whole grid.
     workers = _validate_max_workers(max_workers)
-    if workers > 1:
+    if workers > 1 and use_processes:
+        rows = _run_cells_in_processes(tasks, workers)
+    elif workers > 1:
         with ThreadPoolExecutor(max_workers=workers) as executor:
             futures = [executor.submit(run_one_backtest, **task) for task in tasks]
             for future in as_completed(futures):
@@ -1600,6 +1658,7 @@ def build_parser() -> argparse.ArgumentParser:
     parser.add_argument("--output-dir", type=Path, default=DEFAULT_OUTPUT_DIR)
     parser.add_argument("--data-dir", default="", help="Override data directory")
     parser.add_argument("--max-workers", type=int, default=1, help="Parallel backtest cells")
+    parser.add_argument("--processes", action="store_true", help=PROCESSES_ARG_HELP)
     parser.add_argument("--timeout-seconds", type=int, default=1800, help="Timeout per cell")
     parser.add_argument("--resume", action="store_true", help="Skip cells with existing output JSON")
     parser.add_argument("--subprocess", action="store_true", help="Run each grid cell via runner.cli subprocess instead of in-process")
@@ -1633,6 +1692,7 @@ def run_options(args: argparse.Namespace) -> dict[str, Any]:
         timeout_seconds=args.timeout_seconds,
         skip_existing=args.resume,
         use_subprocess=args.subprocess,
+        use_processes=getattr(args, "processes", False),
         save_sqlite=not args.skip_sqlite,
         rules=parse_rules_arg(args.rules),
     )
