@@ -3,6 +3,7 @@
 from __future__ import annotations
 
 from pathlib import Path
+from types import SimpleNamespace
 from typing import Any
 
 import pytest
@@ -104,6 +105,49 @@ def test_changed_data_is_checked_again(checks: list[Any], tmp_path: Path) -> Non
     copy.replace(path)
     optimizer_module._ensure_window_data(_config(tmp_path))
     assert len(checks) == 3
+
+
+def test_a_replaced_segment_file_is_checked_again(
+    checks: list[Any], tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    """Tick and second data is stored in monthly files; any of them counts."""
+    months = [tmp_path / f"AAA_S1_2024_0{month}.parquet" for month in (1, 2)]
+    for path in months:
+        path.write_bytes(b"old")
+    entry = SimpleNamespace(path=months[0], segments=tuple(months))
+    monkeypatch.setattr(ohlcv_store, "list_datasets", lambda *args, **kwargs: [entry])
+    for _ in range(2):
+        optimizer_module._ensure_window_data(_config(tmp_path))
+    assert len(checks) == 1
+
+    months[1].write_bytes(b"newer")
+    optimizer_module._ensure_window_data(_config(tmp_path))
+    assert len(checks) == 2
+
+
+def test_a_backtest_runs_only_after_its_window_passed(
+    checks: list[Any], tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    config = _config(tmp_path)
+
+    class _Engine:
+        def run(self, *args: Any) -> Any:
+            assert [(c["symbols"], c["start"], c["end"]) for c in checks] == [
+                (["AAA"], "2024-01-01", "2024-01-02")
+            ]
+            raise LookupError("the engine was reached")
+
+    monkeypatch.setattr(optimizer_module, "NativeAdapter", _Engine)
+    with pytest.raises(LookupError, match="the engine was reached"):
+        optimizer_module._run_native_backtest(config, Path("s.py"))
+
+    def incomplete(**kwargs: Any) -> list[dict[str, Any]]:
+        raise RuntimeError("no data for the window")
+
+    optimizer_module._CHECKED_WINDOWS.clear()
+    monkeypatch.setattr(optimizer_module, "ensure_backtest_data", incomplete)
+    with pytest.raises(RuntimeError, match="no data for the window"):
+        optimizer_module._run_native_backtest(config, Path("s.py"))
 
 
 def test_a_check_that_failed_or_downloaded_is_repeated(
