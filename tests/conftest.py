@@ -1264,6 +1264,13 @@ def _audit_hook(event: str, args: tuple) -> None:
 
 sys.addaudithook(_audit_hook)
 
+if _real_data_dir_violation(PROJECT_ROOT) is not None:
+    # The checkout itself lies inside a protected DATA_DIR, as agent worktrees do. Python
+    # writes ``__pycache__`` next to each module it imports, and the refusal above is not an
+    # ``OSError`` the import system would shrug off: the first import would end the session.
+    sys.dont_write_bytecode = True
+    os.environ["PYTHONDONTWRITEBYTECODE"] = "1"
+
 
 # ``shared.constants`` and ``viewer.main`` load the checkout's real ``.env`` at import time, so
 # the load is redirected to the empty session file. This has to be installed *before* the roster
@@ -1321,6 +1328,86 @@ _ACCOUNTS_ENV_IMPORTERS: tuple[tuple[str, str], ...] = (
     ("live_runner.brokers.ctrader", "DEFAULT_ACCOUNTS_ENV"),
 )
 ACCOUNTS_ENV_MODULES = _ACCOUNTS_ENV_DEFINERS + _ACCOUNTS_ENV_IMPORTERS
+
+
+class _AfterExecLoader:
+    """Delegate to a module loader and call back once the module has executed."""
+
+    def __init__(self, loader: object, after_exec: Callable[[ModuleType], None]) -> None:
+        self._loader = loader
+        self._after_exec = after_exec
+
+    def create_module(self, spec: object) -> object:
+        return self._loader.create_module(spec)  # type: ignore[attr-defined]
+
+    def exec_module(self, module: ModuleType) -> None:
+        self._loader.exec_module(module)  # type: ignore[attr-defined]
+        self._after_exec(module)
+
+    def __getattr__(self, name: str) -> object:
+        return getattr(self._loader, name)
+
+
+class _AfterImportHook:
+    """Call ``after_import`` with a module as soon as something imports it.
+
+    ``after_import`` maps a module name to its callback. The callback runs before the
+    importing statement continues, so whoever binds a name from the module binds what the
+    callback left there.
+    """
+
+    def __init__(self, after_import: Mapping[str, Callable[[ModuleType], None]]) -> None:
+        self._after_import = dict(after_import)
+        self._resolving = threading.local()
+
+    def find_spec(self, fullname: str, path: object = None, target: object = None) -> object:
+        # Two hooks (or ``_ChildAccountsEnvFinder``) ask every other finder too, this one
+        # included: without the flag they would call each other forever.
+        callback = self._after_import.get(fullname)
+        if callback is None or getattr(self._resolving, "active", False):
+            return None
+        self._resolving.active = True
+        try:
+            spec = importlib.util.find_spec(fullname)
+        finally:
+            self._resolving.active = False
+        if spec is not None and spec.loader is not None:
+            spec.loader = _AfterExecLoader(spec.loader, callback)  # type: ignore[assignment]
+        return spec
+
+
+class _ViewerMainImportHook(_AfterImportHook):
+    """The hook that stubs the task resume; its own type so a test can tell it apart."""
+
+
+def _install_bytecode_cache() -> None:
+    """Reuse compiled platform modules and test files; see ``tests/bytecode_cache.py``."""
+    try:
+        import pwd
+
+        # Not ``$HOME``, which is a throwaway directory by now, and not the checkout,
+        # which can lie inside the protected DATA_DIR.
+        home = pwd.getpwuid(os.getuid()).pw_dir
+    except (ImportError, KeyError):  # Windows, or a container uid without a user entry
+        return
+    directory = Path(home) / ".cache" / "tp-test-bytecode"
+    source = PROJECT_ROOT / "tests" / "bytecode_cache.py"
+    # The isolation suite copies this conftest into bare trees; those run uncached.
+    if _real_data_dir_violation(directory) is not None or not source.is_file():
+        return
+    # By path: a child can have another ``tests`` package first on its path.
+    spec = importlib.util.spec_from_file_location("tp_test_bytecode_cache", source)
+    assert spec is not None and spec.loader is not None
+    bytecode_cache = importlib.util.module_from_spec(spec)
+    spec.loader.exec_module(bytecode_cache)
+    cache = bytecode_cache.BytecodeCache(directory)
+    if not _CHILD_PROCESS:
+        bytecode_cache.cache_rewritten_asserts(cache)
+
+    def _cache_loaded_code(module: ModuleType) -> None:
+        bytecode_cache.cache_platform_modules(module, cache)
+
+    sys.meta_path.insert(0, _AfterImportHook({"shared.loaded_code": _cache_loaded_code}))
 
 
 def _isolate_accounts_env() -> None:
@@ -1438,7 +1525,9 @@ if _CHILD_PROCESS:
     # place by then, and the eager roster would import eleven modules to do what the finder does
     # on the module the child actually needs.
     _install_child_accounts_env_guard()
+    _install_bytecode_cache()
 else:
+    _install_bytecode_cache()
     _isolate_accounts_env()
 
 
@@ -1855,46 +1944,6 @@ def _no_dukascopy_sdk_network():
         yield
 
 
-class _AfterExecLoader:
-    """Delegate to a module loader and call back once the module has executed."""
-
-    def __init__(self, loader: object, after_exec: Callable[[ModuleType], None]) -> None:
-        self._loader = loader
-        self._after_exec = after_exec
-
-    def create_module(self, spec: object) -> object:
-        return self._loader.create_module(spec)  # type: ignore[attr-defined]
-
-    def exec_module(self, module: ModuleType) -> None:
-        self._loader.exec_module(module)  # type: ignore[attr-defined]
-        self._after_exec(module)
-
-    def __getattr__(self, name: str) -> object:
-        return getattr(self._loader, name)
-
-
-class _ViewerMainImportHook:
-    """Call ``after_import`` with ``viewer.main`` as soon as a test imports it."""
-
-    def __init__(self, after_import: Callable[[ModuleType], None]) -> None:
-        self._after_import = after_import
-        self._resolving = False
-
-    def find_spec(self, fullname: str, path: object = None, target: object = None) -> object:
-        # ``_ChildAccountsEnvFinder`` asks every other finder too, this one included:
-        # without the flag the two would call each other forever.
-        if fullname != "viewer.main" or self._resolving:
-            return None
-        self._resolving = True
-        try:
-            spec = importlib.util.find_spec(fullname)
-        finally:
-            self._resolving = False
-        if spec is not None and spec.loader is not None:
-            spec.loader = _AfterExecLoader(spec.loader, self._after_import)  # type: ignore[assignment]
-        return spec
-
-
 @pytest.fixture(autouse=True)
 def _no_viewer_interrupted_task_resume():
     """Keep ``TestClient(app)`` lifespans from resuming persisted download tasks.
@@ -1946,7 +1995,7 @@ def _no_viewer_interrupted_task_resume():
         _wrap_lifespan(loaded)
     # Installed even when the module is loaded: a test may drop it from
     # ``sys.modules`` and import a fresh app, which needs the wrap as well.
-    hook = _ViewerMainImportHook(_wrap_lifespan)
+    hook = _ViewerMainImportHook({"viewer.main": _wrap_lifespan})
     sys.meta_path.insert(0, hook)
     try:
         yield
