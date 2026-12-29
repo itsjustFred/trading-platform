@@ -179,7 +179,7 @@ def _supervise(connection: socket.socket, request: dict, descriptors: list[int])
                 code = stop.code or 0
             else:
                 print(stop.code, file=sys.stderr)
-        except BaseException:  # except-kind: report-and-exit - what a new interpreter prints
+        except BaseException:  # except-kind: loop-survival - traceback printed, exit code 1, the server goes on
             sys.excepthook(*sys.exc_info())
         finally:
             _finish(code)
@@ -199,7 +199,7 @@ def _finish(code: int) -> None:
 
     atexit._run_exitfuncs()
     for stream in (sys.stdout, sys.stderr):
-        with contextlib.suppress(Exception):
+        with contextlib.suppress(OSError, ValueError):
             stream.flush()
     os._exit(code & 0xFF)
 
