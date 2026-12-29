@@ -1,0 +1,289 @@
+"""Worker processes change when a study's runs happen, never what it publishes."""
+
+from __future__ import annotations
+
+import logging
+import time
+from pathlib import Path
+from typing import Any
+
+import optuna
+import pytest
+
+import runner.optimizer as optimizer_module
+import runner.window_workers as window_workers
+from shared import constants
+from tests.conftest import sandboxed_env
+from tests.test_optimizer_repeated_window_runs import (
+    _published,
+    _run,
+    study_env,  # noqa: F401 - fixture
+)
+
+TRIALS = 14
+
+
+@pytest.fixture
+def worker_env(
+    study_env: list[optuna.Study],  # noqa: F811 - the imported fixture
+    tmp_path: Path,
+    monkeypatch: pytest.MonkeyPatch,
+) -> list[optuna.Study]:
+    """The study environment with the real, seeded sampler and sandboxed workers."""
+    monkeypatch.setattr(constants, "DATA_DIR", tmp_path / "data")
+    monkeypatch.setattr(
+        window_workers,
+        "_worker_environment",
+        lambda: sandboxed_env(
+            DATA_DIR=str(tmp_path / "data"), PYTHONPATH=str(window_workers.REPOSITORY_ROOT)
+        ),
+    )
+    studies: list[optuna.Study] = []
+    real_study = optuna.study.create_study
+
+    def create_study(**kwargs: Any) -> optuna.Study:
+        studies.append(real_study(**kwargs, sampler=optuna.samplers.TPESampler(seed=5)))
+        return studies[-1]
+
+    monkeypatch.setattr(optimizer_module.optuna, "create_study", create_study)
+    return studies
+
+
+def _config(**overrides: Any) -> optimizer_module.OptimizationConfig:
+    values: dict[str, Any] = {
+        "base_backtest_id": "base-repeat",
+        "target_metric": "sharpe",
+        "n_trials": TRIALS,
+        "test_top_fraction": 0.5,
+        "parameter_ranges": {"fast_length": {"type": "int", "min": 3, "max": 15}},
+    }
+    return optimizer_module.OptimizationConfig(**{**values, **overrides})
+
+
+def _wait_for_workers(workers: window_workers.WindowWorkers, count: int) -> None:
+    deadline = time.monotonic() + 120
+    while workers.free() < count:
+        assert time.monotonic() < deadline, "window workers did not start"
+        time.sleep(0.05)
+
+
+@pytest.fixture
+def started(monkeypatch: pytest.MonkeyPatch) -> list[window_workers.WindowWorkers]:
+    """Every pool a study starts, held back until its workers are ready."""
+    pools: list[window_workers.WindowWorkers] = []
+
+    class _ReadyWorkers(window_workers.WindowWorkers):
+        def __init__(self, count: int) -> None:
+            super().__init__(count)
+            pools.append(self)
+            self.submitted: list[Any] = []
+            self.answers: list[Any] = []
+            _wait_for_workers(self, count)
+
+        def submit(self, key: str, run: Any) -> None:
+            self.submitted.append(run)
+            super().submit(key, run)
+
+        def take(self, key: str) -> Any:
+            answer = super().take(key)
+            self.answers.append(answer)
+            return answer
+
+    monkeypatch.setattr(optimizer_module, "WindowWorkers", _ReadyWorkers)
+    return pools
+
+
+def test_a_study_with_workers_publishes_the_same_result(
+    worker_env: list[optuna.Study], started: list[Any], monkeypatch: pytest.MonkeyPatch
+) -> None:
+    alone = optimizer_module.run_optimization(_config())
+    assert not started
+
+    submitted_in_search: list[Any] = []
+    real_validation = optimizer_module._evaluate_trials_on_validation
+
+    def spy(**kwargs: Any) -> Any:
+        submitted_in_search.extend(started[0].submitted)
+        return real_validation(**kwargs)
+
+    monkeypatch.setattr(optimizer_module, "_evaluate_trials_on_validation", spy)
+    together = optimizer_module.run_optimization(_config(max_workers=2))
+
+    assert _published(together, worker_env[1]) == _published(alone, worker_env[0])
+    pool = started[0]
+    segments = together["three_way"]["segments"]
+    answered = [answer for answer in pool.answers if answer is not None]
+    assert len(answered) >= TRIALS // 2, "the workers must have done real work"
+    # Nothing but train may run while the search can still ask for a trial.
+    assert submitted_in_search
+    assert {run.request.start_date for run in submitted_in_search} == {
+        segments["train"]["start"]
+    }
+    assert {run.request.start_date for run in pool.submitted} == {
+        segments[name]["start"] for name in ("train", "validation", "test")
+    }
+    assert all(worker._process.poll() is not None for worker in pool._workers)
+
+
+def test_killed_workers_do_not_change_the_result(
+    worker_env: list[optuna.Study],
+    started: list[Any],
+    monkeypatch: pytest.MonkeyPatch,
+    caplog: pytest.LogCaptureFixture,
+) -> None:
+    alone = optimizer_module.run_optimization(_config())
+    real_measure = optimizer_module._WindowRuns.measure
+    calls: list[int] = []
+
+    def measure(self: Any, run: Any) -> Any:
+        calls.append(1)
+        if len(calls) == 4:
+            for worker in started[0]._workers:
+                worker._process.kill()
+        return real_measure(self, run)
+
+    monkeypatch.setattr(optimizer_module._WindowRuns, "measure", measure)
+    together = optimizer_module.run_optimization(_config(max_workers=2))
+
+    assert _published(together, worker_env[1]) == _published(alone, worker_env[0])
+    assert "Window worker stopped" in caplog.text
+
+
+def test_workers_are_not_used_after_the_code_on_disk_changed(
+    worker_env: list[optuna.Study],
+    started: list[Any],
+    monkeypatch: pytest.MonkeyPatch,
+    caplog: pytest.LogCaptureFixture,
+) -> None:
+    monkeypatch.setattr(window_workers, "_IMPORTED_AT", 0.0)
+    payload = optimizer_module.run_optimization(_config(n_trials=2, max_workers=2))
+
+    assert payload["best_params"]
+    assert not started
+    assert "platform code on disk is newer" in caplog.text
+
+
+def test_unchanged_code_is_recognised(monkeypatch: pytest.MonkeyPatch) -> None:
+    monkeypatch.setattr(window_workers, "_IMPORTED_AT", time.time() + 1)
+    assert window_workers.code_changed_since_start() is False
+
+
+def test_a_run_that_fails_in_a_worker_is_left_to_the_study(
+    worker_env: list[optuna.Study], tmp_path: Path
+) -> None:
+    pool = window_workers.WindowWorkers(1)
+    try:
+        _wait_for_workers(pool, 1)
+        # No such symbol in the store: the engine refuses the run.
+        pool.submit("bad", _run(tmp_path, symbols=["NOPE"]))
+        assert pool.take("bad") is None
+        assert pool.take("never submitted") is None
+        assert pool.free() == 1, "the worker must survive a failed run"
+    finally:
+        pool.close()
+
+
+def test_a_worker_keeps_the_log_lines_of_a_run(monkeypatch: pytest.MonkeyPatch) -> None:
+    def measure(run: Any) -> str:
+        logging.getLogger("some.engine").warning("sized on %s", run)
+        logging.getLogger("runner.job_trials").warning("kept on the legacy path")
+        return "outcome"
+
+    monkeypatch.setattr(optimizer_module, "_measure_window_run", measure)
+    recorder = window_workers._Recorder()
+    logging.getLogger().addHandler(recorder)
+    try:
+        answer = window_workers._answer("fallback", recorder)
+        assert answer is not None
+        assert answer.logs == [("some.engine", logging.WARNING, "sized on fallback")]
+
+        def routing_bug(run: Any) -> str:
+            logging.getLogger("runner.job_trials").error("bug")
+            return "outcome"
+
+        monkeypatch.setattr(optimizer_module, "_measure_window_run", routing_bug)
+        assert window_workers._answer("x", recorder) is None
+    finally:
+        logging.getLogger().removeHandler(recorder)
+
+
+def test_the_study_logs_what_a_worker_logged(
+    tmp_path: Path, caplog: pytest.LogCaptureFixture
+) -> None:
+    class _Answered:
+        def take(self, key: str) -> Any:
+            return window_workers.MeasuredRun(
+                outcome=optimizer_module.pickle.dumps("outcome"),
+                routing={},
+                logs=[("some.engine", logging.WARNING, "100% sized")],
+            )
+
+    runs = optimizer_module._WindowRuns()
+    runs._workers = _Answered()  # type: ignore[assignment]
+
+    assert runs.measure(_run(tmp_path)) == "outcome"
+    assert ("some.engine", logging.WARNING, "100% sized") in caplog.record_tuples
+
+
+@pytest.mark.parametrize("direction", ["maximize", "minimize"])
+def test_the_shadow_search_draws_what_the_study_draws_next(direction: str) -> None:
+    """After a bad trial the next draw is known, also past the random start-up."""
+    sign = 1.0 if direction == "maximize" else -1.0
+    study = optuna.study.create_study(
+        direction=direction, sampler=optuna.samplers.TPESampler(seed=3)
+    )
+    undisturbed = optuna.study.create_study(
+        direction=direction, sampler=optuna.samplers.TPESampler(seed=3)
+    )
+    predicted: dict[int, int] = {}
+
+    def draw(trial: Any) -> int:
+        return trial.suggest_int("window", 1, 1000)
+
+    def score(window: int, number: int) -> float:
+        # Every trial after the third is worse than all before it.
+        return sign * (window if number < 3 else -1000.0 - number)
+
+    for number in range(30):
+        trial = study.ask()
+        window = draw(trial)
+        shadow = optimizer_module._shadow_study(study)
+        predicted[number + 1] = draw(shadow.ask())
+        if number in predicted and number > 3:
+            assert predicted[number] == window
+        study.tell(trial, score(window, number))
+        other = undisturbed.ask()
+        assert draw(other) == window, "looking ahead must not move the study's sampler"
+        undisturbed.tell(other, score(window, number))
+
+
+def test_looking_ahead_does_not_log_new_studies(caplog: pytest.LogCaptureFixture) -> None:
+    study = optuna.study.create_study(sampler=optuna.samplers.TPESampler(seed=3))
+    study.ask()
+    optuna_logger = logging.getLogger("optuna")
+    optuna_logger.addHandler(caplog.handler)
+    try:
+        optimizer_module._shadow_study(study)
+    finally:
+        optuna_logger.removeHandler(caplog.handler)
+
+    assert "shadow" not in caplog.text
+
+
+def test_a_sampler_that_cannot_be_continued_only_stops_the_predictions(
+    tmp_path: Path,
+) -> None:
+    class _Free:
+        def free(self, queued: int = 0) -> int:
+            return 1
+
+    runs = optimizer_module._WindowRuns()
+    runs._workers = _Free()  # type: ignore[assignment]
+    study = optuna.study.create_study()
+    study.ask()
+
+    def suggest(trial: Any) -> Any:
+        raise RuntimeError("no more trials")
+
+    runs.plan_search(study, suggest, 10)
+    assert runs._predict is False
