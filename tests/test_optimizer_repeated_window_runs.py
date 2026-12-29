@@ -43,7 +43,12 @@ class _FixedSequence(optuna.samplers.BaseSampler):
 def study_env(tmp_path: Path, monkeypatch: pytest.MonkeyPatch) -> list[optuna.Study]:
     root = tmp_path / "data"
     ohlcv_store.write_frame(
-        root, "synthetic", SYMBOL, "1h", _deterministic_two_sided_ohlcv(1500), asset_class="equities"
+        root,
+        "synthetic",
+        SYMBOL,
+        "1h",
+        _deterministic_two_sided_ohlcv(1500),
+        asset_class="equities",
     )
     for module in (native_adapter, rjob, optimizer_module):
         monkeypatch.setattr(module, "DATA_DIR", root)
@@ -223,7 +228,12 @@ def test_an_edited_strategy_or_store_is_measured_again(
     assert len(measured) == 2
 
     ohlcv_store.write_frame(
-        tmp_path / "data", "synthetic", "AAA", "1h", _deterministic_two_sided_ohlcv(30)
+        tmp_path / "data",
+        "synthetic",
+        "AAA",
+        "1h",
+        _deterministic_two_sided_ohlcv(30),
+        asset_class="equities",
     )
     runs.measure(_run(tmp_path))
     assert len(measured) == 3

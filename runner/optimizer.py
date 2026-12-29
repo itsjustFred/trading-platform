@@ -1456,7 +1456,7 @@ class _WindowRuns:
         try:
             # ``repr`` is exact for JSON types only (an array's is shortened).
             json.dumps(dict(run.request.parameters))
-            source = run.strategy_path.stat()
+            source = Path(run.strategy_path).stat()
             store = ohlcv_store.store_signature(root)
         except (OSError, TypeError, ValueError):
             return None
