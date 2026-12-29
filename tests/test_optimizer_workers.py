@@ -4,6 +4,7 @@ from __future__ import annotations
 
 import hashlib
 import logging
+import os
 import threading
 import time
 from functools import partial
@@ -207,6 +208,24 @@ def test_a_worker_knows_the_code_it_runs_before_its_first_run(
         assert optimizer_module.pickle.loads(answer.outcome) == {
             hashlib.sha256(source.read_bytes()).hexdigest()
         }
+    finally:
+        pool.close()
+
+
+def test_a_worker_gives_way_to_the_rest_of_the_machine(
+    worker_env: list[optuna.Study],
+) -> None:
+    """The live daemon runs on the same machine as the studies."""
+    own = os.nice(0)
+    pool = window_workers.WindowWorkers(1)
+    try:
+        pool.submit("nice", SimpleNamespace(measure=partial(os.nice, 0)))
+        answer = pool._pending["nice"].result(timeout=120)
+        assert answer is not None
+        assert optimizer_module.pickle.loads(answer.outcome) == min(
+            19, own + window_workers.WORKER_NICENESS
+        )
+        assert window_workers.WORKER_NICENESS >= 5
     finally:
         pool.close()
 
