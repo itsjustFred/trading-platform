@@ -201,6 +201,21 @@ def test_decode_bi5_day_factor_one_keeps_integer_prices():
     assert df["close"].iloc[0] == 12346.0
 
 
+@pytest.mark.parametrize(
+    "values",
+    [
+        ["2026-01-05 05:00", "2026-01-05 05:00"],
+        pd.DatetimeIndex(["2026-01-05 05:00"] * 2),
+        pd.DatetimeIndex(["2026-01-05 00:00"] * 2, tz="America/New_York"),
+    ],
+    ids=["text", "naive", "new-york"],
+)
+def test_utc_timestamps_returns_utc_whatever_the_column_held(values):
+    out = convert.utc_timestamps(pd.Series(values))
+    assert str(out.dt.tz) == "UTC"
+    assert (out == pd.Timestamp("2026-01-05 05:00", tz="UTC")).all()
+
+
 def test_entry_ts_normalizes_naive_strings_to_utc():
     ts = pipeline._entry_ts("2026-01-05 00:00:00")
     assert ts is not None
