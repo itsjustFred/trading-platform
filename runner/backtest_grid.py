@@ -1317,9 +1317,6 @@ class _CellRun:
     cell: dict[str, Any]
 
     def measure(self) -> dict[str, Any]:
-        # The cell identity compares the code this process loaded with the
-        # files on disk, as in ``run_backtest_grid``.
-        loaded_code.install()
         return run_one_backtest(**self.cell)
 
 

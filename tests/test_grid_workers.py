@@ -90,13 +90,18 @@ def _stable(value: Any, output_dir: Path) -> Any:
 
 
 def test_cells_in_processes_give_the_same_rows_and_artifacts(
-    pools: list[Any], tmp_path: Path
+    pools: list[Any], tmp_path: Path, monkeypatch: pytest.MonkeyPatch
 ) -> None:
+    relayed: list[Any] = []
+    monkeypatch.setattr(
+        window_workers.MeasuredRun, "relay_logs", lambda answer: relayed.append(answer)
+    )
     alone = _grid(tmp_path, "alone")
     together = _grid(tmp_path, "together", max_workers=2, use_processes=True)
 
     assert alone["ok"] == together["ok"] == 2
     assert None not in pools[0].answers, "the workers must have run every cell"
+    assert relayed == pools[0].answers, "what a cell logged belongs in the grid's log"
     assert _stable(together["runs"], tmp_path / "together") == _stable(
         alone["runs"], tmp_path / "alone"
     )
