@@ -9,6 +9,7 @@ from typing import Any
 import pytest
 
 import runner.backtest_grid as bg
+import runner.cli as runner_cli
 import runner.engines.native_adapter as native_adapter
 import runner.job as rjob
 import runner.window_workers as window_workers
@@ -160,3 +161,19 @@ def test_the_flag_reaches_the_grid() -> None:
     parser = bg.build_parser()
     assert bg.run_options(parser.parse_args(["-s", "x"]))["use_processes"] is False
     assert bg.run_options(parser.parse_args(["-s", "x", "--processes"]))["use_processes"] is True
+
+
+@pytest.mark.parametrize(("flags", "expected"), [([], False), (["--processes"], True)])
+def test_the_flag_of_the_shared_command_line_reaches_the_grid(
+    monkeypatch: pytest.MonkeyPatch, flags: list[str], expected: bool
+) -> None:
+    received: dict[str, Any] = {}
+    monkeypatch.setattr(
+        runner_cli,
+        "run_backtest_grid",
+        lambda **kwargs: received.update(kwargs) or {"failed": 0},
+    )
+    args = runner_cli.build_parser().parse_args(["grid", "-s", "x", *flags])
+    args.func(args)
+
+    assert received["use_processes"] is expected
