@@ -186,12 +186,14 @@ def test_session_window_gaps_and_counts_equal_the_loops(step: float) -> None:
     assert answers == {True, False}
 
 
-def _store(root: Path, stamps: pd.DatetimeIndex) -> None:
+def _store(
+    root: Path, stamps: pd.DatetimeIndex, timeframe: str = "1m", segment: str = ""
+) -> None:
     frame = pd.DataFrame({"timestamp": stamps})
     for column in ("open", "high", "low", "close", "volume"):
         frame[column] = 1.0
     ohlcv_store.write_frame(
-        root, "yfinance", "BTCUSDT", "1m", frame, asset_class="crypto"
+        root, "yfinance", "BTCUSDT", timeframe, frame, asset_class="crypto", segment=segment
     )
 
 
@@ -279,3 +281,42 @@ def test_unsorted_intervals_are_not_measured_with_arrays() -> None:
     assert auto_download._open_ns_between(lo[:-1], lo[1:], intervals) is not None
     for wrong in (intervals[::-1], [intervals[1], intervals[0], *intervals[2:]]):
         assert auto_download._open_ns_between(lo[:-1], lo[1:], wrong) is None
+
+
+def _covered(root: Path, end: pd.Timestamp, session: tuple[str, str] | None = None) -> bool:
+    return auto_download.has_sufficient_segment_coverage(
+        symbol="BTCUSDT",
+        timeframe="1h",
+        start=str(START),
+        end=str(end),
+        data_dir=root,
+        session=session,
+    )
+
+
+def test_a_bar_stored_in_two_segments_counts_once(tmp_path: Path) -> None:
+    grid = pd.date_range(START, periods=100, freq="h")
+    nine_of_ten = grid[np.arange(100) % 10 != 5]
+    for segment in ("", "again"):
+        _store(tmp_path, nine_of_ten, "1h", segment)
+    assert not _covered(tmp_path, grid[-1])
+
+
+def test_segments_are_measured_together_in_time_order(tmp_path: Path) -> None:
+    grid = pd.date_range(START, periods=100, freq="h")
+    # Every segment holds each fifth bar, which alone is a gap above the limit.
+    for number in range(5):
+        _store(tmp_path, grid[number::5], "1h", f"s{number}")
+    assert _covered(tmp_path, grid[-1])
+
+
+@pytest.mark.parametrize("day", [0, 14, 29])
+def test_a_hole_on_any_day_of_a_session_window_is_seen(tmp_path: Path, day: int) -> None:
+    days = pd.date_range(START, periods=30, freq="B")
+    grid = pd.DatetimeIndex([d + pd.Timedelta(hours=h) for d in days for h in range(8, 16)])
+    end = days[-1] + pd.Timedelta(hours=16)
+    _store(tmp_path / "whole", grid, "1h")
+    assert _covered(tmp_path / "whole", end, ("08:00", "16:00"))
+    hole = (grid > days[day] + pd.Timedelta(hours=8)) & (grid < days[day] + pd.Timedelta(hours=15))
+    _store(tmp_path / "hole", grid[~hole], "1h")
+    assert not _covered(tmp_path / "hole", end, ("08:00", "16:00"))
