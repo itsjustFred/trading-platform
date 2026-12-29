@@ -186,11 +186,11 @@ def _return_basis(timestamps: list[int], venues: list[dict[str, Any]]) -> Return
 
 def _try_parse_time_to_ts(time_str: str | int) -> float | None:
     """Parse time string (ISO or Unix timestamp) to Unix seconds, or None."""
+    if type(time_str) is int:  # what every loaded curve holds
+        return float(time_str)
     if time_str is None or time_str == "":
         return None
     try:
-        from datetime import datetime
-
         if isinstance(time_str, str):
             dt = datetime.fromisoformat(time_str.replace("Z", "+00:00"))
             if dt.tzinfo is None:

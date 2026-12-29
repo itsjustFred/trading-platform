@@ -153,3 +153,25 @@ def test_the_return_basis_equals_the_convention_of_the_whole_curve(venues: list[
         [{**portfolio_optimizer._UNKNOWN_VENUE, **venue} for venue in venues or [{}]],
     )
     assert (basis.periods_per_year, basis.trading_dates) == whole
+
+
+@pytest.mark.parametrize(
+    ("value", "expected"),
+    [
+        (0, 0.0),
+        (-5, -5.0),
+        (1704067200, 1704067200.0),
+        (True, 1.0),
+        (1.5, 1.5),
+        ("1704067200", 1704067200.0),
+        ("2024-01-01T00:00:00Z", 1704067200.0),
+        ("2024-01-01T00:00:00", 1704067200.0),
+        ("", None),
+        (None, None),
+        ("soon", None),
+    ],
+)
+def test_times_are_read_as_before(value, expected: float | None) -> None:
+    parsed = portfolio_optimizer._try_parse_time_to_ts(value)
+    assert parsed == expected
+    assert parsed is None or type(parsed) is float
