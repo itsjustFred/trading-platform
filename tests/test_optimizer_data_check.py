@@ -2,6 +2,7 @@
 
 from __future__ import annotations
 
+from datetime import datetime, timedelta, timezone
 from pathlib import Path
 from types import SimpleNamespace
 from typing import Any
@@ -105,6 +106,22 @@ def test_changed_data_is_checked_again(checks: list[Any], tmp_path: Path) -> Non
     copy.replace(path)
     optimizer_module._ensure_window_data(_config(tmp_path))
     assert len(checks) == 3
+
+
+def test_a_new_day_is_checked_again(
+    checks: list[Any], tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    """What a window may still lack depends on the current UTC day."""
+    now = [datetime(2024, 1, 2, 23, 59, tzinfo=timezone.utc)]
+    clock = SimpleNamespace(now=lambda tz: now[0].astimezone(tz))
+    monkeypatch.setattr(optimizer_module, "datetime", clock)
+    for _ in range(2):
+        optimizer_module._ensure_window_data(_config(tmp_path))
+    assert len(checks) == 1
+
+    now[0] += timedelta(minutes=2)
+    optimizer_module._ensure_window_data(_config(tmp_path))
+    assert len(checks) == 2
 
 
 def test_a_replaced_segment_file_is_checked_again(
