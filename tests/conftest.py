@@ -860,7 +860,7 @@ def sandboxed_env(
         # sandboxed_env() cannot pick it back up.
         env[CHILD_ALLOW_UNGUARDED_ENV_VAR] = CHILD_ALLOW_UNGUARDED_FLAG_VALUE
         # The child runs with no network guard, and a helper with no GITHUB_API_URL falls
-        # back to the real api.github.com (scripts/agents/post_comment.py::_request); aim it at a
+        # back to the real api.github.com (.github/scripts/post_comment.py::_request); aim it at a
         # dead local port unless the test named its own stub (#650).
         if "GITHUB_API_URL" not in overrides:
             env["GITHUB_API_URL"] = UNGUARDED_CHILD_GITHUB_API_URL

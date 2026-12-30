@@ -1,4 +1,4 @@
-"""Unit tests for scripts/agents/parse_verdict.py.
+"""Unit tests for .github/scripts/parse_verdict.py.
 
 The three agent CI workflows used to each carry their own shell regex for the
 agent verdict; the copies drifted (one accepted ``Verdict: PASSed`` as PASS).
@@ -21,7 +21,7 @@ from pathlib import Path
 import pytest
 
 REPO_ROOT = Path(__file__).resolve().parents[1]
-PARSER_PATH = REPO_ROOT / "scripts" / "agents" / "parse_verdict.py"
+PARSER_PATH = REPO_ROOT / ".github" / "scripts" / "parse_verdict.py"
 
 
 def _load_parser():
