@@ -7,7 +7,7 @@ ended on "not run: quota" (``steps.run.outputs.quota == 'true'``) may be cut
 off mid-mutation, so its leftover edits are reverted and the quota comment
 still posts - while a normally finished run that left changes stays a failure.
 
-Uses real temp git repos, like ``test_worktree_preflight.py``.
+Uses real temp git repos.
 """
 
 from __future__ import annotations
