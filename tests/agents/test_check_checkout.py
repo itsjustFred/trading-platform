@@ -1,4 +1,4 @@
-"""Tests for ``scripts/agents/check_checkout.sh``.
+"""Tests for ``.github/scripts/check_checkout.sh``.
 
 The mutation agent is allowed to edit the checkout while it works; the job's
 ``Check checkout is unchanged`` step is what decides whether what is left
@@ -20,7 +20,7 @@ import pytest
 from tests.conftest import sandboxed_env
 
 REPO_ROOT = Path(__file__).resolve().parents[2]
-CHECK = REPO_ROOT / "scripts" / "agents" / "check_checkout.sh"
+CHECK = REPO_ROOT / ".github" / "scripts" / "check_checkout.sh"
 
 
 def _env(repo: Path) -> dict[str, str]:
