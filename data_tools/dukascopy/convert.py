@@ -118,7 +118,7 @@ M1_COLUMNS = ["timestamp", *SIDE_COLUMNS]
 
 def _empty_side_m1() -> pd.DataFrame:
     df = pd.DataFrame(columns=["timestamp", *OHLCV])
-    df["timestamp"] = pd.to_datetime(df["timestamp"], utc=True)
+    df["timestamp"] = utc_timestamps(df["timestamp"])
     return df
 
 
@@ -208,10 +208,19 @@ def load_m1_side(
     return df.reset_index(drop=True), missing
 
 
+def utc_timestamps(column: pd.Series) -> pd.Series:
+    """The column as UTC timestamps.
+
+    ``cache=False``: pandas otherwise looks for repeated values to reuse, which
+    costs more than converting a column that already holds timestamps.
+    """
+    return pd.to_datetime(column, utc=True, cache=False)
+
+
 def resample_side(m1: pd.DataFrame, rule: str) -> pd.DataFrame:
     """Resample a one-sided M1 frame; ``rule`` is a pandas offset, ``W1`` or ``MN1``."""
     m1 = m1.copy()
-    m1["timestamp"] = pd.to_datetime(m1["timestamp"], utc=True)
+    m1["timestamp"] = utc_timestamps(m1["timestamp"])
     s = m1.set_index("timestamp")
     if rule == "W1":
         ts = s.index
@@ -235,7 +244,7 @@ def resample_side(m1: pd.DataFrame, rule: str) -> pd.DataFrame:
 def combine_sides(bid: pd.DataFrame, ask: pd.DataFrame) -> pd.DataFrame:
     """Outer-join per-side frames into the published two-sided column layout."""
     for df in (bid, ask):
-        df["timestamp"] = pd.to_datetime(df["timestamp"], utc=True)
+        df["timestamp"] = utc_timestamps(df["timestamp"])
     joined = bid.merge(
         ask,
         on="timestamp",
@@ -352,7 +361,7 @@ TICK_REC_NATIVE = TICK_REC.newbyteorder("<")
 
 def _empty_side_ticks() -> pd.DataFrame:
     df = pd.DataFrame(columns=["timestamp", *OHLCV])
-    df["timestamp"] = pd.to_datetime(df["timestamp"], utc=True)
+    df["timestamp"] = utc_timestamps(df["timestamp"])
     return df
 
 

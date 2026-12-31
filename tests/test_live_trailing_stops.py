@@ -10,6 +10,7 @@ state.
 from __future__ import annotations
 
 import asyncio
+import functools
 import logging
 import threading
 from datetime import datetime, timedelta, timezone
@@ -1372,6 +1373,13 @@ def test_the_daemon_drains_an_amendment_its_own_trailing_loop_started(
     # test is about the trailing loop the daemon starts itself.
     monkeypatch.setattr(daemon, "_connect_active_accounts", _connect)
     monkeypatch.setattr(daemon, "_start_missing_tasks", lambda *args, **kwargs: None)
+    # The daemon's own loop and wiring, ticking faster: its first tick comes before the
+    # deployments are loaded, so the amendment waits for the second one (15 s in production).
+    monkeypatch.setattr(
+        daemon,
+        "run_trailing_stops_loop",
+        functools.partial(trailing_stops.run_trailing_stops_loop, interval_seconds=0.02),
+    )
     coordinator = ShutdownCoordinator(force_exit_fn=lambda code: None)
 
     async def _probe() -> int:
@@ -1384,7 +1392,7 @@ def test_the_daemon_drains_an_amendment_its_own_trailing_loop_started(
                 cleanup_timeout_seconds=5.0,
             )
         )
-        # The daemon's own trailing loop reaches the amendment on its first tick.
+        # The daemon's own trailing loop reaches the amendment within a tick or two.
         await asyncio.to_thread(started.wait, 30)
         assert coordinator.inflight == 1
         coordinator.request("SIGTERM")
