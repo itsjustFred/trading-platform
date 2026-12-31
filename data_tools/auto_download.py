@@ -12,6 +12,7 @@ from itertools import pairwise
 from pathlib import Path
 from typing import Any, Callable
 
+import numpy as np
 import pandas as pd
 import pyarrow.parquet as pq
 
@@ -770,9 +771,9 @@ def _timestamps_in_entries(
     entries: list[DatasetEntry],
     start_ts: pd.Timestamp,
     end_ts: pd.Timestamp,
-) -> list[pd.Timestamp]:
+) -> pd.DatetimeIndex:
     """Collect sorted unique bar timestamps in ``[start_ts, end_ts]``."""
-    stamps: set[pd.Timestamp] = set()
+    stamps = pd.DatetimeIndex([], dtype="datetime64[ns, UTC]")
     for entry in entries:
         for path in entry.segments or (entry.path,):
             try:
@@ -781,14 +782,14 @@ def _timestamps_in_entries(
                 continue
             if "timestamp" not in frame.columns or frame.empty:
                 continue
-            parsed = pd.to_datetime(
-                frame["timestamp"], utc=True, errors="coerce", format="mixed"
-            ).dropna()
-            for value in parsed:
-                ts = pd.Timestamp(value)
-                if start_ts <= ts <= end_ts:
-                    stamps.add(ts)
-    return sorted(stamps)
+            parsed = pd.DatetimeIndex(
+                pd.to_datetime(
+                    frame["timestamp"], utc=True, errors="coerce", format="mixed"
+                ).dropna()
+            )
+            parsed = parsed[(parsed >= start_ts) & (parsed <= end_ts)]
+            stamps = stamps.append(parsed.as_unit("ns"))
+    return stamps.unique().sort_values()
 
 
 def _segment_venue_metadata(
@@ -994,6 +995,82 @@ def _interval_overlap_minutes(
     return total
 
 
+#: Minutes are compared as floats that were summed per interval. A sum this
+#: close to a limit is computed again the way that defines the result.
+_ROUNDING_NS = 1_000_000
+_NS_PER_MINUTE = 60_000_000_000
+
+
+def _open_ns_between(
+    lo: np.ndarray,
+    hi: np.ndarray,
+    intervals: list[venue_calendar.TradingInterval],
+) -> np.ndarray | None:
+    """Open nanoseconds of every ``[lo[i], hi[i])``, or ``None``.
+
+    The array form of :func:`_interval_overlap_minutes`: the open time up to an
+    instant is a running total, so one window is the difference of two of them.
+    That needs sorted intervals that do not overlap; ``None`` says they are not.
+    """
+    opens = np.array([iv.open.as_unit("ns").value for iv in intervals], dtype=np.int64)
+    closes = np.array([iv.close.as_unit("ns").value for iv in intervals], dtype=np.int64)
+    if (opens[1:] < closes[:-1]).any():
+        return None
+    lengths = closes - opens
+    before = np.concatenate(([0], np.cumsum(lengths)))
+
+    def open_until(instants: np.ndarray) -> np.ndarray:
+        index = np.searchsorted(opens, instants, side="right")
+        total = before[index]
+        started = index > 0
+        current = index[started] - 1
+        left = np.maximum(closes[current] - instants[started], 0)
+        total[started] -= left
+        return total
+
+    return open_until(hi) - open_until(lo)
+
+
+def _has_gap_above(
+    stamps: pd.DatetimeIndex,
+    intervals: list[venue_calendar.TradingInterval],
+    limit_minutes: float,
+    minutes_between: Callable[[pd.Timestamp, pd.Timestamp], float],
+) -> bool:
+    """Whether two bars in a row are more than ``limit_minutes`` of open time apart.
+
+    ``minutes_between`` defines the measure. The arrays only find the pairs that
+    are clearly below or above the limit without asking it.
+    """
+    instants = stamps.asi8
+    open_ns = _open_ns_between(instants[:-1], instants[1:], intervals)
+    if open_ns is None:
+        return any(
+            minutes_between(prev, cur) > limit_minutes for prev, cur in pairwise(stamps)
+        )
+    limit_ns = limit_minutes * _NS_PER_MINUTE
+    if (open_ns > limit_ns + _ROUNDING_NS).any():
+        return True
+    return any(
+        minutes_between(stamps[i], stamps[i + 1]) > limit_minutes
+        for i in np.flatnonzero(open_ns >= limit_ns - _ROUNDING_NS)
+    )
+
+
+def _session_day_intervals(
+    stamps: pd.DatetimeIndex,
+    session_window: tuple[int, int],
+    holidays: frozenset[date],
+) -> list[venue_calendar.TradingInterval]:
+    """The daily session windows between the first and the last bar."""
+    opens, closes = (pd.Timedelta(minutes=minutes) for minutes in session_window)
+    return [
+        venue_calendar.TradingInterval(day + opens, day + closes)
+        for day in pd.date_range(stamps[0].normalize(), stamps[-1].normalize(), freq="D")
+        if day.weekday() < 5 and day.date() not in holidays
+    ]
+
+
 def _expected_us_equity_holidays(
     symbol: str,
     timeframe: str,
@@ -1069,8 +1146,10 @@ def has_sufficient_segment_coverage(
         )
         return False
     entries = _segment_dataset_entries(symbol, normalized_timeframe, data_dir)
-    stamps = _timestamps_in_entries(entries, start_ts, end_ts)
-    if not stamps:
+    stamps = pd.DatetimeIndex(
+        _timestamps_in_entries(entries, start_ts, end_ts)
+    ).as_unit("ns")
+    if stamps.empty:
         return False
 
     if explicit_session is not None and step_minutes < 1440.0:
@@ -1113,13 +1192,15 @@ def has_sufficient_segment_coverage(
             )
             if len(stamps) / expected < min_density:
                 return False
-            limit_minutes = step_minutes * max_gap_multiplier
-            for prev, cur in pairwise(stamps):
-                gap_trading_minutes = _session_trading_minutes_between(
+            if _has_gap_above(
+                stamps,
+                _session_day_intervals(stamps, session_window, holidays),
+                step_minutes * max_gap_multiplier,
+                lambda prev, cur: _session_trading_minutes_between(
                     prev, cur, session_window, holidays
-                )
-                if gap_trading_minutes > limit_minutes:
-                    return False
+                ),
+            ):
+                return False
         except session_model.SessionGridWindowError:
             # The shared grid math refuses windows that are not same-day
             # (end <= start or end > 1440). The resolver above cannot produce
@@ -1272,7 +1353,7 @@ def _calendar_segment_coverage_passes(
     *,
     start_ts: pd.Timestamp,
     end_ts: pd.Timestamp,
-    stamps: list[pd.Timestamp],
+    stamps: pd.DatetimeIndex,
     step_minutes: float,
     min_density: float,
     max_gap_multiplier: float,
@@ -1287,30 +1368,22 @@ def _calendar_segment_coverage_passes(
             # the NYSE model agrees the window has no trading day, otherwise
             # an empty/broken calendar would pass vacuously.
             return _vacuous_window_is_plausible(start_ts, end_ts, step_minutes)
-        present_dates = {
+        # One date per bar in time order; bars without a daily slot are surplus.
+        present = [
             day
             for stamp in stamps
             if (day := calendar.daily_bar_date(stamp)) in expected_dates
-        }
-        if len(present_dates) / len(expected_dates) < min_density:
+            and day is not None
+        ]
+        if len(set(present)) / len(expected_dates) < min_density:
             return False
-        valid = sorted(
-            stamp
-            for stamp in stamps
-            if calendar.daily_bar_date(stamp) in expected_dates
-        )
         # The gap limit is measured in MISSING DAILY BARS, not trading
         # minutes: scaling 1440 minutes by the multiplier would let ~11 NYSE
         # sessions go missing before failing. A gap spanning more than
         # ``max_gap_multiplier`` bar slots fails, matching the intraday rule.
-        for prev, cur in pairwise(valid):
-            prev_day = calendar.daily_bar_date(prev)
-            cur_day = calendar.daily_bar_date(cur)
-            if prev_day is None or cur_day is None:
-                continue
-            skipped = sum(
-                1 for day in expected_dates if prev_day < day < cur_day
-            )
+        slots = sorted(expected_dates)
+        for prev_day, cur_day in pairwise(present):
+            skipped = max(bisect_left(slots, cur_day) - bisect_right(slots, prev_day), 0)
             if skipped + 1 > max_gap_multiplier:
                 return False
         return True
@@ -1322,19 +1395,26 @@ def _calendar_segment_coverage_passes(
     if expected <= 0:
         # Same vacuous-pass guard as the daily branch above.
         return _vacuous_window_is_plausible(start_ts, end_ts, step_minutes)
-    present = [
-        stamp
-        for stamp in stamps
-        if _interval_overlap_minutes(stamp, stamp + step, intervals, opens) > 0
-    ]
-    if len(present) / expected < min_density:
+
+    def minutes_between(lo: pd.Timestamp, hi: pd.Timestamp) -> float:
+        return _interval_overlap_minutes(lo, hi, intervals, opens)
+
+    instants = stamps.asi8
+    open_ns = _open_ns_between(
+        instants, instants + step.as_unit("ns").value, intervals
+    )
+    if open_ns is None:
+        in_session = stamps[[minutes_between(ts, ts + step) > 0 for ts in stamps]]
+    else:
+        inside = open_ns > 0
+        for i in np.flatnonzero(inside & (open_ns < _ROUNDING_NS)):
+            inside[i] = minutes_between(stamps[i], stamps[i] + step) > 0
+        in_session = stamps[inside]
+    if len(in_session) / expected < min_density:
         return False
-    limit_minutes = step_minutes * max_gap_multiplier
-    for prev, cur in pairwise(present):
-        gap_trading_minutes = _interval_overlap_minutes(prev, cur, intervals, opens)
-        if gap_trading_minutes > limit_minutes:
-            return False
-    return True
+    return not _has_gap_above(
+        in_session, intervals, step_minutes * max_gap_multiplier, minutes_between
+    )
 
 
 def _build_requirements(

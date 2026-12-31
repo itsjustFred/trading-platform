@@ -9,8 +9,9 @@ in development Vite runs on :3000 and proxies `/api` to the backend on :5556.
 ```bash
 npm install
 npm run dev        # Vite dev server (:3000)
-npm run build      # tsc -b && vite build -> dist/
-npm run lint       # eslint
+npm run build      # typecheck && vite build -> dist/
+npm run typecheck  # tsc; keeps results in .cache/, so prefer it over a bare `tsc -b`
+npm run lint       # eslint; keeps results in .cache/ as well
 npm run test:focused          # node --test suite for core logic
 npm run test:optimization-evidence
 ```
