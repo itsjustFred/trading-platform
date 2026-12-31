@@ -16,9 +16,15 @@ it. ``run_all`` never raises: a scenario failure is reported as
 from __future__ import annotations
 
 import asyncio
+import importlib
 import json
 import logging
+import multiprocessing
+import os
+import sys
 import traceback
+from collections.abc import Iterable
+from concurrent.futures import ProcessPoolExecutor
 from datetime import datetime, timezone
 from pathlib import Path
 from typing import Any
@@ -1109,18 +1115,49 @@ def run_scenario(name: str, work_root: Path) -> dict[str, Any]:
         except Exception:
             result = {"ok": False, "error": traceback.format_exc()}
     result["log_tail"] = logs.tail()
+    result["pid"] = os.getpid()
     return result
 
 
-def run_all(work_root: Path) -> dict[str, Any]:
-    return {name: run_scenario(name, work_root) for name in _SCENARIOS}
+#: What a scenario would otherwise import on its own. Not ``ctrader_open_api``: it
+#: installs the reactor while it is imported.
+_PRELOADED = (
+    "tests.fakes.ctrader",
+    "live_runner.ctrader_adapter",
+    "live_runner.account_discovery",
+    "OpenSSL",
+    "twisted.internet.asyncioreactor",
+)
+
+
+def run_all(work_root: Path, names: Iterable[str] = _SCENARIOS) -> dict[str, Any]:
+    """Run each scenario in its own fork of this process.
+
+    The imports, which cost far more than a scenario, are paid once; a fork
+    still starts from the untouched post-import state, so no scenario can see
+    process-wide state (database globals, daemon runtime, reactor) of another.
+    """
+    # Every scenario imports these; loading them here pays for them once.
+    for module in _PRELOADED:
+        importlib.import_module(module)
+
+    # The reactor binds to the first event loop, so it must be born in the fork.
+    assert "twisted.internet.reactor" not in sys.modules
+
+    fork = multiprocessing.get_context("fork")
+    payloads = {}
+    for name in names:
+        # This process was started with sandboxed_env(); the fork inherits it.
+        with ProcessPoolExecutor(1, mp_context=fork) as pool:  # sandbox-env: no env parameter
+            payloads[name] = pool.submit(run_scenario, name, work_root).result()
+    return payloads
 
 
 def main(argv: list[str]) -> int:
     work_root = Path(argv[1]) if len(argv) > 1 else Path("/tmp/ctrader-reconcile-harness")
     work_root.mkdir(parents=True, exist_ok=True)
     names = argv[2:] or list(_SCENARIOS)
-    print(json.dumps({name: run_scenario(name, work_root) for name in names}, default=str))
+    print(json.dumps(run_all(work_root, names), default=str))
     return 0
 
 
