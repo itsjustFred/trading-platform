@@ -117,6 +117,7 @@ def _source_stamps() -> dict[str, tuple[int, int]]:
     """Size and mtime of every loaded file of this checkout, plus its settings files."""
     files = {
         str(path)
+        # A copy: reading an attribute of a lazy module can import more modules.
         for module in list(sys.modules.values())
         if (path := getattr(module, "__file__", None)) and str(path).startswith(f"{ROOT}/")
     }
@@ -205,6 +206,29 @@ def _finish(code: int) -> None:
     os._exit(code & 0xFF)
 
 
+def _serve_connection(
+    connection: socket.socket, stamps: dict[str, tuple[int, int]], listener: socket.socket
+) -> bool:
+    """Take one request and fork for it. False means the server's code is out of date."""
+    connection.setblocking(True)
+    if not _peer_is_me(connection):
+        return True
+    try:
+        request, descriptors = _receive(connection)
+    except (OSError, ValueError, struct.error):
+        return True
+    fresh = _source_stamps() == stamps
+    connection.sendall(b"y" if fresh else b"n")
+    if fresh and os.fork() == 0:
+        listener.close()
+        signal.signal(signal.SIGCHLD, signal.SIG_DFL)
+        _supervise(connection, request, descriptors)
+        os._exit(0)
+    for descriptor in descriptors:
+        os.close(descriptor)
+    return fresh
+
+
 def _serve() -> int:
     # Before the import: it adds settings from ``.env`` to the environment, and a
     # client that is compared with this server has not imported anything.
@@ -231,23 +255,7 @@ def _serve() -> int:
             except TimeoutError:
                 return 0
             with connection:
-                connection.setblocking(True)
-                if not _peer_is_me(connection):
-                    continue
-                try:
-                    request, descriptors = _receive(connection)
-                except (OSError, ValueError, struct.error):
-                    continue
-                fresh = _source_stamps() == stamps
-                connection.sendall(b"y" if fresh else b"n")
-                if fresh and os.fork() == 0:
-                    listener.close()
-                    signal.signal(signal.SIGCHLD, signal.SIG_DFL)
-                    _supervise(connection, request, descriptors)
-                    os._exit(0)
-                for descriptor in descriptors:
-                    os.close(descriptor)
-                if not fresh:
+                if not _serve_connection(connection, stamps, listener):
                     return 0
     finally:
         with contextlib.suppress(FileNotFoundError):

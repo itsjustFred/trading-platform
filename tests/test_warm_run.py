@@ -4,6 +4,8 @@ from __future__ import annotations
 
 import os
 import signal
+import socket
+import struct
 import subprocess
 import sys
 import time
@@ -80,16 +82,17 @@ def test_another_environment_runs_cold(server, env):
     assert result.returncode == 0
 
 
-def test_changed_source_runs_cold_and_ends_the_server(tmp_path):
+def test_changed_source_runs_cold_and_ends_the_server(tmp_path_factory):
     """The server compares the loaded files with what is on disk now."""
     marker = (
         "import sys; from runner import warm_run as w; real = w._source_stamps; seen = []\n"
         "def stamps():\n    seen.append(1); return {**real(), 'edited': (len(seen), 0)}\n"
         "w._source_stamps = stamps; sys.exit(w._serve())"
     )
-    environment = _environment(tmp_path)
+    runtime = tmp_path_factory.mktemp("r")
+    environment = _environment(runtime)
     process = subprocess.Popen(
-        [sys.executable, "-c", marker], cwd=ROOT, env=_environment(tmp_path), stderr=subprocess.PIPE, text=True
+        [sys.executable, "-c", marker], cwd=ROOT, env=_environment(runtime), stderr=subprocess.PIPE, text=True
     )
     try:
         assert "ready" in process.stderr.readline()
@@ -107,18 +110,19 @@ def test_stamps_cover_loaded_modules_and_settings():
     assert str(ROOT / ".env") in stamps
 
 
-def test_a_killed_client_stops_its_run(tmp_path):
+def test_a_killed_client_stops_its_run(tmp_path, tmp_path_factory):
+    runtime = tmp_path_factory.mktemp("r")
     script = (
         "import sys, time; from runner import cli, warm_run as w\n"
         f"def slow():\n    open({str(tmp_path / 'pid')!r}, 'w').write(str(__import__('os').getpid())); time.sleep(60)\n"
         "cli.main = slow; sys.exit(w._serve())"
     )
     server = subprocess.Popen(
-        [sys.executable, "-c", script], cwd=ROOT, env=_environment(tmp_path), stderr=subprocess.PIPE, text=True
+        [sys.executable, "-c", script], cwd=ROOT, env=_environment(runtime), stderr=subprocess.PIPE, text=True
     )
     try:
         assert "ready" in server.stderr.readline()
-        client = subprocess.Popen(_command("engines"), cwd=ROOT, env=_environment(tmp_path))
+        client = subprocess.Popen(_command("engines"), cwd=ROOT, env=_environment(runtime))
         pid_file = tmp_path / "pid"
         _wait(lambda: pid_file.exists() and pid_file.read_text())
         run = int(pid_file.read_text())
@@ -128,6 +132,49 @@ def test_a_killed_client_stops_its_run(tmp_path):
     finally:
         server.terminate()
         server.wait(timeout=10)
+
+
+def test_cwd_and_umask_come_from_the_client(tmp_path, tmp_path_factory):
+    runtime = tmp_path_factory.mktemp("r")
+    work = tmp_path / "elsewhere"
+    work.mkdir()
+    script = (
+        "import os, sys; from runner import cli, warm_run as w\n"
+        "def main():\n"
+        "    open('made.txt', 'w').close()\n"
+        "    print(os.getcwd()); print(oct(os.stat('made.txt').st_mode & 0o777))\n"
+        "cli.main = main; sys.exit(w._serve())"
+    )
+    server = subprocess.Popen(
+        [sys.executable, "-c", script], cwd=ROOT, env=_environment(runtime),
+        stderr=subprocess.PIPE, text=True,
+    )
+    try:
+        assert "ready" in server.stderr.readline()
+        result = subprocess.run(
+            _command("make"), cwd=work, env=_environment(runtime), capture_output=True, text=True,
+            timeout=30, preexec_fn=lambda: os.umask(0o077),
+        )
+        assert "warm_run: warm" in result.stderr
+        assert result.stdout == f"{work}\n0o600\n"
+    finally:
+        server.terminate()
+        server.wait(timeout=10)
+
+
+def test_a_connection_from_another_user_is_refused():
+    class Connection:
+        def __init__(self, uid: int) -> None:
+            self.uid = uid
+
+        def getsockopt(self, level: int, option: int, size: int) -> bytes:
+            assert (level, option, size) == (
+                socket.SOL_SOCKET, socket.SO_PEERCRED, struct.calcsize("3i")
+            )
+            return struct.pack("3i", 1234, self.uid, self.uid)
+
+    assert warm_run._peer_is_me(Connection(os.getuid()))
+    assert not warm_run._peer_is_me(Connection(os.getuid() + 1))
 
 
 def _wait(condition, seconds: float = 15.0) -> None:
