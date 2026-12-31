@@ -161,6 +161,13 @@ def test_a_raising_cell_is_a_failed_row_as_with_threads(
         for summary in (processes, threads)
     ]
     assert failed[0] == failed[1]
+    # The row is the thread path's pre-existing contract, not just equal
+    # between the two paths: a change to the shared helper must fail here.
+    assert failed[0] == {
+        "status": "failed",
+        "error": "grid cell raised outside isolation: raised before the cell's own error handling",
+        "error_class": "fanout",
+    }
     assert (tmp_path / "processes" / "grid_summary.json").is_file()
 
 
