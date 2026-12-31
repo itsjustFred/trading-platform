@@ -15,6 +15,7 @@ from typing import Any
 
 from live_runner.deployments_store import list_live_deployments_for_account
 from live_runner.ledger.store import (
+    LedgerRows,
     latest_live_signal_times,
     list_live_signal_executions_for_deployments,
 )
@@ -187,8 +188,9 @@ def live_deployment_stats_payload(account_id: str) -> dict[str, Any]:
     names = [str(deployment.strategy_name or "") for deployment in deployments]
     # The same fills the account stats read, so both walks see the same positions. The
     # account id itself is read without any deployment, too: old rows can carry it.
-    rows = live_stats.in_execution_order(
-        list_live_signal_executions_for_deployments([account_id, *ids, *names])
+    stored = list_live_signal_executions_for_deployments([account_id, *ids, *names])
+    rows = live_stats.remembered(
+        stored, "in execution order", lambda: LedgerRows(live_stats.in_execution_order(stored))
     )
     broker = live_stats.get_live_account_broker(account_id) if rows else None
     per_deployment = live_stats.deployment_books_for_broker(broker)
@@ -197,13 +199,20 @@ def live_deployment_stats_payload(account_id: str) -> dict[str, Any]:
         pip_value_required=live_stats.pip_value_required_for_broker(broker),
         per_deployment=per_deployment,
     )
-    attribution = _attribute(rows, realized, per_deployment=per_deployment)
+    attribution = live_stats.remembered(
+        rows,
+        ("attribution", broker),
+        lambda: _attribute(rows, realized, per_deployment=per_deployment),
+    )
     last_signals = latest_live_signal_times(ids)
     return {
         "account_id": account_id,
         "deployments": [
             _deployment_payload(
-                deployment_id, attribution.of(deployment_id), last_signals.get(deployment_id)
+                deployment_id,
+                # Not `of`: the attribution is shared and must stay as it is.
+                attribution.figures.get(deployment_id, _DeploymentFigures()),
+                last_signals.get(deployment_id),
             )
             for deployment_id in ids
         ],
