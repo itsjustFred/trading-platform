@@ -189,6 +189,9 @@ def test_everything_runs_unless_a_run_was_found(
     [step] = [s for s in reuse["steps"] if s.get("id") == "find"]
     assert step["run"].split()[-4:] == ["--workflow", looks_for, "--prefix", prefix]
 
+    # The lookup reads Actions runs and artifacts; grant exactly that, read-only.
+    assert reuse["permissions"] == {"contents": "read", "actions": "read"}
+
     job = workflow["jobs"][tests]
     assert job["needs"] == "reuse"
     # Without a status function a skipped or failed `reuse` would skip the tests.

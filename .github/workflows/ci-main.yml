@@ -26,6 +26,9 @@ jobs:
   reuse:
     name: Find the run that tested these files
     if: github.event_name == 'push'
+    permissions:
+      contents: read
+      actions: read
     runs-on: ubuntu-latest
     timeout-minutes: 5
     outputs:
