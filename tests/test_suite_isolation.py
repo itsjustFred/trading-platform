@@ -1086,7 +1086,7 @@ def test_the_unguarded_opt_in_is_refused_for_a_self_sandboxing_child() -> None:
 def test_an_opted_in_child_gets_an_unreachable_github_api_by_default() -> None:
     """#650 item 6: an opted-in child runs with no network guard, and a helper
     that finds no ``GITHUB_API_URL`` falls back to the real ``api.github.com``
-    (``scripts/agents/post_comment.py``). Point it at a dead local port unless
+    (``.github/scripts/post_comment.py``). Point it at a dead local port unless
     the test names its own stub; a guarded child is left as it was."""
     opted_in = sandboxed_env(allow_unguarded_child=True)
     assert opted_in["GITHUB_API_URL"] == suite_conftest.UNGUARDED_CHILD_GITHUB_API_URL
@@ -1096,13 +1096,13 @@ def test_an_opted_in_child_gets_an_unreachable_github_api_by_default() -> None:
 
 
 # The audited ``allow_unguarded_child=True`` call sites: each drives a
-# stdlib-only ``scripts/agents`` helper with the runner's system python3, or
+# stdlib-only ``.github/scripts`` helper with the runner's system python3, or
 # tests the opt-in mechanism itself. A new opt-in fails here until it is added
 # with a reason, instead of passing silently (#650 item 4).
 _THIS_FILE = "tests/test_suite_isolation.py"
 _AUDITED_UNGUARDED_OPT_INS = frozenset(
     {
-        # run_agent.sh / workflow steps drive stdlib-only scripts/agents helpers
+        # run_agent.sh / workflow steps drive stdlib-only .github/scripts helpers
         # (quota_comment.py, parse_verdict.py, post_comment.py) with system python3.
         ("tests/test_agent_pipeline_contracts.py", "_premortem_verdict"),
         ("tests/test_agent_pipeline_contracts.py", "_run_comment_post"),
