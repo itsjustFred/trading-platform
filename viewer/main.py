@@ -67,6 +67,7 @@ from viewer.routers import (
     verification,
     ws,
 )
+from viewer.unchanged_answers import UnchangedAnswerMiddleware
 
 logger = get_logger("viewer")
 
@@ -258,6 +259,7 @@ app.add_middleware(
     allow_methods=["*"],
     allow_headers=["*"],
 )
+app.add_middleware(UnchangedAnswerMiddleware)
 app.add_middleware(GZipMiddleware, minimum_size=500)
 _QUIET_EXACT_PATHS = {
     "/api/tasks",
