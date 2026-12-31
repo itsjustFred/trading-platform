@@ -155,7 +155,7 @@ export function EquityChart({
     });
 
     // Drawdown lives in its own pane (index 1) with a shared time axis.
-    const ddPoints = drawdownSeries(series, unit);
+    const ddPoints = showDrawdown ? drawdownSeries(series, unit) : [];
     const drawdownByTime = new Map(ddPoints.map((p) => [p.time, p.value]));
     const ddFormat = (value: number) => formatDrawdown(value, unit, formatValue);
     if (showDrawdown) {

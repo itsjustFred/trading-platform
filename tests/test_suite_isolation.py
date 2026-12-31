@@ -682,6 +682,124 @@ def test_writes_under_tmp_path_are_not_refused(tmp_path: Path) -> None:
     assert probe.read_text() == "{}"
 
 
+# --- a checkout that lies inside the real DATA_DIR ------------------------------------------ #
+# On a host whose DATA_DIR contains the agent worktrees, the protected root also contains this
+# checkout, so the guard used to refuse every write the suite makes to its own files. The roots
+# are monkeypatched rather than discovered, so these tests say the same thing on a host where the
+# checkout is nowhere near a DATA_DIR (CI). ``_real_data_dir_violation`` writes nothing.
+
+
+def _containing_root(monkeypatch: pytest.MonkeyPatch, *, containing_first: bool = True) -> Path:
+    """Protect the checkout's parent plus the repo's own data dir."""
+    roots = [suite_conftest.PROJECT_ROOT.parent, suite_conftest.REPO_DATA_DIR]
+    if not containing_first:
+        roots.reverse()
+    # A tuple, not the frozenset the guard really holds: the guard iterates its
+    # roots, and a set's order is randomised per process, so an ordered
+    # sequence is what lets a test pin the outcome for either order.
+    monkeypatch.setattr(suite_conftest, "_REAL_DATA_DIRS", tuple(roots))
+    return suite_conftest.PROJECT_ROOT
+
+
+def test_a_write_in_a_checkout_inside_the_real_data_dir_is_allowed(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    """#559: the suite's own checkout is not real data, even when the host's
+    DATA_DIR contains it - including the checkout's top directory, where
+    pytest creates its cache directory."""
+    project_root = _containing_root(monkeypatch)
+    assert suite_conftest._real_data_dir_violation(  # noqa: SLF001
+        project_root / "tests" / "test_suite_isolation.py"
+    ) is None
+    assert suite_conftest._real_data_dir_violation(project_root) is None  # noqa: SLF001
+
+
+@pytest.mark.parametrize(
+    "containing_first",
+    (True, False),
+    ids=("containing-root-first", "repo-data-dir-first"),
+)
+def test_a_containing_root_still_protects_everything_but_the_checkout(
+    monkeypatch: pytest.MonkeyPatch, containing_first: bool
+) -> None:
+    """Only the checkout and what is inside it is exempt: the checkout's own
+    ``data/``, a sibling worktree and a file beside the checkout all stay
+    refused.
+
+    Both root orders are pinned: exempting the checkout for one root must not
+    end the scan, or the other root - the checkout's own ``data/`` here - would
+    lose its protection.
+    """
+    project_root = _containing_root(monkeypatch, containing_first=containing_first)
+    refused = (
+        suite_conftest.REPO_DATA_DIR / "catalog.json",  # its own root
+        project_root.parent / "sibling-worktree",
+        project_root.parent / "notes.txt",
+    )
+    for path in refused:
+        assert suite_conftest._real_data_dir_violation(path) is not None, path  # noqa: SLF001
+
+
+def test_a_root_that_is_the_checkout_or_lies_inside_it_stays_protective(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    """The exemption needs a root that is a *strict ancestor* of the checkout:
+    a DATA_DIR equal to the checkout, or configured inside it, still refuses
+    the suite's writes."""
+    project_root = suite_conftest.PROJECT_ROOT
+    monkeypatch.setattr(suite_conftest, "_REAL_DATA_DIRS", frozenset({project_root}))
+    assert suite_conftest._real_data_dir_violation(project_root / "tests") is not None  # noqa: SLF001
+
+    inside = project_root / "configured-data-dir"
+    monkeypatch.setattr(suite_conftest, "_REAL_DATA_DIRS", frozenset({inside}))
+    assert suite_conftest._real_data_dir_violation(inside / "catalog.json") is not None  # noqa: SLF001
+
+
+def test_a_symlink_from_the_checkout_to_protected_data_is_refused(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    """The comparison is on resolved paths: a link that sits in the exempt
+    checkout but points at the protected root beside it is a write into real
+    data.
+
+    A fake checkout under ``tmp_path`` is used rather than the real one, so the
+    link can be created on a host where naming a protected path is itself
+    refused.
+    """
+    checkout = (tmp_path / "checkout").resolve()
+    checkout.mkdir()
+    (tmp_path / "real-data").mkdir()
+    link = checkout / "sneaky"
+    # Created before the roots are monkeypatched: the live hook guards the same
+    # global and would refuse the link itself rather than the write through it.
+    link.symlink_to(tmp_path.resolve() / "real-data" / "catalog.json")
+    monkeypatch.setattr(suite_conftest, "PROJECT_ROOT", checkout)
+    monkeypatch.setattr(suite_conftest, "_REAL_DATA_DIRS", frozenset({tmp_path.resolve()}))
+    assert suite_conftest._real_data_dir_violation(link) is not None  # noqa: SLF001
+
+
+def test_a_pipe_fd_is_not_a_writable_path_in_a_real_data_dir(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    """#559: a pipe's ``/proc/self/fd`` link text is ``pipe:[123]``, not a path.
+    Resolving it against the cwd invented a path under the checkout, which is
+    how the guard refused the suite's own subprocess plumbing.
+
+    ``_REAL_DATA_DIRS`` is the checkout itself, so the checkout exemption does
+    not apply and only the fd handling can keep this clean.
+    """
+    monkeypatch.setattr(
+        suite_conftest, "_REAL_DATA_DIRS", frozenset({suite_conftest.PROJECT_ROOT})
+    )
+    monkeypatch.chdir(suite_conftest.PROJECT_ROOT)
+    read_fd, write_fd = os.pipe()
+    try:
+        assert suite_conftest._real_data_dir_violation(write_fd) is None  # noqa: SLF001
+    finally:
+        os.close(read_fd)
+        os.close(write_fd)
+
+
 def test_a_sandboxed_child_guards_the_real_data_dir_not_its_own_sandbox(
     tmp_path: Path,
 ) -> None:
@@ -968,7 +1086,7 @@ def test_the_unguarded_opt_in_is_refused_for_a_self_sandboxing_child() -> None:
 def test_an_opted_in_child_gets_an_unreachable_github_api_by_default() -> None:
     """#650 item 6: an opted-in child runs with no network guard, and a helper
     that finds no ``GITHUB_API_URL`` falls back to the real ``api.github.com``
-    (``scripts/agents/post_comment.py``). Point it at a dead local port unless
+    (``.github/scripts/post_comment.py``). Point it at a dead local port unless
     the test names its own stub; a guarded child is left as it was."""
     opted_in = sandboxed_env(allow_unguarded_child=True)
     assert opted_in["GITHUB_API_URL"] == suite_conftest.UNGUARDED_CHILD_GITHUB_API_URL
@@ -978,13 +1096,13 @@ def test_an_opted_in_child_gets_an_unreachable_github_api_by_default() -> None:
 
 
 # The audited ``allow_unguarded_child=True`` call sites: each drives a
-# stdlib-only ``scripts/agents`` helper with the runner's system python3, or
+# stdlib-only ``.github/scripts`` helper with the runner's system python3, or
 # tests the opt-in mechanism itself. A new opt-in fails here until it is added
 # with a reason, instead of passing silently (#650 item 4).
 _THIS_FILE = "tests/test_suite_isolation.py"
 _AUDITED_UNGUARDED_OPT_INS = frozenset(
     {
-        # run_agent.sh / workflow steps drive stdlib-only scripts/agents helpers
+        # run_agent.sh / workflow steps drive stdlib-only .github/scripts helpers
         # (quota_comment.py, parse_verdict.py, post_comment.py) with system python3.
         ("tests/test_agent_pipeline_contracts.py", "_premortem_verdict"),
         ("tests/test_agent_pipeline_contracts.py", "_run_comment_post"),
