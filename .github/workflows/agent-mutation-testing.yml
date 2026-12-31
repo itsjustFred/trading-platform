@@ -62,7 +62,7 @@ name: Agent Mutation Testing
 # outage) is restarted with "Re-run jobs" on the run page or
 # `gh run rerun <run-id>`.
 #
-# The step bodies live in `scripts/agents/` (install_opencode.sh,
+# The step bodies live in `.github/scripts/` (install_opencode.sh,
 # select_skill.sh, configure_agent.sh, run_agent.sh, quota_comment.py,
 # post_comment.py, parse_verdict.py) so all three agent workflows share one
 # tested copy; this file is only the stage-specific wiring.
@@ -212,7 +212,7 @@ jobs:
       # The shared scripts run with the agent's secrets in reach, so they are
       # taken from the base branch when it has them - the same trust model as
       # the rules ("read from the base branch"). This consolidation's own runs
-      # predate that: the base has no scripts/agents yet, so the head copy -
+      # predate that: the base has no .github/scripts yet, so the head copy -
       # the change under test - is the fallback. Once this is on main every
       # PR's base has them and the head copy is never used.
       - name: Materialise trusted agent scripts
@@ -220,10 +220,10 @@ jobs:
           set -euo pipefail
           dest="$RUNNER_TEMP/agent-scripts"
           mkdir -p "$dest"
-          if git cat-file -e "${BASE_SHA}:scripts/agents/run_agent.sh" 2>/dev/null; then
-            git archive "$BASE_SHA" scripts/agents | tar -x -C "$dest"
+          if git cat-file -e "${BASE_SHA}:.github/scripts/run_agent.sh" 2>/dev/null; then
+            git archive "$BASE_SHA" .github/scripts | tar -x -C "$dest"
           else
-            git archive HEAD scripts/agents | tar -x -C "$dest"
+            git archive HEAD .github/scripts | tar -x -C "$dest"
           fi
           echo "AGENT_SCRIPTS=$dest" >> "$GITHUB_ENV"
 
@@ -263,20 +263,20 @@ jobs:
 
       - name: Install opencode
         if: steps.scope.outputs.empty == 'false'
-        run: bash "$AGENT_SCRIPTS/scripts/agents/install_opencode.sh"
+        run: bash "$AGENT_SCRIPTS/.github/scripts/install_opencode.sh"
 
       # Rules: the base branch's skill if it has one. Otherwise (only while the
       # skill is not merged yet) the PR's own copy.
       - name: Select skill revision
         if: steps.scope.outputs.empty == 'false'
-        run: bash "$AGENT_SCRIPTS/scripts/agents/select_skill.sh" mutation "mutation-testing skill"
+        run: bash "$AGENT_SCRIPTS/.github/scripts/select_skill.sh" mutation "mutation-testing skill"
 
       # The agent lives in the global config, not in the checkout. Its system
       # prompt is the skill body (the skill's own frontmatter is dropped). It may
       # edit (to apply mutations); .env reads stay denied.
       - name: Configure mutation agent
         if: steps.scope.outputs.empty == 'false'
-        run: bash "$AGENT_SCRIPTS/scripts/agents/configure_agent.sh" mutation
+        run: bash "$AGENT_SCRIPTS/.github/scripts/configure_agent.sh" mutation
 
       - name: Run mutation agent
         id: run
@@ -284,7 +284,7 @@ jobs:
         env:
           OPENCODE_DISABLE_PROJECT_CONFIG: "1"
           NVIDIA_API_KEY: ${{ startsWith(env.MODEL, 'nvidia/') && secrets.ACTIONS_NVIDIA_API_KEY || '' }}
-        run: bash "$AGENT_SCRIPTS/scripts/agents/run_agent.sh" mutation
+        run: bash "$AGENT_SCRIPTS/.github/scripts/run_agent.sh" mutation
 
       - name: No-scope comment
         if: steps.scope.outputs.empty == 'true'
@@ -306,7 +306,7 @@ jobs:
       - name: Check checkout is unchanged
         env:
           QUOTA: ${{ steps.run.outputs.quota }}
-        run: bash "$AGENT_SCRIPTS/scripts/agents/check_checkout.sh"
+        run: bash "$AGENT_SCRIPTS/.github/scripts/check_checkout.sh"
 
       # Footer: the model, its variant and the skill, so a reader can map the
       # verdict to the rules that produced it. Then the title goes first.
@@ -348,7 +348,7 @@ jobs:
   # expression from implying `success()`, so a quota skip still reaches the
   # comment steps below. The checkout is the PR head's (same-repo PRs only,
   # like the agent job): the posting logic is the shared, tested
-  # scripts/agents/post_comment.py.
+  # .github/scripts/post_comment.py.
   post:
     needs: [resolve, mutate, quota-probe]
     # Also runs for the strategy-integration skip: the agent job is `skipped`
@@ -376,10 +376,10 @@ jobs:
           set -euo pipefail
           dest="$RUNNER_TEMP/agent-scripts"
           mkdir -p "$dest"
-          if git cat-file -e "${BASE_SHA}:scripts/agents/post_comment.py" 2>/dev/null; then
-            git archive "$BASE_SHA" scripts/agents | tar -x -C "$dest"
+          if git cat-file -e "${BASE_SHA}:.github/scripts/post_comment.py" 2>/dev/null; then
+            git archive "$BASE_SHA" .github/scripts | tar -x -C "$dest"
           else
-            git archive HEAD scripts/agents | tar -x -C "$dest"
+            git archive HEAD .github/scripts | tar -x -C "$dest"
           fi
           echo "AGENT_SCRIPTS=$dest" >> "$GITHUB_ENV"
 
@@ -393,7 +393,7 @@ jobs:
           BASE_SHA: ${{ needs.resolve.outputs.base }}
           HEAD_SHA: ${{ needs.resolve.outputs.head }}
         run: |
-          python3 "$AGENT_SCRIPTS/scripts/agents/quota_comment.py" --stage mutation --when probe > comment.md
+          python3 "$AGENT_SCRIPTS/.github/scripts/quota_comment.py" --stage mutation --when probe > comment.md
           cat comment.md >> "$GITHUB_STEP_SUMMARY"
 
       # The label-skip path has no agent artifact either: the agent job never
@@ -405,7 +405,7 @@ jobs:
           HEAD_SHA: ${{ needs.resolve.outputs.head }}
           SKILL_PATH: ${{ env.SKILL_PATH }}
         run: |
-          python3 "$AGENT_SCRIPTS/scripts/agents/label_skip_comment.py" --stage mutation > comment.md
+          python3 "$AGENT_SCRIPTS/.github/scripts/label_skip_comment.py" --stage mutation > comment.md
           cat comment.md >> "$GITHUB_STEP_SUMMARY"
 
       - uses: actions/download-artifact@9000827ccba6bdab643e8b6fd33ac0654aef8333 # v8.0.2
@@ -425,4 +425,4 @@ jobs:
           PR_NUMBER: ${{ needs.resolve.outputs.number }}
           HEAD_SHA: ${{ needs.resolve.outputs.head }}
           QUOTA_SKIP: ${{ needs.mutate.outputs.quota == 'true' || needs.quota-probe.outputs.available == 'false' }}
-        run: python3 "$AGENT_SCRIPTS/scripts/agents/post_comment.py" --stage mutation --marker '<!-- actions-mutation-testing -->'
+        run: python3 "$AGENT_SCRIPTS/.github/scripts/post_comment.py" --stage mutation --marker '<!-- actions-mutation-testing -->'

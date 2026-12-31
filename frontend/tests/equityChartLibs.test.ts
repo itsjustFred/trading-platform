@@ -15,6 +15,8 @@ import {
   seriesWindow,
 } from "../src/lib/benchmarkSelect.ts";
 
+import { normalizeEquitySeries } from "../src/ui/charts/equitySeries.ts";
+
 const pts = (...v: number[]) => v.map((equity, i) => ({ time: 86400 * i, equity }));
 
 test("drawdownSeries percent: first point 0, new peaks reset to 0", () => {
@@ -79,4 +81,66 @@ test("benchmarkReturnPct and formatSignedPct", () => {
 test("seriesWindow", () => {
   assert.deepEqual(seriesWindow(pts(1, 2, 3)), { start: "1970-01-01", end: "1970-01-03" });
   assert.deepEqual(seriesWindow([]), { start: "", end: "" });
+});
+
+/** What the chart did for every input before the one-pass version. */
+function normalizedByMap(points: ReadonlyArray<{ time?: unknown; equity?: unknown } | null>) {
+  const byTime = new Map<number, number>();
+  for (const point of points) {
+    const time = Number(point?.time);
+    const equity = Number(point?.equity);
+    if (Number.isFinite(time) && Number.isFinite(equity)) byTime.set(Math.trunc(time), equity);
+  }
+  return [...byTime.entries()].sort((a, b) => a[0] - b[0]).map(([time, equity]) => ({ time, equity }));
+}
+
+test("normalizeEquitySeries keeps the last value per second, sorted, finite only", () => {
+  const cases: Array<Array<{ time?: unknown; equity?: unknown } | null>> = [
+    [],
+    [{ time: 1, equity: 5 }],
+    [{ time: 1.2, equity: 5 }, { time: 1.9, equity: 6 }, { time: 2, equity: 7 }],
+    [{ time: 3, equity: 1 }, { time: 1, equity: 2 }, { time: 3, equity: 3 }],
+    [{ time: 1, equity: 1 }, { time: 2, equity: 2 }, { time: 1, equity: 3 }],
+    [{ time: 1, equity: Number.NaN }, null, {}, { time: "4", equity: "8" }, { time: Infinity, equity: 1 }],
+    [{ time: 5, equity: 1 }, { time: 5, equity: undefined }, { time: 6, equity: null }],
+    [{ time: -0.5, equity: 1 }, { time: 0, equity: 2 }, { time: 0.5, equity: -0 }],
+  ];
+  let seed = 7;
+  const random = () => (seed = (seed * 48271) % 2147483647) / 2147483647;
+  for (let round = 0; round < 300; round += 1) {
+    let time = 0;
+    const back = round % 3 === 0 ? 0.1 : 0;
+    cases.push(
+      Array.from({ length: 1 + Math.floor(random() * 30) }, () => {
+        time += random() < back ? -2 * random() : random() * 1.5;
+        return { time, equity: random() < 0.05 ? Number.NaN : random() * 100 };
+      }),
+    );
+  }
+  for (const points of cases) {
+    const before = structuredClone(points);
+    const actual = normalizeEquitySeries(points as never);
+    assert.deepStrictEqual(actual, normalizedByMap(points));
+    assert.deepStrictEqual(points, before, "the input stays as it is");
+  }
+  assert.deepEqual(normalizeEquitySeries(null), []);
+});
+
+test("normalizeEquitySeries builds no Map for a sorted curve", () => {
+  const RealMap = globalThis.Map;
+  let maps = 0;
+  globalThis.Map = class<K, V> extends RealMap<K, V> {
+    constructor() {
+      super();
+      maps += 1;
+    }
+  } as MapConstructor;
+  try {
+    normalizeEquitySeries(pts(1, 2, 3));
+    assert.equal(maps, 0);
+    normalizeEquitySeries([...pts(1, 2, 3)].reverse());
+    assert.equal(maps, 1);
+  } finally {
+    globalThis.Map = RealMap;
+  }
 });
