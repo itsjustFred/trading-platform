@@ -175,3 +175,34 @@ def test_times_are_read_as_before(value, expected: float | None) -> None:
     parsed = portfolio_optimizer._try_parse_time_to_ts(value)
     assert parsed == expected
     assert parsed is None or type(parsed) is float
+
+
+def test_a_single_row_matrix_scores_as_a_book_without_a_curve() -> None:
+    """A one-row book has no curve and keeps the degenerate ``(0.0, 1.0)`` of
+    :func:`_portfolio_sharpe_from_weights`; the reused normalized matrix must
+    not let it through as a book with no drawdown."""
+    matrix = np.array([[100.0, 100.0]])
+    weights = np.array([0.5, 0.5])
+    assert portfolio_optimizer._portfolio_sharpe_from_weights(weights, matrix) == (0.0, 1.0)
+    objective = _build_objective(["a", "b"], matrix, np.zeros((0, 2)))
+    trial = optuna.trial.FixedTrial({"weight_0": 0.5, "weight_1": 0.5})
+    # sharpe 0.0, no diversification penalty (weights are 0.5/0.5 of eye(2)) and
+    # the #87 drawdown penalty 3 * (1.0 - 0.3); the objective returns -score.
+    assert objective(trial) == pytest.approx(2.1)
+
+
+def test_a_book_that_meets_its_target_exactly_is_reported_as_meeting_it() -> None:
+    result, _ = portfolio_optimizer._build_optimization_result(
+        ["a", "b"],
+        np.array([0.5, 0.5]),
+        1.25,
+        0.1,
+        np.eye(2),
+        10,
+        None,
+        None,
+        (None, None),
+        target_sharpe=1.25,
+    )
+    assert result["target_shortfall"] == 0.0
+    assert result["target_met"] is True
