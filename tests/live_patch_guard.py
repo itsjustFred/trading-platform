@@ -59,16 +59,28 @@ and re-scanning the repo per test would cost minutes per run.
 The accepted assumption is that a source file rewritten mid-session keeps the
 old read set until the process restarts - ``TP_LIVE_PATCH_GUARD_RESCAN=1``
 forces a re-scan for interactive use.
+
+What one file contributes is also kept on disk between runs (:class:`_ScanCache`),
+because parsing and walking the whole repo costs about ten seconds of CPU in every
+pytest process that needs it. An entry is used only while the file's content, the set
+of source files, the module aliases and this scanner are all unchanged, so a cached
+answer equals a fresh one. CI starts without a cache and always scans.
 """
 
 from __future__ import annotations
 
 import ast
+import contextlib
 import functools
+import hashlib
 import importlib
 import inspect
+import json
 import os
+import pwd
 import sys
+import tempfile
+import time
 import warnings
 from pathlib import Path
 from types import ModuleType
@@ -79,6 +91,7 @@ from _pytest.compat import NOTSET as _OMITTED
 
 _GUARDED_PREFIXES = ("live_runner.", "viewer.")
 _GUARDED_TOP_LEVEL = {"live_runner", "viewer"}
+_RESCAN_ENV = "TP_LIVE_PATCH_GUARD_RESCAN"
 _OPAQUE_ALL: Any = object()  # sentinel: an unparseable reader could read anything
 _REPO_ROOT = Path(__file__).resolve().parents[1]
 # Directories never descended into while probing for Python sources (mirrors
@@ -281,6 +294,98 @@ def _is_module_path(dotted: str) -> bool:
     ).is_file()
 
 
+_CACHE_MAX_AGE_SECONDS = 14 * 24 * 3600
+
+
+def _cache_dir() -> Path | None:
+    # Not in the checkout: agent worktrees can lie inside the real DATA_DIR, where the
+    # sandbox refuses every write. The home directory comes from the user database because
+    # conftest points HOME at a directory that is thrown away with the session. Checkouts
+    # share the cache; every entry is keyed by content, so they cannot mislead each other.
+    try:
+        home = pwd.getpwuid(os.getuid()).pw_dir
+    except KeyError:  # a container uid without a user entry
+        return None
+    return Path(home) / ".cache" / "tp-live-patch-guard"
+
+
+def _cache_is_allowed(directory: Path) -> bool:
+    """Whether the sandbox lets this process write there; a refused try fails the session."""
+    conftest = sys.modules.get("tests.conftest")
+    return conftest is None or conftest._real_data_dir_violation(directory) is None
+
+
+def _file_set_digest(files: list[Path]) -> str:
+    """Which source files exist: ``_is_module_path`` answers depend on it."""
+    names = sorted(path.relative_to(_REPO_ROOT).as_posix() for path in files)
+    return hashlib.sha256("\n".join(names).encode()).hexdigest()
+
+
+class _ScanCache:
+    """Per-file scan results on disk, keyed by everything they depend on.
+
+    ``context`` and this scanner's own source select the cache file; inside it each
+    entry carries the content hash of the file it describes.
+    Any problem with it - unreadable, malformed, not writable - means a fresh scan,
+    never a failure.
+    """
+
+    def __init__(self, kind: str, *context: str) -> None:
+        digest = hashlib.sha256(Path(__file__).read_bytes())
+        for part in (sys.version, *context):
+            digest.update(b"\0" + part.encode())
+        directory = _cache_dir()
+        self._writable = directory is not None and _cache_is_allowed(directory)
+        self._path = (directory or Path()) / f"{kind}-{digest.hexdigest()}.json"
+        self._entries: dict[str, list[Any]] = {}
+        self._hashes: dict[Path, str] = {}
+        self._changed = False
+        if os.environ.get(_RESCAN_ENV) or not self._writable:
+            return
+        with contextlib.suppress(OSError, ValueError):
+            loaded = json.loads(self._path.read_text(encoding="utf-8"))
+            if isinstance(loaded, dict):
+                self._entries = loaded
+
+    def _hash(self, path: Path) -> str:
+        if path not in self._hashes:
+            self._hashes[path] = hashlib.sha256(path.read_bytes()).hexdigest()
+        return self._hashes[path]
+
+    def get(self, path: Path) -> list[Any] | None:
+        entry = self._entries.get(path.relative_to(_REPO_ROOT).as_posix())
+        try:
+            if entry is not None and entry[0] == self._hash(path):
+                return entry[1]
+        except (OSError, LookupError, TypeError):
+            pass
+        return None
+
+    def put(self, path: Path, result: list[Any]) -> None:
+        with contextlib.suppress(OSError):
+            self._entries[path.relative_to(_REPO_ROOT).as_posix()] = [self._hash(path), result]
+            self._changed = True
+
+    def save(self) -> None:
+        """Write new entries atomically: xdist workers write at the same time."""
+        if not self._changed or not self._writable:
+            return
+        with contextlib.suppress(OSError):
+            self._path.parent.mkdir(parents=True, exist_ok=True)
+            handle, temporary = tempfile.mkstemp(dir=self._path.parent, suffix=".tmp")
+            try:
+                with os.fdopen(handle, "w", encoding="utf-8") as stream:
+                    json.dump(self._entries, stream)
+                os.replace(temporary, self._path)
+            except BaseException:
+                os.unlink(temporary)
+                raise
+            oldest = time.time() - _CACHE_MAX_AGE_SECONDS
+            for stale in self._path.parent.iterdir():
+                if stale.stat().st_mtime < oldest:
+                    stale.unlink()
+
+
 # ``{owner_module}.{local_name} -> target module`` for every guarded-module
 # attribute that is itself a module object. The router split binds sibling
 # modules as attributes (``http_helpers.legacy_viewer`` is ``viewer.core``,
@@ -300,49 +405,66 @@ def _collect_module_attr_aliases() -> dict[str, str]:
     included for the same over-approximation reason as ``_collect_imports``.
     """
     aliases: dict[str, str] = {}
-    for path in _iter_source_files():
+    files = _iter_source_files()
+    cache = _ScanCache("aliases", _file_set_digest(files))
+    for path in files:
         try:
             module_name = _module_dotted_name(path)
         except ValueError:
             continue
         if not _is_guarded_module(module_name):
             continue
-        package = _package_of(path)
-        try:
-            tree = ast.parse(path.read_text(encoding="utf-8"), filename=str(path))
-        except (OSError, SyntaxError, ValueError):
-            continue  # _scan_file reports the file as opaque anyway
-        file_aliases = _collect_imports(tree, package)
-        for node in ast.walk(tree):
-            if isinstance(node, ast.Import):
-                for alias in node.names:
-                    if alias.asname:
-                        key = f"{module_name}.{alias.asname}"
-                        if key != alias.name:
-                            aliases[key] = alias.name
-            elif isinstance(node, ast.ImportFrom):
-                module = _abs_module(node.module, node.level, package)
-                for alias in node.names:
-                    if alias.name == "*":
-                        continue
-                    absolute = f"{module}.{alias.name}" if module else alias.name
-                    if _is_module_path(absolute):
-                        local = alias.asname or alias.name
-                        key = f"{module_name}.{local}"
-                        if key != absolute:
-                            aliases[key] = absolute
-            elif (
-                isinstance(node, ast.Assign)
-                and len(node.targets) == 1
-                and isinstance(node.targets[0], ast.Name)
-            ):
-                # ``local = some.module`` binds a module object the same way
-                # an import alias does.
-                dotted = _resolve_dotted(node.value, file_aliases)
-                if dotted and _is_module_path(dotted):
-                    key = f"{module_name}.{node.targets[0].id}"
-                    if key != dotted:
-                        aliases[key] = dotted
+        cached = cache.get(path)
+        if cached is None:
+            found = _module_attr_aliases_of(path, module_name)
+            if found is None:
+                continue  # _scan_file reports the file as opaque anyway
+            cached = [found]
+            cache.put(path, cached)
+        aliases.update(cached[0])
+    cache.save()
+    return aliases
+
+
+def _module_attr_aliases_of(path: Path, module_name: str) -> dict[str, str] | None:
+    """The aliases one guarded module defines; ``None`` when it cannot be parsed."""
+    aliases: dict[str, str] = {}
+    package = _package_of(path)
+    try:
+        tree = ast.parse(path.read_text(encoding="utf-8"), filename=str(path))
+    except (OSError, SyntaxError, ValueError):
+        return None
+    file_aliases = _collect_imports(tree, package)
+    for node in ast.walk(tree):
+        if isinstance(node, ast.Import):
+            for alias in node.names:
+                if alias.asname:
+                    key = f"{module_name}.{alias.asname}"
+                    if key != alias.name:
+                        aliases[key] = alias.name
+        elif isinstance(node, ast.ImportFrom):
+            module = _abs_module(node.module, node.level, package)
+            for alias in node.names:
+                if alias.name == "*":
+                    continue
+                absolute = f"{module}.{alias.name}" if module else alias.name
+                if _is_module_path(absolute):
+                    local = alias.asname or alias.name
+                    key = f"{module_name}.{local}"
+                    if key != absolute:
+                        aliases[key] = absolute
+        elif (
+            isinstance(node, ast.Assign)
+            and len(node.targets) == 1
+            and isinstance(node.targets[0], ast.Name)
+        ):
+            # ``local = some.module`` binds a module object the same way
+            # an import alias does.
+            dotted = _resolve_dotted(node.value, file_aliases)
+            if dotted and _is_module_path(dotted):
+                key = f"{module_name}.{node.targets[0].id}"
+                if key != dotted:
+                    aliases[key] = dotted
     return aliases
 
 
@@ -539,7 +661,6 @@ def _scan_file(path: Path) -> tuple[set[str], set[str], set[str]]:
 
 _REPO_READS: tuple[frozenset[str], frozenset[str], frozenset[str]] | None = None
 _UNPARSEABLE: frozenset[str] = frozenset()
-_RESCAN_ENV = "TP_LIVE_PATCH_GUARD_RESCAN"
 
 
 def _repo_reads() -> tuple[frozenset[str], frozenset[str], frozenset[str]]:
@@ -559,13 +680,25 @@ def _repo_reads() -> tuple[frozenset[str], frozenset[str], frozenset[str]]:
     nested_from_reads: set[str] = set()
     opaque: set[str] = set()
     unparseable: set[str] = set()
-    for path in _iter_source_files():
-        reads, from_reads, op = _scan_file(path)
+    files = _iter_source_files()
+    cache = _ScanCache(
+        "reads", _file_set_digest(files), json.dumps(_MODULE_ATTR_ALIASES, sort_keys=True)
+    )
+    for path in files:
+        cached = cache.get(path)
+        if cached is not None:
+            reads, from_reads, op = (set(names) for names in cached)
+        else:
+            reads, from_reads, op = _scan_file(path)
+            # An unparseable file is never cached: it has to warn on every run.
+            if _OPAQUE_ALL not in op:
+                cache.put(path, [sorted(reads), sorted(from_reads), sorted(op)])
         attribute_reads |= reads
         nested_from_reads |= from_reads
         opaque |= op
         if _OPAQUE_ALL in op:
             unparseable.add(str(path))
+    cache.save()
     _UNPARSEABLE = frozenset(unparseable)
     _REPO_READS = (
         frozenset(attribute_reads),

@@ -64,7 +64,7 @@ jobs:
       # pins next to OPENCODE_VERSION - the same pinned-binary pattern as
       # gitleaks and actionlint. npm's global install is not used: it resolves
       # transitive dependencies with no lockfile. This is the inline copy of
-      # scripts/agents/install_opencode.sh - the probe runs without a
+      # .github/scripts/install_opencode.sh - the probe runs without a
       # checkout, so it cannot call it; the contract test asserts the two
       # stay identical.
       - name: Install opencode CLI
