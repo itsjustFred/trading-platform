@@ -81,6 +81,7 @@ import pwd
 import sys
 import tempfile
 import time
+import unicodedata
 import warnings
 from pathlib import Path
 from types import ModuleType
@@ -211,7 +212,85 @@ def _abs_module(module: str | None, level: int, package: str) -> str:
     return ".".join(parts)
 
 
-def _collect_imports(tree: ast.AST, package: str) -> dict[str, str]:
+class _Survey:
+    """Everything the scan needs from one syntax tree, collected in one walk.
+
+    The walk visits nodes in ``ast.walk`` order, because a later import of the
+    same local name replaces an earlier one. ``statements_only`` skips the
+    expressions: ``bindings`` is complete, ``reads`` stays empty.
+    """
+
+    def __init__(self, tree: ast.AST, *, statements_only: bool = False) -> None:
+        walked = _STATEMENT_NODES if statements_only else _WALKED_FIELDS
+        #: Imports and single-name assignments, each with "inside a function".
+        self.bindings: list[tuple[ast.Import | ast.ImportFrom | ast.Assign, bool]] = []
+        #: ``(function name, returned expression)``, by the innermost function.
+        self.returns: list[tuple[str, ast.expr]] = []
+        #: Possible reads. Left out are the values of assignments outside any
+        #: function: ``X = module.attr`` binds the value once at import time -
+        #: the same snapshot semantics as a top-level ``from module import
+        #: attr``, which ``_nested_from_imports`` excludes. The rebound local is
+        #: what call sites use, so such a read must not keep a patch "live". A
+        #: ``Lambda`` in the value counts: it runs at call time.
+        self.reads: list[ast.Attribute | ast.Subscript | ast.Call] = []
+
+        queue: list[tuple[ast.AST, bool, bool, str | None]] = [(tree, False, False, None)]
+        for node, in_function, snapshot, owner in queue:
+            snapshot_value = None
+            if isinstance(node, _READ_NODES):
+                if not snapshot:
+                    self.reads.append(node)
+            elif isinstance(node, _FUNCTION_NODES):
+                in_function, owner = True, node.name
+            elif isinstance(node, (ast.Assign, ast.AnnAssign, ast.AugAssign)):
+                if not in_function:
+                    snapshot_value = node.value
+                if (
+                    isinstance(node, ast.Assign)
+                    and len(node.targets) == 1
+                    and isinstance(node.targets[0], ast.Name)
+                ):
+                    self.bindings.append((node, in_function))
+            elif isinstance(node, (ast.Import, ast.ImportFrom)):
+                self.bindings.append((node, in_function))
+            elif isinstance(node, ast.Return):
+                if owner is not None and node.value is not None:
+                    self.returns.append((owner, node.value))
+            elif isinstance(node, ast.Lambda):
+                snapshot = False
+            elif isinstance(node, ast.ClassDef):
+                owner = None
+            for field in _WALKED_FIELDS[type(node)]:
+                child = getattr(node, field, None)
+                for item in child if type(child) is list else (child,):
+                    if type(item) in walked:
+                        queue.append(  # noqa: PERF401 - most fields hold one node
+                            (item, in_function, snapshot or item is snapshot_value, owner)
+                        )
+
+
+def _node_types(base: type[ast.AST]) -> set[type[ast.AST]]:
+    return {base}.union(*(_node_types(kind) for kind in base.__subclasses__()))
+
+
+_READ_NODES = (ast.Attribute, ast.Subscript, ast.Call)
+# Names, constants and the like: nothing below them is of interest.
+_LEAF_NODES = (
+    ast.Name,
+    ast.Constant,
+    ast.expr_context,
+    ast.operator,
+    ast.cmpop,
+    ast.boolop,
+    ast.unaryop,
+)
+_WALKED_FIELDS = {
+    kind: kind._fields for kind in _node_types(ast.AST) if not issubclass(kind, _LEAF_NODES)
+}
+_STATEMENT_NODES = frozenset(kind for kind in _WALKED_FIELDS if not issubclass(kind, ast.expr))
+
+
+def _collect_imports(survey: _Survey, package: str) -> dict[str, str]:
     """``local name -> absolute module path`` for every import in the file.
 
     Function-scoped imports are included on purpose: treating them as
@@ -220,7 +299,7 @@ def _collect_imports(tree: ast.AST, package: str) -> dict[str, str]:
     """
     aliases: dict[str, str] = {}
 
-    for node in ast.walk(tree):
+    for node, _in_function in survey.bindings:
         if isinstance(node, ast.Import):
             for alias in node.names:
                 if alias.asname:
@@ -239,7 +318,7 @@ def _collect_imports(tree: ast.AST, package: str) -> dict[str, str]:
     return aliases
 
 
-def _nested_from_imports(tree: ast.AST, package: str) -> tuple[set[str], set[str]]:
+def _nested_from_imports(survey: _Survey, package: str) -> tuple[set[str], set[str]]:
     """(reads, opaque) for ``from X import Y`` inside function bodies.
 
     A from-import at module level binds at import time, so patching the source
@@ -250,10 +329,8 @@ def _nested_from_imports(tree: ast.AST, package: str) -> tuple[set[str], set[str
     reads: set[str] = set()
     opaque: set[str] = set()
 
-    def visit(node: ast.AST, in_function: bool) -> None:
-        if isinstance(node, _FUNCTION_NODES):
-            in_function = True
-        elif isinstance(node, ast.ImportFrom) and in_function:
+    for node, in_function in survey.bindings:
+        if in_function and isinstance(node, ast.ImportFrom):
             module = _abs_module(node.module, node.level, package)
             for alias in node.names:
                 if alias.name == "*":
@@ -263,10 +340,6 @@ def _nested_from_imports(tree: ast.AST, package: str) -> tuple[set[str], set[str
                 absolute = f"{module}.{alias.name}" if module else alias.name
                 if _has_guarded_prefix(absolute):
                     reads.add(absolute)
-        for child in ast.iter_child_nodes(node):
-            visit(child, in_function)
-
-    visit(tree, False)
     return reads, opaque
 
 
@@ -434,8 +507,9 @@ def _module_attr_aliases_of(path: Path, module_name: str) -> dict[str, str] | No
         tree = ast.parse(path.read_text(encoding="utf-8"), filename=str(path))
     except (OSError, SyntaxError, ValueError):
         return None
-    file_aliases = _collect_imports(tree, package)
-    for node in ast.walk(tree):
+    survey = _Survey(tree, statements_only=True)
+    file_aliases = _collect_imports(survey, package)
+    for node, _in_function in survey.bindings:
         if isinstance(node, ast.Import):
             for alias in node.names:
                 if alias.asname:
@@ -453,11 +527,7 @@ def _module_attr_aliases_of(path: Path, module_name: str) -> dict[str, str] | No
                     key = f"{module_name}.{local}"
                     if key != absolute:
                         aliases[key] = absolute
-        elif (
-            isinstance(node, ast.Assign)
-            and len(node.targets) == 1
-            and isinstance(node.targets[0], ast.Name)
-        ):
+        elif isinstance(node.targets[0], ast.Name):
             # ``local = some.module`` binds a module object the same way
             # an import alias does.
             dotted = _resolve_dotted(node.value, file_aliases)
@@ -505,59 +575,7 @@ def _has_guarded_prefix(dotted: str) -> bool:
     return dotted.startswith(_GUARDED_PREFIXES)
 
 
-def _function_return_values(func: ast.AST) -> list[ast.expr]:
-    """``return`` expressions belonging to ``func`` itself (not nested defs)."""
-    values: list[ast.expr] = []
-
-    def visit(node: ast.AST) -> None:
-        for child in ast.iter_child_nodes(node):
-            if isinstance(child, (_FUNCTION_NODES, ast.ClassDef, ast.Lambda)):
-                continue
-            if isinstance(child, ast.Return) and child.value is not None:
-                values.append(child.value)
-            else:
-                visit(child)
-
-    visit(func)
-    return values
-
-
-def _snapshot_read_ids(tree: ast.AST) -> set[int]:
-    """Node ids inside module-level assignment values.
-
-    ``X = module.attr`` at module scope binds the value once at import time -
-    the same snapshot semantics as a top-level ``from module import attr``,
-    which ``_nested_from_imports`` already excludes. Reads inside the RHS
-    must not keep a patch on ``module.attr`` "live": the rebound local is
-    what call sites actually use. ``Lambda`` bodies are pruned because they
-    evaluate at call time, not at the assignment.
-    """
-    ids: set[int] = set()
-
-    def mark(node: ast.AST) -> None:
-        if isinstance(node, ast.Lambda):
-            return
-        ids.add(id(node))
-        for child in ast.iter_child_nodes(node):
-            mark(child)
-
-    def visit(node: ast.AST, in_function: bool) -> None:
-        if isinstance(node, _FUNCTION_NODES):
-            in_function = True
-        elif (
-            isinstance(node, (ast.Assign, ast.AnnAssign, ast.AugAssign))
-            and not in_function
-            and getattr(node, "value", None) is not None
-        ):
-            mark(node.value)
-        for child in ast.iter_child_nodes(node):
-            visit(child, in_function)
-
-    visit(tree, False)
-    return ids
-
-
-def _module_getters(tree: ast.AST, aliases: dict[str, str]) -> dict[str, set[str]]:
+def _module_getters(survey: _Survey, aliases: dict[str, str]) -> dict[str, set[str]]:
     """``name -> {module paths}`` for functions returning a guarded module.
 
     The split's lazy getters (``_helpers()``, ``_live_router()``,
@@ -566,15 +584,27 @@ def _module_getters(tree: ast.AST, aliases: dict[str, str]) -> dict[str, set[str
     ``viewer.http_helpers._foo`` that a plain attribute scan cannot see.
     """
     getters: dict[str, set[str]] = {}
-    for node in ast.walk(tree):
-        if isinstance(node, _FUNCTION_NODES):
-            for value in _function_return_values(node):
-                dotted = _resolve_dotted(value, aliases)
-                if dotted:
-                    dotted = _rewrite_module_aliases(dotted)
-                    if _has_guarded_prefix(dotted) and _is_module_path(dotted):
-                        getters.setdefault(node.name, set()).add(dotted)
+    for name, value in survey.returns:
+        dotted = _resolve_dotted(value, aliases)
+        if dotted:
+            dotted = _rewrite_module_aliases(dotted)
+            if _has_guarded_prefix(dotted) and _is_module_path(dotted):
+                getters.setdefault(name, set()).add(dotted)
     return getters
+
+
+def _may_name_a_guarded_module(source: str, package: str) -> bool:
+    """Whether a file can hold a read at all; most cannot.
+
+    A read is found through the name of a guarded package, so the name has to be
+    in the text. Files inside a guarded package can leave it out (relative
+    imports). Python also accepts other spellings of the letters in a name.
+    """
+    if package.split(".")[0] in _GUARDED_TOP_LEVEL:
+        return True
+    if not source.isascii():
+        source = unicodedata.normalize("NFKC", source)
+    return any(name in source for name in _GUARDED_TOP_LEVEL)
 
 
 def _scan_file(path: Path) -> tuple[set[str], set[str], set[str]]:
@@ -582,8 +612,10 @@ def _scan_file(path: Path) -> tuple[set[str], set[str], set[str]]:
     attribute_reads: set[str] = set()
     nested_from_reads: set[str] = set()
     opaque: set[str] = set()
+    package = _package_of(path)
     try:
-        tree = ast.parse(path.read_text(encoding="utf-8"), filename=str(path))
+        source = path.read_text(encoding="utf-8")
+        tree = ast.parse(source, filename=str(path))
     except (OSError, SyntaxError, ValueError) as exc:
         # An unreadable reader could read any guarded name: treat the
         # whole guard as unable to prove anything rather than report false
@@ -595,16 +627,15 @@ def _scan_file(path: Path) -> tuple[set[str], set[str], set[str]]:
         )
         return attribute_reads, nested_from_reads, {_OPAQUE_ALL}
 
-    package = _package_of(path)
-    aliases = _collect_imports(tree, package)
-    getters = _module_getters(tree, aliases)
-    snapshot_ids = _snapshot_read_ids(tree)
-    nested_from_reads, star_opaque = _nested_from_imports(tree, package)
+    if not _may_name_a_guarded_module(source, package):
+        return attribute_reads, nested_from_reads, opaque
+    survey = _Survey(tree)
+    aliases = _collect_imports(survey, package)
+    getters = _module_getters(survey, aliases)
+    nested_from_reads, star_opaque = _nested_from_imports(survey, package)
     opaque |= star_opaque
 
-    for node in ast.walk(tree):
-        if id(node) in snapshot_ids:
-            continue
+    for node in survey.reads:
         if isinstance(node, ast.Attribute) and isinstance(node.ctx, ast.Load):
             if (
                 isinstance(node.value, ast.Call)
@@ -743,7 +774,7 @@ def _module_own_reads(
     A ``Name`` load only counts inside a function or lambda body: a
     module-level load (``LOGS_DIR = LOG_DIR``, ``os.environ.setdefault(
     "DATA_DIR", str(DATA_DIR))``) binds its value once at import - the same
-    snapshot rule ``_snapshot_read_ids`` applies to other modules' reads.
+    snapshot rule ``_Survey.reads`` applies to other modules' reads.
     Decorators, bases, defaults and annotations stay counted: they sit on
     the ``def``/``class`` line, so a patch there is ambiguous rather than
     provably dead.
