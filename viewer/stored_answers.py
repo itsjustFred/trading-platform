@@ -62,7 +62,7 @@ def _answer(backtest_id: str, name: object, model: Any, build: Callable[[], Any]
     revision = backtest_store.load_backtest_revision(backtest_id)
     key = (str(db_core.get_engine().url), backtest_id, name)
     with _ANSWERS_LOCK:
-        kept = _ANSWERS.get(key)
+        kept = None if name is None else _ANSWERS.get(key)
         if kept is not None and revision is not None and kept.revision == revision:
             _ANSWERS.move_to_end(key)
             return kept
@@ -72,7 +72,7 @@ def _answer(backtest_id: str, name: object, model: Any, build: Callable[[], Any]
     etag = f'W/"{hashlib.sha256(body).hexdigest()[:32]}"'
     answer = _Answer(revision, etag, gzip.compress(body, 6, mtime=0))
     # Without a stored row the answer came from a JSON file, whose changes nobody tracks here.
-    if revision is not None:
+    if revision is not None and name is not None:
         _keep(key, answer)
     return answer
 
@@ -103,7 +103,8 @@ def answer_for_stored_backtest(
     """``build()`` as JSON of the type ``model``, or an empty 304 when the browser has it.
 
     ``name`` tells the answers of one backtest apart and has to hold every parameter that
-    ``build`` uses. ``build`` may depend on nothing but the stored backtest. Reads the store, so
+    ``build`` uses, and the state of anything it reads besides the stored backtest; with
+    ``None`` the answer is not kept. Reads the store, so
     it belongs in a worker thread.
     """
     answer = _answer(backtest_id, name, model, build)

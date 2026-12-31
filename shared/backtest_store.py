@@ -1345,6 +1345,28 @@ _BACKTEST_REVISION_QUERIES = (
 )
 
 
+_BACKTEST_OVERLAY_QUERIES = (
+    text("SELECT id, trade_nr, type, data FROM drawings WHERE backtest_id = :id ORDER BY id"),
+    text("SELECT id, series_nr, data FROM indicators WHERE backtest_id = :id ORDER BY id"),
+)
+
+
+def load_backtest_overlay_revision(backtest_id: str) -> str:
+    """A hash of the stored drawings and indicators, which `load_backtest_revision` leaves out.
+
+    Reads their whole text, so every change counts, but parses none of it.
+    """
+    init_db()
+    digest = hashlib.sha256()
+    with get_session() as session:
+        connection = session.connection()
+        for query in _BACKTEST_OVERLAY_QUERIES:
+            for row in connection.execute(query, {"id": backtest_id}):
+                digest.update(repr(tuple(row)).encode())
+            digest.update(b"|")
+    return digest.hexdigest()
+
+
 def load_backtest_revision(backtest_id: str) -> str | None:
     """A value that changes when the stored backtest changes; ``None`` without a stored row.
 
@@ -1380,6 +1402,16 @@ def load_backtest_trades_page(backtest_id: str, *, offset: int, limit: int) -> l
             _trade_rows_query(backtest_id).offset(min(offset, _SQLITE_MAX_INT)).limit(limit)
         ).all()
     return _build_backtest_trades(rows)
+
+
+def load_backtest_trade_symbols(backtest_id: str) -> list[str]:
+    """The symbols of the stored trades, sorted; without reading the trades."""
+    init_db()
+    with get_session() as session:
+        rows = session.execute(
+            select_columns(TradeRecord.symbol).where(TradeRecord.backtest_id == backtest_id).distinct()
+        ).all()
+    return sorted(symbol for (symbol,) in rows if symbol)
 
 
 def load_backtest_result(
