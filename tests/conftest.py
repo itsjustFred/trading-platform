@@ -1808,6 +1808,30 @@ def _live_database_namespace() -> ModuleType:
     return module
 
 
+def _schema_template(tables: tuple[str, ...]) -> Path:
+    """A closed SQLite file holding ``create_all`` of *tables* and no rows.
+
+    Creating the schema is the same work with the same result for every test,
+    so it is done once and the sandboxes start from a copy of the file. Keyed
+    by the registered tables: a test that imports another model module first
+    gets the schema that ``create_all`` would have given it.
+    """
+    from shared.db import core as _db_core
+
+    if tables not in _SCHEMA_TEMPLATES:
+        path = _SESSION_ROOT / f"schema-template-{os.getpid()}-{len(_SCHEMA_TEMPLATES)}.db"
+        engine = _db_core.create_engine(f"sqlite:///{path.as_posix()}")
+        _db_core.event.listen(engine, "connect", _db_core._configure_sqlite_connection)
+        SQLModel.metadata.create_all(engine)
+        # The last connection to close folds the WAL back into the file.
+        engine.dispose()
+        _SCHEMA_TEMPLATES[tables] = path
+    return _SCHEMA_TEMPLATES[tables]
+
+
+_SCHEMA_TEMPLATES: dict[tuple[str, ...], Path] = {}
+
+
 def _make_sandbox_db(monkeypatch, tmp_path: Path, *, create_schema: bool):
     """Build a throwaway database sandbox and restore state after.
 
@@ -1823,14 +1847,14 @@ def _make_sandbox_db(monkeypatch, tmp_path: Path, *, create_schema: bool):
     data_dir = tmp_path / "data"
     data_dir.mkdir(parents=True)
     db_path = data_dir / "backtests.db"
+    if create_schema:
+        shutil.copyfile(_schema_template(tuple(sorted(SQLModel.metadata.tables))), db_path)
 
     engine = _db_core.create_engine(
         f"sqlite:///{db_path.as_posix()}",
         connect_args={"check_same_thread": False},
     )
     _db_core.event.listen(engine, "connect", _db_core._configure_sqlite_connection)
-    if create_schema:
-        SQLModel.metadata.create_all(engine)
 
     monkeypatch.setattr(_db_core, "ENGINE", engine)
     monkeypatch.setattr(_db_core, "DB_PATH", db_path)
