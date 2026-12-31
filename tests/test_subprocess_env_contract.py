@@ -18,6 +18,8 @@ pinned in ``tests/test_suite_isolation.py``.
 from __future__ import annotations
 
 import ast
+import re
+import unicodedata
 from functools import lru_cache
 from pathlib import Path
 
@@ -396,12 +398,33 @@ def _display_path(path: Path) -> str:
         return str(path)
 
 
+#: Final names that mark a launcher whatever precedes them.
+_LAUNCHER_TAILS = _LAUNCHER_ATTR_NAMES | _ASYNCIO_SPAWN_TAILS
+
+
+def _may_start_a_process(source: str) -> bool:
+    """Whether *source* holds the words any launcher the scan can name is made of.
+
+    ``_starts_a_process`` compares names that are spelled in the file itself, the
+    target of an alias included, so a file without those words has no offender and
+    need not be parsed. NFKC first, because Python reads identifiers that way.
+    """
+    words = set(re.findall(r"\w+", unicodedata.normalize("NFKC", source)))
+    return (
+        not words.isdisjoint(_LAUNCHER_TAILS)
+        or any("fork" in word or "spawn" in word for word in map(str.lower, words))
+        or any(module in words and name in words for module, name in _SPAWN_CALLS)
+    )
+
+
 def _unsandboxed_spawn_calls(path: Path) -> list[str]:
     """Every spawn call in *path* that does not hand its child the sandboxed env."""
     try:
         source = path.read_text(encoding="utf-8")
     except OSError:  # pragma: no cover - unreadable file is reported by the scan below
         return [f"{path}: unreadable"]
+    if not _may_start_a_process(source):
+        return []
     try:
         tree = ast.parse(source)
     except SyntaxError:
@@ -650,3 +673,17 @@ def test_the_scan_rejects_a_hand_rolled_environment(tmp_path: Path) -> None:
     )
     (offender,) = _unsandboxed_spawn_calls(sample)
     assert offender.endswith(":4: subprocess.run")
+
+
+def test_no_launcher_the_scan_names_is_lost_before_the_parse(tmp_path: Path) -> None:
+    """A file is skipped unparsed only when none of the launcher words is in it."""
+    calls = [f"{module}.{name}()" for module, name in sorted(_SPAWN_CALLS)]
+    calls += [f"loop.{name}()" for name in sorted(_ASYNCIO_SPAWN_TAILS | _LAUNCHER_ATTR_NAMES)]
+    calls += ["client.respawn_all()", "ForkServer()"]
+    sample = tmp_path / "test_sample.py"
+    for call in calls:
+        sample.write_text(f"def test_starts():\n    {call}\n", encoding="utf-8")
+        assert len(_unsandboxed_spawn_calls(sample)) == 1, call
+    for module, name in sorted(_SPAWN_CALLS):
+        sample.write_text(f"from {module} import {name} as start\nstart()\n", encoding="utf-8")
+        assert len(_unsandboxed_spawn_calls(sample)) == 1, (module, name)

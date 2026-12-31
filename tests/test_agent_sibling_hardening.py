@@ -88,14 +88,14 @@ def _run(step: dict) -> str:
     return str(step.get("run", ""))
 
 
-# The shared step bodies live in scripts/agents/ now: the workflows call them by
+# The shared step bodies live in .github/scripts/ now: the workflows call them by
 # path, and the tests below either inline the script's own text (for the string
 # and executable-line assertions that used to read the step body) or rewrite the
 # call to an absolute path (for the tests that execute the body).
-AGENTS_DIR = REPO_ROOT / "scripts" / "agents"
+AGENTS_DIR = REPO_ROOT / ".github" / "scripts"
 _SCRIPT_CALL = re.compile(
     r'^(?P<interp>bash|python3)\s+(?:"\$AGENT_SCRIPTS/)?'
-    r"(?P<path>scripts/agents/[\w./-]+\.(?:sh|py))\"?\s*(?P<rest>.*)$",
+    r"(?P<path>\.github/scripts/[\w./-]+\.(?:sh|py))\"?\s*(?P<rest>.*)$",
     re.M,
 )
 
@@ -105,7 +105,7 @@ def _script_source(rel_path: str) -> str:
 
 
 def _run_source(step: dict) -> str:
-    """The step body with every scripts/agents call inlined as the script's text."""
+    """The step body with every .github/scripts call inlined as the script's text."""
 
     def inline(match: re.Match) -> str:
         return _script_source(match.group("path"))
@@ -191,7 +191,7 @@ def test_the_base_commit_guard_must_not_be_a_comment_line() -> None:
     a substring assertion over the step body cannot see. So the line is commented out in a copy of
     each workflow here and the same executable-line check runs over that copy: it fails."""
     guard = 'git cat-file -e "${BASE_SHA}^{commit}"'
-    # The guard lives in the shared scripts/agents/select_skill.sh now: one copy
+    # The guard lives in the shared .github/scripts/select_skill.sh now: one copy
     # for both siblings, so commenting it out fails both at once.
     text = (AGENTS_DIR / "select_skill.sh").read_text(encoding="utf-8")
     mutated = re.sub(rf"(?m)^(\s*){re.escape(guard)}\s*$", rf"\1# {guard}", text)
@@ -592,7 +592,7 @@ def test_the_quota_probe_gates_the_agent_job() -> None:
         )
         quota_comment = _find_step(post, r"^Write quota comment$")
         body = _run(quota_comment)
-        assert "scripts/agents/quota_comment.py" in body, (
+        assert ".github/scripts/quota_comment.py" in body, (
             f"{name}: the quota comment is not written by the shared script"
         )
         assert f"--stage {_stage(name)}" in body
@@ -839,7 +839,7 @@ def test_the_mid_run_quota_skip_reports_instead_of_failing(tmp_path) -> None:
         # The two zero-exit dead ends (no summary line, no verdict line)
         # classify the quota signature over the raw stream and stderr before
         # they fail - the cap has been seen arriving on a zero exit. The
-        # classifier is the shared scripts/agents/run_agent.sh now.
+        # classifier is the shared .github/scripts/run_agent.sh now.
         source = _run_source(step)
         dead_end_probe = 'has_quota_signature "$out.raw" "$out.stderr.final"'
         assert source.count(dead_end_probe) == 2, (
