@@ -1,4 +1,4 @@
-"""Unit tests for scripts/agents/parse_verdict.py.
+"""Unit tests for .github/scripts/parse_verdict.py.
 
 The three agent CI workflows used to each carry their own shell regex for the
 agent verdict; the copies drifted (one accepted ``Verdict: PASSed`` as PASS).
@@ -21,7 +21,7 @@ from pathlib import Path
 import pytest
 
 REPO_ROOT = Path(__file__).resolve().parents[1]
-PARSER_PATH = REPO_ROOT / "scripts" / "agents" / "parse_verdict.py"
+PARSER_PATH = REPO_ROOT / ".github" / "scripts" / "parse_verdict.py"
 
 
 def _load_parser():
@@ -72,6 +72,33 @@ def test_extract_report_drops_a_fence_before_trailing_blank_lines() -> None:
 
 def test_extract_report_is_empty_without_a_summary_line() -> None:
     assert parse_verdict.extract_report("no report here\n**Verdict: PASS**\n") == ""
+
+
+@pytest.mark.parametrize(
+    "decoy",
+    [
+        "The bot wrote **Summary:** earlier",
+        "> **Summary:** quoted",
+        "  **Summary:** indented",
+    ],
+    ids=["mid-line", "quoted", "indented"],
+)
+def test_extract_report_ignores_a_summary_line_that_is_not_at_column_zero(
+    decoy: str,
+) -> None:
+    """Only a column-0 ``**Summary:**`` line starts the report: a mid-line,
+    quoted or indented mention later in the body must not cut it off."""
+    raw = (
+        "some preamble chatter\n"
+        "**Summary:** the real report\nbody line\n"
+        f"{decoy}\n"
+        "**Verdict: PASS**\n"
+    )
+    assert parse_verdict.extract_report(raw) == (
+        "**Summary:** the real report\nbody line\n"
+        f"{decoy}\n"
+        "**Verdict: PASS**\n"
+    )
 
 
 # ---------------------------------------------------------------------------
