@@ -369,6 +369,201 @@ def test_looking_ahead_does_not_log_new_studies(caplog: pytest.LogCaptureFixture
     assert "shadow" not in caplog.text
 
 
+def test_a_worker_answers_none_when_the_run_it_measures_fails(
+    worker_env: list[optuna.Study], tmp_path: Path
+) -> None:
+    """The worker measured the failing run itself, then measured the next one.
+
+    Waiting on the pending future (not ``take``) removes the race where
+    ``take`` cancels the task before a worker thread picks it up.
+    """
+    class _Raising:
+        def measure(self) -> str:
+            raise RuntimeError("engine refused the run")
+
+    assert window_workers._answer(_Raising(), window_workers._Recorder()) is None
+
+    source = Path(optimizer_module.__file__)
+    pool = window_workers.WindowWorkers(1)
+    try:
+        _wait_for_workers(pool, 1)
+        pool.submit("bad", _run(tmp_path, symbols=["NOPE"]))
+        assert pool._pending["bad"].result(timeout=120) is None
+        assert pool.free() == 1, "the worker must survive a failed run"
+        pool.submit(
+            "good", SimpleNamespace(measure=partial(loaded_code.loaded_sha256, source))
+        )
+        answer = pool._pending["good"].result(timeout=120)
+        assert answer is not None
+        assert optimizer_module.pickle.loads(answer.outcome) == {
+            hashlib.sha256(source.read_bytes()).hexdigest()
+        }
+    finally:
+        pool.close()
+
+
+@pytest.mark.parametrize(
+    ("direction", "worst"),
+    [("maximize", 10.0), ("minimize", 50.0)],
+)
+def test_the_shadow_study_scores_the_running_trial_as_the_worst_so_far(
+    direction: str, worst: float
+) -> None:
+    study = optuna.create_study(
+        direction=direction, sampler=optuna.samplers.TPESampler(seed=3)
+    )
+    for value in (10.0, 50.0, 30.0):
+        trial = study.ask()
+        trial.suggest_int("window", 1, 100)
+        study.tell(trial, value)
+    running = study.ask()
+    running.suggest_int("window", 1, 100)
+
+    shadow = optimizer_module._shadow_study(study)
+
+    assert [trial.value for trial in shadow.trials] == [10.0, 50.0, 30.0, worst]
+    assert shadow.trials[-1].state == optuna.trial.TrialState.COMPLETE
+
+
+@pytest.mark.parametrize(
+    ("direction", "bad"),
+    [("maximize", 10.0), ("minimize", 50.0)],
+)
+def test_plan_search_tells_predicted_trials_the_worst_score(
+    direction: str,
+    bad: float,
+    tmp_path: Path,
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    """Predicted trials are told the bad score, never the best one so far."""
+    study = optuna.create_study(
+        direction=direction, sampler=optuna.samplers.TPESampler(seed=3)
+    )
+    for value in (10.0, 50.0, 30.0):
+        trial = study.ask()
+        trial.suggest_int("window", 1, 100)
+        study.tell(trial, value)
+    running = study.ask()
+    running.suggest_int("window", 1, 100)
+
+    told: list[float] = []
+    real_shadow_study = optimizer_module._shadow_study
+
+    def recording_shadow(seen: optuna.Study) -> optuna.Study:
+        shadow = real_shadow_study(seen)
+        tell = shadow.tell
+
+        def recording_tell(trial: Any, value: float) -> Any:
+            told.append(value)
+            return tell(trial, value)
+
+        shadow.tell = recording_tell  # type: ignore[method-assign]
+        return shadow
+
+    monkeypatch.setattr(optimizer_module, "_shadow_study", recording_shadow)
+    monkeypatch.setattr(optimizer_module, "DATA_DIR", tmp_path / "data")
+
+    class _Free:
+        def free(self, queued: int = 0) -> int:
+            return 1
+
+        def knows(self, key: str) -> bool:
+            return False
+
+        def submit(self, key: str, run: Any) -> None:
+            pass
+
+    runs = optimizer_module._WindowRuns()
+    runs._workers = _Free()  # type: ignore[assignment]
+
+    # Seven trials minus the four the shadow already holds: three predictions.
+    runs.plan_search(study, lambda trial: _run(tmp_path), 7)
+
+    assert told == [bad, bad, bad]
+
+
+def test_a_strategy_edit_while_a_worker_measures_is_not_served_stale(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    """The answer's key was taken before the edit, so the study re-measures."""
+    begun = threading.Event()
+    release = threading.Event()
+    worker_outcome = optimizer_module._WindowOutcome(
+        stats={"sharpe_ratio": 111.0},
+        trade_count=1,
+        subperiod_pnl={},
+        moments=None,
+        daily_observations=1,
+    )
+
+    class _BlockingWorker:
+        def wait_until_ready(self, log_level: int) -> None:
+            pass
+
+        def measure(self, run: Any) -> Any:
+            begun.set()
+            assert release.wait(60)
+            return window_workers.MeasuredRun(
+                outcome=optimizer_module.pickle.dumps(worker_outcome),
+                routing={},
+                logs=[],
+            )
+
+        def stop(self) -> None:
+            release.set()
+
+    monkeypatch.setattr(window_workers, "_Worker", _BlockingWorker)
+    monkeypatch.setattr(optimizer_module, "DATA_DIR", tmp_path / "data")
+    parent_calls: list[Any] = []
+
+    def measure(run: Any) -> Any:
+        parent_calls.append(run)
+        return optimizer_module._WindowOutcome(
+            stats={"sharpe_ratio": 222.0},
+            trade_count=1,
+            subperiod_pnl={},
+            moments=None,
+            daily_observations=1,
+        )
+
+    monkeypatch.setattr(optimizer_module, "_measure_window_run", measure)
+    runs = optimizer_module._WindowRuns()
+    pool = window_workers.WindowWorkers(1)
+    runs._workers = pool
+    try:
+        _wait_for_workers(pool, 1)
+        run = _run(tmp_path)
+        runs.plan([run])
+        assert begun.wait(60), "the worker must have begun the run"
+        (tmp_path / "strategy.py").write_text("A = 22\n", encoding="utf-8")
+        release.set()
+
+        assert runs.measure(run).stats == {"sharpe_ratio": 222.0}
+        assert len(parent_calls) == 1
+        # The re-measured outcome is the one the study keeps for this state.
+        assert runs.measure(run).stats == {"sharpe_ratio": 222.0}
+        assert len(parent_calls) == 1
+    finally:
+        pool.close()
+
+
+def test_no_worker_survives_a_study_that_raises(
+    worker_env: list[optuna.Study],
+    started: list[Any],
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    def boom(**kwargs: Any) -> Any:
+        raise RuntimeError("validation blew up")
+
+    monkeypatch.setattr(optimizer_module, "_evaluate_trials_on_validation", boom)
+
+    with pytest.raises(RuntimeError, match="validation blew up"):
+        optimizer_module.run_optimization(_config(n_trials=2, max_workers=2))
+
+    assert started
+    assert all(worker._process.poll() is not None for worker in started[0]._workers)
+
+
 def test_a_sampler_that_cannot_be_continued_only_stops_the_predictions(
     tmp_path: Path,
 ) -> None:

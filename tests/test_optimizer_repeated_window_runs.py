@@ -279,6 +279,37 @@ def test_a_price_file_replaced_without_its_manifest_is_noticed(
         assert len(measured) == expected
 
 
+def test_a_manifest_rewritten_without_its_price_files_is_noticed(
+    measured: list[Any], tmp_path: Path
+) -> None:
+    root = tmp_path / "data"
+    ohlcv_store.write_frame(
+        root,
+        "synthetic",
+        "AAA",
+        "1h",
+        _deterministic_two_sided_ohlcv(30),
+        asset_class="equities",
+    )
+    (entry,) = ohlcv_store.list_datasets(root)
+    price_file = entry.path.stat()
+    runs = optimizer_module._WindowRuns()
+    runs.measure(_run(tmp_path))
+    runs.measure(_run(tmp_path))
+    assert len(measured) == 1
+
+    manifest = ohlcv_store.manifest_path(root, "synthetic")
+    text = manifest.read_text(encoding="utf-8")
+    assert "equities" in text
+    copy = tmp_path / "manifest.tmp"
+    copy.write_text(text.replace("equities", "indices"), encoding="utf-8")
+    copy.replace(manifest)
+    assert entry.path.stat() == price_file
+    runs.measure(_run(tmp_path))
+
+    assert len(measured) == 2
+
+
 def test_a_caller_cannot_change_what_the_next_one_gets(
     measured: list[Any], tmp_path: Path
 ) -> None:

@@ -571,6 +571,41 @@ def test_run_optimization_saves_best_params_and_oos_stats(monkeypatch, tmp_path:
     assert saved_payload["test_stats"]["sharpe_ratio"] == 1.7
 
 
+def test_progress_counts_trials_without_copying_the_study(monkeypatch, tmp_path: Path):
+    """``study.trials`` deep-copies every earlier trial: once per trial is quadratic."""
+    _patch_optimizer_env(monkeypatch, tmp_path, grid_choices=[1, 2, 3, 4], pass_through_stats=True)
+    monkeypatch.setattr(
+        optimizer_module,
+        "_run_native_backtest",
+        lambda config, strategy_path: _trial_result(config, metric=1.0, trade_count=1),
+    )
+    copies: list[int] = []
+    real_get_trials = optuna.study.Study._get_trials
+
+    def get_trials(self, deepcopy=True, *args, **kwargs):
+        copies.append(1) if deepcopy else None
+        return real_get_trials(self, deepcopy, *args, **kwargs)
+
+    monkeypatch.setattr(optuna.study.Study, "_get_trials", get_trials)
+    seen: list[tuple[str, int]] = []
+    optimizer_module.run_optimization(
+        optimizer_module.OptimizationConfig(
+            base_backtest_id="base-demo",
+            target_metric="sharpe",
+            n_trials=4,
+            train_split_pct=0.7,
+            parameter_ranges={"window": {"type": "int", "min": 1, "max": 4, "step": 1}},
+        ),
+        progress_callback=lambda percent, message: seen.append((message, len(copies))),
+    )
+
+    trials = [(message, count) for message, count in seen if "✅ Trial" in message]
+    assert [message.split(" (")[0] for message, _ in trials] == [
+        f"✅ Trial {number}/4" for number in (1, 2, 3, 4)
+    ]
+    assert [count for _, count in trials] == [0, 0, 0, 0]
+
+
 def test_run_optimization_persists_raw_metric_for_risk_adjusted_objective(
     monkeypatch, tmp_path: Path
 ):
