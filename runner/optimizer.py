@@ -612,6 +612,7 @@ def _output_run_id(prefix: str, base_backtest_id: str, now: datetime) -> str:
     return stem
 
 
+@ohlcv_store.frames_kept()
 def run_optimization(
     config: OptimizationConfig,
     progress_callback: ProgressCallback | None = None,
@@ -913,7 +914,8 @@ def _run_optimization(
         return metric_value
 
     def on_trial_complete(study: optuna.Study, trial: optuna.trial.FrozenTrial) -> None:
-        completed_trials = len(study.trials)
+        # Not ``study.trials``: that copies every earlier trial after each trial.
+        completed_trials = len(study.get_trials(deepcopy=False))
         percent = completed_trials / max(config.n_trials, 1) * 100.0
         has_numeric_value = trial.value is not None and math.isfinite(float(trial.value))
         metric_display = f"{trial.value:.6f}" if has_numeric_value else "n/a"
