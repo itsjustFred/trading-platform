@@ -9,7 +9,8 @@ differences in bar-timestamp resolution do not break the comparison.
 from __future__ import annotations
 
 import math
-from datetime import datetime, timezone
+from bisect import bisect_left, bisect_right
+from datetime import datetime, timedelta, timezone
 from typing import Any
 
 import numpy as np
@@ -41,6 +42,12 @@ def parse_utc_timestamp(ts: str) -> datetime:
 def _time_diff_seconds(a: datetime, b: datetime) -> float:
     """Absolute difference between two datetimes in seconds."""
     return abs((a - b).total_seconds())
+
+
+def _entry_microseconds(data: dict[str, Any]) -> int:
+    """Entry time as whole microseconds, the resolution of ``datetime``."""
+    since_epoch: timedelta = data["entry"] - datetime(1970, 1, 1, tzinfo=timezone.utc)
+    return since_epoch // timedelta(microseconds=1)
 
 
 class MatchKey(BaseModel):
@@ -327,11 +334,19 @@ class TradeMatcher:
         ref_order = sorted(range(len(ref_data)), key=lambda i: _canonical_key(ref_data[i]))
         act_order = sorted(range(len(act_data)), key=lambda i: _canonical_key(act_data[i]))
 
+        # The canonical order starts with the entry time, so the actuals whose
+        # entry lies within the tolerance are neighbours in ``act_order``.
+        act_entries = [_entry_microseconds(act_data[act_idx]) for act_idx in act_order]
+        tolerance_microseconds = tolerance_seconds * 1_000_000
+
         feasible: list[tuple[int, int, float]] = []
         for ref_pos, ref_idx in enumerate(ref_order):
             ref = ref_data[ref_idx]
-            for act_pos, act_idx in enumerate(act_order):
-                act = act_data[act_idx]
+            ref_entry = _entry_microseconds(ref)
+            first = bisect_left(act_entries, ref_entry - tolerance_microseconds)
+            stop = bisect_right(act_entries, ref_entry + tolerance_microseconds)
+            for act_pos in range(first, stop):
+                act = act_data[act_order[act_pos]]
 
                 # direction is always required
                 if ref["trade"].direction != act["trade"].direction:
@@ -340,8 +355,6 @@ class TradeMatcher:
                 if match_symbol and ref["trade"].symbol != act["trade"].symbol:
                     continue
 
-                if _time_diff_seconds(ref["entry"], act["entry"]) > tolerance_seconds:
-                    continue
                 # An open trade (no exits, #138) has no exit to compare, so it
                 # cannot satisfy the exit tolerance and is never paired.
                 if ref["exit"] is None or act["exit"] is None:

@@ -12,6 +12,7 @@ from __future__ import annotations
 import json
 import subprocess
 import sys
+from collections.abc import Iterator
 from pathlib import Path
 
 import pytest
@@ -23,8 +24,8 @@ REPO_ROOT = Path(__file__).resolve().parents[2]
 GUARD = REPO_ROOT / "scripts" / "agents" / "guard_shell.py"
 
 
-def _git(repo: Path, *args: str) -> None:
-    subprocess.run(
+def _git(repo: Path, *args: str) -> str:
+    return subprocess.run(
         [
             "git",
             "-C",
@@ -37,8 +38,9 @@ def _git(repo: Path, *args: str) -> None:
         ],
         check=True,
         capture_output=True,
+        text=True,
         env=_child_env(repo),
-    )
+    ).stdout
 
 
 def _child_env(home: Path) -> dict[str, str]:
@@ -46,9 +48,23 @@ def _child_env(home: Path) -> dict[str, str]:
     return sandboxed_env(HOME=str(home), TMPDIR=str(home))
 
 
-@pytest.fixture
-def checkouts(tmp_path: Path) -> dict[str, Path]:
-    """A main checkout and a linked worktree of the same repo."""
+def _state(checkout: Path) -> tuple[str, str]:
+    """HEAD and refs, and every changed or untracked file."""
+    return (
+        _git(checkout, "for-each-ref")
+        + _git(checkout, "rev-parse", "--symbolic-full-name", "HEAD"),
+        _git(checkout, "status", "--porcelain", "--untracked-files=all"),
+    )
+
+
+@pytest.fixture(scope="module")
+def checkouts(tmp_path_factory: pytest.TempPathFactory) -> Iterator[dict[str, Path]]:
+    """A main checkout, a linked worktree of the same repo, and a plain directory.
+
+    Shared by the whole file: the guard only judges commands and never runs them.
+    The check at the end fails if a test changed a checkout after all.
+    """
+    tmp_path = tmp_path_factory.mktemp("checkouts")
     main = tmp_path / "main"
     main.mkdir()
     _git(main, "init", "-b", "main")
@@ -64,7 +80,12 @@ def checkouts(tmp_path: Path) -> dict[str, Path]:
     _git(main, "commit", "-m", "init")
     wt = tmp_path / "wt"
     _git(main, "worktree", "add", str(wt), "-b", "feature")
-    return {"main": main, "wt": wt, "plain": tmp_path / "plain"}
+    plain = tmp_path / "plain"
+    plain.mkdir()
+    before = [_state(main), _state(wt)]
+    yield {"main": main, "wt": wt, "plain": plain}
+    assert [_state(main), _state(wt)] == before, "a test changed the shared checkouts"
+    assert not any(plain.iterdir()), "a test wrote into the shared plain directory"
 
 
 # (command, which checkout, expect_blocked)
@@ -347,7 +368,6 @@ def test_guard_command_table(
     command: str, which: str, expected: bool, checkouts: dict[str, Path]
 ) -> None:
     cwd = checkouts[which]
-    cwd.mkdir(exist_ok=True)
     command = _resolve_case(command, checkouts)
     verdict = guard_shell.check_command(command, cwd)
     assert (verdict is not None) == expected, (

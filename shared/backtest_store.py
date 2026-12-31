@@ -18,6 +18,11 @@ from __future__ import annotations
 
 import json
 import math
+from collections.abc import (
+    Iterable,
+    Iterator,
+)
+from itertools import islice
 from pathlib import Path
 from typing import (
     Any,
@@ -26,6 +31,7 @@ from typing import (
 from sqlalchemy import (
     delete,
     func,
+    insert,
     text,
 )
 from sqlalchemy.orm import defer
@@ -201,6 +207,86 @@ def _take_write_lock(session: Session) -> None:
     session.connection().exec_driver_sql(_SQLITE_BEGIN_IMMEDIATE)
 
 
+#: Rows per ``executemany`` batch when the child tables of a backtest are
+#: written. One statement per chunk instead of one per row; the chunk bound
+#: keeps the pending rows few for a backtest with 100k+ children.
+_BULK_INSERT_CHUNK = 1000
+
+
+def _bulk_insert(session: Session, model: Any, rows: Iterable[dict[str, Any]]) -> None:
+    """INSERT ``rows`` into ``model``'s table in batches.
+
+    Rows are plain dicts, because building one model object per row costs more
+    than the insert. A dict must name every column except the primary key,
+    which SQLite assigns in row order: a column the model gains later raises
+    here instead of being stored empty.
+    """
+    table = model.__table__
+    expected = {column.name for column in table.columns if not column.primary_key}
+    statement = insert(table)
+    pending = iter(rows)
+    while chunk := list(islice(pending, _BULK_INSERT_CHUNK)):
+        for row in chunk:
+            if row.keys() != expected:
+                raise ValueError(
+                    f"{table.name}: row columns do not match the table: "
+                    f"{sorted(expected ^ row.keys())}"
+                )
+        session.execute(statement, chunk)
+
+
+def _trade_rows(backtest_id: str, result: BacktestResult) -> Iterator[dict[str, Any]]:
+    for trade in result.trades:
+        exit_reason = trade.exit_reason
+        if exit_reason is None and trade.exits:
+            exit_reason = trade.exits[-1].reason
+        yield {
+            "backtest_id": backtest_id,
+            "trade_nr": trade.id,
+            "symbol": trade.symbol,
+            "direction": trade.direction,
+            "entry_time": trade.entry_time,
+            "entry_price": trade.entry_price,
+            "quantity": trade.quantity,
+            "position_size": trade.position_size,
+            "risk_amount": trade.risk_amount,
+            "risk_percent": trade.risk_percent,
+            "exits": [exit_item.to_dict() for exit_item in trade.exits],
+            "pnl": trade.pnl,
+            "pnl_pct": trade.pnl_pct,
+            "fees": trade.fees,
+            "net_pnl": trade.net_pnl,
+            "r_multiple": trade.r_multiple,
+            "mae": trade.mae,
+            "mfe": trade.mfe,
+            "holding_bars": trade.holding_bars,
+            "exit_reason": exit_reason,
+            "meta": trade.meta,
+            "tags": trade.tags,
+        }
+
+
+def _equity_rows(backtest_id: str, result: BacktestResult) -> Iterator[dict[str, Any]]:
+    for point in result.equity_curve:
+        yield {"backtest_id": backtest_id, "time": point.time, "equity": point.equity}
+
+
+def _drawing_rows(backtest_id: str, result: BacktestResult) -> Iterator[dict[str, Any]]:
+    for drawing in result.drawings:
+        payload = dict(drawing)
+        yield {
+            "backtest_id": backtest_id,
+            "trade_nr": payload.get("trade_nr"),
+            "type": str(payload.get("type", "")),
+            "data": payload,
+        }
+
+
+def _indicator_rows(backtest_id: str, result: BacktestResult) -> Iterator[dict[str, Any]]:
+    for idx, indicator in enumerate(result.indicators):
+        yield {"backtest_id": backtest_id, "series_nr": idx, "data": indicator.to_dict()}
+
+
 def save_result_to_sqlite(
     result: BacktestResult, *, only_if_absent: bool = False
 ) -> bool:
@@ -275,60 +361,17 @@ def save_result_to_sqlite(
             equity_curve=[point.to_dict() for point in result.equity_curve],
         )
         session.merge(backtest_record)
+        # Flush the parent row before the children: the ORM path used to rely
+        # on flush-at-commit topological sorting to order the backtests INSERT
+        # ahead of the trades/equity/drawing/indicator rows. Bulk inserts go
+        # straight to the driver, so the parent must be physically present
+        # first (foreign_keys=ON). Still one transaction, still one commit.
+        session.flush()
 
-        for trade in result.trades:
-            exit_reason = trade.exit_reason
-            if exit_reason is None and trade.exits:
-                exit_reason = trade.exits[-1].reason
-            session.add(
-                TradeRecord(
-                    backtest_id=backtest_id,
-                    trade_nr=trade.id,
-                    symbol=trade.symbol,
-                    direction=trade.direction,
-                    entry_time=trade.entry_time,
-                    entry_price=trade.entry_price,
-                    quantity=trade.quantity,
-                    position_size=trade.position_size,
-                    risk_amount=trade.risk_amount,
-                    risk_percent=trade.risk_percent,
-                    exits=[exit_item.to_dict() for exit_item in trade.exits],
-                    pnl=trade.pnl,
-                    pnl_pct=trade.pnl_pct,
-                    fees=trade.fees,
-                    net_pnl=trade.net_pnl,
-                    r_multiple=trade.r_multiple,
-                    mae=trade.mae,
-                    mfe=trade.mfe,
-                    holding_bars=trade.holding_bars,
-                    exit_reason=exit_reason,
-                    meta=trade.meta,
-                    tags=trade.tags,
-                )
-            )
-
-        for point in result.equity_curve:
-            session.add(EquityPoint(backtest_id=backtest_id, time=point.time, equity=point.equity))
-
-        for drawing in result.drawings:
-            drawing_payload = dict(drawing)
-            session.add(
-                DrawingRecord(
-                    backtest_id=backtest_id,
-                    trade_nr=drawing_payload.get("trade_nr"),
-                    type=str(drawing_payload.get("type", "")),
-                    data=drawing_payload,
-                )
-            )
-
-        for idx, indicator in enumerate(result.indicators):
-            session.add(
-                IndicatorRecord(
-                    backtest_id=backtest_id,
-                    series_nr=idx,
-                    data=indicator.to_dict(),
-                )
-            )
+        _bulk_insert(session, TradeRecord, _trade_rows(backtest_id, result))
+        _bulk_insert(session, EquityPoint, _equity_rows(backtest_id, result))
+        _bulk_insert(session, DrawingRecord, _drawing_rows(backtest_id, result))
+        _bulk_insert(session, IndicatorRecord, _indicator_rows(backtest_id, result))
 
         session.commit()
     return True

@@ -128,6 +128,12 @@ The embargo size is `embargo_days` (fixed days) plus `embargo_pct` of the whole 
 3. **Selection** — The winner is fixed by validation rank (highest score for maximize targets, lowest for minimize). Tie-break: lower trial number wins. The top `top_fraction` (default 0.10) of trials by validation rank form the "top set".
 4. **Test evaluation** — Only the top set is evaluated on the test segment. The test segment is read **once**, after the winner is fixed. Test results are reported as a distribution (count, share profitable, median target metric, Spearman rank correlation validation→test) and never change the winner.
 
+A window run that repeats within one study (the search often draws the same parameters
+again, most of all in small whole-number ranges) is measured once. The later trial gets
+the kept result, so trials, scores and the winner are the same as with a second run
+(`runner/optimizer.py::_WindowRuns`). A changed strategy file or data store, a run that
+failed, or parameters that are not plain JSON values are always measured again.
+
 This replaces the old "test touched once" wording: the acceptance test is that test is never read during search or selection.
 
 ## Result Payload
