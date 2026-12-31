@@ -707,6 +707,14 @@ def test_restore_reprobes_the_open_database_before_the_swap(
         return result
 
     monkeypatch.setattr(db_backup, "backup_db", _snapshot_then_open_late)
+    # The holder keeps its lock until it is terminated below, so the probe's 5 s
+    # of patience only delays the refusal.
+    real_connect = sqlite3.connect
+    monkeypatch.setattr(
+        db_backup.sqlite3,
+        "connect",
+        lambda *args, **kwargs: real_connect(*args, **{**kwargs, "timeout": 0.1}),
+    )
     try:
         with pytest.raises(db_backup.DaemonRunningError, match="has the database open"):
             db_backup.restore_db(db_path, snapshot, backup_dir=backup_dir)

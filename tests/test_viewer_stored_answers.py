@@ -171,6 +171,31 @@ def test_an_answer_from_a_json_file_is_not_kept(client, tmp_path) -> None:
     assert not stored_answers._ANSWERS
 
 
+@pytest.mark.parametrize("path", [*PATHS, "/capm"])
+def test_two_backtests_do_not_share_an_answer(client, path: str) -> None:
+    other = _result(backtest_id="bt2", pnl=9.0)
+    # Another curve than a multiple of the first one: CAPM reads returns.
+    other.equity_curve[10].equity += 300.0
+    other.stats["sharpe_ratio"] = 2.0
+    backtest_store.save_result_to_sqlite(other)
+    first, second = (f"/api/backtest/{backtest_id}{path}" for backtest_id in ("bt", "bt2"))
+    fresh = _fresh(client, path)
+    stored_answers._ANSWERS.clear()
+    stored_answers._VALUES.clear()
+    fresh_second = client.get(second).json()
+    assert fresh != fresh_second
+    for _ in range(2):
+        assert client.get(first).json() == fresh
+        assert client.get(second).json() == fresh_second
+
+    other.trades[0].pnl = 777.0
+    other.equity_curve[5].equity += 50.0
+    other.stats["total_pnl"] = 777.0
+    backtest_store.save_result_to_sqlite(other)
+    assert client.get(first).json() == fresh
+    assert client.get(second).json() != fresh_second
+
+
 def test_requests_with_other_parameters_do_not_share_an_answer(client) -> None:
     """Every order: whichever came first must not be handed out for the others."""
     paths = [

@@ -1,4 +1,4 @@
-"""Unit tests for scripts/agents/quota_comment.py.
+"""Unit tests for .github/scripts/quota_comment.py.
 
 The "not run: quota" comment body used to be three hand-copied printf blocks
 per path (probe-skip in the post job, mid-run in the agent step) across the
@@ -14,7 +14,7 @@ import sys
 from pathlib import Path
 
 REPO_ROOT = Path(__file__).resolve().parents[1]
-SCRIPT = REPO_ROOT / "scripts" / "agents" / "quota_comment.py"
+SCRIPT = REPO_ROOT / ".github" / "scripts" / "quota_comment.py"
 
 
 def _load():

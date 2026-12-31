@@ -13,10 +13,41 @@ from __future__ import annotations
 import json
 import subprocess
 import sys
+from collections.abc import Iterator
+from contextlib import contextmanager
+from datetime import datetime, timedelta, timezone
 from pathlib import Path
+from uuid import uuid4
 
 import pytest
+from sqlalchemy import update
 
+from live_runner.accounts_store import save_live_balance
+from live_runner.control_state import (
+    latch_live_loss_breaker_breach,
+    list_live_control_audit,
+    observe_live_loss_breaker,
+    record_live_control_audit,
+)
+from live_runner.deployments_store import update_live_deployment_account
+from live_runner.ledger.store import (
+    account_has_ledger_reconciliation_flags,
+    save_live_execution,
+    save_live_signal,
+)
+from live_runner.loss_breaker import observe_account_loss_breaker_equity
+from shared.db import core as db_core
+from shared.db.live_models import (
+    LiveAccountModel,
+    LiveDeploymentModel,
+    LiveLossBreakerStateModel,
+)
+from shared.models import (
+    LiveBalanceRecord,
+    LiveDeploymentConfig,
+    LiveExecution,
+    LiveSignal,
+)
 from tests.conftest import sandboxed_env
 
 REPO_ROOT = Path(__file__).resolve().parents[1]
@@ -60,17 +91,25 @@ def _run(argv: list[str], data_dir: Path) -> subprocess.CompletedProcess[str]:
     )
 
 
-def _run_code(code: str, data_dir: Path) -> None:
-    """Run setup Python in the same sandboxed environment as the CLI."""
-    result = subprocess.run(
-        [sys.executable, "-c", code],
-        capture_output=True,
-        text=True,
-        cwd=str(REPO_ROOT),
-        env=_child_env(data_dir),
-        timeout=300,
-    )
-    assert result.returncode == 0, result.stderr
+@contextmanager
+def _database(data_dir: Path) -> Iterator[None]:
+    """Read or write the CLI's database from this process, not from a child.
+
+    Starting a child costs seconds of imports; only the CLI under test needs to
+    be one. The test must use ``isolated_db_sandbox``. The engine is disposed on
+    the way out, so no connection (and no WAL content) is left when the CLI runs.
+    """
+    assert db_core.DB_PATH == data_dir / "backtests.db", "use isolated_db_sandbox"
+    db_core.init_db()
+    try:
+        yield
+    finally:
+        db_core.get_engine().dispose()
+
+
+def _wal_bytes(data_dir: Path) -> bytes:
+    wal = data_dir / "backtests.db-wal"
+    return wal.read_bytes() if wal.exists() else b""
 
 
 def _seed_state(data_dir: Path, *, stale: bool = False) -> None:
@@ -79,62 +118,80 @@ def _seed_state(data_dir: Path, *, stale: bool = False) -> None:
     ``stale=True`` back-dates the observation past ``STALE_SNAPSHOT_SECONDS``
     so the reset's freshness check refuses the scope's own last equity.
     """
-    when = (
-        "datetime(2020, 1, 1, 12, 0, tzinfo=timezone.utc)"
+    now = (
+        datetime(2020, 1, 1, 12, 0, tzinfo=timezone.utc)
         if stale
-        else "datetime.now(timezone.utc)"
+        else datetime.now(timezone.utc)
     )
-    code = (
-        "from datetime import datetime, timezone;"
-        "from live_runner.control_state import observe_live_loss_breaker,"
-        " latch_live_loss_breaker_breach;"
-        f"now = {when};"
-        "scope = 'account:acc-cli';"
-        "observe_live_loss_breaker(scope, 'acc-cli', 100000.0, now);"
-        "observe_live_loss_breaker(scope, 'acc-cli', 80000.0, now);"
-        "latch_live_loss_breaker_breach("
-        "    scope, 'drawdown', {'kind': 'drawdown'}, now)"
+    scope = "account:acc-cli"
+    with _database(data_dir):
+        observe_live_loss_breaker(scope, "acc-cli", 100000.0, now)
+        observe_live_loss_breaker(scope, "acc-cli", 80000.0, now)
+        latch_live_loss_breaker_breach(scope, "drawdown", {"kind": "drawdown"}, now)
+
+
+def _seed_balance(data_dir: Path, equity: float) -> None:
+    with _database(data_dir):
+        save_live_balance(
+            LiveBalanceRecord(
+                account_id="acc-cli",
+                timestamp=datetime.now(timezone.utc),
+                balance=equity,
+                equity=equity,
+            )
+        )
+
+
+def _account_row(account_id: str) -> LiveAccountModel:
+    return LiveAccountModel(id=account_id, broker="test", name=account_id)
+
+
+def _deployment_row(dep_id: str, account_id: str) -> LiveDeploymentModel:
+    return LiveDeploymentModel(
+        id=dep_id,
+        strategy_name="t",
+        account_id=account_id,
+        symbols_json=["AAPL"],
+        timeframe="1h",
+        status="PAUSED",
     )
-    result = subprocess.run(
-        [sys.executable, "-c", code],
-        capture_output=True,
-        text=True,
-        cwd=str(REPO_ROOT),
-        env=_child_env(data_dir),
-        timeout=300,
+
+
+def _deployment_config(account_id: str) -> LiveDeploymentConfig:
+    return LiveDeploymentConfig(
+        id=DEP_ID,
+        strategy_name="t",
+        account_id=account_id,
+        symbols=["AAPL"],
+        timeframe="1h",
+        status="PAUSED",
+        signal_source="internal",
+        signal_config={},
+        settings={},
     )
-    assert result.returncode == 0, result.stderr
 
 
 def _seed_cli_account(data_dir: Path, account_id: str) -> None:
-    _run_code(
-        f"""
-from shared.db.core import get_session, init_db
-from shared.db.live_models import LiveAccountModel
-init_db()
-with get_session() as session:
-    session.add(LiveAccountModel(id='{account_id}', broker='test', name='{account_id}'))
-    session.commit()
-""",
-        data_dir,
-    )
+    with _database(data_dir), db_core.get_session() as session:
+        session.add(_account_row(account_id))
+        session.commit()
 
 
 def _seed_cli_deployment(data_dir: Path, dep_id: str, account_id: str) -> None:
-    _run_code(
-        f"""
-from shared.db.core import get_session, init_db
-from shared.db.live_models import LiveAccountModel, LiveDeploymentModel
-init_db()
-with get_session() as session:
-    session.add(LiveAccountModel(id='{account_id}', broker='test', name='{account_id}'))
-    session.add(LiveDeploymentModel(
-        id='{dep_id}', strategy_name='t', account_id='{account_id}',
-        symbols_json=['AAPL'], timeframe='1h', status='PAUSED'))
-    session.commit()
-""",
-        data_dir,
-    )
+    with _database(data_dir), db_core.get_session() as session:
+        session.add(_account_row(account_id))
+        session.add(_deployment_row(dep_id, account_id))
+        session.commit()
+
+
+def _set_last_equity(data_dir: Path, scope: str, value: float | None) -> None:
+    with _database(data_dir), db_core.get_session() as session:
+        session.exec(
+            update(LiveLossBreakerStateModel)
+            .where(LiveLossBreakerStateModel.scope == scope)
+            .values(last_equity=value)
+        )
+        session.commit()
 
 
 @pytest.mark.parametrize(
@@ -160,9 +217,13 @@ def test_help_answers_without_touching_the_database(
     assert "usage:" in result.stdout
 
 
+@pytest.mark.usefixtures("isolated_db_sandbox")
 def test_status_is_read_only_and_reports_the_latch(tmp_path: Path) -> None:
     data_dir = tmp_path / "data"
     _seed_state(data_dir)
+    # Everything seeded is in the database file itself, so a write by the CLI
+    # shows as a changed file or as new WAL content.
+    assert _wal_bytes(data_dir) == b""
     db_before = (data_dir / "backtests.db").read_bytes()
 
     result = _run(["status", "--account", ACCOUNT], data_dir)
@@ -177,8 +238,10 @@ def test_status_is_read_only_and_reports_the_latch(tmp_path: Path) -> None:
     assert scope["peak_equity"] == pytest.approx(100_000.0)
     # status must not write: the database file is byte-identical afterwards.
     assert (data_dir / "backtests.db").read_bytes() == db_before
+    assert _wal_bytes(data_dir) == b""
 
 
+@pytest.mark.usefixtures("isolated_db_sandbox")
 def test_reset_drawdown_clears_the_latch_and_rebases_the_peak(tmp_path: Path) -> None:
     data_dir = tmp_path / "data"
     _seed_state(data_dir)
@@ -204,6 +267,7 @@ def test_reset_drawdown_clears_the_latch_and_rebases_the_peak(tmp_path: Path) ->
     assert state["peak_equity"] == pytest.approx(82_000.0)
 
 
+@pytest.mark.usefixtures("isolated_db_sandbox")
 def test_reset_drawdown_rebases_on_breaker_equity_not_balance_snapshot(
     tmp_path: Path,
 ) -> None:
@@ -213,24 +277,7 @@ def test_reset_drawdown_rebases_on_breaker_equity_not_balance_snapshot(
     the breaker's observed 80000."""
     data_dir = tmp_path / "data"
     _seed_state(data_dir)
-    seed_balance = subprocess.run(
-        [
-            sys.executable,
-            "-c",
-            "from datetime import datetime, timezone;"
-            "from live_runner.accounts_store import save_live_balance;"
-            "from shared.models import LiveBalanceRecord;"
-            "save_live_balance(LiveBalanceRecord("
-            "    account_id='acc-cli', timestamp=datetime.now(timezone.utc),"
-            "    balance=81000.0, equity=81000.0))",
-        ],
-        capture_output=True,
-        text=True,
-        cwd=str(REPO_ROOT),
-        env=_child_env(data_dir),
-        timeout=300,
-    )
-    assert seed_balance.returncode == 0, seed_balance.stderr
+    _seed_balance(data_dir, 81000.0)
 
     result = _run(["reset-drawdown", "--account", ACCOUNT], data_dir)
 
@@ -241,6 +288,7 @@ def test_reset_drawdown_rebases_on_breaker_equity_not_balance_snapshot(
     assert scope["equity_source"] == "last_observed_equity"
 
 
+@pytest.mark.usefixtures("isolated_db_sandbox")
 def test_reset_drawdown_refuses_a_stale_breaker_observation(tmp_path: Path) -> None:
     """An observation older than STALE_SNAPSHOT_SECONDS must not re-base a
     peak: pass --equity instead."""
@@ -259,6 +307,7 @@ def test_reset_drawdown_refuses_a_stale_breaker_observation(tmp_path: Path) -> N
     assert explicit.returncode == 0, explicit.stderr
 
 
+@pytest.mark.usefixtures("isolated_db_sandbox")
 def test_reset_drawdown_rejects_non_finite_equity(tmp_path: Path) -> None:
     data_dir = tmp_path / "data"
     _seed_state(data_dir)
@@ -273,31 +322,19 @@ def test_reset_drawdown_rejects_non_finite_equity(tmp_path: Path) -> None:
 
 def _seed_account_with_deployment(data_dir: Path, *, stale: bool = False) -> None:
     """Account + deployment scopes, both drawdown-latched."""
-    when = (
-        "datetime(2020, 1, 1, 12, 0, tzinfo=timezone.utc)"
+    now = (
+        datetime(2020, 1, 1, 12, 0, tzinfo=timezone.utc)
         if stale
-        else "datetime.now(timezone.utc)"
+        else datetime.now(timezone.utc)
     )
-    code = f"""
-from datetime import datetime, timezone
-from live_runner.control_state import observe_live_loss_breaker, latch_live_loss_breaker_breach
-now = {when}
-for scope in ('account:acc-cli', 'deployment:dep-1'):
-    observe_live_loss_breaker(scope, 'acc-cli', 100000.0, now)
-    observe_live_loss_breaker(scope, 'acc-cli', 80000.0, now)
-    latch_live_loss_breaker_breach(scope, 'drawdown', {{'kind': 'drawdown'}}, now)
-"""
-    result = subprocess.run(
-        [sys.executable, "-c", code],
-        capture_output=True,
-        text=True,
-        cwd=str(REPO_ROOT),
-        env=_child_env(data_dir),
-        timeout=300,
-    )
-    assert result.returncode == 0, result.stderr
+    with _database(data_dir):
+        for scope in ("account:acc-cli", "deployment:dep-1"):
+            observe_live_loss_breaker(scope, "acc-cli", 100000.0, now)
+            observe_live_loss_breaker(scope, "acc-cli", 80000.0, now)
+            latch_live_loss_breaker_breach(scope, "drawdown", {"kind": "drawdown"}, now)
 
 
+@pytest.mark.usefixtures("isolated_db_sandbox")
 def test_reset_drawdown_on_account_cascades_to_deployment_scopes(tmp_path: Path) -> None:
     """With default thresholds the deployment scopes latch with the account
     scope; resetting only account:<id> would leave entries refused."""
@@ -324,29 +361,18 @@ def test_reset_drawdown_on_account_cascades_to_deployment_scopes(tmp_path: Path)
         assert state["drawdown_breached"] is False
 
 
+@pytest.mark.usefixtures("isolated_db_sandbox")
 def test_reset_drawdown_reports_scopes_still_latched(tmp_path: Path) -> None:
     """The daily latch intentionally survives a drawdown reset; the CLI must
     say so instead of implying everything is clear."""
     data_dir = tmp_path / "data"
-    code = """
-from datetime import datetime, timezone
-from live_runner.control_state import observe_live_loss_breaker, latch_live_loss_breaker_breach
-now = datetime(2026, 11, 20, 12, 0, tzinfo=timezone.utc)
-scope = 'account:acc-cli'
-observe_live_loss_breaker(scope, 'acc-cli', 100000.0, now)
-observe_live_loss_breaker(scope, 'acc-cli', 80000.0, now)
-latch_live_loss_breaker_breach(scope, 'drawdown', {'kind': 'drawdown'}, now)
-latch_live_loss_breaker_breach(scope, 'daily', {'kind': 'daily'}, now)
-"""
-    result = subprocess.run(
-        [sys.executable, "-c", code],
-        capture_output=True,
-        text=True,
-        cwd=str(REPO_ROOT),
-        env=_child_env(data_dir),
-        timeout=300,
-    )
-    assert result.returncode == 0, result.stderr
+    now = datetime(2026, 11, 20, 12, 0, tzinfo=timezone.utc)
+    scope = "account:acc-cli"
+    with _database(data_dir):
+        observe_live_loss_breaker(scope, "acc-cli", 100000.0, now)
+        observe_live_loss_breaker(scope, "acc-cli", 80000.0, now)
+        latch_live_loss_breaker_breach(scope, "drawdown", {"kind": "drawdown"}, now)
+        latch_live_loss_breaker_breach(scope, "daily", {"kind": "daily"}, now)
 
     reset = _run(
         ["reset-drawdown", "--account", ACCOUNT, "--equity", "82000"], data_dir
@@ -369,6 +395,7 @@ def test_reset_drawdown_refuses_a_scope_with_no_state(tmp_path: Path) -> None:
     assert "no loss breaker state" in result.stderr
 
 
+@pytest.mark.usefixtures("isolated_db_sandbox")
 def test_reset_drawdown_requires_equity_when_observation_is_stale(
     tmp_path: Path,
 ) -> None:
@@ -381,32 +408,14 @@ def test_reset_drawdown_requires_equity_when_observation_is_stale(
     assert "--equity" in result.stderr
 
 
+@pytest.mark.usefixtures("isolated_db_sandbox")
 def test_reset_drawdown_refuses_a_non_positive_last_observed_equity(
     tmp_path: Path,
 ) -> None:
     """A zero/negative stored equity is not a re-base figure: refuse it."""
     data_dir = tmp_path / "data"
     _seed_state(data_dir)
-    zero_it = subprocess.run(
-        [
-            sys.executable,
-            "-c",
-            "from shared.db.core import get_session\n"
-            "from shared.db.live_models import LiveLossBreakerStateModel\n"
-            "from sqlalchemy import update\n"
-            "with get_session() as s:\n"
-            "    s.exec(update(LiveLossBreakerStateModel)\n"
-            "        .where(LiveLossBreakerStateModel.scope == 'account:acc-cli')\n"
-            "        .values(last_equity=0.0))\n"
-            "    s.commit()\n",
-        ],
-        capture_output=True,
-        text=True,
-        cwd=str(REPO_ROOT),
-        env=_child_env(data_dir),
-        timeout=300,
-    )
-    assert zero_it.returncode == 0, zero_it.stderr
+    _set_last_equity(data_dir, "account:acc-cli", 0.0)
 
     result = _run(["reset-drawdown", "--account", ACCOUNT], data_dir)
 
@@ -420,6 +429,7 @@ def test_reset_drawdown_refuses_a_non_positive_last_observed_equity(
     assert explicit.returncode == 0, explicit.stderr
 
 
+@pytest.mark.usefixtures("isolated_db_sandbox")
 def test_reset_drawdown_exits_nonzero_when_a_cascade_scope_is_skipped(
     tmp_path: Path,
 ) -> None:
@@ -430,26 +440,7 @@ def test_reset_drawdown_exits_nonzero_when_a_cascade_scope_is_skipped(
     _seed_account_with_deployment(data_dir)
     # Strip the deployment row's last_equity: its re-base lives in
     # P&L-adjusted units and there is nothing to fall back to.
-    strip = subprocess.run(
-        [
-            sys.executable,
-            "-c",
-            "from shared.db.core import get_session\n"
-            "from shared.db.live_models import LiveLossBreakerStateModel\n"
-            "from sqlalchemy import update\n"
-            "with get_session() as s:\n"
-            "    s.exec(update(LiveLossBreakerStateModel)\n"
-            "        .where(LiveLossBreakerStateModel.scope == 'deployment:dep-1')\n"
-            "        .values(last_equity=None))\n"
-            "    s.commit()\n",
-        ],
-        capture_output=True,
-        text=True,
-        cwd=str(REPO_ROOT),
-        env=_child_env(data_dir),
-        timeout=300,
-    )
-    assert strip.returncode == 0, strip.stderr
+    _set_last_equity(data_dir, "deployment:dep-1", None)
 
     result = _run(
         ["reset-drawdown", "--account", ACCOUNT, "--equity", "82000"], data_dir
@@ -464,30 +455,14 @@ def test_reset_drawdown_exits_nonzero_when_a_cascade_scope_is_skipped(
     assert "deployment:dep-1" in result.stderr
 
 
+@pytest.mark.usefixtures("isolated_db_sandbox")
 def test_status_reports_fractions_against_breaker_equity(tmp_path: Path) -> None:
     """``status`` must measure "now" against the breaker's own equity series
     (``last_equity``), not the balance snapshot - on cTrader those differ by
     unrealized P&L."""
     data_dir = tmp_path / "data"
     _seed_state(data_dir)  # day_start 100000, last_equity 80000 -> -20%
-    seed_balance = subprocess.run(
-        [
-            sys.executable,
-            "-c",
-            "from datetime import datetime, timezone;"
-            "from live_runner.accounts_store import save_live_balance;"
-            "from shared.models import LiveBalanceRecord;"
-            "save_live_balance(LiveBalanceRecord("
-            "    account_id='acc-cli', timestamp=datetime.now(timezone.utc),"
-            "    balance=95000.0, equity=95000.0))",
-        ],
-        capture_output=True,
-        text=True,
-        cwd=str(REPO_ROOT),
-        env=_child_env(data_dir),
-        timeout=300,
-    )
-    assert seed_balance.returncode == 0, seed_balance.stderr
+    _seed_balance(data_dir, 95000.0)
 
     result = _run(["status", "--account", ACCOUNT], data_dir)
 
@@ -500,25 +475,17 @@ def test_status_reports_fractions_against_breaker_equity(tmp_path: Path) -> None
 
 
 def _seed_ledger_flag(data_dir: Path) -> None:
-    code = (
-        "from live_runner.control_state import record_live_control_audit;"
-        "record_live_control_audit("
-        "    action='ledger_reconciliation_required',"
-        "    target_type='account_symbol',"
-        "    target_id='acc-cli:AAPL',"
-        "    actor='test', detail={'cause': 'unattributed close'})"
-    )
-    result = subprocess.run(
-        [sys.executable, "-c", code],
-        capture_output=True,
-        text=True,
-        cwd=str(REPO_ROOT),
-        env=_child_env(data_dir),
-        timeout=300,
-    )
-    assert result.returncode == 0, result.stderr
+    with _database(data_dir):
+        record_live_control_audit(
+            action="ledger_reconciliation_required",
+            target_type="account_symbol",
+            target_id="acc-cli:AAPL",
+            actor="test",
+            detail={"cause": "unattributed close"},
+        )
 
 
+@pytest.mark.usefixtures("isolated_db_sandbox")
 def test_resolve_ledger_flag_clears_the_unresolved_flag(tmp_path: Path) -> None:
     data_dir = tmp_path / "data"
     _seed_ledger_flag(data_dir)
@@ -539,21 +506,8 @@ def test_resolve_ledger_flag_clears_the_unresolved_flag(tmp_path: Path) -> None:
     assert payload["was_unresolved"] is True
     assert payload["unresolved_flags"] == []
 
-    check = subprocess.run(
-        [
-            sys.executable,
-            "-c",
-            "from live_runner.ledger.store import account_has_ledger_reconciliation_flags;"
-            "print(account_has_ledger_reconciliation_flags('acc-cli'))",
-        ],
-        capture_output=True,
-        text=True,
-        cwd=str(REPO_ROOT),
-        env=_child_env(data_dir),
-        timeout=300,
-    )
-    assert check.returncode == 0, check.stderr
-    assert check.stdout.strip() == "False"
+    with _database(data_dir):
+        assert account_has_ledger_reconciliation_flags("acc-cli") is False
 
 
 def _seed_reanchor_state(data_dir: Path, *, stale_account: bool = False) -> None:
@@ -563,61 +517,32 @@ def _seed_reanchor_state(data_dir: Path, *, stale_account: bool = False) -> None
     96000 - 102000 = -6000, so the residual at account equity E is
     ``E + 6000`` and the scope equity after re-anchor is E.
     """
+    _seed_cli_deployment(data_dir, DEP_ID, "acc-cli")
+    now = datetime.now(timezone.utc)
     account_when = (
-        "datetime(2020, 1, 1, 12, 0, tzinfo=timezone.utc)"
-        if stale_account
-        else "datetime.now(timezone.utc)"
+        datetime(2020, 1, 1, 12, 0, tzinfo=timezone.utc) if stale_account else now
     )
-    code = f"""
-from datetime import datetime, timezone
-from shared.db.core import get_session, init_db
-from shared.db.live_models import LiveAccountModel, LiveDeploymentModel
-from live_runner.control_state import observe_live_loss_breaker
-init_db()
-now = datetime.now(timezone.utc)
-with get_session() as session:
-    session.add(LiveAccountModel(id='acc-cli', broker='test', name='acc-cli'))
-    session.add(LiveDeploymentModel(
-        id='{DEP_ID}', strategy_name='t', account_id='acc-cli',
-        symbols_json=['AAPL'], timeframe='1h', status='PAUSED'))
-    session.commit()
-observe_live_loss_breaker('account:acc-cli', 'acc-cli', 20000.0, {account_when})
-observe_live_loss_breaker(
-    'deployment:{DEP_ID}', 'acc-cli', 96000.0, now, equity_anchor=102000.0)
-"""
-    result = subprocess.run(
-        [sys.executable, "-c", code],
-        capture_output=True,
-        text=True,
-        cwd=str(REPO_ROOT),
-        env=_child_env(data_dir),
-        timeout=300,
-    )
-    assert result.returncode == 0, result.stderr
+    with _database(data_dir):
+        observe_live_loss_breaker("account:acc-cli", "acc-cli", 20000.0, account_when)
+        observe_live_loss_breaker(
+            f"deployment:{DEP_ID}", "acc-cli", 96000.0, now, equity_anchor=102000.0
+        )
 
 
+@pytest.mark.usefixtures("isolated_db_sandbox")
 def test_reanchor_rebases_anchor_and_shifts_series(tmp_path: Path) -> None:
     """``re-anchor --deployment`` sets the anchor to the current residual,
     moves the whole equity series by the same delta, keeps the latch and
     writes a ``loss_breaker.reanchor`` audit row."""
     data_dir = tmp_path / "data"
     _seed_reanchor_state(data_dir)
-    latch = subprocess.run(
-        [
-            sys.executable,
-            "-c",
-            "from datetime import datetime, timezone;"
-            "from live_runner.control_state import latch_live_loss_breaker_breach;"
-            f"latch_live_loss_breaker_breach('deployment:{DEP_ID}', 'drawdown',"
-            " {'kind': 'drawdown'}, datetime.now(timezone.utc))",
-        ],
-        capture_output=True,
-        text=True,
-        cwd=str(REPO_ROOT),
-        env=_child_env(data_dir),
-        timeout=300,
-    )
-    assert latch.returncode == 0, latch.stderr
+    with _database(data_dir):
+        latch_live_loss_breaker_breach(
+            f"deployment:{DEP_ID}",
+            "drawdown",
+            {"kind": "drawdown"},
+            datetime.now(timezone.utc),
+        )
 
     result = _run(
         ["re-anchor", "--deployment", DEP_ID, "--account-equity", "20000"],
@@ -642,30 +567,18 @@ def test_reanchor_rebases_anchor_and_shifts_series(tmp_path: Path) -> None:
     assert state["last_equity"] == pytest.approx(20_000.0)
     assert state["drawdown_breached"] is True
 
-    audit = subprocess.run(
-        [
-            sys.executable,
-            "-c",
-            "import json;"
-            "from live_runner.control_state import list_live_control_audit;"
-            f"rows = [r for r in list_live_control_audit("
-            f"target_id='deployment:{DEP_ID}')"
-            "        if r['action'] == 'loss_breaker.reanchor'];"
-            "print(json.dumps(rows))",
-        ],
-        capture_output=True,
-        text=True,
-        cwd=str(REPO_ROOT),
-        env=_child_env(data_dir),
-        timeout=300,
-    )
-    assert audit.returncode == 0, audit.stderr
-    rows = json.loads(audit.stdout)
+    with _database(data_dir):
+        rows = [
+            r
+            for r in list_live_control_audit(target_id=f"deployment:{DEP_ID}")
+            if r["action"] == "loss_breaker.reanchor"
+        ]
     assert len(rows) == 1
     assert rows[0]["succeeded"] is True
     assert rows[0]["detail"]["equity_anchor_after"] == pytest.approx(26_000.0)
 
 
+@pytest.mark.usefixtures("isolated_db_sandbox")
 def test_reanchor_defaults_to_fresh_account_scope_equity(tmp_path: Path) -> None:
     """Without ``--account-equity`` the account scope's own last observed
     breaker equity is the basis (fresh observation required)."""
@@ -681,6 +594,7 @@ def test_reanchor_defaults_to_fresh_account_scope_equity(tmp_path: Path) -> None
     assert payload["equity_anchor_after"] == pytest.approx(26_000.0)
 
 
+@pytest.mark.usefixtures("isolated_db_sandbox")
 def test_reanchor_refuses_account_scope(tmp_path: Path) -> None:
     data_dir = tmp_path / "data"
     _seed_reanchor_state(data_dir)
@@ -694,6 +608,7 @@ def test_reanchor_refuses_account_scope(tmp_path: Path) -> None:
     assert "deployment scopes only" in result.stderr
 
 
+@pytest.mark.usefixtures("isolated_db_sandbox")
 def test_reanchor_refuses_stale_account_equity(tmp_path: Path) -> None:
     """A stale account-scope observation must not re-base the anchor; the
     operator states the figure with ``--account-equity`` instead."""
@@ -712,6 +627,7 @@ def test_reanchor_refuses_stale_account_equity(tmp_path: Path) -> None:
     assert explicit.returncode == 0, explicit.stderr
 
 
+@pytest.mark.usefixtures("isolated_db_sandbox")
 def test_reanchor_rejects_non_positive_account_equity(tmp_path: Path) -> None:
     """``--account-equity`` is operator-asserted CURRENT equity: a
     non-positive or non-finite figure is refused before any state moves."""
@@ -727,6 +643,7 @@ def test_reanchor_rejects_non_positive_account_equity(tmp_path: Path) -> None:
         assert "positive finite" in result.stderr
 
 
+@pytest.mark.usefixtures("isolated_db_sandbox")
 def test_reanchor_refuses_non_positive_stored_account_equity(
     tmp_path: Path,
 ) -> None:
@@ -734,32 +651,13 @@ def test_reanchor_refuses_non_positive_stored_account_equity(
     basis; a zero/negative stored figure must be refused, not re-anchored on.
     """
     data_dir = tmp_path / "data"
-    code = f"""
-from datetime import datetime, timezone
-from shared.db.core import get_session, init_db
-from shared.db.live_models import LiveAccountModel, LiveDeploymentModel
-from live_runner.control_state import observe_live_loss_breaker
-init_db()
-now = datetime.now(timezone.utc)
-with get_session() as session:
-    session.add(LiveAccountModel(id='acc-cli', broker='test', name='acc-cli'))
-    session.add(LiveDeploymentModel(
-        id='{DEP_ID}', strategy_name='t', account_id='acc-cli',
-        symbols_json=['AAPL'], timeframe='1h', status='PAUSED'))
-    session.commit()
-observe_live_loss_breaker('account:acc-cli', 'acc-cli', 0.0, now)
-observe_live_loss_breaker(
-    'deployment:{DEP_ID}', 'acc-cli', 50000.0, now, equity_anchor=50000.0)
-"""
-    result = subprocess.run(
-        [sys.executable, "-c", code],
-        capture_output=True,
-        text=True,
-        cwd=str(REPO_ROOT),
-        env=_child_env(data_dir),
-        timeout=300,
-    )
-    assert result.returncode == 0, result.stderr
+    _seed_cli_deployment(data_dir, DEP_ID, "acc-cli")
+    now = datetime.now(timezone.utc)
+    with _database(data_dir):
+        observe_live_loss_breaker("account:acc-cli", "acc-cli", 0.0, now)
+        observe_live_loss_breaker(
+            f"deployment:{DEP_ID}", "acc-cli", 50000.0, now, equity_anchor=50000.0
+        )
 
     result = _run(["re-anchor", "--deployment", DEP_ID], data_dir)
 
@@ -786,6 +684,7 @@ def test_reanchor_refuses_scope_with_no_state(tmp_path: Path) -> None:
     assert "no loss breaker state" in result.stderr
 
 
+@pytest.mark.usefixtures("isolated_db_sandbox")
 def test_reanchor_uses_current_account_after_repoint_without_observe(
     tmp_path: Path,
 ) -> None:
@@ -797,27 +696,25 @@ def test_reanchor_uses_current_account_after_repoint_without_observe(
     new_account = "acc-repoint-cli-new"
     _seed_cli_deployment(data_dir, DEP_ID, old_account)
     _seed_cli_account(data_dir, new_account)
-    _run_code(
-        f"""
-from datetime import datetime, timedelta, timezone
-from live_runner.loss_breaker import observe_account_loss_breaker_equity
-from live_runner.deployments_store import update_live_deployment_account
-from shared.models import LiveDeploymentConfig
-now = datetime.now(timezone.utc)
-dep = LiveDeploymentConfig(
-    id='{DEP_ID}', strategy_name='t', account_id='{old_account}',
-    symbols=['AAPL'], timeframe='1h', status='PAUSED',
-    signal_source='internal', signal_config={{}}, settings={{}})
-observe_account_loss_breaker_equity(
-    '{old_account}', 100000.0, now=now, deployments=[dep],
-    deployment_pnls={{'{DEP_ID}': -10000.0}}, env_values={{}})
-update_live_deployment_account('{DEP_ID}', '{new_account}')
-observe_account_loss_breaker_equity(
-    '{new_account}', 70000.0, now=now + timedelta(seconds=1),
-    deployments=[], deployment_pnls={{}}, env_values={{}})
-""",
-        data_dir,
-    )
+    now = datetime.now(timezone.utc)
+    with _database(data_dir):
+        observe_account_loss_breaker_equity(
+            old_account,
+            100000.0,
+            now=now,
+            deployments=[_deployment_config(old_account)],
+            deployment_pnls={DEP_ID: -10000.0},
+            env_values={},
+        )
+        update_live_deployment_account(DEP_ID, new_account)
+        observe_account_loss_breaker_equity(
+            new_account,
+            70000.0,
+            now=now + timedelta(seconds=1),
+            deployments=[],
+            deployment_pnls={},
+            env_values={},
+        )
 
     result = _run(["re-anchor", "--deployment", DEP_ID], data_dir)
 
@@ -836,6 +733,7 @@ observe_account_loss_breaker_equity(
     assert dep_state["equity_anchor"] == pytest.approx(70_000.0)
 
 
+@pytest.mark.usefixtures("isolated_db_sandbox")
 def test_reanchor_refuses_future_account_equity_observation(
     tmp_path: Path,
 ) -> None:
@@ -844,17 +742,12 @@ def test_reanchor_refuses_future_account_equity_observation(
     data_dir = tmp_path / "data"
     account_id = "acc-future-equity"
     _seed_cli_deployment(data_dir, DEP_ID, account_id)
-    _run_code(
-        f"""
-from datetime import datetime, timedelta, timezone
-from live_runner.control_state import observe_live_loss_breaker
-future = datetime.now(timezone.utc) + timedelta(days=1)
-observe_live_loss_breaker('account:{account_id}', '{account_id}', 70000.0, future)
-observe_live_loss_breaker(
-    'deployment:{DEP_ID}', '{account_id}', 100000.0, future)
-""",
-        data_dir,
-    )
+    future = datetime.now(timezone.utc) + timedelta(days=1)
+    with _database(data_dir):
+        observe_live_loss_breaker(
+            f"account:{account_id}", account_id, 70000.0, future
+        )
+        observe_live_loss_breaker(f"deployment:{DEP_ID}", account_id, 100000.0, future)
 
     result = _run(["re-anchor", "--deployment", DEP_ID], data_dir)
 
@@ -862,21 +755,18 @@ observe_live_loss_breaker(
     assert "in the future" in result.stderr
 
 
+@pytest.mark.usefixtures("isolated_db_sandbox")
 def test_reset_drawdown_refuses_future_breaker_observation(
     tmp_path: Path,
 ) -> None:
     """``reset-drawdown`` refuses a stored observation dated in the future."""
     data_dir = tmp_path / "data"
     account_id = "acc-future-reset"
-    _run_code(
-        f"""
-from datetime import datetime, timedelta, timezone
-from live_runner.control_state import observe_live_loss_breaker
-future = datetime.now(timezone.utc) + timedelta(days=1)
-observe_live_loss_breaker('account:{account_id}', '{account_id}', 80000.0, future)
-""",
-        data_dir,
-    )
+    future = datetime.now(timezone.utc) + timedelta(days=1)
+    with _database(data_dir):
+        observe_live_loss_breaker(
+            f"account:{account_id}", account_id, 80000.0, future
+        )
 
     result = _run(["reset-drawdown", "--account", account_id], data_dir)
 
@@ -884,6 +774,7 @@ observe_live_loss_breaker('account:{account_id}', '{account_id}', 80000.0, futur
     assert "in the future" in result.stderr
 
 
+@pytest.mark.usefixtures("isolated_db_sandbox")
 def test_reanchor_bounds_deployment_rows_by_account_equity_time(
     tmp_path: Path,
 ) -> None:
@@ -893,37 +784,42 @@ def test_reanchor_bounds_deployment_rows_by_account_equity_time(
     data_dir = tmp_path / "data"
     account_id = "acc-cli"
     _seed_cli_deployment(data_dir, DEP_ID, account_id)
-    _run_code(
-        f"""
-from datetime import datetime, timedelta, timezone
-from uuid import uuid4
-from live_runner.loss_breaker import observe_account_loss_breaker_equity
-from live_runner.control_state import observe_live_loss_breaker
-from live_runner.ledger.store import save_live_execution, save_live_signal
-from shared.models import LiveDeploymentConfig, LiveExecution, LiveSignal
-now = datetime.now(timezone.utc)
-row_time = now - timedelta(seconds=100)
-equity_time = now - timedelta(seconds=500)
-dep = LiveDeploymentConfig(
-    id='{DEP_ID}', strategy_name='t', account_id='{account_id}',
-    symbols=['AAPL'], timeframe='1h', status='PAUSED',
-    signal_source='internal', signal_config={{}}, settings={{}})
-observe_account_loss_breaker_equity(
-    '{account_id}', 100000.0, now=row_time, deployments=[dep],
-    deployment_pnls={{'{DEP_ID}': 0.0}}, env_values={{}})
-observe_live_loss_breaker(
-    'account:{account_id}', '{account_id}', 70000.0, equity_time)
-signal = LiveSignal(
-    id=uuid4(), deployment_id='{DEP_ID}', symbol='AAPL', action='buy',
-    theoretical_price=100.0, timestamp=row_time, metadata={{}})
-save_live_signal(signal)
-save_live_execution(LiveExecution(
-    signal_id=signal.id, actual_price=100.0, filled_qty=10.0,
-    commission=0.0, timestamp=row_time, broker_order_id='bo-cli-age',
-    actual_price_observed='observed'))
-""",
-        data_dir,
-    )
+    now = datetime.now(timezone.utc)
+    row_time = now - timedelta(seconds=100)
+    equity_time = now - timedelta(seconds=500)
+    with _database(data_dir):
+        observe_account_loss_breaker_equity(
+            account_id,
+            100000.0,
+            now=row_time,
+            deployments=[_deployment_config(account_id)],
+            deployment_pnls={DEP_ID: 0.0},
+            env_values={},
+        )
+        observe_live_loss_breaker(
+            f"account:{account_id}", account_id, 70000.0, equity_time
+        )
+        signal = LiveSignal(
+            id=uuid4(),
+            deployment_id=DEP_ID,
+            symbol="AAPL",
+            action="buy",
+            theoretical_price=100.0,
+            timestamp=row_time,
+            metadata={},
+        )
+        save_live_signal(signal)
+        save_live_execution(
+            LiveExecution(
+                signal_id=signal.id,
+                actual_price=100.0,
+                filled_qty=10.0,
+                commission=0.0,
+                timestamp=row_time,
+                broker_order_id="bo-cli-age",
+                actual_price_observed="observed",
+            )
+        )
 
     result = _run(["re-anchor", "--deployment", DEP_ID], data_dir)
 
