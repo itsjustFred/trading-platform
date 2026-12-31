@@ -17,7 +17,9 @@ from __future__ import annotations
 
 import logging
 import math
+import re
 import warnings
+from functools import lru_cache
 from typing import Any, Callable, ClassVar
 
 import pandas as pd
@@ -284,6 +286,26 @@ def _armable_take_profit(value: Any) -> float | None:
     return price
 
 
+_FULL_DATE = re.compile(r"[0-9]{4}-[0-9]{2}-[0-9]{2}")
+
+
+@lru_cache(maxsize=256)
+def _dated_expiry_time(text: str) -> Any:
+    return pd.to_datetime(text, utc=True)
+
+
+def _expiry_time(raw: Any) -> Any:
+    """``pd.to_datetime(raw, utc=True)``, read once per text.
+
+    A strategy that re-places its order names the same expiry on many bars.
+    Only text that starts with a full date is remembered: ``"now"`` or
+    ``"16:00"`` means another instant each time it is read.
+    """
+    if type(raw) is str and _FULL_DATE.match(raw):
+        return _dated_expiry_time(raw)
+    return pd.to_datetime(raw, utc=True)
+
+
 class TradeEngine:
     def __init__(
         self,
@@ -393,6 +415,14 @@ class TradeEngine:
             == SIGNAL_EXIT_FILL_NEXT_OPEN
         )
         self._intrabar = self._prepare_intrabar(intrabar_data)
+        # Sorted-timestamp index backing the O(log n) window lookup in
+        # ``_intrabar_window_since``. Built lazily on first use and keyed on
+        # the frame object so a caller that swaps ``self._intrabar`` directly
+        # (reassignment, or a different length) never reads a stale index;
+        # ``None`` means "use the exact boolean-mask path".
+        self._intrabar_ts: pd.DatetimeIndex | None = None
+        self._intrabar_ts_frame: pd.DataFrame | None = None
+        self._intrabar_ts_len = -1
         self._progress_callback = progress_callback
         self._progress_start = float(progress_start)
         self._progress_end = float(progress_end)
@@ -2231,7 +2261,7 @@ class TradeEngine:
         expiry_time_raw = self._entry_signal_raw(row, "entry_expiry_time")
         if expiry_time_raw is not None:
             try:
-                expires_time = pd.to_datetime(expiry_time_raw, utc=True)
+                expires_time = _expiry_time(expiry_time_raw)
             except (TypeError, ValueError) as exc:
                 raise ValueError(
                     f"entry_expiry_time must be an ISO 8601 timestamp, "
@@ -3777,14 +3807,65 @@ class TradeEngine:
     ) -> pd.DataFrame | None:
         """Sub-bars in ``[start, next_time)`` — ``_intrabar_window`` generalized
         to an arbitrary window start (#528: the pending-entry trigger time)."""
-        if self._intrabar is None or self._intrabar.empty:
+        frame = self._intrabar
+        if frame is None or frame.empty:
             return None
+        if (
+            self._intrabar_ts_frame is not frame
+            or self._intrabar_ts_len != len(frame)
+        ):
+            self._intrabar_ts_frame = frame
+            self._intrabar_ts_len = len(frame)
+            self._intrabar_ts = self._sorted_intrabar_ts(frame["timestamp"])
+        ts = self._intrabar_ts
+        if ts is not None and isinstance(start, pd.Timestamp) and (
+            next_time is None or isinstance(next_time, pd.Timestamp)
+        ):
+            # ``_prepare_intrabar`` sorts ascending, so the window is the
+            # positional slice [first >= start, first >= next_time). Searching
+            # by position is O(log n + window) instead of building a full-length
+            # boolean mask over every intrabar row, and it keeps exactly the
+            # rows the mask would: duplicates of ``start`` are kept, duplicates
+            # of ``next_time`` are dropped, ``next_time <= start`` is empty.
+            # The slice is a view; no caller writes into the window
+            # (verified at the three call sites), so no copy is needed.
+            try:
+                lo = int(ts.searchsorted(start, "left"))
+                hi = len(ts) if next_time is None else int(ts.searchsorted(next_time, "left"))
+            except ValueError:
+                pass  # a bound finer than the column's unit: pandas only compares those
+            else:
+                return frame.iloc[lo:max(lo, hi)]
+        # Foreign frames assigned to ``self._intrabar`` directly, unsorted
+        # data, NaT rows, or non-Timestamp / incompatible-zone / finer bounds
+        # fall through here; the mask reproduces the old comparison semantics
+        # exactly, exceptions included.
         if next_time is None:
-            return self._intrabar[self._intrabar["timestamp"] >= start]
-        return self._intrabar[
-            (self._intrabar["timestamp"] >= start)
-            & (self._intrabar["timestamp"] < next_time)
+            return frame[frame["timestamp"] >= start]
+        return frame[
+            (frame["timestamp"] >= start) & (frame["timestamp"] < next_time)
         ]
+
+    @staticmethod
+    def _sorted_intrabar_ts(col: pd.Series) -> pd.DatetimeIndex | None:
+        """Sorted timestamp index for ``_intrabar_window_since``, or ``None``.
+
+        Only a datetime column without NaT that is already sorted ascending
+        qualifies — anything else keeps the exact boolean-mask semantics
+        (foreign frames assigned to ``self._intrabar`` directly, unsorted
+        data, NaT rows).
+        """
+        if not isinstance(col, pd.Series):
+            return None
+        if not pd.api.types.is_datetime64_any_dtype(col.dtype):
+            return None
+        if col.isna().any():
+            return None
+        try:
+            idx = pd.DatetimeIndex(col)
+        except (TypeError, ValueError):
+            return None
+        return idx if idx.is_monotonic_increasing else None
 
     def _intrabar_first_trigger(
         self,
