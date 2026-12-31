@@ -223,7 +223,7 @@ def _fingerprint(df: pd.DataFrame) -> int:
     """Dtype-stable content hash used to detect whether a rewrite is needed."""
     h = hashlib.blake2b(digest_size=16)
     ts = (
-        pd.to_datetime(df["timestamp"], utc=True)
+        convert.utc_timestamps(df["timestamp"])
         .dt.as_unit("ms")
         .astype("int64")
         .to_numpy()
@@ -495,7 +495,7 @@ def _merge_side(stored: pd.DataFrame, fresh: pd.DataFrame) -> pd.DataFrame:
     kept = stored[~stored["timestamp"].isin(fresh["timestamp"])]
     merged = pd.concat([kept, fresh], ignore_index=True)
     merged = merged.sort_values("timestamp").reset_index(drop=True)
-    merged["timestamp"] = pd.to_datetime(merged["timestamp"], utc=True)
+    merged["timestamp"] = convert.utc_timestamps(merged["timestamp"])
     return merged
 
 
@@ -535,7 +535,7 @@ def _higher_tf_frame(
         return tail
     out = pd.concat([head, tail], ignore_index=True)
     out = out.sort_values("timestamp").reset_index(drop=True)
-    out["timestamp"] = pd.to_datetime(out["timestamp"], utc=True)
+    out["timestamp"] = convert.utc_timestamps(out["timestamp"])
     return out
 
 
@@ -701,7 +701,7 @@ def _frame_days(df: pd.DataFrame) -> set[date]:
     """Dates on which a one-sided M1 frame has any bar."""
     if df.empty:
         return set()
-    return set(pd.to_datetime(df["timestamp"], utc=True).dt.date)
+    return set(convert.utc_timestamps(df["timestamp"]).dt.date)
 
 
 def _combined_side_days(df: pd.DataFrame, side: str) -> set[date]:
@@ -712,7 +712,7 @@ def _combined_side_days(df: pd.DataFrame, side: str) -> set[date]:
     mask = df[col].notna()
     if not mask.any():
         return set()
-    return set(pd.to_datetime(df.loc[mask, "timestamp"], utc=True).dt.date)
+    return set(convert.utc_timestamps(df.loc[mask, "timestamp"]).dt.date)
 
 
 def _gap_violations(
@@ -1144,7 +1144,7 @@ def _merge_window_frame(
     """
     if existing is None or existing.empty:
         return fresh.reset_index(drop=True)
-    ts = pd.to_datetime(existing["timestamp"], utc=True)
+    ts = convert.utc_timestamps(existing["timestamp"])
     keep = existing.loc[(ts < win_start) | (ts >= win_end)]
     merged = pd.concat([keep, fresh], ignore_index=True, sort=False)
     merged = (
@@ -1152,7 +1152,7 @@ def _merge_window_frame(
         .sort_values("timestamp")
         .reset_index(drop=True)
     )
-    merged["timestamp"] = pd.to_datetime(merged["timestamp"], utc=True)
+    merged["timestamp"] = convert.utc_timestamps(merged["timestamp"])
     return merged
 
 
@@ -1458,7 +1458,7 @@ def _stored_m1_extends_manifest(
             return False
     except Exception:  # noqa: BLE001 - unreadable/invalid M1 is not repairable
         return False
-    ts = pd.to_datetime(m1["timestamp"], utc=True)
+    ts = convert.utc_timestamps(m1["timestamp"])
     got_first, got_last = ts.iloc[0], ts.iloc[-1]
     rows = len(m1)
     return (
