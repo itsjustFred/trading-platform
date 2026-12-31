@@ -15,7 +15,7 @@ from sqlalchemy import update
 import viewer.http_helpers as helpers
 from shared.backtest_store import load_portfolio, save_portfolio
 from shared.db.core import get_session
-from shared.db.models import PortfolioComponentRecord
+from shared.db.models import PortfolioComponentRecord, PortfolioRecord
 from shared.models import Portfolio, PortfolioComponent
 from viewer.routers import portfolios
 
@@ -178,6 +178,27 @@ def test_a_changed_weight_ends_the_duplicate(client, monkeypatch):
     payload = _confirm(client, "deduplicate", ["middle", "oldest"])
 
     assert payload["items"][1]["reason"] == "no_longer_duplicate"
+
+
+def test_a_changed_capital_ends_the_duplicate(client, monkeypatch):
+    for number, portfolio_id in enumerate(["newest", "middle", "oldest"]):
+        _record(portfolio_id, day=20 - number, components=1)
+
+    def recapitalize() -> None:
+        with get_session() as session:
+            session.execute(
+                update(PortfolioRecord)
+                .where(PortfolioRecord.id == "oldest")
+                .values(account_capital=200_000.0)
+            )
+            session.commit()
+
+    _change_during_first_delete(monkeypatch, recapitalize)
+
+    payload = _confirm(client, "deduplicate", ["middle", "oldest"])
+
+    assert payload["items"][1]["reason"] == "no_longer_duplicate"
+    assert load_portfolio("oldest") is not None
 
 
 def test_a_file_written_just_now_is_read_again(client, full_reads):
