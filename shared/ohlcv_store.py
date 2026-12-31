@@ -30,7 +30,7 @@ from dataclasses import dataclass, field
 from datetime import datetime, timedelta, timezone
 from pathlib import Path
 from types import MappingProxyType
-from typing import Any, Mapping
+from typing import Any, Callable, Mapping
 
 try:
     import fcntl
@@ -689,18 +689,26 @@ def _dataset_entries_for_source(
     data_root: str | Path, source: str
 ) -> list[DatasetEntry]:
     """All manifest-declared datasets of one source (manifest-driven)."""
+    return _dataset_entries_of_symbols(data_root, source, lambda _symbol: True)
+
+
+def _dataset_entries_of_symbols(
+    data_root: str | Path, source: str, wanted: Callable[[str], bool]
+) -> list[DatasetEntry]:
+    """Datasets of the manifest symbols ``wanted`` accepts, in manifest order.
+
+    Building an entry is the expensive part, so a lookup of one symbol must
+    not build the entries of a 20k-dataset store and filter them afterwards.
+    """
     src = _source_name(source)
     manifest = _manifest_payload(data_root, src)
     src_dir = str(source_dir(data_root, src))
     entries: list[DatasetEntry] = []
     for manifest_symbol, meta in manifest.items():
-        if not isinstance(meta, Mapping):
+        symbol = str(manifest_symbol)
+        if not wanted(symbol) or not isinstance(meta, Mapping):
             continue
-        entries.extend(
-            _dataset_entries_for_symbol(
-                src, str(manifest_symbol), meta, src_dir=src_dir
-            )
-        )
+        entries.extend(_dataset_entries_for_symbol(src, symbol, meta, src_dir=src_dir))
     return entries
 
 
@@ -740,7 +748,25 @@ def _unmanifested_file_count(data_root: str | Path, source: str) -> int:
     return count
 
 
+_UNMANIFESTED_LOCK = threading.Lock()
+# manifest path -> stamp of the manifest its directory was last compared with
+_UNMANIFESTED_CHECKED: dict[Path, tuple[int, int, int]] = {}
+
+
 def _warn_unmanifested(data_root: str | Path, source: str) -> None:
+    """Log how many files the manifest does not declare, once per manifest state.
+
+    The count walks every symbol directory of the source, which no single
+    dataset lookup should pay for. A source without a manifest is counted
+    every time.
+    """
+    manifest = manifest_path(data_root, source)
+    stamp = _manifest_stamp(manifest)
+    if stamp is not None:
+        with _UNMANIFESTED_LOCK:
+            if _UNMANIFESTED_CHECKED.get(manifest) == stamp:
+                return
+            _UNMANIFESTED_CHECKED[manifest] = stamp
     count = _unmanifested_file_count(data_root, source)
     if count:
         logger.warning(
@@ -827,23 +853,32 @@ def list_datasets(
         signature,
     )
     with _LIST_CACHE_LOCK:
-        cached = _LIST_DATASETS_CACHE.get(cache_key)
+        cached = _LIST_DATASETS_CACHE.pop(cache_key, None)
+        if cached is not None:
+            _LIST_DATASETS_CACHE[cache_key] = cached  # now the most recently used
     if cached is not None:
         return list(cached)
 
     entries: list[DatasetEntry] = []
     for src in sources:
         _warn_unmanifested(data_root, src)
-        for entry in _dataset_entries_for_source(data_root, src):
-            if wanted_symbol and entry.symbol.upper() != wanted_symbol:
-                continue
+        found = (
+            _dataset_entries_of_symbols(
+                data_root, src, lambda name: name.upper() == wanted_symbol
+            )
+            if wanted_symbol
+            else _dataset_entries_for_source(data_root, src)
+        )
+        for entry in found:
             if wanted_timeframe and entry.timeframe != wanted_timeframe:
                 continue
             entries.append(entry)
 
     with _LIST_CACHE_LOCK:
-        if len(_LIST_DATASETS_CACHE) >= _LIST_CACHE_LIMIT:
-            _LIST_DATASETS_CACHE.clear()
+        # Drop the least recently used one: the listing of the whole store is
+        # the expensive one, and a row of symbol lookups must not push it out.
+        while len(_LIST_DATASETS_CACHE) >= _LIST_CACHE_LIMIT:
+            del _LIST_DATASETS_CACHE[next(iter(_LIST_DATASETS_CACHE))]
         _LIST_DATASETS_CACHE[cache_key] = entries
     return list(entries)
 

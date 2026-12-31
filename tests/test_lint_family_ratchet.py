@@ -136,3 +136,23 @@ def test_agents_md_documents_the_dev_install() -> None:
     # a different mypy than the one CI checks out with.
     assert "uv sync --frozen --all-extras" in agents
     assert "uv run mypy" in agents
+
+
+def test_mypy_cache_is_shared_and_lives_outside_the_checkout() -> None:
+    """Every worktree must start from the same warm cache instead of a cold `.mypy_cache`.
+
+    mypy keys each entry on the content hash of the file and the options, so a cache another
+    worktree filled is only reused for files that are byte-identical there too. A cache_dir
+    inside the checkout (the default) is empty in every fresh worktree and would be paid for
+    again each time.
+    """
+    cache_dir = _project()["tool"]["mypy"].get("cache_dir")
+    assert isinstance(cache_dir, str) and cache_dir, (
+        "mypy must use one shared cache, not the per-checkout default"
+    )
+    path = Path(cache_dir).expanduser()
+    assert path.is_absolute(), f"cache_dir must not be relative to the checkout: {cache_dir}"
+    resolved = path.resolve()
+    assert ROOT != resolved and ROOT not in resolved.parents, (
+        f"cache_dir must live outside the checkout so every worktree sees one cache: {resolved}"
+    )

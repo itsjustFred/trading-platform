@@ -11,19 +11,19 @@ Used by the runner (after backtest) and the viewer (if stats not pre-computed).
 from __future__ import annotations
 
 import datetime as dt
+import importlib.util
 import logging
 import math
 from collections.abc import Mapping, Sequence
 from enum import Enum
 from functools import lru_cache
 from pathlib import Path
-from types import MappingProxyType
+from types import MappingProxyType, SimpleNamespace
 from typing import Any
 
 import pandas as pd
-from scipy.stats import norm as _norm_dist
-from scipy.stats import ttest_1samp
 
+from runner import ratio_kernels
 from runner.curve_times import curve_times
 from shared import venue_calendar
 from shared.constants import DATA_DIR
@@ -125,12 +125,12 @@ STAT_SAMPLE_VALIDITY: Mapping[str, StatSampleValidity] = MappingProxyType(
     }
 )
 
-try:
-    import quantstats as qs
-
-    HAS_QUANTSTATS = True
-except ImportError:
-    HAS_QUANTSTATS = False
+#: Selects the quantstats definitions (``runner.ratio_kernels``) or the manual
+#: ones. The package itself is only looked up: importing it costs over a second.
+HAS_QUANTSTATS = importlib.util.find_spec("quantstats") is not None
+#: Same call shape as the package: ``qs.stats.sharpe(returns, rf=, periods=)``.
+qs = SimpleNamespace(stats=ratio_kernels)
+if not HAS_QUANTSTATS:
     logger.warning("quantstats not installed — falling back to manual calculations")
 
 
@@ -1499,8 +1499,7 @@ def _one_sided_p_value(returns: list[float]) -> float:
         clean_returns = [float(value) for value in returns if pd.notna(value)]
         if not clean_returns:
             return 1.0
-        _, p_value = ttest_1samp(clean_returns, popmean=0.0, alternative="greater")
-        p_value_float = float(p_value)
+        p_value_float = ratio_kernels.mean_above_zero_p_value(clean_returns)
         if math.isnan(p_value_float) or math.isinf(p_value_float):
             return 1.0
         return max(0.0, min(1.0, p_value_float))
@@ -1630,7 +1629,7 @@ def psr_formula(sr: float, sr_bench: float, n: int, skew: float, kurt: float) ->
     z = (sr - sr_bench) * math.sqrt(n - 1) / math.sqrt(denom_inner)
     if not math.isfinite(z):
         return None
-    result = float(_norm_dist.cdf(z))
+    result = ratio_kernels.normal_cdf(z)
     return result if math.isfinite(result) else None
 
 
