@@ -26,6 +26,7 @@ import sys
 import threading
 import time
 import uuid
+from collections.abc import Collection
 from contextlib import suppress
 from dataclasses import dataclass
 from datetime import (
@@ -81,14 +82,18 @@ from runner.job import (
 from shared import backtest_store, ohlcv_store
 from shared.atomic_io import write_text_atomically
 from shared.backtest_store import (
+    BACKTEST_PARTS,
     BACKTEST_TRADES_SUFFIX,  # noqa: F401 - re-exported for ``_vh.<name>`` router access
     BACKTESTS_DIR,
+    BacktestChildSummary,
     list_backtest_metadata_rows,
+    load_backtest_child_summary,
     load_backtest_equity_preview_map,
     load_backtest_equity_preview_points,
     load_backtest_equity_revisions,
     load_backtest_metadata_row,
     load_backtest_result,
+    load_backtest_trades_page,
 )
 
 # Re-exported for ``_vh.<name>`` access from viewer routers.
@@ -119,6 +124,7 @@ from shared.models import (
     BacktestResult,
     EquityPoint,
     LiveDeploymentConfig,
+    Trade,
     TradeContractError,
     resolve_defined_stat,
 )
@@ -581,19 +587,52 @@ _live_market_data_service = LiveMarketDataStreamService(max_bars_per_symbol=500)
 class _StoredResultViolatesContract(Exception):
     """A stored backtest row exists but breaks the Trade contract."""
 
-def _load_stored_result_or_raise(backtest_id: str) -> BacktestResult | None:
+def _load_stored_result_or_raise(
+    backtest_id: str, parts: Collection[str] = BACKTEST_PARTS
+) -> BacktestResult | None:
     """``load_backtest_result``; a Trade-contract violation (e.g. a legacy
     lower-case direction) is logged and re-raised as a private marker. Every
     other error propagates unchanged."""
     try:
-        return load_backtest_result(backtest_id)
+        if parts == BACKTEST_PARTS:
+            return load_backtest_result(backtest_id)
+        return load_backtest_result(backtest_id, parts=parts)
     except TradeContractError as exc:
         logger.warning("Stored backtest %s violates the trade contract: %s", backtest_id, exc)
         raise _StoredResultViolatesContract(backtest_id) from exc
 
-def _load_result(backtest_id: str) -> BacktestResult | None:
+def _load_result_parts(
+    backtest_id: str, parts: Collection[str]
+) -> tuple[BacktestResult | None, BacktestChildSummary | None]:
+    """:func:`_load_result` for a reader that needs only ``parts`` of a backtest.
+
+    The second value counts the stored rows, including the parts left out. It is
+    ``None`` when the result is complete: read from the JSON artifact, or missing.
+    """
+    summary = load_backtest_child_summary(backtest_id)
+    if summary is None:
+        return _load_result(backtest_id), None
+    return _load_result(backtest_id, parts), summary
+
+
+def _load_trades_page(backtest_id: str, *, offset: int, limit: int) -> list[Trade] | None:
+    """One page of trades, ``None`` where :func:`_load_result` finds no result."""
     try:
-        result = _load_stored_result_or_raise(backtest_id)
+        page = load_backtest_trades_page(backtest_id, offset=offset, limit=limit)
+    except TradeContractError as exc:
+        logger.warning("Stored backtest %s violates the trade contract: %s", backtest_id, exc)
+        return None
+    if page is not None:
+        return page
+    result = _load_result(backtest_id)
+    return None if result is None else result.trades[offset : offset + limit]
+
+
+def _load_result(
+    backtest_id: str, parts: Collection[str] = BACKTEST_PARTS
+) -> BacktestResult | None:
+    try:
+        result = _load_stored_result_or_raise(backtest_id, parts)
     except _StoredResultViolatesContract:
         # The row exists: never fall back to the JSON artifact here.
         return None

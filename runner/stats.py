@@ -24,6 +24,7 @@ from typing import Any
 import pandas as pd
 
 from runner import ratio_kernels
+from runner.curve_times import curve_times, text_order_is_time_order
 from shared import venue_calendar
 from shared.constants import DATA_DIR
 from shared.models import BacktestResult, BacktestStats, EquityPoint, Trade
@@ -818,15 +819,15 @@ def _equity_curve_in_time_order(equity_curve: list[EquityPoint]) -> list[EquityP
     if len(equity_curve) < 2:
         return list(equity_curve)
     try:
-        timestamps = pd.to_datetime(
+        timestamps = curve_times(
             [point.time for point in equity_curve],
-            utc=True,
             format="mixed",
             errors="coerce",
         )
     except (TypeError, ValueError):
         return list(equity_curve)
-    if timestamps.isna().any():
+    if timestamps.isna().any() or timestamps.is_monotonic_increasing:
+        # Unreadable, or already in time order: a stable sort changes nothing.
         return list(equity_curve)
     # One timestamp per equity point by construction (``timestamps`` is read off
     # ``equity_curve``), so ``strict=True`` turns them getting out of step into an
@@ -947,8 +948,8 @@ def _daily_returns_series_from_equity_curve(
 
     equities = [point.equity for point in equity_curve]
     try:
-        timestamps = pd.to_datetime(
-            [point.time for point in equity_curve], utc=True, format="ISO8601"
+        timestamps = curve_times(
+            [point.time for point in equity_curve], format="ISO8601"
         )
         series = pd.Series(equities, index=timestamps, dtype=float).sort_index(kind="stable")
         returns = daily_returns_from_equity_series(series, trading_dates)
@@ -1088,9 +1089,8 @@ def _resolve_return_convention(
     )
 
     try:
-        stamps = pd.to_datetime(
+        stamps = curve_times(
             [point.time for point in equity_curve],
-            utc=True,
             errors="coerce",
             format="mixed",
         )
@@ -1226,9 +1226,8 @@ def _resolve_backtest_period_bounds(
     try:
         equity_times = [
             pd.Timestamp(ts)
-            for ts in pd.to_datetime(
+            for ts in curve_times(
                 [point.time for point in equity_curve],
-                utc=True,
                 errors="coerce",
                 # Required: daily equity curves mix second-resolution inception
                 # points with microsecond-resolution closes. Without "mixed",
@@ -1348,15 +1347,14 @@ def _duplicate_timestamp_count(equity_curve: list[EquityPoint]) -> int:
     if len(equity_curve) < 2:
         return 0
     try:
-        timestamps = pd.to_datetime(
+        timestamps = curve_times(
             [point.time for point in equity_curve],
-            utc=True,
             format="ISO8601",
             errors="coerce",
         )
     except (TypeError, ValueError):
         return 0
-    valid = pd.DatetimeIndex(timestamps).dropna()
+    valid = timestamps.dropna()
     return int(valid.duplicated(keep="first").sum())
 
 
@@ -1425,17 +1423,22 @@ def _realized_max_drawdown_pct(trades: list[Trade], initial_capital: float) -> f
     """
     if not trades:
         return None
-    ordered = sorted(
-        trades,
-        key=lambda t: (
-            # ``last_exit_time`` raises on an exit-less trade (#123); those
-            # sort last, after every exited trade.
-            pd.to_datetime(t.last_exit_time, utc=True, format="mixed", errors="coerce")
-            if t.exits
-            else pd.Timestamp.max.tz_localize("UTC"),
-            t.id,
-        ),
-    )
+    if all(t.exits for t in trades) and text_order_is_time_order(
+        [t.last_exit_time for t in trades]
+    ):
+        ordered = sorted(trades, key=lambda t: (t.last_exit_time, t.id))
+    else:
+        ordered = sorted(
+            trades,
+            key=lambda t: (
+                # ``last_exit_time`` raises on an exit-less trade (#123); those
+                # sort last, after every exited trade.
+                pd.to_datetime(t.last_exit_time, utc=True, format="mixed", errors="coerce")
+                if t.exits
+                else pd.Timestamp.max.tz_localize("UTC"),
+                t.id,
+            ),
+        )
     balance = float(initial_capital)
     balances = [balance]
     for trade in ordered:
