@@ -3,14 +3,18 @@
 from __future__ import annotations
 
 import math
-from collections.abc import Iterator
+from collections.abc import Callable, Iterator
 from dataclasses import dataclass, field
 from typing import Any
 
 # Module-level name binding on purpose: tests monkeypatch
 # ``live_stats.load_live_account_stats_inputs``; inlining the call through
 # the ledger store would silently detach the seam.
-from live_runner.ledger.store import LiveBalanceSummary, load_live_account_stats_inputs
+from live_runner.ledger.store import (
+    LedgerRows,
+    LiveBalanceSummary,
+    load_live_account_stats_inputs,
+)
 from shared.broker_facts import find_broker_facts
 from shared.logging import get_logger
 from shared.models import execution_price_is_usable, usable_pip_value
@@ -140,6 +144,11 @@ def _unknown_fills(
     return unknown
 
 
+def remembered[T](rows: list[dict[str, Any]], key: object, build: Callable[[], T]) -> T:
+    """``build()``, kept with ``rows`` when the ledger shares them; ``key`` names all inputs."""
+    return rows.remember(key, build) if isinstance(rows, LedgerRows) else build()
+
+
 def calculate_realized_live_pnl(
     rows: list[dict[str, Any]],
     *,
@@ -167,6 +176,18 @@ def calculate_realized_live_pnl(
     its deployment's when no position is known (``assign_position_books``). Otherwise
     all fills of a symbol share the account's one position.
     """
+    return remembered(
+        rows,
+        ("realized", pip_value_required, per_deployment),
+        lambda: _walk_realized_live_pnl(
+            rows, pip_value_required=pip_value_required, per_deployment=per_deployment
+        ),
+    )
+
+
+def _walk_realized_live_pnl(
+    rows: list[dict[str, Any]], *, pip_value_required: bool, per_deployment: bool
+) -> RealizedLivePnl:
     positions: dict[BookKey, dict[str, float]] = {}
     total_pnl = 0.0
     pnl_known = True
@@ -601,7 +622,9 @@ def _live_account_stats_payload_from_inputs(
     pip_value_complete = pip_value_missing_count == 0
     # A fill at an unknown price makes realized PnL unknown, like an unknown fee makes net PnL
     # unknown: never a 0.0 price.
-    price_unknown_count = _live_unpriced_fill_count(execution_rows)
+    price_unknown_count = remembered(
+        execution_rows, "unpriced", lambda: _live_unpriced_fill_count(execution_rows)
+    )
     unmatched_count = realized.unmatched_count
     pnl_complete = price_unknown_count == 0 and unmatched_count == 0
     # Also None when a close lacks a required pip value (#784): the money is
@@ -616,8 +639,10 @@ def _live_account_stats_payload_from_inputs(
     # cent to a few cents per sale (TAF capped per trade), Alpaca does not
     # break them out per execution, and net PnL therefore slightly
     # overstates the true net on equity round trips by those small amounts.
-    closed_commission = closed_round_trip_commission(
-        execution_rows, per_deployment=per_deployment
+    closed_commission = remembered(
+        execution_rows,
+        ("closed commission", per_deployment),
+        lambda: closed_round_trip_commission(execution_rows, per_deployment=per_deployment),
     )
     # `total_commission`/`commission_unknown_count` still describe ALL
     # executions (open legs included) for transparency; they no longer
@@ -626,7 +651,9 @@ def _live_account_stats_payload_from_inputs(
         total_commission,
         commission_unknown_count,
         commission_corrupt_count,
-    ) = _live_commission_totals(execution_rows)
+    ) = remembered(
+        execution_rows, "commission totals", lambda: _live_commission_totals(execution_rows)
+    )
     net_pnl = (
         round(gross_pnl - closed_commission, 2)
         if closed_commission is not None and gross_pnl is not None
