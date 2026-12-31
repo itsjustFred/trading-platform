@@ -9,9 +9,13 @@ Engine/session/migrations stay in ``shared.db.core``; table models stay in
 from __future__ import annotations
 
 import hashlib
+import marshal
 import math
 import sys
+import threading
+from collections import OrderedDict
 from collections.abc import (
+    Callable,
     Collection,
     Iterable,
     Mapping,
@@ -24,6 +28,7 @@ from datetime import (
 )
 from typing import (
     Any,
+    cast,
 )
 from uuid import (
     NAMESPACE_URL,
@@ -32,13 +37,23 @@ from uuid import (
 )
 
 from sqlalchemy import (
-    Select as SaSelect,
-)
-from sqlalchemy import (
+    ColumnElement,
+    Integer,
+    String,
     and_,
     case,
     func,
+    literal,
+    literal_column,
     or_,
+    tuple_,
+    type_coerce,
+)
+from sqlalchemy import (
+    Select as SaSelect,
+)
+from sqlalchemy import (
+    inspect as sa_inspect,
 )
 from sqlalchemy import (
     select as sa_select,
@@ -4192,6 +4207,99 @@ def list_untrusted_fill_references(
     ]
 
 
+class LedgerRows(list[dict[str, Any]]):
+    """Fills as stored, shared by every reader while the ledger holds the same rows.
+
+    Nobody may change the list or a row of it. ``remember`` keeps what was worked out from
+    exactly these rows; it goes away with them.
+    """
+
+    def __init__(self, rows: Iterable[dict[str, Any]]) -> None:
+        super().__init__(rows)
+        self._results: dict[object, Any] = {}
+        self._lock = threading.RLock()
+
+    def remember[T](self, key: object, build: Callable[[], T]) -> T:
+        # The lock makes requests that arrive together share one calculation.
+        with self._lock:
+            if key not in self._results:
+                self._results[key] = build()
+            return cast("T", self._results[key])
+
+
+#: Sets of fills kept: per account one for the statistics and one for the lists of fills.
+_KEPT_LEDGER_ROWS = 8
+_LEDGER_ROWS: OrderedDict[tuple[str, bool, tuple[str, ...]], tuple[bytes, LedgerRows]] = (
+    OrderedDict()
+)
+_LEDGER_ROWS_LOCK = threading.Lock()
+
+
+def _signal_execution_rows(
+    session: Session, deployment_ids: Sequence[str], *, newest_first: bool
+) -> LedgerRows:
+    """The fills of ``deployment_ids`` with their signals, by execution time and id.
+
+    Every call reads all columns of the rows from the ledger. Only when one of them differs from
+    the previous call are they turned into objects and serialized again, which takes most of
+    the time.
+    """
+    order = (
+        (col(LiveExecutionModel.timestamp).desc(), col(LiveExecutionModel.id).desc())
+        if newest_first
+        else (col(LiveExecutionModel.timestamp).asc(), col(LiveExecutionModel.id).asc())
+    )
+    joined = col(LiveExecutionModel.signal_id) == col(LiveSignalModel.id)
+    wanted = col(LiveSignalModel.deployment_id).in_(deployment_ids)
+    columns = [
+        # As text: no value is parsed only to be compared.
+        type_coerce(column, String).label(f"c{index}")
+        for index, column in enumerate(
+            (*sa_inspect(LiveSignalModel).columns, *sa_inspect(LiveExecutionModel).columns)
+        )
+    ]
+    stored = (
+        sa_select(*columns)
+        .join_from(LiveSignalModel, LiveExecutionModel, joined)
+        .where(wanted)
+        .order_by(*order)
+    )
+
+    def read_digest() -> bytes:
+        digest = hashlib.blake2b(digest_size=32)
+        for part in session.execute(stored).partitions(1000):
+            # Version 2 writes equal values as equal bytes, floats exactly.
+            digest.update(marshal.dumps([tuple(row) for row in part], 2))
+        return digest.digest()
+
+    digest = read_digest()
+    key = (str(session.connection().engine.url), newest_first, tuple(deployment_ids))
+    with _LEDGER_ROWS_LOCK:
+        kept = _LEDGER_ROWS.get(key)
+        if kept is not None and kept[0] == digest:
+            _LEDGER_ROWS.move_to_end(key)
+            return kept[1]
+    rows = LedgerRows(
+        _serialize_live_signal_execution_rows(
+            session.exec(
+                select(LiveSignalModel, LiveExecutionModel)
+                .join(LiveExecutionModel, joined)
+                .where(wanted)
+                .order_by(*order)
+            ).all()
+        )
+    )
+    if read_digest() != digest:
+        # Written to in between: these rows are current, but not the ones of this digest.
+        return rows
+    with _LEDGER_ROWS_LOCK:
+        _LEDGER_ROWS[key] = (digest, rows)
+        _LEDGER_ROWS.move_to_end(key)
+        while len(_LEDGER_ROWS) > _KEPT_LEDGER_ROWS:
+            _LEDGER_ROWS.popitem(last=False)
+    return rows
+
+
 def list_live_signal_executions_for_deployments(
     deployment_ids: list[str],
 ) -> list[dict[str, Any]]:
@@ -4201,14 +4309,7 @@ def list_live_signal_executions_for_deployments(
 
     init_db()
     with get_session() as session:
-        rows = session.exec(
-            select(LiveSignalModel, LiveExecutionModel)
-            .join(LiveExecutionModel, col(LiveExecutionModel.signal_id) == col(LiveSignalModel.id))
-            .where(col(LiveSignalModel.deployment_id).in_(normalized_ids))
-            .order_by(col(LiveExecutionModel.timestamp).desc(), col(LiveExecutionModel.id).desc())
-        ).all()
-
-    return _serialize_live_signal_execution_rows(rows)
+        return _signal_execution_rows(session, normalized_ids, newest_first=True)
 
 
 def _bounded_query_limit(
@@ -4509,51 +4610,125 @@ class LiveBalanceSummary:
     max_drawdown_pct: float
 
 
-def _live_balance_summary(session: Session, account_id: str) -> LiveBalanceSummary | None:
-    """The account's balance summary, ``None`` without a snapshot.
+@dataclass(frozen=True)
+class _BalanceWalk:
+    """The drawdown over an account's history up to and including one snapshot."""
+
+    #: Number and content of the snapshots walked, and the newest of them. The walk is still
+    #: valid while the rows at or before that snapshot have the same number and content.
+    rows: int
+    content: int
+    timestamp: datetime
+    id: str
+    #: Highest balance so far; at or below zero there is no peak to fall from.
+    peak: float
+    max_drawdown: float
+    max_drawdown_pct: float
+
+
+#: A number per snapshot from its row, time and balance. Their sum tells a late, a removed, a
+#: corrected and a moved snapshot apart, also when the number of rows stays the same. Times the
+#: row, so that two snapshots cannot swap their values unnoticed.
+_BALANCE_CONTENT: ColumnElement[int] = literal_column(
+    "(live_balances.rowid % 65521 + 1) * ("
+    "(CAST(live_balances.balance * 1000000 AS INTEGER)"
+    " + CAST(julianday(live_balances.timestamp) * 86400000 AS INTEGER) * 1009)"
+    " % 2147483647) % 2147483647",
+    Integer,
+)
+
+#: ``(database, account) -> walk`` of the latest read, so the next one only walks new snapshots.
+_BALANCE_WALKS: dict[tuple[str, str], _BalanceWalk] = {}
+
+
+def _walk_balances(
+    session: Session, account_id: str, upto: tuple[datetime, str], after: _BalanceWalk | None
+) -> _BalanceWalk:
+    """Extend ``after`` (``None``: start at the first snapshot) to the snapshot ``upto``.
 
     Computed by SQLite: it then runs outside the interpreter lock. Fetching a history of well
     over 100k rows takes the lock once per row, so one busy thread stretched a one-second read
     to minutes, and the reads slowed every other request down (#786).
     """
     balance = col(LiveBalanceModel.balance)
-    newest = (col(LiveBalanceModel.timestamp).desc(), col(LiveBalanceModel.id).desc())
-    latest = session.execute(
-        sa_select(balance, col(LiveBalanceModel.equity))
+    position = tuple_(col(LiveBalanceModel.timestamp), col(LiveBalanceModel.id))
+    running = func.max(balance).over(
+        order_by=(col(LiveBalanceModel.timestamp).asc(), col(LiveBalanceModel.id).asc()),
+        rows=(None, 0),
+    )
+    rows: SaSelect[Any] = (
+        sa_select(
+            balance.label("balance"),
+            # SQLite's two-argument max is the larger of the two values.
+            (running if after is None else func.max(running, after.peak)).label("peak"),
+            _BALANCE_CONTENT.label("content"),
+        )
         .where(col(LiveBalanceModel.account_id) == account_id)
-        .order_by(*newest)
+        .where(position <= tuple_(literal(upto[0]), literal(upto[1])))
+    )
+    if after is not None:
+        rows = rows.where(position > tuple_(literal(after.timestamp), literal(after.id)))
+    walk = rows.subquery()
+    drop = case((walk.c.peak > 0.0, walk.c.peak - walk.c.balance))
+    count, content, peak, max_drawdown, max_drawdown_pct = session.execute(
+        sa_select(
+            func.count(),
+            func.coalesce(func.sum(walk.c.content), 0),
+            func.max(walk.c.peak),
+            func.max(drop),
+            func.max(drop / walk.c.peak * 100.0),
+        ).select_from(walk)
+    ).one()
+    if after is None:
+        return _BalanceWalk(
+            count, content, *upto, peak, float(max_drawdown or 0.0), float(max_drawdown_pct or 0.0)
+        )
+    return _BalanceWalk(
+        after.rows + count,
+        after.content + content,
+        *upto,
+        after.peak if peak is None else peak,
+        max(after.max_drawdown, float(max_drawdown or 0.0)),
+        max(after.max_drawdown_pct, float(max_drawdown_pct or 0.0)),
+    )
+
+
+def _live_balance_summary(session: Session, account_id: str) -> LiveBalanceSummary | None:
+    """The account's balance summary, ``None`` without a snapshot.
+
+    The newest snapshot is read on every call. The drawdown continues from the previous call and
+    starts over when a snapshot was added, removed or changed before the point that call had
+    reached.
+    """
+    timestamp, row_id = col(LiveBalanceModel.timestamp), col(LiveBalanceModel.id)
+    latest = session.execute(
+        sa_select(timestamp, row_id, col(LiveBalanceModel.balance), col(LiveBalanceModel.equity))
+        .where(col(LiveBalanceModel.account_id) == account_id)
+        .order_by(timestamp.desc(), row_id.desc())
         .limit(1)
     ).first()
     if latest is None:
         return None
-    walk = (
-        sa_select(
-            balance.label("balance"),
-            func.max(balance)
-            .over(
-                order_by=(
-                    col(LiveBalanceModel.timestamp).asc(),
-                    col(LiveBalanceModel.id).asc(),
-                ),
-                rows=(None, 0),
+    key = (str(session.get_bind().engine.url), account_id)
+    known = _BALANCE_WALKS.get(key)
+    if known is not None:
+        walked = session.execute(
+            sa_select(func.count(), func.coalesce(func.sum(_BALANCE_CONTENT), 0))
+            .select_from(LiveBalanceModel)
+            .where(col(LiveBalanceModel.account_id) == account_id)
+            .where(
+                tuple_(timestamp, row_id) <= tuple_(literal(known.timestamp), literal(known.id))
             )
-            .label("peak"),
-        )
-        .where(col(LiveBalanceModel.account_id) == account_id)
-        .subquery()
-    )
-    drawdown = walk.c.peak - walk.c.balance
-    # Before the first positive balance there is no peak to fall from.
-    max_drawdown, max_drawdown_pct = session.execute(
-        sa_select(func.max(drawdown), func.max(drawdown / walk.c.peak * 100.0)).where(
-            walk.c.peak > 0.0
-        )
-    ).one()
+        ).one()
+        if tuple(walked) != (known.rows, known.content):
+            known = None
+    walk = _walk_balances(session, account_id, (latest.timestamp, latest.id), known)
+    _BALANCE_WALKS[key] = walk
     return LiveBalanceSummary(
         balance=float(latest.balance),
         equity=float(latest.equity),
-        max_drawdown=float(max_drawdown or 0.0),
-        max_drawdown_pct=float(max_drawdown_pct or 0.0),
+        max_drawdown=walk.max_drawdown,
+        max_drawdown_pct=walk.max_drawdown_pct,
     )
 
 
@@ -4582,27 +4757,11 @@ def load_live_account_stats_inputs(
             if strategy_name:
                 deployment_ids.add(strategy_name)
 
-        execution_rows: Sequence[tuple[LiveSignalModel, LiveExecutionModel]] = []
-        if deployment_ids:
-            execution_rows = session.exec(
-                select(LiveSignalModel, LiveExecutionModel)
-                .join(
-                    LiveExecutionModel,
-                    col(LiveExecutionModel.signal_id) == col(LiveSignalModel.id),
-                )
-                .where(
-                    col(LiveSignalModel.deployment_id).in_(sorted(deployment_ids))
-                )
-                .order_by(
-                    col(LiveExecutionModel.timestamp).asc(),
-                    col(LiveExecutionModel.id).asc(),
-                )
-            ).all()
+        execution_rows = _signal_execution_rows(
+            session, sorted(deployment_ids), newest_first=False
+        )
 
-    return (
-        balance_summary,
-        _serialize_live_signal_execution_rows(execution_rows),
-    )
+    return balance_summary, execution_rows
 
 
 def latest_live_signal_times(

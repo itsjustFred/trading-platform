@@ -375,11 +375,14 @@ async def data_check(
     if not normalized_timeframe:
         raise HTTPException(status_code=400, detail="timeframe is required")
 
+    # The first check after a change of the store builds the index: off the event loop.
+    index = await asyncio.to_thread(_vh._cached_ohlcv_availability_index)
     result = _vh._data_check_result(
         symbol=normalized_symbol,
         timeframe=normalized_timeframe,
         start=start,
         end=end,
+        availability_index=index,
     )
     return {
         "available": bool(result.get("available")),

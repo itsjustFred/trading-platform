@@ -26,6 +26,7 @@ import sys
 import threading
 import time
 import uuid
+from collections.abc import Collection
 from contextlib import suppress
 from dataclasses import dataclass
 from datetime import (
@@ -82,13 +83,18 @@ from runner.job import (
 from shared import backtest_store, ohlcv_store
 from shared.atomic_io import write_text_atomically
 from shared.backtest_store import (
+    BACKTEST_PARTS,
     BACKTEST_TRADES_SUFFIX,  # noqa: F401 - re-exported for ``_vh.<name>`` router access
     BACKTESTS_DIR,
+    BacktestChildSummary,
     list_backtest_metadata_rows,
+    load_backtest_child_summary,
     load_backtest_equity_preview_map,
     load_backtest_equity_preview_points,
+    load_backtest_equity_revisions,
     load_backtest_metadata_row,
     load_backtest_result,
+    load_backtest_trades_page,
     load_portfolio_identities,
 )
 
@@ -120,6 +126,7 @@ from shared.models import (
     BacktestResult,
     EquityPoint,
     LiveDeploymentConfig,
+    Trade,
     TradeContractError,
     resolve_defined_stat,
 )
@@ -582,19 +589,52 @@ _live_market_data_service = LiveMarketDataStreamService(max_bars_per_symbol=500)
 class _StoredResultViolatesContract(Exception):
     """A stored backtest row exists but breaks the Trade contract."""
 
-def _load_stored_result_or_raise(backtest_id: str) -> BacktestResult | None:
+def _load_stored_result_or_raise(
+    backtest_id: str, parts: Collection[str] = BACKTEST_PARTS
+) -> BacktestResult | None:
     """``load_backtest_result``; a Trade-contract violation (e.g. a legacy
     lower-case direction) is logged and re-raised as a private marker. Every
     other error propagates unchanged."""
     try:
-        return load_backtest_result(backtest_id)
+        if parts == BACKTEST_PARTS:
+            return load_backtest_result(backtest_id)
+        return load_backtest_result(backtest_id, parts=parts)
     except TradeContractError as exc:
         logger.warning("Stored backtest %s violates the trade contract: %s", backtest_id, exc)
         raise _StoredResultViolatesContract(backtest_id) from exc
 
-def _load_result(backtest_id: str) -> BacktestResult | None:
+def _load_result_parts(
+    backtest_id: str, parts: Collection[str]
+) -> tuple[BacktestResult | None, BacktestChildSummary | None]:
+    """:func:`_load_result` for a reader that needs only ``parts`` of a backtest.
+
+    The second value counts the stored rows, including the parts left out. It is
+    ``None`` when the result is complete: read from the JSON artifact, or missing.
+    """
+    summary = load_backtest_child_summary(backtest_id)
+    if summary is None:
+        return _load_result(backtest_id), None
+    return _load_result(backtest_id, parts), summary
+
+
+def _load_trades_page(backtest_id: str, *, offset: int, limit: int) -> list[Trade] | None:
+    """One page of trades, ``None`` where :func:`_load_result` finds no result."""
     try:
-        result = _load_stored_result_or_raise(backtest_id)
+        page = load_backtest_trades_page(backtest_id, offset=offset, limit=limit)
+    except TradeContractError as exc:
+        logger.warning("Stored backtest %s violates the trade contract: %s", backtest_id, exc)
+        return None
+    if page is not None:
+        return page
+    result = _load_result(backtest_id)
+    return None if result is None else result.trades[offset : offset + limit]
+
+
+def _load_result(
+    backtest_id: str, parts: Collection[str] = BACKTEST_PARTS
+) -> BacktestResult | None:
+    try:
+        result = _load_stored_result_or_raise(backtest_id, parts)
     except _StoredResultViolatesContract:
         # The row exists: never fall back to the JSON artifact here.
         return None
@@ -1439,7 +1479,15 @@ def _current_backtest_store_mtime_ns() -> int:
         return 0
 
 def _refresh_backtest_meta_cache() -> int:
+    """Read the backtest list again, and the previews of the changed backtests.
+
+    The database file is shared with the live daemon and the task store, so it
+    changes all the time without any backtest having changed.
+    """
     source_mtime_ns = _current_backtest_store_mtime_ns()
+    # Read before the previews: a curve replaced in between is then read again
+    # by the next refresh instead of being taken for the current one.
+    revisions = load_backtest_equity_revisions()
     rows = list_backtest_metadata_rows()
     next_cache: dict[str, dict[str, Any]] = {}
     for row in rows:
@@ -1447,12 +1495,27 @@ def _refresh_backtest_meta_cache() -> int:
         if not backtest_id:
             continue
         next_cache[backtest_id] = dict(row)
-    backtest_ids = list(next_cache.keys())
-    preview_map = load_backtest_equity_preview_map(backtest_ids, limit=50) if backtest_ids else {}
-    next_preview_cache = {
-        (backtest_id, 50): list(preview_map.get(backtest_id, []))
-        for backtest_id in backtest_ids
+    sources = {
+        backtest_id: (revisions[backtest_id], row)
+        for backtest_id, row in next_cache.items()
+        if backtest_id in revisions
     }
+    with _viewer_state._BACKTEST_EQUITY_PREVIEW_CACHE_LOCK:
+        unchanged = {
+            backtest_id
+            for backtest_id, source in sources.items()
+            if _viewer_state._BACKTEST_EQUITY_PREVIEW_SOURCES.get(backtest_id) == source
+            and (backtest_id, 50) in _viewer_state._BACKTEST_EQUITY_PREVIEW_CACHE
+        }
+        next_preview_cache = {
+            key: values
+            for key, values in _viewer_state._BACKTEST_EQUITY_PREVIEW_CACHE.items()
+            if key[0] in unchanged
+        }
+    changed_ids = [backtest_id for backtest_id in next_cache if backtest_id not in unchanged]
+    preview_map = load_backtest_equity_preview_map(changed_ids, limit=50) if changed_ids else {}
+    for backtest_id in changed_ids:
+        next_preview_cache[(backtest_id, 50)] = list(preview_map.get(backtest_id, []))
     with _viewer_state._BACKTEST_META_CACHE_LOCK:
         _viewer_state._BACKTEST_META_CACHE.clear()
         _viewer_state._BACKTEST_META_CACHE.update(next_cache)
@@ -1460,6 +1523,8 @@ def _refresh_backtest_meta_cache() -> int:
     with _viewer_state._BACKTEST_EQUITY_PREVIEW_CACHE_LOCK:
         _viewer_state._BACKTEST_EQUITY_PREVIEW_CACHE.clear()
         _viewer_state._BACKTEST_EQUITY_PREVIEW_CACHE.update(next_preview_cache)
+        _viewer_state._BACKTEST_EQUITY_PREVIEW_SOURCES.clear()
+        _viewer_state._BACKTEST_EQUITY_PREVIEW_SOURCES.update(sources)
     return len(next_cache)
 
 def _ensure_backtest_meta_cache() -> None:
@@ -4496,6 +4561,8 @@ def _invalidate_data_views_cache() -> None:
         _viewer_state._DATA_VIEWS_CACHE["overview_categories"] = []
         _viewer_state._DATA_VIEWS_CACHE["category_symbols"] = {}
         _viewer_state._DATA_VIEWS_CACHE["symbols_payload"] = {"symbols": [], "categories": {}}
+    # Without the lock: a build holds it for seconds and routes call this on the event loop.
+    _viewer_state._DATA_AVAILABILITY_CACHE["generation"] = object()
 
 def _get_data_views() -> dict[str, Any]:
     key = _data_views_cache_key()
@@ -4586,6 +4653,24 @@ def _build_ohlcv_availability_index() -> dict[tuple[str, str], dict[str, Any]]:
             if is_canonical:
                 canonical_keys.add(key)
     return index
+
+def _cached_ohlcv_availability_index() -> dict[tuple[str, str], dict[str, Any]]:
+    """The availability index of the current store state; READ-ONLY for callers.
+
+    Building it goes through every dataset, seconds on a large store, and the
+    run form asks once per symbol. It is as fresh as the data pages: a changed
+    manifest or catalog and every download, deletion or resample renews it.
+    Starting a backtest does not use it and always looks at the store itself.
+    """
+    with _viewer_state._DATA_AVAILABILITY_LOCK:
+        # Read before building: a change during the build is seen next time.
+        cache = _viewer_state._DATA_AVAILABILITY_CACHE
+        key = (cache["generation"], _data_views_cache_key())
+        if cache["key"] != key:
+            index = _build_ohlcv_availability_index()
+            # Empty can also mean that the scan failed, so it is built again.
+            cache.update(key=key if index else None, index=index)
+        return cache["index"]
 
 def _check_entry_range_coverage(
     entry: dict[str, Any] | None,
@@ -5526,21 +5611,40 @@ def _execution_risk_value(
     return None
 
 async def _live_trades_payload(account_id: str) -> dict[str, Any]:
-    deployments = await asyncio.to_thread(list_live_deployments_for_account, account_id)
+    return await asyncio.to_thread(_build_live_trades_payload, account_id)
+
+def _build_live_trades_payload(account_id: str) -> dict[str, Any]:
+    deployments = list_live_deployments_for_account(account_id)
     deployment_ids = _deployment_ids_for_account(account_id, deployments)
-    rows = await asyncio.to_thread(list_live_signal_executions_for_deployments, deployment_ids)
+    rows = list_live_signal_executions_for_deployments(deployment_ids)
     # #784: the client-side P&L walks need the same pip-value rule the stats
     # endpoint applies, so the payload carries the per-fill stored value and
     # whether this account's broker requires it.
-    broker = await asyncio.to_thread(_live_stats.get_live_account_broker, account_id)
+    broker = _live_stats.get_live_account_broker(account_id)
     pip_value_required = _live_stats.pip_value_required_for_broker(broker)
+    trades = _live_stats.remembered(
+        rows,
+        ("trades payload", account_id, broker),
+        lambda: _live_trades_from_rows(account_id, rows, broker),
+    )
+    return {
+        "account_id": account_id,
+        "deployment_ids": deployment_ids,
+        # A new list: the rows in it are shared with later answers.
+        "trades": list(trades),
+        "pip_value_required": pip_value_required,
+    }
+
+def _live_trades_from_rows(
+    account_id: str, rows: list[dict[str, Any]], broker: str | None
+) -> list[dict[str, Any]]:
     # #799: the same round-trip walk the stats endpoint uses also yields what
     # each fill's closing part realized, so the Live pages show realized PnL
     # instead of a second client-side calculation (and broker-side closes are
     # priced like any other closing fill).
     realized = _live_stats.calculate_realized_live_pnl(
         rows,
-        pip_value_required=pip_value_required,
+        pip_value_required=_live_stats.pip_value_required_for_broker(broker),
         per_deployment=_live_stats.deployment_books_for_broker(broker),
     )
 
@@ -5626,12 +5730,7 @@ async def _live_trades_payload(account_id: str) -> dict[str, Any]:
                 "signal_metadata": metadata,
             }
         )
-    return {
-        "account_id": account_id,
-        "deployment_ids": deployment_ids,
-        "trades": trades,
-        "pip_value_required": pip_value_required,
-    }
+    return trades
 
 async def _live_signals_payload(account_id: str, *, limit: int = 200) -> dict[str, Any]:
     deployments = await asyncio.to_thread(list_live_deployments_for_account, account_id)
