@@ -1,12 +1,11 @@
-import { useEffect, useMemo, useState } from "react";
+import { useEffect, useState } from "react";
 import { Link } from "react-router-dom";
 import { Activity } from "lucide-react";
 
-import { listDataTasks } from "../api/client";
+import { getDataTaskCounts } from "../api/client";
 import type { DataTaskListResponse } from "../api/types";
 import { startPolling } from "../lib/poll";
-import { isActiveTaskStatus } from "../lib/taskStatus";
-import { totalTaskCount } from "../lib/taskView";
+import { runningTaskCount, totalTaskCount } from "../lib/taskView";
 
 export function TaskManager({ collapsed = false }: { collapsed?: boolean } = {}) {
   const [payload, setPayload] = useState<DataTaskListResponse | null>(null);
@@ -16,8 +15,8 @@ export function TaskManager({ collapsed = false }: { collapsed?: boolean } = {})
 
     const poll = async () => {
       try {
-        // Only open tasks are listed here; the total comes from the counts.
-        const next = await listDataTasks(0);
+        // Every page polls this, so it must not carry the task list.
+        const next = await getDataTaskCounts();
         if (!active) {
           return;
         }
@@ -37,19 +36,7 @@ export function TaskManager({ collapsed = false }: { collapsed?: boolean } = {})
     };
   }, []);
 
-  const activeTasks = useMemo(
-    () => (payload?.tasks ?? []).filter((task) => isActiveTaskStatus(task.status)),
-    [payload],
-  );
-  const runningCount = useMemo(
-    () =>
-      activeTasks.filter((task) =>
-        ["queued", "starting", "running"].includes(
-          String(task.status || "").toLowerCase(),
-        ),
-      ).length,
-    [activeTasks],
-  );
+  const runningCount = payload === null ? 0 : runningTaskCount(payload);
   const summaryLabel =
     payload === null ? "—" : `${runningCount} running · ${totalTaskCount(payload)} total`;
 

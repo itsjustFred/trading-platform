@@ -3,8 +3,10 @@ from __future__ import annotations
 import json
 import logging
 import math
+import pickle
 import statistics
 from collections.abc import Mapping, Sequence
+from dataclasses import dataclass
 from datetime import datetime, timezone
 from itertools import combinations
 from pathlib import Path
@@ -20,7 +22,13 @@ from runner.cli import _detect_date_range
 from runner.engines.base import BacktestConfig
 from runner.engines.native_adapter import NativeAdapter
 from runner.engines.rules import BacktestRuleSet
-from runner.job_trials import active_routing_payload, route_window_config, routing_ledger
+from runner.job_trials import (
+    active_routing_payload,
+    replay_routing,
+    route_window_config,
+    routing_delta,
+    routing_ledger,
+)
 from runner.optimization_diagnostics import (
     ThreeWaySplit,
     deflated_sharpe_ratio,
@@ -604,6 +612,7 @@ def _output_run_id(prefix: str, base_backtest_id: str, now: datetime) -> str:
     return stem
 
 
+@ohlcv_store.frames_kept()
 def run_optimization(
     config: OptimizationConfig,
     progress_callback: ProgressCallback | None = None,
@@ -768,6 +777,7 @@ def _run_optimization(
         raise exc
 
     study = optuna.create_study(direction=_study_direction(config.target_metric))
+    window_runs = _WindowRuns()
 
     def objective(trial: optuna.Trial) -> float:
         completed_trading_values = [
@@ -784,36 +794,29 @@ def _run_optimization(
         combined_params.update(trial_params)
 
         try:
-            train_result = _run_native_backtest(
-                _window_config(
-                    EngineRunRequest(
-                        engine_name="native",
-                        strategy_name=strategy_slug,
-                        symbols=tuple(trial_symbols),
-                        timeframe=timeframe,
-                        start_date=train_period["start"],
-                        end_date=train_period["end"],
-                        initial_capital=initial_capital,
-                        parameters=dict(combined_params),
-                        **dict(base_runtime),
-                    ),
-                    strategy_path,
-                ),
-                strategy_path,
+            train = window_runs.measure(
+                _window_run(
+                    strategy_slug=strategy_slug,
+                    strategy_path=strategy_path,
+                    symbols=trial_symbols,
+                    timeframe=timeframe,
+                    period=train_period,
+                    initial_capital=initial_capital,
+                    parameters=combined_params,
+                    base_runtime=base_runtime,
+                    subperiods=stability_subperiods,
+                )
             )
         except (ValueError, RuntimeError, KeyError) as exc:
             return _record_failure(trial, exc)
-        train_stats = _canonical_stats(train_result)
+        train_stats = train.stats
         trial.set_user_attr("train_stats", _json_safe(train_stats))
         trial.set_user_attr("effective_parameters", _json_safe(combined_params))
         trial.set_user_attr("symbols", _json_safe(trial_symbols))
-        trial.set_user_attr("trade_count", len(train_result.trades))
-        trial.set_user_attr(
-            SUBPERIOD_PNL_ATTR,
-            _json_safe(_trial_subperiod_pnl(train_result, stability_subperiods)),
-        )
+        trial.set_user_attr("trade_count", train.trade_count)
+        trial.set_user_attr(SUBPERIOD_PNL_ATTR, _json_safe(train.subperiod_pnl))
 
-        if not train_result.trades:
+        if not train.trade_count:
             # No-trade trials (Cleanup 16-D1, AC 2): a trial that never trades
             # must never win the study. Under direction="maximize" the previous
             # penalty value 0.0 BEAT every honest trial with negative Sharpe,
@@ -910,7 +913,8 @@ def _run_optimization(
         return metric_value
 
     def on_trial_complete(study: optuna.Study, trial: optuna.trial.FrozenTrial) -> None:
-        completed_trials = len(study.trials)
+        # Not ``study.trials``: that copies every earlier trial after each trial.
+        completed_trials = len(study.get_trials(deepcopy=False))
         percent = completed_trials / max(config.n_trials, 1) * 100.0
         has_numeric_value = trial.value is not None and math.isfinite(float(trial.value))
         metric_display = f"{trial.value:.6f}" if has_numeric_value else "n/a"
@@ -966,6 +970,7 @@ def _run_optimization(
         base_runtime=base_runtime,
         strategy_slug=strategy_slug,
         strategy_path=strategy_path,
+        window_runs=window_runs,
         progress_callback=progress_callback,
     )
     selectable_rows = [
@@ -1036,6 +1041,7 @@ def _run_optimization(
         base_runtime=base_runtime,
         strategy_slug=strategy_slug,
         strategy_path=strategy_path,
+        window_runs=window_runs,
     )
     winner_test_row = next(
         row for row in test_rows if row["number"] == int(best_trial.number)
@@ -1342,7 +1348,30 @@ def _trial_subperiod_pnl(
     )
 
 
-def _run_period_backtest(
+@dataclass(frozen=True)
+class _WindowRun:
+    """One backtest a study needs: a parameter set over one segment."""
+
+    request: EngineRunRequest
+    strategy_path: Path
+    #: Stability sub-periods the realized PnL is attributed to (train only).
+    subperiods: Sequence[Mapping[str, Any]] = ()
+    #: Daily-return moments, which only the validation segment reports.
+    with_moments: bool = False
+
+
+@dataclass
+class _WindowOutcome:
+    """What a study keeps of one window run; the full result is not retained."""
+
+    stats: dict[str, Any]
+    trade_count: int
+    subperiod_pnl: dict[str, float]
+    moments: dict[str, float] | None
+    daily_observations: int
+
+
+def _window_run(
     *,
     strategy_slug: str,
     strategy_path: Path,
@@ -1352,25 +1381,120 @@ def _run_period_backtest(
     initial_capital: float,
     parameters: Mapping[str, Any],
     base_runtime: Mapping[str, Any],
-) -> BacktestResult:
-    """Run one trial's parameter set over one segment."""
-    return _run_native_backtest(
-        _window_config(
-            EngineRunRequest(
-                engine_name="native",
-                strategy_name=strategy_slug,
-                symbols=tuple(symbols),
-                timeframe=timeframe,
-                start_date=period["start"],
-                end_date=period["end"],
-                initial_capital=initial_capital,
-                parameters=dict(parameters),
-                **dict(base_runtime),
-            ),
-            strategy_path,
+    subperiods: Sequence[Mapping[str, Any]] = (),
+    with_moments: bool = False,
+) -> _WindowRun:
+    """Describe one trial's parameter set over one segment."""
+    return _WindowRun(
+        request=EngineRunRequest(
+            engine_name="native",
+            strategy_name=strategy_slug,
+            symbols=tuple(symbols),
+            timeframe=timeframe,
+            start_date=period["start"],
+            end_date=period["end"],
+            initial_capital=initial_capital,
+            parameters=dict(parameters),
+            **dict(base_runtime),
         ),
-        strategy_path,
+        strategy_path=strategy_path,
+        subperiods=subperiods,
+        with_moments=with_moments,
     )
+
+
+def _measure_window_run(run: _WindowRun) -> _WindowOutcome:
+    """Run the engine over one window and reduce the result to its outcome."""
+    result = _run_native_backtest(
+        _window_config(run.request, run.strategy_path), run.strategy_path
+    )
+    return _WindowOutcome(
+        stats=_canonical_stats(result),
+        trade_count=len(result.trades),
+        subperiod_pnl=_trial_subperiod_pnl(result, list(run.subperiods)),
+        moments=daily_returns_moments_for_result(result) if run.with_moments else None,
+        daily_observations=daily_observation_count(
+            point.time for point in result.equity_curve
+        ),
+    )
+
+
+def _files_state(paths: Sequence[Path]) -> list[tuple[str, int, int, int]]:
+    """What changes when one of ``paths`` is edited or replaced."""
+    return [
+        (str(path), state.st_mtime_ns, state.st_size, state.st_ino)
+        for path in sorted(set(paths))
+        for state in [path.stat()]
+    ]
+
+
+class _WindowRuns:
+    """The window runs of ONE study; a repeated run is measured once.
+
+    A sampler proposes the same parameter set again and again once a region
+    looks good. The engine is deterministic, so the repeat has the outcome of
+    the first run.
+
+    The key is the complete engine request (the segment's bounds included, so
+    a train outcome can never answer for validation or test) and the state of
+    the files a run reads: the strategy's folder, the store's manifests and the
+    price files of its symbols. A file that changes during the study is read
+    again, as without this class. Not in the key, because every run of a study
+    shares them: imported platform code and the environment of this process. A
+    failed run is not kept: it runs, fails and is logged again. Nothing
+    outlives the study.
+    """
+
+    def __init__(self) -> None:
+        self._outcomes: dict[str, tuple[bytes, dict[str, Any]]] = {}
+
+    def measure(self, run: _WindowRun) -> _WindowOutcome:
+        key = self._key(run)
+        kept = self._outcomes.get(key) if key is not None else None
+        if kept is not None:
+            blob, routing = kept
+            # The payload's routing block counts a study's window runs.
+            replay_routing(routing)
+            return pickle.loads(blob)  # noqa: S301 - written below, never leaves the process
+        with routing_delta() as routing:
+            outcome = _measure_window_run(run)
+        if key is not None:
+            # Pickled, so no caller can change what the next one gets.
+            self._outcomes[key] = (pickle.dumps(outcome), routing)
+        return outcome
+
+    @staticmethod
+    def _key(run: _WindowRun) -> str | None:
+        """Everything a run's result depends on, or ``None`` to run it anyway."""
+        root = Path(run.request.data_dir) if run.request.data_dir else DATA_DIR
+        try:
+            # Refuse parameters whose ``repr`` could hide a difference (a long
+            # array's is shortened): for JSON types it is exact.
+            json.dumps(dict(run.request.parameters))
+            files = _files_state(
+                [
+                    *(path for path in Path(run.strategy_path).parent.iterdir() if path.is_file()),
+                    *(
+                        path
+                        for symbol in run.request.symbols
+                        for entry in ohlcv_store.list_datasets(root, symbol=symbol)
+                        for path in (entry.path, *entry.segments)
+                    ),
+                ]
+            )
+            store = ohlcv_store.store_signature(root)
+        except (OSError, TypeError, ValueError):
+            return None
+        return repr(
+            (
+                run.request,
+                str(run.strategy_path),
+                files,
+                store,
+                list(run.subperiods),
+                run.with_moments,
+            )
+        )
 
 
 def _trial_effective_parameters(
@@ -1426,14 +1550,14 @@ def _trial_selection_score(
 
 
 def _validation_unselectable_reason(
-    result: BacktestResult,
+    trade_count: int,
     stats: Mapping[str, Any],
     metric_key: str,
     *,
     require_measurable_drawdown: bool = False,
 ) -> str | None:
     """Why a validation result cannot be selected, or None when it can."""
-    if not result.trades:
+    if not trade_count:
         return "validation: no trades"
     if stats.get("ruined") is True:
         return "validation: ruined"
@@ -1458,6 +1582,7 @@ def _evaluate_trials_on_validation(
     base_runtime: Mapping[str, Any],
     strategy_slug: str,
     strategy_path: Path,
+    window_runs: _WindowRuns,
     progress_callback: ProgressCallback | None = None,
 ) -> list[dict[str, Any]]:
     """Evaluate every completed trial on the VALIDATION segment (#164).
@@ -1497,19 +1622,22 @@ def _evaluate_trials_on_validation(
                 "train: no trades or unrankable result (penalty trial)"
             )
         try:
-            result = _run_period_backtest(
-                strategy_slug=strategy_slug,
-                strategy_path=strategy_path,
-                symbols=user_attrs.get("symbols") or symbols,
-                timeframe=timeframe,
-                period=validation_period,
-                initial_capital=initial_capital,
-                parameters=_trial_effective_parameters(trial, base_parameters),
-                base_runtime=base_runtime,
+            outcome = window_runs.measure(
+                _window_run(
+                    strategy_slug=strategy_slug,
+                    strategy_path=strategy_path,
+                    symbols=user_attrs.get("symbols") or symbols,
+                    timeframe=timeframe,
+                    period=validation_period,
+                    initial_capital=initial_capital,
+                    parameters=_trial_effective_parameters(trial, base_parameters),
+                    base_runtime=base_runtime,
+                    with_moments=True,
+                )
             )
-            stats = _canonical_stats(result)
+            stats = outcome.stats
             score, raw_metric = _trial_selection_score(stats, config)
-            moments = daily_returns_moments_for_result(result)
+            moments = outcome.moments
         except (ValueError, RuntimeError, KeyError) as exc:
             reason = f"validation run failed: {type(exc).__name__}: {exc}"
             trial.set_user_attr(VALIDATION_FAILURE_ATTR, reason)
@@ -1524,7 +1652,7 @@ def _evaluate_trials_on_validation(
         # carry a 0.0 placeholder, which `resolve_defined_stat` rejects.
         validation_metric_key = _metric_key(config.target_metric, stats)
         validation_reason = _validation_unselectable_reason(
-            result,
+            outcome.trade_count,
             stats,
             validation_metric_key,
             require_measurable_drawdown=(
@@ -1574,6 +1702,7 @@ def _evaluate_top_set_on_test(
     base_runtime: Mapping[str, Any],
     strategy_slug: str,
     strategy_path: Path,
+    window_runs: _WindowRuns,
 ) -> list[dict[str, Any]]:
     """Evaluate the already-fixed top set on the TEST holdout (#164).
 
@@ -1604,21 +1733,21 @@ def _evaluate_top_set_on_test(
         # Same isolation as the validation pass: one candidate whose holdout
         # run fails is recorded, and the rest of the top set still reports.
         try:
-            result = _run_period_backtest(
-                strategy_slug=strategy_slug,
-                strategy_path=strategy_path,
-                symbols=trial.user_attrs.get("symbols") or symbols,
-                timeframe=timeframe,
-                period=test_period,
-                initial_capital=initial_capital,
-                parameters=_trial_effective_parameters(trial, base_parameters),
-                base_runtime=base_runtime,
+            outcome = window_runs.measure(
+                _window_run(
+                    strategy_slug=strategy_slug,
+                    strategy_path=strategy_path,
+                    symbols=trial.user_attrs.get("symbols") or symbols,
+                    timeframe=timeframe,
+                    period=test_period,
+                    initial_capital=initial_capital,
+                    parameters=_trial_effective_parameters(trial, base_parameters),
+                    base_runtime=base_runtime,
+                )
             )
-            stats = _canonical_stats(result)
+            stats = outcome.stats
             metric_value = _metric_value(stats, config.target_metric)
-            row["test_daily_observations"] = daily_observation_count(
-                point.time for point in result.equity_curve
-            )
+            row["test_daily_observations"] = outcome.daily_observations
         except (ValueError, RuntimeError, KeyError) as exc:
             row["test_failure_reason"] = f"{type(exc).__name__}: {exc}"
             rows.append(row)
@@ -2446,6 +2575,10 @@ def _window_config(request: EngineRunRequest, strategy_path: Path) -> BacktestCo
     return route_window_config(request, strategy=strategy_path).config
 
 
+class _MeasuredStats(dict[str, Any]):
+    """Stats that already hold the canonical values of their result."""
+
+
 def _run_native_backtest(config: BacktestConfig, strategy_path: Path) -> BacktestResult:
     ensure_backtest_data(
         symbols=config.symbols,
@@ -2458,7 +2591,7 @@ def _run_native_backtest(config: BacktestConfig, strategy_path: Path) -> Backtes
     )
     result = NativeAdapter().run(config, str(strategy_path))
     record_data_dir(result, config.data_dir)
-    result.stats = {**result.stats, **compute_stats_for_result(result)}
+    result.stats = _MeasuredStats({**result.stats, **compute_stats_for_result(result)})
     return result
 
 
@@ -2740,6 +2873,8 @@ def _asset_returns_frame_from_market_data(
 
 
 def _canonical_stats(result: BacktestResult) -> dict[str, Any]:
+    if isinstance(result.stats, _MeasuredStats):
+        return dict(result.stats)
     return {**result.stats, **compute_stats_for_result(result)}
 
 

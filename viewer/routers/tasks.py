@@ -152,9 +152,20 @@ async def list_data_tasks(
             ),
         ),
     ] = None,
+    counts_only: Annotated[
+        bool,
+        Query(description="Return `status_counts` with an empty task list."),
+    ] = False,
 ) -> dict[str, Any]:
     await asyncio.to_thread(_vh._hydrate_task_cache_once)
 
+    if counts_only:
+        with _vh.DATA_TASKS_LOCK:
+            statuses = [task.get("status") for task in _vh.DATA_TASKS.values()]
+        return {
+            "tasks": [],
+            "status_counts": dict(Counter(map(_vh._task_status_or_manual, statuses))),
+        }
     with _vh.DATA_TASKS_LOCK:
         snapshots = [(task_id, dict(task)) for task_id, task in _vh.DATA_TASKS.items()]
     # Counted before the limit, so a shortened list can still show true totals.
