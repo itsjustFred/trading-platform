@@ -47,6 +47,7 @@ the file is executed as a script, never when the daemon imports the module.
 from __future__ import annotations
 
 import ast
+import functools
 import json
 import subprocess
 import sys
@@ -338,13 +339,16 @@ def _is_first_party(rel: str) -> bool:
     )
 
 
-def _daemon_process_modules() -> list[str]:
+@functools.cache
+def _daemon_process_modules() -> tuple[str, ...]:
     """Repo-relative ``.py`` paths imported by ``live_runner.daemon``.
 
     Runs in a clean interpreter so ``sys.modules`` is exactly the daemon's
     import closure, independent of what this pytest session already loaded.
     Only first-party modules are returned (see ``_is_first_party``).
     Paths use ``/`` separators so the result is portable.
+    Asked once per session: two tests need the same answer, and each child costs
+    a full import of the daemon.
     """
     probe = (
         "import json, os, sys\n"
@@ -368,7 +372,7 @@ def _daemon_process_modules() -> list[str]:
         check=True,
         env=sandboxed_env(),
     )
-    return [p for p in json.loads(proc.stdout) if _is_first_party(p)]
+    return tuple(p for p in json.loads(proc.stdout) if _is_first_party(p))
 
 
 def test_daemon_process_modules_have_no_interpreter_teardown_hooks() -> None:

@@ -135,6 +135,10 @@ _DATA_VIEWS_CACHE: dict[str, Any] = {
     "symbols_payload": {"symbols": [], "categories": {}},
 }
 _DATA_VIEWS_PREWARM_DONE = False
+# Held while the index is built, so parallel checks wait for one build.
+_DATA_AVAILABILITY_LOCK = threading.Lock()
+# A new "generation" drops the index; it is set without the lock.
+_DATA_AVAILABILITY_CACHE: dict[str, Any] = {"generation": object(), "key": None, "index": {}}
 _LIVE_ACCOUNTS_CACHE_LOCK = threading.RLock()
 _LIVE_ACCOUNTS_CACHE: dict[str, Any] = {"expires_at": 0.0, "payload": [], "provider_marker": None}
 _LIVE_ACCOUNTS_CACHE_TTL_SECONDS = 30.0
@@ -147,6 +151,8 @@ _BACKTEST_META_CACHE: dict[str, dict[str, Any]] = {}
 _BACKTEST_META_CACHE_SOURCE_MTIME_NS = 0
 _BACKTEST_EQUITY_PREVIEW_CACHE_LOCK = threading.RLock()
 _BACKTEST_EQUITY_PREVIEW_CACHE: dict[tuple[str, int], list[float]] = {}
+# What the cached previews were read from: revision of the curve and metadata row.
+_BACKTEST_EQUITY_PREVIEW_SOURCES: dict[str, tuple[tuple[Any, ...], dict[str, Any]]] = {}
 _PORTFOLIO_META_CACHE_LOCK = threading.RLock()
 _PORTFOLIO_META_CACHE: dict[str, dict[str, Any]] = {}
 _PORTFOLIO_META_CACHE_WARMED = False
