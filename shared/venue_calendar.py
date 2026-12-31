@@ -159,9 +159,8 @@ class VenueCalendar:
                     (first - epoch).total_seconds() / (step_minutes * 60.0)
                 )
                 instant = epoch + pd.Timedelta(minutes=offset * step_minutes)
-            while instant <= last:
-                count += 1
-                instant += step
+            if instant <= last:
+                count += (last - instant) // step + 1
         return count
 
     def _session_open_anchor(self, clipped_open: pd.Timestamp) -> pd.Timestamp:
@@ -193,20 +192,16 @@ class VenueCalendar:
 
     def daily_bar_dates(self, start: pd.Timestamp, end: pd.Timestamp) -> set[dt.date]:
         """Trading dates that own a daily bar inside ``[start, end]``."""
-        start = as_utc_timestamp(start)
-        end = as_utc_timestamp(end)
+        # UTC dates with any trading time, for the whole first and last day.
+        first = as_utc_timestamp(start).normalize()
+        last = as_utc_timestamp(end).normalize()
         dates: set[dt.date] = set()
-        probe = start.normalize()
-        while probe <= end.normalize():
-            day_start = probe.tz_localize(UTC) if probe.tzinfo is None else probe
-            if (
-                self.trading_minutes_between(
-                    day_start, day_start + pd.Timedelta(days=1)
-                )
-                > 0
-            ):
-                dates.add(day_start.date())
-            probe += pd.Timedelta(days=1)
+        for interval in self.trading_intervals(first, last + pd.Timedelta(days=1)):
+            day = interval.open.date()
+            final = (interval.close - pd.Timedelta(microseconds=1)).date()
+            while day <= final:
+                dates.add(day)
+                day += dt.timedelta(days=1)
         return dates
 
     def daily_bar_date(self, ts: pd.Timestamp) -> dt.date | None:
@@ -685,6 +680,14 @@ class NyseCalendar(VenueCalendar):
             if hi > lo:
                 intervals.append(TradingInterval(lo, hi))
         return intervals
+
+    def daily_bar_dates(self, start: pd.Timestamp, end: pd.Timestamp) -> set[dt.date]:
+        # A regular session (09:30-16:00 New York) lies inside its own UTC date.
+        return set(
+            market_calendar.sessions_in_range(
+                as_utc_timestamp(start).date(), as_utc_timestamp(end).date()
+            )
+        )
 
 
 class ExchangeSessionCalendar(VenueCalendar):

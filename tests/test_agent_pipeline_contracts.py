@@ -232,16 +232,16 @@ def _run(step: dict) -> str:
     return str(step.get("run", ""))
 
 
-# The shared step bodies live in scripts/agents/ now: the workflows call them by
+# The shared step bodies live in .github/scripts/ now: the workflows call them by
 # path, and the tests below either inline the script's own text (for the string
 # and executable-line assertions that used to read the step body) or rewrite the
 # call to an absolute path (for the tests that execute the body). Keeping both
 # views means a step that stops calling the shared script fails the same way a
 # drifted copy used to.
-AGENTS_DIR = REPO_ROOT / "scripts" / "agents"
+AGENTS_DIR = REPO_ROOT / ".github" / "scripts"
 _SCRIPT_CALL = re.compile(
     r'^(?P<interp>bash|python3)\s+(?:"\$AGENT_SCRIPTS/)?'
-    r"(?P<path>scripts/agents/[\w./-]+\.(?:sh|py))\"?\s*(?P<rest>.*)$",
+    r"(?P<path>\.github/scripts/[\w./-]+\.(?:sh|py))\"?\s*(?P<rest>.*)$",
     re.M,
 )
 
@@ -251,7 +251,7 @@ def _script_source(rel_path: str) -> str:
 
 
 def _run_source(step: dict) -> str:
-    """The step body with every scripts/agents call inlined as the script's text."""
+    """The step body with every .github/scripts call inlined as the script's text."""
 
     def inline(match: re.Match) -> str:
         return _script_source(match.group("path"))
@@ -1435,12 +1435,12 @@ def test_a_superseded_result_does_not_overwrite_a_newer_comment() -> None:
     the comment of the newer result: the comment is the PR's view of the head, so the poster
     compares the current head with the analysed SHA first and stops. Its status still lands on
     its own commit, which is the point of asking for it. The poster is the shared,
-    unit-tested scripts/agents/post_comment.py now; what is pinned here is that the pre-mortem
+    unit-tested .github/scripts/post_comment.py now; what is pinned here is that the pre-mortem
     post job calls it and that the script keeps every guard the inline copy had."""
     post = _load(PREMORTEM)["jobs"]["post"]
     step = _find_step(post, r"^Post or update pre-mortem comment$")
     body = _run(step)
-    assert "scripts/agents/post_comment.py" in body, "the post job does not call the shared poster"
+    assert ".github/scripts/post_comment.py" in body, "the post job does not call the shared poster"
     assert "--stage premortem" in body
     assert MARKER in body, "the poster call lost its stage or marker"
     source = (AGENTS_DIR / "post_comment.py").read_text(encoding="utf-8")
@@ -2824,7 +2824,7 @@ def _python3_step_scripts() -> set[Path]:
                 scripts.add(variables[name])
             elif source == run_agent:
                 scripts.add(AGENTS_DIR / ref)
-            elif ref.startswith("scripts/agents/"):
+            elif ref.startswith(".github/scripts/"):
                 scripts.add(REPO_ROOT / ref)
     return scripts
 
@@ -2837,14 +2837,14 @@ def test_the_python3_step_scripts_import_the_standard_library_only() -> None:
     must stay stdlib-only - one repo import would put the credential-reading
     code in the one child whose guards are gone by design. Prose in
     ``sandboxed_env``'s docstring cannot see an import added next week, so the
-    property is pinned over every helper in ``scripts/agents/``, transitively
+    property is pinned over every helper in ``.github/scripts/``, transitively
     (``post_comment.py`` reads ``parse_verdict``)."""
     helpers = sorted(
         path for path in AGENTS_DIR.rglob("*.py") if "__pycache__" not in path.parts
     )
-    assert helpers, "scripts/agents/ holds the python3-driven workflow helpers"
+    assert helpers, ".github/scripts/ holds the python3-driven workflow helpers"
     invoked = {
-        path for path in _python3_step_scripts() if "scripts/agents" in path.as_posix()
+        path for path in _python3_step_scripts() if ".github/scripts" in path.as_posix()
     }
     assert invoked, "no python3 step script found in run_agent.sh or the agent workflows"
     unscanned = sorted(str(path) for path in invoked - set(helpers))
@@ -2860,7 +2860,7 @@ def test_the_python3_step_scripts_import_the_standard_library_only() -> None:
         for name in sorted(_imported_module_names(script)):
             if name in sys.stdlib_module_names:
                 continue
-            sibling = REPO_ROOT / "scripts" / "agents" / f"{name}.py"
+            sibling = REPO_ROOT / ".github" / "scripts" / f"{name}.py"
             if sibling.is_file():
                 pending.append(sibling)
             else:
@@ -3101,7 +3101,7 @@ def test_the_base_commit_guard_must_not_be_a_comment_line() -> None:
     guard is commented out in a copy of each workflow here and the same check runs over that
     copy: it fails. That is what the assertion it replaced claimed to be."""
     guard = 'git cat-file -e "${BASE_SHA}^{commit}"'
-    # The guard lives in the shared scripts/agents/select_skill.sh now: one copy
+    # The guard lives in the shared .github/scripts/select_skill.sh now: one copy
     # for all three workflows, so commenting it out anywhere fails every stage.
     script_path = AGENTS_DIR / "select_skill.sh"
     text = script_path.read_text(encoding="utf-8")
@@ -3278,7 +3278,7 @@ def test_every_posted_comment_names_the_analysed_pair() -> None:
     assert "_Analysed base" in finish and "${HEAD_SHA:0:8}" in finish, (
         "the mutation Finish comment step does not name the analysed pair"
     )
-    assert "_Analysed base" in _script_source("scripts/agents/quota_comment.py"), (
+    assert "_Analysed base" in _script_source(".github/scripts/quota_comment.py"), (
         "the quota body does not name the analysed pair"
     )
 
@@ -3288,7 +3288,7 @@ def test_the_comment_guards_live_in_one_shared_script() -> None:
     fence strip, the head-unchanged and tree-clean check, the output path - used
     to be duplicated across the three workflows, and this test is what made a
     guard changed in one copy and not the others fail. They now live once, in
-    `scripts/agents/run_agent.sh`, which every agent job calls: the drift this
+    `.github/scripts/run_agent.sh`, which every agent job calls: the drift this
     test guarded against is impossible by construction, and what is pinned here
     is that the delegation stays - a workflow whose agent step stops calling the
     shared script re-opens the drift, and a script that loses a guard fails the
@@ -3299,7 +3299,7 @@ def test_the_comment_guards_live_in_one_shared_script() -> None:
     for name, stage in ((REVIEW, "review"), (MUTATION, "mutation"), (PREMORTEM, "premortem")):
         _job_name, agent = _agent_job(_load(name))
         body = _run(_find_step(agent, r"^Run .* agent$"))
-        assert body.strip() == f'bash "$AGENT_SCRIPTS/scripts/agents/run_agent.sh" {stage}', (
+        assert body.strip() == f'bash "$AGENT_SCRIPTS/.github/scripts/run_agent.sh" {stage}', (
             f"{name}: the agent step does not call the shared run_agent.sh: {body!r}"
         )
 
@@ -3307,7 +3307,7 @@ def test_the_comment_guards_live_in_one_shared_script() -> None:
 def test_agent_and_post_jobs_run_the_shared_scripts_from_a_trusted_copy() -> None:
     """The shared scripts run with the agent's secrets (and the poster's
     GH_TOKEN) in reach, so they must not resolve against the PR-head checkout:
-    a head older than this consolidation has no scripts/agents/ and every such
+    a head older than this consolidation has no .github/scripts/ and every such
     PR's bots would break the day this merges. Each job that invokes a shared
     script first materialises a trusted copy - the base branch's when it has
     one, HEAD only while the base lacks them (this PR's own pre-merge runs) -
@@ -3318,7 +3318,7 @@ def test_agent_and_post_jobs_run_the_shared_scripts_from_a_trusted_copy() -> Non
             invokes = [
                 (i, s)
                 for i, s in enumerate(steps)
-                if re.search(r"(?:bash|python3)\s+[^\n]*scripts/agents/", _run(s))
+                if re.search(r"(?:bash|python3)\s+[^\n]*\.github/scripts/", _run(s))
             ]
             if not invokes:
                 continue
@@ -3335,10 +3335,10 @@ def test_agent_and_post_jobs_run_the_shared_scripts_from_a_trusted_copy() -> Non
                 f"{name}/{job_name}: the trusted copy is materialised after a script call"
             )
             body = _run(step)
-            assert 'git archive "$BASE_SHA" scripts/agents' in body, (
+            assert 'git archive "$BASE_SHA" .github/scripts' in body, (
                 f"{name}/{job_name}: no base-branch archive in the materialise step"
             )
-            assert "git archive HEAD scripts/agents" in body, (
+            assert "git archive HEAD .github/scripts" in body, (
                 f"{name}/{job_name}: no HEAD fallback in the materialise step"
             )
             assert 'echo "AGENT_SCRIPTS=$dest" >> "$GITHUB_ENV"' in body, (
@@ -3346,10 +3346,10 @@ def test_agent_and_post_jobs_run_the_shared_scripts_from_a_trusted_copy() -> Non
             )
             for _, s in invokes:
                 call_body = _run(s)
-                assert '"$AGENT_SCRIPTS/scripts/agents/' in call_body, (
+                assert '"$AGENT_SCRIPTS/.github/scripts/' in call_body, (
                     f"{name}/{job_name}: a script call does not use $AGENT_SCRIPTS: {call_body!r}"
                 )
-                assert not re.search(r"(?:bash|python3)\s+scripts/agents/", call_body), (
+                assert not re.search(r"(?:bash|python3)\s+\.github/scripts/", call_body), (
                     f"{name}/{job_name}: a script call resolves against the head checkout"
                 )
 
@@ -3387,7 +3387,7 @@ def test_the_checkout_check_reads_the_run_steps_quota_output() -> None:
     assert env.get("QUOTA") == "${{ steps.run.outputs.quota }}", (
         f"QUOTA env drifted from the run step's quota output: {env!r}"
     )
-    script = _script_source("scripts/agents/check_checkout.sh")
+    script = _script_source(".github/scripts/check_checkout.sh")
     assert '[[ "${QUOTA:-}" = "true" ]]' in script, (
         "check_checkout.sh no longer accepts the exact `true` spelling"
     )
@@ -3460,17 +3460,17 @@ def test_opencode_is_installed_as_a_checksum_verified_binary() -> None:
 
 def test_the_probe_install_body_is_the_shared_script() -> None:
     """The probe runs without a checkout, so its install step is an inline
-    copy of scripts/agents/install_opencode.sh. Like the configure blocks, the
+    copy of .github/scripts/install_opencode.sh. Like the configure blocks, the
     two must stay identical - comments and blank lines aside - or a fix to
     the install (a flag, a checksum line) silently misses the probe."""
     script_lines = _install_lines(
-        _script_source("scripts/agents/install_opencode.sh")
+        _script_source(".github/scripts/install_opencode.sh")
     )
     probe_body = _run(
         _find_step(_load(PROBE)["jobs"]["probe"], r"^Install opencode CLI$")
     )
     assert _install_lines(probe_body) == script_lines, (
-        "the probe's inline install drifted from scripts/agents/install_opencode.sh"
+        "the probe's inline install drifted from .github/scripts/install_opencode.sh"
     )
 
 
