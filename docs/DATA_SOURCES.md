@@ -659,7 +659,9 @@ job that needs it syncs it itself.
 `.github/workflows/ohlcv-data-tests.yml` uses it to run the
 `TP_TEST_OHLCV_DIR`-gated strategy tests plus the real-data engine smoke
 test under `FAIL_ON_MISSING_DATA=1` — a dataset-gated test fails loudly in
-CI rather than skipping silently (#563). The fetch list is the union of the
+CI rather than skipping silently (#563). It runs on every pull request and
+every night; a push to main skips it only if a pull request run already passed
+on exactly the same files (`scripts/ci/find_tested_tree.py`). The fetch list is the union of the
 native goldens' pairs, the `ohlcv_slice_pins.json` window pins, and every
 `tests/strategies/test_*.py` module's
 `TEST_SYMBOL`/`TEST_TIMEFRAME` declaration (a string literal — a computed
