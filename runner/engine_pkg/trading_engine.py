@@ -3829,12 +3829,16 @@ class TradeEngine:
             # of ``next_time`` are dropped, ``next_time <= start`` is empty.
             # The slice is a view; no caller writes into the window
             # (verified at the three call sites), so no copy is needed.
-            lo = int(ts.searchsorted(start, "left"))
-            hi = len(ts) if next_time is None else int(ts.searchsorted(next_time, "left"))
-            return frame.iloc[lo:max(lo, hi)]
+            try:
+                lo = int(ts.searchsorted(start, "left"))
+                hi = len(ts) if next_time is None else int(ts.searchsorted(next_time, "left"))
+            except ValueError:
+                pass  # a bound finer than the column's unit: pandas only compares those
+            else:
+                return frame.iloc[lo:max(lo, hi)]
         # Foreign frames assigned to ``self._intrabar`` directly, unsorted
-        # data, NaT rows, or non-Timestamp / incompatible-zone bounds fall
-        # through here; the mask reproduces the old comparison semantics
+        # data, NaT rows, or non-Timestamp / incompatible-zone / finer bounds
+        # fall through here; the mask reproduces the old comparison semantics
         # exactly, exceptions included.
         if next_time is None:
             return frame[frame["timestamp"] >= start]

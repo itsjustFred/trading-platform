@@ -306,6 +306,25 @@ def test_window_lookup_matches_mask_with_non_ns_units() -> None:
         )
 
 
+@pytest.mark.parametrize("unit", ["s", "ms", "us"])
+def test_bounds_finer_than_the_stored_unit_match_mask(unit: str) -> None:
+    """pandas refuses to search a coarser index for such a bound."""
+    stamps = pd.date_range("2024-03-01", periods=6, freq="min", tz="UTC").as_unit(unit)
+    engine = _engine()
+    engine._intrabar = pd.DataFrame({"timestamp": stamps, "close": np.arange(6.0)})
+    fine = pd.Timedelta(1, unit="ns")
+    start, end = stamps[1].as_unit("ns"), stamps[4].as_unit("ns")
+    for low, high, rows in (
+        (start + fine, None, [2.0, 3.0, 4.0, 5.0]),
+        (start + fine, end, [2.0, 3.0]),
+        (start, end + fine, [1.0, 2.0, 3.0, 4.0]),
+        (start - fine, end - fine, [1.0, 2.0, 3.0]),
+    ):
+        window = engine._intrabar_window_since(low, high)
+        assert window is not None and window["close"].tolist() == rows
+        pd.testing.assert_frame_equal(window, _reference_window(engine._intrabar, low, high))
+
+
 def test_window_lookup_non_timestamp_bounds_match_mask() -> None:
     """NaT, ``None``, strings and ``datetime`` bounds must reproduce the old
     mask semantics exactly — including where the mask raised."""
