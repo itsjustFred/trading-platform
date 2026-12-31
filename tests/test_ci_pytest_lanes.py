@@ -146,6 +146,16 @@ def test_a_report_without_a_suite_is_refused(tmp_path: Path) -> None:
         pytest_lanes.merge_reports([tmp_path / "empty.xml"], tmp_path / "merged.xml")
 
 
+def test_a_report_without_a_testcase_is_refused(tmp_path: Path) -> None:
+    # A lane that found no test counts as failed even if its suite element
+    # survived; pytest exits 5 for that today, but the merge must not rely on it.
+    (tmp_path / "empty.xml").write_text(
+        "<testsuites><testsuite name='pytest' tests='0'/></testsuites>", encoding="utf-8"
+    )
+    with pytest.raises(ValueError, match="no testcase"):
+        pytest_lanes.merge_reports([tmp_path / "empty.xml"], tmp_path / "merged.xml")
+
+
 def test_ci_uses_one_lane_per_core() -> None:
     text = (ROOT / ".github" / "workflows" / "ci.yml").read_text(encoding="utf-8")
     [step] = [s for s in yaml.safe_load(text)["jobs"]["tests"]["steps"] if s.get("name") == "Tests"]

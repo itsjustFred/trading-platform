@@ -33,13 +33,26 @@ ROOT = Path(__file__).resolve().parents[2]
 NOT_COPIED = shutil.ignore_patterns(".venv", ".cache", "__pycache__")
 
 
+def _has_testcase(report: Path) -> bool:
+    """Whether *report* is a readable JUnit file holding at least one testcase."""
+    if not report.is_file():
+        return False
+    try:
+        return next(ET.parse(report).getroot().iter("testcase"), None) is not None
+    except ET.ParseError:
+        return False
+
+
 def merge_reports(reports: Sequence[Path], merged: Path) -> None:
     """Write the test suites of all *reports* into one JUnit file."""
     root = ET.Element("testsuites", {"name": "pytest tests"})
     for report in reports:
-        suites = list(ET.parse(report).getroot().iter("testsuite"))
+        parsed = ET.parse(report).getroot()
+        suites = list(parsed.iter("testsuite"))
         if not suites:
             raise ValueError(f"{report} contains no test suite")
+        if not list(parsed.iter("testcase")):
+            raise ValueError(f"{report} contains no testcase")
         root.extend(suites)
     ET.ElementTree(root).write(merged, encoding="utf-8", xml_declaration=True)
 
@@ -73,11 +86,11 @@ def run_lanes(source: Path, work: Path, lanes: int, args: Sequence[str], junitxm
         status = process.wait()
         print(f"\n=== lane {lane}/{lanes}: exit {status}", flush=True)
         sys.stdout.write(log.read_text(encoding="utf-8", errors="replace"))
-        if status != 0 or not report.is_file():
+        if status != 0 or not _has_testcase(report):
             failed.append(lane)
     print(f"\n{lanes} lanes, {time.monotonic() - started:.0f} s, failed: {failed or 'none'}")
     # Also after a failure: the report names the tests that failed.
-    written = [report for _, _, report, _ in processes if report.is_file()]
+    written = [report for _, _, report, _ in processes if _has_testcase(report)]
     if written:
         merge_reports(written, junitxml)
     return 1 if failed else 0
