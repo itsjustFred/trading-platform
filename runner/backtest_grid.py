@@ -1320,6 +1320,22 @@ class _CellRun:
         return run_one_backtest(**self.cell)
 
 
+def _escaped_cell_row(exc: Exception) -> dict[str, Any]:
+    """The row of a cell that raised outside its own error handling."""
+    return {
+        "status": "failed",
+        "error": f"grid cell raised outside isolation: {exc}",
+        "error_class": "fanout",
+    }
+
+
+def _run_cell_here(task: dict[str, Any]) -> dict[str, Any]:
+    try:
+        return run_one_backtest(**task)
+    except Exception as exc:  # except-kind: loop-survival - becomes a failed row
+        return _escaped_cell_row(exc)
+
+
 def _run_cells_in_processes(tasks: list[dict[str, Any]], count: int) -> list[dict[str, Any]]:
     """The row of every cell, measured by up to ``count`` worker processes.
 
@@ -1328,7 +1344,7 @@ def _run_cells_in_processes(tasks: list[dict[str, Any]], count: int) -> list[dic
     """
     workers = open_workers(min(count, len(tasks)))
     if workers is None:
-        return [run_one_backtest(**task) for task in tasks]
+        return [_run_cell_here(task) for task in tasks]
     rows: list[dict[str, Any]] = []
     with closing(workers):
         for index, task in enumerate(tasks):
@@ -1336,7 +1352,7 @@ def _run_cells_in_processes(tasks: list[dict[str, Any]], count: int) -> list[dic
         for index, task in enumerate(tasks):
             answer = workers.take(str(index))
             if answer is None:
-                rows.append(run_one_backtest(**task))
+                rows.append(_run_cell_here(task))
                 continue
             answer.relay_logs()
             rows.append(pickle.loads(answer.outcome))  # noqa: S301 - from our own worker
@@ -1603,13 +1619,7 @@ def run_backtest_grid(
                 try:
                     rows.append(future.result())
                 except Exception as exc:  # except-kind: loop-survival - becomes a failed row
-                    rows.append(
-                        {
-                            "status": "failed",
-                            "error": f"grid cell raised outside isolation: {exc}",
-                            "error_class": "fanout",
-                        }
-                    )
+                    rows.append(_escaped_cell_row(exc))
     else:
         rows = [run_one_backtest(**task) for task in tasks]
 

@@ -137,6 +137,33 @@ def test_a_lost_worker_leaves_its_cells_to_the_grid(
     assert summary["ok"] == 2
 
 
+@pytest.mark.parametrize("workers_start", [True, False], ids=["lost worker", "no workers"])
+def test_a_raising_cell_is_a_failed_row_as_with_threads(
+    pools: list[Any], tmp_path: Path, monkeypatch: pytest.MonkeyPatch, workers_start: bool
+) -> None:
+    real_cell = bg.run_one_backtest
+
+    def cell(**task: Any) -> dict[str, Any]:
+        if task["symbol"] == "TESTONE":
+            raise RuntimeError("raised before the cell's own error handling")
+        return real_cell(**task)
+
+    monkeypatch.setattr(bg, "run_one_backtest", cell)
+    monkeypatch.setattr(window_workers._Worker, "measure", lambda self, run: None)
+    if not workers_start:
+        monkeypatch.setattr(bg, "open_workers", lambda count: None)
+    threads = _grid(tmp_path, "threads", max_workers=2)
+    processes = _grid(tmp_path, "processes", max_workers=2, use_processes=True)
+
+    assert (processes["ok"], processes["failed"]) == (threads["ok"], threads["failed"]) == (1, 1)
+    failed = [
+        next(row for row in summary["runs"] if row["status"] == "failed")
+        for summary in (processes, threads)
+    ]
+    assert failed[0] == failed[1]
+    assert (tmp_path / "processes" / "grid_summary.json").is_file()
+
+
 @pytest.mark.parametrize(
     ("max_workers", "use_processes"), [(1, True), (2, False)], ids=["one cell", "threads"]
 )
