@@ -42,6 +42,7 @@ from dataclasses import dataclass
 from enum import Enum
 from functools import lru_cache
 
+import numpy as np
 import pandas as pd
 
 from shared import market_calendar
@@ -317,7 +318,7 @@ def resolve_session_window(value: object) -> SessionWindowResolution:
 
 
 def observed_session_window_median_of_days(
-    timestamps: list[pd.Timestamp], step_minutes: float
+    timestamps: pd.DatetimeIndex | list[pd.Timestamp], step_minutes: float
 ) -> SessionWindow | None:
     """Infer a session window from the median of per-day observed windows.
 
@@ -327,20 +328,13 @@ def observed_session_window_median_of_days(
     """
     if step_minutes >= 1440.0 or len(timestamps) < 2:
         return None
-    by_day: dict[pd.Timestamp, list[pd.Timestamp]] = {}
-    for timestamp in timestamps:
-        by_day.setdefault(timestamp.normalize(), []).append(timestamp)
-    starts = [
-        min(int(point.hour * 60 + point.minute) for point in points)
-        for points in by_day.values()
-    ]
-    ends = [
-        max(int(point.hour * 60 + point.minute) for point in points)
-        + int(step_minutes)
-        for points in by_day.values()
-    ]
-    start_minutes = round(float(sorted(starts)[len(starts) // 2]))
-    end_minutes = round(float(sorted(ends)[len(ends) // 2]))
+    index = pd.DatetimeIndex(timestamps)
+    minutes = pd.Series(np.asarray(index.hour * 60 + index.minute))
+    by_day = minutes.groupby(index.normalize().asi8)
+    starts = sorted(by_day.min().tolist())
+    last_bars = sorted(by_day.max().tolist())
+    start_minutes = int(starts[len(starts) // 2])
+    end_minutes = int(last_bars[len(last_bars) // 2]) + int(step_minutes)
     if end_minutes <= start_minutes or end_minutes - start_minutes < step_minutes * 2:
         return None
     return start_minutes, end_minutes
@@ -612,6 +606,7 @@ def expected_trading_bars(
     start_minutes, end_minutes = session_window
     _require_day_grid_window(session_window)
     count = 0
+    step = pd.Timedelta(minutes=step_minutes)
     cursor = start_ts.normalize()
     while cursor <= end_ts.normalize():
         if cursor.weekday() < 5 and cursor.date() not in holidays:
@@ -624,8 +619,9 @@ def expected_trading_bars(
                     (first - day_start).total_seconds() / (step_minutes * 60)
                 )
                 instant = day_start + pd.Timedelta(minutes=offset * step_minutes)
-                while instant <= last and instant < day_end:
-                    count += 1
-                    instant += pd.Timedelta(minutes=step_minutes)
+                # The day's grid ends before ``day_end`` itself.
+                final = min(last, day_end - pd.Timedelta(1, unit="ns"))
+                if instant <= final:
+                    count += (final - instant) // step + 1
         cursor += pd.Timedelta(days=1)
     return count
