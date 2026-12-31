@@ -59,16 +59,29 @@ and re-scanning the repo per test would cost minutes per run.
 The accepted assumption is that a source file rewritten mid-session keeps the
 old read set until the process restarts - ``TP_LIVE_PATCH_GUARD_RESCAN=1``
 forces a re-scan for interactive use.
+
+What one file contributes is also kept on disk between runs (:class:`_ScanCache`),
+because parsing and walking the whole repo costs about ten seconds of CPU in every
+pytest process that needs it. An entry is used only while the file's content, the set
+of source files, the module aliases and this scanner are all unchanged, so a cached
+answer equals a fresh one. CI starts without a cache and always scans.
 """
 
 from __future__ import annotations
 
 import ast
+import contextlib
 import functools
+import hashlib
 import importlib
 import inspect
+import json
 import os
+import pwd
 import sys
+import tempfile
+import time
+import unicodedata
 import warnings
 from pathlib import Path
 from types import ModuleType
@@ -79,6 +92,7 @@ from _pytest.compat import NOTSET as _OMITTED
 
 _GUARDED_PREFIXES = ("live_runner.", "viewer.")
 _GUARDED_TOP_LEVEL = {"live_runner", "viewer"}
+_RESCAN_ENV = "TP_LIVE_PATCH_GUARD_RESCAN"
 _OPAQUE_ALL: Any = object()  # sentinel: an unparseable reader could read anything
 _REPO_ROOT = Path(__file__).resolve().parents[1]
 # Directories never descended into while probing for Python sources (mirrors
@@ -198,7 +212,85 @@ def _abs_module(module: str | None, level: int, package: str) -> str:
     return ".".join(parts)
 
 
-def _collect_imports(tree: ast.AST, package: str) -> dict[str, str]:
+class _Survey:
+    """Everything the scan needs from one syntax tree, collected in one walk.
+
+    The walk visits nodes in ``ast.walk`` order, because a later import of the
+    same local name replaces an earlier one. ``statements_only`` skips the
+    expressions: ``bindings`` is complete, ``reads`` stays empty.
+    """
+
+    def __init__(self, tree: ast.AST, *, statements_only: bool = False) -> None:
+        walked = _STATEMENT_NODES if statements_only else _WALKED_FIELDS
+        #: Imports and single-name assignments, each with "inside a function".
+        self.bindings: list[tuple[ast.Import | ast.ImportFrom | ast.Assign, bool]] = []
+        #: ``(function name, returned expression)``, by the innermost function.
+        self.returns: list[tuple[str, ast.expr]] = []
+        #: Possible reads. Left out are the values of assignments outside any
+        #: function: ``X = module.attr`` binds the value once at import time -
+        #: the same snapshot semantics as a top-level ``from module import
+        #: attr``, which ``_nested_from_imports`` excludes. The rebound local is
+        #: what call sites use, so such a read must not keep a patch "live". A
+        #: ``Lambda`` in the value counts: it runs at call time.
+        self.reads: list[ast.Attribute | ast.Subscript | ast.Call] = []
+
+        queue: list[tuple[ast.AST, bool, bool, str | None]] = [(tree, False, False, None)]
+        for node, in_function, snapshot, owner in queue:
+            snapshot_value = None
+            if isinstance(node, _READ_NODES):
+                if not snapshot:
+                    self.reads.append(node)
+            elif isinstance(node, _FUNCTION_NODES):
+                in_function, owner = True, node.name
+            elif isinstance(node, (ast.Assign, ast.AnnAssign, ast.AugAssign)):
+                if not in_function:
+                    snapshot_value = node.value
+                if (
+                    isinstance(node, ast.Assign)
+                    and len(node.targets) == 1
+                    and isinstance(node.targets[0], ast.Name)
+                ):
+                    self.bindings.append((node, in_function))
+            elif isinstance(node, (ast.Import, ast.ImportFrom)):
+                self.bindings.append((node, in_function))
+            elif isinstance(node, ast.Return):
+                if owner is not None and node.value is not None:
+                    self.returns.append((owner, node.value))
+            elif isinstance(node, ast.Lambda):
+                snapshot = False
+            elif isinstance(node, ast.ClassDef):
+                owner = None
+            for field in _WALKED_FIELDS[type(node)]:
+                child = getattr(node, field, None)
+                for item in child if type(child) is list else (child,):
+                    if type(item) in walked:
+                        queue.append(  # noqa: PERF401 - most fields hold one node
+                            (item, in_function, snapshot or item is snapshot_value, owner)
+                        )
+
+
+def _node_types(base: type[ast.AST]) -> set[type[ast.AST]]:
+    return {base}.union(*(_node_types(kind) for kind in base.__subclasses__()))
+
+
+_READ_NODES = (ast.Attribute, ast.Subscript, ast.Call)
+# Names, constants and the like: nothing below them is of interest.
+_LEAF_NODES = (
+    ast.Name,
+    ast.Constant,
+    ast.expr_context,
+    ast.operator,
+    ast.cmpop,
+    ast.boolop,
+    ast.unaryop,
+)
+_WALKED_FIELDS = {
+    kind: kind._fields for kind in _node_types(ast.AST) if not issubclass(kind, _LEAF_NODES)
+}
+_STATEMENT_NODES = frozenset(kind for kind in _WALKED_FIELDS if not issubclass(kind, ast.expr))
+
+
+def _collect_imports(survey: _Survey, package: str) -> dict[str, str]:
     """``local name -> absolute module path`` for every import in the file.
 
     Function-scoped imports are included on purpose: treating them as
@@ -207,7 +299,7 @@ def _collect_imports(tree: ast.AST, package: str) -> dict[str, str]:
     """
     aliases: dict[str, str] = {}
 
-    for node in ast.walk(tree):
+    for node, _in_function in survey.bindings:
         if isinstance(node, ast.Import):
             for alias in node.names:
                 if alias.asname:
@@ -226,7 +318,7 @@ def _collect_imports(tree: ast.AST, package: str) -> dict[str, str]:
     return aliases
 
 
-def _nested_from_imports(tree: ast.AST, package: str) -> tuple[set[str], set[str]]:
+def _nested_from_imports(survey: _Survey, package: str) -> tuple[set[str], set[str]]:
     """(reads, opaque) for ``from X import Y`` inside function bodies.
 
     A from-import at module level binds at import time, so patching the source
@@ -237,10 +329,8 @@ def _nested_from_imports(tree: ast.AST, package: str) -> tuple[set[str], set[str
     reads: set[str] = set()
     opaque: set[str] = set()
 
-    def visit(node: ast.AST, in_function: bool) -> None:
-        if isinstance(node, _FUNCTION_NODES):
-            in_function = True
-        elif isinstance(node, ast.ImportFrom) and in_function:
+    for node, in_function in survey.bindings:
+        if in_function and isinstance(node, ast.ImportFrom):
             module = _abs_module(node.module, node.level, package)
             for alias in node.names:
                 if alias.name == "*":
@@ -250,10 +340,6 @@ def _nested_from_imports(tree: ast.AST, package: str) -> tuple[set[str], set[str
                 absolute = f"{module}.{alias.name}" if module else alias.name
                 if _has_guarded_prefix(absolute):
                     reads.add(absolute)
-        for child in ast.iter_child_nodes(node):
-            visit(child, in_function)
-
-    visit(tree, False)
     return reads, opaque
 
 
@@ -281,6 +367,98 @@ def _is_module_path(dotted: str) -> bool:
     ).is_file()
 
 
+_CACHE_MAX_AGE_SECONDS = 14 * 24 * 3600
+
+
+def _cache_dir() -> Path | None:
+    # Not in the checkout: agent worktrees can lie inside the real DATA_DIR, where the
+    # sandbox refuses every write. The home directory comes from the user database because
+    # conftest points HOME at a directory that is thrown away with the session. Checkouts
+    # share the cache; every entry is keyed by content, so they cannot mislead each other.
+    try:
+        home = pwd.getpwuid(os.getuid()).pw_dir
+    except KeyError:  # a container uid without a user entry
+        return None
+    return Path(home) / ".cache" / "tp-live-patch-guard"
+
+
+def _cache_is_allowed(directory: Path) -> bool:
+    """Whether the sandbox lets this process write there; a refused try fails the session."""
+    conftest = sys.modules.get("tests.conftest")
+    return conftest is None or conftest._real_data_dir_violation(directory) is None
+
+
+def _file_set_digest(files: list[Path]) -> str:
+    """Which source files exist: ``_is_module_path`` answers depend on it."""
+    names = sorted(path.relative_to(_REPO_ROOT).as_posix() for path in files)
+    return hashlib.sha256("\n".join(names).encode()).hexdigest()
+
+
+class _ScanCache:
+    """Per-file scan results on disk, keyed by everything they depend on.
+
+    ``context`` and this scanner's own source select the cache file; inside it each
+    entry carries the content hash of the file it describes.
+    Any problem with it - unreadable, malformed, not writable - means a fresh scan,
+    never a failure.
+    """
+
+    def __init__(self, kind: str, *context: str) -> None:
+        digest = hashlib.sha256(Path(__file__).read_bytes())
+        for part in (sys.version, *context):
+            digest.update(b"\0" + part.encode())
+        directory = _cache_dir()
+        self._writable = directory is not None and _cache_is_allowed(directory)
+        self._path = (directory or Path()) / f"{kind}-{digest.hexdigest()}.json"
+        self._entries: dict[str, list[Any]] = {}
+        self._hashes: dict[Path, str] = {}
+        self._changed = False
+        if os.environ.get(_RESCAN_ENV) or not self._writable:
+            return
+        with contextlib.suppress(OSError, ValueError):
+            loaded = json.loads(self._path.read_text(encoding="utf-8"))
+            if isinstance(loaded, dict):
+                self._entries = loaded
+
+    def _hash(self, path: Path) -> str:
+        if path not in self._hashes:
+            self._hashes[path] = hashlib.sha256(path.read_bytes()).hexdigest()
+        return self._hashes[path]
+
+    def get(self, path: Path) -> list[Any] | None:
+        entry = self._entries.get(path.relative_to(_REPO_ROOT).as_posix())
+        try:
+            if entry is not None and entry[0] == self._hash(path):
+                return entry[1]
+        except (OSError, LookupError, TypeError):
+            pass
+        return None
+
+    def put(self, path: Path, result: list[Any]) -> None:
+        with contextlib.suppress(OSError):
+            self._entries[path.relative_to(_REPO_ROOT).as_posix()] = [self._hash(path), result]
+            self._changed = True
+
+    def save(self) -> None:
+        """Write new entries atomically: xdist workers write at the same time."""
+        if not self._changed or not self._writable:
+            return
+        with contextlib.suppress(OSError):
+            self._path.parent.mkdir(parents=True, exist_ok=True)
+            handle, temporary = tempfile.mkstemp(dir=self._path.parent, suffix=".tmp")
+            try:
+                with os.fdopen(handle, "w", encoding="utf-8") as stream:
+                    json.dump(self._entries, stream)
+                os.replace(temporary, self._path)
+            except BaseException:
+                os.unlink(temporary)
+                raise
+            oldest = time.time() - _CACHE_MAX_AGE_SECONDS
+            for stale in self._path.parent.iterdir():
+                if stale.stat().st_mtime < oldest:
+                    stale.unlink()
+
+
 # ``{owner_module}.{local_name} -> target module`` for every guarded-module
 # attribute that is itself a module object. The router split binds sibling
 # modules as attributes (``http_helpers.legacy_viewer`` is ``viewer.core``,
@@ -300,49 +478,63 @@ def _collect_module_attr_aliases() -> dict[str, str]:
     included for the same over-approximation reason as ``_collect_imports``.
     """
     aliases: dict[str, str] = {}
-    for path in _iter_source_files():
+    files = _iter_source_files()
+    cache = _ScanCache("aliases", _file_set_digest(files))
+    for path in files:
         try:
             module_name = _module_dotted_name(path)
         except ValueError:
             continue
         if not _is_guarded_module(module_name):
             continue
-        package = _package_of(path)
-        try:
-            tree = ast.parse(path.read_text(encoding="utf-8"), filename=str(path))
-        except (OSError, SyntaxError, ValueError):
-            continue  # _scan_file reports the file as opaque anyway
-        file_aliases = _collect_imports(tree, package)
-        for node in ast.walk(tree):
-            if isinstance(node, ast.Import):
-                for alias in node.names:
-                    if alias.asname:
-                        key = f"{module_name}.{alias.asname}"
-                        if key != alias.name:
-                            aliases[key] = alias.name
-            elif isinstance(node, ast.ImportFrom):
-                module = _abs_module(node.module, node.level, package)
-                for alias in node.names:
-                    if alias.name == "*":
-                        continue
-                    absolute = f"{module}.{alias.name}" if module else alias.name
-                    if _is_module_path(absolute):
-                        local = alias.asname or alias.name
-                        key = f"{module_name}.{local}"
-                        if key != absolute:
-                            aliases[key] = absolute
-            elif (
-                isinstance(node, ast.Assign)
-                and len(node.targets) == 1
-                and isinstance(node.targets[0], ast.Name)
-            ):
-                # ``local = some.module`` binds a module object the same way
-                # an import alias does.
-                dotted = _resolve_dotted(node.value, file_aliases)
-                if dotted and _is_module_path(dotted):
-                    key = f"{module_name}.{node.targets[0].id}"
-                    if key != dotted:
-                        aliases[key] = dotted
+        cached = cache.get(path)
+        if cached is None:
+            found = _module_attr_aliases_of(path, module_name)
+            if found is None:
+                continue  # _scan_file reports the file as opaque anyway
+            cached = [found]
+            cache.put(path, cached)
+        aliases.update(cached[0])
+    cache.save()
+    return aliases
+
+
+def _module_attr_aliases_of(path: Path, module_name: str) -> dict[str, str] | None:
+    """The aliases one guarded module defines; ``None`` when it cannot be parsed."""
+    aliases: dict[str, str] = {}
+    package = _package_of(path)
+    try:
+        tree = ast.parse(path.read_text(encoding="utf-8"), filename=str(path))
+    except (OSError, SyntaxError, ValueError):
+        return None
+    survey = _Survey(tree, statements_only=True)
+    file_aliases = _collect_imports(survey, package)
+    for node, _in_function in survey.bindings:
+        if isinstance(node, ast.Import):
+            for alias in node.names:
+                if alias.asname:
+                    key = f"{module_name}.{alias.asname}"
+                    if key != alias.name:
+                        aliases[key] = alias.name
+        elif isinstance(node, ast.ImportFrom):
+            module = _abs_module(node.module, node.level, package)
+            for alias in node.names:
+                if alias.name == "*":
+                    continue
+                absolute = f"{module}.{alias.name}" if module else alias.name
+                if _is_module_path(absolute):
+                    local = alias.asname or alias.name
+                    key = f"{module_name}.{local}"
+                    if key != absolute:
+                        aliases[key] = absolute
+        elif isinstance(node.targets[0], ast.Name):
+            # ``local = some.module`` binds a module object the same way
+            # an import alias does.
+            dotted = _resolve_dotted(node.value, file_aliases)
+            if dotted and _is_module_path(dotted):
+                key = f"{module_name}.{node.targets[0].id}"
+                if key != dotted:
+                    aliases[key] = dotted
     return aliases
 
 
@@ -383,59 +575,7 @@ def _has_guarded_prefix(dotted: str) -> bool:
     return dotted.startswith(_GUARDED_PREFIXES)
 
 
-def _function_return_values(func: ast.AST) -> list[ast.expr]:
-    """``return`` expressions belonging to ``func`` itself (not nested defs)."""
-    values: list[ast.expr] = []
-
-    def visit(node: ast.AST) -> None:
-        for child in ast.iter_child_nodes(node):
-            if isinstance(child, (_FUNCTION_NODES, ast.ClassDef, ast.Lambda)):
-                continue
-            if isinstance(child, ast.Return) and child.value is not None:
-                values.append(child.value)
-            else:
-                visit(child)
-
-    visit(func)
-    return values
-
-
-def _snapshot_read_ids(tree: ast.AST) -> set[int]:
-    """Node ids inside module-level assignment values.
-
-    ``X = module.attr`` at module scope binds the value once at import time -
-    the same snapshot semantics as a top-level ``from module import attr``,
-    which ``_nested_from_imports`` already excludes. Reads inside the RHS
-    must not keep a patch on ``module.attr`` "live": the rebound local is
-    what call sites actually use. ``Lambda`` bodies are pruned because they
-    evaluate at call time, not at the assignment.
-    """
-    ids: set[int] = set()
-
-    def mark(node: ast.AST) -> None:
-        if isinstance(node, ast.Lambda):
-            return
-        ids.add(id(node))
-        for child in ast.iter_child_nodes(node):
-            mark(child)
-
-    def visit(node: ast.AST, in_function: bool) -> None:
-        if isinstance(node, _FUNCTION_NODES):
-            in_function = True
-        elif (
-            isinstance(node, (ast.Assign, ast.AnnAssign, ast.AugAssign))
-            and not in_function
-            and getattr(node, "value", None) is not None
-        ):
-            mark(node.value)
-        for child in ast.iter_child_nodes(node):
-            visit(child, in_function)
-
-    visit(tree, False)
-    return ids
-
-
-def _module_getters(tree: ast.AST, aliases: dict[str, str]) -> dict[str, set[str]]:
+def _module_getters(survey: _Survey, aliases: dict[str, str]) -> dict[str, set[str]]:
     """``name -> {module paths}`` for functions returning a guarded module.
 
     The split's lazy getters (``_helpers()``, ``_live_router()``,
@@ -444,15 +584,27 @@ def _module_getters(tree: ast.AST, aliases: dict[str, str]) -> dict[str, set[str
     ``viewer.http_helpers._foo`` that a plain attribute scan cannot see.
     """
     getters: dict[str, set[str]] = {}
-    for node in ast.walk(tree):
-        if isinstance(node, _FUNCTION_NODES):
-            for value in _function_return_values(node):
-                dotted = _resolve_dotted(value, aliases)
-                if dotted:
-                    dotted = _rewrite_module_aliases(dotted)
-                    if _has_guarded_prefix(dotted) and _is_module_path(dotted):
-                        getters.setdefault(node.name, set()).add(dotted)
+    for name, value in survey.returns:
+        dotted = _resolve_dotted(value, aliases)
+        if dotted:
+            dotted = _rewrite_module_aliases(dotted)
+            if _has_guarded_prefix(dotted) and _is_module_path(dotted):
+                getters.setdefault(name, set()).add(dotted)
     return getters
+
+
+def _may_name_a_guarded_module(source: str, package: str) -> bool:
+    """Whether a file can hold a read at all; most cannot.
+
+    A read is found through the name of a guarded package, so the name has to be
+    in the text. Files inside a guarded package can leave it out (relative
+    imports). Python also accepts other spellings of the letters in a name.
+    """
+    if package.split(".")[0] in _GUARDED_TOP_LEVEL:
+        return True
+    if not source.isascii():
+        source = unicodedata.normalize("NFKC", source)
+    return any(name in source for name in _GUARDED_TOP_LEVEL)
 
 
 def _scan_file(path: Path) -> tuple[set[str], set[str], set[str]]:
@@ -460,8 +612,10 @@ def _scan_file(path: Path) -> tuple[set[str], set[str], set[str]]:
     attribute_reads: set[str] = set()
     nested_from_reads: set[str] = set()
     opaque: set[str] = set()
+    package = _package_of(path)
     try:
-        tree = ast.parse(path.read_text(encoding="utf-8"), filename=str(path))
+        source = path.read_text(encoding="utf-8")
+        tree = ast.parse(source, filename=str(path))
     except (OSError, SyntaxError, ValueError) as exc:
         # An unreadable reader could read any guarded name: treat the
         # whole guard as unable to prove anything rather than report false
@@ -473,16 +627,15 @@ def _scan_file(path: Path) -> tuple[set[str], set[str], set[str]]:
         )
         return attribute_reads, nested_from_reads, {_OPAQUE_ALL}
 
-    package = _package_of(path)
-    aliases = _collect_imports(tree, package)
-    getters = _module_getters(tree, aliases)
-    snapshot_ids = _snapshot_read_ids(tree)
-    nested_from_reads, star_opaque = _nested_from_imports(tree, package)
+    if not _may_name_a_guarded_module(source, package):
+        return attribute_reads, nested_from_reads, opaque
+    survey = _Survey(tree)
+    aliases = _collect_imports(survey, package)
+    getters = _module_getters(survey, aliases)
+    nested_from_reads, star_opaque = _nested_from_imports(survey, package)
     opaque |= star_opaque
 
-    for node in ast.walk(tree):
-        if id(node) in snapshot_ids:
-            continue
+    for node in survey.reads:
         if isinstance(node, ast.Attribute) and isinstance(node.ctx, ast.Load):
             if (
                 isinstance(node.value, ast.Call)
@@ -539,7 +692,6 @@ def _scan_file(path: Path) -> tuple[set[str], set[str], set[str]]:
 
 _REPO_READS: tuple[frozenset[str], frozenset[str], frozenset[str]] | None = None
 _UNPARSEABLE: frozenset[str] = frozenset()
-_RESCAN_ENV = "TP_LIVE_PATCH_GUARD_RESCAN"
 
 
 def _repo_reads() -> tuple[frozenset[str], frozenset[str], frozenset[str]]:
@@ -559,13 +711,25 @@ def _repo_reads() -> tuple[frozenset[str], frozenset[str], frozenset[str]]:
     nested_from_reads: set[str] = set()
     opaque: set[str] = set()
     unparseable: set[str] = set()
-    for path in _iter_source_files():
-        reads, from_reads, op = _scan_file(path)
+    files = _iter_source_files()
+    cache = _ScanCache(
+        "reads", _file_set_digest(files), json.dumps(_MODULE_ATTR_ALIASES, sort_keys=True)
+    )
+    for path in files:
+        cached = cache.get(path)
+        if cached is not None:
+            reads, from_reads, op = (set(names) for names in cached)
+        else:
+            reads, from_reads, op = _scan_file(path)
+            # An unparseable file is never cached: it has to warn on every run.
+            if _OPAQUE_ALL not in op:
+                cache.put(path, [sorted(reads), sorted(from_reads), sorted(op)])
         attribute_reads |= reads
         nested_from_reads |= from_reads
         opaque |= op
         if _OPAQUE_ALL in op:
             unparseable.add(str(path))
+    cache.save()
     _UNPARSEABLE = frozenset(unparseable)
     _REPO_READS = (
         frozenset(attribute_reads),
@@ -610,7 +774,7 @@ def _module_own_reads(
     A ``Name`` load only counts inside a function or lambda body: a
     module-level load (``LOGS_DIR = LOG_DIR``, ``os.environ.setdefault(
     "DATA_DIR", str(DATA_DIR))``) binds its value once at import - the same
-    snapshot rule ``_snapshot_read_ids`` applies to other modules' reads.
+    snapshot rule ``_Survey.reads`` applies to other modules' reads.
     Decorators, bases, defaults and annotations stay counted: they sit on
     the ``def``/``class`` line, so a patch there is ambiguous rather than
     provably dead.
