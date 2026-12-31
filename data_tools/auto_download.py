@@ -894,8 +894,8 @@ def entry_closure_calendar(
 ) -> venue_calendar.FxHolidayCalendar | None:
     """:func:`cfd_closure_calendar` for one dataset, from its own metadata.
 
-    Listing the store per symbol costs seconds, so a caller that walks every
-    file must not ask by symbol.
+    Even a listing of one symbol goes through the whole manifest, so a caller
+    that walks every file must not ask by symbol.
     """
     asset_class = entry.asset_class.lower()
     if _is_us_equity_metadata({asset_class}, {entry.source.lower()}):
