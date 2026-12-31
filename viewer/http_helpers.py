@@ -39,6 +39,7 @@ from pathlib import Path
 from typing import (
     Any,
     Callable,
+    NamedTuple,
 )
 
 import pandas as pd
@@ -94,6 +95,7 @@ from shared.backtest_store import (
     load_backtest_metadata_row,
     load_backtest_result,
     load_backtest_trades_page,
+    load_portfolio_identities,
 )
 
 # Re-exported for ``_vh.<name>`` access from viewer routers.
@@ -1136,6 +1138,33 @@ def _snapshot_portfolio_payloads() -> list[dict[str, Any]]:
         reverse=True,
     )
     return payloads
+
+class PortfolioStoreState(NamedTuple):
+    """Which portfolios are stored, cheap enough to look at before every delete."""
+
+    files: dict[str, tuple[int, ...]]
+    records: dict[str, tuple[Any, ...]]
+
+
+#: A file written this shortly before it is looked at can be written again
+#: without its timestamp moving.
+_FILE_TIMESTAMP_SETTLE_NS = 1_000_000_000
+
+def _portfolio_store_state() -> PortfolioStoreState | None:
+    """The current state, or ``None`` when it cannot tell a change reliably."""
+    settled_before = time.time_ns() - _FILE_TIMESTAMP_SETTLE_NS
+    files: dict[str, tuple[int, ...]] = {}
+    try:
+        for path in PORTFOLIOS_DIR.glob(JSON_FILE_GLOB):
+            stat = path.stat()
+            if max(stat.st_mtime_ns, stat.st_ctime_ns) > settled_before:
+                return None
+            files[path.name] = (stat.st_mtime_ns, stat.st_ctime_ns, stat.st_size, stat.st_ino)
+        records = load_portfolio_identities()
+    except Exception as exc:
+        logger.warning("Could not read the portfolio store state: %s", exc)
+        return None
+    return PortfolioStoreState(files=files, records=records)
 
 def _maintenance_journal_path(artifact_path: Path) -> Path:
     return artifact_path.with_name(f".{artifact_path.name}.delete-journal.json")
