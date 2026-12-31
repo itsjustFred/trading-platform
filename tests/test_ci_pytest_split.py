@@ -160,6 +160,38 @@ def test_only_the_duplicate_gate_run_is_left_out_of_the_parts() -> None:
     assert "if" not in _jobs()["gates"]
 
 
+def test_a_test_file_left_out_of_the_parts_is_a_gate_of_its_own() -> None:
+    """The gates job runs these files whole; leaving any other file out would lose it.
+
+    ``-k``, ``-m``, ``::`` or ``--deselect`` on the gate would run only part of the file,
+    so such a gate does not entitle the parts to skip it.
+    """
+    command = _step("tests", "Tests")["run"].split()
+    ignored = {word.partition("=")[2] for word in command if word.startswith("--ignore=")}
+    ignored.remove("tests/strategies")  # run by the "Strategy tests" step
+    script = (ROOT / "scripts" / "gate-tests.sh").read_text(encoding="utf-8")
+    whole_files = set(
+        re.findall(
+            r'^run_one "[^"]+" \\\n'
+            r'    "\$PYTHON" -m pytest -q -p no:cacheprovider (tests/\S+\.py)$(?! \\)',
+            script,
+            flags=re.MULTILINE,
+        )
+    )
+    assert ignored == whole_files
+    assert ignored, "the pattern above no longer matches the gate script"
+    for path in ignored:
+        assert (ROOT / path).is_file()
+        assert path not in pytest_split.SLOW_FILES, "the parts would balance for absent work"
+
+
+def test_the_gate_run_and_the_parts_select_the_same_tests_of_a_shared_file() -> None:
+    """The parts pass ``-m "not slow"`` and the gates do not, so nothing may get lost."""
+    assert '-m "not slow"' in _step("tests", "Tests")["run"]
+    script = (ROOT / "scripts" / "gate-tests.sh").read_text(encoding="utf-8")
+    assert " -m \"" not in script
+
+
 def test_the_skip_report_reads_every_part() -> None:
     command = _step("python", "Skip report")["run"]
     assert "--require-broker-contracts" in command, "nothing else notices broker-fake tests that never ran"

@@ -46,6 +46,7 @@ supported environment may grow a dependency on it again.
 from __future__ import annotations
 
 import ast
+import functools
 import re
 import subprocess
 from collections import Counter
@@ -152,7 +153,14 @@ class _SignalTracker(ast.NodeVisitor):
 
 def _scan_file(path: Path) -> tuple[Counter[str], list[str]]:
     """Return (private-copy signal counts, forbidden library imports)."""
-    tree = ast.parse(path.read_text(encoding="utf-8"), filename=str(path))
+    tags, forbidden = _scan_source(path.read_text(encoding="utf-8"), str(path))
+    return Counter(tags), list(forbidden)
+
+
+@functools.cache
+def _scan_source(source: str, filename: str) -> tuple[Counter[str], list[str]]:
+    """The scan itself; two tests ask for the same files, so it runs once per text."""
+    tree = ast.parse(source, filename=filename)
     tags: Counter[str] = Counter()
 
     forbidden: list[str] = []
@@ -167,15 +175,16 @@ def _scan_file(path: Path) -> tuple[Counter[str], list[str]]:
             root = module.split(".", 1)[0]
             if root in {"pandas_ta", "ta"}:
                 forbidden.append(f"from {module} import ...")
-
-    tracker = _SignalTracker()
-    tracker.visit(tree)
-    tags.update(tracker.tags)
-
-    for node in ast.walk(tree):
-        if isinstance(node, (ast.FunctionDef, ast.AsyncFunctionDef)):
+        elif isinstance(node, (ast.FunctionDef, ast.AsyncFunctionDef)):
             if _INDICATOR_NAME_RE.search(node.name) and _has_compute_primitive(node):
                 tags[f"def:{node.name}"] += 1
+
+    # Most files name neither call. Outside ASCII, Python accepts other spellings
+    # of the same letters, so those files are always visited.
+    if "ewm" in source or "rolling" in source or not source.isascii():
+        tracker = _SignalTracker()
+        tracker.visit(tree)
+        tags.update(tracker.tags)
 
     return tags, forbidden
 
