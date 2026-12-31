@@ -606,6 +606,7 @@ def expected_trading_bars(
     start_minutes, end_minutes = session_window
     _require_day_grid_window(session_window)
     count = 0
+    step = pd.Timedelta(minutes=step_minutes)
     cursor = start_ts.normalize()
     while cursor <= end_ts.normalize():
         if cursor.weekday() < 5 and cursor.date() not in holidays:
@@ -618,8 +619,9 @@ def expected_trading_bars(
                     (first - day_start).total_seconds() / (step_minutes * 60)
                 )
                 instant = day_start + pd.Timedelta(minutes=offset * step_minutes)
-                while instant <= last and instant < day_end:
-                    count += 1
-                    instant += pd.Timedelta(minutes=step_minutes)
+                # The day's grid ends before ``day_end`` itself.
+                final = min(last, day_end - pd.Timedelta(1, unit="ns"))
+                if instant <= final:
+                    count += (final - instant) // step + 1
         cursor += pd.Timedelta(days=1)
     return count
