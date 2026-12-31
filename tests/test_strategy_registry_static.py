@@ -8,10 +8,13 @@ actual backtests may import a module.
 from __future__ import annotations
 
 import builtins
+import os
 import sys
 from pathlib import Path
 
 import pytest
+
+from shared import strategy_registry
 
 
 @pytest.fixture
@@ -813,3 +816,49 @@ def test_registry_load_registers_each_strategy_under_its_own_name(tmp_path: Path
 
     del sys.modules[first.__name__]
     del sys.modules[second.__name__]
+
+
+def test_unchanged_strategies_are_parsed_once_and_an_edit_is_seen(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    """A lookup by name reads every strategy; only new source text is parsed.
+
+    The edit keeps the file's size and modification time, so a cache that asked
+    the file system instead of the text would answer with the old metadata.
+    """
+    path = tmp_path / "parse_once" / "parse_once.py"
+    path.parent.mkdir()
+    path.write_text(
+        'STRATEGY_META = {"name": "Parse Once", "parameters": {"length": 10}}\n', encoding="utf-8"
+    )
+    # A cache with room for one strategy would parse both again on every lookup.
+    other = tmp_path / "other_one" / "other_one.py"
+    other.parent.mkdir()
+    other.write_text('STRATEGY_META = {"name": "Other One"}\n', encoding="utf-8")
+    before = path.stat()
+    parsed: list[str] = []
+    real_parse = strategy_registry.ast.parse
+    monkeypatch.setattr(
+        strategy_registry.ast,
+        "parse",
+        lambda source, *args, **kwargs: parsed.append(source)
+        or real_parse(source, *args, **kwargs),
+    )
+
+    first = strategy_registry.find_strategy_entry("parse_once", tmp_path)
+    assert first is not None
+    # The caller owns what it gets, nested values included.
+    first.meta["parameters"]["length"] = 99
+    second = strategy_registry.find_strategy_entry("parse_once", tmp_path)
+    assert second is not None
+    assert second.meta["parameters"] == {"length": 10}
+    assert len(parsed) == 2  # each of the two files once
+
+    path.write_text(
+        'STRATEGY_META = {"name": "Parse Once", "parameters": {"length": 20}}\n', encoding="utf-8"
+    )
+    os.utime(path, ns=(before.st_atime_ns, before.st_mtime_ns))
+    assert path.stat().st_size == before.st_size
+    edited = strategy_registry.find_strategy_entry("parse_once", tmp_path)
+    assert edited is not None
+    assert edited.meta["parameters"] == {"length": 20}

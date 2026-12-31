@@ -26,6 +26,7 @@ import threading
 import time
 from collections.abc import Mapping
 from datetime import datetime, timezone
+from functools import lru_cache
 from logging.handlers import RotatingFileHandler
 from pathlib import Path
 from typing import Any
@@ -101,13 +102,46 @@ _WEBHOOK_URL_RE = re.compile(
     r"[^\s/?#\"']+"
 )
 
+# Lower-case pieces of the patterns above: whatever one of them matches contains
+# at least one piece, so a text without any comes back from ``redact_text``
+# unchanged. A new pattern needs its piece here;
+# ``tests/test_redaction_prefilter.py`` checks that for every pattern.
+_REDACTABLE_PIECES = (
+    "key",
+    "token",
+    "secret",
+    "login",
+    "cookie",
+    "credential",
+    "dsn",
+    "passw",
+    "session",
+    "webhook",
+    "authorization",
+    "bearer",
+    "-----begin",
+    "sk-",
+    "sk_",
+    "pk-",
+    "pk_",
+    "ghp",
+    "github_pat",
+    "xox",
+    "eyj",
+)
+
 _loggers: dict[str, logging.Logger] = {}
 _LOGGERS_LOCK = threading.RLock()
 _console_stream_name = "stdout"
 
 
 def _is_sensitive_key(key: object) -> bool:
-    normalized = re.sub(r"[^a-z0-9]", "", str(key).strip().lower())
+    return _is_sensitive_key_name(str(key))
+
+
+@lru_cache(maxsize=4096)
+def _is_sensitive_key_name(key: str) -> bool:
+    normalized = re.sub(r"[^a-z0-9]", "", key.strip().lower())
     return any(marker in normalized for marker in _SENSITIVE_KEY_PARTS)
 
 
@@ -123,11 +157,27 @@ def _redact_authorization(match: re.Match[str]) -> str:
     return f"{prefix}{scheme + ' ' if scheme else ''}{_REDACTED}"
 
 
+def _may_hold_secret(text: str) -> bool:
+    """False only for a text that no redaction pattern can match."""
+    # ``str.`` calls, so that a subclass with methods of its own cannot answer.
+    if not str.isascii(text):
+        # The patterns ignore case the Unicode way ("\u017f" is an "s"), which
+        # ``str.lower`` does not follow. Such a text takes the full check.
+        return True
+    lowered = str.lower(text)
+    for piece in _REDACTABLE_PIECES:
+        if piece in lowered:
+            return True
+    return False
+
+
 def redact_text(value: object) -> str:
     try:
         raw = str(value)
     except Exception:
         return "[Unserializable]"
+    if not _may_hold_secret(raw):
+        return raw
     redacted = _SENSITIVE_QUOTED_ASSIGNMENT_RE.sub(
         lambda match: (
             f"{match.group('prefix')}{match.group('quote')}"
@@ -164,7 +214,9 @@ def _redact_value(value: Any, seen: set[int]) -> Any:
                 if _is_sensitive_key(key):
                     redacted[key] = _REDACTED
                     continue
-                if (
+                if type(child) is str and not _may_hold_secret(child):
+                    redacted[key] = child
+                elif (
                     isinstance(child, str)
                     and _SENSITIVE_VALUE_RE.search(child)
                     and not any(separator in child for separator in ("=", ":", "?"))
