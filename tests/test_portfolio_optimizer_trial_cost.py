@@ -191,6 +191,19 @@ def test_a_single_row_matrix_scores_as_a_book_without_a_curve() -> None:
     assert objective(trial) == pytest.approx(2.1)
 
 
+def test_a_book_without_a_sharpe_ranks_as_one_of_zero() -> None:
+    """One day has no Sharpe, but the search needs a number to rank the trial."""
+    basis = ReturnBasis(index=INDEXES["one day"], periods_per_year=252.0, trading_dates=None)
+    matrix = np.array([[100.0, 100.0], [101.0, 101.0], [50.0, 50.0], [60.0, 60.0], [70.0, 70.0]])
+    weights = np.array([0.5, 0.5])
+    sharpe, drawdown = portfolio_optimizer._portfolio_sharpe_from_weights(weights, matrix, basis)
+    assert sharpe is None
+    assert drawdown == pytest.approx(51 / 101)
+    objective = _build_objective(["a", "b"], matrix, np.zeros((0, 2)), basis=basis)
+    trial = optuna.trial.FixedTrial({"weight_0": 0.5, "weight_1": 0.5})
+    assert objective(trial) == pytest.approx(3.0 * (51 / 101 - 0.3))
+
+
 def test_a_book_that_meets_its_target_exactly_is_reported_as_meeting_it() -> None:
     result, _ = portfolio_optimizer._build_optimization_result(
         ["a", "b"],
