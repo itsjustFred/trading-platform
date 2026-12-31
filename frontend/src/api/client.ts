@@ -680,6 +680,9 @@ export const listDataTasks = (finishedLimit?: number) =>
       ? "/data/tasks"
       : `/data/tasks?finished_limit=${finishedLimit}`,
   );
+/** Tasks per status only; an older backend ignores the parameter and lists every task. */
+export const getDataTaskCounts = () =>
+  fetchJSON<DataTaskListResponse>("/data/tasks?counts_only=true");
 export const getDataTask = (taskId: string) =>
   fetchJSON<DataTaskStatusResponse>(`/data/tasks/${taskId}`);
 export const pauseDataTask = (taskId: string) =>
