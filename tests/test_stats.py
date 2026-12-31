@@ -1946,3 +1946,30 @@ def test_the_flagged_stats_are_exactly_the_decided_ones():
         "cagr",
         "max_drawdown_duration",
     }
+
+
+def test_compute_stats_works_out_the_daily_returns_once(monkeypatch):
+    """The p-value and the Sharpe family use the same daily return series."""
+    curve = _moments_curve([100_000.0, 101_000.0, 100_500.0, 102_000.0, 101_000.0])
+    calls = []
+    real = stats_module._daily_returns_series_from_equity_curve
+
+    def counted(*args, **kwargs):
+        calls.append(1)
+        return real(*args, **kwargs)
+
+    monkeypatch.setattr(stats_module, "_daily_returns_series_from_equity_curve", counted)
+    compute_stats([], equity_curve=curve)
+    assert len(calls) == 1
+
+
+def test_daily_return_values_skips_a_missing_value_in_the_series():
+    """The helper filters NA instead of handing ``float(nan)`` to the p-value."""
+    import numpy as np
+    import pandas as pd
+
+    curve = _moments_curve([100_000.0, 101_000.0, 102_000.0])
+    series = pd.Series(
+        [0.01, np.nan, 0.02], index=pd.date_range("2024-01-01", periods=3, freq="D", tz="UTC")
+    )
+    assert stats_module._daily_return_values(series, curve) == [0.01, 0.02]
