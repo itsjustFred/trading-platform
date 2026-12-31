@@ -612,6 +612,7 @@ def _output_run_id(prefix: str, base_backtest_id: str, now: datetime) -> str:
     return stem
 
 
+@ohlcv_store.frames_kept()
 def run_optimization(
     config: OptimizationConfig,
     progress_callback: ProgressCallback | None = None,
