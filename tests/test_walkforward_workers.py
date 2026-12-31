@@ -141,6 +141,27 @@ def test_a_fold_that_fails_raises_the_same_error(pools: list[Any], tmp_path: Pat
     assert all(worker._process.poll() is not None for worker in pools[0]._workers)
 
 
+def test_a_worker_that_dies_gives_the_same_report(
+    pools: list[Any], tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    alone = _report(tmp_path)
+    measure = window_workers._Worker.measure
+
+    def die(self: Any, run: Any) -> Any:
+        self._process.kill()
+        self._process.wait()
+        return measure(self, run)
+
+    monkeypatch.setattr(window_workers._Worker, "measure", die)
+    together = _report(tmp_path, max_workers=2)
+
+    assert json.dumps(together, default=str) == json.dumps(alone, default=str)
+    pool = pools[0]
+    assert pool.answers, "the run must have opened a pool"
+    assert all(answer is None for answer in pool.answers)
+    assert all(worker._process.poll() is not None for worker in pool._workers)
+
+
 def test_no_more_workers_than_folds(pools: list[Any], tmp_path: Path) -> None:
     _report(tmp_path, max_workers=64, train_months=4, test_months=1)
 
