@@ -131,6 +131,32 @@ def test_every_setting_of_a_fold_is_passed_on(
     assert all(names == expected - {"ledger"} for names in received)
 
 
+def test_a_fold_reports_its_own_train_and_test_window(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    def fold(*, start: str, end: str, **kwargs: Any) -> dict[str, Any]:
+        curve = [{"time": start, "equity": 100.0}]
+        return {"window": [start, end], "_equity_curve": curve, "_daily_returns": []}
+
+    monkeypatch.setattr(wf_module, "_run_fold_backtest", fold)
+    report = wf_module.run_walkforward(
+        strategy="strategies/example_sma/example_sma.py",
+        symbols=[SYMBOL],
+        start="2024-01-01",
+        end="2024-06-30",
+        train_months=1,
+        test_months=1,
+        output_dir=tmp_path,
+    )
+
+    assert len(report["folds"]) >= 2
+    for row in report["folds"]:
+        # Nothing but the stats: only the test window publishes a curve.
+        assert row["is_stats"] == {"window": [row["train_start"], row["train_end"]]}
+        assert row["oos_stats"]["window"] == [row["test_start"], row["test_end"]]
+        assert [point["time"] for point in row["oos_equity_curve"]] == [row["test_start"]]
+
+
 def test_a_fold_that_fails_raises_the_same_error(pools: list[Any], tmp_path: Path) -> None:
     with pytest.raises(Exception) as alone:
         _report(tmp_path, symbols=["NOPE"])
