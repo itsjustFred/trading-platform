@@ -38,7 +38,7 @@ import urllib.request
 from pathlib import Path
 
 # `parse_verdict` sits next to this file; it is on sys.path both when the
-# workflow runs `python3 scripts/agents/post_comment.py` (the script's own
+# workflow runs `python3 .github/scripts/post_comment.py` (the script's own
 # directory is sys.path[0]) and when the tests load this file by path.
 from parse_verdict import comment_is_real_verdict
 
