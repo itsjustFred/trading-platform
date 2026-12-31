@@ -13,6 +13,7 @@ from _pytest.outcomes import Failed
 
 from tests.live_patch_guard import (
     LiveRunnerPatchGuard,
+    _module_attr_aliases_of,
     _recorded_delattr,
     _recorded_patch,
     _scan_file,
@@ -327,6 +328,85 @@ def test_unparseable_reader_makes_everything_live(tmp_path: Path) -> None:
     source.write_text("def broken(:\n", encoding="utf-8")
     _reads, _from_reads, opaque = _scan_file(source)
     assert guard._OPAQUE_ALL in opaque
+
+
+@pytest.mark.parametrize(
+    ("source", "expected"),
+    [
+        pytest.param(
+            "import viewer.core as v\nX = lambda: v.late\n", {"viewer.core.late"},
+            id="a lambda in a module-level value runs at call time",
+        ),
+        pytest.param(
+            "import viewer.core as v\nX = f(v.now)[v.a:v.b] + v.c\nX += v.d\nY: int = v.e\n", set(),
+            id="nothing else in a module-level value counts",
+        ),
+        pytest.param(
+            "import viewer.core as v\nclass C:\n    x = v.now\n    def m(self): self.y = v.late\n",
+            {"viewer.core.late"},
+            id="a class body is module level, its methods are not",
+        ),
+        pytest.param(
+            "import viewer.tasks as v\nimport viewer.core as v\ndef f(): return v.x\n",
+            {"viewer.core.x"},
+            id="the later import of a name wins",
+        ),
+        pytest.param(
+            "import viewer.state as s, viewer.core as c\n"
+            "def outer():\n    def inner(): return s\n    inner()\n    return c\n"
+            "def use(): outer().a; inner().b\n",
+            {"viewer.core.a", "viewer.state.b"},
+            id="a return belongs to the innermost function",
+        ),
+        pytest.param(
+            "import \uff56iewer.core as v\ndef f(): return v.x\n", {"viewer.core.x"},
+            id="Python reads other forms of a letter as the same name",
+        ),
+        pytest.param("import other.core as v\ndef f(): return v.x\n", set(), id="unguarded"),
+    ],
+)
+def test_scan_file_finds_exactly_the_call_time_reads(
+    tmp_path: Path, source: str, expected: set[str]
+) -> None:
+    path = tmp_path / "probe.py"
+    path.write_text(source, encoding="utf-8")
+    assert _scan_file(path) == (expected, set(), set())
+
+
+def test_module_aliases_are_found_inside_every_kind_of_block(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    monkeypatch.setattr("tests.live_patch_guard._REPO_ROOT", tmp_path)
+    package = tmp_path / "viewer"
+    package.mkdir()
+    for name in ("a", "b", "c"):
+        (package / f"{name}.py").write_text("", encoding="utf-8")
+    path = package / "owner.py"
+    path.write_text(
+        "import sys\n"
+        "if sys.path:\n    import viewer.a as in_if\n"
+        "try:\n    pass\nexcept ImportError:\n    from . import b as in_except\n"
+        "match sys.argv:\n    case []:\n        from . import c as in_match\n"
+        "def f():\n    with open('x'):\n        in_with = in_if\n",
+        encoding="utf-8",
+    )
+    assert _module_attr_aliases_of(path, "viewer.owner") == {
+        "viewer.owner.in_if": "viewer.a",
+        "viewer.owner.in_except": "viewer.b",
+        "viewer.owner.in_match": "viewer.c",
+        "viewer.owner.in_with": "viewer.a",
+    }
+
+
+def test_scan_file_reads_a_guarded_package_that_only_imports_relatively(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    """Its files need not name the package anywhere in their text."""
+    monkeypatch.setattr("tests.live_patch_guard._REPO_ROOT", tmp_path)
+    path = tmp_path / "viewer" / "probe.py"
+    path.parent.mkdir()
+    path.write_text("from . import core\ndef f(): return core.x\n", encoding="utf-8")
+    assert _scan_file(path) == ({"viewer.core.x"}, set(), set())
 
 
 def test_scan_file_marks_module_opaque_on_computed_dict_key(tmp_path: Path) -> None:
