@@ -4493,6 +4493,8 @@ def _invalidate_data_views_cache() -> None:
         _viewer_state._DATA_VIEWS_CACHE["overview_categories"] = []
         _viewer_state._DATA_VIEWS_CACHE["category_symbols"] = {}
         _viewer_state._DATA_VIEWS_CACHE["symbols_payload"] = {"symbols": [], "categories": {}}
+    # Without the lock: a build holds it for seconds and routes call this on the event loop.
+    _viewer_state._DATA_AVAILABILITY_CACHE["generation"] = object()
 
 def _get_data_views() -> dict[str, Any]:
     key = _data_views_cache_key()
@@ -4583,6 +4585,24 @@ def _build_ohlcv_availability_index() -> dict[tuple[str, str], dict[str, Any]]:
             if is_canonical:
                 canonical_keys.add(key)
     return index
+
+def _cached_ohlcv_availability_index() -> dict[tuple[str, str], dict[str, Any]]:
+    """The availability index of the current store state; READ-ONLY for callers.
+
+    Building it goes through every dataset, seconds on a large store, and the
+    run form asks once per symbol. It is as fresh as the data pages: a changed
+    manifest or catalog and every download, deletion or resample renews it.
+    Starting a backtest does not use it and always looks at the store itself.
+    """
+    with _viewer_state._DATA_AVAILABILITY_LOCK:
+        # Read before building: a change during the build is seen next time.
+        cache = _viewer_state._DATA_AVAILABILITY_CACHE
+        key = (cache["generation"], _data_views_cache_key())
+        if cache["key"] != key:
+            index = _build_ohlcv_availability_index()
+            # Empty can also mean that the scan failed, so it is built again.
+            cache.update(key=key if index else None, index=index)
+        return cache["index"]
 
 def _check_entry_range_coverage(
     entry: dict[str, Any] | None,
