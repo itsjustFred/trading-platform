@@ -393,3 +393,54 @@ def test_nyse_holidays_equal_the_old_table_plus_special_closures(year):
     assert {day.isoformat() for day in nyse_holidays(year)} == (
         _reference_nyse_holidays(year) | special
     )
+
+
+def test_a_walk_over_many_days_evaluates_the_holiday_rules_once_per_year(monkeypatch):
+    """Per-day queries must not re-run the pandas rules for every window.
+
+    ``VenueCalendar.daily_bar_dates`` asks for one small window per calendar day,
+    so a cache keyed on the window never hits and a daily-bar backtest spent
+    nearly all of its statistics time regenerating the same holidays.
+    """
+    calls = []
+
+    class CountingRule:
+        def __init__(self, rule):
+            self.rule = rule
+
+        def dates(self, start, end):
+            calls.append(self.rule.name)
+            return self.rule.dates(start, end)
+
+    rules = tuple(CountingRule(rule) for rule in market_calendar._HOLIDAY_RULES)
+    monkeypatch.setattr(market_calendar, "_HOLIDAY_RULES", rules)
+    caches = [
+        cached
+        for cached in vars(market_calendar).values()
+        if callable(getattr(cached, "cache_clear", None))
+    ]
+    for cached in caches:
+        cached.cache_clear()
+    try:
+        day = dt.date(2023, 1, 5)
+        while day <= dt.date(2024, 12, 20):
+            market_calendar.sessions_in_range(day - dt.timedelta(1), day + dt.timedelta(1))
+            day += dt.timedelta(1)
+    finally:
+        for cached in caches:
+            cached.cache_clear()
+    assert len(calls) == 2 * len(rules)
+
+
+def test_holidays_of_a_range_are_the_union_of_its_years():
+    """Windows inside, across and spanning year ends agree with the whole range."""
+    whole = market_calendar.holidays(dt.date(1999, 12, 1), dt.date(2031, 1, 31))
+    for start, end in (
+        (dt.date(2010, 12, 31), dt.date(2011, 1, 1)),
+        (dt.date(2021, 12, 31), dt.date(2022, 1, 3)),
+        (dt.date(2022, 6, 20), dt.date(2022, 6, 20)),
+        (dt.date(2001, 9, 1), dt.date(2004, 7, 5)),
+    ):
+        expected = {day for day in whole if start <= day <= end}
+        assert market_calendar.holidays(start, end) == expected
+    assert market_calendar.holidays(dt.date(2024, 2, 1), dt.date(2024, 1, 1)) == frozenset()

@@ -1,4 +1,4 @@
-"""Unit tests for scripts/agents/label_skip_comment.py.
+"""Unit tests for .github/scripts/label_skip_comment.py.
 
 The "skipped: strategy-integration" comment body is generated in one place
 for the two stages that skip on the label (mutation testing and pre-mortem);
@@ -14,7 +14,7 @@ import sys
 from pathlib import Path
 
 REPO_ROOT = Path(__file__).resolve().parents[1]
-SCRIPT = REPO_ROOT / "scripts" / "agents" / "label_skip_comment.py"
+SCRIPT = REPO_ROOT / ".github" / "scripts" / "label_skip_comment.py"
 
 
 def _load():
