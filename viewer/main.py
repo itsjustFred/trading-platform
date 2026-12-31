@@ -6,25 +6,30 @@ Routes live in ``viewer/routers/``; shared helpers in ``viewer/http_helpers.py``
 from __future__ import annotations
 
 import asyncio
+import gzip
 import json
 import logging
 import os
+import re
 import time
 import traceback
 import uuid
 from contextlib import asynccontextmanager, suppress
+from functools import lru_cache
 from pathlib import Path
 
 from dotenv import load_dotenv
 from fastapi import (
     FastAPI,
     Request,
+    Response,
 )
 from fastapi.middleware.cors import CORSMiddleware
 from fastapi.responses import FileResponse, HTMLResponse, JSONResponse
 from sentry_sdk.integrations.fastapi import FastApiIntegration
 from sentry_sdk.integrations.starlette import StarletteIntegration
 from starlette.middleware.gzip import GZipMiddleware
+from starlette.staticfiles import NotModifiedResponse
 
 PROJECT_ROOT = Path(__file__).resolve().parent.parent
 load_dotenv(PROJECT_ROOT / ".env")
@@ -326,6 +331,51 @@ def _static_asset_path(rel_path: str) -> Path | None:
     except _vh.PathContainmentError:
         return None
     return candidate if candidate.is_file() else None
+#: ``assets/<name>-<content hash>.<suffix>``: Vite gives changed content a new name.
+_HASHED_ASSET_RE = re.compile(r"assets/[^/]+-[A-Za-z0-9_-]{8}\.[a-z0-9]+")
+#: Text files shrink to about a third; images and fonts are already compressed.
+_COMPRESSIBLE_SUFFIXES = {".js", ".mjs", ".css", ".html", ".svg", ".json", ".map", ".txt", ".xml"}
+@lru_cache(maxsize=256)
+def _gzipped_file(path: Path, mtime_ns: int, size: int) -> bytes:
+    """``path`` compressed, once per build: the time and size are only there for the cache."""
+    return gzip.compress(path.read_bytes(), compresslevel=9, mtime=0)
+async def _static_file_response(request: Request, path: Path, rel_path: str) -> Response:
+    """Serve ``path`` so that a visit transfers no more than it has to.
+
+    A hashed bundle can be kept for good. Every other file keeps its name across builds, so the
+    browser has to ask each time, and an unchanged file is answered with an empty 304. Text is
+    compressed here because ``GZipMiddleware`` sits inside this middleware and never sees it.
+    """
+    stat_result = path.stat()
+    hashed = _HASHED_ASSET_RE.fullmatch(rel_path) is not None
+    headers = {
+        "Cache-Control": "public, max-age=31536000, immutable" if hashed else "no-cache",
+        "Vary": "Accept-Encoding",
+    }
+    response: Response = FileResponse(path, stat_result=stat_result, headers=headers)
+    if (
+        path.suffix.lower() in _COMPRESSIBLE_SUFFIXES
+        and "gzip" in request.headers.get("accept-encoding", "")
+        and "range" not in request.headers
+    ):
+        body = await asyncio.to_thread(
+            _gzipped_file, path, stat_result.st_mtime_ns, stat_result.st_size
+        )
+        etag = response.headers["etag"].rstrip('"') + '-gzip"'
+        response = Response(
+            body,
+            media_type=response.media_type,
+            headers={
+                **headers,
+                "Content-Encoding": "gzip",
+                "ETag": etag,
+                "Last-Modified": response.headers["last-modified"],
+            },
+        )
+    known = request.headers.get("if-none-match", "")
+    if response.headers["etag"] in [tag.strip().removeprefix("W/") for tag in known.split(",")]:
+        return NotModifiedResponse(response.headers)
+    return response
 @app.middleware("http")
 async def static_spa_middleware(request: Request, call_next):
     path = request.url.path
@@ -340,14 +390,14 @@ async def static_spa_middleware(request: Request, call_next):
         if rel_path:
             candidate = _static_asset_path(rel_path)
             if candidate is not None:
-                return FileResponse(candidate)
+                return await _static_file_response(request, candidate, rel_path)
             if _is_static_asset_request(rel_path):
                 # Missing static asset must not fall back to index.html,
                 # otherwise browsers report MIME errors for module scripts.
                 return await call_next(request)
         index_file = _vh.STATIC_DIR / "index.html"
         if index_file.exists():
-            return FileResponse(index_file)
+            return await _static_file_response(request, index_file, "index.html")
         return HTMLResponse(
             "<!doctype html><title>Trading Platform</title>"
             "<h1>Frontend not built</h1>"

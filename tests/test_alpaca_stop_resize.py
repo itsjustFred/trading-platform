@@ -515,6 +515,8 @@ def test_the_resize_waits_for_the_cancel_to_settle(monkeypatch) -> None:
     Re-placing before it settles would be refused by the broker (or orphan
     the replacement), so the resize gives up and alerts instead.
     """
+    # The re-reads all happen; only the pause between them is shortened.
+    monkeypatch.setattr(alpaca_module, "_CANCEL_CONFIRM_INTERVAL_SECONDS", 0.001)
     client, adapter, audits, _entry_id, stop = _oversized_bracket(
         monkeypatch, cancel_settles=False
     )
