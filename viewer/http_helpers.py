@@ -86,6 +86,7 @@ from shared.backtest_store import (
     list_backtest_metadata_rows,
     load_backtest_equity_preview_map,
     load_backtest_equity_preview_points,
+    load_backtest_equity_revisions,
     load_backtest_metadata_row,
     load_backtest_result,
 )
@@ -1410,7 +1411,15 @@ def _current_backtest_store_mtime_ns() -> int:
         return 0
 
 def _refresh_backtest_meta_cache() -> int:
+    """Read the backtest list again, and the previews of the changed backtests.
+
+    The database file is shared with the live daemon and the task store, so it
+    changes all the time without any backtest having changed.
+    """
     source_mtime_ns = _current_backtest_store_mtime_ns()
+    # Read before the previews: a curve replaced in between is then read again
+    # by the next refresh instead of being taken for the current one.
+    revisions = load_backtest_equity_revisions()
     rows = list_backtest_metadata_rows()
     next_cache: dict[str, dict[str, Any]] = {}
     for row in rows:
@@ -1418,12 +1427,27 @@ def _refresh_backtest_meta_cache() -> int:
         if not backtest_id:
             continue
         next_cache[backtest_id] = dict(row)
-    backtest_ids = list(next_cache.keys())
-    preview_map = load_backtest_equity_preview_map(backtest_ids, limit=50) if backtest_ids else {}
-    next_preview_cache = {
-        (backtest_id, 50): list(preview_map.get(backtest_id, []))
-        for backtest_id in backtest_ids
+    sources = {
+        backtest_id: (revisions[backtest_id], row)
+        for backtest_id, row in next_cache.items()
+        if backtest_id in revisions
     }
+    with _viewer_state._BACKTEST_EQUITY_PREVIEW_CACHE_LOCK:
+        unchanged = {
+            backtest_id
+            for backtest_id, source in sources.items()
+            if _viewer_state._BACKTEST_EQUITY_PREVIEW_SOURCES.get(backtest_id) == source
+            and (backtest_id, 50) in _viewer_state._BACKTEST_EQUITY_PREVIEW_CACHE
+        }
+        next_preview_cache = {
+            key: values
+            for key, values in _viewer_state._BACKTEST_EQUITY_PREVIEW_CACHE.items()
+            if key[0] in unchanged
+        }
+    changed_ids = [backtest_id for backtest_id in next_cache if backtest_id not in unchanged]
+    preview_map = load_backtest_equity_preview_map(changed_ids, limit=50) if changed_ids else {}
+    for backtest_id in changed_ids:
+        next_preview_cache[(backtest_id, 50)] = list(preview_map.get(backtest_id, []))
     with _viewer_state._BACKTEST_META_CACHE_LOCK:
         _viewer_state._BACKTEST_META_CACHE.clear()
         _viewer_state._BACKTEST_META_CACHE.update(next_cache)
@@ -1431,6 +1455,8 @@ def _refresh_backtest_meta_cache() -> int:
     with _viewer_state._BACKTEST_EQUITY_PREVIEW_CACHE_LOCK:
         _viewer_state._BACKTEST_EQUITY_PREVIEW_CACHE.clear()
         _viewer_state._BACKTEST_EQUITY_PREVIEW_CACHE.update(next_preview_cache)
+        _viewer_state._BACKTEST_EQUITY_PREVIEW_SOURCES.clear()
+        _viewer_state._BACKTEST_EQUITY_PREVIEW_SOURCES.update(sources)
     return len(next_cache)
 
 def _ensure_backtest_meta_cache() -> None:
@@ -4467,6 +4493,8 @@ def _invalidate_data_views_cache() -> None:
         _viewer_state._DATA_VIEWS_CACHE["overview_categories"] = []
         _viewer_state._DATA_VIEWS_CACHE["category_symbols"] = {}
         _viewer_state._DATA_VIEWS_CACHE["symbols_payload"] = {"symbols": [], "categories": {}}
+    # Without the lock: a build holds it for seconds and routes call this on the event loop.
+    _viewer_state._DATA_AVAILABILITY_CACHE["generation"] = object()
 
 def _get_data_views() -> dict[str, Any]:
     key = _data_views_cache_key()
@@ -4557,6 +4585,24 @@ def _build_ohlcv_availability_index() -> dict[tuple[str, str], dict[str, Any]]:
             if is_canonical:
                 canonical_keys.add(key)
     return index
+
+def _cached_ohlcv_availability_index() -> dict[tuple[str, str], dict[str, Any]]:
+    """The availability index of the current store state; READ-ONLY for callers.
+
+    Building it goes through every dataset, seconds on a large store, and the
+    run form asks once per symbol. It is as fresh as the data pages: a changed
+    manifest or catalog and every download, deletion or resample renews it.
+    Starting a backtest does not use it and always looks at the store itself.
+    """
+    with _viewer_state._DATA_AVAILABILITY_LOCK:
+        # Read before building: a change during the build is seen next time.
+        cache = _viewer_state._DATA_AVAILABILITY_CACHE
+        key = (cache["generation"], _data_views_cache_key())
+        if cache["key"] != key:
+            index = _build_ohlcv_availability_index()
+            # Empty can also mean that the scan failed, so it is built again.
+            cache.update(key=key if index else None, index=index)
+        return cache["index"]
 
 def _check_entry_range_coverage(
     entry: dict[str, Any] | None,
