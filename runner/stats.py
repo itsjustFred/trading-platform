@@ -261,9 +261,10 @@ def compute_stats(
             data_dir=data_dir,
             symbol_venues=symbol_venues,
         )
-        daily_returns = _daily_returns_from_equity_curve(
+        daily_return_series = _daily_returns_series_from_equity_curve(
             equity_curve, trading_dates=trading_dates
         )
+        daily_returns = _daily_return_values(daily_return_series, equity_curve)
         p_value = _one_sided_p_value(daily_returns)
         cagr = _cagr_from_backtest_period(
             equity_curve=equity_curve,
@@ -271,9 +272,6 @@ def compute_stats(
             initial_capital=initial_capital,
             backtest_start=backtest_start,
             backtest_end=backtest_end,
-        )
-        daily_return_series = _daily_returns_series_from_equity_curve(
-            equity_curve, trading_dates=trading_dates
         )
         if (
             daily_return_series is not None
@@ -888,10 +886,10 @@ def daily_returns_from_equity_series(
     series = series.groupby(level=0).last()
     daily_equity = series.resample("D").last().ffill()
     if trading_dates is not None:
-        last_observed_day = daily_equity.index[-1]
+        last_observed_day = daily_equity.index[-1].date()
         keep = [
-            timestamp.date() in trading_dates or timestamp == last_observed_day
-            for timestamp in daily_equity.index
+            day in trading_dates or day == last_observed_day
+            for day in daily_equity.index.date
         ]
         daily_equity = daily_equity.loc[keep]
     previous = daily_equity.shift(1)
@@ -1526,9 +1524,16 @@ def _daily_returns_from_equity_curve(
     trading_dates: set[dt.date] | None = None,
 ) -> list[float]:
     """Compute daily returns from an equity curve, falling back to raw period returns."""
-    daily_series = _daily_returns_series_from_equity_curve(
-        equity_curve, trading_dates=trading_dates
+    return _daily_return_values(
+        _daily_returns_series_from_equity_curve(equity_curve, trading_dates=trading_dates),
+        equity_curve,
     )
+
+
+def _daily_return_values(
+    daily_series: pd.Series | None, equity_curve: list[EquityPoint]
+) -> list[float]:
+    """The values of a curve's daily return series, or raw period returns without one."""
     if daily_series is not None and not daily_series.empty:
         return [float(value) for value in daily_series.tolist() if pd.notna(value)]
 
