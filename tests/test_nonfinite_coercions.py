@@ -10,9 +10,12 @@ a size, a stop or a fill instead of a refusal. Live-path refusals raise
 from __future__ import annotations
 
 import asyncio
+import functools
 import math
+import os
 from datetime import datetime, timedelta, timezone
 from decimal import Decimal
+from pathlib import Path
 from types import SimpleNamespace
 
 import numpy as np
@@ -617,6 +620,33 @@ def test_resolve_account_balance_accepts_normal_values() -> None:
     asyncio.run(_go())
 
 
+@functools.cache
+def _python_sources_naming_a_pinned_helper() -> tuple[tuple[Path, str], ...]:
+    """Every Python file of the checkout (but this one) that can hold a pinned call.
+
+    Read once for both tests. Installed packages are not walked: CI's virtual
+    environment lies inside the checkout and has far more files than the repo.
+    """
+    found = []
+    for directory, dirnames, filenames in os.walk(Path(__file__).resolve().parent.parent):
+        dirnames[:] = [
+            name
+            for name in dirnames
+            if name not in {".git", ".venv", "venv", "node_modules", "__pycache__"}
+        ]
+        for name in filenames:
+            path = Path(directory, name)
+            if path.suffix != ".py" or name == Path(__file__).name:
+                continue
+            try:
+                text = path.read_text(encoding="utf-8")
+            except (OSError, UnicodeDecodeError):
+                continue
+            if "parse_optional_distance" in text or "_usable_cap_number" in text:
+                found.append((path, text))
+    return tuple(found)
+
+
 def test_parse_optional_distance_callers_are_pinned() -> None:
     """``shared.money.parse_optional_distance`` encodes "present but ``<= 0`` is
     absent" — right for ``stop_distance``-style distances, wrong for a
@@ -626,7 +656,6 @@ def test_parse_optional_distance_callers_are_pinned() -> None:
     generated code are not covered, so a clean scan is not proof of
     completeness (code-review on #601)."""
     import re
-    from pathlib import Path
 
     root = Path(__file__).resolve().parent.parent
     # ``parse_optional_distance\(`` also matches the ``_absence`` variant's
@@ -636,13 +665,7 @@ def test_parse_optional_distance_callers_are_pinned() -> None:
     absence_pattern = re.compile(r"parse_optional_distance_absence\(")
     callers = set()
     absence_callers = set()
-    for path in root.rglob("*.py"):
-        if "__pycache__" in path.parts or path.name == Path(__file__).name:
-            continue
-        try:
-            text = path.read_text(encoding="utf-8")
-        except (OSError, UnicodeDecodeError):
-            continue
+    for path, text in _python_sources_naming_a_pinned_helper():
         if "def parse_optional_distance" in text and "shared/money.py" in str(path):
             continue
         rel = path.relative_to(root).as_posix()
@@ -668,18 +691,11 @@ def test_usable_cap_number_callers_are_pinned() -> None:
     dynamic imports and generated code are not covered (code-review on
     #601)."""
     import re
-    from pathlib import Path
 
     root = Path(__file__).resolve().parent.parent
     pattern = re.compile(r"_usable_cap_number\(")
     callers = set()
-    for path in root.rglob("*.py"):
-        if "__pycache__" in path.parts or path.name == Path(__file__).name:
-            continue
-        try:
-            text = path.read_text(encoding="utf-8")
-        except (OSError, UnicodeDecodeError):
-            continue
+    for path, text in _python_sources_naming_a_pinned_helper():
         rel = path.relative_to(root).as_posix()
         if pattern.search(text):
             callers.add(rel)

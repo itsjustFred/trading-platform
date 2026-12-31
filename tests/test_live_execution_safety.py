@@ -8646,8 +8646,13 @@ def test_ctrader_sub_unit_qty_with_unit_step_is_refused_not_upsized() -> None:
         adapter._resolve_order_volume(signal)
 
 
-def test_ctrader_close_all_sends_full_unfloored_position_volume() -> None:
-    _module, adapter = _make_ctrader_adapter()
+def test_ctrader_close_all_sends_full_unfloored_position_volume(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    module, adapter = _make_ctrader_adapter()
+    # The fake book never empties, so the close would poll it for the full settle
+    # window. The volume that was sent is known after the first read.
+    monkeypatch.setattr(module, "_CLOSE_CONFIRM_SETTLE_SECONDS", 0.0)
     _load_eurusd_demo_props(adapter, step_volume=100_000)
     sent: list[tuple[int, int]] = []
     _m, mm = _ctrader_messages()

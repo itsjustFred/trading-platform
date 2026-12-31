@@ -41,12 +41,36 @@ def _state_module_global_names() -> set[str]:
     return defined
 
 
-def _iter_first_party_python(repo_root):
-    for path in repo_root.rglob("*.py"):
-        rel_parts = path.relative_to(repo_root).parts
-        if any(part.startswith(".") or part == "__pycache__" for part in rel_parts):
-            continue
-        yield path
+def _first_party_trees_naming(repo_root, names):
+    """``(path, syntax tree)`` of every first-party file that contains one of ``names``.
+
+    Both scans below look for uses of a name, so a file without any of them has
+    nothing to report. Parsing the whole repo takes seconds, looking for the
+    names does not.
+    """
+    import ast
+    import os
+    import re
+    import unicodedata
+    from pathlib import Path
+
+    any_name = re.compile("|".join(map(re.escape, sorted(names))))
+    for directory, dirnames, filenames in os.walk(repo_root):
+        dirnames[:] = [
+            name for name in dirnames if not name.startswith(".") and name != "__pycache__"
+        ]
+        for filename in filenames:
+            if not filename.endswith(".py") or filename.startswith("."):
+                continue
+            path = Path(directory, filename)
+            try:
+                source = path.read_text(encoding="utf-8")
+                # Python accepts other spellings of the same letters in a name.
+                plain = source if source.isascii() else unicodedata.normalize("NFKC", source)
+                if any_name.search(plain):
+                    yield path, ast.parse(source)
+            except (OSError, UnicodeDecodeError, SyntaxError):
+                continue
 
 
 def test_rebound_state_scalars_never_imported_or_globalized_by_value():
@@ -69,12 +93,8 @@ def test_rebound_state_scalars_never_imported_or_globalized_by_value():
     repo_root = Path(__file__).resolve().parent.parent
     state_path = repo_root / "viewer" / "state.py"
     offenders = []
-    for path in _iter_first_party_python(repo_root):
+    for path, tree in _first_party_trees_naming(repo_root, _REBOUND_STATE_SCALARS):
         rel_parts = path.relative_to(repo_root).parts
-        try:
-            tree = ast.parse(path.read_text(encoding="utf-8"))
-        except (OSError, UnicodeDecodeError, SyntaxError):
-            continue
         rel = path.relative_to(repo_root)
         in_viewer_pkg = rel_parts[0] == "viewer"
         is_state_module = path == state_path
@@ -158,11 +178,7 @@ def test_state_names_never_assigned_on_other_modules():
     moved = _state_module_global_names() - {"_main"}
     repo_root = Path(__file__).resolve().parent.parent
     offenders = []
-    for path in _iter_first_party_python(repo_root):
-        try:
-            tree = ast.parse(path.read_text(encoding="utf-8"))
-        except (OSError, UnicodeDecodeError, SyntaxError):
-            continue
+    for path, tree in _first_party_trees_naming(repo_root, moved):
         state_aliases = set()
         for node in ast.walk(tree):
             if isinstance(node, ast.Import):
