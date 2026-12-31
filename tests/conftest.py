@@ -2162,6 +2162,7 @@ def _reset_viewer_runtime_state(viewer_main_module=None) -> None:
             "_BACKTEST_EQUITY_PREVIEW_CACHE_LOCK",
         ):
             state_module._BACKTEST_EQUITY_PREVIEW_CACHE.clear()
+            state_module._BACKTEST_EQUITY_PREVIEW_SOURCES.clear()
         with _viewer_state_lock(
             state_module._PORTFOLIO_META_CACHE_LOCK, "_PORTFOLIO_META_CACHE_LOCK"
         ):

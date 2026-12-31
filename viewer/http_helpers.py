@@ -86,6 +86,7 @@ from shared.backtest_store import (
     list_backtest_metadata_rows,
     load_backtest_equity_preview_map,
     load_backtest_equity_preview_points,
+    load_backtest_equity_revisions,
     load_backtest_metadata_row,
     load_backtest_result,
 )
@@ -1410,7 +1411,15 @@ def _current_backtest_store_mtime_ns() -> int:
         return 0
 
 def _refresh_backtest_meta_cache() -> int:
+    """Read the backtest list again, and the previews of the changed backtests.
+
+    The database file is shared with the live daemon and the task store, so it
+    changes all the time without any backtest having changed.
+    """
     source_mtime_ns = _current_backtest_store_mtime_ns()
+    # Read before the previews: a curve replaced in between is then read again
+    # by the next refresh instead of being taken for the current one.
+    revisions = load_backtest_equity_revisions()
     rows = list_backtest_metadata_rows()
     next_cache: dict[str, dict[str, Any]] = {}
     for row in rows:
@@ -1418,12 +1427,27 @@ def _refresh_backtest_meta_cache() -> int:
         if not backtest_id:
             continue
         next_cache[backtest_id] = dict(row)
-    backtest_ids = list(next_cache.keys())
-    preview_map = load_backtest_equity_preview_map(backtest_ids, limit=50) if backtest_ids else {}
-    next_preview_cache = {
-        (backtest_id, 50): list(preview_map.get(backtest_id, []))
-        for backtest_id in backtest_ids
+    sources = {
+        backtest_id: (revisions[backtest_id], row)
+        for backtest_id, row in next_cache.items()
+        if backtest_id in revisions
     }
+    with _viewer_state._BACKTEST_EQUITY_PREVIEW_CACHE_LOCK:
+        unchanged = {
+            backtest_id
+            for backtest_id, source in sources.items()
+            if _viewer_state._BACKTEST_EQUITY_PREVIEW_SOURCES.get(backtest_id) == source
+            and (backtest_id, 50) in _viewer_state._BACKTEST_EQUITY_PREVIEW_CACHE
+        }
+        next_preview_cache = {
+            key: values
+            for key, values in _viewer_state._BACKTEST_EQUITY_PREVIEW_CACHE.items()
+            if key[0] in unchanged
+        }
+    changed_ids = [backtest_id for backtest_id in next_cache if backtest_id not in unchanged]
+    preview_map = load_backtest_equity_preview_map(changed_ids, limit=50) if changed_ids else {}
+    for backtest_id in changed_ids:
+        next_preview_cache[(backtest_id, 50)] = list(preview_map.get(backtest_id, []))
     with _viewer_state._BACKTEST_META_CACHE_LOCK:
         _viewer_state._BACKTEST_META_CACHE.clear()
         _viewer_state._BACKTEST_META_CACHE.update(next_cache)
@@ -1431,6 +1455,8 @@ def _refresh_backtest_meta_cache() -> int:
     with _viewer_state._BACKTEST_EQUITY_PREVIEW_CACHE_LOCK:
         _viewer_state._BACKTEST_EQUITY_PREVIEW_CACHE.clear()
         _viewer_state._BACKTEST_EQUITY_PREVIEW_CACHE.update(next_preview_cache)
+        _viewer_state._BACKTEST_EQUITY_PREVIEW_SOURCES.clear()
+        _viewer_state._BACKTEST_EQUITY_PREVIEW_SOURCES.update(sources)
     return len(next_cache)
 
 def _ensure_backtest_meta_cache() -> None:

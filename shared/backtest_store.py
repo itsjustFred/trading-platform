@@ -29,14 +29,16 @@ from typing import (
 )
 
 from sqlalchemy import (
-    TextClause,
     delete,
     func,
     insert,
     text,
 )
+from sqlalchemy.orm import defer
+from sqlalchemy.orm.attributes import set_committed_value
 from sqlmodel import (
     Session,
+    col,
     select,
 )
 
@@ -814,27 +816,63 @@ def list_backtest_metadata_rows() -> list[dict[str, Any]]:
         .subquery()
     )
     with get_session() as session:
+        # One read snapshot: a row deleted after the list still has its curve below.
+        session.connection().exec_driver_sql("BEGIN")
         rows = session.exec(
             select(BacktestRecord, trade_counts.c.trade_count)
             .outerjoin(trade_counts, trade_counts.c.backtest_id == BacktestRecord.id)
+            .options(*_without_columns(BacktestRecord.equity_curve, BacktestRecord.parameters))
             .order_by(BacktestRecord.created_at.desc(), BacktestRecord.id.desc())
         ).all()
+        pairs = [
+            (backtest, trade_count)
+            for backtest, trade_count in map(_extract_backtest_and_trade_count, rows)
+            if backtest is not None
+        ]
+        _load_curves_of_unflagged(session, [backtest for backtest, _count in pairs])
 
-    payload: list[dict[str, Any]] = []
-    for row in rows:
-        backtest, trade_count = _extract_backtest_and_trade_count(row)
-        if backtest is None:
-            continue
-        payload.append(_backtest_metadata_payload(backtest, trade_count))
-    return payload
+    return [_backtest_metadata_payload(backtest, count) for backtest, count in pairs]
 
+
+def _without_columns(*columns: Any) -> list[Any]:
+    """Query options that leave these (large) columns of the rows unread."""
+    return [defer(column, raiseload=True) for column in columns]
+
+
+def _load_curves_of_unflagged(session: Session, backtests: list[BacktestRecord]) -> None:
+    """Read the stored curve of the backtests whose ruin only the curve can tell.
+
+    See :func:`_backtest_is_ruined`: rows saved since the flag exists never need
+    their curve for the list.
+    """
+    unflagged = {
+        backtest.id: backtest
+        for backtest in backtests
+        if not isinstance((backtest.stats or {}).get("ruined"), bool)
+    }
+    ids = list(unflagged)
+    for start in range(0, len(ids), 500):
+        for backtest_id, curve in session.exec(
+            select(BacktestRecord.id, BacktestRecord.equity_curve).where(
+                col(BacktestRecord.id).in_(ids[start : start + 500])
+            )
+        ):
+            set_committed_value(unflagged[backtest_id], "equity_curve", curve)
 
 
 def list_backtest_fingerprint_rows() -> list[dict[str, Any]]:
     init_db()
     with get_session() as session:
         rows = session.exec(
-            select(BacktestRecord).order_by(BacktestRecord.created_at.desc(), BacktestRecord.id.desc())
+            select(BacktestRecord)
+            .options(
+                *_without_columns(
+                    BacktestRecord.equity_curve,
+                    BacktestRecord.parameters,
+                    BacktestRecord.stats,
+                )
+            )
+            .order_by(BacktestRecord.created_at.desc(), BacktestRecord.id.desc())
         ).all()
 
     payload: list[dict[str, Any]] = []
@@ -911,99 +949,63 @@ def load_backtest_equity_preview_map(
 
 
 
-def _equity_preview_query_params(
-    normalized_ids: list[str], normalized_limit: int
-) -> tuple[TextClause, dict[str, Any]]:
-    """Build the ranked/bucketed preview SQL and its bound parameters."""
-    params: dict[str, Any] = {"limit": normalized_limit}
-    placeholders: list[str] = []
-    for index, backtest_id in enumerate(normalized_ids):
-        param_name = f"id_{index}"
-        params[param_name] = backtest_id
-        placeholders.append(f":{param_name}")
+def _preview_positions(total: int, limit: int) -> list[int]:
+    """Which rows of a curve with ``total`` points a preview of ``limit`` shows.
 
-    if normalized_limit <= 1:
-        ranked_query = text(
-            f"""
-            WITH ranked AS (
-                SELECT
-                    backtest_id,
-                    time,
-                    equity,
-                    ROW_NUMBER() OVER (
-                        PARTITION BY backtest_id
-                        ORDER BY time DESC, id DESC
-                    ) AS row_number
-                FROM equity_points
-                WHERE backtest_id IN ({", ".join(placeholders)})
-            )
-            SELECT backtest_id, time, equity
-            FROM ranked
-            WHERE row_number = 1
-            ORDER BY time ASC, backtest_id ASC
-            """
-        )
-    else:
-        ranked_query = text(
-            f"""
-            WITH ordered AS (
-                SELECT
-                    backtest_id,
-                    time,
-                    equity,
-                    ROW_NUMBER() OVER (
-                        PARTITION BY backtest_id
-                        ORDER BY time ASC, id ASC
-                    ) AS row_number,
-                    COUNT(*) OVER (
-                        PARTITION BY backtest_id
-                    ) AS total_count
-                FROM equity_points
-                WHERE backtest_id IN ({", ".join(placeholders)})
-            ),
-            bucketed AS (
-                SELECT
-                    backtest_id,
-                    time,
-                    equity,
-                    row_number,
-                    total_count,
-                    CASE
-                        WHEN total_count <= :limit THEN row_number
-                        ELSE CAST(
-                            ((row_number - 1) * 1.0 * (:limit - 1)) / (total_count - 1)
-                            AS INTEGER
-                        ) + 1
-                    END AS bucket
-                FROM ordered
-            ),
-            picked AS (
-                SELECT
-                    backtest_id,
-                    time,
-                    equity,
-                    total_count,
-                    bucket,
-                    ROW_NUMBER() OVER (
-                        PARTITION BY backtest_id, bucket
-                        ORDER BY row_number ASC
-                    ) AS bucket_first_rank,
-                    ROW_NUMBER() OVER (
-                        PARTITION BY backtest_id, bucket
-                        ORDER BY row_number DESC
-                    ) AS bucket_last_rank
-                FROM bucketed
-            )
-            SELECT backtest_id, time, equity
-            FROM picked
-            WHERE total_count <= :limit
-               OR (bucket = :limit AND bucket_last_rank = 1)
-               OR (bucket != :limit AND bucket_first_rank = 1)
-            ORDER BY time ASC, backtest_id ASC
-            """
-        )
-    return ranked_query, params
+    All of a short curve. Otherwise the curve is cut into ``limit`` buckets:
+    the first row of each, and the last row of the last one.
+    """
+    if total <= limit:
+        return list(range(total))
+    if limit <= 1:
+        return [total - 1]
 
+    def bucket(position: int) -> int:
+        return int((position * 1.0 * (limit - 1)) / (total - 1))
+
+    positions: list[int] = []
+    for wanted in range(limit - 1):
+        position = wanted * (total - 1) // (limit - 1)
+        # The division above and the bucket's rounding can differ by one row.
+        while bucket(position) < wanted:
+            position += 1
+        positions.append(position)
+    return [*positions, total - 1]
+
+
+_EQUITY_PREVIEW_QUERY = text(
+    "SELECT time, equity FROM equity_points WHERE backtest_id = :id ORDER BY time, id"
+)
+
+_EQUITY_REVISIONS_QUERY = text(
+    """
+    SELECT ends.id, ends.first_id, ends.last_id, head.equity, tail.time, tail.equity
+    FROM (
+        SELECT
+            id,
+            (SELECT MIN(id) FROM equity_points WHERE backtest_id = backtests.id) AS first_id,
+            (SELECT MAX(id) FROM equity_points WHERE backtest_id = backtests.id) AS last_id
+        FROM backtests
+    ) AS ends
+    LEFT JOIN equity_points AS head ON head.id = ends.first_id
+    LEFT JOIN equity_points AS tail ON tail.id = ends.last_id
+    """
+)
+
+
+def load_backtest_equity_revisions() -> dict[str, tuple[Any, ...]]:
+    """A value per backtest that changes when its stored equity curve is replaced.
+
+    A save replaces all points of a curve, so the ids of the first and the last
+    point tell most replacements apart. SQLite can hand out the same ids again
+    after a delete, so the values stored there are part of it. A caller should
+    also compare the backtest's metadata: a new run changes its statistics.
+    Costs two index lookups per backtest, whatever the length of the curves.
+    """
+    init_db()
+    with get_session() as session:
+        rows = session.connection().execute(_EQUITY_REVISIONS_QUERY).all()
+    return {str(row[0]): tuple(row[1:]) for row in rows}
 
 
 def _equity_preview_row_fields(row: Any) -> tuple[str, str, Any] | None:
@@ -1056,14 +1058,13 @@ def load_backtest_equity_preview_points_map(
     normalized_limit = max(1, min(normalized_limit, 200))
 
     init_db()
-    ranked_query, params = _equity_preview_query_params(normalized_ids, normalized_limit)
-
-    with get_session() as session:
-        rows = session.exec(ranked_query, params=params).all()
-
     previews: dict[str, list[EquityPointModel]] = {backtest_id: [] for backtest_id in normalized_ids}
-    for row in rows:
-        _append_equity_preview_row(previews, row)
+    with get_session() as session:
+        connection = session.connection()
+        for backtest_id in previews:
+            rows = connection.execute(_EQUITY_PREVIEW_QUERY, {"id": backtest_id}).all()
+            for position in _preview_positions(len(rows), normalized_limit):
+                _append_equity_preview_row(previews, (backtest_id, *rows[position]))
 
     return previews
 
