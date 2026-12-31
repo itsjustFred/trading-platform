@@ -63,14 +63,19 @@ def find_run(fetch: Fetch, *, repository: str, workflow: str, prefix: str, tree:
     for artifact in listing["artifacts"]:
         if artifact["name"] != name:
             continue
-        run = fetch(f"repos/{repository}/actions/runs/{int(artifact['workflow_run']['id'])}")
+        # The schema allows `workflow_run` to be null; skip such an artifact
+        # instead of aborting the search for a later, valid one.
+        workflow_run = (artifact.get("workflow_run") or {}).get("id")
+        if workflow_run is None:
+            continue
+        run = fetch(f"repos/{repository}/actions/runs/{int(workflow_run)}")
         if (
             run["path"] == f".github/workflows/{workflow}"
             and run["event"] == "pull_request"
             and run["status"] == "completed"
             and run["conclusion"] == "success"
             and (run["head_repository"] or {}).get("full_name") == repository
-            and run["head_commit"]["tree_id"] == tree
+            and (run["head_commit"] or {}).get("tree_id") == tree
         ):
             return int(run["id"])
     return None

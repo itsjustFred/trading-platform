@@ -83,6 +83,20 @@ def test_a_later_valid_run_is_found_behind_a_failed_one() -> None:
     assert _find(_api([failed, RUN])) == 7
 
 
+def test_an_artifact_without_a_run_does_not_hide_a_later_valid_one() -> None:
+    # The API schema allows `workflow_run` to be null; one such artifact must
+    # be skipped, not abort the search (which would run everything forever).
+    broken = [
+        {"name": f"ci-tested-tree-{TREE}", "workflow_run": None},
+        {"name": f"ci-tested-tree-{TREE}"},
+    ]
+    assert _find(_api([RUN], artifacts=[*broken, ARTIFACT])) == 7
+
+
+def test_a_run_without_a_head_commit_is_refused_not_an_error() -> None:
+    assert _find(_api([{**copy.deepcopy(RUN), "head_commit": None}])) is None
+
+
 def test_no_artifact_and_a_differently_named_artifact_find_nothing() -> None:
     assert _find(_api([RUN], artifacts=[])) is None
     assert _find(_api([RUN], artifacts=[{**ARTIFACT, "name": "ci-tested-tree-"}])) is None
