@@ -1,4 +1,4 @@
-"""Tests for ``scripts/agents/check_checkout.sh``.
+"""Tests for ``.github/scripts/check_checkout.sh``.
 
 The mutation agent is allowed to edit the checkout while it works; the job's
 ``Check checkout is unchanged`` step is what decides whether what is left
@@ -7,7 +7,7 @@ ended on "not run: quota" (``steps.run.outputs.quota == 'true'``) may be cut
 off mid-mutation, so its leftover edits are reverted and the quota comment
 still posts - while a normally finished run that left changes stays a failure.
 
-Uses real temp git repos, like ``test_worktree_preflight.py``.
+Uses real temp git repos.
 """
 
 from __future__ import annotations
@@ -20,7 +20,7 @@ import pytest
 from tests.conftest import sandboxed_env
 
 REPO_ROOT = Path(__file__).resolve().parents[2]
-CHECK = REPO_ROOT / "scripts" / "agents" / "check_checkout.sh"
+CHECK = REPO_ROOT / ".github" / "scripts" / "check_checkout.sh"
 
 
 def _env(repo: Path) -> dict[str, str]:
