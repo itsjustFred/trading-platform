@@ -3,6 +3,7 @@ from __future__ import annotations
 import atexit
 import contextlib
 import importlib
+import importlib.util
 import ipaddress
 import json
 import logging
@@ -12,7 +13,7 @@ import shutil
 import sys
 import tempfile
 import threading
-from collections.abc import Mapping
+from collections.abc import Callable, Mapping
 from functools import lru_cache
 from pathlib import Path
 from types import ModuleType
@@ -1557,15 +1558,22 @@ def _accounts_env_readers() -> list[str]:
     """
     offenders: list[str] = []
     for module_name, module in list(sys.modules.items()):
-        if module is None or _is_suite_module(module):
+        if module is None:
             continue
         try:
-            attributes = list(vars(module).items())
+            namespace = list(vars(module).items())
         except Exception:  # pragma: no cover - a module without a usable __dict__
             continue
+        attributes = [
+            (name, value)
+            for name, value in namespace
+            if "ACCOUNTS_ENV" in name and not isinstance(value, (bool, int, float))
+        ]
+        # Resolving a module's file is the slow part, so only do it for a module
+        # that carries such a name at all.
+        if not attributes or _is_suite_module(module):
+            continue
         for name, value in attributes:
-            if "ACCOUNTS_ENV" not in name or isinstance(value, (bool, int, float)):
-                continue
             try:
                 candidate = Path(os.fspath(value))
             except (TypeError, ValueError):
@@ -1876,6 +1884,46 @@ def _no_dukascopy_sdk_network():
         yield
 
 
+class _AfterExecLoader:
+    """Delegate to a module loader and call back once the module has executed."""
+
+    def __init__(self, loader: object, after_exec: Callable[[ModuleType], None]) -> None:
+        self._loader = loader
+        self._after_exec = after_exec
+
+    def create_module(self, spec: object) -> object:
+        return self._loader.create_module(spec)  # type: ignore[attr-defined]
+
+    def exec_module(self, module: ModuleType) -> None:
+        self._loader.exec_module(module)  # type: ignore[attr-defined]
+        self._after_exec(module)
+
+    def __getattr__(self, name: str) -> object:
+        return getattr(self._loader, name)
+
+
+class _ViewerMainImportHook:
+    """Call ``after_import`` with ``viewer.main`` as soon as a test imports it."""
+
+    def __init__(self, after_import: Callable[[ModuleType], None]) -> None:
+        self._after_import = after_import
+        self._resolving = False
+
+    def find_spec(self, fullname: str, path: object = None, target: object = None) -> object:
+        # ``_ChildAccountsEnvFinder`` asks every other finder too, this one included:
+        # without the flag the two would call each other forever.
+        if fullname != "viewer.main" or self._resolving:
+            return None
+        self._resolving = True
+        try:
+            spec = importlib.util.find_spec(fullname)
+        finally:
+            self._resolving = False
+        if spec is not None and spec.loader is not None:
+            spec.loader = _AfterExecLoader(spec.loader, self._after_import)  # type: ignore[assignment]
+        return spec
+
+
 @pytest.fixture(autouse=True)
 def _no_viewer_interrupted_task_resume():
     """Keep ``TestClient(app)`` lifespans from resuming persisted download tasks.
@@ -1892,29 +1940,56 @@ def _no_viewer_interrupted_task_resume():
     ``viewer.tasks.recovery.resume_interrupted_tasks`` directly and still see
     the real function. ``app.router.lifespan_context`` is what ``TestClient``
     runs on ``__enter__``, so wrapping it covers every ``with TestClient(app)``
-    in the suite without touching production code. ``viewer.main`` is imported
-    here so a test that imports it lazily still gets the wrapped app.
+    in the suite without touching production code. A test that has not imported
+    ``viewer.main`` yet gets the wrap when it does, through
+    :class:`_ViewerMainImportHook`: importing the whole viewer here would cost
+    every one-file run several seconds, whether or not it touches the viewer.
     """
-    import viewer.main as viewer_main_module
-    import viewer.tasks.recovery as recovery_module
+    undo: list[Callable[[], None]] = []
+    wrapped: list[ModuleType] = []
 
-    app = viewer_main_module.app
-    original_lifespan = app.router.lifespan_context
+    def _wrap_lifespan(viewer_main_module: ModuleType) -> None:
+        wrapped.append(viewer_main_module)
+        app = viewer_main_module.app
+        original_lifespan = app.router.lifespan_context
 
-    @contextlib.asynccontextmanager
-    async def _lifespan_without_task_resume(lifespan_app):
-        with pytest.MonkeyPatch.context() as patch:
-            patch.setattr(
-                recovery_module, "resume_interrupted_tasks", lambda: None
-            )
-            async with original_lifespan(lifespan_app):
-                yield
+        @contextlib.asynccontextmanager
+        async def _lifespan_without_task_resume(lifespan_app):
+            import viewer.tasks.recovery as recovery_module
 
-    app.router.lifespan_context = _lifespan_without_task_resume
+            with pytest.MonkeyPatch.context() as patch:
+                patch.setattr(
+                    recovery_module, "resume_interrupted_tasks", lambda: None
+                )
+                async with original_lifespan(lifespan_app):
+                    yield
+
+        def _restore() -> None:
+            app.router.lifespan_context = original_lifespan
+
+        app.router.lifespan_context = _lifespan_without_task_resume
+        undo.append(_restore)
+
+    loaded = sys.modules.get("viewer.main")
+    if loaded is not None:
+        _wrap_lifespan(loaded)
+    # Installed even when the module is loaded: a test may drop it from
+    # ``sys.modules`` and import a fresh app, which needs the wrap as well.
+    hook = _ViewerMainImportHook(_wrap_lifespan)
+    sys.meta_path.insert(0, hook)
     try:
         yield
     finally:
-        app.router.lifespan_context = original_lifespan
+        # A test that replaced ``sys.meta_path`` may already have dropped it.
+        with contextlib.suppress(ValueError):
+            sys.meta_path.remove(hook)
+        for restore in reversed(undo):
+            restore()
+        # ... and then its viewer import went past the hook: say so, because the
+        # lifespan would have resumed real downloads without any other sign.
+        current = sys.modules.get("viewer.main")
+        if hasattr(current, "app") and not any(module is current for module in wrapped):
+            pytest.fail("viewer.main was imported without the task-resume stub", pytrace=False)
 
 
 @pytest.fixture
@@ -2036,11 +2111,14 @@ def _reset_viewer_runtime_state(viewer_main_module=None) -> None:
     )
     if legacy_module is None:
         legacy_module = sys.modules.get("viewer.core")
-    if module is None and legacy_module is None:
+    if module is None and legacy_module is None and state_module is None:
         return
     import viewer.http_helpers
 
-    if module is not None:
+    # Keyed on the module that holds the caches: a test can fill them without ever
+    # importing ``viewer.main``.
+    state_module = state_module or sys.modules.get("viewer.state")
+    if state_module is not None:
         with _viewer_state_lock(state_module._STRATEGIES_CACHE_LOCK, "_STRATEGIES_CACHE_LOCK"):
             state_module._STRATEGIES_CACHE["payload"] = []
             state_module._STRATEGIES_CACHE["expires_at"] = 0.0
