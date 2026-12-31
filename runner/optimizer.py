@@ -1420,10 +1420,10 @@ def _measure_window_run(run: _WindowRun) -> _WindowOutcome:
     )
 
 
-def _files_state(paths: Sequence[Path]) -> list[tuple[str, int, int, int]]:
+def _files_state(paths: Sequence[Path]) -> list[tuple[str, int, int, int, int]]:
     """What changes when one of ``paths`` is edited or replaced."""
     return [
-        (str(path), state.st_mtime_ns, state.st_size, state.st_ino)
+        (str(path), state.st_mtime_ns, state.st_ctime_ns, state.st_size, state.st_ino)
         for path in sorted(set(paths))
         for state in [path.stat()]
     ]

@@ -2,6 +2,7 @@
 
 from __future__ import annotations
 
+import os
 from datetime import datetime, timedelta, timezone
 from pathlib import Path
 from types import SimpleNamespace
@@ -131,6 +132,27 @@ def test_a_new_day_is_checked_again(
     assert len(checks) == 1
 
     now[0] += timedelta(minutes=2)
+    optimizer_module._ensure_window_data(_config(tmp_path))
+    assert len(checks) == 2
+
+
+def test_a_stat_preserving_rewrite_is_checked_again(
+    checks: list[Any], tmp_path: Path
+) -> None:
+    optimizer_module._ensure_window_data(_config(tmp_path))
+    path = ohlcv_store.list_datasets(tmp_path, symbol="AAA")[0].path
+    before = path.stat()
+    contents = bytearray(path.read_bytes())
+    contents[len(contents) // 2] ^= 0xFF
+    with open(path, "r+b") as handle:
+        handle.write(contents)
+    os.utime(path, ns=(before.st_atime_ns, before.st_mtime_ns))
+    after = path.stat()
+    assert (after.st_size, after.st_mtime_ns, after.st_ino) == (
+        before.st_size,
+        before.st_mtime_ns,
+        before.st_ino,
+    )
     optimizer_module._ensure_window_data(_config(tmp_path))
     assert len(checks) == 2
 
