@@ -17,10 +17,12 @@ database the suite would have hit without isolation.
 
 from __future__ import annotations
 
+import contextlib
 import sqlite3
 from pathlib import Path
 
 import pytest
+from sqlmodel import SQLModel
 
 from shared.db import core as _db_core
 from shared.db import models as _db_models
@@ -164,3 +166,43 @@ def restored_db_state():
     assert _db_core.ENGINE is REAL_ENGINE
     assert _db_core.DB_PATH == REAL_DB_PATH
     assert _db_core.DATA_DIR == REAL_DATA_DIR
+
+
+def _database_content(path: Path) -> tuple[list[tuple], object, int]:
+    """Schema objects, journal mode and the number of rows in all tables."""
+    with contextlib.closing(sqlite3.connect(path)) as connection:
+        schema = connection.execute(
+            "SELECT type, name, tbl_name, sql FROM sqlite_master ORDER BY type, name"
+        ).fetchall()
+        journal = connection.execute("PRAGMA journal_mode").fetchone()
+        rows = sum(
+            connection.execute(f'SELECT count(*) FROM "{name}"').fetchone()[0]
+            for kind, name, *_ in schema
+            if kind == "table"
+        )
+    return schema, journal, rows
+
+
+def test_the_copied_schema_is_the_one_create_all_builds(isolated_db, tmp_path):
+    """The sandbox starts from a copied file; it must be what the models describe."""
+    reference = tmp_path / "reference.db"
+    engine = _db_core.create_engine(f"sqlite:///{reference}")
+    _db_core.event.listen(engine, "connect", _db_core._configure_sqlite_connection)
+    SQLModel.metadata.create_all(engine)
+    engine.dispose()
+
+    expected = _database_content(reference)
+    assert expected[0]
+    assert _database_content(tmp_path / "data" / "backtests.db") == expected
+
+
+def test_a_model_registered_after_the_first_copy_gets_its_table(request):
+    """The template belongs to one set of tables, not to the whole session."""
+    from sqlalchemy import Column, Integer, Table, inspect
+
+    late = Table("late_probe", SQLModel.metadata, Column("id", Integer, primary_key=True))
+    try:
+        _, engine, _ = request.getfixturevalue("isolated_db")
+        assert "late_probe" in inspect(engine).get_table_names()
+    finally:
+        SQLModel.metadata.remove(late)
