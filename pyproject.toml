@@ -255,6 +255,13 @@ explicit-preview-rules = true
 "tests/**" = ["PLC2701"]
 
 [tool.mypy]
+# One cache shared by every worktree instead of a fresh .mypy_cache per checkout, so a
+# new worktree does not pay a cold type check. mypy keys every entry on the content hash
+# of the file and of the options, so an entry from another worktree is used only when it
+# describes exactly this file - anything else is a miss and gets recomputed. MYPY_CACHE_DIR
+# still overrides this. If mypy stops with INTERNAL ERROR in mypy/cache.py, the cache is
+# damaged: delete the directory below, the next run rebuilds it.
+cache_dir = "~/.cache/trading-platform-mypy"
 python_version = "3.12"
 # Frozen third-party reference material under strategies/**/reference is not
 # platform code; keep it out of the checked surface like the ruff excludes.

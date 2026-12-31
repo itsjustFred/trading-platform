@@ -466,11 +466,12 @@ def test_validator_resolves_the_calendar_only_for_a_reportable_gap(tmp_path, mon
         lambda entry: looked_up.append(entry.symbol) or resolve(entry),
     )
     scans: list[str] = []
-    scan = ohlcv_store._dataset_entries_for_source
+    # Listings of the whole store and of one symbol both go through this one.
+    scan = ohlcv_store._dataset_entries_of_symbols
     monkeypatch.setattr(
         ohlcv_store,
-        "_dataset_entries_for_source",
-        lambda root, source: scans.append(source) or scan(root, source),
+        "_dataset_entries_of_symbols",
+        lambda root, source, wanted: scans.append(source) or scan(root, source, wanted),
     )
 
     results = {result.symbol: result for result in validate.validate_all(tmp_path)}

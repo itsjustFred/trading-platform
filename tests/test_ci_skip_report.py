@@ -569,15 +569,25 @@ def test_is_money_path_covers_live_runner_and_engine_tests() -> None:
     _BROAD_ARG = r"(?<![\w./-])(?:\./)?(?:\.|tests)/?\*?(?![\w./-])"
     _GAP = r"[=\s\"'\[\]]{0,6}"
     _OPT_BOUND = r"(?<![\w-])(?:{})(?![\w-])"
+    _PATH_TOKENS = (
+        "--ignore",
+        "--ignore-glob",
+        "--deselect",
+        "norecursedirs",
+        "python_files",
+        "python_classes",
+        "python_functions",
+        "addopts",
+        "PYTEST_ADDOPTS",
+        "collect_ignore",
+        "collect_ignore_glob",
+    )
+    _HOOK_TOKENS = ("pytest_ignore_collect", "pytest_collection_modifyitems")
     # Path tokens immediately followed by a broad root argument, in
     # either CLI (``--ignore=tests``) or ini (``norecursedirs = tests``)
     # spelling.
     broad_path_arg = re.compile(
-        _OPT_BOUND.format(
-            "--ignore|--ignore-glob|--deselect|norecursedirs"
-            "|python_files|python_classes|python_functions|addopts"
-            "|PYTEST_ADDOPTS|collect_ignore|collect_ignore_glob"
-        )
+        _OPT_BOUND.format("|".join(_PATH_TOKENS))
         + _GAP
         + _BROAD_ARG
     )
@@ -590,11 +600,7 @@ def test_is_money_path_covers_live_runner_and_engine_tests() -> None:
     # stays in the capture so ``PYTEST_ADDOPTS=--ignore=tests/f*`` still
     # yields ``tests/f*`` after splitting.
     _DESELECT_ARG = re.compile(
-        _OPT_BOUND.format(
-            "--ignore|--ignore-glob|--deselect|norecursedirs"
-            "|python_files|python_classes|python_functions|addopts"
-            "|PYTEST_ADDOPTS|collect_ignore|collect_ignore_glob"
-        )
+        _OPT_BOUND.format("|".join(_PATH_TOKENS))
         + _GAP
         + r"[\"']?([^\s\"'\]\),]+)"
     )
@@ -639,8 +645,7 @@ def test_is_money_path_covers_live_runner_and_engine_tests() -> None:
         return False
     has_pytest = re.compile(r"\bpytest\b")
     collection_hook = re.compile(
-        r"(?<![\w])(?:pytest_ignore_collect"
-        r"|pytest_collection_modifyitems)(?![\w])"
+        rf"(?<![\w])(?:{'|'.join(_HOOK_TOKENS)})(?![\w])"
     )
     # A reference to the tests root in a position that can drive
     # collection: a ``pytest``/``testpaths`` argument (flags may sit
@@ -676,6 +681,12 @@ def test_is_money_path_covers_live_runner_and_engine_tests() -> None:
         return False
 
     def _broad_hit(raw: str) -> bool:
+        # Each pattern below needs one of these words, and most of the tracked
+        # files hold none: look for them before running the patterns.
+        if not any(
+            token in raw for token in (*_PATH_TOKENS, *_HOOK_TOKENS, "testpaths")
+        ):
+            return False
         collapsed = re.sub(r"\s+", " ", raw)
         return (
             broad_path_arg.search(collapsed) is not None
@@ -771,8 +782,8 @@ def test_is_money_path_covers_live_runner_and_engine_tests() -> None:
         if source_path.resolve() == self_path or not source_path.is_file():
             continue  # this file names every token; gitlinks are dirs
         raw = source_path.read_text(encoding="utf-8", errors="ignore")
-        collapsed = re.sub(r"\s+", " ", raw)
-        if "fakes" in collapsed and rel != split_plugin:
+        if "fakes" in raw and rel != split_plugin:
+            collapsed = re.sub(r"\s+", " ", raw)
             assert not any(
                 p.search(collapsed) for p in fakes_gate_patterns
             ), f"{rel} may deselect tests/fakes"

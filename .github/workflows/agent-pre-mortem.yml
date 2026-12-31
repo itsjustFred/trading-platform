@@ -128,7 +128,7 @@ run-name: "Agent Pre-Mortem PR #${{ github.event.pull_request.number || github.e
 # head, which is the normal path anyway. After the merge the commands above work
 # from any branch.
 #
-# The step bodies live in `scripts/agents/` (install_opencode.sh,
+# The step bodies live in `.github/scripts/` (install_opencode.sh,
 # select_skill.sh, configure_agent.sh, run_agent.sh, quota_comment.py,
 # post_comment.py, parse_verdict.py) so all three agent workflows share one
 # tested copy; this file is only the stage-specific wiring.
@@ -454,7 +454,7 @@ jobs:
       # The shared scripts run with the agent's secrets in reach, so they are
       # taken from the base branch when it has them - the same trust model as
       # the rules ("read from the base branch"). This consolidation's own runs
-      # predate that: the base has no scripts/agents yet, so the head copy -
+      # predate that: the base has no .github/scripts yet, so the head copy -
       # the change under test - is the fallback. Once this is on main every
       # PR's base has them and the head copy is never used.
       - name: Materialise trusted agent scripts
@@ -462,10 +462,10 @@ jobs:
           set -euo pipefail
           dest="$RUNNER_TEMP/agent-scripts"
           mkdir -p "$dest"
-          if git cat-file -e "${BASE_SHA}:scripts/agents/run_agent.sh" 2>/dev/null; then
-            git archive "$BASE_SHA" scripts/agents | tar -x -C "$dest"
+          if git cat-file -e "${BASE_SHA}:.github/scripts/run_agent.sh" 2>/dev/null; then
+            git archive "$BASE_SHA" .github/scripts | tar -x -C "$dest"
           else
-            git archive HEAD scripts/agents | tar -x -C "$dest"
+            git archive HEAD .github/scripts | tar -x -C "$dest"
           fi
           echo "AGENT_SCRIPTS=$dest" >> "$GITHUB_ENV"
 
@@ -475,25 +475,25 @@ jobs:
           path: ${{ runner.temp }}/premortem
 
       - name: Install opencode
-        run: bash "$AGENT_SCRIPTS/scripts/agents/install_opencode.sh"
+        run: bash "$AGENT_SCRIPTS/.github/scripts/install_opencode.sh"
 
       # Rules: the base branch's skill if it has one. Otherwise (only while the
       # skill is not merged yet) the PR's own copy.
       - name: Select skill revision
-        run: bash "$AGENT_SCRIPTS/scripts/agents/select_skill.sh" premortem "pre-mortem skill"
+        run: bash "$AGENT_SCRIPTS/.github/scripts/select_skill.sh" premortem "pre-mortem skill"
 
       # The agent lives in the global config, not in the checkout. Its system
       # prompt is the skill body (the skill's own frontmatter is dropped). It is
       # read-only; .env reads stay denied.
       - name: Configure pre-mortem agent
-        run: bash "$AGENT_SCRIPTS/scripts/agents/configure_agent.sh" premortem
+        run: bash "$AGENT_SCRIPTS/.github/scripts/configure_agent.sh" premortem
 
       - name: Run pre-mortem agent
         id: run
         env:
           OPENCODE_DISABLE_PROJECT_CONFIG: "1"
           NVIDIA_API_KEY: ${{ startsWith(env.MODEL, 'nvidia/') && secrets.ACTIONS_NVIDIA_API_KEY || '' }}
-        run: bash "$AGENT_SCRIPTS/scripts/agents/run_agent.sh" premortem
+        run: bash "$AGENT_SCRIPTS/.github/scripts/run_agent.sh" premortem
 
       # A separate step, so the verdict reaches $GITHUB_OUTPUT from a file the
       # agent never had this step's env file to append to. A quota skip wrote no
@@ -564,10 +564,10 @@ jobs:
           set -euo pipefail
           dest="$RUNNER_TEMP/agent-scripts"
           mkdir -p "$dest"
-          if git cat-file -e "${BASE_SHA}:scripts/agents/post_comment.py" 2>/dev/null; then
-            git archive "$BASE_SHA" scripts/agents | tar -x -C "$dest"
+          if git cat-file -e "${BASE_SHA}:.github/scripts/post_comment.py" 2>/dev/null; then
+            git archive "$BASE_SHA" .github/scripts | tar -x -C "$dest"
           else
-            git archive HEAD scripts/agents | tar -x -C "$dest"
+            git archive HEAD .github/scripts | tar -x -C "$dest"
           fi
           echo "AGENT_SCRIPTS=$dest" >> "$GITHUB_ENV"
 
@@ -614,7 +614,7 @@ jobs:
       # probe path's alone.
       - name: Write quota comment
         if: needs.quota-probe.outputs.available == 'false'
-        run: python3 "$AGENT_SCRIPTS/scripts/agents/quota_comment.py" --stage premortem --when probe > comment.md
+        run: python3 "$AGENT_SCRIPTS/.github/scripts/quota_comment.py" --stage premortem --when probe > comment.md
 
       # The label-skip path has no agent artifact either: the agent job never
       # ran, so the "skipped: strategy-integration" comment is written here.
@@ -625,7 +625,7 @@ jobs:
           HEAD_SHA: ${{ needs.resolve.outputs.head }}
           SKILL_PATH: ${{ env.SKILL_PATH }}
         run: |
-          python3 "$AGENT_SCRIPTS/scripts/agents/label_skip_comment.py" --stage premortem > comment.md
+          python3 "$AGENT_SCRIPTS/.github/scripts/label_skip_comment.py" --stage premortem > comment.md
           cat comment.md >> "$GITHUB_STEP_SUMMARY"
 
       - uses: actions/download-artifact@9000827ccba6bdab643e8b6fd33ac0654aef8333 # v8.0.2
@@ -646,7 +646,7 @@ jobs:
           # post_comment.py can keep it from overwriting a real verdict for
           # this same head.
           QUOTA_SKIP: ${{ needs.premortem.outputs.quota == 'true' || needs.quota-probe.outputs.available == 'false' }}
-        run: python3 "$AGENT_SCRIPTS/scripts/agents/post_comment.py" --stage premortem --marker '<!-- actions-pre-mortem -->'
+        run: python3 "$AGENT_SCRIPTS/.github/scripts/post_comment.py" --stage premortem --marker '<!-- actions-pre-mortem -->'
 
       - name: Set status
         if: needs.premortem.result == 'success' && needs.premortem.outputs.quota != 'true'

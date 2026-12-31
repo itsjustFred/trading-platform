@@ -1,4 +1,4 @@
-"""Unit tests for scripts/agents/post_comment.py.
+"""Unit tests for .github/scripts/post_comment.py.
 
 The marker-comment post/patch logic used to be three hand-copied ``gh api``
 shell blocks; only the pre-mortem copy had the guards. The Python version is
@@ -26,7 +26,7 @@ from tests.conftest import sandboxed_env
 from tests.helpers.github_api_stub import GitHubAPIStub
 
 REPO_ROOT = Path(__file__).resolve().parents[1]
-AGENTS_DIR = REPO_ROOT / "scripts" / "agents"
+AGENTS_DIR = REPO_ROOT / ".github" / "scripts"
 
 
 def _load(name: str, filename: str):
