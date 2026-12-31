@@ -4,6 +4,7 @@ from __future__ import annotations
 
 import random
 from datetime import datetime, timedelta, timezone
+from types import SimpleNamespace
 
 import pandas as pd
 import pytest
@@ -111,3 +112,59 @@ def test_stats_and_daily_curve_do_not_parse_an_engine_curve_with_pandas(monkeypa
     daily_equity._preserves_engine_curve(curve, curve, [])
     daily_equity._curve_frequency(curve)
     assert max(sizes, default=0) <= 1
+
+
+def _closed(number: int, *exit_times) -> SimpleNamespace:
+    return SimpleNamespace(
+        id=f"t{number:03d}",
+        exits=list(exit_times),
+        last_exit_time=exit_times[-1] if exit_times else None,
+        pnl=random.Random(number).uniform(-900.0, 900.0),
+    )
+
+
+def _drawdown_parsing_every_exit(trades, capital):
+    """The definition: net PnL replayed by (parsed exit time, id), exit-less trades last."""
+    def key(trade):
+        if not trade.exits:
+            return pd.Timestamp.max.tz_localize("UTC"), trade.id
+        parsed = pd.to_datetime(trade.last_exit_time, utc=True, format="mixed", errors="coerce")
+        return parsed, trade.id
+
+    balances = [capital]
+    for trade in sorted(trades, key=key):
+        balances.append(balances[-1] + trade.pnl)
+    return round(-stats._max_drawdown_pct_manual(balances), 6)
+
+
+def _exits(count: int) -> list[str]:
+    """Shuffled, across several years, every time shared by two trades."""
+    start = datetime(2019, 12, 30, 23, 58, tzinfo=timezone.utc)
+    times = [(start + timedelta(hours=37 * (i // 2))).isoformat() for i in range(count)]
+    random.Random(8).shuffle(times)
+    return times
+
+
+@pytest.mark.parametrize("odd", [None, *OTHER_SHAPES[:16], ()], ids=repr)
+def test_realized_drawdown_replays_exits_in_time_order(odd, monkeypatch):
+    monkeypatch.setattr(stats, "net_trade_pnl", lambda trade: trade.pnl)
+    trades = [_closed(i, "2030-01-01T00:00:00+00:00", time) for i, time in enumerate(_exits(300))]
+    if odd is not None:
+        trades.insert(150, _closed(999, *([odd] if odd else [])))
+    expected = _drawdown_parsing_every_exit(trades, 10_000.0)
+    assert stats._realized_max_drawdown_pct(trades, 10_000.0) == expected
+
+
+def test_realized_drawdown_does_not_parse_engine_exits(monkeypatch):
+    monkeypatch.setattr(stats, "net_trade_pnl", lambda trade: trade.pnl)
+    trades = [_closed(i, time) for i, time in enumerate(_exits(300))]
+    expected = _drawdown_parsing_every_exit(trades, 10_000.0)
+    ascending = [_closed(i, f"2026-01-01T00:{i // 60:02d}:{i % 60:02d}+00:00") for i in range(300)]
+    in_list_order = _drawdown_parsing_every_exit(ascending, 10_000.0)
+    assert expected != in_list_order  # the order matters for these trades
+
+    def refuse(*args, **kwargs):
+        raise AssertionError("pandas parsed an exit time")
+
+    monkeypatch.setattr(pd, "to_datetime", refuse)
+    assert stats._realized_max_drawdown_pct(trades, 10_000.0) == expected
