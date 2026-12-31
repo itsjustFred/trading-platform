@@ -140,6 +140,15 @@ def test_a_lane_that_dies_without_a_report_fails_the_run(project: Path, tmp_path
     assert status == 1, output
 
 
+@pytest.mark.parametrize("lanes", ["0", "-1"])
+def test_a_run_without_lanes_is_refused(tmp_path: Path, lanes: str) -> None:
+    """It would start nothing, find no failure and pass."""
+    merged = str(tmp_path / "merged.xml")
+    with pytest.raises(SystemExit) as refused:
+        pytest_lanes.main(["--lanes", lanes, "--junitxml", merged, "--", "tests/test_x.py"])
+    assert refused.value.code == 2
+
+
 def test_a_report_without_a_suite_is_refused(tmp_path: Path) -> None:
     (tmp_path / "empty.xml").write_text("<testsuites/>", encoding="utf-8")
     with pytest.raises(ValueError, match="no test suite"):
