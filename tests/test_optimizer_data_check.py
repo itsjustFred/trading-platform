@@ -108,6 +108,17 @@ def test_changed_data_is_checked_again(checks: list[Any], tmp_path: Path) -> Non
     assert len(checks) == 3
 
 
+def test_a_changed_store_manifest_is_checked_again(
+    checks: list[Any], tmp_path: Path
+) -> None:
+    optimizer_module._ensure_window_data(_config(tmp_path))
+    manifest = ohlcv_store.read_manifest(tmp_path, "synthetic")
+    manifest["AAA"]["asset_class"] = "metals"
+    ohlcv_store.write_manifest(tmp_path, "synthetic", manifest)
+    optimizer_module._ensure_window_data(_config(tmp_path))
+    assert len(checks) == 2
+
+
 def test_a_new_day_is_checked_again(
     checks: list[Any], tmp_path: Path, monkeypatch: pytest.MonkeyPatch
 ) -> None:
