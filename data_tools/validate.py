@@ -151,7 +151,7 @@ def _holiday_dates(
 
 
 def _observed_session_window(
-    timestamps: list[pd.Timestamp], timeframe: str
+    timestamps: pd.DatetimeIndex | list[pd.Timestamp], timeframe: str
 ) -> tuple[int, int] | None:
     normalized = normalize_timeframe(str(timeframe).strip())
     step_minutes = TIMEFRAME_MINUTES.get(normalized)
@@ -575,9 +575,7 @@ def validate_parquet(
         result.warnings.append(f"{null_ts} unparseable timestamps")
 
     ts = ts.dropna()
-    observed_session = _observed_session_window(
-        [as_utc_timestamp(value) for value in ts.tolist()], timeframe
-    )
+    observed_session = _observed_session_window(pd.DatetimeIndex(ts), timeframe)
     if len(ts) > 0:
         result.date_range_start = str(ts.iloc[0])
         result.date_range_end = str(ts.iloc[-1])

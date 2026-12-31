@@ -18,6 +18,7 @@ and ``risk/``. See docs/live-exception-classification.md.
 """
 
 import ast
+import functools
 import re
 from pathlib import Path
 
@@ -34,6 +35,12 @@ KINDS_BY_ROOT = {
 MARKER_RE = re.compile(r"#\s*except-kind:\s*([A-Za-z-]+)")
 
 
+@functools.lru_cache(maxsize=1)
+def _parsed(source: str) -> ast.Module:
+    """The gate looks at each file twice in a row, for handlers and for suppresses."""
+    return ast.parse(source)
+
+
 def _is_broad_except(handler: ast.ExceptHandler) -> bool:
     if handler.type is None:
         return True
@@ -48,7 +55,7 @@ def _is_broad_except(handler: ast.ExceptHandler) -> bool:
 
 
 def _broad_handlers(path: Path) -> list[ast.ExceptHandler]:
-    tree = ast.parse(path.read_text(encoding="utf-8"))
+    tree = _parsed(path.read_text(encoding="utf-8"))
     return [
         node
         for node in ast.walk(tree)
@@ -114,7 +121,7 @@ def _broad_suppresses(path: Path) -> list[ast.With | ast.AsyncWith]:
     They swallow exactly like a broad ``except`` and carry the same marker on
     the ``with`` header - but never ``propagate``: a suppress cannot re-raise.
     """
-    tree = ast.parse(path.read_text(encoding="utf-8"))
+    tree = _parsed(path.read_text(encoding="utf-8"))
     names = _suppress_names(tree)
     return [
         node
