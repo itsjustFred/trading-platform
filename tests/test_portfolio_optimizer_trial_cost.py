@@ -204,6 +204,20 @@ def test_a_book_without_a_sharpe_ranks_as_one_of_zero() -> None:
     assert objective(trial) == pytest.approx(3.0 * (51 / 101 - 0.3))
 
 
+@pytest.mark.parametrize("periods_per_year", [252.0, 365.0])
+def test_the_sharpe_is_annualised_with_the_periods_of_the_book(periods_per_year: float) -> None:
+    index = INDEXES["hourly"]
+    matrix = _book(len(index), 2)
+    basis = ReturnBasis(index=index, periods_per_year=periods_per_year, trading_dates=None)
+    weights = np.array([0.5, 0.5])
+    sharpe, _ = portfolio_optimizer._portfolio_sharpe_from_weights(weights, matrix, basis)
+    daily = basis.daily_returns((matrix / matrix[0]) @ weights).tolist()
+    expected = stats._sharpe_manual(
+        daily, stats.DEFAULT_RISK_FREE_RATE, periods_per_year=periods_per_year
+    )
+    assert sharpe == pytest.approx(expected)
+
+
 def test_a_book_that_meets_its_target_exactly_is_reported_as_meeting_it() -> None:
     result, _ = portfolio_optimizer._build_optimization_result(
         ["a", "b"],
