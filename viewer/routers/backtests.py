@@ -29,6 +29,8 @@ from fastapi import (
     APIRouter,
     HTTPException,
     Query,
+    Request,
+    Response,
 )
 from fastapi.responses import StreamingResponse
 from pydantic import BaseModel, ConfigDict
@@ -57,6 +59,7 @@ from shared.backtest_store import (
 from viewer import http_helpers as _vh
 from viewer import state as _viewer_state
 from viewer.http_helpers import logger
+from viewer.stored_answers import answer_for_stored_backtest, keep_for_stored_backtest
 
 router = APIRouter()
 
@@ -1715,27 +1718,45 @@ def _backtest_info(backtest_id: str) -> dict[str, Any]:
         payload["has_equity_curve"] = stored.has_equity_curve
     return payload
 
-@router.get("/api/backtest/{backtest_id}/stats")
-@router.get("/api/backtests/{backtest_id}/stats")
-async def get_backtest_stats(backtest_id: str) -> dict[str, Any]:
-    result = await asyncio.to_thread(_vh._load_result, backtest_id)
+@router.get("/api/backtest/{backtest_id}/stats", response_model=dict[str, Any])
+@router.get("/api/backtests/{backtest_id}/stats", response_model=dict[str, Any])
+async def get_backtest_stats(request: Request, backtest_id: str) -> Response:
+    return await asyncio.to_thread(
+        answer_for_stored_backtest,
+        request,
+        backtest_id,
+        "stats",
+        dict[str, Any],
+        lambda: _stats_payload(backtest_id),
+    )
+
+def _stats_payload(backtest_id: str) -> dict[str, Any]:
+    result = _vh._load_result(backtest_id)
     if result is None:
         raise HTTPException(status_code=404, detail=f"Backtest '{backtest_id}' not found")
 
     try:
-        return await asyncio.to_thread(_vh.legacy_viewer._stats_payload_from_result, result)
+        return _vh.legacy_viewer._stats_payload_from_result(result)
     except Exception as exc:
         logger.exception("Failed to compute stats for '%s': %s", backtest_id, exc)
         raise HTTPException(status_code=500, detail=_vh._internal_error_detail(exc, "backtest stats")) from exc
 
-@router.get("/api/backtest/{backtest_id}/equity")
-@router.get("/api/backtests/{backtest_id}/equity")
+@router.get("/api/backtest/{backtest_id}/equity", response_model=list[dict[str, float]])
+@router.get("/api/backtests/{backtest_id}/equity", response_model=list[dict[str, float]])
 async def get_equity_curve(
+    request: Request,
     backtest_id: str,
     max_points: int = Query(default=0, ge=0, le=20000),
     sampling: str = Query(default="none"),
-) -> list[dict[str, float]]:
-    return await asyncio.to_thread(_equity_curve_payload, backtest_id, max_points, sampling)
+) -> Response:
+    return await asyncio.to_thread(
+        answer_for_stored_backtest,
+        request,
+        backtest_id,
+        ("equity", max_points, sampling),
+        list[dict[str, float]],
+        lambda: _equity_curve_payload(backtest_id, max_points, sampling),
+    )
 
 def _equity_curve_payload(
     backtest_id: str, max_points: int, sampling: str
@@ -1907,30 +1928,52 @@ async def get_backtest_capm(
 ) -> CapmResponse:
     return await asyncio.to_thread(_backtest_capm, backtest_id, benchmark)
 
-def _backtest_capm(backtest_id: str, benchmark: str) -> CapmResponse:
-    result = _vh._load_result(backtest_id)
+class _CapmStrategySide(NamedTuple):
+    """What CAPM needs of the backtest; the benchmark's prices are read on every request."""
+
+    default_benchmark: str
+    start: str
+    end: str
+    #: ``None`` with ``error`` when the equity history cannot give daily returns.
+    returns: pd.Series | None
+    error: str = ""
+
+def _capm_strategy_side(backtest_id: str) -> _CapmStrategySide:
+    # Daily returns come from the curve; the trades are not needed.
+    result, _ = _vh._load_result_parts(backtest_id, frozenset({"equity_curve"}))
     if result is None:
         raise HTTPException(status_code=404, detail=f"Backtest '{backtest_id}' not found")
+    initial_capital = _vh._safe_float(result.meta.initial_capital, 100000.0) or 100000.0
+    equity_curve = _vh._ensure_equity_curve(result, initial_capital=initial_capital)
+    returns, error = None, ""
+    try:
+        returns = _returns_from_equity_curve(equity_curve)
+    except ValueError as exc:
+        error = _vh._public_value_error_detail(exc)
+    return _CapmStrategySide(
+        _default_benchmark_symbol(result),
+        result.meta.backtest_start or "",
+        result.meta.backtest_end or "",
+        returns,
+        error,
+    )
 
-    benchmark_symbol = str(benchmark or "").strip().upper() or _default_benchmark_symbol(result)
+def _backtest_capm(backtest_id: str, benchmark: str) -> CapmResponse:
+    side = keep_for_stored_backtest(
+        backtest_id, "capm", lambda: _capm_strategy_side(backtest_id)
+    )
+    benchmark_symbol = str(benchmark or "").strip().upper() or side.default_benchmark
     if not benchmark_symbol:
         raise HTTPException(
             status_code=400,
             detail="No benchmark symbol provided and no backtest symbol available",
         )
 
-    initial_capital = _vh._safe_float(result.meta.initial_capital, 100000.0) or 100000.0
-    equity_curve = _vh._ensure_equity_curve(result, initial_capital=initial_capital)
-    try:
-        strategy_returns = _returns_from_equity_curve(equity_curve)
-    except ValueError as exc:
-        raise HTTPException(status_code=400, detail=_vh._public_value_error_detail(exc)) from exc
+    if side.returns is None:
+        raise HTTPException(status_code=400, detail=side.error)
+    strategy_returns = side.returns
 
-    benchmark_returns = _benchmark_daily_returns(
-        benchmark_symbol,
-        start=result.meta.backtest_start or "",
-        end=result.meta.backtest_end or "",
-    )
+    benchmark_returns = _benchmark_daily_returns(benchmark_symbol, start=side.start, end=side.end)
 
     try:
         capm = calculate_capm(strategy_returns, benchmark_returns)
@@ -1966,14 +2009,22 @@ def _backtest_capm(backtest_id: str, benchmark: str) -> CapmResponse:
         benchmark_symbol=benchmark_symbol,
     )
 
-@router.get("/api/backtest/{backtest_id}/trades")
-@router.get("/api/backtests/{backtest_id}/trades")
+@router.get("/api/backtest/{backtest_id}/trades", response_model=list[dict[str, Any]])
+@router.get("/api/backtests/{backtest_id}/trades", response_model=list[dict[str, Any]])
 async def get_backtest_trades(
+    request: Request,
     backtest_id: str,
     offset: int = Query(default=0, ge=0),
     limit: int = Query(default=100, ge=1, le=100),
-) -> list[dict[str, Any]]:
-    return await asyncio.to_thread(_trades_page_payload, backtest_id, offset, limit)
+) -> Response:
+    return await asyncio.to_thread(
+        answer_for_stored_backtest,
+        request,
+        backtest_id,
+        ("trades", offset, limit),
+        list[dict[str, Any]],
+        lambda: _trades_page_payload(backtest_id, offset, limit),
+    )
 
 def _trades_page_payload(backtest_id: str, offset: int, limit: int) -> list[dict[str, Any]]:
     trades = _vh._load_trades_page(backtest_id, offset=offset, limit=limit)
