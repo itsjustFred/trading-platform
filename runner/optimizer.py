@@ -612,6 +612,7 @@ def _output_run_id(prefix: str, base_backtest_id: str, now: datetime) -> str:
     return stem
 
 
+@ohlcv_store.frames_kept()
 def run_optimization(
     config: OptimizationConfig,
     progress_callback: ProgressCallback | None = None,
@@ -623,6 +624,7 @@ def run_optimization(
     block records how many runs were routed and, for the rest, why they kept
     the legacy engine-config construction.
     """
+    _CHECKED_WINDOWS.clear()
     with routing_ledger():
         return _run_optimization(config, progress_callback)
 
@@ -1418,12 +1420,21 @@ def _measure_window_run(run: _WindowRun) -> _WindowOutcome:
     )
 
 
-def _files_state(paths: Sequence[Path]) -> list[tuple[str, int, int, int]]:
+def _files_state(paths: Sequence[Path]) -> list[tuple[str, int, int, int, int]]:
     """What changes when one of ``paths`` is edited or replaced."""
     return [
-        (str(path), state.st_mtime_ns, state.st_size, state.st_ino)
+        (str(path), state.st_mtime_ns, state.st_ctime_ns, state.st_size, state.st_ino)
         for path in sorted(set(paths))
         for state in [path.stat()]
+    ]
+
+
+def _price_files(root: Path, symbol: str) -> list[Path]:
+    """The stored files of ``symbol``, in every source and timeframe."""
+    return [
+        path
+        for entry in ohlcv_store.list_datasets(root, symbol=symbol)
+        for path in (entry.path, *entry.segments)
     ]
 
 
@@ -1476,8 +1487,7 @@ class _WindowRuns:
                     *(
                         path
                         for symbol in run.request.symbols
-                        for entry in ohlcv_store.list_datasets(root, symbol=symbol)
-                        for path in (entry.path, *entry.segments)
+                        for path in _price_files(root, symbol)
                     ),
                 ]
             )
@@ -2578,8 +2588,23 @@ class _MeasuredStats(dict[str, Any]):
     """Stats that already hold the canonical values of their result."""
 
 
-def _run_native_backtest(config: BacktestConfig, strategy_path: Path) -> BacktestResult:
-    ensure_backtest_data(
+#: Windows whose stored data passed the check, with the files it was read from.
+#: Emptied when a study starts; within one, only a handful of windows exist.
+_CHECKED_WINDOWS: set[str] = set()
+
+
+def _ensure_window_data(config: BacktestConfig) -> None:
+    """Check (and complete) the stored data of a run's window.
+
+    Every trial runs over the same few windows, and the check reads each file's
+    whole time column. A window that passed is checked again only when one of
+    its files or the store changed. A check that downloaded something, failed or
+    saw no stored file is not remembered.
+    """
+    key = _window_data_state(config)
+    if key is not None and key in _CHECKED_WINDOWS:
+        return
+    downloaded = ensure_backtest_data(
         symbols=config.symbols,
         timeframe=config.timeframe,
         start=config.start_date,
@@ -2588,6 +2613,37 @@ def _run_native_backtest(config: BacktestConfig, strategy_path: Path) -> Backtes
         modeling_resolution=config.modeling_resolution,
         log_callback=lambda message: None,
     )
+    if key is not None and not downloaded:
+        _CHECKED_WINDOWS.add(key)
+
+
+def _window_data_state(config: BacktestConfig) -> str | None:
+    """Everything the data check of a window depends on, or ``None``."""
+    root = Path(config.data_dir) if config.data_dir else DATA_DIR
+    try:
+        files = [_price_files(root, symbol) for symbol in config.symbols]
+        if not all(files):
+            return None
+        return repr(
+            (
+                list(config.symbols),
+                config.timeframe,
+                config.start_date,
+                config.end_date,
+                config.modeling_resolution,
+                str(root),
+                [_files_state(paths) for paths in files],
+                ohlcv_store.store_signature(root),
+                # What a window may still lack depends on the current day.
+                datetime.now(timezone.utc).date().isoformat(),
+            )
+        )
+    except (OSError, ValueError):
+        return None
+
+
+def _run_native_backtest(config: BacktestConfig, strategy_path: Path) -> BacktestResult:
+    _ensure_window_data(config)
     result = NativeAdapter().run(config, str(strategy_path))
     record_data_dir(result, config.data_dir)
     result.stats = _MeasuredStats({**result.stats, **compute_stats_for_result(result)})

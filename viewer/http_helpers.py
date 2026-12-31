@@ -26,6 +26,7 @@ import sys
 import threading
 import time
 import uuid
+from collections.abc import Collection
 from contextlib import suppress
 from dataclasses import dataclass
 from datetime import (
@@ -38,6 +39,7 @@ from pathlib import Path
 from typing import (
     Any,
     Callable,
+    NamedTuple,
 )
 
 import pandas as pd
@@ -81,14 +83,19 @@ from runner.job import (
 from shared import backtest_store, ohlcv_store
 from shared.atomic_io import write_text_atomically
 from shared.backtest_store import (
+    BACKTEST_PARTS,
     BACKTEST_TRADES_SUFFIX,  # noqa: F401 - re-exported for ``_vh.<name>`` router access
     BACKTESTS_DIR,
+    BacktestChildSummary,
     list_backtest_metadata_rows,
+    load_backtest_child_summary,
     load_backtest_equity_preview_map,
     load_backtest_equity_preview_points,
     load_backtest_equity_revisions,
     load_backtest_metadata_row,
     load_backtest_result,
+    load_backtest_trades_page,
+    load_portfolio_identities,
 )
 
 # Re-exported for ``_vh.<name>`` access from viewer routers.
@@ -119,6 +126,7 @@ from shared.models import (
     BacktestResult,
     EquityPoint,
     LiveDeploymentConfig,
+    Trade,
     TradeContractError,
     resolve_defined_stat,
 )
@@ -581,19 +589,52 @@ _live_market_data_service = LiveMarketDataStreamService(max_bars_per_symbol=500)
 class _StoredResultViolatesContract(Exception):
     """A stored backtest row exists but breaks the Trade contract."""
 
-def _load_stored_result_or_raise(backtest_id: str) -> BacktestResult | None:
+def _load_stored_result_or_raise(
+    backtest_id: str, parts: Collection[str] = BACKTEST_PARTS
+) -> BacktestResult | None:
     """``load_backtest_result``; a Trade-contract violation (e.g. a legacy
     lower-case direction) is logged and re-raised as a private marker. Every
     other error propagates unchanged."""
     try:
-        return load_backtest_result(backtest_id)
+        if parts == BACKTEST_PARTS:
+            return load_backtest_result(backtest_id)
+        return load_backtest_result(backtest_id, parts=parts)
     except TradeContractError as exc:
         logger.warning("Stored backtest %s violates the trade contract: %s", backtest_id, exc)
         raise _StoredResultViolatesContract(backtest_id) from exc
 
-def _load_result(backtest_id: str) -> BacktestResult | None:
+def _load_result_parts(
+    backtest_id: str, parts: Collection[str]
+) -> tuple[BacktestResult | None, BacktestChildSummary | None]:
+    """:func:`_load_result` for a reader that needs only ``parts`` of a backtest.
+
+    The second value counts the stored rows, including the parts left out. It is
+    ``None`` when the result is complete: read from the JSON artifact, or missing.
+    """
+    summary = load_backtest_child_summary(backtest_id)
+    if summary is None:
+        return _load_result(backtest_id), None
+    return _load_result(backtest_id, parts), summary
+
+
+def _load_trades_page(backtest_id: str, *, offset: int, limit: int) -> list[Trade] | None:
+    """One page of trades, ``None`` where :func:`_load_result` finds no result."""
     try:
-        result = _load_stored_result_or_raise(backtest_id)
+        page = load_backtest_trades_page(backtest_id, offset=offset, limit=limit)
+    except TradeContractError as exc:
+        logger.warning("Stored backtest %s violates the trade contract: %s", backtest_id, exc)
+        return None
+    if page is not None:
+        return page
+    result = _load_result(backtest_id)
+    return None if result is None else result.trades[offset : offset + limit]
+
+
+def _load_result(
+    backtest_id: str, parts: Collection[str] = BACKTEST_PARTS
+) -> BacktestResult | None:
+    try:
+        result = _load_stored_result_or_raise(backtest_id, parts)
     except _StoredResultViolatesContract:
         # The row exists: never fall back to the JSON artifact here.
         return None
@@ -1097,6 +1138,33 @@ def _snapshot_portfolio_payloads() -> list[dict[str, Any]]:
         reverse=True,
     )
     return payloads
+
+class PortfolioStoreState(NamedTuple):
+    """Which portfolios are stored, cheap enough to look at before every delete."""
+
+    files: dict[str, tuple[int, ...]]
+    records: dict[str, tuple[Any, ...]]
+
+
+#: A file written this shortly before it is looked at can be written again
+#: without its timestamp moving.
+_FILE_TIMESTAMP_SETTLE_NS = 1_000_000_000
+
+def _portfolio_store_state() -> PortfolioStoreState | None:
+    """The current state, or ``None`` when it cannot tell a change reliably."""
+    settled_before = time.time_ns() - _FILE_TIMESTAMP_SETTLE_NS
+    files: dict[str, tuple[int, ...]] = {}
+    try:
+        for path in PORTFOLIOS_DIR.glob(JSON_FILE_GLOB):
+            stat = path.stat()
+            if max(stat.st_mtime_ns, stat.st_ctime_ns) > settled_before:
+                return None
+            files[path.name] = (stat.st_mtime_ns, stat.st_ctime_ns, stat.st_size, stat.st_ino)
+        records = load_portfolio_identities()
+    except Exception as exc:
+        logger.warning("Could not read the portfolio store state: %s", exc)
+        return None
+    return PortfolioStoreState(files=files, records=records)
 
 def _maintenance_journal_path(artifact_path: Path) -> Path:
     return artifact_path.with_name(f".{artifact_path.name}.delete-journal.json")
@@ -5543,21 +5611,40 @@ def _execution_risk_value(
     return None
 
 async def _live_trades_payload(account_id: str) -> dict[str, Any]:
-    deployments = await asyncio.to_thread(list_live_deployments_for_account, account_id)
+    return await asyncio.to_thread(_build_live_trades_payload, account_id)
+
+def _build_live_trades_payload(account_id: str) -> dict[str, Any]:
+    deployments = list_live_deployments_for_account(account_id)
     deployment_ids = _deployment_ids_for_account(account_id, deployments)
-    rows = await asyncio.to_thread(list_live_signal_executions_for_deployments, deployment_ids)
+    rows = list_live_signal_executions_for_deployments(deployment_ids)
     # #784: the client-side P&L walks need the same pip-value rule the stats
     # endpoint applies, so the payload carries the per-fill stored value and
     # whether this account's broker requires it.
-    broker = await asyncio.to_thread(_live_stats.get_live_account_broker, account_id)
+    broker = _live_stats.get_live_account_broker(account_id)
     pip_value_required = _live_stats.pip_value_required_for_broker(broker)
+    trades = _live_stats.remembered(
+        rows,
+        ("trades payload", account_id, broker),
+        lambda: _live_trades_from_rows(account_id, rows, broker),
+    )
+    return {
+        "account_id": account_id,
+        "deployment_ids": deployment_ids,
+        # A new list: the rows in it are shared with later answers.
+        "trades": list(trades),
+        "pip_value_required": pip_value_required,
+    }
+
+def _live_trades_from_rows(
+    account_id: str, rows: list[dict[str, Any]], broker: str | None
+) -> list[dict[str, Any]]:
     # #799: the same round-trip walk the stats endpoint uses also yields what
     # each fill's closing part realized, so the Live pages show realized PnL
     # instead of a second client-side calculation (and broker-side closes are
     # priced like any other closing fill).
     realized = _live_stats.calculate_realized_live_pnl(
         rows,
-        pip_value_required=pip_value_required,
+        pip_value_required=_live_stats.pip_value_required_for_broker(broker),
         per_deployment=_live_stats.deployment_books_for_broker(broker),
     )
 
@@ -5643,12 +5730,7 @@ async def _live_trades_payload(account_id: str) -> dict[str, Any]:
                 "signal_metadata": metadata,
             }
         )
-    return {
-        "account_id": account_id,
-        "deployment_ids": deployment_ids,
-        "trades": trades,
-        "pip_value_required": pip_value_required,
-    }
+    return trades
 
 async def _live_signals_payload(account_id: str, *, limit: int = 200) -> dict[str, Any]:
     deployments = await asyncio.to_thread(list_live_deployments_for_account, account_id)
