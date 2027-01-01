@@ -19,6 +19,7 @@ import argparse
 import logging
 from pathlib import Path
 
+import numpy as np
 import pandas as pd
 
 from data_tools.path_safety import validate_dataset_component
@@ -68,6 +69,44 @@ TIMEFRAME_ORDER = ["1m", "5m", "15m", "30m", "1h", "4h", "1d", "1w"]
 def _sum_preserving_missing(values: pd.Series) -> float:
     total = values.sum(min_count=1)
     return float(total) if pd.notna(total) else float("nan")
+
+
+#: Most volume cells gathered at once by :func:`_bucket_volume_sums`.
+_GATHER_CELLS = 1_000_000
+#: Buckets this long are summed one by one: gathering them costs more than the call.
+_DIRECT_SUM_ROWS = 500
+
+
+def _bucket_volume_sums(volume: pd.Series, bucket_sizes: np.ndarray) -> np.ndarray:
+    """:func:`_sum_preserving_missing` of every bucket, without one Python call per bucket.
+
+    ``volume`` is sorted by bucket and ``bucket_sizes`` holds the row count of each bucket in
+    order. The totals must keep their exact bits, because stored bars are hashed. pandas' own
+    grouped ``"sum"`` rounds differently and moves the last digit of many volumes, so buckets of
+    equal size are stacked into a matrix and summed along its rows: the same NumPy pairwise sum
+    ``Series.sum`` runs on a single bucket.
+    """
+    values = volume.to_numpy(dtype=np.float64)
+    present = ~np.isnan(values)
+    filled = np.where(present, values, 0.0)
+    starts = np.cumsum(bucket_sizes) - bucket_sizes
+    totals = np.full(len(bucket_sizes), np.nan)
+    for size in np.unique(bucket_sizes[bucket_sizes > 0]):
+        same_size = np.flatnonzero(bucket_sizes == size)
+        if size >= _DIRECT_SUM_ROWS:
+            for bucket in same_size:
+                rows = slice(starts[bucket], starts[bucket] + size)
+                if present[rows].any():
+                    totals[bucket] = filled[rows].sum()
+            continue
+        step = max(1, _GATHER_CELLS // int(size))
+        for first in range(0, len(same_size), step):
+            chosen = same_size[first : first + step]
+            cells = starts[chosen][:, None] + np.arange(size)
+            sums = filled[cells].sum(axis=1)
+            sums[~present[cells].any(axis=1)] = np.nan
+            totals[chosen] = sums
+    return totals
 
 
 def _aggregation_for(columns: list[str]) -> dict[str, str | object]:
@@ -190,9 +229,16 @@ def resample_with_origin(
     # lining up with the bars they describe. That call is currently unreachable, so nothing
     # enforces the pairing except this.
     resample_kwargs = _resample_kwargs(rule, origin)
-    resampled = frame.resample(rule, **resample_kwargs).agg(
-        _aggregation_for([str(column) for column in frame.columns])
-    )
+    resampler = frame.resample(rule, **resample_kwargs)
+    aggregation = _aggregation_for([str(column) for column in frame.columns])
+    # Other dtypes (integer, object, nullable) keep the per-bucket call and its result dtype.
+    volume = frame["volume"] if "volume" in frame.columns else None
+    fast_volume = isinstance(volume, pd.Series) and volume.dtype == np.float64
+    if fast_volume:
+        aggregation["volume"] = "sum"  # keeps the column's place; replaced below
+    resampled = resampler.agg(aggregation)
+    if fast_volume:
+        resampled["volume"] = _bucket_volume_sums(volume, resampler.size().to_numpy())
     if had_zero_volume_flag:
         if "volume" in resampled.columns:
             # Recompute from merged volume: zero only when every
