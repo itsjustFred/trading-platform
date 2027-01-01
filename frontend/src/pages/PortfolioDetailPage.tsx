@@ -2,7 +2,7 @@ import { useCallback, useMemo, useState } from "react";
 import { useNavigate, useParams, useSearchParams } from "react-router-dom";
 import { useQuery } from "@tanstack/react-query";
 
-import type { PortfolioContribution, PortfolioTrade } from "../api/types";
+import type { PortfolioContribution, PortfolioDrawdownBasis, PortfolioTrade } from "../api/types";
 import {
   deletePortfolio,
   getPortfolioContributions,
@@ -37,6 +37,7 @@ import {
 import {
   componentEquitySeries,
   componentLabel,
+  drawdownBasisNote,
   measuredNumber,
   toChartPoints,
   tradeChartLink,
@@ -71,6 +72,7 @@ type PortfolioStatsView = {
   p_value?: number | null;
   profit_factor?: number | null;
   correlation_matrix?: CorrelationMatrix;
+  max_drawdown_basis?: PortfolioDrawdownBasis;
 };
 
 const EMPTY_STATS: PortfolioStatsView = {
@@ -224,6 +226,10 @@ export function PortfolioDetailPage() {
   );
   const stats: PortfolioStatsView = detail?.combined_stats ?? EMPTY_STATS;
   const matrix = stats.correlation_matrix ?? {};
+  const drawdownNote = drawdownBasisNote(stats.max_drawdown_basis, (componentId) => {
+    const component = components.find((item) => item.component_id === componentId);
+    return component ? componentLabel(component) : componentId;
+  });
 
   const chartPoints = useMemo(() => toChartPoints(equity), [equity]);
   const overlays = useMemo<EquityChartOverlay[]>(() => {
@@ -442,6 +448,8 @@ export function PortfolioDetailPage() {
             format="percent"
             percentScale={requireMetricScale("portfolio_combined_stats", "max_drawdown")}
             color="var(--color-destructive)"
+            subtitle={drawdownNote?.subtitle}
+            title={drawdownNote?.title}
           />
           <StatCard
             label="Win Rate (higher = better)"

@@ -5140,7 +5140,16 @@ def test_job_spec_request_covers_every_backtest_run_request_field():
     # ``data_source`` is a gate kwarg (non-empty declines the spec path);
     # ``intrabar_resolution`` is the legacy alias folded into
     # ``modeling_resolution`` when the request is built.
-    documented = {"strategy", "data_source", "intrabar_resolution"}
+    # ``equity_resolution``/``keep_indicators`` shape the saved artifact, not
+    # the run: both dispatch commands carry them as flags (see
+    # ``test_backtest_run_storage_options_reach_both_dispatch_paths``).
+    documented = {
+        "strategy",
+        "data_source",
+        "intrabar_resolution",
+        "equity_resolution",
+        "keep_indicators",
+    }
     assert documented <= request_fields
     missing = request_fields - gate_fields - documented
     assert not missing, (
@@ -11041,3 +11050,84 @@ def test_stale_grid_findings_reread_an_artifact_only_when_it_changes(monkeypatch
     viewer.routers.backtests._stale_grid_findings(rows, source="test")
 
     assert len(calls) == 2
+
+
+_STORAGE_BODIES = [
+    ({}, "daily", False),
+    ({"equity_resolution": "full", "keep_indicators": True}, "full", True),
+]
+
+
+@pytest.mark.parametrize("body, resolution, keep", _STORAGE_BODIES)
+def test_backtest_run_storage_options_reach_both_dispatch_paths(
+    viewer_client, monkeypatch, tmp_path, body, resolution, keep
+):
+    for name, symbols, module in (
+        ("spec", ["PARITY"], "runner.job_viewer"),
+        ("legacy", ["PARITY", "OTHER"], "runner.cli"),
+    ):
+        cmd, _specs, _app, _task = _post_cost_run(
+            viewer_client, monkeypatch, tmp_path / name, symbols=symbols, body=body
+        )
+        assert cmd[:4] == [sys.executable, "-u", "-m", module]
+        # ``daily`` and no indicators are the child's own defaults.
+        if resolution == "full":
+            assert _cmd_flag_value(cmd, "--equity-resolution") == "full"
+        else:
+            assert "--equity-resolution" not in cmd
+        assert ("--keep-indicators" in cmd) is keep
+
+
+@pytest.mark.parametrize("body, resolution, keep", _STORAGE_BODIES)
+def test_backtest_run_storage_options_survive_recovery(
+    viewer_client, monkeypatch, tmp_path, body, resolution, keep
+):
+    from viewer.tasks import recovery
+
+    _cmd, _specs, _app, task = _post_cost_run(
+        viewer_client, monkeypatch, tmp_path, symbols=["PARITY"], body=body
+    )
+    stored = viewer.http_helpers.DATA_TASKS[task["id"]]
+    for source in (stored["restart_config"], stored["task_spec"]["parameters"]):
+        assert source["equity_resolution"] == resolution
+        assert source["keep_indicators"] is keep
+    parsed = recovery.parse_recovery_spec({"task_spec": stored["task_spec"]}, "backtest")
+    assert parsed is not None
+    request = recovery.backtest_request_from_recovery_spec(parsed)
+    assert (request.equity_resolution, request.keep_indicators) == (resolution, keep)
+
+
+def test_recovery_of_a_spec_without_storage_options_uses_the_defaults():
+    from viewer.tasks import recovery
+
+    request = recovery.backtest_request_from_recovery_spec(
+        {"strategy": "demo", "symbols": ["AAPL"], "timeframe": "1d"}
+    )
+    assert (request.equity_resolution, request.keep_indicators) == ("daily", False)
+
+
+@pytest.mark.parametrize(
+    "body", [{"equity_resolution": "weekly"}, {"keep_indicators": "sometimes"}]
+)
+def test_backtest_run_refuses_bad_storage_options(viewer_client, body):
+    response = viewer_client.post(
+        "/api/backtests/run",
+        json={"strategy": "demo_strategy", "symbols": ["PARITY"], **body},
+    )
+    assert response.status_code == 422, response.text
+
+
+def test_backtest_info_reports_compacted_equity_storage():
+    from shared.models import BacktestMeta, BacktestResult
+
+    marker = {"resolution": "daily", "original_points": 96}
+    for data, expected in (({}, None), ({"equity_storage": marker}, marker)):
+        result = BacktestResult(
+            meta=BacktestMeta(
+                id="x", created_at="2024-01-01T00:00:00+00:00", engine="native",
+                strategies=["demo"], data=dict(data),
+            ),
+            trades=[],
+            equity_curve=[],
+        )
+        assert viewer.core._backtest_info_payload(result)["equity_storage"] == expected

@@ -43,14 +43,16 @@ export function styledLineData(points: readonly IndicatorLinePoint[]): StyledLin
 }
 
 /**
- * Auto-detected series are computed on the replay's primary symbol only. On
+ * A recorded series names the symbol it was computed on. Auto-detected series are computed on the replay's primary symbol only. On
  * another symbol's candles they would be another instrument's prices.
  */
 export function indicatorFitsSymbol(
-  indicator: { auto_detected?: boolean },
+  indicator: { auto_detected?: boolean; style?: { symbol?: string } },
   symbol: string,
   primarySymbol: string | undefined,
 ): boolean {
+  const recordedOn = indicator.style?.symbol;
+  if (recordedOn) return symbol.toUpperCase() === recordedOn.toUpperCase();
   if (indicator.auto_detected !== true || !primarySymbol) return true;
   return symbol.toUpperCase() === primarySymbol.toUpperCase();
 }

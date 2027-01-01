@@ -60,6 +60,7 @@ from runner.stats import merge_canonical_stats
 from shared import ohlcv_store
 from shared.constants import DATA_DIR, normalize_timeframe
 from shared.models import (
+    EQUITY_STORAGE_META_KEY,
     STORE_TIMEFRAMES,
     BacktestMeta,
     BacktestResult,
@@ -662,7 +663,16 @@ def load_collected_result(
                 "slippage": {"models": {}, "note": "not part of the Actions artifact"},
                 COLLECTED_KEY: {**origin, "missing": missing},
                 **({"rules_config": rules} if rules else {}),
-                **({"daily_equity_curve": daily_curve} if daily_curve else {}),
+                # The stats come from the bar-level curve, which stayed on
+                # the runner: nothing may recompute them from this one.
+                **(
+                    {
+                        "daily_equity_curve": daily_curve,
+                        EQUITY_STORAGE_META_KEY: {"resolution": "daily"},
+                    }
+                    if daily_curve
+                    else {}
+                ),
             },
             initial_capital=config.initial_capital,
             risk_per_trade_pct=config.risk_per_trade_pct,

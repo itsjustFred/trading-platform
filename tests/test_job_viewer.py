@@ -141,6 +141,8 @@ def _cli_namespace(**overrides: Any) -> SimpleNamespace:
         "result_id": "",
         "skip_sqlite": True,
         "keep_indicators": False,
+        # The differentials below compare every bar against ``run_job``.
+        "equity_resolution": "full",
         "progress_stdout": False,
         "params": json.dumps(_VIEWER_PARAMS),
         "data_dir": "",
@@ -1508,3 +1510,94 @@ def test_job_viewer_survives_a_sqlite_persist_failure(store, tmp_path, monkeypat
     assert any(
         record.getMessage().startswith("Saved to: ") for record in records
     )
+
+
+@pytest.mark.parametrize("resolution", ["daily", "full"])
+def test_cmd_run_stores_the_requested_equity_resolution(store, tmp_path, resolution):
+    """The stored curve follows ``--equity-resolution``; the stats never do."""
+    data_root, _sha = store
+    outputs = {}
+    for name in (resolution, "full"):
+        output = tmp_path / f"{name}-{len(outputs)}.json"
+        cmd_run(
+            _cli_namespace(
+                data_dir=str(data_root), output=str(output), equity_resolution=name
+            )
+        )
+        outputs[len(outputs)] = BacktestResult.load(output)
+    stored, full = outputs[0], outputs[1]
+
+    days = {point.time[:10] for point in full.equity_curve}
+    assert len(full.equity_curve) > len(days) + 1
+    if resolution == "full":
+        assert _equity_signature(stored) == _equity_signature(full)
+    else:
+        assert len(stored.equity_curve) <= len(days) + 1
+        assert set(_equity_signature(stored)) <= set(_equity_signature(full))
+    assert stored.stats == full.stats
+
+
+@pytest.mark.parametrize("keep", [False, True])
+def test_every_entry_point_saves_indicators_only_when_asked(
+    store, tmp_path, monkeypatch, keep
+):
+    """The real engine behind each entry point, not a stand-in result (#756)."""
+    from runner import backtest_grid
+    from runner.job_viewer import run_spec_backtest, viewer_job_spec
+
+    data_root, _sha = store
+    params = {**_VIEWER_PARAMS, "fee_rate": 0.001}
+    spec = viewer_job_spec(_request(parameters=params), data_dir=data_root)
+    assert spec is not None
+    spec_path = tmp_path / "spec.json"
+    spec_path.write_text(spec.model_dump_json(by_alias=True), encoding="utf-8")
+    viewer_out = run_spec_backtest(
+        spec_path,
+        name="kept",
+        data_dir=data_root,
+        backtests_dir=data_root / "backtests",
+        keep_indicators=keep,
+    )
+
+    cli_out = tmp_path / "cli.trades.json"
+    cmd_run(
+        _cli_namespace(
+            data_dir=str(data_root),
+            output=str(cli_out),
+            fee_rate=None,
+            params=json.dumps(params),
+            keep_indicators=keep,
+        )
+    )
+
+    def run_cell(output_dir: Path) -> str:
+        request = backtest_grid.CellRequest(
+            strategy=str(STRATEGY_PATH),
+            symbol="PARITY",
+            timeframe="1h",
+            start="2024-01-01",
+            end="2024-03-01",
+            engine="native",
+            capital=50_000.0,
+            risk_pct=0.005,
+            params=params,
+            output_dir=output_dir,
+            data_dir=str(data_root),
+            save_sqlite=False,
+            keep_indicators=keep,
+        )
+        cell = backtest_grid.run_one_backtest_in_process(request)
+        assert cell["status"] == "ok", cell.get("error")
+        return cell["output"]
+
+    routed_out = run_cell(tmp_path / "routed")
+    # A cell no job spec can express runs the engine directly.
+    monkeypatch.setattr(
+        backtest_grid, "probe_cell_job_spec", lambda **kwargs: (None, "test_forced")
+    )
+    legacy_out = run_cell(tmp_path / "legacy")
+
+    for path in (viewer_out, cli_out, routed_out, legacy_out):
+        saved = BacktestResult.load(path).indicators
+        assert bool(saved) is keep, path
+        assert all(series.data and series.style["symbol"] == "PARITY" for series in saved)

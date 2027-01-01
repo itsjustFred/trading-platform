@@ -5,7 +5,7 @@
       "avg_loser": -540.86,
       "avg_winner": 1362.88,
       "cagr": 0.231091,
-      "calmar_ratio": 5.3167,
+      "calmar_ratio": 5.0034,
       "daily_return_count": 90,
       "daily_returns": [
         {
@@ -465,8 +465,8 @@
       "losers": 18,
       "max_consecutive_losses": 8,
       "max_consecutive_wins": 2,
-      "max_drawdown_duration": 45,
-      "max_drawdown_pct": -0.043465,
+      "max_drawdown_duration": 707,
+      "max_drawdown_pct": -0.046187,
       "max_drawdown_realized_pct": -0.045534,
       "p_value": 0.12576,
       "pending_entry_fill_bar_fallback": 0,
@@ -2059,10 +2059,10 @@
     "version": 1
   },
   "regenerated": {
-    "date": "2026-12-20",
-    "reason": "EMA warm-up boundary fix: iMA has no value for the first ema_period-1 bars (PR #745 verify)",
+    "date": "2026-12-28",
+    "reason": "Max drawdown is measured per bar instead of on daily closes for a run that is flat for more than four days (#960)",
     "trades_after": 29,
-    "trades_before": 36
+    "trades_before": 29
   },
   "slice": {
     "end": "2025-03-31",

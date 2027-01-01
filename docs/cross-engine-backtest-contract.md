@@ -851,6 +851,33 @@ consumers must account for the different curve basis of stored
 - `stats.daily_returns` / `meta.data["daily_equity_curve"]` are derived from
   the same curve (`runner/daily_equity.py`), never from the closed-trade ledger
   next to an MTM curve.
+- `runner/daily_equity.py::attach_daily_equity` keeps the per-bar curve only when
+  nothing is missing from it. A gap of more than four days with equal equity at
+  both ends and no open trade is a thinned stretch and counts as observed (#960).
+  When the curve is replaced by a daily one, max drawdown is measured on daily
+  closes and `meta.data["engine_curve_rejected"]` names the reason: `gap`,
+  `too_few_days`, `window_not_covered`, `outside_window`, `too_few_points`,
+  `not_in_time_order`, `unreadable`, `ends_before_last_exit` or
+  `final_equity_differs`. Artifacts
+  saved before #960 lack the key even when their curve was replaced.
+
+**What a saved backtest keeps.** The curve described above is what the stats
+are computed from. What `runner.cli run`/`grid`/`matrix`, `runner.job_viewer`
+and the viewer save by default is one point per UTC day: the first point, each
+day's last point and the first non-positive one
+(`runner/daily_equity.py::compact_equity_for_storage`), applied after the
+stats. `--equity-resolution full` (API: `equity_resolution`) saves every point of the curve the run ended with.
+A curve that lost points is marked `meta.data["equity_storage"]`, and
+`runner/stats.py::compute_stats_for_result` returns the stored stats for it
+instead of recomputing them (`scripts/recalculate_backtest_stats.py` reports
+such results as skipped). `run_job`'s `result.json` is not compacted.
+Indicator series are saved only with `--keep-indicators` (API:
+`keep_indicators`). Views that derive figures from the saved curve (drawdown
+pane, benchmark comparison, portfolio optimizer) see daily points. The portfolio
+page has always combined its components from daily closes. When one of the
+combined curves is daily, the optimizer and the backtest comparison match them
+by UTC day (`runner/daily_equity.py::align_to_common_days`), because the last
+bar of a day has another time on every timeframe.
 
 **Headline vs balance drawdown (MT5 reports both).** `max_drawdown_pct` is the
 *equity* drawdown on the MTM curve. `max_drawdown_realized_pct` (extras) is the
@@ -859,6 +886,20 @@ positions never overlap it is shallower than or equal to the headline figure;
 with concurrent positions (multi-symbol, pyramiding) it can be deeper, because
 a realized loss can be offset on the equity curve by another position's
 unrealized gain. Consumers must not assume an ordering between the two.
+
+**Portfolio drawdown.** A portfolio created in the viewer combines the daily
+returns of its components. Its `max_drawdown` and `calmar` are measured on the
+components' bars instead (`viewer/portfolio_drawdown.py::component_path`): the
+saved bar curve if there is one, else a curve rebuilt from the trades and the
+OHLCV data, which is dropped after use. A rebuilt curve must reproduce the saved
+day closes. For a run saved before the equity was marked to market it must do so
+on days that end without an open trade, and the price data must contain the
+run's fills; the drawdown then includes open positions, while the portfolio's
+curve, Sharpe and CAGR still come from the saved closes. A component's first
+day counts for the drawdown, although the portfolio's curve leaves its move
+out. If one component cannot be rebuilt, the whole portfolio keeps the drawdown of the daily closes.
+`combined_stats["max_drawdown_basis"]` says which one it is and why. Saved
+portfolios are not recalculated.
 
 **Sizing is unaffected.** The MTM curve is reporting only: sizing keeps
 drawing on realized cash (§4, `TradeEngine._sizing_equity`).

@@ -43,7 +43,7 @@ import json
 import math
 import re
 import sys
-from dataclasses import dataclass
+from dataclasses import dataclass, replace
 from datetime import date, datetime, timedelta, timezone
 from functools import lru_cache
 from pathlib import Path
@@ -1484,6 +1484,7 @@ def run_job(
     data_dir: str | Path = "",
     strategies_dir: str | Path = DEFAULT_STRATEGIES_DIR,
     progress_callback: ProgressCallback | None = None,
+    keep_indicators: bool = False,
 ) -> JobResult:
     """Run ONE expanded job spec and write ``trades.parquet`` + ``stats.json``.
 
@@ -1498,6 +1499,10 @@ def run_job(
     receives ``(percent, message)`` updates; the viewer's child process
     passes :func:`emit_progress_stdout` so its task log sees ``PROGRESS:``
     lines.
+
+    ``keep_indicators`` writes the strategy's indicator series into
+    ``result.json``. It changes nothing the job computes, so it is an argument
+    and not part of the spec.
     """
     job = _require_single_job(spec)
     if job.engine == _ENGINE_MT5:
@@ -1555,7 +1560,10 @@ def run_job(
             "market_data strategies only (same restriction as runner.cli run)"
         )
 
-    request = job_engine_request(job, strategy_path=strategy_path, data_root=data_root)
+    request = replace(
+        job_engine_request(job, strategy_path=strategy_path, data_root=data_root),
+        keep_indicators=keep_indicators,
+    )
     parameters = dict(request.parameters)
     engine, config = build_engine_run(request)
     assert_slippage_supported(engine, parameters)
