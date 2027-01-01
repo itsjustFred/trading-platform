@@ -256,13 +256,17 @@ def test_tiny_frames(bars):
 
 
 @pytest.mark.parametrize(
-    "case", ["ask", "infinite", "integer", "spread", "breaker", "sub_second"]
+    "case",
+    ["ask", "ask_infinite", "infinite", "integer", "spread", "breaker", "sub_second"],
 )
 def test_unproven_inputs_walk_every_bar(passed, case):
     frame, config = _frame(400), _config()
     if case == "ask":
-        for column in PRICES:
+        for column in ("open", "high"):
             frame[f"ask_{column}"] = frame[column] + 0.01
+    elif case == "ask_infinite":
+        frame = _two_sided(frame)
+        frame.loc[399, "ask_close"] = np.inf
     elif case == "infinite":
         frame.loc[300, "volume"] = np.inf  # not a price: stays allowed
         frame.loc[399, "high"] = np.inf
@@ -284,6 +288,96 @@ def test_unproven_inputs_walk_every_bar(passed, case):
             outcomes.append(str(error))
     assert outcomes[0] == outcomes[1]
     assert passed == []
+
+
+# ─── bid and ask ─────────────────────────────────────────────────────────────
+
+
+def _two_sided(frame: pd.DataFrame, *, damaged: bool = False) -> pd.DataFrame:
+    """The bid frame plus an ask side whose distance changes from price to price."""
+    rng = np.random.default_rng(21)
+    out = frame.copy()
+    for column in PRICES:
+        out[f"ask_{column}"] = frame[column] + rng.uniform(0.0, 0.2, len(frame))
+    if damaged:
+        out.loc[rng.random(len(out)) < 0.05, [f"ask_{column}" for column in PRICES]] = np.nan
+        for column in PRICES:
+            out.loc[rng.random(len(out)) < 0.01, f"ask_{column}"] = np.nan
+            out.loc[rng.random(len(out)) < 0.01, f"ask_{column}"] -= 0.5
+    return out
+
+
+@pytest.mark.parametrize("damaged", [False, True])
+@pytest.mark.parametrize("seed", range(3))
+@pytest.mark.parametrize("side", ["LONG", "SHORT", "both"])
+@pytest.mark.parametrize("fill", ["next_open", "close"])
+def test_two_sided_prices(passed, side, fill, seed, damaged):
+    frame = _two_sided(_frame(seed=seed), damaged=damaged)
+    _assert_same(frame, _strategy(side), _config(signal_exit_fill=fill))
+    assert sum(map(len, passed)) > len(frame) / 2
+
+
+@pytest.mark.parametrize("side", ["LONG", "SHORT"])
+def test_two_sided_prices_match_the_pandas_walk(side):
+    frame = _two_sided(_frame(900), damaged=True)
+    fast = _run(frame, _strategy(side), _config(), reference=False)
+    engine = TradeEngine(_config(), symbol="X")
+    engine._eager_signal_rows = True
+    assert _dump(fast) == _dump(engine.run(frame, _strategy(side)))
+    assert fast.trades
+
+
+def test_two_sided_prices_with_damaged_bids(passed):
+    frame = _two_sided(_frame(), damaged=True)
+    rng = np.random.default_rng(3)
+    signal_bars = np.arange(5, len(frame), 201)
+    for column in PRICES:
+        chosen = rng.choice(len(frame), 90, replace=False)
+        bars = np.setdiff1d(chosen, [*signal_bars, *signal_bars + 1])
+        frame.loc[bars, column] = np.nan
+
+    def without_exits(df, params):
+        entries, exits, signals, drawings = _strategy("SHORT", every=200)(df, params)
+        return entries, exits & False, signals, drawings
+
+    _assert_same(frame, without_exits, _config())
+    assert passed
+
+
+def test_an_incomplete_ask_side_has_no_index():
+    frame, fired = _two_sided(_frame(50)), np.zeros(50, dtype=bool)
+    assert QuietBars.build(frame, ["t"] * 50, fired, None) is not None
+    for other in (frame.drop(columns="ask_close"), frame.rename(columns={"ask_low": "ASK_LOW"})):
+        assert QuietBars.build(other, ["t"] * 50, fired, None) is None
+
+
+@pytest.mark.parametrize(
+    "direction, column, price, ends",
+    [
+        ("LONG", "low", 90.0, True), ("LONG", "high", 110.0, True), ("LONG", "open", 90.0, True),
+        ("LONG", "ask_low", 90.0, False), ("LONG", "ask_high", 110.0, False),
+        ("LONG", "ask_open", np.nan, False),
+        ("SHORT", "ask_low", 90.0, True), ("SHORT", "ask_high", 110.0, True),
+        ("SHORT", "ask_open", 90.0, True), ("SHORT", "ask_open", 110.0, True),
+        ("SHORT", "low", 90.0, False), ("SHORT", "high", 110.0, False),
+        ("SHORT", "ask_open", np.nan, True), ("SHORT", "ask_close", np.nan, True),
+    ],
+)
+@pytest.mark.parametrize("protected", [True, False])
+def test_each_direction_is_watched_on_its_own_side(direction, column, price, ends, protected):
+    names = [*PRICES, *(f"ask_{name}" for name in PRICES)]
+    frame = pd.DataFrame({name: np.full(100, 100.0) for name in names})
+    frame.loc[60, column] = price
+    quiet = QuietBars.build(frame, ["t"] * 100, np.zeros(100, dtype=bool), None)
+    down, up = (90.0, 110.0) if protected else (None, None)
+    stop, target = (down, up) if direction == "LONG" else (up, down)
+    position = SimpleNamespace(
+        direction=direction, stop_loss=stop,
+        take_profit_levels=[{"price": target}] if protected else [],
+    )
+    # Without levels only a quote the engine has to derive can end the stretch.
+    ends = ends and (protected or np.isnan(price))
+    assert quiet.stretch_end(0, 99, [position]) == (60 if ends else 99)
 
 
 @pytest.mark.parametrize("step", ["_check_stops", "_fill_pending_orders", "_update_equity"])

@@ -42,6 +42,7 @@ from runner.engine_pkg.result import build_indicator_series, build_result
 from runner.engines import contract
 from runner.engines._shared import (
     ASK_COLUMNS,
+    _row_value,
     bar_price,
     bar_spread_units,
     frame_has_ask_side,
@@ -3965,7 +3966,8 @@ class TradeEngine:
             # Two-sided row with a partial ask side (e.g. only ask_open):
             # price the missing high/low off the spread the row itself
             # quotes, not off the bid.
-            spread = bar_spread_units(row) or 0.0
+            if _row_value(row, "ask_high") is None or _row_value(row, "ask_low") is None:
+                spread = bar_spread_units(row) or 0.0
         return resolve_ask_high_low(row, spread)
 
     def _ask_open(self, row: pd.Series) -> float | None:
