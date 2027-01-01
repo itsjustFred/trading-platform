@@ -91,11 +91,22 @@ def test_later_reads_add_up_to_the_whole_history(client: TestClient) -> None:
     assert (unchanged["continues"], unchanged["time"], unchanged["cursor"]) == (True, [], cursor)
 
 
-@pytest.mark.parametrize("change", ["late row", "removed row", "removed and late row", "corrected row", "all removed"])
+@pytest.mark.parametrize(
+    "change",
+    [
+        "late row",
+        "removed row",
+        "removed and late row",
+        "corrected row",
+        "two rows swapped",
+        "balance and equity swapped",
+        "all removed",
+    ],
+)
 def test_a_change_before_the_cursor_sends_the_whole_history(
     client: TestClient, change: str
 ) -> None:
-    _add(*(_row(f"id-{index}", index * 30) for index in range(4)))
+    _add(*(_row(f"id-{index}", index * 30, 1000.0 + index) for index in range(4)))
     cursor = _read(client)["cursor"]
     with Session(db_core.get_engine()) as session:
         if change == "all removed":
@@ -103,7 +114,14 @@ def test_a_change_before_the_cursor_sends_the_whole_history(
         elif change.startswith("removed"):
             session.execute(delete(LiveBalanceModel).where(col(LiveBalanceModel.id) == "id-1"))
         elif change == "corrected row":
-            session.merge(_row("id-1", 30, 1000.01))
+            session.merge(_row("id-1", 30, 1001.01))
+        elif change == "two rows swapped":
+            session.merge(_row("id-1", 30, 1002.0))
+            session.merge(_row("id-2", 60, 1001.0))
+        elif change == "balance and equity swapped":
+            row = _row("id-1", 30, 1001.0)
+            row.balance, row.equity = row.equity, row.balance
+            session.merge(row)
         session.commit()
     if change.endswith("late row"):
         _add(_row("late", 45, 5.0))

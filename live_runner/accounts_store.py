@@ -498,10 +498,15 @@ def list_live_balances(
 
 
 #: A number per snapshot from its row and values. Their sum tells a late, a removed and a
-#: corrected snapshot apart, also when the number of rows stays the same.
+#: corrected snapshot apart, also when the number of rows stays the same. Each value counts
+#: with a weight of its row and column, so that swapped values change the sum too. It is a
+#: checksum: a change that leaves it equal is possible, but only by coincidence.
 _BALANCE_CONTENT: ColumnElement[int] = literal_column(
-    "(live_balances.rowid * 1000003 + CAST(live_balances.balance * 1000000 AS INTEGER)"
-    " + CAST(live_balances.equity * 1000000 AS INTEGER)) % 2147483647",
+    "(live_balances.rowid * 1000003"
+    " + CAST(live_balances.balance * 1000000 AS INTEGER) % 2147483647"
+    " * (live_balances.rowid % 65521 + 1)"
+    " + CAST(live_balances.equity * 1000000 AS INTEGER) % 2147483647"
+    " * (live_balances.rowid % 65519 + 65537)) % 2147483647",
     Integer,
 )
 
