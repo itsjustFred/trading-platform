@@ -194,6 +194,7 @@ MUST_NOT_SKIP_PATTERNS: tuple[re.Pattern[str], ...] = tuple(
         r"^tests\.test_lot_grid",
         r"^tests\.test_realistic_fills",
         r"^tests\.test_bid_ask_fills",
+        r"^tests\.test_bar_spread_units",
         r"^tests\.test_slippage",
         r"^tests\.test_fees",
         r"^tests\.test_execution_timing",
