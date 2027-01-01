@@ -8,6 +8,7 @@ import type {
 } from "../src/api/types.ts";
 import {
   buildFallbackLiveDetailStats,
+  needsBalanceHistory,
   normalizeLiveDetailStats,
 } from "../src/lib/liveDetailStats.ts";
 
@@ -163,4 +164,20 @@ test("a fallback closing fill without a pip value keeps the win rate and marks P
   assert.match(stats.totalPnl.missingReason ?? "", /pip value/);
   assert.equal(stats.winRate.value, 100);
   assert.equal(stats.totalTrades.value, 1);
+});
+
+test("the balance history is needed only when the server left a figure open", () => {
+  assert.equal(needsBalanceHistory(null), true);
+  assert.equal(needsBalanceHistory(statsPayload({ current_balance: 1, current_equity: 0 })), false);
+  assert.equal(needsBalanceHistory(statsPayload({ current_balance: null, current_equity: 1 })), true);
+  assert.equal(needsBalanceHistory(statsPayload({ current_balance: 1, current_equity: null })), true);
+});
+
+test("a figure the server stated does not depend on the balance history", () => {
+  const stats = statsPayload({ current_balance: 900, current_equity: 910 });
+  const history = [{ balance: 1000, equity: 1000 }, { balance: 500, equity: 400 }];
+  assert.deepEqual(
+    normalizeLiveDetailStats(stats, [], []),
+    normalizeLiveDetailStats(stats, history, []),
+  );
 });

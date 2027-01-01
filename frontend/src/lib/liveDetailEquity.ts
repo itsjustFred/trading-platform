@@ -1,4 +1,36 @@
-import type { LiveBalanceRecord } from "../api/types.ts";
+import type { LiveBalanceCurveResponse } from "../api/types.ts";
+
+/** One balance snapshot; null when the stored value is unusable. */
+export interface LiveBalancePoint {
+  /** Unix seconds. */
+  time: number;
+  balance: number | null;
+  equity: number | null;
+}
+
+export interface LiveBalanceHistory {
+  points: LiveBalancePoint[];
+  cursor: string | null;
+}
+
+/**
+ * The history after one more read. The answer holds either the whole history or
+ * only the snapshots added since; without a new one `known` itself is returned,
+ * so the chart is not rebuilt.
+ */
+export function extendBalanceHistory(
+  known: LiveBalanceHistory | undefined,
+  answer: LiveBalanceCurveResponse,
+): LiveBalanceHistory {
+  if (answer.continues && known && answer.time.length === 0) return known;
+  const added = answer.time.map((time, index) => ({
+    time,
+    balance: answer.balance[index],
+    equity: answer.equity[index],
+  }));
+  const points = answer.continues && known ? known.points.concat(added) : added;
+  return { points, cursor: answer.cursor };
+}
 
 export interface LiveCurvePoint {
   /** Unix seconds. */
@@ -11,7 +43,7 @@ export interface LiveCurvePoint {
  * equity or balance is not a finite number is left out of that curve: drawing
  * it as 0 would plot a crash that never happened (G22).
  */
-export function liveEquityCurves(balances: readonly LiveBalanceRecord[]): {
+export function liveEquityCurves(balances: readonly LiveBalancePoint[]): {
   equity: LiveCurvePoint[];
   balance: LiveCurvePoint[];
 } {
