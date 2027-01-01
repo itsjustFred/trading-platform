@@ -16,6 +16,7 @@ import re
 from collections.abc import Iterable, Mapping
 from dataclasses import dataclass
 from datetime import date, datetime, timezone
+from functools import cache, cached_property
 from pathlib import Path
 from typing import Any, Callable
 from uuid import uuid4
@@ -31,9 +32,11 @@ from runner.stats import (
     DEFAULT_RISK_FREE_RATE,
     STAT_SAMPLE_VALIDITY,
     STATS_CONVENTION_VERSION,
+    DailyReturnRows,
     StatSampleValidity,
     _result_venue_context,
     _sharpe_manual,
+    daily_return_rows,
     daily_returns_from_equity_series,
     portfolio_return_convention,
 )
@@ -156,11 +159,22 @@ class ReturnBasis:
             pd.Series(equity, index=self.index, dtype=float), self.trading_dates
         )
 
+    @cached_property
+    def _daily_rows(self) -> DailyReturnRows:
+        return daily_return_rows(self.index, self.trading_dates)
+
+    def daily_return_values(self, equity: np.ndarray) -> list[float]:
+        """``daily_returns(equity).tolist()`` for a finite, positive ``equity``."""
+        return self._daily_rows.returns(equity).tolist()
+
 
 def _return_basis(timestamps: list[int], venues: list[dict[str, Any]]) -> ReturnBasis:
     """The return convention of a single backtest over all components (#282)."""
+    # The convention reads only the first and the last instant of the curve, and
+    # reads them again for every component.
+    span = [min(timestamps), max(timestamps)] if timestamps else []
     periods, trading_dates = portfolio_return_convention(
-        [EquityPoint(time=_point_time_iso(time), equity=1.0) for time in timestamps],
+        [EquityPoint(time=_point_time_iso(time), equity=1.0) for time in span],
         [{**_UNKNOWN_VENUE, **venue} for venue in venues or [{}]],
     )
     return ReturnBasis(
@@ -172,11 +186,11 @@ def _return_basis(timestamps: list[int], venues: list[dict[str, Any]]) -> Return
 
 def _try_parse_time_to_ts(time_str: str | int) -> float | None:
     """Parse time string (ISO or Unix timestamp) to Unix seconds, or None."""
+    if type(time_str) is int:  # what every loaded curve holds
+        return float(time_str)
     if time_str is None or time_str == "":
         return None
     try:
-        from datetime import datetime
-
         if isinstance(time_str, str):
             dt = datetime.fromisoformat(time_str.replace("Z", "+00:00"))
             if dt.tzinfo is None:
@@ -526,15 +540,21 @@ def _portfolio_sharpe_from_weights(
     if equity_matrix.size == 0 or equity_matrix.shape[0] < 2 or len(weights) == 0:
         return 0.0, 1.0
 
-    equity_matrix = _normalize_equity_matrix(equity_matrix)
-    portfolio_eq = equity_matrix @ weights
+    return _measure_weights(weights, _normalize_equity_matrix(equity_matrix), basis)
+
+
+def _measure_weights(
+    weights: np.ndarray, normalized_matrix: np.ndarray, basis: ReturnBasis | None
+) -> tuple[float | None, float]:
+    """:func:`_portfolio_sharpe_from_weights` on an already normalized matrix."""
+    portfolio_eq = normalized_matrix @ weights
     if not np.all(np.isfinite(portfolio_eq)) or np.any(portfolio_eq <= 0):
         raise ValueError("portfolio equity must be finite and positive")
     if basis is None:
         returns = (np.diff(portfolio_eq) / portfolio_eq[:-1]).tolist()
         periods_per_year = DAILY_RETURN_PERIODS_PER_YEAR
     else:
-        returns = basis.daily_returns(portfolio_eq).tolist()
+        returns = basis.daily_return_values(portfolio_eq)
         periods_per_year = basis.periods_per_year
     sharpe: float | None = None
     if len(returns) >= 2:
@@ -575,12 +595,19 @@ def _build_objective(
     """Build the Optuna objective for the prepared in-sample data."""
     correlation_matrix = _compute_correlation_matrix(returns)
 
+    @cache
+    def normalized_matrix() -> np.ndarray:
+        return _normalize_equity_matrix(equity_matrix)
+
     def objective(trial: optuna.Trial) -> float:
         weights_raw = [
             trial.suggest_float(f"weight_{index}", 0.0, 1.0) for index in range(len(backtest_ids))
         ]
         weights = _normalize_weights(np.array(weights_raw))
-        measured, max_drawdown = _portfolio_sharpe_from_weights(weights, equity_matrix, basis)
+        if equity_matrix.size == 0 or equity_matrix.shape[0] < 2:
+            measured, max_drawdown = _portfolio_sharpe_from_weights(weights, equity_matrix, basis)
+        else:
+            measured, max_drawdown = _measure_weights(weights, normalized_matrix(), basis)
         # The search needs a number: a book without a Sharpe ranks as one of 0.
         sharpe = 0.0 if measured is None else measured
         # #87: per-trial weighted penalty — weight-dependent, so the

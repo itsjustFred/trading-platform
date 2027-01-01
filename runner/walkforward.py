@@ -45,6 +45,7 @@ from runner.stats import (
     merge_canonical_stats,
     record_data_dir,
 )
+from shared import ohlcv_store
 from shared.atomic_io import write_text_atomically
 from shared.constants import DATA_DIR, normalize_timeframe
 
@@ -492,6 +493,7 @@ def _run_portfolio_walkforward(
     return payload
 
 
+@ohlcv_store.frames_kept()
 def run_walkforward(
     *,
     strategy: str = "",
