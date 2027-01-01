@@ -1,4 +1,4 @@
-"""Tests for the diff base ``scripts/agents/run_agent.sh`` hands to the agent.
+"""Tests for the diff base ``.github/scripts/run_agent.sh`` hands to the agent.
 
 The workflows pass the base branch's *tip*. Compared directly with the PR head
 (two dots), the tip makes every commit main gained since the branch point look
@@ -24,7 +24,7 @@ import pytest
 from tests.conftest import sandboxed_env
 
 REPO_ROOT = Path(__file__).resolve().parents[2]
-RUN_AGENT = REPO_ROOT / "scripts" / "agents" / "run_agent.sh"
+RUN_AGENT = REPO_ROOT / ".github" / "scripts" / "run_agent.sh"
 STAGES = ("review", "mutation", "premortem")
 # What the prompt says in place of a path when the base branch has no AGENTS.md.
 NO_BASE_RULES = "none on the base branch"
