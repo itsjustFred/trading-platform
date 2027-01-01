@@ -5,10 +5,12 @@ These pin the *current* behaviour of ``CTraderLiveAdapter.reconcile_executions``
 being extracted into ``live_runner.reconciliation.ctrader_scan`` - so the move
 is provably behaviour-identical.
 
-The adapter binds the asyncio reactor during ``_load_openapi_types``, so each
-scenario runs in a ``sandboxed_env`` subprocess (the shared
-``FakeCTraderBroker`` transport stands in for the real client). Results are
-returned as JSON and asserted here.
+The adapter binds the asyncio reactor during ``_load_openapi_types``, so the
+scenarios run in a ``sandboxed_env`` subprocess (the shared
+``FakeCTraderBroker`` transport stands in for the real client). One module-scoped
+child imports the adapter once and runs every scenario in its own fork
+(``scenario_payloads``), each with its own directory and throwaway SQLite ledger.
+Results are returned as JSON and asserted here.
 """
 
 from __future__ import annotations
@@ -19,6 +21,8 @@ import sys
 from pathlib import Path
 from types import SimpleNamespace
 from typing import Any
+
+import pytest
 
 from tests.conftest import sandboxed_env
 
@@ -50,8 +54,22 @@ def _run(work_root: Path, *scenario_names: str) -> dict[str, Any]:
     return payload
 
 
-def _single(work_root: Path, name: str) -> dict[str, Any]:
-    return _run(work_root, name)[name]
+@pytest.fixture(scope="module")
+def scenario_payloads(tmp_path_factory: pytest.TempPathFactory) -> dict[str, Any]:
+    """Every scenario's payload, from one harness child.
+
+    The child forks once per scenario after its imports, so scenarios share
+    neither files nor process state. A child that dies fails this fixture, so
+    every test reports its stderr rather than hanging or silently skipping.
+    """
+    work_root = tmp_path_factory.mktemp("ctrader_reconcile")
+    payloads = _run(work_root)
+    assert payloads, "the harness returned no scenario payloads"
+    return payloads
+
+
+def _single(payloads: dict[str, Any], name: str) -> dict[str, Any]:
+    return payloads[name]
 
 
 def _assert_ok(result: dict[str, Any]) -> dict[str, Any]:
@@ -59,21 +77,29 @@ def _assert_ok(result: dict[str, Any]) -> dict[str, Any]:
     return result
 
 
-def test_old_close_beyond_seven_days_is_booked(tmp_path: Path) -> None:
+def test_no_two_scenarios_share_a_process(scenario_payloads: dict[str, Any]) -> None:
+    """State one scenario leaves behind (database globals, daemon runtime, a
+    reactor on a closed loop) must not be able to make another one pass."""
+    pids = [payload["pid"] for payload in scenario_payloads.values()]
+    assert len(pids) > 1
+    assert len(set(pids)) == len(pids)
+
+
+def test_old_close_beyond_seven_days_is_booked(scenario_payloads: dict[str, Any]) -> None:
     """The scan floor follows the oldest open ledger lot: a close ~10 days old
     is still fetched (windows reach back past the flat 7-day cap) and booked,
     netting the ledger back to zero."""
-    result = _assert_ok(_single(tmp_path, "old_close_beyond_seven_days"))
+    result = _assert_ok(_single(scenario_payloads, "old_close_beyond_seven_days"))
     assert result["recovered"] >= 1
     assert result["ledger"] == 0.0
     assert result["covered"] is True
     assert result["flags"] == []
 
 
-def test_deal_on_window_boundary_booked_exactly_once(tmp_path: Path) -> None:
+def test_deal_on_window_boundary_booked_exactly_once(scenario_payloads: dict[str, Any]) -> None:
     """A close deal stamped exactly on a 7-day window edge is returned by both
     abutting windows but produces exactly one booking (dedupe)."""
-    result = _assert_ok(_single(tmp_path, "boundary_deal"))
+    result = _assert_ok(_single(scenario_payloads, "boundary_deal"))
     assert result["recovered"] >= 1
     assert result["ledger"] == 0.0
     assert result["windows_hit"], "boundary timestamp fell outside every window"
@@ -84,11 +110,11 @@ def test_deal_on_window_boundary_booked_exactly_once(tmp_path: Path) -> None:
     assert result["state"]["top_ms"] == result["frozen_now_ms"]
 
 
-def test_cursor_resume_after_restart(tmp_path: Path) -> None:
+def test_cursor_resume_after_restart(scenario_payloads: dict[str, Any]) -> None:
     """When every deal-list read fails, the cursor persists the uncovered
     ranges; a fresh adapter instance (restart) picks them up and books the
     close."""
-    result = _assert_ok(_single(tmp_path, "cursor_resume_after_restart"))
+    result = _assert_ok(_single(scenario_payloads, "cursor_resume_after_restart"))
     # Pass 1 books the entry fill via the per-signal pass but the close scan
     # fails every window, leaving the ledger open and the cursor pending.
     assert result["recovered1"] >= 0
@@ -101,7 +127,7 @@ def test_cursor_resume_after_restart(tmp_path: Path) -> None:
     assert result["flags"] == []
 
 
-def test_rejected_order_is_not_a_parent_candidate(tmp_path: Path) -> None:
+def test_rejected_order_is_not_a_parent_candidate(scenario_payloads: dict[str, Any]) -> None:
     """#538: a REJECTED order on the position must not count as an
     opening-order candidate.
 
@@ -112,7 +138,7 @@ def test_rejected_order_is_not_a_parent_candidate(tmp_path: Path) -> None:
     fix the rejected order produced two distinct parents, the close was
     flagged ``ambiguous_parent`` and not booked (``recovered == 1``,
     ``ledger == 1.0``)."""
-    result = _assert_ok(_single(tmp_path, "order_rejected_opener"))
+    result = _assert_ok(_single(scenario_payloads, "order_rejected_opener"))
     assert result["recovered"] == 2
     assert result["executions"] == 2
     assert result["ledger"] == 0.0
@@ -155,43 +181,43 @@ def _assert_parent_resolved_to(result: dict[str, Any], signal_id: str) -> None:
     ), json.dumps(result["parent_calls"], indent=2, default=str)
 
 
-def test_rejected_only_opener_is_not_a_parent(tmp_path: Path) -> None:
+def test_rejected_only_opener_is_not_a_parent(scenario_payloads: dict[str, Any]) -> None:
     """#538: when the position's ONLY non-closing order is REJECTED, nothing
     ever opened it for our signal - the close flags ``no_opening_order``
     and books nothing. Before the fix the rejected order counted as the
     opener and the close was attributed to a signal whose order never
     filled (the ledger then refused it: ``record_refused``)."""
     _assert_only_opener_flagged_no_opening_order(
-        _single(tmp_path, "rejected_only_opener")
+        _single(scenario_payloads, "rejected_only_opener")
     )
 
 
-def test_expired_only_opener_is_not_a_parent(tmp_path: Path) -> None:
+def test_expired_only_opener_is_not_a_parent(scenario_payloads: dict[str, Any]) -> None:
     """#538: an EXPIRED order with zero executed volume provably never
     filled, so it is skipped like REJECTED - ``no_opening_order``, nothing
     booked."""
     _assert_only_opener_flagged_no_opening_order(
-        _single(tmp_path, "expired_only_opener")
+        _single(scenario_payloads, "expired_only_opener")
     )
 
 
-def test_cancelled_only_opener_is_not_a_parent(tmp_path: Path) -> None:
+def test_cancelled_only_opener_is_not_a_parent(scenario_payloads: dict[str, Any]) -> None:
     """#538: a CANCELLED order with zero executed volume provably never
     filled, so it is skipped like REJECTED - ``no_opening_order``, nothing
     booked."""
     _assert_only_opener_flagged_no_opening_order(
-        _single(tmp_path, "cancelled_only_opener")
+        _single(scenario_payloads, "cancelled_only_opener")
     )
 
 
-def test_partially_filled_cancelled_opener_still_counts(tmp_path: Path) -> None:
+def test_partially_filled_cancelled_opener_still_counts(scenario_payloads: dict[str, Any]) -> None:
     """#538 boundary: a CANCELLED order with ``executedVolume > 0`` DID open
     volume before being cancelled, so it remains a parent candidate - the
     close is still attributed to its signal (the ledger then refuses it
     with ``record_refused`` because that signal has no fills, which is the
     attribution reaching the booking path). Only provably-unfilled orders
     are skipped."""
-    result = _assert_ok(_single(tmp_path, "cancelled_partial_opener"))
+    result = _assert_ok(_single(scenario_payloads, "cancelled_partial_opener"))
     _assert_parent_resolved_to(result, result["signal_id"])
     causes = [f["cause"] for f in result["flags"]]
     assert "record_refused" in causes, json.dumps(result, indent=2, default=str)
@@ -213,50 +239,50 @@ def _assert_still_candidate_but_unbookable(result: dict[str, Any]) -> None:
     assert result["ledger"] == 0.0
 
 
-def test_working_accepted_opener_still_counts(tmp_path: Path) -> None:
+def test_working_accepted_opener_still_counts(scenario_payloads: dict[str, Any]) -> None:
     """#538 B1: an ACCEPTED (non-terminal) order is never skipped, even at
     zero executedVolume - it may still fill. Dropping the
     ``status not in terminal_statuses`` guard would skip it and turn this
     red."""
     _assert_still_candidate_but_unbookable(
-        _assert_ok(_single(tmp_path, "accepted_only_opener"))
+        _assert_ok(_single(scenario_payloads, "accepted_only_opener"))
     )
 
 
-def test_filled_opener_with_unset_volume_still_counts(tmp_path: Path) -> None:
+def test_filled_opener_with_unset_volume_still_counts(scenario_payloads: dict[str, Any]) -> None:
     """#538 B1: a FILLED order whose payload omits ``executedVolume`` (the
     proto2 field reads as 0) is NOT skipped - non-terminal statuses are
     never candidates for the never-filled skip, however the volume field
     happens to serialize."""
     _assert_still_candidate_but_unbookable(
-        _assert_ok(_single(tmp_path, "filled_zero_volume_opener"))
+        _assert_ok(_single(scenario_payloads, "filled_zero_volume_opener"))
     )
 
 
-def test_redelivered_close_is_skipped(tmp_path: Path) -> None:
+def test_redelivered_close_is_skipped(scenario_payloads: dict[str, Any]) -> None:
     """Re-running reconcile over the same deal list does not double-book: the
     dedupe key check short-circuits and recovered drops to zero."""
-    result = _assert_ok(_single(tmp_path, "redelivered_close_skipped"))
+    result = _assert_ok(_single(scenario_payloads, "redelivered_close_skipped"))
     assert result["first"] >= 1
     assert result["second"] == 0
     assert result["execs_after_first"] == result["execs_after_second"]
     assert result["ledger"] == 0.0
 
 
-def test_unattributable_close_is_flagged(tmp_path: Path) -> None:
+def test_unattributable_close_is_flagged(scenario_payloads: dict[str, Any]) -> None:
     """A close whose position names no opening order of ours is flagged with
     the ``no_opening_order`` cause and books nothing."""
-    result = _assert_ok(_single(tmp_path, "unattributable_close_flagged"))
+    result = _assert_ok(_single(scenario_payloads, "unattributable_close_flagged"))
     assert result["recovered"] == 0
     assert result["ledger"] == 0.0
     causes = [f["cause"] for f in result["flags"]]
     assert "no_opening_order" in causes
 
 
-def test_empty_deal_page_advances_cursor(tmp_path: Path) -> None:
+def test_empty_deal_page_advances_cursor(scenario_payloads: dict[str, Any]) -> None:
     """An empty deal-list page still advances the persisted scan cursor to the
     covered top and flags nothing."""
-    result = _assert_ok(_single(tmp_path, "empty_page"))
+    result = _assert_ok(_single(scenario_payloads, "empty_page"))
     assert result["recovered"] == 0
     assert result["executions"] == 0
     assert result["flags"] == []
@@ -341,7 +367,7 @@ def test_unparseable_executed_volume_fails_closed() -> None:
     assert not _never_filled(order, _status_enum())
 
 
-def test_scoped_stop_soak_shared_hedged_account(tmp_path: Path) -> None:
+def test_scoped_stop_soak_shared_hedged_account(scenario_payloads: dict[str, Any]) -> None:
     """#422/#573 end-to-end on the soak shape: deployments A and B on the
     SAME symbol of one hedged account, a real ``CTraderLiveAdapter`` on the
     fake transport and real signal rows for both.
@@ -351,7 +377,7 @@ def test_scoped_stop_soak_shared_hedged_account(tmp_path: Path) -> None:
     for A's working LIMIT, B's position and LIMIT untouched, and the manual
     position (no opening orders) blocking the stamp.
     """
-    result = _assert_ok(_single(tmp_path, "scoped_stop_soak"))
+    result = _assert_ok(_single(scenario_payloads, "scoped_stop_soak"))
     assert result["close_ids"] == [500001]
     assert result["cancel_ids"] == [910001]
     # A's position flattened; B's position and the manual position remain.
@@ -363,11 +389,11 @@ def test_scoped_stop_soak_shared_hedged_account(tmp_path: Path) -> None:
     assert result["ledger"] == []
 
 
-def test_scoped_stop_soak_clean_stamps_a(tmp_path: Path) -> None:
+def test_scoped_stop_soak_clean_stamps_a(scenario_payloads: dict[str, Any]) -> None:
     """The positive twin: same shared-hedged book minus the manual position,
     so attribution is clean - A's position closes, A's LIMIT cancels, B's
     position and LIMIT are untouched, and A is stamped enforced."""
-    result = _assert_ok(_single(tmp_path, "scoped_stop_soak_clean"))
+    result = _assert_ok(_single(scenario_payloads, "scoped_stop_soak_clean"))
     assert result["close_ids"] == [500001]
     assert result["cancel_ids"] == [910001]
     # A's position flattened; only B's remains.

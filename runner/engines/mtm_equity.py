@@ -47,6 +47,7 @@ from __future__ import annotations
 import logging
 import math
 from collections.abc import Mapping, Sequence
+from itertools import islice
 from typing import NamedTuple
 
 import numpy as np
@@ -75,6 +76,19 @@ def _to_utc(values: Sequence[str] | pd.Index) -> pd.DatetimeIndex:
     if not items:
         return pd.DatetimeIndex([], tz="UTC")
     return pd.DatetimeIndex(pd.to_datetime(items, utc=True, format="mixed"))
+
+
+def _iso_times(grid: pd.DatetimeIndex) -> list[str]:
+    """``Timestamp.isoformat()`` of every UTC grid time.
+
+    Whole-second times all have the same spelling, which NumPy writes for the
+    whole array at once. A finer time adds digits, so then each is formatted alone.
+    """
+    instants = grid.tz_convert(None).to_numpy()
+    seconds = instants.astype("datetime64[s]")
+    if not np.array_equal(seconds.astype(instants.dtype), instants):
+        return [timestamp.isoformat() for timestamp in grid]
+    return [f"{text}+00:00" for text in np.datetime_as_string(seconds).tolist()]
 
 
 def closes_from_frame(frame: pd.DataFrame | None) -> pd.Series | None:
@@ -133,11 +147,18 @@ def mark_to_market_path(
     start_ts = pd.Timestamp(pd.to_datetime(start_time, utc=True))
 
     trade_list = [t for t in trades if t.exits or t.entry_time]
-    entry_times = [pd.Timestamp(x) for x in _to_utc([t.entry_time for t in trade_list])]
-    leg_times = [
-        [pd.Timestamp(x) for x in _to_utc([leg.time for leg in t.exits])] if t.exits else []
-        for t in trade_list
-    ]
+    # One parse for every time of the run: a call per trade cost more than the
+    # curve arithmetic itself. ``format="mixed"`` reads each text on its own, so
+    # the batch cannot change a result.
+    leg_counts = [len(t.exits) for t in trade_list]
+    parsed = iter(
+        _to_utc(
+            [t.entry_time for t in trade_list]
+            + [leg.time for t in trade_list for leg in t.exits]
+        )
+    )
+    entry_times = list(islice(parsed, len(trade_list)))
+    leg_times = [list(islice(parsed, count)) for count in leg_counts]
 
     traded_symbols = {t.symbol for t in trade_list}
     clean: dict[str, pd.Series] = {}
@@ -254,13 +275,18 @@ def build_mark_to_market_curve(
         at_peak = equity >= np.maximum.accumulate(np.maximum(equity, capital))
         keep[1:-1] = ~(same_prev & same_next & interior_flat & at_peak[1:-1])
 
-    curve: list[EquityPoint] = [start_point]
-    for ts, value in zip(grid[keep], equity[keep], strict=True):
-        point = EquityPoint(time=pd.Timestamp(ts).isoformat(), equity=round(float(value), 2))
-        if pd.Timestamp(ts) == start_ts:
-            curve[0] = EquityPoint(time=start_time, equity=point.equity)
-        else:
-            curve.append(point)
+    curve = [
+        EquityPoint(time=time, equity=round(value, 2))
+        for time, value in zip(
+            _iso_times(grid[keep]), equity[keep].tolist(), strict=True
+        )
+    ]
+    # The curve opens at ``start_time``, spelled as given: an observation at that
+    # very instant takes the place of the bare opening point.
+    if keep[0] and grid[0] == start_ts:
+        curve[0] = EquityPoint(time=start_time, equity=curve[0].equity)
+    else:
+        curve.insert(0, start_point)
     if unmarked:
         logger.warning(
             "MTM equity curve: no bar data for %s; their open positions are carried at the "

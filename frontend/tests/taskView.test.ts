@@ -7,6 +7,7 @@ import {
   backtestResultId,
   formatDuration,
   formatRelativeTime,
+  runningTaskCount,
   taskCategory,
   taskCategoryLabel,
   taskMessage,
@@ -131,8 +132,8 @@ type TaskListPayload = { tasks: ListedTask[]; status_counts?: Record<string, num
 
 declare global {
   var __taskListUrl: string;
-  var __taskListCalls: Array<number | undefined>;
-  var __taskListRespond: (limit: number | undefined) => Promise<TaskListPayload>;
+  var __taskListCalls: Array<number | "counts" | undefined>;
+  var __taskListRespond: (limit: number | "counts" | undefined) => Promise<TaskListPayload>;
 }
 
 const { TaskHubPage, TaskManager, QueryClient, QueryClientProvider } =
@@ -180,6 +181,10 @@ const { TaskHubPage, TaskManager, QueryClient, QueryClientProvider } =
             return globalThis.__taskListRespond(limit);
           };
           export const listTasks = () => listDataTasks();
+          export const getDataTaskCounts = () => {
+            globalThis.__taskListCalls.push("counts");
+            return globalThis.__taskListRespond("counts");
+          };
         `,
       },
     ],
@@ -204,9 +209,9 @@ const HISTORY: ListedTask[] = [
 const HISTORY_COUNTS = { running: 1, completed: 59, failed: 1 };
 
 /** What the server does: every open task plus the newest finished ones. */
-function listed(limit: number | undefined, history = HISTORY): TaskListPayload {
+function listed(limit: number | "counts" | undefined, history = HISTORY): TaskListPayload {
   const finished = history.filter((entry) => entry.status !== "running");
-  const kept = new Set(finished.slice(0, limit ?? finished.length));
+  const kept = new Set(finished.slice(0, typeof limit === "number" ? limit : finished.length));
   const status_counts: Record<string, number> = {};
   for (const { status } of history) status_counts[status] = (status_counts[status] ?? 0) + 1;
   return {
@@ -345,12 +350,25 @@ test("a complete history shows no notice", async (t) => {
   assert.doesNotMatch(host.textContent ?? "", NOTICE);
 });
 
-test("the sidebar polls no finished tasks and still shows the full total", async (t) => {
-  globalThis.__taskListRespond = async (limit) => listed(limit);
+test("the sidebar polls the counts only, never the task list", async (t) => {
+  globalThis.__taskListRespond = async () => ({ tasks: [], status_counts: HISTORY_COUNTS });
   const host = await mount(t, TaskManager);
 
-  assert.deepEqual(globalThis.__taskListCalls, [0]);
+  assert.deepEqual(globalThis.__taskListCalls, ["counts"]);
   assert.match(host.textContent ?? "", /1 running · 61 total/);
+});
+
+test("the sidebar still counts when an older server answers with every task", async (t) => {
+  globalThis.__taskListRespond = async () => ({ tasks: HISTORY });
+  const host = await mount(t, TaskManager);
+
+  assert.match(host.textContent ?? "", /1 running · 61 total/);
+});
+
+test("queued and starting tasks count as running, paused and finished ones do not", () => {
+  const status_counts = { queued: 1, starting: 2, running: 4, paused: 8, completed: 16, manual_required: 32 };
+  assert.equal(runningTaskCount({ tasks: [], status_counts }), 7);
+  assert.equal(runningTaskCount({ tasks: [], status_counts: {} }), 0);
 });
 
 test("a server without status counts falls back to counting the listed tasks", () => {
