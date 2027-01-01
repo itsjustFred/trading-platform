@@ -106,10 +106,10 @@ def generate_signals(df: pd.DataFrame, params: dict | None = None):
     )
 
     n = len(df)
-    open_ = df["open"].astype(float)
-    high = df["high"].astype(float)
-    low = df["low"].astype(float)
-    close = df["close"].astype(float)
+    open_a = df["open"].astype(float).to_numpy()
+    high_a = df["high"].astype(float).to_numpy()
+    low_a = df["low"].astype(float).to_numpy()
+    close_a = df["close"].astype(float).to_numpy()
 
     if "timestamp" in df.columns:
         ts_utc = pd.to_datetime(df["timestamp"], utc=True, errors="coerce")
@@ -148,10 +148,10 @@ def generate_signals(df: pd.DataFrame, params: dict | None = None):
         if d is None or (isinstance(d, float) and np.isnan(d)):
             continue
         o, h, lo, c = (
-            float(open_.iloc[i]),
-            float(high.iloc[i]),
-            float(low.iloc[i]),
-            float(close.iloc[i]),
+            float(open_a[i]),
+            float(high_a[i]),
+            float(low_a[i]),
+            float(close_a[i]),
         )
         if d not in d_close:
             date_order.append(d)
@@ -187,29 +187,34 @@ def generate_signals(df: pd.DataFrame, params: dict | None = None):
                 day_index_by_date[d] = len(day_index_by_date)
             m = int(ny_minutes[i])
             if d not in rth_open_by_date and start_min <= m < end_min:
-                rth_open_by_date[d] = float(open_.iloc[i])
+                rth_open_by_date[d] = float(open_a[i])
 
-    session_open = pd.Series(np.nan, index=df.index, dtype=float)
-    atr_prev = pd.Series(np.nan, index=df.index, dtype=float)
+    session_open_a = np.full(n, np.nan)
+    atr_prev_a = np.full(n, np.nan)
     for i in range(n):
         d = ny_dates[i]
         if d is None or (isinstance(d, float) and np.isnan(d)):
             continue
         if d in rth_open_by_date:
-            session_open.iloc[i] = rth_open_by_date[d]
+            session_open_a[i] = rth_open_by_date[d]
         v = atr_prev_by_date.get(d, np.nan)
         if pd.notna(v):
-            atr_prev.iloc[i] = float(v)
+            atr_prev_a[i] = float(v)
+
+    session_open = pd.Series(session_open_a, index=df.index, dtype=float)
+    atr_prev = pd.Series(atr_prev_a, index=df.index, dtype=float)
 
     upper_band = session_open + atr_mult * atr_prev
     lower_band = session_open - atr_mult * atr_prev
 
-    entries = pd.Series(False, index=df.index)
-    exits = pd.Series(False, index=df.index)
-    direction = pd.Series(index=df.index, dtype="object")
-    sl_price = pd.Series(np.nan, index=df.index)
-    exit_price = pd.Series(np.nan, index=df.index)
-    exit_reason = pd.Series(index=df.index, dtype="object")
+    entries_a = np.zeros(n, dtype=bool)
+    exits_a = np.zeros(n, dtype=bool)
+    direction_a = np.empty(n, dtype=object)
+    direction_a[:] = np.nan
+    sl_price_a = np.full(n, np.nan)
+    exit_price_a = np.full(n, np.nan)
+    exit_reason_a = np.empty(n, dtype=object)
+    exit_reason_a[:] = np.nan
 
     in_trade = False
     active_direction: str | None = None
@@ -218,12 +223,12 @@ def generate_signals(df: pd.DataFrame, params: dict | None = None):
 
     first_entry = first_entry_bar(df)
     for i in range(n):
-        c = float(close.iloc[i])
-        lo = float(low.iloc[i])
-        hi = float(high.iloc[i])
+        c = float(close_a[i])
+        lo = float(low_a[i])
+        hi = float(high_a[i])
         m = int(ny_minutes[i]) if clock_ok else -1
-        ro = session_open.iloc[i]
-        atr_v = atr_prev.iloc[i]
+        ro = session_open_a[i]
+        atr_v = atr_prev_a[i]
         d = ny_dates[i]
 
         # Force-close runs before the session gate (source order): flatten an
@@ -234,8 +239,8 @@ def generate_signals(df: pd.DataFrame, params: dict | None = None):
             and clock_ok
             and bool(clock_exit_signal_mask(m, bar_minutes, force_close_min))
         ):
-            exits.iloc[i] = True
-            exit_reason.iloc[i] = "force_close"
+            exits_a[i] = True
+            exit_reason_a[i] = "force_close"
             in_trade = False
             active_direction = None
             active_stop = np.nan
@@ -245,18 +250,18 @@ def generate_signals(df: pd.DataFrame, params: dict | None = None):
             # Protective stop AT SESSION OPEN (stop order -> low/high check).
             if active_direction == "LONG" and pd.notna(active_stop):
                 if lo <= float(active_stop):
-                    exits.iloc[i] = True
-                    exit_price.iloc[i] = float(active_stop)
-                    exit_reason.iloc[i] = "stop_loss"
+                    exits_a[i] = True
+                    exit_price_a[i] = float(active_stop)
+                    exit_reason_a[i] = "stop_loss"
                     in_trade = False
                     active_direction = None
                     active_stop = np.nan
                     continue
             elif active_direction == "SHORT" and pd.notna(active_stop):
                 if hi >= float(active_stop):
-                    exits.iloc[i] = True
-                    exit_price.iloc[i] = float(active_stop)
-                    exit_reason.iloc[i] = "stop_loss"
+                    exits_a[i] = True
+                    exit_price_a[i] = float(active_stop)
+                    exit_reason_a[i] = "stop_loss"
                     in_trade = False
                     active_direction = None
                     active_stop = np.nan
@@ -270,8 +275,8 @@ def generate_signals(df: pd.DataFrame, params: dict | None = None):
                     clock_exit_signal_mask(m, bar_minutes, end_min - bar_minutes)
                 )
                 if session_bar or not in_session or d != active_date:
-                    exits.iloc[i] = True
-                    exit_reason.iloc[i] = "session_exit"
+                    exits_a[i] = True
+                    exit_reason_a[i] = "session_exit"
                     in_trade = False
                     active_direction = None
                     active_stop = np.nan
@@ -298,21 +303,28 @@ def generate_signals(df: pd.DataFrame, params: dict | None = None):
         long_level = float(ro) + atr_mult * float(atr_v)
         short_level = float(ro) - atr_mult * float(atr_v)
         if c > long_level:
-            entries.iloc[i] = True
-            direction.iloc[i] = "LONG"
-            sl_price.iloc[i] = float(ro)
+            entries_a[i] = True
+            direction_a[i] = "LONG"
+            sl_price_a[i] = float(ro)
             in_trade = True
             active_direction = "LONG"
             active_stop = float(ro)
             active_date = d
         elif c < short_level:
-            entries.iloc[i] = True
-            direction.iloc[i] = "SHORT"
-            sl_price.iloc[i] = float(ro)
+            entries_a[i] = True
+            direction_a[i] = "SHORT"
+            sl_price_a[i] = float(ro)
             in_trade = True
             active_direction = "SHORT"
             active_stop = float(ro)
             active_date = d
+
+    entries = pd.Series(entries_a, index=df.index)
+    exits = pd.Series(exits_a, index=df.index)
+    direction = pd.Series(direction_a, index=df.index, dtype="object")
+    sl_price = pd.Series(sl_price_a, index=df.index, dtype=float)
+    exit_price = pd.Series(exit_price_a, index=df.index, dtype=float)
+    exit_reason = pd.Series(exit_reason_a, index=df.index, dtype="object")
 
     indicators_dict = {
         "Session_Open": session_open,

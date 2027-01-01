@@ -151,12 +151,14 @@ def generate_signals(df: pd.DataFrame, params: dict | None = None):
         order: list = []
         first_open: dict = {}
         last_close: dict = {}
+        open_a = open_.to_numpy(dtype=float)
+        close_a = close.to_numpy(dtype=float)
         for i in range(n):
             d = dates[i]
             if d not in first_open:
-                first_open[d] = float(open_.iloc[i])
+                first_open[d] = float(open_a[i])
                 order.append(d)
-            last_close[d] = float(close.iloc[i])
+            last_close[d] = float(close_a[i])
         prev_close = None
         gap_by_date: dict = {}
         for d in order:
@@ -169,8 +171,9 @@ def generate_signals(df: pd.DataFrame, params: dict | None = None):
                 else:
                     gap_by_date[d] = 0
             prev_close = last_close[d]
-        for i in range(n):
-            gap_direction.iloc[i] = gap_by_date[dates[i]]
+        gap_direction = pd.Series(
+            np.array([gap_by_date[d] for d in dates], dtype=int), index=df.index
+        )
 
     # B-M2: session-close markers are derived whenever a session calendar is
     # available - INDEPENDENT of the gap filter (with use_gap_filter=False,
@@ -224,13 +227,25 @@ def generate_signals(df: pd.DataFrame, params: dict | None = None):
             )
         session_day_start = pd.Series(day_start, index=df.index)
 
-    entries = pd.Series(False, index=df.index)
-    exits = pd.Series(False, index=df.index)
-    direction = pd.Series(index=df.index, dtype="object")
-    sl_price = pd.Series(np.nan, index=df.index)
-    trailing_stop_at_exit = pd.Series(np.nan, index=df.index)
-    exit_price = pd.Series(np.nan, index=df.index)
-    exit_reason = pd.Series(index=df.index, dtype="object")
+    # Cells are read and written through arrays: one pandas access per cell and
+    # bar was most of this function's time. The loop's logic is unchanged.
+    upper_channel_a = upper_channel.to_numpy(dtype=float)
+    lower_channel_a = lower_channel.to_numpy(dtype=float)
+    ema_a = ema.to_numpy(dtype=float)
+    atr_a = atr.to_numpy(dtype=float)
+    close_a = close.to_numpy(dtype=float)
+    low_a = low.to_numpy(dtype=float)
+    high_a = high.to_numpy(dtype=float)
+    gap_direction_a = gap_direction.to_numpy()
+    session_exit_bar_a = session_exit_bar.to_numpy(dtype=bool)
+    session_day_start_a = session_day_start.to_numpy(dtype=bool)
+    entries_a = np.zeros(n, dtype=bool)
+    exits_a = np.zeros(n, dtype=bool)
+    direction_a = np.full(n, np.nan, dtype=object)
+    sl_price_a = np.full(n, np.nan)
+    trailing_stop_at_exit_a = np.full(n, np.nan)
+    exit_price_a = np.full(n, np.nan)
+    exit_reason_a = np.full(n, np.nan, dtype=object)
 
     in_trade = False
     active_direction: str | None = None
@@ -240,13 +255,13 @@ def generate_signals(df: pd.DataFrame, params: dict | None = None):
 
     first_entry = first_entry_bar(df)
     for i in range(warmup, n):
-        up_prev = upper_channel.iloc[i - 1]
-        dn_prev = lower_channel.iloc[i - 1]
-        ema_v = ema.iloc[i]
-        atr_v = atr.iloc[i]
-        c = float(close.iloc[i])
-        lo = float(low.iloc[i])
-        hi = float(high.iloc[i])
+        up_prev = upper_channel_a[i - 1]
+        dn_prev = lower_channel_a[i - 1]
+        ema_v = ema_a[i]
+        atr_v = atr_a[i]
+        c = float(close_a[i])
+        lo = float(low_a[i])
+        hi = float(high_a[i])
         if pd.isna(up_prev) or pd.isna(dn_prev) or pd.isna(ema_v):
             continue
 
@@ -258,13 +273,13 @@ def generate_signals(df: pd.DataFrame, params: dict | None = None):
                     new_stop = c - float(atr_v) * atr_multiplier
                     if trailing_stop_value is None or new_stop > trailing_stop_value:
                         trailing_stop_value = new_stop
-                    trailing_stop_at_exit.iloc[i] = trailing_stop_value
+                    trailing_stop_at_exit_a[i] = trailing_stop_value
                 # 1) stop hit (stop-first priority)
                 if use_fixed_stop:
                     if lo <= active_sl:
-                        exits.iloc[i] = True
-                        exit_price.iloc[i] = float(active_sl)
-                        exit_reason.iloc[i] = "fixed_stop"
+                        exits_a[i] = True
+                        exit_price_a[i] = float(active_sl)
+                        exit_reason_a[i] = "fixed_stop"
                         in_trade = False
                         active_direction = None
                         trailing_stop_value = None
@@ -278,35 +293,35 @@ def generate_signals(df: pd.DataFrame, params: dict | None = None):
                     # Stop-order legs (fixed stop on low/high, channel exit on
                     # low/high) keep level fills.
                     if trailing_stop_value is not None and c <= trailing_stop_value:
-                        exits.iloc[i] = True
-                        exit_reason.iloc[i] = "trailing_stop"
+                        exits_a[i] = True
+                        exit_reason_a[i] = "trailing_stop"
                         in_trade = False
                         active_direction = None
                         trailing_stop_value = None
                         continue
                 # 2) channel exit: opposite-side stop (stop order -> low check)
                 if use_channel_exit and lo <= float(dn_prev):
-                    exits.iloc[i] = True
-                    exit_price.iloc[i] = float(dn_prev)
-                    exit_reason.iloc[i] = "channel_exit"
+                    exits_a[i] = True
+                    exit_price_a[i] = float(dn_prev)
+                    exit_reason_a[i] = "channel_exit"
                     in_trade = False
                     active_direction = None
                     trailing_stop_value = None
                     continue
                 # 3) EMA exit (close-based per source)
                 if use_ema_exit and c < float(ema_v):
-                    exits.iloc[i] = True
-                    exit_reason.iloc[i] = "ema_exit"
+                    exits_a[i] = True
+                    exit_reason_a[i] = "ema_exit"
                     in_trade = False
                     active_direction = None
                     trailing_stop_value = None
                     continue
                 # 4) session-close flatten
                 if bool(exit_on_session_close) and bool(
-                    session_exit_bar.iloc[i] or session_day_start.iloc[i]
+                    session_exit_bar_a[i] or session_day_start_a[i]
                 ):
-                    exits.iloc[i] = True
-                    exit_reason.iloc[i] = "session_close"
+                    exits_a[i] = True
+                    exit_reason_a[i] = "session_close"
                     in_trade = False
                     active_direction = None
                     trailing_stop_value = None
@@ -315,12 +330,12 @@ def generate_signals(df: pd.DataFrame, params: dict | None = None):
                     new_stop = c + float(atr_v) * atr_multiplier
                     if trailing_stop_value is None or new_stop < trailing_stop_value:
                         trailing_stop_value = new_stop
-                    trailing_stop_at_exit.iloc[i] = trailing_stop_value
+                    trailing_stop_at_exit_a[i] = trailing_stop_value
                 if use_fixed_stop:
                     if hi >= active_sl:
-                        exits.iloc[i] = True
-                        exit_price.iloc[i] = float(active_sl)
-                        exit_reason.iloc[i] = "fixed_stop"
+                        exits_a[i] = True
+                        exit_price_a[i] = float(active_sl)
+                        exit_reason_a[i] = "fixed_stop"
                         in_trade = False
                         active_direction = None
                         trailing_stop_value = None
@@ -329,46 +344,46 @@ def generate_signals(df: pd.DataFrame, params: dict | None = None):
                     # A-M2: market exit (mirror of the LONG leg) - no explicit
                     # exit_price, never the stop level.
                     if trailing_stop_value is not None and c >= trailing_stop_value:
-                        exits.iloc[i] = True
-                        exit_reason.iloc[i] = "trailing_stop"
+                        exits_a[i] = True
+                        exit_reason_a[i] = "trailing_stop"
                         in_trade = False
                         active_direction = None
                         trailing_stop_value = None
                         continue
                 if use_channel_exit and hi >= float(up_prev):
-                    exits.iloc[i] = True
-                    exit_price.iloc[i] = float(up_prev)
-                    exit_reason.iloc[i] = "channel_exit"
+                    exits_a[i] = True
+                    exit_price_a[i] = float(up_prev)
+                    exit_reason_a[i] = "channel_exit"
                     in_trade = False
                     active_direction = None
                     trailing_stop_value = None
                     continue
                 if use_ema_exit and c > float(ema_v):
-                    exits.iloc[i] = True
-                    exit_reason.iloc[i] = "ema_exit"
+                    exits_a[i] = True
+                    exit_reason_a[i] = "ema_exit"
                     in_trade = False
                     active_direction = None
                     trailing_stop_value = None
                     continue
                 if bool(exit_on_session_close) and bool(
-                    session_exit_bar.iloc[i] or session_day_start.iloc[i]
+                    session_exit_bar_a[i] or session_day_start_a[i]
                 ):
-                    exits.iloc[i] = True
-                    exit_reason.iloc[i] = "session_close"
+                    exits_a[i] = True
+                    exit_reason_a[i] = "session_close"
                     in_trade = False
                     active_direction = None
                     trailing_stop_value = None
         elif i >= first_entry:
             # Gap gate: 1 -> longs only, -1 -> shorts only, 0 -> no trades.
             if gap_filter_active:
-                g = int(gap_direction.iloc[i])
+                g = int(gap_direction_a[i])
                 long_allowed = bool(enable_long) and g == 1
                 short_allowed = bool(enable_short) and g == -1
             else:
                 long_allowed = bool(enable_long)
                 short_allowed = bool(enable_short)
 
-            if bool(exit_on_session_close) and bool(session_exit_bar.iloc[i]):
+            if bool(exit_on_session_close) and bool(session_exit_bar_a[i]):
                 # An entry signalled now would fill at/after the session-close
                 # flatten bar and be carried overnight: no new entries from the
                 # second-to-last bar of the session.
@@ -379,39 +394,47 @@ def generate_signals(df: pd.DataFrame, params: dict | None = None):
             short_ema_ok = (not use_ema_filter) or (c < float(ema_v))
 
             if long_allowed and long_ema_ok and long_breakout:
-                entries.iloc[i] = True
-                direction.iloc[i] = "LONG"
+                entries_a[i] = True
+                direction_a[i] = "LONG"
                 in_trade = True
                 active_direction = "LONG"
                 if use_fixed_stop:
                     active_sl = c - fixed_stop_distance
-                    sl_price.iloc[i] = float(active_sl)
+                    sl_price_a[i] = float(active_sl)
                     trailing_stop_value = None
                 else:
                     if pd.notna(atr_v):
                         trailing_stop_value = c - float(atr_v) * atr_multiplier
-                        sl_price.iloc[i] = float(trailing_stop_value)
+                        sl_price_a[i] = float(trailing_stop_value)
                         active_sl = float(trailing_stop_value)
                     else:
                         trailing_stop_value = None
                         active_sl = np.nan
             elif short_allowed and short_ema_ok and short_breakout:
-                entries.iloc[i] = True
-                direction.iloc[i] = "SHORT"
+                entries_a[i] = True
+                direction_a[i] = "SHORT"
                 in_trade = True
                 active_direction = "SHORT"
                 if use_fixed_stop:
                     active_sl = c + fixed_stop_distance
-                    sl_price.iloc[i] = float(active_sl)
+                    sl_price_a[i] = float(active_sl)
                     trailing_stop_value = None
                 else:
                     if pd.notna(atr_v):
                         trailing_stop_value = c + float(atr_v) * atr_multiplier
-                        sl_price.iloc[i] = float(trailing_stop_value)
+                        sl_price_a[i] = float(trailing_stop_value)
                         active_sl = float(trailing_stop_value)
                     else:
                         trailing_stop_value = None
                         active_sl = np.nan
+
+    entries = pd.Series(entries_a, index=df.index)
+    exits = pd.Series(exits_a, index=df.index)
+    direction = pd.Series(direction_a, index=df.index, dtype="object")
+    sl_price = pd.Series(sl_price_a, index=df.index)
+    trailing_stop_at_exit = pd.Series(trailing_stop_at_exit_a, index=df.index)
+    exit_price = pd.Series(exit_price_a, index=df.index)
+    exit_reason = pd.Series(exit_reason_a, index=df.index, dtype="object")
 
     indicators_dict = {
         "EMA_200": ema,

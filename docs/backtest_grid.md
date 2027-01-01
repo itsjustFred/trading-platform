@@ -61,10 +61,14 @@ job sets (`docs/backtest_job_spec.md`), a portfolio of job specs
 - `--max-workers N` runs N backtests at the same time, 1 runs them one after another.
   Without the flag it is one per processor core, and no more than the free memory has room
   for (2.5 GB each, `runner/window_workers.py::runs_at_once`).
-- Results and files are the same for every N.
+- Results and files are the same for every N. Only the order of `strategy_summaries` in a
+  matrix summary follows which strategy was finished first.
 - N counts the process you started, which runs backtests too. The other N - 1 need about
   5 seconds to start, so a short grid loses nothing. They run with low priority (`nice 10`).
 - A backtest whose process dies runs again in the process you started.
+- The other processes write their service log lines (`shared/logging.py::get_logger`) to the
+  terminal and the usual log files themselves. Everything else they log, the process you
+  started logs for them.
 - If platform code on disk changed after that process started, a warning is logged and it
   runs everything itself.
 

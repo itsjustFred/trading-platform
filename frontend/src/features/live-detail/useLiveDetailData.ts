@@ -1,56 +1,35 @@
-import { useQuery } from "@tanstack/react-query";
+import { useQuery, useQueryClient } from "@tanstack/react-query";
 
 import {
   getLiveAccounts,
-  getLiveBalances,
+  getLiveBalanceCurve,
   getLiveDeployments,
   getLiveStats,
   getLiveTrades,
 } from "../../api/client";
-import type {
-  LiveBalanceRecord,
-  LiveTradeSlippage,
-} from "../../api/types";
-import {
-  buildFallbackLiveDetailStats,
-  normalizeLiveDetailStats,
-  type LiveDetailStats,
-} from "../../lib/liveDetailStats";
+import type { LiveAccountStats, LiveTradeSlippage } from "../../api/types";
+import { extendBalanceHistory, type LiveBalanceHistory } from "../../lib/liveDetailEquity";
 
 export const LIVE_DETAIL_POLL_MS = 30_000;
 
 export interface LiveDetailData {
-  balances: LiveBalanceRecord[];
   /** Newest first. */
   trades: LiveTradeSlippage[];
   /** #784: whether a fill without a stored pip value has unknown money. */
   pipValueRequired: boolean;
   deploymentIds: string[];
-  stats: LiveDetailStats;
+  /** null when the stats endpoint is not available. */
+  stats: LiveAccountStats | null;
 }
 
-/**
- * Balances, fills and stats for one account. When the stats endpoint is not
- * available the figures are walked client-side from balances and fills.
- */
+/** Fills and stats for one account. */
 async function loadLiveDetail(accountId: string): Promise<LiveDetailData> {
-  const [balancesPayload, tradesPayload] = await Promise.all([
-    getLiveBalances(accountId),
+  const [tradesPayload, stats] = await Promise.all([
     getLiveTrades(accountId),
+    getLiveStats(accountId).catch(() => null),
   ]);
-  const sortedTrades = [...tradesPayload.trades].sort(
-    (a, b) => b.execution_time - a.execution_time,
-  );
-  let stats: LiveDetailStats;
-  try {
-    const statsPayload = await getLiveStats(accountId);
-    stats = normalizeLiveDetailStats(statsPayload, balancesPayload.series, sortedTrades);
-  } catch {
-    stats = buildFallbackLiveDetailStats(balancesPayload.series, sortedTrades);
-  }
   return {
-    balances: balancesPayload.series,
-    trades: sortedTrades,
+    trades: [...tradesPayload.trades].sort((a, b) => b.execution_time - a.execution_time),
     pipValueRequired: tradesPayload.pip_value_required !== false,
     deploymentIds: tradesPayload.deployment_ids,
     stats,
@@ -64,6 +43,27 @@ export function useLiveDetailData(accountId: string) {
     enabled: Boolean(accountId),
     retry: false,
     refetchInterval: LIVE_DETAIL_POLL_MS,
+  });
+}
+
+/**
+ * Every balance snapshot of one account. The history can run to six figures of
+ * rows, so it is read once and then only extended by the new ones.
+ */
+export function useLiveBalanceHistory(accountId: string) {
+  const queryClient = useQueryClient();
+  const queryKey = ["live-balance-history", accountId];
+  return useQuery({
+    queryKey,
+    queryFn: async () => {
+      const known = queryClient.getQueryData<LiveBalanceHistory>(queryKey);
+      return extendBalanceHistory(known, await getLiveBalanceCurve(accountId, known?.cursor ?? null));
+    },
+    enabled: Boolean(accountId),
+    retry: false,
+    refetchInterval: LIVE_DETAIL_POLL_MS,
+    // extendBalanceHistory keeps the reference itself; comparing every row would be slow.
+    structuralSharing: false,
   });
 }
 

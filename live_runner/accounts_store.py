@@ -9,12 +9,25 @@ from collections.abc import (
     Mapping,
     Sequence,
 )
+from dataclasses import dataclass
 from datetime import datetime
 from typing import (
     Any,
 )
 
-from sqlalchemy import case, func, or_
+from sqlalchemy import (
+    ColumnElement,
+    Integer,
+    String,
+    case,
+    cast,
+    func,
+    literal,
+    literal_column,
+    or_,
+    tuple_,
+    type_coerce,
+)
 from sqlalchemy import select as sa_select
 from sqlalchemy.engine import Row
 from sqlmodel import (
@@ -482,6 +495,83 @@ def list_live_balances(
             .where(kept)
             .order_by(ranked.c.position)
         ).all()
+
+
+#: A number per snapshot from its row and values. Their sum tells a late, a removed and a
+#: corrected snapshot apart, also when the number of rows stays the same. Each value counts
+#: with a weight of its row and column, so that swapped values change the sum too. It is a
+#: checksum: a change that leaves it equal is possible, but only by coincidence.
+_BALANCE_CONTENT: ColumnElement[int] = literal_column(
+    "(live_balances.rowid * 1000003"
+    " + CAST(live_balances.balance * 1000000 AS INTEGER) % 2147483647"
+    " * (live_balances.rowid % 65521 + 1)"
+    " + CAST(live_balances.equity * 1000000 AS INTEGER) % 2147483647"
+    " * (live_balances.rowid % 65519 + 65537)) % 2147483647",
+    Integer,
+)
+
+
+@dataclass(frozen=True)
+class LiveBalanceCurve:
+    """An account's balance history, or only what was added since an earlier read."""
+
+    #: ``(unix second, balance, equity, content, stored timestamp, id)`` per snapshot,
+    #: oldest first.
+    rows: Sequence[Row[tuple[int, float, float, int, str, str]]]
+    #: Pass as ``after`` to read only newer snapshots; ``None`` without a snapshot.
+    cursor: str | None
+    #: True: ``rows`` follow the history read before. False: ``rows`` are the whole history.
+    continues: bool
+
+
+def read_live_balance_curve(account_id: str, after: str | None = None) -> LiveBalanceCurve:
+    """The balance history from its start, or from ``after``, the cursor of an earlier read.
+
+    A cursor names the newest snapshot of that read, and the number and content of all up to it.
+    When one of them was added, removed or changed since, the whole history is returned.
+    """
+    init_db()
+    # The stored text of the timestamp: it sorts like the time and needs no parsing per row.
+    timestamp = type_coerce(col(LiveBalanceModel.timestamp), String)
+    row_id = col(LiveBalanceModel.id)
+    position = tuple_(timestamp, row_id)
+    history = (
+        sa_select(
+            # Cut to the second first: SQLite would round 59.9996 up to the next minute.
+            cast(func.strftime("%s", func.substr(timestamp, 1, 19)), Integer),
+            col(LiveBalanceModel.balance),
+            col(LiveBalanceModel.equity),
+            _BALANCE_CONTENT,
+            timestamp,
+            row_id,
+        )
+        .where(col(LiveBalanceModel.account_id) == account_id)
+        .order_by(timestamp.asc(), row_id.asc())
+    )
+    known, _, newest = (after or "").partition("|")
+    newest_timestamp, _, newest_id = newest.partition("|")
+    count = content = 0
+    with get_session() as session:
+        connection = session.connection()
+        if newest_id:
+            reached = tuple_(literal(newest_timestamp), literal(newest_id))
+            count, content = connection.execute(
+                sa_select(func.count(), func.coalesce(func.sum(_BALANCE_CONTENT), 0))
+                .select_from(LiveBalanceModel)
+                .where(col(LiveBalanceModel.account_id) == account_id)
+                .where(position <= reached)
+            ).one()
+        continues = count > 0 and known == f"{count}.{content}"
+        rows = connection.execute(
+            history.where(position > reached) if continues else history
+        ).all()
+    if not continues:
+        count = content = 0
+    cursor = None
+    if rows:
+        content += sum(row[3] or 0 for row in rows)
+        cursor = f"{count + len(rows)}.{content}|{rows[-1][4]}|{rows[-1][5]}"
+    return LiveBalanceCurve(rows, cursor or (after if continues else None), continues)
 
 
 def _latest_live_balance(session: Session, account_id: str) -> LiveBalanceRecord | None:

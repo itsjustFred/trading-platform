@@ -12,7 +12,6 @@ import {
 } from "../api/metricScale.ts";
 import type {
   LiveAccountStats,
-  LiveBalanceRecord,
   LiveTradeSlippage,
 } from "../api/types.ts";
 import {
@@ -25,6 +24,9 @@ import {
   missingReasonFor,
   type MetricValue,
 } from "./metricValue.ts";
+
+/** What the figures need of a balance snapshot. */
+export type LiveBalanceValues = { balance: number | null; equity: number | null };
 
 export type LiveDetailStats = {
   totalTrades: MetricValue;
@@ -42,9 +44,21 @@ export type LiveDetailStats = {
   currentEquity: number | null;
 };
 
+/**
+ * Whether the figures can only be stated with the balance history: the server
+ * sent no stats, or no current balance or equity.
+ */
+export function needsBalanceHistory(stats: LiveAccountStats | null): boolean {
+  return (
+    stats === null ||
+    finiteOrNull(stats.current_balance) === null ||
+    finiteOrNull(stats.current_equity) === null
+  );
+}
+
 export function normalizeLiveDetailStats(
   stats: LiveAccountStats,
-  balances: LiveBalanceRecord[],
+  balances: readonly LiveBalanceValues[],
   trades: LiveTradeSlippage[],
 ): LiveDetailStats {
   const fallback = buildFallbackLiveDetailStats(balances, trades);
@@ -111,7 +125,7 @@ export function incompleteReasonFor(realized: RealizedTradeStats): string | null
 }
 
 export function buildFallbackLiveDetailStats(
-  balances: LiveBalanceRecord[],
+  balances: readonly LiveBalanceValues[],
   trades: LiveTradeSlippage[],
 ): LiveDetailStats {
   // #799: the fallback reads the server-computed per-fill realized PnL and
@@ -162,7 +176,7 @@ function balanceOrNull(server: number | null, fallback: number | null): number |
   return finiteOrNull(server) ?? fallback;
 }
 
-function maxDrawdownFromBalances(balances: LiveBalanceRecord[]): number {
+function maxDrawdownFromBalances(balances: readonly LiveBalanceValues[]): number {
   if (balances.length < 2) {
     return 0;
   }
