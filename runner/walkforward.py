@@ -17,6 +17,7 @@ from uuid import uuid4
 import pandas as pd
 
 from data_tools.auto_download import is_us_equity_holiday
+from runner.curve_times import curve_times, text_order_is_time_order
 from runner.daily_equity import attach_daily_equity
 from runner.engines.base import (
     EngineAdapter,
@@ -291,23 +292,33 @@ def _parse_equity_timestamp(value: Any) -> pd.Timestamp | None:
             parsed = pd.to_datetime(value, unit="s", utc=True, errors="coerce")
         else:
             parsed = pd.to_datetime(value, utc=True, errors="coerce")
+        return None if pd.isna(parsed) else pd.Timestamp(parsed)
     except (TypeError, ValueError, OverflowError):
         return None
-    if pd.isna(parsed):
-        return None
-    return pd.Timestamp(parsed)
+
+
+def _parse_equity_timestamps(values: list[Any]) -> list[pd.Timestamp | None]:
+    """:func:`_parse_equity_timestamp` of every value, at once in the engine's shape."""
+    if text_order_is_time_order(values):
+        return list(curve_times(values, format="ISO8601"))
+    return [_parse_equity_timestamp(value) for value in values]
 
 
 def _daily_close_series(curve: list[dict[str, Any]]) -> pd.Series:
-    observations: list[tuple[pd.Timestamp, float]] = []
+    points: list[tuple[Any, float]] = []
     for point in curve or []:
         try:
-            timestamp = _parse_equity_timestamp(point["time"])
-            equity = float(point["equity"])
+            value, equity = point["time"], float(point["equity"])
         except (KeyError, TypeError, ValueError, OverflowError):
             continue
-        if timestamp is not None and math.isfinite(equity):
-            observations.append((timestamp, equity))
+        if math.isfinite(equity):
+            points.append((value, equity))
+    timestamps = _parse_equity_timestamps([value for value, _ in points])
+    observations = [
+        (timestamp, equity)
+        for timestamp, (_, equity) in zip(timestamps, points, strict=True)
+        if timestamp is not None
+    ]
     if not observations:
         return pd.Series(dtype=float)
     series = pd.Series(

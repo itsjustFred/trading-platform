@@ -28,12 +28,7 @@ from pydantic import ValidationError
 
 from data_tools.auto_download import ensure_backtest_data
 from runner.approval_gate import require_generated_strategy_approval
-from runner.backtest_grid import (
-    DEFAULT_OUTPUT_DIR,
-    parse_csv_list,
-    parse_params,
-    run_backtest_grid,
-)
+from runner.backtest_grid import DEFAULT_OUTPUT_DIR, parse_csv_list, parse_params, run_backtest_grid
 from runner.backtest_matrix import MATRIX_OUTPUT_DIR, run_backtest_matrix
 from runner.daily_equity import (
     EQUITY_RESOLUTIONS,
