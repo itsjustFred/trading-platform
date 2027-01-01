@@ -13,6 +13,7 @@ from typing import Any
 
 import pandas as pd
 
+from runner.daily_equity import align_to_common_days
 from runner.stats import compute_stats
 from shared.models import EquityPoint, resolve_defined_stat
 
@@ -65,7 +66,13 @@ def pearson_correlation(x: list[float], y: list[float]) -> float:
 def _align_series(
     series_a: list[list], series_b: list[list]
 ) -> tuple[list[str], list[float], list[float]]:
-    """Align two [time, value] series to common timestamps."""
+    """Align two [time, value] series to common timestamps.
+
+    The viewer's times are Unix seconds. Curves of which one is daily are
+    matched by UTC day, see ``runner/daily_equity.py::align_to_common_days``.
+    """
+    if all(isinstance(time, (int, float)) for time, _ in [*series_a, *series_b]):
+        series_a, series_b = align_to_common_days([series_a, series_b])
     dict_a = dict(series_a)
     dict_b = dict(series_b)
     common = sorted(set(dict_a.keys()) & set(dict_b.keys()))

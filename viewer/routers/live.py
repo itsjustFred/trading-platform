@@ -3,6 +3,7 @@
 from __future__ import annotations
 
 import asyncio
+import gzip
 import json
 import math
 from datetime import (
@@ -17,11 +18,13 @@ from fastapi import (
     HTTPException,
     Query,
     Request,
+    Response,
 )
 from sqlmodel import SQLModel
 
 from live_runner.accounts_store import (
     list_live_balances,
+    read_live_balance_curve,
     upsert_live_accounts,
 )
 from live_runner.broker_order_conflicts import (
@@ -1800,6 +1803,51 @@ async def get_live_balances(
             }
         )
     return {"account_id": account_id, "series": series}
+
+def _live_balance_curve_body(account_id: str, after: str | None, *, compress: bool) -> bytes:
+    curve = read_live_balance_curve(account_id, after)
+    seconds, balances, equities = (
+        list(zip(*curve.rows, strict=True))[:3] if curve.rows else ((), (), ())
+    )
+    body = json.dumps(
+        {
+            "account_id": account_id,
+            "continues": curve.continues,
+            "cursor": curve.cursor,
+            "time": seconds,
+            "balance": balances,
+            "equity": equities,
+        },
+        allow_nan=False,
+        separators=(",", ":"),
+    ).encode()
+    # Level 4: a third of the time of level 9 for 3 % more bytes.
+    return gzip.compress(body, 4) if compress else body
+
+
+@router.get("/api/live/balances/{account_id}/curve")
+async def get_live_balance_curve(
+    request: Request,
+    account_id: str,
+    after: str | None = Query(
+        None,
+        max_length=200,
+        description=(
+            "The `cursor` of an earlier answer: return only newer snapshots. "
+            "`continues` is false when the answer is the whole history again."
+        ),
+    ),
+) -> Response:
+    """Every balance snapshot as columns, built and compressed outside the event loop."""
+    _log_live_endpoint_request(
+        "/api/live/balances/{account_id}/curve",
+        account_id=account_id,
+    )
+    compress = "gzip" in request.headers.get("accept-encoding", "")
+    body = await asyncio.to_thread(_live_balance_curve_body, account_id, after, compress=compress)
+    headers = {"Vary": "Accept-Encoding"} | ({"Content-Encoding": "gzip"} if compress else {})
+    return Response(body, media_type="application/json", headers=headers)
+
 
 @router.get("/api/live/trades/{account_id}")
 async def get_live_trades(account_id: str) -> dict[str, Any]:

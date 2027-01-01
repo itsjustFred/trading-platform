@@ -2873,6 +2873,8 @@ async def run_backtest(payload: _vh.BacktestRunRequest) -> dict[str, Any]:
         "parameters": dict(params),
         **cost_fields,
         "rules": rules_payload,
+        "equity_resolution": payload.equity_resolution,
+        "keep_indicators": payload.keep_indicators,
     }
     _vh._update_task_fields(
         task_id,
@@ -2886,6 +2888,12 @@ async def run_backtest(payload: _vh.BacktestRunRequest) -> dict[str, Any]:
     )
 
     job_spec_file: str | None = None
+    # Both dispatch commands spell these the same way; the defaults are the
+    # child's own and stay off the command line.
+    storage_args = [
+        *(["--equity-resolution", "full"] if payload.equity_resolution == "full" else []),
+        *(["--keep-indicators"] if payload.keep_indicators else []),
+    ]
 
     def _build_command(env: dict[str, str]) -> list[str]:
         env["PYTHONUNBUFFERED"] = "1"
@@ -2927,6 +2935,7 @@ async def run_backtest(payload: _vh.BacktestRunRequest) -> dict[str, Any]:
             cmd.extend(["--intrabar-resolution", modeling_resolution])
         if rules_payload is not None:
             cmd.extend(["--rules", json.dumps(rules_payload)])
+        cmd.extend(storage_args)
         _vh._update_task_fields(task_id, command=list(cmd))
         return cmd
 
@@ -2997,6 +3006,7 @@ async def run_backtest(payload: _vh.BacktestRunRequest) -> dict[str, Any]:
             "--strategies-dir",
             str(_vh.STRATEGIES_DIR),
             "--progress-stdout",
+            *storage_args,
         ]
         _vh._update_task_fields(task_id, command=list(cmd))
         return cmd

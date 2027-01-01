@@ -65,3 +65,9 @@ test("auto-detected lines are drawn on the symbol they were computed for only", 
   // Series the run recorded itself are not judged here.
   assert.equal(indicatorFitsSymbol({}, "EURUSD", "XAUUSD"), true);
 });
+
+test("a recorded series is drawn on its own symbol only", () => {
+  const recorded = { style: { symbol: "EURUSD" } };
+  assert.equal(indicatorFitsSymbol(recorded, "eurusd", "XAUUSD"), true);
+  assert.equal(indicatorFitsSymbol(recorded, "XAUUSD", "XAUUSD"), false);
+});

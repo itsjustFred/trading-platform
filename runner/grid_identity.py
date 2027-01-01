@@ -65,8 +65,10 @@ GRID_IDENTITY_VERSION = 1
 #: 4: the shared-equity replay floors ``broker_volume`` sizes once (#806).
 #: 5: a next-open signal exit on bid/ask data no longer pays the fallback bps
 #:    on top of the quoted spread (#884).
+#: 6: max drawdown is measured per bar, not on daily closes, for a run that is
+#:    flat for more than four days (#960).
 #: Unversioned (pre-#113) artifacts carry no value and therefore never match.
-ACCOUNTING_VERSION = 5
+ACCOUNTING_VERSION = 6
 
 #: Where the identity lives inside a persisted ``BacktestResult``.
 GRID_IDENTITY_KEY = "grid_identity"

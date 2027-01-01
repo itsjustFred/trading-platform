@@ -229,6 +229,8 @@ def test_grid_matches_the_local_run(tmp_path, data_root, actions) -> None:
         dropped = {"pending_entry_orders"}
         assert got.stats == {k: v for k, v in want.stats.items() if k not in dropped}
         assert got.meta.data["daily_equity_curve"] == want.meta.data["daily_equity_curve"]
+        # Its curve is daily, its stats are not from it: nothing may recompute them.
+        assert got.meta.data["equity_storage"] == {"resolution": "daily"}
         for field in ("id", "engine", "strategies", "backtest_start", "backtest_end",
                       "initial_capital", "parameters", "signal_exit_fill"):
             assert getattr(got.meta, field) == getattr(want.meta, field), field

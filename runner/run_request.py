@@ -74,6 +74,8 @@ class EngineRunRequest:
     #: default and reproduces legacy behaviour exactly; a plain mapping is
     #: validated into :class:`BacktestRuleSet` like ``BacktestConfig`` does.
     rules: BacktestRuleSet | Mapping[str, Any] | None = None
+    #: ``BacktestConfig.keep_indicators``: return the indicator series too.
+    keep_indicators: bool = False
 
 
 def check_engine_applies_rules(
@@ -203,6 +205,7 @@ def build_backtest_config(
         data_source=request.data_source,
         parameters=dict(request.parameters),
         rules=rules,
+        keep_indicators=request.keep_indicators,
     )
 
 

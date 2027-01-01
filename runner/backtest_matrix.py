@@ -43,6 +43,7 @@ from runner.backtest_grid import (
     refuse_loader_in_subprocess,
     run_backtest_grid,
 )
+from runner.daily_equity import check_equity_resolution
 from runner.engines.base import (
     resolve_legacy_max_position_kwarg,
     resolve_strategy_parameters,
@@ -420,6 +421,7 @@ def _run_strategy_matrix_cell(
     keep_indicators: bool,
     rules: BacktestRuleSet | None = None,
     load_result: CellResultLoader | None = None,
+    equity_resolution: str = "daily",
 ) -> dict[str, Any]:
     strategy_engine = engine or entry.engine
     require_generated_strategy_approval(str(entry.file_path))
@@ -449,6 +451,7 @@ def _run_strategy_matrix_cell(
         keep_indicators=keep_indicators,
         rules=rules,
         load_result=load_result,
+        equity_resolution=equity_resolution,
     )
     (strategy_output_dir / "grid_summary.json").write_text(
         json.dumps(summary, indent=2, ensure_ascii=False),
@@ -625,6 +628,7 @@ def run_backtest_matrix(
     max_position_pct: float | None = None,
     rules: RuleSetInput = None,
     load_result: CellResultLoader | None = None,
+    equity_resolution: str = "daily",
 ) -> dict[str, Any]:
     """Run every selected strategy over the symbol/timeframe grid.
 
@@ -639,6 +643,7 @@ def run_backtest_matrix(
     ``load_result`` is handed on too: see ``run_backtest_grid``.
     """
     refuse_loader_in_subprocess(load_result, use_subprocess)
+    check_equity_resolution(equity_resolution)
     rule_set = normalize_rule_set(rules)
     max_position_exposure_pct = resolve_legacy_max_position_kwarg(
         max_position_exposure_pct,
@@ -763,6 +768,7 @@ def run_backtest_matrix(
             "use_subprocess": use_subprocess,
             "save_sqlite": save_sqlite,
             "keep_indicators": keep_indicators,
+            "equity_resolution": equity_resolution,
             "rules": rule_set,
             "load_result": load_result,
         }

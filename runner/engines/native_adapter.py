@@ -41,7 +41,12 @@ from runner.stats import datasets_meta
 from shared import ohlcv_store
 from shared.constants import DATA_DIR
 from shared.loss_breaker import LossBreakerLimits
-from shared.models import BacktestMeta, BacktestResult, backtest_duration_days
+from shared.models import (
+    BacktestMeta,
+    BacktestResult,
+    IndicatorSeries,
+    backtest_duration_days,
+)
 from shared.strategy_registry import engine_dead_signal_keys_for_path
 
 TIMEFRAME_ORDER = contract.TIMEFRAME_ORDER
@@ -335,6 +340,7 @@ class NativeAdapter(EngineAdapter):
             pass_index += 1
             all_trades: list[Any] = []
             all_drawings: list[dict[str, Any]] = []
+            all_indicators: list[IndicatorSeries] = []
             # #130: the slippage model each symbol's engine resolved —
             # recorded in run metadata regardless of which model won.
             slippage_models: dict[str, dict[str, Any]] = {}
@@ -619,6 +625,12 @@ class NativeAdapter(EngineAdapter):
                 all_drawings.extend(
                     _normalize_drawings(symbol_result.drawings, symbol=symbol)
                 )
+                if config.keep_indicators:
+                    # Symbols share the strategy's series names; the chart
+                    # needs to know whose prices a line belongs to.
+                    for series in symbol_result.indicators:
+                        series.style = {**series.style, "symbol": symbol}
+                        all_indicators.append(series)
 
             all_trades.sort(key=lambda trade: (trade.entry_time, trade.id))
             for index, trade in enumerate(all_trades, start=1):
@@ -795,6 +807,7 @@ class NativeAdapter(EngineAdapter):
             meta=meta,
             trades=all_trades,
             equity_curve=equity_curve,
+            indicators=all_indicators,
             drawings=all_drawings,
         )
         # #528: the contract publishes pending-entry lifecycle counts on

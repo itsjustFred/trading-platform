@@ -200,6 +200,30 @@ test("prices carry no currency sign and unknown values show a dash", () => {
   assert.equal(formatR(null), "—");
 });
 
+test("chart formatters pin the en-US output the cached Intl.NumberFormat must keep", () => {
+  // Expected strings are what Number.prototype.toLocaleString("en-US", …)
+  // produced before the formatters were cached; a regression shows up here.
+  for (const decimals of [0, 1, 2, 5, 8]) {
+    assert.equal(
+      formatChartPrice(-0, decimals),
+      decimals === 0 ? "-0" : `-0.${"0".repeat(decimals)}`,
+      `decimals=${decimals}`,
+    );
+  }
+  assert.equal(formatChartPrice(123456789.123456, 2), "123,456,789.12");
+  assert.equal(formatChartPrice(123456789.123456, 5), "123,456,789.12346");
+  assert.equal(formatChartPrice(1.005, 8), "1.00500000");
+  assert.equal(formatChartPrice(1e21, 2), "1,000,000,000,000,000,000,000.00");
+  assert.equal(formatChartPrice(null, 5), "—");
+  assert.equal(formatChartPrice(Number.NaN, 5), "—");
+  assert.equal(formatSignedMoney(-0), "+$0.00");
+  assert.equal(formatSignedMoney(-1234567.891), "−$1,234,567.89");
+  assert.equal(formatSignedMoney(0.004), "+$0.00");
+  assert.equal(formatSignedMoney(1e21), "+$1,000,000,000,000,000,000,000.00");
+  assert.equal(formatSignedMoney(-1e-7), "−$0.00");
+  assert.equal(formatSignedMoney(Number.NaN), "—");
+});
+
 test("times are shown in UTC", () => {
   assert.equal(formatUtcTime(1_538_611_200), "2018-10-04 00:00 UTC");
   assert.equal(formatAxisUtc(1_538_611_200 + 3600 * 5 + 60 * 7), "2018-10-04 05:07");
