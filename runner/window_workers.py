@@ -28,7 +28,7 @@ import threading
 import time
 from collections.abc import Iterator, Sequence
 from concurrent.futures import Future, ThreadPoolExecutor
-from contextlib import contextmanager
+from contextlib import contextmanager, suppress
 from dataclasses import dataclass
 from pathlib import Path
 from typing import IO, Any, Protocol
@@ -405,11 +405,22 @@ def _answer(run: Measurable, recorder: _Recorder) -> MeasuredRun | None:
     return MeasuredRun(pickle.dumps(outcome), dict(routing), logs)
 
 
+def _give_way() -> None:
+    """Put the live daemon and everything else on this machine first."""
+    os.nice(WORKER_NICENESS)
+    # When memory runs out, Linux ends the process with the highest score. A lost
+    # worker costs one repeated backtest.
+    score = Path("/proc/self/oom_score_adj")
+    with suppress(OSError):
+        raised = int(score.read_text(encoding="ascii")) + 500
+        score.write_text(str(min(1000, raised)), encoding="ascii")
+
+
 def main() -> None:
     # Strategy code may print: keep the answers on a descriptor of their own.
     answers = os.fdopen(os.dup(sys.stdout.fileno()), "wb")
     os.dup2(sys.stderr.fileno(), sys.stdout.fileno())
-    os.nice(WORKER_NICENESS)
+    _give_way()
     requests = sys.stdin.buffer
     log_level = pickle.load(requests)  # noqa: S301 - the parent's pipe
 

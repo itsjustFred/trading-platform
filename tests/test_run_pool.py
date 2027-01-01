@@ -8,7 +8,9 @@ import pickle
 import subprocess
 import sys
 import threading
+from functools import partial
 from pathlib import Path
+from types import SimpleNamespace
 from typing import Any
 
 import pytest
@@ -312,3 +314,18 @@ def test_a_portfolio_of_specs_passes_the_number_on(
 
     assert received["max_workers"] == 3
     assert set(received) <= set(inspect.signature(rjob.run_jobs).parameters)
+
+
+def test_linux_ends_a_worker_before_the_live_daemon_when_memory_runs_out(
+    monkeypatch: pytest.MonkeyPatch, tmp_path: Path
+) -> None:
+    """A lost worker costs one repeated backtest, a lost daemon leaves trades alone."""
+    score = Path("/proc/self/oom_score_adj")
+    read = SimpleNamespace(measure=partial(score.read_text, "ascii"))
+    opened = record_pools(monkeypatch, tmp_path)
+
+    with window_workers.open_pool(2, 2) as pool:
+        worker_score = pool.start([read])[0].outcome()
+
+    assert opened[0].answers[0] is not None
+    assert int(worker_score) == min(1000, int(score.read_text("ascii")) + 500)
