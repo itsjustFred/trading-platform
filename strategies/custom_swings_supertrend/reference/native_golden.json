@@ -5,7 +5,7 @@
       "avg_loser": -544.29,
       "avg_winner": 710.51,
       "cagr": -0.100371,
-      "calmar_ratio": -2.9594,
+      "calmar_ratio": -2.9111,
       "daily_return_count": 91,
       "daily_returns": [
         {
@@ -470,10 +470,10 @@
       "losers": 10,
       "max_consecutive_losses": 5,
       "max_consecutive_wins": 2,
-      "max_drawdown_duration": 81,
-      "max_drawdown_pct": -0.033916,
+      "max_drawdown_duration": 1312,
+      "max_drawdown_pct": -0.034479,
       "max_drawdown_realized_pct": -0.033916,
-      "p_value": 0.770708,
+      "p_value": 0.770675,
       "pending_entry_fill_bar_fallback": 0,
       "pending_entry_orders": {
         "cancelled": 0,
@@ -485,12 +485,12 @@
         "XAUUSD": "bid_ask"
       },
       "profit_factor": 0.5222,
-      "psr": 0.2442,
+      "psr": 0.2443,
       "risk_free_rate": 0.0,
       "ruin_time": null,
       "ruined": false,
-      "sharpe_ratio": -1.457,
-      "sortino_ratio": -2.2092,
+      "sharpe_ratio": -1.468,
+      "sortino_ratio": -2.2261,
       "total_pnl": -2600.85,
       "total_return": -0.026009,
       "total_trades": 14,
@@ -1253,6 +1253,12 @@
       "1h"
     ],
     "version": 1
+  },
+  "regenerated": {
+    "date": "2026-12-28",
+    "reason": "Max drawdown is measured per bar instead of on daily closes for a run that is flat for more than four days (#960)",
+    "trades_after": 14,
+    "trades_before": 14
   },
   "slice": {
     "end": "2023-04-01",

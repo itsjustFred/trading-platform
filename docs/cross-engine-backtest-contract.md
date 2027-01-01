@@ -851,6 +851,15 @@ consumers must account for the different curve basis of stored
 - `stats.daily_returns` / `meta.data["daily_equity_curve"]` are derived from
   the same curve (`runner/daily_equity.py`), never from the closed-trade ledger
   next to an MTM curve.
+- `runner/daily_equity.py::attach_daily_equity` keeps the per-bar curve only when
+  nothing is missing from it. A gap of more than four days with equal equity at
+  both ends and no open trade is a thinned stretch and counts as observed (#960).
+  When the curve is replaced by a daily one, max drawdown is measured on daily
+  closes and `meta.data["engine_curve_rejected"]` names the reason: `gap`,
+  `too_few_days`, `window_not_covered`, `outside_window`, `too_few_points`,
+  `not_in_time_order`, `unreadable`, `ends_before_last_exit` or
+  `final_equity_differs`. Artifacts
+  saved before #960 lack the key even when their curve was replaced.
 
 **Headline vs balance drawdown (MT5 reports both).** `max_drawdown_pct` is the
 *equity* drawdown on the MTM curve. `max_drawdown_realized_pct` (extras) is the
