@@ -1,9 +1,9 @@
 name: ci
 
 on:
-  push:
-    branches: [main]
   pull_request:
+  # Pushes to main and the nightly run come through ci-main.yml.
+  workflow_call:
   workflow_dispatch:
 
 permissions:
@@ -175,9 +175,10 @@ jobs:
           fi
           # Exit 3 is a download failure with no usable cache. On pull requests
           # (and workflow_dispatch) that warns and skips the real-data tests;
-          # on push to main the slice is required, so the step - and the job -
-          # fails instead.
-          if [ "$status" -eq 3 ] && [ "${{ github.event_name }}" != "push" ]; then
+          # on push to main and in the nightly run the slice is required, so the
+          # step - and the job - fails instead.
+          if [ "$status" -eq 3 ] && [ "${{ github.event_name }}" != "push" ] \
+            && [ "${{ github.event_name }}" != "schedule" ]; then
             echo "::warning::Dukascopy real-data slice download failed; the differential real-data tests will skip."
             echo "download_failed=true" >> "$GITHUB_OUTPUT"
             exit 0
@@ -194,20 +195,44 @@ jobs:
       - name: Tests
         env:
           REQUIRE_REAL_DATA_SLICE: ${{ steps.fetch-slice.outputs.download_failed == 'true' && '0' || '1' }}
-        # `python -m pytest` puts the checkout on sys.path, which `-p` needs to
-        # find the split plugin.
-        # test_full_roster runs scripts/gate-tests.sh; the "Harness gates" step in
-        # the gates job already runs that script, so running it here only repeats it.
+        # One pytest process per core, each in its own copy of the checkout
+        # (scripts/ci/pytest_lanes.py). `python -m pytest` there puts the copy on
+        # sys.path, which `-p` needs to find the split plugin.
+        # The "Harness gates" step in the gates job runs scripts/gate-tests.sh. What
+        # that script runs is left out here, because it would only run twice:
+        # test_full_roster (the script itself) and the test files it names.
+        # tests/test_ci_pytest_split.py pins that each of them is still run there.
         run: >-
-          uv run --no-sync --no-build python -m pytest -q -p no:cacheprovider -m "not slow"
+          uv run --no-sync --no-build python -m scripts.ci.pytest_lanes --lanes "$(nproc)"
+          --junitxml pytest-junit-${{ matrix.part }}.xml --
+          -q -p no:cacheprovider -m "not slow"
           -p scripts.ci.pytest_split --ci-split ${{ matrix.part }}/${{ strategy.job-total }}
           --ignore=tests/strategies --deselect=tests/test_gate_tests_harness.py::test_full_roster
-          --junitxml=pytest-junit-${{ matrix.part }}.xml
+          --ignore=tests/test_script_import_origin.py --ignore=tests/test_safe_path.py
+          --ignore=tests/test_suite_isolation.py
       - name: Upload the JUnit report
         uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7.0.2
         with:
           name: pytest-junit-${{ matrix.part }}
           path: pytest-junit-${{ matrix.part }}.xml
+          if-no-files-found: error
+          overwrite: true
+          retention-days: 7
+      # Names the files this run tested, so that the push which merges them does not
+      # run the same checks again (ci-main.yml). It counts only if the whole run
+      # passed; a run that had to skip the real-data slice tests must not count.
+      - name: Record the tested files
+        id: tree
+        if: matrix.part == 1 && steps.fetch-slice.outputs.download_failed != 'true'
+        run: |
+          git rev-parse 'HEAD^{tree}' > tested-tree.txt
+          echo "hash=$(cat tested-tree.txt)" >> "$GITHUB_OUTPUT"
+      - name: Upload the record of the tested files
+        if: matrix.part == 1 && steps.fetch-slice.outputs.download_failed != 'true'
+        uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7.0.2
+        with:
+          name: ci-tested-tree-${{ steps.tree.outputs.hash }}
+          path: tested-tree.txt
           if-no-files-found: error
           overwrite: true
           retention-days: 7

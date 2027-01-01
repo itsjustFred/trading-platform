@@ -16,21 +16,36 @@ and the last one wins. Nothing in the store arbitrates that.
 
 from __future__ import annotations
 
+import hashlib
 import json
 import math
+from collections.abc import (
+    Collection,
+    Iterable,
+    Iterator,
+    Sequence,
+)
+from itertools import islice
 from pathlib import Path
 from typing import (
     Any,
+    NamedTuple,
 )
 
 from sqlalchemy import (
-    TextClause,
     delete,
     func,
+    insert,
     text,
 )
+from sqlalchemy import (
+    select as select_columns,
+)
+from sqlalchemy.orm import defer
+from sqlalchemy.orm.attributes import set_committed_value
 from sqlmodel import (
     Session,
+    col,
     select,
 )
 
@@ -49,10 +64,12 @@ from shared.db.models import (
 from shared.logging import get_logger
 from shared.models import (
     LEGACY_SIGNAL_EXIT_FILL,
+    VALID_DIRECTIONS,
     BacktestMeta,
     BacktestResult,
     IndicatorSeries,
     Trade,
+    TradeContractError,
     TradeExit,
     resolve_defined_stat,
 )
@@ -199,6 +216,86 @@ def _take_write_lock(session: Session) -> None:
     session.connection().exec_driver_sql(_SQLITE_BEGIN_IMMEDIATE)
 
 
+#: Rows per ``executemany`` batch when the child tables of a backtest are
+#: written. One statement per chunk instead of one per row; the chunk bound
+#: keeps the pending rows few for a backtest with 100k+ children.
+_BULK_INSERT_CHUNK = 1000
+
+
+def _bulk_insert(session: Session, model: Any, rows: Iterable[dict[str, Any]]) -> None:
+    """INSERT ``rows`` into ``model``'s table in batches.
+
+    Rows are plain dicts, because building one model object per row costs more
+    than the insert. A dict must name every column except the primary key,
+    which SQLite assigns in row order: a column the model gains later raises
+    here instead of being stored empty.
+    """
+    table = model.__table__
+    expected = {column.name for column in table.columns if not column.primary_key}
+    statement = insert(table)
+    pending = iter(rows)
+    while chunk := list(islice(pending, _BULK_INSERT_CHUNK)):
+        for row in chunk:
+            if row.keys() != expected:
+                raise ValueError(
+                    f"{table.name}: row columns do not match the table: "
+                    f"{sorted(expected ^ row.keys())}"
+                )
+        session.execute(statement, chunk)
+
+
+def _trade_rows(backtest_id: str, result: BacktestResult) -> Iterator[dict[str, Any]]:
+    for trade in result.trades:
+        exit_reason = trade.exit_reason
+        if exit_reason is None and trade.exits:
+            exit_reason = trade.exits[-1].reason
+        yield {
+            "backtest_id": backtest_id,
+            "trade_nr": trade.id,
+            "symbol": trade.symbol,
+            "direction": trade.direction,
+            "entry_time": trade.entry_time,
+            "entry_price": trade.entry_price,
+            "quantity": trade.quantity,
+            "position_size": trade.position_size,
+            "risk_amount": trade.risk_amount,
+            "risk_percent": trade.risk_percent,
+            "exits": [exit_item.to_dict() for exit_item in trade.exits],
+            "pnl": trade.pnl,
+            "pnl_pct": trade.pnl_pct,
+            "fees": trade.fees,
+            "net_pnl": trade.net_pnl,
+            "r_multiple": trade.r_multiple,
+            "mae": trade.mae,
+            "mfe": trade.mfe,
+            "holding_bars": trade.holding_bars,
+            "exit_reason": exit_reason,
+            "meta": trade.meta,
+            "tags": trade.tags,
+        }
+
+
+def _equity_rows(backtest_id: str, result: BacktestResult) -> Iterator[dict[str, Any]]:
+    for point in result.equity_curve:
+        yield {"backtest_id": backtest_id, "time": point.time, "equity": point.equity}
+
+
+def _drawing_rows(backtest_id: str, result: BacktestResult) -> Iterator[dict[str, Any]]:
+    for drawing in result.drawings:
+        payload = dict(drawing)
+        yield {
+            "backtest_id": backtest_id,
+            "trade_nr": payload.get("trade_nr"),
+            "type": str(payload.get("type", "")),
+            "data": payload,
+        }
+
+
+def _indicator_rows(backtest_id: str, result: BacktestResult) -> Iterator[dict[str, Any]]:
+    for idx, indicator in enumerate(result.indicators):
+        yield {"backtest_id": backtest_id, "series_nr": idx, "data": indicator.to_dict()}
+
+
 def save_result_to_sqlite(
     result: BacktestResult, *, only_if_absent: bool = False
 ) -> bool:
@@ -273,60 +370,17 @@ def save_result_to_sqlite(
             equity_curve=[point.to_dict() for point in result.equity_curve],
         )
         session.merge(backtest_record)
+        # Flush the parent row before the children: the ORM path used to rely
+        # on flush-at-commit topological sorting to order the backtests INSERT
+        # ahead of the trades/equity/drawing/indicator rows. Bulk inserts go
+        # straight to the driver, so the parent must be physically present
+        # first (foreign_keys=ON). Still one transaction, still one commit.
+        session.flush()
 
-        for trade in result.trades:
-            exit_reason = trade.exit_reason
-            if exit_reason is None and trade.exits:
-                exit_reason = trade.exits[-1].reason
-            session.add(
-                TradeRecord(
-                    backtest_id=backtest_id,
-                    trade_nr=trade.id,
-                    symbol=trade.symbol,
-                    direction=trade.direction,
-                    entry_time=trade.entry_time,
-                    entry_price=trade.entry_price,
-                    quantity=trade.quantity,
-                    position_size=trade.position_size,
-                    risk_amount=trade.risk_amount,
-                    risk_percent=trade.risk_percent,
-                    exits=[exit_item.to_dict() for exit_item in trade.exits],
-                    pnl=trade.pnl,
-                    pnl_pct=trade.pnl_pct,
-                    fees=trade.fees,
-                    net_pnl=trade.net_pnl,
-                    r_multiple=trade.r_multiple,
-                    mae=trade.mae,
-                    mfe=trade.mfe,
-                    holding_bars=trade.holding_bars,
-                    exit_reason=exit_reason,
-                    meta=trade.meta,
-                    tags=trade.tags,
-                )
-            )
-
-        for point in result.equity_curve:
-            session.add(EquityPoint(backtest_id=backtest_id, time=point.time, equity=point.equity))
-
-        for drawing in result.drawings:
-            drawing_payload = dict(drawing)
-            session.add(
-                DrawingRecord(
-                    backtest_id=backtest_id,
-                    trade_nr=drawing_payload.get("trade_nr"),
-                    type=str(drawing_payload.get("type", "")),
-                    data=drawing_payload,
-                )
-            )
-
-        for idx, indicator in enumerate(result.indicators):
-            session.add(
-                IndicatorRecord(
-                    backtest_id=backtest_id,
-                    series_nr=idx,
-                    data=indicator.to_dict(),
-                )
-            )
+        _bulk_insert(session, TradeRecord, _trade_rows(backtest_id, result))
+        _bulk_insert(session, EquityPoint, _equity_rows(backtest_id, result))
+        _bulk_insert(session, DrawingRecord, _drawing_rows(backtest_id, result))
+        _bulk_insert(session, IndicatorRecord, _indicator_rows(backtest_id, result))
 
         session.commit()
     return True
@@ -771,27 +825,63 @@ def list_backtest_metadata_rows() -> list[dict[str, Any]]:
         .subquery()
     )
     with get_session() as session:
+        # One read snapshot: a row deleted after the list still has its curve below.
+        session.connection().exec_driver_sql("BEGIN")
         rows = session.exec(
             select(BacktestRecord, trade_counts.c.trade_count)
             .outerjoin(trade_counts, trade_counts.c.backtest_id == BacktestRecord.id)
+            .options(*_without_columns(BacktestRecord.equity_curve, BacktestRecord.parameters))
             .order_by(BacktestRecord.created_at.desc(), BacktestRecord.id.desc())
         ).all()
+        pairs = [
+            (backtest, trade_count)
+            for backtest, trade_count in map(_extract_backtest_and_trade_count, rows)
+            if backtest is not None
+        ]
+        _load_curves_of_unflagged(session, [backtest for backtest, _count in pairs])
 
-    payload: list[dict[str, Any]] = []
-    for row in rows:
-        backtest, trade_count = _extract_backtest_and_trade_count(row)
-        if backtest is None:
-            continue
-        payload.append(_backtest_metadata_payload(backtest, trade_count))
-    return payload
+    return [_backtest_metadata_payload(backtest, count) for backtest, count in pairs]
 
+
+def _without_columns(*columns: Any) -> list[Any]:
+    """Query options that leave these (large) columns of the rows unread."""
+    return [defer(column, raiseload=True) for column in columns]
+
+
+def _load_curves_of_unflagged(session: Session, backtests: list[BacktestRecord]) -> None:
+    """Read the stored curve of the backtests whose ruin only the curve can tell.
+
+    See :func:`_backtest_is_ruined`: rows saved since the flag exists never need
+    their curve for the list.
+    """
+    unflagged = {
+        backtest.id: backtest
+        for backtest in backtests
+        if not isinstance((backtest.stats or {}).get("ruined"), bool)
+    }
+    ids = list(unflagged)
+    for start in range(0, len(ids), 500):
+        for backtest_id, curve in session.exec(
+            select(BacktestRecord.id, BacktestRecord.equity_curve).where(
+                col(BacktestRecord.id).in_(ids[start : start + 500])
+            )
+        ):
+            set_committed_value(unflagged[backtest_id], "equity_curve", curve)
 
 
 def list_backtest_fingerprint_rows() -> list[dict[str, Any]]:
     init_db()
     with get_session() as session:
         rows = session.exec(
-            select(BacktestRecord).order_by(BacktestRecord.created_at.desc(), BacktestRecord.id.desc())
+            select(BacktestRecord)
+            .options(
+                *_without_columns(
+                    BacktestRecord.equity_curve,
+                    BacktestRecord.parameters,
+                    BacktestRecord.stats,
+                )
+            )
+            .order_by(BacktestRecord.created_at.desc(), BacktestRecord.id.desc())
         ).all()
 
     payload: list[dict[str, Any]] = []
@@ -868,99 +958,63 @@ def load_backtest_equity_preview_map(
 
 
 
-def _equity_preview_query_params(
-    normalized_ids: list[str], normalized_limit: int
-) -> tuple[TextClause, dict[str, Any]]:
-    """Build the ranked/bucketed preview SQL and its bound parameters."""
-    params: dict[str, Any] = {"limit": normalized_limit}
-    placeholders: list[str] = []
-    for index, backtest_id in enumerate(normalized_ids):
-        param_name = f"id_{index}"
-        params[param_name] = backtest_id
-        placeholders.append(f":{param_name}")
+def _preview_positions(total: int, limit: int) -> list[int]:
+    """Which rows of a curve with ``total`` points a preview of ``limit`` shows.
 
-    if normalized_limit <= 1:
-        ranked_query = text(
-            f"""
-            WITH ranked AS (
-                SELECT
-                    backtest_id,
-                    time,
-                    equity,
-                    ROW_NUMBER() OVER (
-                        PARTITION BY backtest_id
-                        ORDER BY time DESC, id DESC
-                    ) AS row_number
-                FROM equity_points
-                WHERE backtest_id IN ({", ".join(placeholders)})
-            )
-            SELECT backtest_id, time, equity
-            FROM ranked
-            WHERE row_number = 1
-            ORDER BY time ASC, backtest_id ASC
-            """
-        )
-    else:
-        ranked_query = text(
-            f"""
-            WITH ordered AS (
-                SELECT
-                    backtest_id,
-                    time,
-                    equity,
-                    ROW_NUMBER() OVER (
-                        PARTITION BY backtest_id
-                        ORDER BY time ASC, id ASC
-                    ) AS row_number,
-                    COUNT(*) OVER (
-                        PARTITION BY backtest_id
-                    ) AS total_count
-                FROM equity_points
-                WHERE backtest_id IN ({", ".join(placeholders)})
-            ),
-            bucketed AS (
-                SELECT
-                    backtest_id,
-                    time,
-                    equity,
-                    row_number,
-                    total_count,
-                    CASE
-                        WHEN total_count <= :limit THEN row_number
-                        ELSE CAST(
-                            ((row_number - 1) * 1.0 * (:limit - 1)) / (total_count - 1)
-                            AS INTEGER
-                        ) + 1
-                    END AS bucket
-                FROM ordered
-            ),
-            picked AS (
-                SELECT
-                    backtest_id,
-                    time,
-                    equity,
-                    total_count,
-                    bucket,
-                    ROW_NUMBER() OVER (
-                        PARTITION BY backtest_id, bucket
-                        ORDER BY row_number ASC
-                    ) AS bucket_first_rank,
-                    ROW_NUMBER() OVER (
-                        PARTITION BY backtest_id, bucket
-                        ORDER BY row_number DESC
-                    ) AS bucket_last_rank
-                FROM bucketed
-            )
-            SELECT backtest_id, time, equity
-            FROM picked
-            WHERE total_count <= :limit
-               OR (bucket = :limit AND bucket_last_rank = 1)
-               OR (bucket != :limit AND bucket_first_rank = 1)
-            ORDER BY time ASC, backtest_id ASC
-            """
-        )
-    return ranked_query, params
+    All of a short curve. Otherwise the curve is cut into ``limit`` buckets:
+    the first row of each, and the last row of the last one.
+    """
+    if total <= limit:
+        return list(range(total))
+    if limit <= 1:
+        return [total - 1]
 
+    def bucket(position: int) -> int:
+        return int((position * 1.0 * (limit - 1)) / (total - 1))
+
+    positions: list[int] = []
+    for wanted in range(limit - 1):
+        position = wanted * (total - 1) // (limit - 1)
+        # The division above and the bucket's rounding can differ by one row.
+        while bucket(position) < wanted:
+            position += 1
+        positions.append(position)
+    return [*positions, total - 1]
+
+
+_EQUITY_PREVIEW_QUERY = text(
+    "SELECT time, equity FROM equity_points WHERE backtest_id = :id ORDER BY time, id"
+)
+
+_EQUITY_REVISIONS_QUERY = text(
+    """
+    SELECT ends.id, ends.first_id, ends.last_id, head.equity, tail.time, tail.equity
+    FROM (
+        SELECT
+            id,
+            (SELECT MIN(id) FROM equity_points WHERE backtest_id = backtests.id) AS first_id,
+            (SELECT MAX(id) FROM equity_points WHERE backtest_id = backtests.id) AS last_id
+        FROM backtests
+    ) AS ends
+    LEFT JOIN equity_points AS head ON head.id = ends.first_id
+    LEFT JOIN equity_points AS tail ON tail.id = ends.last_id
+    """
+)
+
+
+def load_backtest_equity_revisions() -> dict[str, tuple[Any, ...]]:
+    """A value per backtest that changes when its stored equity curve is replaced.
+
+    A save replaces all points of a curve, so the ids of the first and the last
+    point tell most replacements apart. SQLite can hand out the same ids again
+    after a delete, so the values stored there are part of it. A caller should
+    also compare the backtest's metadata: a new run changes its statistics.
+    Costs two index lookups per backtest, whatever the length of the curves.
+    """
+    init_db()
+    with get_session() as session:
+        rows = session.connection().execute(_EQUITY_REVISIONS_QUERY).all()
+    return {str(row[0]): tuple(row[1:]) for row in rows}
 
 
 def _equity_preview_row_fields(row: Any) -> tuple[str, str, Any] | None:
@@ -1013,14 +1067,13 @@ def load_backtest_equity_preview_points_map(
     normalized_limit = max(1, min(normalized_limit, 200))
 
     init_db()
-    ranked_query, params = _equity_preview_query_params(normalized_ids, normalized_limit)
-
-    with get_session() as session:
-        rows = session.exec(ranked_query, params=params).all()
-
     previews: dict[str, list[EquityPointModel]] = {backtest_id: [] for backtest_id in normalized_ids}
-    for row in rows:
-        _append_equity_preview_row(previews, row)
+    with get_session() as session:
+        connection = session.connection()
+        for backtest_id in previews:
+            rows = connection.execute(_EQUITY_PREVIEW_QUERY, {"id": backtest_id}).all()
+            for position in _preview_positions(len(rows), normalized_limit):
+                _append_equity_preview_row(previews, (backtest_id, *rows[position]))
 
     return previews
 
@@ -1030,43 +1083,80 @@ def _unwrap_model_row(row: Any) -> Any:
     if row is None:
         return None
     if hasattr(row, "_mapping"):
-        mapping = row._mapping
-        values = list(mapping.values())
-        return values[0] if values else None
+        if len(row) > 1:  # a column read: the row itself carries the fields
+            return row
+        return row[0] if row else None
     if isinstance(row, (tuple, list)):
         return row[0] if row else None
     return row
 
 
 
-def _load_backtest_child_rows(
-    session: Session, backtest_id: str
-) -> tuple[
-    list[TradeRecord],
-    list[EquityPoint],
-    list[DrawingRecord],
-    list[IndicatorRecord],
-]:
-    trade_rows = session.exec(
-        select(TradeRecord)
+#: Largest offset SQLite can bind.
+_SQLITE_MAX_INT = 2**63 - 1
+
+#: What :func:`load_backtest_result` can load besides the backtest row itself.
+BACKTEST_PARTS = frozenset({"trades", "equity_curve", "indicators", "drawings"})
+
+
+def _trade_rows_query(backtest_id: str) -> Any:
+    # Columns instead of model objects: building one tracked object per row
+    # costs more than the query itself.
+    return (
+        select_columns(*TradeRecord.__table__.columns)
         .where(TradeRecord.backtest_id == backtest_id)
         .order_by(TradeRecord.trade_nr.asc(), TradeRecord.id.asc())
-    ).all()
-    equity_rows = session.exec(
-        select(EquityPoint)
-        .where(EquityPoint.backtest_id == backtest_id)
-        .order_by(EquityPoint.time.asc(), EquityPoint.id.asc())
-    ).all()
-    drawing_rows = session.exec(
-        select(DrawingRecord)
-        .where(DrawingRecord.backtest_id == backtest_id)
-        .order_by(DrawingRecord.id.asc())
-    ).all()
-    indicator_rows = session.exec(
-        select(IndicatorRecord)
-        .where(IndicatorRecord.backtest_id == backtest_id)
-        .order_by(IndicatorRecord.series_nr.asc(), IndicatorRecord.id.asc())
-    ).all()
+    )
+
+
+def _refuse_stored_bad_direction(session: Session, backtest_id: str) -> None:
+    """Raise what building every trade would raise, without building them.
+
+    A reader that skips the trades must still treat a backtest that breaks the
+    Trade contract as unavailable.
+    """
+    direction = session.execute(
+        select_columns(TradeRecord.direction)
+        .where(TradeRecord.backtest_id == backtest_id)
+        .where(TradeRecord.direction.not_in(VALID_DIRECTIONS))
+        .order_by(TradeRecord.trade_nr.asc(), TradeRecord.id.asc())
+        .limit(1)
+    ).scalar_one_or_none()
+    if direction is not None:
+        raise TradeContractError(
+            f"direction must be one of {VALID_DIRECTIONS}, got {direction!r}"
+        )
+
+
+def _load_backtest_child_rows(
+    session: Session, backtest_id: str, parts: Collection[str] = BACKTEST_PARTS
+) -> tuple[Sequence[Any], Sequence[Any], Sequence[Any], Sequence[Any]]:
+    trade_rows: Sequence[Any] = []
+    equity_rows: Sequence[Any] = []
+    drawing_rows: Sequence[Any] = []
+    indicator_rows: Sequence[Any] = []
+    if "trades" in parts:
+        trade_rows = session.execute(_trade_rows_query(backtest_id)).all()
+    else:
+        _refuse_stored_bad_direction(session, backtest_id)
+    if "equity_curve" in parts:
+        equity_rows = session.execute(
+            select_columns(EquityPoint.time, EquityPoint.equity)
+            .where(EquityPoint.backtest_id == backtest_id)
+            .order_by(EquityPoint.time.asc(), EquityPoint.id.asc())
+        ).all()
+    if "drawings" in parts:
+        drawing_rows = session.execute(
+            select_columns(*DrawingRecord.__table__.columns)
+            .where(DrawingRecord.backtest_id == backtest_id)
+            .order_by(DrawingRecord.id.asc())
+        ).all()
+    if "indicators" in parts:
+        indicator_rows = session.execute(
+            select_columns(*IndicatorRecord.__table__.columns)
+            .where(IndicatorRecord.backtest_id == backtest_id)
+            .order_by(IndicatorRecord.series_nr.asc(), IndicatorRecord.id.asc())
+        ).all()
     return trade_rows, equity_rows, drawing_rows, indicator_rows
 
 
@@ -1148,14 +1238,10 @@ def _build_backtest_trades(trade_rows: list[Any]) -> list[Trade]:
 
 
 
-def _build_backtest_equity_curve(equity_rows: list[Any]) -> list[EquityPointModel]:
-    equity_curve = []
-    for raw_row in equity_rows:
-        row = _unwrap_model_row(raw_row)
-        if row is None:
-            continue
-        equity_curve.append(EquityPointModel(time=row.time, equity=row.equity))
-    return equity_curve
+def _build_backtest_equity_curve(
+    equity_rows: Sequence[tuple[str, float]],
+) -> list[EquityPointModel]:
+    return [EquityPointModel(time=time, equity=equity) for time, equity in equity_rows]
 
 
 
@@ -1207,7 +1293,136 @@ def _collect_backtest_data_payloads(raw_rows: list[Any]) -> list[dict[str, Any]]
 
 
 
-def load_backtest_result(backtest_id: str) -> BacktestResult | None:
+class BacktestChildSummary(NamedTuple):
+    """What a reader needs to know about child rows it did not load."""
+
+    trade_count: int
+    has_equity_curve: bool
+
+
+def load_backtest_child_summary(backtest_id: str) -> BacktestChildSummary | None:
+    """Counted by SQLite; ``None`` when the backtest has no stored row."""
+    init_db()
+    with get_session() as session:
+        if session.get(BacktestRecord, backtest_id) is None:
+            return None
+        trade_count = session.execute(
+            select_columns(func.count()).select_from(TradeRecord).where(
+                TradeRecord.backtest_id == backtest_id
+            )
+        ).scalar_one()
+        first_point = session.execute(
+            select_columns(EquityPoint.id).where(EquityPoint.backtest_id == backtest_id).limit(1)
+        ).first()
+    return BacktestChildSummary(int(trade_count), first_point is not None)
+
+
+#: Which stored content a backtest has: its own row without the copy of the curve (megabytes
+#: of JSON that the child rows hold too), and per child table the ids, sums and sizes.
+_BACKTEST_REVISION_QUERIES = (
+    text(
+        "SELECT {} FROM backtests WHERE id = :id".format(
+            ", ".join(
+                f'"{column.name}"'
+                for column in BacktestRecord.__table__.columns  # type: ignore[attr-defined]
+                if column.name != "equity_curve"
+            )
+        )
+    ),
+    text(
+        "SELECT count(*), min(id), max(id), min(entry_time), max(entry_time), sum(trade_nr), "
+        "total(entry_price), total(quantity), total(position_size), total(risk_amount), "
+        "total(risk_percent), total(pnl), total(pnl_pct), total(fees), total(net_pnl), "
+        "total(r_multiple), total(mae), total(mfe), total(holding_bars), sum(length(symbol)), "
+        "sum(direction = 'LONG'), sum(direction = 'SHORT'), sum(length(exit_reason)), "
+        "sum(length(exits)), sum(length(meta)), sum(length(tags)) "
+        "FROM trades WHERE backtest_id = :id"
+    ),
+    text(
+        "SELECT count(*), min(id), max(id), min(time), max(time), total(equity), "
+        "total(equity * equity) FROM equity_points WHERE backtest_id = :id"
+    ),
+)
+
+
+_BACKTEST_OVERLAY_QUERIES = (
+    text("SELECT id, trade_nr, type, data FROM drawings WHERE backtest_id = :id ORDER BY id"),
+    text("SELECT id, series_nr, data FROM indicators WHERE backtest_id = :id ORDER BY id"),
+)
+
+
+def load_backtest_overlay_revision(backtest_id: str) -> str:
+    """A hash of the stored drawings and indicators, which `load_backtest_revision` leaves out.
+
+    Reads their whole text, so every change counts, but parses none of it.
+    """
+    init_db()
+    digest = hashlib.sha256()
+    with get_session() as session:
+        connection = session.connection()
+        for query in _BACKTEST_OVERLAY_QUERIES:
+            for row in connection.execute(query, {"id": backtest_id}):
+                digest.update(repr(tuple(row)).encode())
+            digest.update(b"|")
+    return digest.hexdigest()
+
+
+def load_backtest_revision(backtest_id: str) -> str | None:
+    """A value that changes when the stored backtest changes; ``None`` without a stored row.
+
+    A save replaces all child rows and gets new ids, except after a delete, when SQLite can
+    hand out the same ones again: the sums are there for that and for edits by hand. Costs one
+    pass over the rows inside SQLite, without building a Python object per row.
+    """
+    init_db()
+    with get_session() as session:
+        connection = session.connection()
+        parts = [
+            tuple(row)
+            for query in _BACKTEST_REVISION_QUERIES
+            for row in connection.execute(query, {"id": backtest_id})
+        ]
+    if len(parts) < len(_BACKTEST_REVISION_QUERIES):
+        return None
+    return hashlib.sha256(repr(parts).encode()).hexdigest()
+
+
+def load_backtest_trades_page(backtest_id: str, *, offset: int, limit: int) -> list[Trade] | None:
+    """``load_backtest_result(backtest_id).trades[offset : offset + limit]``.
+
+    ``None`` when the backtest has no stored row. A trade that breaks the Trade
+    contract raises on every page, also on pages it is not part of.
+    """
+    init_db()
+    with get_session() as session:
+        if session.get(BacktestRecord, backtest_id) is None:
+            return None
+        _refuse_stored_bad_direction(session, backtest_id)
+        rows = session.execute(
+            _trade_rows_query(backtest_id).offset(min(offset, _SQLITE_MAX_INT)).limit(limit)
+        ).all()
+    return _build_backtest_trades(rows)
+
+
+def load_backtest_trade_symbols(backtest_id: str) -> list[str]:
+    """The symbols of the stored trades, sorted; without reading the trades."""
+    init_db()
+    with get_session() as session:
+        rows = session.execute(
+            select_columns(TradeRecord.symbol).where(TradeRecord.backtest_id == backtest_id).distinct()
+        ).all()
+    return sorted(symbol for (symbol,) in rows if symbol)
+
+
+def load_backtest_result(
+    backtest_id: str, *, parts: Collection[str] = BACKTEST_PARTS
+) -> BacktestResult | None:
+    """The stored backtest, ``None`` when it has no row.
+
+    A part left out of ``parts`` is not read and stays empty on the result.
+    Trades are the largest part next to the equity curve, so a reader of a
+    huge backtest should name what it needs.
+    """
     init_db()
     with get_session() as session:
         backtest = session.get(BacktestRecord, backtest_id)
@@ -1215,7 +1430,7 @@ def load_backtest_result(backtest_id: str) -> BacktestResult | None:
             return None
 
         trade_rows, equity_rows, drawing_rows, indicator_rows = _load_backtest_child_rows(
-            session, backtest_id
+            session, backtest_id, parts
         )
 
     trades = _build_backtest_trades(trade_rows)
@@ -1368,6 +1583,44 @@ def list_portfolios() -> list[PortfolioModel]:
             component.settings = settings
         payload.append(portfolio)
     return payload
+
+
+
+def load_portfolio_identities() -> dict[str, tuple[Any, ...]]:
+    """What tells stored portfolios apart, per id, without their large columns.
+
+    Name, creation time, capital and the components with their weights. Trades
+    and the combined equity are not read, so this costs about the same for a
+    portfolio of any size.
+    """
+    init_db()
+    with get_session() as session:
+        portfolio_rows = session.execute(
+            select_columns(
+                PortfolioRecord.id,
+                PortfolioRecord.name,
+                PortfolioRecord.created_at,
+                PortfolioRecord.account_capital,
+            )
+        ).all()
+        component_rows = session.execute(
+            select_columns(
+                PortfolioComponentRecord.portfolio_id,
+                PortfolioComponentRecord.id,
+                PortfolioComponentRecord.strategy_name,
+                PortfolioComponentRecord.symbol,
+                PortfolioComponentRecord.timeframe,
+                PortfolioComponentRecord.weight,
+                PortfolioComponentRecord.backtest_id,
+            ).order_by(PortfolioComponentRecord.id.asc())
+        ).all()
+    components: dict[str, list[tuple[Any, ...]]] = {}
+    for portfolio_id, *component in component_rows:
+        components.setdefault(portfolio_id, []).append(tuple(component))
+    return {
+        portfolio_id: (*fields, tuple(components.get(portfolio_id, ())))
+        for portfolio_id, *fields in portfolio_rows
+    }
 
 
 

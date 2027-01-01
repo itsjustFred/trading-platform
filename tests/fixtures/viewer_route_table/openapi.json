@@ -4603,6 +4603,18 @@
        "description": "Keep only this many finished tasks, the most recently created ones. Unfinished, interrupted and manual_required tasks are always returned. Omit for every task.",
        "title": "Finished Limit"
       }
+     },
+     {
+      "description": "Return `status_counts` with an empty task list.",
+      "in": "query",
+      "name": "counts_only",
+      "required": false,
+      "schema": {
+       "default": false,
+       "description": "Return `status_counts` with an empty task list.",
+       "title": "Counts Only",
+       "type": "boolean"
+      }
      }
     ],
     "responses": {

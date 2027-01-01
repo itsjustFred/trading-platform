@@ -214,6 +214,44 @@ def active_routing_payload() -> dict[str, Any]:
     return ledger.as_payload()
 
 
+@contextmanager
+def routing_delta() -> Iterator[dict[str, Any]]:
+    """What the active ledger counted inside the block, for :func:`replay_routing`.
+
+    The yielded dict is filled when the block ends without an error. It stays
+    empty when no ledger is active.
+    """
+    delta: dict[str, Any] = {}
+    ledger = _ACTIVE_LEDGER.get()
+    before = ledger.as_payload() if ledger is not None else None
+    yield delta
+    if ledger is None or before is None:
+        return
+    after = ledger.as_payload()
+    known = before["fallback_reasons"]
+    delta["job_spec"] = after["job_spec"] - before["job_spec"]
+    delta["fallback_reasons"] = {
+        reason: count - known.get(reason, 0)
+        for reason, count in after["fallback_reasons"].items()
+        if count > known.get(reason, 0)
+    }
+
+
+def replay_routing(delta: Mapping[str, Any]) -> None:
+    """Count a window run again whose outcome was reused, not run.
+
+    The published block says how many of a study's window runs took which
+    path; reusing an outcome must not change it.
+    """
+    ledger = _ACTIVE_LEDGER.get()
+    if ledger is None or not delta:
+        return
+    ledger.routed += delta["job_spec"]
+    for reason, count in delta["fallback_reasons"].items():
+        for _ in range(count):
+            ledger.record_legacy(reason)
+
+
 @dataclass(frozen=True)
 class WindowRoute:
     """The engine config for one window run, plus how it was built."""

@@ -1,6 +1,6 @@
 """A local stand-in for the GitHub REST endpoints the agent scripts call.
 
-``scripts/agents/post_comment.py`` speaks plain REST over urllib, so tests
+``.github/scripts/post_comment.py`` speaks plain REST over urllib, so tests
 point ``GITHUB_API_URL`` at this server instead of stubbing a ``gh`` binary.
 It serves the PR-head read (``GET .../pulls/{n}``), the issue-comment list
 and single-comment body reads the poster makes, and records every write

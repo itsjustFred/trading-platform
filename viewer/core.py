@@ -721,6 +721,16 @@ def _ohlcv_candidates(root: Path, symbol: str, timeframe: str) -> list[Path]:
     return paths
 
 
+def ohlcv_source_state(symbol: str, timeframe: str) -> _OHLCV_SOURCE_SIGNATURE | None:
+    """Path, change time and size of every file ``_load_ohlcv_df`` reads; ``None`` without one."""
+    root = ohlcv_store.store_root(DATA_DIR).resolve()
+    try:
+        stats = [(path, path.stat()) for path in _ohlcv_candidates(root, symbol, timeframe)]
+    except OSError:
+        return None
+    return tuple((str(path), stat.st_mtime_ns, stat.st_size) for path, stat in stats) or None
+
+
 def _parquet_row_count(path: Path) -> int:
     metadata = pq.ParquetFile(path).metadata
     if metadata is None:

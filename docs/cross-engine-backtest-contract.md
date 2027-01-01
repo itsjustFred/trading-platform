@@ -990,8 +990,10 @@ python -m scripts.fetch_differential_slice
 * `REQUIRE_REAL_DATA_SLICE=1` turns a missing slice into a test failure. On pull
   requests CI sets it only after the fetch step succeeds, so a Dukascopy
   download failure warns and skips the real-data scenarios instead of failing
-  the job; on push to main the fetch step fails on a download error, so the
-  slice is always required there. Locally a missing slice skips them with a
+  the job; on push to main and in the nightly run the fetch step fails on a
+  download error, so the slice is always required there. A push to main reuses
+  the pull request's result only if that run had the slice
+  (`scripts/ci/find_tested_tree.py`). Locally a missing slice skips them with a
   message naming the script.
 * A slice that is present but malformed (wrong row count, non-monotonic stamps,
   non-finite OHLC, `high < max(open, close)`, `low > min(open, close)`) always

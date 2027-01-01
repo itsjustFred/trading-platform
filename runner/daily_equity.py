@@ -9,6 +9,7 @@ from typing import Any, Literal, NamedTuple
 
 import pandas as pd
 
+from runner.curve_times import curve_times
 from runner.stats import _as_readable_equity_point
 from shared import ohlcv_store
 from shared.logging import get_logger
@@ -663,21 +664,11 @@ def _preserves_engine_curve(
     if len(preserved_curve or ()) < 2 or not daily_points:
         return False
     try:
-        preserved_index = pd.DatetimeIndex(
-            pd.to_datetime(
-                [point.time for point in preserved_curve],
-                utc=True,
-                errors="coerce",
-                format="mixed",
-            )
+        preserved_index = curve_times(
+            [point.time for point in preserved_curve], errors="coerce", format="mixed"
         )
-        daily_index = pd.DatetimeIndex(
-            pd.to_datetime(
-                [point.time for point in daily_points],
-                utc=True,
-                errors="coerce",
-                format="mixed",
-            )
+        daily_index = curve_times(
+            [point.time for point in daily_points], errors="coerce", format="mixed"
         )
         preserved_values = pd.Series(
             pd.to_numeric(
@@ -733,11 +724,7 @@ def _curve_frequency(points: list[EquityPoint]) -> str:
         return "unknown"
     try:
         spacing = (
-            pd.to_datetime(
-                [point.time for point in points],
-                utc=True,
-                format="mixed",
-            )
+            curve_times([point.time for point in points], format="mixed")
             .to_series()
             .diff()
             .dropna()

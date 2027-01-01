@@ -1446,6 +1446,7 @@ def _summarize_grid_rows(
         )
 
 
+@ohlcv_store.frames_kept()
 def run_backtest_grid(
     *,
     strategy: str,

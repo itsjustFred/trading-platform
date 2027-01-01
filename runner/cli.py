@@ -10,6 +10,12 @@ Usage:
 
 from __future__ import annotations
 
+# ruff: noqa: E402 - the collector has to pause before the imports below.
+from shared.startup_gc import pause_collection, resume_without_loaded_objects
+
+if __name__ == "__main__":
+    pause_collection()
+
 import argparse
 import json
 import sys
@@ -974,4 +980,5 @@ def build_parser() -> argparse.ArgumentParser:
 
 
 if __name__ == "__main__":
+    resume_without_loaded_objects()
     main()
