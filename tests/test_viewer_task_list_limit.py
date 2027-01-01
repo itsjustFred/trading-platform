@@ -72,3 +72,25 @@ def test_status_counts_cover_the_tasks_the_limit_leaves_out(client, query):
         "completed": 2,
         "cancelled": 1,
     }
+
+
+def test_counts_only_gives_the_same_counts_without_reading_a_task(client, monkeypatch):
+    """The sidebar asks every three seconds on every page."""
+    helpers.DATA_TASKS["task-0"]["status"] = "no such status"
+    full = client.get("/api/data/tasks").json()
+
+    def _refuse(*_args: Any, **_kwargs: Any) -> None:
+        raise AssertionError("a task was serialized")
+
+    monkeypatch.setattr(helpers, "_serialize_task", _refuse)
+    counted = client.get("/api/data/tasks?counts_only=true")
+
+    assert counted.status_code == 200
+    assert counted.json() == {"tasks": [], "status_counts": full["status_counts"]}
+
+
+def test_counts_only_sees_a_status_change_at_once(client):
+    helpers.DATA_TASKS["task-1"]["status"] = "completed"
+
+    counts = client.get("/api/data/tasks?counts_only=true").json()["status_counts"]
+    assert counts == {"completed": 4, "failed": 1, "queued": 1, "cancelled": 1}
