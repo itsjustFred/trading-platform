@@ -9,6 +9,9 @@ import os
 import re
 import tempfile
 import uuid
+from collections.abc import Iterator
+from contextlib import contextmanager
+from contextvars import ContextVar
 from datetime import (
     datetime,
     timezone,
@@ -205,9 +208,57 @@ def _portfolio_fingerprint(payload: dict[str, Any]) -> str:
     account_capital = round(_vh._safe_float(payload.get("account_capital"), 0.0), 2)
     return f"{account_capital:.2f}|{';'.join(component_fingerprints)}"
 
+class _PortfolioRecheck:
+    """The stored portfolios for the re-checks of one bulk delete.
+
+    Every confirmed id is checked against the current store. Reading all
+    portfolios for each id made a bulk delete quadratic, so they are read again
+    only when something changed besides what this request deleted itself.
+    """
+
+    def __init__(self) -> None:
+        self._payloads: list[dict[str, Any]] | None = None
+        self._state: _vh.PortfolioStoreState | None = None
+
+    def payloads(self) -> list[dict[str, Any]]:
+        # Taken before the read: a write in between shows as a change next time.
+        state = _vh._portfolio_store_state()
+        if self._payloads is None or state is None or state != self._state:
+            self._payloads = None
+            self._payloads = _vh._snapshot_portfolio_payloads()
+            self._state = state
+        return self._payloads
+
+    def forget(self, portfolio_id: str) -> None:
+        """Expect ``portfolio_id`` to be gone: this request deleted it."""
+        if self._payloads is None or self._state is None:
+            return
+        self._payloads = [
+            payload for payload in self._payloads if str(payload.get("id") or "") != portfolio_id
+        ]
+        self._state.files.pop(f"{portfolio_id}.json", None)
+        self._state.records.pop(portfolio_id, None)
+
+_BULK_DELETE_RECHECK: ContextVar[_PortfolioRecheck | None] = ContextVar(
+    "portfolio_bulk_delete_recheck", default=None
+)
+
+@contextmanager
+def _bulk_delete_recheck() -> Iterator[_PortfolioRecheck]:
+    recheck = _PortfolioRecheck()
+    token = _BULK_DELETE_RECHECK.set(recheck)
+    try:
+        yield recheck
+    finally:
+        _BULK_DELETE_RECHECK.reset(token)
+
+def _current_portfolio_payloads() -> list[dict[str, Any]]:
+    recheck = _BULK_DELETE_RECHECK.get()
+    return recheck.payloads() if recheck is not None else _vh._snapshot_portfolio_payloads()
+
 def _group_duplicate_portfolios() -> tuple[list[dict[str, Any]], int]:
     grouped: dict[str, list[dict[str, Any]]] = {}
-    for payload in _vh._snapshot_portfolio_payloads():
+    for payload in _current_portfolio_payloads():
         fingerprint = _portfolio_fingerprint(payload)
         if not fingerprint:
             continue
@@ -298,11 +349,11 @@ def _empty_portfolio_candidates() -> list[dict[str, Any]]:
 def _empty_portfolio_skip_reason(portfolio_id: str) -> str:
     """Re-check the no-components criterion; "" when deletion may proceed.
 
-    Snapshot reads are fresh (files and database records), so a portfolio that
+    The payloads are current (files and database records), so a portfolio that
     gained components (or was deleted) between the phases is skipped.
     """
     try:
-        payloads = _vh._snapshot_portfolio_payloads()
+        payloads = _current_portfolio_payloads()
     except Exception:
         return "recheck_failed"
     by_id = {str(payload.get("id") or ""): payload for payload in payloads}
@@ -909,43 +960,45 @@ async def deduplicate_portfolios(
     affected_fingerprints: set[str] = set()
     items: list[dict[str, Any]] = []
     seen: set[str] = set()
-    for raw_id in request.ids:
-        portfolio_id = str(raw_id or "").strip()
-        if not portfolio_id or portfolio_id in seen:
-            continue
-        seen.add(portfolio_id)
-        try:
-            member = _vh._current_duplicate_member(_duplicate_portfolio_members, portfolio_id)
-        except Exception:
-            # Fail closed for this id only: an unreadable re-check keeps it, and
-            # the items already deleted stay reported.
-            logger.exception(
-                "Portfolio duplicate re-check failed",
-                extra={"data": {"portfolio": _vh._log_safe(portfolio_id)}},
-            )
-            items.append(_vh._bulk_delete_skipped_item(portfolio_id, "recheck_failed"))
-            skipped_ids.append(portfolio_id)
-            continue
-        if member is None:
-            items.append(_vh._bulk_delete_skipped_item(portfolio_id, "no_longer_duplicate"))
-            skipped_ids.append(portfolio_id)
-            continue
-        if member.get("is_kept"):
-            items.append(_vh._bulk_delete_skipped_item(portfolio_id, "now_kept_entry"))
-            skipped_ids.append(portfolio_id)
-            continue
-        try:
-            result = _delete_portfolio_with_artifacts(portfolio_id)
-        except Exception as exc:
-            logger.exception(
-                "Portfolio bulk delete failed",
-                extra={"data": {"portfolio": _vh._log_safe(portfolio_id), "error": str(exc)}},
-            )
-            result = _vh._bulk_delete_failed_item(portfolio_id, exc)
-        items.append(result)
-        if result.get("status") == "deleted":
-            deleted_ids.append(portfolio_id)
-            affected_fingerprints.add(str(member.get("fingerprint") or ""))
+    with _bulk_delete_recheck() as recheck:
+        for raw_id in request.ids:
+            portfolio_id = str(raw_id or "").strip()
+            if not portfolio_id or portfolio_id in seen:
+                continue
+            seen.add(portfolio_id)
+            try:
+                member = _vh._current_duplicate_member(_duplicate_portfolio_members, portfolio_id)
+            except Exception:
+                # Fail closed for this id only: an unreadable re-check keeps it, and
+                # the items already deleted stay reported.
+                logger.exception(
+                    "Portfolio duplicate re-check failed",
+                    extra={"data": {"portfolio": _vh._log_safe(portfolio_id)}},
+                )
+                items.append(_vh._bulk_delete_skipped_item(portfolio_id, "recheck_failed"))
+                skipped_ids.append(portfolio_id)
+                continue
+            if member is None:
+                items.append(_vh._bulk_delete_skipped_item(portfolio_id, "no_longer_duplicate"))
+                skipped_ids.append(portfolio_id)
+                continue
+            if member.get("is_kept"):
+                items.append(_vh._bulk_delete_skipped_item(portfolio_id, "now_kept_entry"))
+                skipped_ids.append(portfolio_id)
+                continue
+            try:
+                result = _delete_portfolio_with_artifacts(portfolio_id)
+            except Exception as exc:
+                logger.exception(
+                    "Portfolio bulk delete failed",
+                    extra={"data": {"portfolio": _vh._log_safe(portfolio_id), "error": str(exc)}},
+                )
+                result = _vh._bulk_delete_failed_item(portfolio_id, exc)
+            items.append(result)
+            if result.get("status") == "deleted":
+                recheck.forget(portfolio_id)
+                deleted_ids.append(portfolio_id)
+                affected_fingerprints.add(str(member.get("fingerprint") or ""))
 
     return PortfoliosDeduplicateResponse(
         dry_run=False,
@@ -1000,30 +1053,32 @@ async def remove_empty_portfolios(
     removed_ids: list[str] = []
     items: list[dict[str, Any]] = []
     seen: set[str] = set()
-    for raw_id in request.ids:
-        portfolio_id = str(raw_id or "").strip()
-        if not portfolio_id or portfolio_id in seen:
-            continue
-        seen.add(portfolio_id)
-        skip_reason = _empty_portfolio_skip_reason(portfolio_id)
-        if skip_reason:
-            items.append(_vh._bulk_delete_skipped_item(portfolio_id, skip_reason))
-            skipped += 1
-            continue
-        try:
-            result = _delete_portfolio_with_artifacts(portfolio_id)
-        except Exception as exc:
-            logger.exception(
-                "Portfolio bulk delete failed",
-                extra={"data": {"portfolio": _vh._log_safe(portfolio_id), "error": str(exc)}},
-            )
-            result = _vh._bulk_delete_failed_item(portfolio_id, exc)
-        items.append(result)
-        if result.get("status") == "deleted":
-            deleted += 1
-            removed_ids.append(portfolio_id)
-        elif result.get("status") in {"failed", "cleanup_pending"}:
-            failed += 1
+    with _bulk_delete_recheck() as recheck:
+        for raw_id in request.ids:
+            portfolio_id = str(raw_id or "").strip()
+            if not portfolio_id or portfolio_id in seen:
+                continue
+            seen.add(portfolio_id)
+            skip_reason = _empty_portfolio_skip_reason(portfolio_id)
+            if skip_reason:
+                items.append(_vh._bulk_delete_skipped_item(portfolio_id, skip_reason))
+                skipped += 1
+                continue
+            try:
+                result = _delete_portfolio_with_artifacts(portfolio_id)
+            except Exception as exc:
+                logger.exception(
+                    "Portfolio bulk delete failed",
+                    extra={"data": {"portfolio": _vh._log_safe(portfolio_id), "error": str(exc)}},
+                )
+                result = _vh._bulk_delete_failed_item(portfolio_id, exc)
+            items.append(result)
+            if result.get("status") == "deleted":
+                recheck.forget(portfolio_id)
+                deleted += 1
+                removed_ids.append(portfolio_id)
+            elif result.get("status") in {"failed", "cleanup_pending"}:
+                failed += 1
 
     remaining = len(_vh._snapshot_portfolio_payloads())
     return {
