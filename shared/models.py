@@ -1299,6 +1299,12 @@ class PortfolioStats:
 # ─── Complete backtest result ────────────────────────────────────────────────
 
 
+#: ``meta.data`` key set when a stored equity curve was compacted for storage.
+#: ``result.stats`` were computed from the full curve, which is gone: they must
+#: not be recomputed from what is left.
+EQUITY_STORAGE_META_KEY = "equity_storage"
+
+
 @dataclass
 class BacktestResult:
     """Complete backtest output: meta + trades + optional equity_curve + stats."""

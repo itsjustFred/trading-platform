@@ -874,7 +874,7 @@ def test_optimize_portfolio_job_specs_runs_specs_and_uses_job_equity(
 
     run_calls = {}
 
-    def fake_run_jobs(specs, out_dir, *, data_dir="", strategies_dir=None):
+    def fake_run_jobs(specs, out_dir, *, data_dir="", strategies_dir=None, max_workers=1):
         run_calls["specs"] = list(specs)
         run_calls["out_dir"] = out_dir
         run_calls["data_dir"] = data_dir

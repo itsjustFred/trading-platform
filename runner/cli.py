@@ -30,13 +30,17 @@ from data_tools.auto_download import ensure_backtest_data
 from runner.approval_gate import require_generated_strategy_approval
 from runner.backtest_grid import (
     DEFAULT_OUTPUT_DIR,
-    PROCESSES_ARG_HELP,
     parse_csv_list,
     parse_params,
     run_backtest_grid,
 )
 from runner.backtest_matrix import MATRIX_OUTPUT_DIR, run_backtest_matrix
-from runner.daily_equity import attach_daily_equity
+from runner.daily_equity import (
+    EQUITY_RESOLUTIONS,
+    apply_equity_resolution,
+    attach_daily_equity,
+    check_equity_resolution,
+)
 from runner.engines.base import (
     native_strategy_parameter_errors,
     resolve_strategy_parameters,
@@ -57,6 +61,7 @@ from runner.universe_provenance import (
     universe_provenance,
 )
 from runner.walkforward import run_walkforward
+from runner.window_workers import MAX_WORKERS_ARG_HELP, runs_at_once
 from shared import backtest_store, ohlcv_store
 from shared.backtest_store import BACKTESTS_DIR
 from shared.constants import DATA_DIR, normalize_timeframe
@@ -181,6 +186,7 @@ def _declared_membership_basis(args) -> str:
 
 def cmd_run(args):
     """Run a backtest."""
+    check_equity_resolution(getattr(args, "equity_resolution", "daily"))
     strategy_type = _resolve_strategy_type(args.strategy)
     if strategy_type == StrategyType.SIGNAL_PROCESSOR:
         raise ValueError(
@@ -280,6 +286,7 @@ def cmd_run(args):
                 data_dir=args.data_dir or "",
                 parameters=resolved_parameters,
                 rules=rules,
+                keep_indicators=getattr(args, "keep_indicators", False),
             ),
             engine=engine,
         )
@@ -394,9 +401,10 @@ def cmd_run(args):
 
     if not getattr(args, "keep_indicators", False):
         # Default is indicator-stripped output (F3): strip BEFORE saving so the
-        # serialized JSON omits indicators. The flag exists only on the
-        # grid/matrix commands, which opt in explicitly.
+        # serialized JSON omits indicators. ``--keep-indicators`` opts in.
         result.indicators = []
+    # After the stats, so the choice cannot change them.
+    apply_equity_resolution(result, getattr(args, "equity_resolution", "daily"))
     try:
         backtest_store.save(
             result,
@@ -466,6 +474,7 @@ def cmd_walkforward(args):
         purge_days=getattr(args, "purge_days", 0),
         embargo_days=getattr(args, "embargo_days", 0),
         rules=parse_rules_arg(getattr(args, "rules", "")),
+        max_workers=runs_at_once(getattr(args, "max_workers", 1)),
     )
     print(json.dumps(result, indent=2, ensure_ascii=False))
 
@@ -495,9 +504,10 @@ def cmd_grid(args):
         timeout_seconds=args.timeout_seconds,
         skip_existing=args.resume,
         use_subprocess=args.subprocess,
-        use_processes=getattr(args, "processes", False),
+        use_processes=not args.subprocess,
         save_sqlite=not args.skip_sqlite,
         keep_indicators=args.keep_indicators,
+        equity_resolution=getattr(args, "equity_resolution", "daily"),
         rules=parse_rules_arg(getattr(args, "rules", "")),
     )
     print(json.dumps(result, indent=2, ensure_ascii=False))
@@ -530,9 +540,11 @@ def cmd_matrix(args):
         timeout_seconds=args.timeout_seconds,
         skip_existing=args.resume,
         use_subprocess=args.subprocess,
+        use_processes=not args.subprocess,
         save_sqlite=not args.skip_sqlite,
         strategies_dir=args.strategies_dir,
         keep_indicators=args.keep_indicators,
+        equity_resolution=getattr(args, "equity_resolution", "daily"),
         rules=parse_rules_arg(getattr(args, "rules", "")),
     )
     print(json.dumps(result, indent=2, ensure_ascii=False))
@@ -714,6 +726,19 @@ def main():
     args.func(args)
 
 
+def add_equity_resolution_arg(parser: argparse.ArgumentParser) -> None:
+    parser.add_argument(
+        "--equity-resolution",
+        choices=EQUITY_RESOLUTIONS,
+        default="daily",
+        help=(
+            "Equity curve points to save: one per UTC day (default) or every "
+            "bar. Does not change the stats. A run whose curve became daily "
+            "before the stats (see docs/backtest_grid.md) stays daily"
+        ),
+    )
+
+
 def build_parser() -> argparse.ArgumentParser:
     parser = argparse.ArgumentParser(description="Backtest Runner")
     subparsers = parser.add_subparsers(dest="command")
@@ -794,6 +819,7 @@ def build_parser() -> argparse.ArgumentParser:
             "(required to claim --universe-membership point_in_time)"
         ),
     )
+    add_equity_resolution_arg(run_p)
     run_p.add_argument(
         "--keep-indicators",
         action="store_true",
@@ -845,6 +871,7 @@ def build_parser() -> argparse.ArgumentParser:
     wf_p.add_argument("--params", default="", help="Strategy params JSON")
     wf_p.add_argument("--rules", default="", help=RULES_ARG_HELP)
     wf_p.add_argument("--data-dir", default="", help=HELP_OVERRIDE_DATA_DIR)
+    wf_p.add_argument("--max-workers", type=int, default=None, help=MAX_WORKERS_ARG_HELP)
     wf_p.set_defaults(func=cmd_walkforward)
 
     grid_p = subparsers.add_parser("grid", help="Run one strategy across a symbol/timeframe grid")
@@ -871,8 +898,7 @@ def build_parser() -> argparse.ArgumentParser:
     grid_p.add_argument("--rules", default="", help=RULES_ARG_HELP)
     grid_p.add_argument("--output-dir", type=Path, default=DEFAULT_OUTPUT_DIR)
     grid_p.add_argument("--data-dir", default="", help=HELP_OVERRIDE_DATA_DIR)
-    grid_p.add_argument("--max-workers", type=int, default=1, help="Parallel grid cells")
-    grid_p.add_argument("--processes", action="store_true", help=PROCESSES_ARG_HELP)
+    grid_p.add_argument("--max-workers", type=int, default=None, help=MAX_WORKERS_ARG_HELP)
     grid_p.add_argument("--timeout-seconds", type=int, default=1800, help="Timeout per grid cell")
     grid_p.add_argument(
         "--resume", action="store_true", help="Skip cells with existing output JSON"
@@ -885,6 +911,7 @@ def build_parser() -> argparse.ArgumentParser:
     grid_p.add_argument(
         "--skip-sqlite", action="store_true", help="Do not persist grid cells to SQLite"
     )
+    add_equity_resolution_arg(grid_p)
     grid_p.add_argument(
         "--keep-indicators",
         action="store_true",
@@ -929,9 +956,7 @@ def build_parser() -> argparse.ArgumentParser:
     matrix_p.add_argument("--rules", default="", help=RULES_ARG_HELP)
     matrix_p.add_argument("--output-dir", type=Path, default=MATRIX_OUTPUT_DIR)
     matrix_p.add_argument("--data-dir", default="", help=HELP_OVERRIDE_DATA_DIR)
-    matrix_p.add_argument(
-        "--max-workers", type=int, default=1, help="Parallel grid cells per strategy"
-    )
+    matrix_p.add_argument("--max-workers", type=int, default=None, help=MAX_WORKERS_ARG_HELP)
     matrix_p.add_argument(
         "--timeout-seconds", type=int, default=1800, help="Timeout per grid cell"
     )
@@ -948,6 +973,7 @@ def build_parser() -> argparse.ArgumentParser:
     matrix_p.add_argument(
         "--skip-sqlite", action="store_true", help="Do not persist grid cells to SQLite"
     )
+    add_equity_resolution_arg(matrix_p)
     matrix_p.add_argument(
         "--keep-indicators",
         action="store_true",

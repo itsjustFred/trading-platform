@@ -39,6 +39,7 @@ from pathlib import Path
 from typing import (
     Any,
     Callable,
+    Literal,
     NamedTuple,
 )
 
@@ -508,6 +509,10 @@ class BacktestRunRequest(SQLModel):
     # against (``extra="forbid"``: an unknown rule or field is a 422, never a
     # silently rule-free run). Omitted (``None``) runs rule-free as before.
     rules: BacktestRuleSet | None = None
+    # What the saved backtest keeps. The stats are the same either
+    # way; ``daily`` saves one equity point per UTC day.
+    equity_resolution: Literal["daily", "full"] = "daily"
+    keep_indicators: bool = False
 
     @field_validator("slippage_bps", "slippage_default_bps", mode="before")
     @classmethod

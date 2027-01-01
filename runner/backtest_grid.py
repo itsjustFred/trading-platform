@@ -10,14 +10,12 @@ from __future__ import annotations
 import argparse
 import csv
 import json
-import pickle
 import re
 import subprocess
 import sys
 import tempfile
 import traceback
 from concurrent.futures import ThreadPoolExecutor, as_completed
-from contextlib import closing
 from dataclasses import dataclass
 from datetime import datetime, timezone
 from pathlib import Path
@@ -28,7 +26,11 @@ from pydantic import ValidationError
 from data_tools.auto_download import ensure_backtest_data
 from runner.agent_process import build_backtest_child_env
 from runner.approval_gate import require_generated_strategy_approval
-from runner.daily_equity import attach_daily_equity
+from runner.daily_equity import (
+    apply_equity_resolution,
+    attach_daily_equity,
+    check_equity_resolution,
+)
 from runner.engines.base import (
     native_strategy_parameter_errors,
     resolve_legacy_max_position_kwarg,
@@ -69,11 +71,20 @@ from runner.run_request import (
 )
 from runner.slippage import assert_slippage_supported, engine_supports_slippage
 from runner.stats import merge_canonical_stats
-from runner.window_workers import open_workers
+from runner.window_workers import (
+    MAX_WORKERS_ARG_HELP,
+    RunPool,
+    open_pool,
+    runs_at_once,
+)
 from shared import backtest_store, loaded_code, ohlcv_store
 from shared.constants import DATA_DIR, GRID_TIMEFRAME_ALIASES, normalize_timeframe
 from shared.logging import ensure_log_dir, get_logger
-from shared.models import BacktestResult, StrategyType
+from shared.models import (
+    EQUITY_STORAGE_META_KEY,
+    BacktestResult,
+    StrategyType,
+)
 from shared.strategy_registry import detect_strategy_type
 
 GRID_SYMBOLS = ["XAUUSD", "SP500", "NAS100", "EURUSD", "USDJPY", "OIL"]
@@ -84,9 +95,6 @@ logger = get_logger("runner.grid")
 # One definition, in shared.constants. Kept as a module-level name because the
 # grid CLI and its tests read it from here.
 TIMEFRAME_ALIASES = GRID_TIMEFRAME_ALIASES
-PROCESSES_ARG_HELP = (
-    "Run the --max-workers cells in processes instead of threads, which share one core"
-)
 #: Returns the finished result of a cell that ran elsewhere (#651).
 CellResultLoader = Callable[[JobSpec], BacktestResult]
 
@@ -273,6 +281,9 @@ def build_cli_command(
         cmd.extend(["--data-dir", data_dir])
     if not save_sqlite:
         cmd.append("--skip-sqlite")
+    # The child always saves every bar: the parent recomputes the stats with
+    # the venue context and only then applies the requested resolution.
+    cmd.extend(["--equity-resolution", "full"])
     if keep_indicators:
         cmd.append("--keep-indicators")
     if result_id:
@@ -427,6 +438,7 @@ def _stamp_cell_identity(
     *,
     data_root: str = "",
     save_sqlite: bool = False,
+    equity_resolution: str = "daily",
 ) -> bool | None:
     """Write a cell's identity into its persisted artifact.
 
@@ -465,6 +477,7 @@ def _stamp_cell_identity(
             timeframe=config["timeframe"],
         )
         merge_canonical_stats(backtest_result)
+        apply_equity_resolution(backtest_result, equity_resolution)
         backtest_store.save(backtest_result, path=path, sqlite=save_sqlite)
     except backtest_store.BacktestSqlitePersistError as exc:
         logger.warning("Stamped %s, but its SQLite row was not written: %s", path, exc)
@@ -628,6 +641,17 @@ def _validate_max_workers(max_workers: Any) -> int:
     return workers
 
 
+def grid_cells_at_once(max_workers: int | None, use_processes: bool) -> int:
+    """The number of cells to run at the same time.
+
+    Left open (``None``), it is what the machine has room for in worker
+    processes, and 1 without them.
+    """
+    if max_workers is None and use_processes:
+        return runs_at_once(None)
+    return _validate_max_workers(max_workers)
+
+
 def _existing_cell_matches_request(
     backtest_result: BacktestResult,
     request: CellRequest,
@@ -703,6 +727,10 @@ def _stale_cell_reason(
     if (backtest_result.meta.data or {}).get(COLLECTED_KEY):
         # Reuse recomputes the stats, and this artifact lacks the bar-level curve.
         return "collected from GitHub Actions without its bar-level equity curve"
+    if request.equity_resolution == "full" and (backtest_result.meta.data or {}).get(
+        EQUITY_STORAGE_META_KEY
+    ):
+        return "its equity curve was saved daily and every bar is requested"
     if identity["config"]["strategy_sha256"] is None:
         # Two unknown sources compare equal, but unknown is not unchanged.
         return "the strategy source could not be read; pass the strategy as a file path"
@@ -731,6 +759,7 @@ class CellRequest:
     skip_existing: bool = False
     save_sqlite: bool = True
     keep_indicators: bool = False
+    equity_resolution: str = "daily"
     max_position_pct: float | None = None
     #: #431 rule set, already normalised (``None`` = rule-free). Part of the
     #: cell identity, the job spec and the legacy ``EngineRunRequest`` alike.
@@ -740,7 +769,13 @@ class CellRequest:
 
 
 def _run_routed_cell_spec(
-    spec: Any, data_dir: str, symbol: str, timeframe: str, routing: dict[str, bool]
+    spec: Any,
+    data_dir: str,
+    symbol: str,
+    timeframe: str,
+    routing: dict[str, bool],
+    *,
+    keep_indicators: bool = False,
 ) -> BacktestResult | None:
     """Run an expressible cell through ``run_job``; None means legacy path.
 
@@ -754,7 +789,9 @@ def _run_routed_cell_spec(
     # viewers and --resume see an identical artifact either way.
     with tempfile.TemporaryDirectory(prefix="tp_grid_cell_") as scratch:
         try:
-            job_result = run_job(spec, scratch, data_dir=data_dir)
+            job_result = run_job(
+                spec, scratch, data_dir=data_dir, keep_indicators=keep_indicators
+            )
         except ManifestMismatchError as exc:
             # A sibling cell's auto-download rewrote the manifest
             # between this cell's pin and run_job's re-verify. The
@@ -807,6 +844,7 @@ def _run_legacy_cell(
             data_dir=data_dir,
             parameters=resolved_parameters,
             rules=request.rules,
+            keep_indicators=request.keep_indicators,
         ),
         engine=engine_adapter,
     )
@@ -927,6 +965,7 @@ def _finalize_cell_artifact(
 
 def _save_cell_artifact(backtest_result: BacktestResult, request: CellRequest) -> bool:
     """Persist a cell artifact; False when only its SQLite row is missing."""
+    apply_equity_resolution(backtest_result, request.equity_resolution)
     # Save to the exact path the cell record reports (result["output"]), so the
     # persisted artifact and the grid row can never diverge.
     try:
@@ -1070,7 +1109,14 @@ def _run_backtest_in_process_body(
     backtest_result = (
         None
         if spec is None
-        else _run_routed_cell_spec(spec, data_dir, symbol, timeframe, routing)
+        else _run_routed_cell_spec(
+            spec,
+            data_dir,
+            symbol,
+            timeframe,
+            routing,
+            keep_indicators=request.keep_indicators,
+        )
     )
     pin_fallback = bool(routing.get("pin_fallback"))
     if backtest_result is None:
@@ -1176,6 +1222,7 @@ def run_one_backtest(
     keep_indicators: bool = False,
     rules: RuleSetInput = None,
     load_result: CellResultLoader | None = None,
+    equity_resolution: str = "daily",
 ) -> dict[str, Any]:
     # start/end are resolve-or-detect as a pair: _resolve_dates_for_equity fills
     # both-or-neither from the same detection, so the reported window and the
@@ -1199,6 +1246,7 @@ def run_one_backtest(
         skip_existing=skip_existing,
         save_sqlite=save_sqlite,
         keep_indicators=keep_indicators,
+        equity_resolution=equity_resolution,
         rules=normalize_rule_set(rules),
         load_result=load_result,
     )
@@ -1277,6 +1325,7 @@ def run_one_backtest(
                 extra_meta={"subprocess_unpinned": True},
                 data_root=data_dir,
                 save_sqlite=save_sqlite,
+                equity_resolution=equity_resolution,
             )
             if sqlite_persisted is None:
                 result["status"] = "failed"
@@ -1312,7 +1361,7 @@ def run_one_backtest(
 
 @dataclass(frozen=True)
 class _CellRun:
-    """One grid cell for a worker process; the cell saves its own artifact."""
+    """One grid cell for a :class:`RunPool`; the cell saves its own artifact."""
 
     cell: dict[str, Any]
 
@@ -1329,33 +1378,18 @@ def _escaped_cell_row(exc: Exception) -> dict[str, Any]:
     }
 
 
-def _run_cell_here(task: dict[str, Any]) -> dict[str, Any]:
-    try:
-        return run_one_backtest(**task)
-    except Exception as exc:  # except-kind: loop-survival - becomes a failed row
-        return _escaped_cell_row(exc)
-
-
-def _run_cells_in_processes(tasks: list[dict[str, Any]], count: int) -> list[dict[str, Any]]:
-    """The row of every cell, measured by up to ``count`` worker processes.
+def _run_cells_in_pool(tasks: list[dict[str, Any]], pool: RunPool) -> list[dict[str, Any]]:
+    """The row of every cell, measured by ``pool``.
 
     A cell a worker did not deliver runs here. It writes the same paths, so
     it replaces whatever a lost worker left behind.
     """
-    workers = open_workers(min(count, len(tasks)))
-    if workers is None:
-        return [_run_cell_here(task) for task in tasks]
     rows: list[dict[str, Any]] = []
-    with closing(workers):
-        for index, task in enumerate(tasks):
-            workers.submit(str(index), _CellRun(task))
-        for index, task in enumerate(tasks):
-            answer = workers.take(str(index))
-            if answer is None:
-                rows.append(_run_cell_here(task))
-                continue
-            answer.relay_logs()
-            rows.append(pickle.loads(answer.outcome))  # noqa: S301 - from our own worker
+    for pending in pool.start([_CellRun(task) for task in tasks]):
+        try:
+            rows.append(pending.outcome())
+        except Exception as exc:  # except-kind: loop-survival - becomes a failed row
+            rows.append(_escaped_cell_row(exc))
     return rows
 
 
@@ -1488,7 +1522,7 @@ def run_backtest_grid(
     params: dict[str, Any] | None = None,
     output_dir: Path | None = None,
     data_dir: str = "",
-    max_workers: int = 1,
+    max_workers: int | None = 1,
     timeout_seconds: int = 1800,
     skip_existing: bool = False,
     use_subprocess: bool = False,
@@ -1497,7 +1531,9 @@ def run_backtest_grid(
     max_position_pct: float | None = None,
     rules: RuleSetInput = None,
     load_result: CellResultLoader | None = None,
+    equity_resolution: str = "daily",
     use_processes: bool = False,
+    pool: RunPool | None = None,
 ) -> dict[str, Any]:
     """Run one strategy across every symbol/timeframe combination.
 
@@ -1518,11 +1554,14 @@ def run_backtest_grid(
     of this checkout's code and data, so the callable must return only results
     it has verified against both.
 
-    ``use_processes`` runs the ``max_workers`` cells in worker processes
-    instead of threads, which take turns on one core. Rows and artifacts are
-    the same (``runner.window_workers``).
+    ``use_processes`` runs the cells in worker processes instead of threads,
+    which take turns on one core. Rows and artifacts are the same
+    (``runner.window_workers``). ``max_workers`` is then the number of cells at
+    the same time, ``None`` for as many as the machine has room for. The matrix
+    hands every strategy's grid the same ``pool``, which replaces both.
     """
     refuse_loader_in_subprocess(load_result, use_subprocess)
+    check_equity_resolution(equity_resolution)
     refuse_unusable_processes(use_processes, load_result, use_subprocess)
     max_position_exposure_pct = resolve_legacy_max_position_kwarg(
         max_position_exposure_pct,
@@ -1598,6 +1637,7 @@ def run_backtest_grid(
             "use_subprocess": use_subprocess,
             "save_sqlite": save_sqlite,
             "keep_indicators": keep_indicators,
+            "equity_resolution": equity_resolution,
             "rules": rule_set,
             "load_result": load_result,
         }
@@ -1609,9 +1649,13 @@ def run_backtest_grid(
     # C3: validated fan-out — unvalidated max_workers (0/negative/huge)
     # either silently serialized or exploded thread counts; one escaping
     # cell exception no longer aborts the whole grid.
-    workers = _validate_max_workers(max_workers)
-    if workers > 1 and use_processes:
-        rows = _run_cells_in_processes(tasks, workers)
+    workers = grid_cells_at_once(max_workers, use_processes)
+    summary["max_workers"] = workers
+    if pool is not None:
+        rows = _run_cells_in_pool(tasks, pool)
+    elif workers > 1 and use_processes:
+        with open_pool(workers, len(tasks)) as own_pool:
+            rows = _run_cells_in_pool(tasks, own_pool)
     elif workers > 1:
         with ThreadPoolExecutor(max_workers=workers) as executor:
             futures = [executor.submit(run_one_backtest, **task) for task in tasks]
@@ -1665,8 +1709,7 @@ def build_parser() -> argparse.ArgumentParser:
     parser.add_argument("--params", default="", help='Strategy params JSON, e.g. \'{"fast": 10}\'')
     parser.add_argument("--output-dir", type=Path, default=DEFAULT_OUTPUT_DIR)
     parser.add_argument("--data-dir", default="", help="Override data directory")
-    parser.add_argument("--max-workers", type=int, default=1, help="Parallel backtest cells")
-    parser.add_argument("--processes", action="store_true", help=PROCESSES_ARG_HELP)
+    parser.add_argument("--max-workers", type=int, default=None, help=MAX_WORKERS_ARG_HELP)
     parser.add_argument("--timeout-seconds", type=int, default=1800, help="Timeout per cell")
     parser.add_argument("--resume", action="store_true", help="Skip cells with existing output JSON")
     parser.add_argument("--subprocess", action="store_true", help="Run each grid cell via runner.cli subprocess instead of in-process")
@@ -1700,7 +1743,6 @@ def run_options(args: argparse.Namespace) -> dict[str, Any]:
         timeout_seconds=args.timeout_seconds,
         skip_existing=args.resume,
         use_subprocess=args.subprocess,
-        use_processes=getattr(args, "processes", False),
         save_sqlite=not args.skip_sqlite,
         rules=parse_rules_arg(args.rules),
     )
@@ -1710,11 +1752,15 @@ def main() -> None:
     args = build_parser().parse_args()
     ensure_log_dir()
 
-    summary = run_backtest_grid(**run_options(args))
+    summary = run_backtest_grid(**run_options(args), use_processes=not args.subprocess)
     print(json.dumps(summary, indent=2, ensure_ascii=False))
     if summary["failed"]:
         raise SystemExit(1)
 
 
 if __name__ == "__main__":
-    main()
+    # Not this copy of the module: a worker process loads the runs it is handed
+    # by their module's name, which here would be ``__main__``.
+    from runner.backtest_grid import main as run_main
+
+    run_main()

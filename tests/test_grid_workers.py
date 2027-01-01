@@ -3,19 +3,21 @@
 from __future__ import annotations
 
 import json
+import sys
 from pathlib import Path
 from typing import Any
 
 import pytest
 
 import runner.backtest_grid as bg
+import runner.backtest_matrix as matrix
 import runner.cli as runner_cli
 import runner.engines.native_adapter as native_adapter
 import runner.job as rjob
 import runner.window_workers as window_workers
 from shared import constants, ohlcv_store
-from tests.conftest import sandboxed_env
 from tests.test_job_spec_window_routing import _deterministic_two_sided_ohlcv
+from tests.worker_pools import all_stopped, record_pools
 
 SYMBOLS = ["TESTONE", "TESTTWO"]
 #: What differs between two runs of the same cell: when they ran. The
@@ -38,30 +40,7 @@ def pools(tmp_path: Path, monkeypatch: pytest.MonkeyPatch) -> list[Any]:
         )
     for module in (native_adapter, rjob, constants):
         monkeypatch.setattr(module, "DATA_DIR", root)
-    monkeypatch.setattr(
-        window_workers,
-        "_worker_environment",
-        lambda: sandboxed_env(
-            DATA_DIR=str(root), PYTHONPATH=str(window_workers.REPOSITORY_ROOT)
-        ),
-    )
-    opened: list[Any] = []
-
-    class _Recording(window_workers.WindowWorkers):
-        def __init__(self, count: int) -> None:
-            super().__init__(count)
-            self.count = count
-            self.answers: list[Any] = []
-            opened.append(self)
-
-        def take(self, key: str) -> Any:
-            # Wait for a worker, so the test does not depend on their start-up.
-            self._pending[key].exception(timeout=120)
-            self.answers.append(super().take(key))
-            return self.answers[-1]
-
-    monkeypatch.setattr(window_workers, "WindowWorkers", _Recording)
-    return opened
+    return record_pools(monkeypatch, root)
 
 
 def _grid(tmp_path: Path, name: str, **overrides: Any) -> dict[str, Any]:
@@ -109,7 +88,7 @@ def test_cells_in_processes_give_the_same_rows_and_artifacts(
         first, second = (json.loads(Path(r["output"]).read_text()) for r in (row, other))
         assert first["trades"]
         assert _stable(second, tmp_path / "together") == _stable(first, tmp_path / "alone")
-    assert all(worker._process.poll() is not None for worker in pools[0]._workers)
+    assert all_stopped(pools[0])
 
 
 def test_a_cell_written_by_a_worker_is_reused_by_resume(
@@ -151,7 +130,7 @@ def test_a_raising_cell_is_a_failed_row_as_with_threads(
     monkeypatch.setattr(bg, "run_one_backtest", cell)
     monkeypatch.setattr(window_workers._Worker, "measure", lambda self, run: None)
     if not workers_start:
-        monkeypatch.setattr(bg, "open_workers", lambda count: None)
+        monkeypatch.setattr(window_workers, "open_workers", lambda count: None)
     threads = _grid(tmp_path, "threads", max_workers=2)
     processes = _grid(tmp_path, "processes", max_workers=2, use_processes=True)
 
@@ -196,23 +175,83 @@ def test_processes_do_not_combine_with_the_other_modes(
         )
 
 
-def test_the_flag_reaches_the_grid() -> None:
-    parser = bg.build_parser()
-    assert bg.run_options(parser.parse_args(["-s", "x"]))["use_processes"] is False
-    assert bg.run_options(parser.parse_args(["-s", "x", "--processes"]))["use_processes"] is True
-
-
-@pytest.mark.parametrize(("flags", "expected"), [([], False), (["--processes"], True)])
-def test_the_flag_of_the_shared_command_line_reaches_the_grid(
-    monkeypatch: pytest.MonkeyPatch, flags: list[str], expected: bool
+@pytest.mark.parametrize("module", [bg, matrix], ids=["grid", "matrix"])
+@pytest.mark.parametrize(
+    ("flags", "expected"),
+    [([], (None, True)), (["--max-workers", "3"], (3, True)), (["--subprocess"], (None, False))],
+)
+def test_the_command_lines_use_processes(
+    monkeypatch: pytest.MonkeyPatch, module: Any, flags: list[str], expected: tuple[Any, bool]
 ) -> None:
-    received: dict[str, Any] = {}
-    monkeypatch.setattr(
-        runner_cli,
-        "run_backtest_grid",
-        lambda **kwargs: received.update(kwargs) or {"failed": 0},
-    )
-    args = runner_cli.build_parser().parse_args(["grid", "-s", "x", *flags])
+    """Of the module itself and of ``runner.cli``."""
+    command = "grid" if module is bg else "matrix"
+    calls: list[dict[str, Any]] = []
+
+    def run(**kwargs: Any) -> dict[str, Any]:
+        calls.append(kwargs)
+        return {"failed": 0, "failed_cells": 0}
+
+    for patched in (module, runner_cli):
+        monkeypatch.setattr(patched, f"run_backtest_{command}", run)
+    monkeypatch.setattr(sys, "argv", [command, "-s", "x", *flags])
+    module.main()
+    args = runner_cli.build_parser().parse_args([command, "-s", "x", *flags])
     args.func(args)
 
-    assert received["use_processes"] is expected
+    assert [(call["max_workers"], call["use_processes"]) for call in calls] == [expected] * 2
+
+
+def test_a_grid_left_to_itself_uses_what_the_machine_has(
+    pools: list[Any], tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    monkeypatch.setattr(bg, "runs_at_once", lambda requested: {None: 2}[requested])
+
+    assert _grid(tmp_path, "processes", max_workers=None, use_processes=True)["max_workers"] == 2
+    assert [pool.count for pool in pools] == [1]
+    assert _grid(tmp_path, "threads", max_workers=None)["max_workers"] == 1
+
+
+def _matrix(tmp_path: Path, name: str, **overrides: Any) -> dict[str, Any]:
+    dataset = ohlcv_store.list_datasets(tmp_path / "data")[0]
+    arguments: dict[str, Any] = {
+        "strategy_identifiers": ["example_sma", "donchian_breakout_atr"],
+        "symbols": SYMBOLS,
+        "timeframes": ["1h"],
+        "start": str(dataset.first)[:10],
+        "end": str(dataset.last)[:10],
+        "params": {"fees": "zero", "slippage": "none"},
+        "output_dir": tmp_path / name,
+        "data_dir": str(tmp_path / "data"),
+        "save_sqlite": False,
+    }
+    return matrix.run_backtest_matrix(**{**arguments, **overrides})
+
+
+def test_the_matrix_shares_one_pool_between_its_strategies(
+    pools: list[Any], tmp_path: Path
+) -> None:
+    alone = _matrix(tmp_path, "alone", strategy_workers=1)
+    assert not pools
+    together = _matrix(tmp_path, "together", max_workers=3, use_processes=True)
+
+    assert alone["ok_cells"] == together["ok_cells"] == 4
+    assert [pool.count for pool in pools] == [2]
+    assert len(pools[0].answers) == 4
+    assert None not in pools[0].answers, "the workers must have run every cell"
+    assert all_stopped(pools[0])
+    assert together["effective_total_workers"] == together["max_workers"] == 3
+    for key in ("runs", "strategy_overview", "daily_equity_rows"):
+        assert _stable(together[key], tmp_path / "together") == _stable(
+            alone[key], tmp_path / "alone"
+        )
+    for name in ("matrix_matrix.csv", "matrix_daily_equity.csv"):
+        text = (tmp_path / "together" / name).read_text()
+        assert text.replace("/together/", "/alone/") == (tmp_path / "alone" / name).read_text()
+
+
+@pytest.mark.parametrize("other", [{"use_subprocess": True}, {"load_result": lambda spec: None}])
+def test_processes_of_the_matrix_do_not_combine_with_the_other_modes(
+    pools: list[Any], tmp_path: Path, other: dict[str, Any]
+) -> None:
+    with pytest.raises(ValueError, match="use_processes cannot be combined"):
+        _matrix(tmp_path, "refused", use_processes=True, **other)

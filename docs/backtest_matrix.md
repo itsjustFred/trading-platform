@@ -30,7 +30,6 @@ python -m data_tools.download_grid_market_data \
 ```bash
 python -m runner.cli matrix \
   --engine native \
-  --max-workers 6 \
   --timeout-seconds 3600 \
   --skip-sqlite
 ```
@@ -41,8 +40,10 @@ Useful options:
 - `--symbols` and `--timeframes` override the default universe.
 - `--start` / `--end` cap the backtest period.
 - `--resume` rehydrates an existing cell JSON file, attaches daily equity/returns, recomputes stats, and skips rerunning the cell — but only when the cell's recorded **grid identity** still holds (see below). A cell that fails the check is recomputed, never reused.
+- `--max-workers N` runs N cells of the whole matrix at the same time, in processes all strategies share. Default: as many as the machine has room for. See `docs/backtest_grid.md` "Several backtests at the same time".
 - `--subprocess` runs each grid cell through `runner.cli run` for isolation.
 - `--rules JSON` applies a #431 rule set (the job spec's `rules` mapping) to every strategy's cells; a strategy whose engine cannot apply it refuses the matrix before any cell runs. See `docs/backtest_job_spec.md` "Rule sets per entry point".
+- `--equity-resolution {daily,full}` (default `daily`) sets how much of each cell's equity curve is saved; the stats are the same either way. `--keep-indicators` saves indicator series. `--resume` with `full` recomputes a cell whose curve was saved daily. See `docs/cross-engine-backtest-contract.md` "Reporting equity curve".
 - `--skip-sqlite` is recommended for large matrices to avoid SQLite write contention.
 
 To run the matrix on GitHub Actions, see `docs/backtest_job_spec.md` "Grids and

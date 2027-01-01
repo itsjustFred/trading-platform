@@ -25,6 +25,7 @@ import numpy as np
 import optuna
 import pandas as pd
 
+from runner.daily_equity import align_to_common_days
 from runner.engines.contract import LOSS_BREAKER_PORTFOLIO_JOB_SET_MESSAGE
 from runner.job import JobResult, JobSpec, expand_job_set, load_spec, run_jobs
 from runner.stats import (
@@ -40,6 +41,7 @@ from runner.stats import (
     daily_returns_from_equity_series,
     portfolio_return_convention,
 )
+from runner.window_workers import MAX_WORKERS_ARG_HELP, runs_at_once
 from shared.atomic_io import write_text_atomically
 from shared.constants import OPTIMIZATIONS_DIR
 from shared.loss_breaker import run_used_loss_breaker
@@ -433,6 +435,17 @@ def _common_timestamps(
             if window_start <= point.time <= window_end
         }
     )
+
+
+def _with_common_days(
+    curves: list[list[StrategyEquityPoint]],
+) -> list[list[StrategyEquityPoint]]:
+    """Make curves saved at different resolutions or bar sizes share their times."""
+    pairs = [[(point.time, point.equity) for point in curve] for curve in curves]
+    return [
+        [StrategyEquityPoint(time=time, equity=equity) for time, equity in curve]
+        for curve in align_to_common_days(pairs)
+    ]
 
 
 def _aligned_curve_values(
@@ -989,7 +1002,11 @@ def _optimize_portfolio_curves(
     else:
         train_curves, test_curves = _split_equity_curves_by_time(curves, train_months, test_months)
 
-    curves_to_optimize = train_curves if has_explicit_boundaries or train_curves else curves
+    # After the split: a curve's day must not carry a value from the other side.
+    curves_to_optimize = _with_common_days(
+        train_curves if has_explicit_boundaries or train_curves else curves
+    )
+    test_curves = _with_common_days(test_curves)
     equity_matrix = _align_equity_curves(curves_to_optimize, require_overlap=True)
 
     # Weight sum guard: ensure we have valid, non-zero weight capacity
@@ -1183,6 +1200,7 @@ def optimize_portfolio_job_specs(
     test_start: str | None = None,
     test_end: str | None = None,
     min_oos_daily_observations: int = MIN_OOS_DAILY_OBSERVATIONS,
+    max_workers: int = 1,
 ) -> dict[str, Any]:
     """Run a portfolio as a job set and optimize over the job equity curves.
 
@@ -1193,6 +1211,7 @@ def optimize_portfolio_job_specs(
     the exact spec that produced it.
 
     A set of more than one job refuses ``rules.loss_breaker``.
+    ``max_workers`` is handed to ``run_jobs``.
     """
     _validate_portfolio_optimizer_arguments(target_sharpe, min_oos_daily_observations)
     spec_list = [
@@ -1216,6 +1235,7 @@ def optimize_portfolio_job_specs(
             out_dir,
             data_dir=data_dir,
             strategies_dir=strategies_dir,
+            max_workers=max_workers,
         )
     )
     component_ids = [job.directory.name for job in job_results]
@@ -1264,6 +1284,9 @@ if __name__ == "__main__":
         default=str(DEFAULT_STRATEGIES_DIR),
         help="Strategies root for --spec name resolution",
     )
+    parser.add_argument(
+        "--max-workers", type=int, default=None, help=f"For --spec. {MAX_WORKERS_ARG_HELP}"
+    )
     parser.add_argument("--trials", type=int, default=100)
     parser.add_argument(
         "--train-months",
@@ -1289,6 +1312,7 @@ if __name__ == "__main__":
             out_dir=args.job_out,
             data_dir=args.data_dir,
             strategies_dir=args.strategies_dir,
+            max_workers=runs_at_once(args.max_workers),
             n_trials=args.trials,
             train_months=args.train_months,
             test_months=args.test_months,

@@ -14,6 +14,7 @@ import type {
   BacktestMetadataItem,
   PortfolioComponent,
   PortfolioContribution,
+  PortfolioDrawdownBasis,
   PortfolioSummary,
   PortfolioTrade,
 } from "../api/types.ts";
@@ -581,4 +582,29 @@ export function componentLabel(component: Partial<PortfolioComponent>): string {
   const suffix = [symbol, timeframe].filter(Boolean).join(" ");
   if (strategy && suffix) return `${strategy} (${suffix})`;
   return strategy || suffix || String(component.component_id || "").trim() || "—";
+}
+
+/** Subtitle and tooltip of the portfolio's max drawdown: what it was measured on. */
+export function drawdownBasisNote(
+  basis: PortfolioDrawdownBasis | null | undefined,
+  componentName: (componentId: string) => string,
+): { subtitle: string; title: string } | null {
+  if (!basis) return null;
+  if (basis.basis === "bars") {
+    return {
+      subtitle: "on bars, incl. open positions",
+      title:
+        "Measured on every bar of the backtests. The curve below has one point per day, so it can show a smaller drawdown.",
+    };
+  }
+  const reasons = Object.entries(basis.reasons).map(
+    ([componentId, reason]) => `${componentName(componentId)}: ${reason}`,
+  );
+  return {
+    subtitle: "daily closes only",
+    title: [
+      "Measured on the saved daily closes. Losses within a day, and in older backtests losses of open positions, can be missing.",
+      ...reasons,
+    ].join("\n"),
+  };
 }

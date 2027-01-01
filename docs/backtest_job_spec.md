@@ -596,7 +596,9 @@ exactly one job (use `run_jobs`/`expand_jobs` for sets). It:
    stats), then writes the output contract below.
 
 `run_jobs(specs, out_dir)` expands every spec and runs each job;
-`summary.json` at `out_dir` indexes the set.
+`summary.json` at `out_dir` indexes the set. `max_workers` jobs run at the same
+time; the files are the same. See `docs/backtest_grid.md` "Several backtests at
+the same time".
 
 ## Output contract
 
@@ -644,6 +646,8 @@ latter).
   succeeded before a failure are listed under `jobs`; the job that raised
   is listed under `failed_jobs` with its error — the file is written even
   when the set aborts, so a partial result tree is never left unindexed.
+  After a failure no further job starts. With several jobs at the same time,
+  those already running are finished and listed under `jobs` too.
   `run_jobs` deduplicates jobs on their full canonical payload across all
   input specs: two specs expanding to an identical single job run once.
 
@@ -689,6 +693,10 @@ now chosen per request:
   `runner.cli run` produces: `<name>_<ts>.trades.json` under
   `BACKTESTS_DIR`, a best-effort SQLite row, and the `Saved to:` log line
   the viewer parses for `backtest_id`.
+- The request's `equity_resolution` (`"daily"` default, or `"full"`) and
+  `keep_indicators` (default `false`) reach either child as
+  `--equity-resolution`/`--keep-indicators` and are kept in the recovery spec.
+  They only change what is saved, so they are not part of the job spec.
 - Everything else keeps `python -m runner.cli run`. The gate declines
   *closed*: multi-symbol requests (a spec expands symbols into separate
   single-capital jobs — not the shared-capital run requested), non-native
@@ -730,12 +738,14 @@ now chosen per request:
 ```bash
 python -m runner.job run --spec job.yaml --out DIR [--data-dir DIR]
                           [--strategies-dir DIR] [--spec job2.yaml ...]
+                          [--max-workers N]
 python -m runner.job expand --spec job.yaml   # JSON list of single jobs
 python -m runner.job manifest-sha --source dukascopy [--data-dir DIR]
 ```
 
 `--spec` is repeatable: several specs form one job set (the portfolio
-shape). `--data-dir` overrides the OHLCV root (default `DATA_DIR`); data is
+shape). `--max-workers` is the number of jobs at the same time (default: as
+many as the machine has room for). `--data-dir` overrides the OHLCV root (default `DATA_DIR`); data is
 read only through `shared.ohlcv_store` — nothing downloads.
 
 ## Running on GitHub Actions
@@ -929,7 +939,8 @@ gets a column of that name. Local runs do not have the column.
 - The artifact's `equity_curve` is the daily one, `pending_entry_orders` is
   missing from its stats, and the slippage record is empty. All stats are the
   ones the run computed from its bar-level curve, so they do not follow from the
-  daily one; `scripts/recalculate_backtest_stats.py` skips them.
+  daily one; `scripts/recalculate_backtest_stats.py` skips them. A collected
+  cell is daily whatever `--equity-resolution` asks for.
 - `meta.data["source"]` names the job's OHLCV source; a local native run writes
   the literal `ohlcv`.
 - The configured rules are kept as `rules_config`. The limits the engine resolved

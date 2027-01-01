@@ -242,14 +242,19 @@ MUST_NOT_SKIP_PATTERNS: tuple[re.Pattern[str], ...] = tuple(
         # grid/matrix cell publishes (#596).
         r"^tests\.test_grid_canonical_stats",
         # test_grid_workers pins that worker processes measure every grid cell
-        # exactly as this process does.
+        # exactly as this process does, test_run_pool the same for job sets.
         r"^tests\.test_grid_workers",
+        r"^tests\.test_run_pool",
         r"^tests\.test_backtest",
         r"^tests\.test_walkforward",
         r"^tests\.test_portfolio",
         r"^tests\.test_mtm_equity",
         r"^tests\.test_mtm_curve_batching",
         r"^tests\.test_daily_equity",
+        r"^tests\.test_flat_stretch_drawdown",
+        # test_equity_storage pins that compacting a saved curve keeps the
+        # stats measured on every bar (drawdown, ruin).
+        r"^tests\.test_equity_storage",
         r"^tests\.test_curve_times",
         r"^tests\.test_missing_data_failures",
         r"^tests\.test_differential_reference",

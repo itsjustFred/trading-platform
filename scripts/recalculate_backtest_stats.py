@@ -35,17 +35,19 @@ from shared.atomic_io import write_text_atomically
 from shared.backtest_store import list_backtest_ids, load_backtest_result, save_result_to_sqlite
 from shared.constants import DATA_DIR
 from shared.db.core import init_db
-from shared.models import BacktestResult
+from shared.models import EQUITY_STORAGE_META_KEY, BacktestResult
 
 
-def _skip_collected(result: BacktestResult, label: object) -> bool:
+def _skip_unrecomputable(result: BacktestResult, label: object) -> bool:
     """Skip a result whose stats cannot be recomputed from what it holds."""
-    if not (result.meta.data or {}).get(COLLECTED_KEY):
+    data = result.meta.data or {}
+    if data.get(COLLECTED_KEY):
+        reason = "collected from GitHub Actions without its bar-level equity curve"
+    elif data.get(EQUITY_STORAGE_META_KEY):
+        reason = "its equity curve was saved with one point per day"
+    else:
         return False
-    print(
-        f"skipped {label}: collected from GitHub Actions without its bar-level "
-        "equity curve; its stats stay as the run computed them"
-    )
+    print(f"skipped {label}: {reason}; its stats stay as the run computed them")
     return True
 
 
@@ -69,7 +71,7 @@ def _recalculate_sqlite_backtests(*, dry_run: bool) -> tuple[int, int, int]:
                 failed += 1
                 print(f"⚠️ SQLite backtest not found during recalc: {backtest_id}")
                 continue
-            if _skip_collected(result, backtest_id):
+            if _skip_unrecomputable(result, backtest_id):
                 continue
 
             existing_stats = dict(result.stats or {})
@@ -113,7 +115,7 @@ def _recalculate_json_backtests(backtests_dir: Path, *, dry_run: bool) -> tuple[
         try:
             payload = _load_json_payload(path)
             result = _parse_result_payload(payload)
-            if _skip_collected(result, path):
+            if _skip_unrecomputable(result, path):
                 continue
             existing_stats = dict(result.stats or {})
             recalculated_stats = compute_stats_for_result(result)

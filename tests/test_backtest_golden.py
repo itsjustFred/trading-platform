@@ -514,6 +514,9 @@ def _run_native_cli(tmp_path: Path, *, timeout: float = CLI_TIMEOUT_SECONDS) -> 
             "--result-id",
             RESULT_ID,
             "--skip-sqlite",
+            # The golden pins the engine's per-bar curve.
+            "--equity-resolution",
+            "full",
         ],
         cwd=ROOT,
         env=environment,
