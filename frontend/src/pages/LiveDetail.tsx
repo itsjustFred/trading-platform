@@ -10,12 +10,18 @@ import { LiveDetailKpis } from "../features/live-detail/LiveDetailKpis";
 import { LiveDetailStatsTab } from "../features/live-detail/LiveDetailStatsTab";
 import {
   useLiveAccountList,
+  useLiveBalanceHistory,
   useLiveDeploymentList,
   useLiveDetailData,
 } from "../features/live-detail/useLiveDetailData";
 import { describeError } from "../lib/errorMessage";
 import { isAccountNotFoundError, liveAccountLabel } from "../lib/liveAccount";
-import { liveEquityCurves } from "../lib/liveDetailEquity";
+import { liveEquityCurves, type LiveBalancePoint } from "../lib/liveDetailEquity";
+import {
+  buildFallbackLiveDetailStats,
+  needsBalanceHistory,
+  normalizeLiveDetailStats,
+} from "../lib/liveDetailStats";
 import { parseLiveDetailTab, type LiveDetailTab } from "../lib/liveDetailTab";
 import { toLiveFillRows } from "../lib/liveTradeRows";
 import {
@@ -34,6 +40,8 @@ import {
   type TabItem,
 } from "../ui";
 
+const NO_BALANCES: LiveBalancePoint[] = [];
+
 export function LiveDetailPage() {
   const { accountId: rawAccountId } = useParams<{ accountId: string }>();
   const accountId = decodeURIComponent(rawAccountId ?? "");
@@ -41,6 +49,7 @@ export function LiveDetailPage() {
   const tab = parseLiveDetailTab(searchParams.get("tab"));
 
   const detailQuery = useLiveDetailData(accountId);
+  const historyQuery = useLiveBalanceHistory(accountId);
   const accountsQuery = useLiveAccountList();
   const deploymentsQuery = useLiveDeploymentList();
   const positionsQuery = useLivePositions(accountId, { enabled: Boolean(accountId), retry: false });
@@ -52,7 +61,8 @@ export function LiveDetailPage() {
     [deploymentsQuery.data, accountId],
   );
   const statsOf = useLiveDeploymentStats(tab === "deployments" ? accountDeployments : []);
-  const curves = useMemo(() => liveEquityCurves(data?.balances ?? []), [data?.balances]);
+  const balances = historyQuery.data?.points;
+  const curves = useMemo(() => liveEquityCurves(balances ?? NO_BALANCES), [balances]);
   const balanceOverlay = useMemo(
     () => [{ label: "Balance", data: curves.balance, color: CHART_COLORS.primary }],
     [curves.balance],
@@ -61,6 +71,17 @@ export function LiveDetailPage() {
     () => toLiveFillRows(data?.trades ?? [], data?.pipValueRequired ?? true),
     [data?.trades, data?.pipValueRequired],
   );
+
+  // The history is only needed when the server could not state a figure; the page waits for it
+  // then, because figures from a missing history would be wrong.
+  const statsNeedHistory = data !== undefined && needsBalanceHistory(data.stats);
+  const statsBalances = statsNeedHistory ? balances : NO_BALANCES;
+  const stats = useMemo(() => {
+    if (!data || !statsBalances) return null;
+    return data.stats
+      ? normalizeLiveDetailStats(data.stats, statsBalances, data.trades)
+      : buildFallbackLiveDetailStats(statsBalances, data.trades);
+  }, [data, statsBalances]);
 
   const updateTab = (value: LiveDetailTab) => {
     setSearchParams(
@@ -131,7 +152,7 @@ export function LiveDetailPage() {
     );
   }
 
-  if (detailQuery.isPending) {
+  if (detailQuery.isPending || (statsNeedHistory && historyQuery.isPending)) {
     return (
       <div className="flex min-h-full flex-col">
         {header}
@@ -142,21 +163,20 @@ export function LiveDetailPage() {
     );
   }
 
-  if (detailQuery.isError || !data) {
+  if (detailQuery.isError || !data || !stats) {
     return (
       <div className="flex min-h-full flex-col">
         {header}
         <PageBody>
           <ErrorState
             title="Could not load live account"
-            error={describeError(detailQuery.error, "Failed to load live account details")}
+            error={describeError(detailQuery.error ?? historyQuery.error, "Failed to load live account details")}
           />
         </PageBody>
       </div>
     );
   }
 
-  const stats = data.stats;
   const tabItems: TabItem<LiveDetailTab>[] = [
     { value: "trades", label: "Fills", count: data.trades.length },
     { value: "stats", label: "Stats" },
@@ -176,7 +196,14 @@ export function LiveDetailPage() {
         <Card>
           <CardHeader title="Equity" description="balance snapshots" />
           <CardBody>
-            {curves.equity.length < 2 ? (
+            {historyQuery.isPending ? (
+              <Spinner label="Loading balance history…" />
+            ) : historyQuery.isError ? (
+              <ErrorState
+                title="Could not load the balance history"
+                error={describeError(historyQuery.error, "Failed to load the balance history")}
+              />
+            ) : curves.equity.length < 2 ? (
               <EmptyState title="No balance data yet" />
             ) : (
               <EquityChart data={curves.equity} overlays={balanceOverlay} showDrawdown={false} />
