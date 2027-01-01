@@ -861,6 +861,24 @@ consumers must account for the different curve basis of stored
   `final_equity_differs`. Artifacts
   saved before #960 lack the key even when their curve was replaced.
 
+**What a saved backtest keeps.** The curve described above is what the stats
+are computed from. What `runner.cli run`/`grid`/`matrix`, `runner.job_viewer`
+and the viewer save by default is one point per UTC day: the first point, each
+day's last point and the first non-positive one
+(`runner/daily_equity.py::compact_equity_for_storage`), applied after the
+stats. `--equity-resolution full` (API: `equity_resolution`) saves every point of the curve the run ended with.
+A curve that lost points is marked `meta.data["equity_storage"]`, and
+`runner/stats.py::compute_stats_for_result` returns the stored stats for it
+instead of recomputing them (`scripts/recalculate_backtest_stats.py` reports
+such results as skipped). `run_job`'s `result.json` is not compacted.
+Indicator series are saved only with `--keep-indicators` (API:
+`keep_indicators`). Views that derive figures from the saved curve (drawdown
+pane, benchmark comparison, portfolio optimizer) see daily points. The portfolio
+page has always combined its components from daily closes. When one of the
+combined curves is daily, the optimizer and the backtest comparison match them
+by UTC day (`runner/daily_equity.py::align_to_common_days`), because the last
+bar of a day has another time on every timeframe.
+
 **Headline vs balance drawdown (MT5 reports both).** `max_drawdown_pct` is the
 *equity* drawdown on the MTM curve. `max_drawdown_realized_pct` (extras) is the
 *balance* drawdown of closed-trade net PnL replayed in exit order. When

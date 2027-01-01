@@ -40,6 +40,17 @@ artifact path per cell (`--resume` still recomputes correctly, because the
 rules are part of the cell identity), so use a separate `--output-dir` per
 rule set if you want to keep both results.
 
+`python -m runner.cli grid` and `matrix` save one equity point per UTC day and
+no indicator series; `--equity-resolution full` and `--keep-indicators` override
+that. The stats are the same either way: the curve is reduced after they are
+computed. `full` cannot restore bars that were gone before: when
+`runner/daily_equity.py::attach_daily_equity` rejects the per-bar curve (for
+example because it has a gap of more than four days), the run has a daily curve
+only, and its stats come from that. `python -m runner.backtest_grid` has neither
+flag and uses the defaults.
+`--resume` leaves a reused artifact at the resolution it was saved with, except
+that `full` reruns a cell that was saved daily.
+
 To run a grid or the matrix on GitHub Actions instead of this machine, see
 `docs/backtest_job_spec.md` "Grids and the strategy matrix". For a grid over
 parameter sets, see "Job sets" there.

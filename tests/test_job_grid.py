@@ -396,6 +396,7 @@ def test_cell_request_fields_are_all_accounted_for_in_cell_job_spec():
         "skip_existing",
         "save_sqlite",
         "keep_indicators",
+        "equity_resolution",
         "max_position_pct",
         # Where a finished result is read from; the spec is built first (#651).
         "load_result",

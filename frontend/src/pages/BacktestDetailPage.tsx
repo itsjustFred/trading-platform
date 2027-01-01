@@ -407,6 +407,7 @@ export function BacktestDetailPage() {
           tradedSymbols={info?.symbols ?? []}
           benchmarkSymbol={benchmarkSymbol}
           onBenchmarkChange={setBenchmarkSymbol}
+          storedDaily={Boolean(info?.equity_storage)}
         />
 
         <div>

@@ -11,9 +11,15 @@ import numpy as np
 import pandas as pd
 
 from runner.curve_times import curve_times
+from runner.stats import _as_readable_equity_point
 from shared import ohlcv_store
 from shared.logging import get_logger
-from shared.models import BacktestResult, EquityPoint, Trade
+from shared.models import (
+    EQUITY_STORAGE_META_KEY,
+    BacktestResult,
+    EquityPoint,
+    Trade,
+)
 
 logger = get_logger("runner.daily_equity")
 
@@ -63,6 +69,11 @@ DAILY_EQUITY_META_KEYS = (
     ENGINE_CURVE_RECONCILIATION_KEY,
     ENGINE_CURVE_REJECTED_KEY,
 )
+
+_SECONDS_PER_DAY = 86_400
+
+#: How much of the equity curve a saved backtest keeps.
+EQUITY_RESOLUTIONS = ("daily", "full")
 
 WindowStartBasis = Literal["engine", "net_ledger", "ledger_only", "initial_capital"]
 
@@ -1108,4 +1119,100 @@ def attach_daily_equity(
     result.equity_curve = daily_points
     _attach_daily_stats(result, daily_returns, equity_frequency="daily")
 
+    return result
+
+
+def compact_equity_for_storage(result: BacktestResult) -> BacktestResult:
+    """Reduce ``result.equity_curve`` to what a saved daily backtest keeps.
+
+    Kept: the first point, the last point of each UTC day and the first
+    non-positive point (ruin that recovers within its day must stay visible).
+    Call it after the stats are computed, right before persisting: a curve
+    that lost points is marked so nothing recomputes stats from it. A curve
+    with an unreadable or out-of-order timestamp is left whole.
+    """
+    curve = result.equity_curve
+    last_of_day: dict[date, int] = {}
+    previous: datetime | None = None
+    for index, point in enumerate(curve):
+        parsed = _parse_ts(point.time)
+        if parsed is None or (previous is not None and parsed < previous):
+            logger.warning(
+                "Keeping the full equity curve of %s: unreadable or out-of-order timestamp %r",
+                result.meta.id,
+                point.time,
+            )
+            return result
+        previous = parsed
+        last_of_day[parsed.astimezone(timezone.utc).date()] = index
+    keep = {0, *last_of_day.values()}
+    # Read like the stats read it: an unreadable or non-finite value is a ruin too.
+    values = [_as_readable_equity_point(point).equity for point in curve]
+    ruin = next(
+        (i for i, value in enumerate(values) if value <= 0 or not math.isfinite(value)), None
+    )
+    if ruin is not None:
+        keep.add(ruin)
+    if len(keep) >= len(curve):
+        return result
+
+    result.equity_curve = [curve[index] for index in sorted(keep)]
+    result.meta.data = {
+        **(result.meta.data or {}),
+        EQUITY_STORAGE_META_KEY: {"resolution": "daily", "original_points": len(curve)},
+        "equity_frequency": "daily",
+    }
+    return result
+
+
+#: Days of a daily curve that may carry a second point: the start of the
+#: window and a ruin inside a day (see :func:`compact_equity_for_storage`).
+_DAILY_CURVE_EXTRA_POINTS = 2
+
+
+def align_to_common_days(
+    curves: list[list[tuple[int, float]]],
+) -> list[list[tuple[int, float]]]:
+    """Put ``(unix seconds, equity)`` curves on UTC days if one of them is daily.
+
+    The point a daily curve keeps carries the time of the day's last bar: 23:00
+    for hourly bars, 20:00 for four-hourly ones. Matching such curves by time
+    finds next to no common point. Each curve is then reduced to one value per
+    UTC day, stamped at its midnight: the day's last one, or the first
+    non-positive one so that a ruin stays visible. Curves that all have the
+    same times, or of which none is daily, are returned unchanged.
+    """
+    times = [{time for time, _ in curve} for curve in curves]
+    if all(other == times[0] for other in times[1:]):
+        return curves
+    if not any(_is_daily_curve(own) for own in times):
+        return curves
+    aligned = []
+    for curve in curves:
+        by_day: dict[int, float] = {}
+        for time, equity in sorted(curve, key=lambda point: point[0]):
+            day = time - time % _SECONDS_PER_DAY
+            if by_day.get(day, 1.0) > 0:
+                by_day[day] = equity
+        aligned.append(list(by_day.items()))
+    return aligned
+
+
+def _is_daily_curve(times: set[int]) -> bool:
+    days = len({time // _SECONDS_PER_DAY for time in times})
+    return days > _DAILY_CURVE_EXTRA_POINTS and len(times) - days <= _DAILY_CURVE_EXTRA_POINTS
+
+
+def check_equity_resolution(resolution: str) -> str:
+    if resolution not in EQUITY_RESOLUTIONS:
+        raise ValueError(
+            f"equity_resolution must be one of {EQUITY_RESOLUTIONS}, got {resolution!r}"
+        )
+    return resolution
+
+
+def apply_equity_resolution(result: BacktestResult, resolution: str) -> BacktestResult:
+    """Apply the requested storage resolution right before persisting."""
+    if check_equity_resolution(resolution) == "daily":
+        compact_equity_for_storage(result)
     return result
