@@ -43,6 +43,7 @@ entry points are unaffected unless they opt in.
 
 from __future__ import annotations
 
+import contextlib
 import fnmatch
 import hashlib
 import json
@@ -90,7 +91,6 @@ DEFAULT_BACKEND_TIMEOUT_SECONDS = 5.0
 #: Discord message cap is 2000 chars; stay under it.
 MAX_MESSAGE_CHARS = 1900
 
-_STOP_POLL_SECONDS = 0.2
 _DEDUP_STORE_PRUNE_AT = 1024
 #: Flush budget for queued alerts during daemon shutdown.
 SHUTDOWN_FLUSH_SECONDS = 2.0
@@ -187,7 +187,8 @@ class AlertSink:
         self._max_per_minute = max(1, int(max_per_minute))
         self._dedup_seconds = max(0.0, float(dedup_seconds))
         self._rate_window_seconds = max(0.001, float(rate_window_seconds))
-        self._queue: queue.Queue[tuple[str, Mapping[str, Any]]] = queue.Queue(
+        # ``None`` is the wake-up ``close`` sends to an idle worker.
+        self._queue: queue.Queue[tuple[str, Mapping[str, Any]] | None] = queue.Queue(
             maxsize=max(1, int(queue_size))
         )
         self._stop = threading.Event()
@@ -223,19 +224,19 @@ class AlertSink:
 
     def close(self, timeout: float = 5.0) -> None:
         """Stop the worker after draining what is already queued."""
+        # Stop first, wake second: a worker too busy for the wake-up (full queue)
+        # sees the flag after each alert it delivers.
         self._stop.set()
+        with contextlib.suppress(queue.Full):
+            self._queue.put_nowait(None)
         self._worker.join(timeout=timeout)
 
     def _run(self) -> None:
         while True:
+            item = self._queue.get()
             try:
-                dedup_key, payload = self._queue.get(timeout=_STOP_POLL_SECONDS)
-            except queue.Empty:
-                if self._stop.is_set():
-                    return
-                continue
-            try:
-                self._deliver(dedup_key, payload)
+                if item is not None:
+                    self._deliver(*item)
             except Exception:
                 # A bug in delivery must not kill the worker silently; count it
                 # and keep draining so the queue cannot fill behind a dead loop.
@@ -613,7 +614,7 @@ def install_alert_sink(
 
 
 #: Flush budget for a one-shot alert: the backend call's own timeout (below) plus
-#: the worker's poll interval, so a hung webhook cannot hold a systemd unit past it.
+#: a margin for the worker, so a hung webhook cannot hold a systemd unit past it.
 ONESHOT_TIMEOUT_SECONDS = 10.0
 
 #: Outcomes of :func:`send_alert_once`.
