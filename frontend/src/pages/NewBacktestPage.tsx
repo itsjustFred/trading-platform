@@ -33,6 +33,7 @@ import {
 } from "../features/backtests/prefillFromBacktest";
 import { RiskRulesSection } from "../features/backtests/RiskRulesSection";
 import { StrategyMarketSection } from "../features/backtests/StrategyMarketSection";
+import { StorageSection } from "../features/backtests/StorageSection";
 import { StrategyParametersSection } from "../features/backtests/StrategyParametersSection";
 import { useBacktestData } from "../features/backtests/useBacktestData";
 import {
@@ -452,6 +453,8 @@ function BacktestForm({
               error={errors.rules}
               onChange={(rules) => applyPatch({ rules })}
             />
+
+            <StorageSection form={effectiveForm} onChange={applyPatch} />
 
             {submitError ? (
               <ErrorState title="Could not start backtest" error={submitError} />

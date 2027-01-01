@@ -421,7 +421,7 @@ class TestAttachDailyEquity:
         ],
     )
     def test_daily_equity_rejects_single_point_and_stale_preservation(self, preserved_curve):
-        from runner.daily_equity import _preserves_engine_curve
+        from runner.daily_equity import _engine_curve_rejection
 
         daily_timestamps = pd.date_range("2024-01-01", periods=32, freq="D", tz="UTC")
         daily_curve = [
@@ -432,7 +432,7 @@ class TestAttachDailyEquity:
             for timestamp in daily_timestamps
         ]
 
-        assert not _preserves_engine_curve(preserved_curve, daily_curve, [])
+        assert _engine_curve_rejection(preserved_curve, daily_curve, [], []) is not None
 
     def test_rejects_sparse_existing_equity_curve(self):
         result = make_result(

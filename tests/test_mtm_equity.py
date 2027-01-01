@@ -612,6 +612,21 @@ class TestSizingIsUntouched:
         assert trade.quantity == pytest.approx(CAPITAL / trade.entry_price, rel=1e-6)
 
 
+def test_a_missing_close_is_marked_at_the_last_one_never_at_the_next():
+    """Another symbol keeps the third bar in the grid; the held one has no close there."""
+    trade = _trade(entry_idx=0, entry_price=100.0, quantity=10.0, legs=[(4, 120.0, 10.0)], n=5)
+    curve, _ = build_mark_to_market_curve(
+        [trade],
+        {
+            "AAA": _closes([100.0, 105.0, float("nan"), 120.0, 120.0]),
+            "BBB": _closes([1.0, 1.0, 1.0, 1.0, 1.0]),
+        },
+        CAPITAL,
+        start_time=_stamps(5)[0].isoformat(),
+    )
+    assert [point.equity - CAPITAL for point in curve] == [0.0, 50.0, 50.0, 200.0, 200.0]
+
+
 # --------------------------------------------------------------------------
 # Published daily series
 # --------------------------------------------------------------------------
