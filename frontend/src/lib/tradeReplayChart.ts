@@ -108,16 +108,34 @@ export function inferPriceDecimals(values: readonly number[], max = 6): number {
   return Math.max(2, widest);
 }
 
+const priceFormatters = new Map<number, Intl.NumberFormat>();
+
+function priceFormatter(decimals: number): Intl.NumberFormat {
+  let formatter = priceFormatters.get(decimals);
+  if (!formatter) {
+    formatter = new Intl.NumberFormat("en-US", {
+      minimumFractionDigits: decimals,
+      maximumFractionDigits: decimals,
+    });
+    priceFormatters.set(decimals, formatter);
+  }
+  return formatter;
+}
+
+const MONEY_FORMATTER = new Intl.NumberFormat("en-US", {
+  minimumFractionDigits: 2,
+  maximumFractionDigits: 2,
+});
+
 /** A price with the instrument's decimals and no currency sign (prices are not dollars). */
 export function formatChartPrice(value: number | null | undefined, decimals: number): string {
   if (value == null || !Number.isFinite(value)) return "—";
-  return value.toLocaleString("en-US", { minimumFractionDigits: decimals, maximumFractionDigits: decimals });
+  return priceFormatter(decimals).format(value);
 }
 
 export function formatSignedMoney(value: number | null | undefined): string {
   if (value == null || !Number.isFinite(value)) return "—";
-  const abs = Math.abs(value).toLocaleString("en-US", { minimumFractionDigits: 2, maximumFractionDigits: 2 });
-  return `${value < 0 ? "−" : "+"}$${abs}`;
+  return `${value < 0 ? "−" : "+"}$${MONEY_FORMATTER.format(Math.abs(value))}`;
 }
 
 export function formatR(value: number | null | undefined): string {
