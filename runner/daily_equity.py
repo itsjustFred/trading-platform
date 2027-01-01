@@ -10,6 +10,7 @@ from typing import Any, Literal, NamedTuple
 import numpy as np
 import pandas as pd
 
+from runner.curve_times import curve_times
 from shared import ohlcv_store
 from shared.logging import get_logger
 from shared.models import BacktestResult, EquityPoint, Trade
@@ -638,8 +639,7 @@ def _windowed_curve(
 
 def _utc_index(values: list[Any]) -> pd.DatetimeIndex:
     """Timestamps in UTC at nanosecond resolution; ``NaT`` where unreadable."""
-    parsed = pd.to_datetime(values, utc=True, errors="coerce", format="mixed")
-    return pd.DatetimeIndex(parsed).as_unit("ns")
+    return curve_times(values, errors="coerce", format="mixed").as_unit("ns")
 
 
 def _no_position_between(
@@ -810,11 +810,7 @@ def _curve_frequency(points: list[EquityPoint]) -> str:
         return "unknown"
     try:
         spacing = (
-            pd.to_datetime(
-                [point.time for point in points],
-                utc=True,
-                format="mixed",
-            )
+            curve_times([point.time for point in points], format="mixed")
             .to_series()
             .diff()
             .dropna()

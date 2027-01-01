@@ -1,0 +1,48 @@
+name: ci-main
+
+# CI for main. The checks themselves live in ci.yml; this file only decides
+# whether they have to run.
+#
+# The ruleset on main merges only branches that are up to date, so a merge puts
+# exactly the files on main that the pull request run of ci.yml just tested
+# (40 of the 40 merges before 2026-12-28). `reuse` proves that for each push by
+# comparing git tree hashes, see scripts/ci/find_tested_tree.py. Without that
+# proof, or if the lookup fails, everything runs.
+#
+# The nightly run never reuses anything. It is what notices a failure that comes
+# from outside the repository (runner image, date, network), and it refreshes the
+# caches on main that pull requests restore from.
+
+on:
+  push:
+    branches: [main]
+  schedule:
+    - cron: "23 2 * * *"
+
+permissions:
+  contents: read
+
+jobs:
+  reuse:
+    name: Find the run that tested these files
+    if: github.event_name == 'push'
+    permissions:
+      contents: read
+      actions: read
+    runs-on: ubuntu-latest
+    timeout-minutes: 5
+    outputs:
+      run_id: ${{ steps.find.outputs.run_id }}
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+      - name: Look for a passed pull request run
+        id: find
+        env:
+          GH_TOKEN: ${{ github.token }}
+        run: python3 scripts/ci/find_tested_tree.py --workflow ci.yml --prefix ci-tested-tree
+
+  ci:
+    # A skipped or failed `reuse` leaves run_id empty, so the checks run.
+    if: ${{ !cancelled() && needs.reuse.outputs.run_id == '' }}
+    needs: reuse
+    uses: ./.github/workflows/ci.yml
