@@ -4,12 +4,16 @@ import os
 import time
 from typing import Any
 
-try:
-    from openai import OpenAI
-except ModuleNotFoundError:  # pragma: no cover - optional dependency for auto-agent mode
-    class OpenAI:  # type: ignore[no-redef]
-        def __init__(self, *_args: Any, **_kwargs: Any) -> None:
-            raise ModuleNotFoundError("openai package is required for NIM provider execution")
+
+def OpenAI(**kwargs: Any) -> Any:  # noqa: N802 - stands in for the class of that name
+    """Build the client; ``openai`` takes over a second to import and only a NIM call needs it."""
+    try:
+        from openai import OpenAI as Client
+    except ModuleNotFoundError as exc:  # optional dependency for auto-agent mode
+        raise ModuleNotFoundError(
+            "openai package is required for NIM provider execution"
+        ) from exc
+    return Client(**kwargs)
 
 
 class NIMProvider:
