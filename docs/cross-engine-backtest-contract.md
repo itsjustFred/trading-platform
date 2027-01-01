@@ -869,6 +869,20 @@ with concurrent positions (multi-symbol, pyramiding) it can be deeper, because
 a realized loss can be offset on the equity curve by another position's
 unrealized gain. Consumers must not assume an ordering between the two.
 
+**Portfolio drawdown.** A portfolio created in the viewer combines the daily
+returns of its components. Its `max_drawdown` and `calmar` are measured on the
+components' bars instead (`viewer/portfolio_drawdown.py::component_path`): the
+saved bar curve if there is one, else a curve rebuilt from the trades and the
+OHLCV data, which is dropped after use. A rebuilt curve must reproduce the saved
+day closes. For a run saved before the equity was marked to market it must do so
+on days that end without an open trade, and the price data must contain the
+run's fills; the drawdown then includes open positions, while the portfolio's
+curve, Sharpe and CAGR still come from the saved closes. A component's first
+day counts for the drawdown, although the portfolio's curve leaves its move
+out. If one component cannot be rebuilt, the whole portfolio keeps the drawdown of the daily closes.
+`combined_stats["max_drawdown_basis"]` says which one it is and why. Saved
+portfolios are not recalculated.
+
 **Sizing is unaffected.** The MTM curve is reporting only: sizing keeps
 drawing on realized cash (§4, `TradeEngine._sizing_equity`).
 
