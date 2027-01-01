@@ -93,6 +93,9 @@ python -m runner.cli run \
   --timeframe 1h \
   --start 2024-01-01 --end 2025-12-31
 
+# Saved backtests keep one equity point per day and no indicator series.
+# Add --equity-resolution full and/or --keep-indicators to keep them.
+
 # Use the Strategy Lab auto-conversion agent from the web UI
 # 1. Export NVIDIA_API_KEY
 # 2. Start the viewer

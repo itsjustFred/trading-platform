@@ -1,6 +1,6 @@
 """A single-point engine curve is never a curve, at any window length.
 
-`_preserves_engine_curve` keeps an engine-provided equity curve only when it describes the same
+`_engine_curve_rejection` keeps an engine-provided equity curve only when it describes the same
 window as the daily aggregation. The first guard rejects a curve with fewer than two points, and the
 reason is not cosmetic: a one-point curve has no returns, so `_curve_frequency` reports `"unknown"`
 while `daily_return_count` is taken from the aggregation - a payload that describes itself two
@@ -17,7 +17,7 @@ This file pins the invariant directly, at the one window length where nothing el
 
 from __future__ import annotations
 
-from runner.daily_equity import _preserves_engine_curve
+from runner.daily_equity import _engine_curve_rejection
 from shared.models import EquityPoint
 
 
@@ -26,7 +26,7 @@ def test_a_single_point_curve_is_not_preserved_for_a_one_day_window() -> None:
     preserved = [EquityPoint(time="2024-01-01T00:00:00+00:00", equity=100_000.0)]
     daily = [EquityPoint(time="2024-01-01T00:00:00+00:00", equity=100_000.0)]
 
-    assert not _preserves_engine_curve(preserved, daily, [])
+    assert _engine_curve_rejection(preserved, daily, [], []) is not None
 
 
 def test_a_single_point_curve_is_not_preserved_even_with_matching_endpoints() -> None:
@@ -38,4 +38,4 @@ def test_a_single_point_curve_is_not_preserved_even_with_matching_endpoints() ->
     preserved = [EquityPoint(time="2024-01-01T12:00:00+00:00", equity=100_000.0)]
     daily = [EquityPoint(time="2024-01-01T00:00:00+00:00", equity=100_000.0)]
 
-    assert not _preserves_engine_curve(preserved, daily, [])
+    assert _engine_curve_rejection(preserved, daily, [], []) is not None

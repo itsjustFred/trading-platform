@@ -966,6 +966,7 @@ _CARRIED_FIELDS: dict[str, dict[str, Any]] = {
     "require_explicit_column_roles": {"require_explicit_column_roles": True},
     "fixed_risk_max_total_exposure": {"fixed_risk_max_total_exposure": 0.5},
     "fixed_risk_max_positions": {"fixed_risk_max_positions": 2},
+    "keep_indicators": {"keep_indicators": True},
 }
 #: field -> (overrides, reason) for fields the spec cannot carry: the window
 #: run must stay on the legacy path, marked with ``reason``.

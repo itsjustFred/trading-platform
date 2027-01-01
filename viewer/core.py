@@ -60,6 +60,7 @@ from shared.indicators import core as indicators
 from shared.indicators import presets as indicator_presets
 from shared.logging import get_logger, redact_text, redact_value
 from shared.models import (  # noqa: F401 - re-exported for viewer/main.py and the API surface
+    EQUITY_STORAGE_META_KEY,
     BacktestResult,
     EquityPoint,
     PortfolioStats,
@@ -497,6 +498,8 @@ def _backtest_info_payload(result: BacktestResult) -> dict:
         "trade_count": len(result.trades),
         "parameters": meta.parameters,
         "has_equity_curve": bool(result.equity_curve),
+        # Set when the saved curve was compacted; the stats used every bar.
+        "equity_storage": meta.data.get(EQUITY_STORAGE_META_KEY),
         "has_indicators": bool(result.stats.get("indicators")),
     }
 
