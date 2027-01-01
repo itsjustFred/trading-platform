@@ -29,6 +29,8 @@ from fastapi import (
     APIRouter,
     HTTPException,
     Query,
+    Request,
+    Response,
 )
 from fastapi.responses import StreamingResponse
 from pydantic import BaseModel, ConfigDict
@@ -57,6 +59,7 @@ from shared.backtest_store import (
 from viewer import http_helpers as _vh
 from viewer import state as _viewer_state
 from viewer.http_helpers import logger
+from viewer.stored_answers import answer_for_stored_backtest, keep_for_stored_backtest
 
 router = APIRouter()
 
@@ -1621,20 +1624,27 @@ async def get_backtest(
     include_indicators: bool = Query(default=False),
     include_drawings: bool = Query(default=False),
 ) -> dict[str, Any]:
-    result = _vh._load_result(backtest_id)
+    wanted = {
+        "trades": include_trades,
+        "equity_curve": include_equity,
+        "indicators": include_indicators,
+        "drawings": include_drawings,
+    }
+    parts = frozenset(name for name, include in wanted.items() if include)
+    return await asyncio.to_thread(_backtest_detail_payload, backtest_id, parts)
+
+def _backtest_detail_payload(backtest_id: str, parts: frozenset[str]) -> dict[str, Any]:
+    result, stored = _vh._load_result_parts(backtest_id, parts)
     if result is None:
         raise HTTPException(status_code=404, detail=f"Backtest '{backtest_id}' not found")
 
     try:
         payload = result.to_dict()
-        if not include_trades:
-            payload.pop("trades", None)
-        if not include_equity:
-            payload.pop("equity_curve", None)
-        if not include_indicators:
-            payload.pop("indicators", None)
-        if not include_drawings:
-            payload.pop("drawings", None)
+        for name in _vh.BACKTEST_PARTS - parts:
+            payload.pop(name, None)
+        if stored is not None and stored.has_equity_curve:
+            # Derived from the curve, also when the curve itself is not asked for.
+            payload["equity_evidence_status"] = "available"
         return payload
     except Exception as exc:
         logger.exception("Failed to serialize backtest '%s': %s", backtest_id, exc)
@@ -1696,35 +1706,71 @@ async def rename_backtest_name(backtest_id: str, payload: _vh.NameUpdateRequest)
 @router.get("/api/backtest/{backtest_id}/info")
 @router.get("/api/backtests/{backtest_id}/info")
 async def get_backtest_info(backtest_id: str) -> dict[str, Any]:
-    result = _vh._load_result(backtest_id)
+    return await asyncio.to_thread(_backtest_info, backtest_id)
+
+def _backtest_info(backtest_id: str) -> dict[str, Any]:
+    result, stored = _vh._load_result_parts(backtest_id, frozenset())
     if result is None:
         raise HTTPException(status_code=404, detail=NOT_FOUND_DETAIL)
-    return _vh.legacy_viewer._backtest_info_payload(result)
+    payload = _vh.legacy_viewer._backtest_info_payload(result)
+    if stored is not None:
+        payload["trade_count"] = stored.trade_count
+        payload["has_equity_curve"] = stored.has_equity_curve
+    return payload
 
-@router.get("/api/backtest/{backtest_id}/stats")
-@router.get("/api/backtests/{backtest_id}/stats")
-async def get_backtest_stats(backtest_id: str) -> dict[str, Any]:
+@router.get("/api/backtest/{backtest_id}/stats", response_model=dict[str, Any])
+@router.get("/api/backtests/{backtest_id}/stats", response_model=dict[str, Any])
+async def get_backtest_stats(request: Request, backtest_id: str) -> Response:
+    return await asyncio.to_thread(
+        answer_for_stored_backtest,
+        request,
+        backtest_id,
+        "stats",
+        dict[str, Any],
+        lambda: _stats_payload(backtest_id),
+    )
+
+def _stats_payload(backtest_id: str) -> dict[str, Any]:
     result = _vh._load_result(backtest_id)
     if result is None:
         raise HTTPException(status_code=404, detail=f"Backtest '{backtest_id}' not found")
 
     try:
-        return await asyncio.to_thread(_vh.legacy_viewer._stats_payload_from_result, result)
+        return _vh.legacy_viewer._stats_payload_from_result(result)
     except Exception as exc:
         logger.exception("Failed to compute stats for '%s': %s", backtest_id, exc)
         raise HTTPException(status_code=500, detail=_vh._internal_error_detail(exc, "backtest stats")) from exc
 
-@router.get("/api/backtest/{backtest_id}/equity")
-@router.get("/api/backtests/{backtest_id}/equity")
+@router.get("/api/backtest/{backtest_id}/equity", response_model=list[dict[str, float]])
+@router.get("/api/backtests/{backtest_id}/equity", response_model=list[dict[str, float]])
 async def get_equity_curve(
+    request: Request,
     backtest_id: str,
     max_points: int = Query(default=0, ge=0, le=20000),
     sampling: str = Query(default="none"),
+) -> Response:
+    return await asyncio.to_thread(
+        answer_for_stored_backtest,
+        request,
+        backtest_id,
+        ("equity", max_points, sampling),
+        list[dict[str, float]],
+        lambda: _equity_curve_payload(backtest_id, max_points, sampling),
+    )
+
+def _equity_curve_payload(
+    backtest_id: str, max_points: int, sampling: str
 ) -> list[dict[str, float]]:
-    result = _vh._load_result(backtest_id)
+    result, stored = _vh._load_result_parts(backtest_id, frozenset({"equity_curve"}))
     if result is None:
         raise HTTPException(status_code=404, detail=NOT_FOUND_DETAIL)
     equity_curve = _vh.legacy_viewer._equity_to_viewer(result)
+    if not equity_curve and stored is not None and stored.trade_count:
+        # No usable stored curve: it is rebuilt from the trades.
+        result = _vh._load_result(backtest_id)
+        if result is None:
+            raise HTTPException(status_code=404, detail=NOT_FOUND_DETAIL)
+        equity_curve = _vh.legacy_viewer._equity_to_viewer(result)
     equity_curve.sort(key=lambda point: _vh._safe_float(point.get("time"), 0.0))
     if max_points and max_points > 0 and str(sampling or "").strip().lower() in {"minmax", "min_max"}:
         return _downsample_equity_curve_minmax(equity_curve, max_points=max_points)
@@ -1880,29 +1926,54 @@ async def get_backtest_capm(
     backtest_id: str,
     benchmark: str = Query(default=""),
 ) -> CapmResponse:
-    result = _vh._load_result(backtest_id)
+    return await asyncio.to_thread(_backtest_capm, backtest_id, benchmark)
+
+class _CapmStrategySide(NamedTuple):
+    """What CAPM needs of the backtest; the benchmark's prices are read on every request."""
+
+    default_benchmark: str
+    start: str
+    end: str
+    #: ``None`` with ``error`` when the equity history cannot give daily returns.
+    returns: pd.Series | None
+    error: str = ""
+
+def _capm_strategy_side(backtest_id: str) -> _CapmStrategySide:
+    # Daily returns come from the curve; the trades are not needed.
+    result, _ = _vh._load_result_parts(backtest_id, frozenset({"equity_curve"}))
     if result is None:
         raise HTTPException(status_code=404, detail=f"Backtest '{backtest_id}' not found")
+    initial_capital = _vh._safe_float(result.meta.initial_capital, 100000.0) or 100000.0
+    equity_curve = _vh._ensure_equity_curve(result, initial_capital=initial_capital)
+    returns, error = None, ""
+    try:
+        returns = _returns_from_equity_curve(equity_curve)
+    except ValueError as exc:
+        error = _vh._public_value_error_detail(exc)
+    return _CapmStrategySide(
+        _default_benchmark_symbol(result),
+        result.meta.backtest_start or "",
+        result.meta.backtest_end or "",
+        returns,
+        error,
+    )
 
-    benchmark_symbol = str(benchmark or "").strip().upper() or _default_benchmark_symbol(result)
+def _backtest_capm(backtest_id: str, benchmark: str) -> CapmResponse:
+    side = keep_for_stored_backtest(
+        backtest_id, "capm", lambda: _capm_strategy_side(backtest_id)
+    )
+    benchmark_symbol = str(benchmark or "").strip().upper() or side.default_benchmark
     if not benchmark_symbol:
         raise HTTPException(
             status_code=400,
             detail="No benchmark symbol provided and no backtest symbol available",
         )
 
-    initial_capital = _vh._safe_float(result.meta.initial_capital, 100000.0) or 100000.0
-    equity_curve = _vh._ensure_equity_curve(result, initial_capital=initial_capital)
-    try:
-        strategy_returns = _returns_from_equity_curve(equity_curve)
-    except ValueError as exc:
-        raise HTTPException(status_code=400, detail=_vh._public_value_error_detail(exc)) from exc
+    if side.returns is None:
+        raise HTTPException(status_code=400, detail=side.error)
+    strategy_returns = side.returns
 
-    benchmark_returns = _benchmark_daily_returns(
-        benchmark_symbol,
-        start=result.meta.backtest_start or "",
-        end=result.meta.backtest_end or "",
-    )
+    benchmark_returns = _benchmark_daily_returns(benchmark_symbol, start=side.start, end=side.end)
 
     try:
         capm = calculate_capm(strategy_returns, benchmark_returns)
@@ -1938,18 +2009,28 @@ async def get_backtest_capm(
         benchmark_symbol=benchmark_symbol,
     )
 
-@router.get("/api/backtest/{backtest_id}/trades")
-@router.get("/api/backtests/{backtest_id}/trades")
+@router.get("/api/backtest/{backtest_id}/trades", response_model=list[dict[str, Any]])
+@router.get("/api/backtests/{backtest_id}/trades", response_model=list[dict[str, Any]])
 async def get_backtest_trades(
+    request: Request,
     backtest_id: str,
     offset: int = Query(default=0, ge=0),
     limit: int = Query(default=100, ge=1, le=100),
-) -> list[dict[str, Any]]:
-    result = _vh._load_result(backtest_id)
-    if result is None:
+) -> Response:
+    return await asyncio.to_thread(
+        answer_for_stored_backtest,
+        request,
+        backtest_id,
+        ("trades", offset, limit),
+        list[dict[str, Any]],
+        lambda: _trades_page_payload(backtest_id, offset, limit),
+    )
+
+def _trades_page_payload(backtest_id: str, offset: int, limit: int) -> list[dict[str, Any]]:
+    trades = _vh._load_trades_page(backtest_id, offset=offset, limit=limit)
+    if trades is None:
         raise HTTPException(status_code=404, detail=NOT_FOUND_DETAIL)
-    paged_trades = result.trades[offset : offset + limit]
-    return [_vh.legacy_viewer._trade_to_viewer(trade) for trade in paged_trades]
+    return [_vh.legacy_viewer._trade_to_viewer(trade) for trade in trades]
 
 def _normalize_indicator_payloads(indicators: list[Any]) -> list[dict[str, Any]]:
     normalized: list[dict[str, Any]] = []
@@ -2344,9 +2425,46 @@ def _trade_context_payload(backtest_id: str, trade_nr: int) -> dict[str, Any]:
         )
         raise HTTPException(status_code=500, detail="Failed to load trade context") from exc
 
-@router.get("/api/backtest/{backtest_id}/replay")
-async def get_backtest_replay(backtest_id: str) -> dict[str, Any]:
-    return await asyncio.to_thread(_replay_payload, backtest_id)
+@router.get("/api/backtest/{backtest_id}/replay", response_model=dict[str, Any])
+async def get_backtest_replay(request: Request, backtest_id: str) -> Response:
+    return await asyncio.to_thread(_replay_answer, request, backtest_id)
+
+def _replay_answer(request: Request, backtest_id: str) -> Response:
+    # Everything the replay is made from besides the stored rows is in the name.
+    return answer_for_stored_backtest(
+        request,
+        backtest_id,
+        _replay_sources(backtest_id),
+        dict[str, Any],
+        lambda: _replay_payload(backtest_id),
+    )
+
+def _replay_sources(backtest_id: str) -> tuple[object, ...] | None:
+    """What a replay is made from besides the backtest's own row and its trades.
+
+    Candle files, the indicators in the strategy's source, stored drawings and indicators.
+
+    ``None`` when a symbol has no candles: what the answer then says depends on more than these.
+    """
+
+    def head() -> tuple[_vh.BacktestResult, list[str]] | None:
+        result, _counts = _vh._load_result_parts(backtest_id, ())
+        if result is None:
+            return None
+        symbols = backtest_store.load_backtest_trade_symbols(backtest_id)
+        return result, symbols or _replay_symbols(result)
+
+    stored = keep_for_stored_backtest(backtest_id, "replay head", head)
+    if stored is None:
+        return None
+    result, symbols = stored
+    timeframe = _replay_timeframe(result)
+    candles = [_vh.legacy_viewer.ohlcv_source_state(symbol, timeframe) for symbol in symbols]
+    if not candles or None in candles:
+        return None
+    detected = json.dumps(_detect_indicators_for_result(result), default=repr)
+    overlays = backtest_store.load_backtest_overlay_revision(backtest_id)
+    return ("replay", timeframe, tuple(zip(symbols, candles, strict=True)), detected, overlays)
 
 def _replay_symbols(result: _vh.BacktestResult) -> list[str]:
     """Symbols to load for a replay: from trades, else the configured ones."""
@@ -2400,7 +2518,7 @@ def _replay_indicators(
     return _vh.legacy_viewer._compute_indicators(df, detected, ohlcv_times)
 
 def _replay_payload(backtest_id: str) -> dict[str, Any]:
-    result = _vh._load_result(backtest_id)
+    result, _counts = _vh._load_result_parts(backtest_id, ("trades", "drawings", "indicators"))
     if result is None:
         raise HTTPException(status_code=404, detail=NOT_FOUND_DETAIL)
     try:

@@ -177,6 +177,35 @@ def _path_within(root: Path, candidate: Path) -> bool:
     return True
 
 
+def _protected_real_data_dir(resolved: Path) -> Path | None:
+    """``resolved`` back if a protected root guards it, or ``None``.
+
+    A root that merely *contains* the checkout (a host whose DATA_DIR holds the
+    agent worktrees) protects real data below it, but it must not make the
+    checkout read as real data: the suite legitimately writes its own files
+    there - pytest's cache directory sits at the checkout's top, so the top
+    itself is a target too - and every run in such a worktree would fail
+    falsely. One root is therefore exempt for the checkout and everything
+    inside it when the root is a *strict ancestor* of the checkout. A checkout
+    outside every DATA_DIR protects nothing of its own either, so both
+    locations behave the same. A root equal to the checkout, a root configured
+    inside it and the checkout's own ``data/`` stay protected, and each root is
+    judged on its own: a path another root protects is still refused.
+
+    Both arguments are resolved, so a link in the checkout that points at real
+    data is refused like the path it names.
+    """
+    for root in _REAL_DATA_DIRS:
+        if not _path_within(root, resolved):
+            continue
+        if root == PROJECT_ROOT or not _path_within(root, PROJECT_ROOT):
+            return resolved
+        if _path_within(PROJECT_ROOT, resolved):
+            continue
+        return resolved
+    return None
+
+
 def _real_data_dir_violation(
     raw_path: object, dir_fd: object = None
 ) -> Path | None:
@@ -194,13 +223,16 @@ def _real_data_dir_violation(
         # through /proc so a mutation through an already-open handle into
         # the real DATA_DIR is refused the same way (#514 pre-mortem).
         try:
-            resolved = Path(os.readlink(f"/proc/self/fd/{raw_path}")).resolve()
+            target = os.readlink(f"/proc/self/fd/{raw_path}")
         except OSError:
             return None
-        for root in _REAL_DATA_DIRS:
-            if _path_within(root, resolved):
-                return resolved
-        return None
+        if not target.startswith("/"):
+            # A pipe, socket or anon_inode descriptor's link text is
+            # ``pipe:[123]``, not a path. Resolving it would invent a file
+            # under the cwd - which is inside the checkout, and so inside a
+            # DATA_DIR that contains the worktrees.
+            return None
+        return _protected_real_data_dir(Path(target).resolve())
     if raw_path is None:
         return None
     try:
@@ -219,10 +251,7 @@ def _real_data_dir_violation(
         resolved = candidate.resolve()
     except OSError:
         resolved = candidate.absolute()
-    for root in _REAL_DATA_DIRS:
-        if _path_within(root, resolved):
-            return resolved
-    return None
+    return _protected_real_data_dir(resolved)
 
 
 _REAL_DATA_DIR_VIOLATIONS: list[str] = []
@@ -861,7 +890,7 @@ def sandboxed_env(
         # sandboxed_env() cannot pick it back up.
         env[CHILD_ALLOW_UNGUARDED_ENV_VAR] = CHILD_ALLOW_UNGUARDED_FLAG_VALUE
         # The child runs with no network guard, and a helper with no GITHUB_API_URL falls
-        # back to the real api.github.com (scripts/agents/post_comment.py::_request); aim it at a
+        # back to the real api.github.com (.github/scripts/post_comment.py::_request); aim it at a
         # dead local port unless the test named its own stub (#650).
         if "GITHUB_API_URL" not in overrides:
             env["GITHUB_API_URL"] = UNGUARDED_CHILD_GITHUB_API_URL
@@ -1263,13 +1292,6 @@ def _audit_hook(event: str, args: tuple) -> None:
 
 
 sys.addaudithook(_audit_hook)
-
-if _real_data_dir_violation(PROJECT_ROOT) is not None:
-    # The checkout itself lies inside a protected DATA_DIR, as agent worktrees do. Python
-    # writes ``__pycache__`` next to each module it imports, and the refusal above is not an
-    # ``OSError`` the import system would shrug off: the first import would end the session.
-    sys.dont_write_bytecode = True
-    os.environ["PYTHONDONTWRITEBYTECODE"] = "1"
 
 
 # ``shared.constants`` and ``viewer.main`` load the checkout's real ``.env`` at import time, so
@@ -1868,6 +1890,30 @@ def _live_database_namespace() -> ModuleType:
     return module
 
 
+def _schema_template(tables: tuple[str, ...]) -> Path:
+    """A closed SQLite file holding ``create_all`` of *tables* and no rows.
+
+    Creating the schema is the same work with the same result for every test,
+    so it is done once and the sandboxes start from a copy of the file. Keyed
+    by the registered tables: a test that imports another model module first
+    gets the schema that ``create_all`` would have given it.
+    """
+    from shared.db import core as _db_core
+
+    if tables not in _SCHEMA_TEMPLATES:
+        path = _SESSION_ROOT / f"schema-template-{os.getpid()}-{len(_SCHEMA_TEMPLATES)}.db"
+        engine = _db_core.create_engine(f"sqlite:///{path.as_posix()}")
+        _db_core.event.listen(engine, "connect", _db_core._configure_sqlite_connection)
+        SQLModel.metadata.create_all(engine)
+        # The last connection to close folds the WAL back into the file.
+        engine.dispose()
+        _SCHEMA_TEMPLATES[tables] = path
+    return _SCHEMA_TEMPLATES[tables]
+
+
+_SCHEMA_TEMPLATES: dict[tuple[str, ...], Path] = {}
+
+
 def _make_sandbox_db(monkeypatch, tmp_path: Path, *, create_schema: bool):
     """Build a throwaway database sandbox and restore state after.
 
@@ -1883,14 +1929,14 @@ def _make_sandbox_db(monkeypatch, tmp_path: Path, *, create_schema: bool):
     data_dir = tmp_path / "data"
     data_dir.mkdir(parents=True)
     db_path = data_dir / "backtests.db"
+    if create_schema:
+        shutil.copyfile(_schema_template(tuple(sorted(SQLModel.metadata.tables))), db_path)
 
     engine = _db_core.create_engine(
         f"sqlite:///{db_path.as_posix()}",
         connect_args={"check_same_thread": False},
     )
     _db_core.event.listen(engine, "connect", _db_core._configure_sqlite_connection)
-    if create_schema:
-        SQLModel.metadata.create_all(engine)
 
     monkeypatch.setattr(_db_core, "ENGINE", engine)
     monkeypatch.setattr(_db_core, "DB_PATH", db_path)
@@ -2158,6 +2204,7 @@ def _reset_viewer_runtime_state(viewer_main_module=None) -> None:
             "_BACKTEST_EQUITY_PREVIEW_CACHE_LOCK",
         ):
             state_module._BACKTEST_EQUITY_PREVIEW_CACHE.clear()
+            state_module._BACKTEST_EQUITY_PREVIEW_SOURCES.clear()
         with _viewer_state_lock(
             state_module._PORTFOLIO_META_CACHE_LOCK, "_PORTFOLIO_META_CACHE_LOCK"
         ):

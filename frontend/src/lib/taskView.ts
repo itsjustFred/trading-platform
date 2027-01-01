@@ -231,3 +231,9 @@ export function taskStatusCounts(payload: DataTaskListResponse): Record<string, 
 export function totalTaskCount(payload: DataTaskListResponse): number {
   return Object.values(taskStatusCounts(payload)).reduce((sum, count) => sum + count, 0);
 }
+
+/** Tasks that are queued, starting or running; a paused task is not running. */
+export function runningTaskCount(payload: DataTaskListResponse): number {
+  const counts = taskStatusCounts(payload);
+  return (counts.queued ?? 0) + (counts.starting ?? 0) + (counts.running ?? 0);
+}

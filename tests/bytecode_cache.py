@@ -4,8 +4,8 @@
 promotion gate compares the hash of the bytes a process compiled with the file on disk,
 and a ``__pycache__`` entry can be older than its source. For a daemon that starts once a
 day that is cheap. Every pytest process paid it again, and pytest rewrites the asserts of
-each test file on top whenever it cannot write ``__pycache__`` - always the case in a
-worktree inside the protected DATA_DIR.
+each test file on top whenever the checkout has no ``__pycache__`` for it: in every new
+worktree, and always with ``PYTHONDONTWRITEBYTECODE`` set.
 
 An entry is found by the SHA-256 of the source it was compiled from, so it cannot be
 older than the source: other bytes are another entry. ``loaded_code`` still reads and

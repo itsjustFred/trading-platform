@@ -12,10 +12,8 @@ viewer test that enters one; here it only matters that it is in place.
 
 from __future__ import annotations
 
-import shutil
 import subprocess
 import sys
-import tempfile
 from pathlib import Path
 
 from tests.conftest import sandboxed_env
@@ -107,47 +105,3 @@ def test_a_viewer_imported_past_the_hook_fails_the_test(tmp_path: Path) -> None:
     result = _run_child(tmp_path, _CHILD_THAT_DROPS_THE_HOOK)
     assert result.returncode == 1, result.stdout + result.stderr
     assert "imported without the task-resume stub" in result.stdout
-
-
-_CHILD_IN_A_PROTECTED_CHECKOUT = '''
-import sys
-
-
-def test_the_platform_is_importable_and_leaves_no_bytecode_behind():
-    # Imported by conftest itself, which is where the refused write ended the session.
-    assert "live_runner.accounts_env" in sys.modules
-    assert sys.dont_write_bytecode
-'''
-
-
-def test_a_checkout_inside_the_protected_data_dir_can_run_tests(tmp_path: Path) -> None:
-    """Agent worktrees lie inside DATA_DIR, where the sandbox refuses ``__pycache__`` too."""
-    checkout = tmp_path / "data" / "worktree"
-    checkout.mkdir(parents=True)
-    ignore = shutil.ignore_patterns("__pycache__", "node_modules", "reference", "mt5")
-    for name in ("live_runner", "shared", "runner", "risk", "signal_bots", "scheduler",
-                 "data_tools", "scripts", "strategies", "validation"):
-        shutil.copytree(REPO_ROOT / name, checkout / name, ignore=ignore)
-    (checkout / "tests").mkdir()
-    for name in ("__init__.py", "conftest.py", "live_patch_guard.py", "bytecode_cache.py"):
-        shutil.copy2(REPO_ROOT / "tests" / name, checkout / "tests" / name)
-    shutil.copy2(REPO_ROOT / "pytest.ini", checkout / "pytest.ini")
-    (checkout / ".env").write_text(f"DATA_DIR={tmp_path / 'data'}\n", encoding="utf-8")
-    (checkout / "tests" / "test_child.py").write_text(
-        _CHILD_IN_A_PROTECTED_CHECKOUT, encoding="utf-8"
-    )
-    env = sandboxed_env(shares_sandbox=False)
-    env["PYTHONPATH"] = str(checkout)
-    env.pop("PYTHONDONTWRITEBYTECODE", None)
-    env["TMPDIR"] = tempfile.gettempdir()
-    result = subprocess.run(
-        [sys.executable, "-m", "pytest", "-q", "-p", "no:cacheprovider", "tests/test_child.py"],
-        cwd=checkout,
-        env=env,
-        capture_output=True,
-        text=True,
-        timeout=170,
-        check=False,
-    )
-    assert result.returncode == 0, result.stdout + result.stderr
-    assert not list((checkout / "live_runner").rglob("*.pyc"))

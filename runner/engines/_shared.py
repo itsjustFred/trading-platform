@@ -5,6 +5,7 @@ from __future__ import annotations
 import math
 from typing import Any
 
+import numpy as np
 import pandas as pd
 
 from shared.lot_grid import floor_qty_to_step
@@ -162,6 +163,14 @@ def _read_bar_cell(row: Any, column: str, raw: Any) -> float | None:
     same parse. A ``None`` cell is the caller's call (absent versus
     refused differs per reader), so callers handle it before this runs.
     """
+    if isinstance(raw, float):
+        # Same verdicts as below for a real float (``np.float64`` included),
+        # without the generic coercion: this runs several times per bar.
+        if math.isfinite(raw):
+            return float(raw)
+        if math.isnan(raw):
+            return None
+        raise _bar_price_error(column, row, raw)
     if is_bool_value(raw):
         raise _bar_price_error(column, row, raw)
     try:
@@ -245,6 +254,10 @@ def has_ask_side(row: Any) -> bool:
     rather than counting as absent; :func:`frame_has_ask_side` is the
     frame-level presence probe and documents why it stays coarser.
     """
+    # The engine's own rows know whether the frame has ask columns at all.
+    has_ask_columns = getattr(type(row), "has_ask_columns", None)
+    if has_ask_columns is not None and not has_ask_columns(row):
+        return False
     return any(_row_value(row, column) is not None for column in ASK_COLUMNS)
 
 
@@ -314,6 +327,53 @@ def _median(values: list[float]) -> float:
     return ordered[mid] if len(ordered) % 2 else (ordered[mid - 1] + ordered[mid]) / 2.0
 
 
+_QUOTE_PAIRS = tuple((ask, ask.removeprefix("ask_")) for ask in ASK_COLUMNS)
+_QUOTE_FIELDS = frozenset(name for pair in _QUOTE_PAIRS for name in pair)
+
+#: The last row index looked at and whether its quote labels are all lowercase.
+#: All rows of a frame share one immutable index object, compared by identity.
+_checked_index: tuple[pd.Index | None, bool] = (None, False)
+
+
+def _has_plain_quote_labels(index: Any) -> bool:
+    """True when no label spells a quote field in another way (``"Ask_High"``)."""
+    global _checked_index
+    known, plain = _checked_index
+    if index is known:
+        return plain
+    if not isinstance(index, pd.Index):
+        return False
+    plain = not any(
+        label not in _QUOTE_FIELDS and str(label).lower() in _QUOTE_FIELDS
+        for label in index
+    )
+    _checked_index = (index, plain)
+    return plain
+
+
+def _float_quote_spreads(row: Any) -> list[float] | None:
+    """:func:`_ask_bid_spreads` of a row whose quote cells are all real floats.
+
+    Reads only the quote cells: this runs on every bar of an open position.
+    ``None`` means the row needs the general reader: a quote cell of another
+    type, or labels that have to be lowercased first.
+    """
+    if not _has_plain_quote_labels(getattr(row, "index", None)):
+        return None
+    spreads: list[float] = []
+    for ask_field, bid_field in _QUOTE_PAIRS:
+        ask = row.get(ask_field)
+        bid = row.get(bid_field)
+        for raw in (ask, bid):
+            if raw is not None and type(raw) is not np.float64 and type(raw) is not float:
+                return None
+        if ask is None or bid is None or not (math.isfinite(ask) and math.isfinite(bid)):
+            continue
+        if ask > bid:
+            spreads.append(float(ask) - float(bid))
+    return spreads
+
+
 def bar_spread_units(row: Any) -> float | None:
     """Per-bar ask-minus-bid spread in price units, or ``None``.
 
@@ -326,13 +386,10 @@ def bar_spread_units(row: Any) -> float | None:
     merely repeats the canonical series) are ignored — they carry no
     spread information and must not produce a negative adjustment.
     """
-    values = _row_numeric_values(row)
-    if not values:
-        return None
-    diffs = _ask_bid_spreads(values)
-    if not diffs:
-        return None
-    return _median(diffs)
+    diffs = _float_quote_spreads(row)
+    if diffs is None:
+        diffs = _ask_bid_spreads(_row_numeric_values(row))
+    return _median(diffs) if diffs else None
 
 
 def resolve_ask_high_low(row: pd.Series, spread: float) -> tuple[float | None, float | None]:
