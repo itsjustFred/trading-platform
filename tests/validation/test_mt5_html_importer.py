@@ -2,6 +2,7 @@
 
 from __future__ import annotations
 
+import re
 from pathlib import Path
 
 import pytest
@@ -1409,8 +1410,9 @@ class TestMutationSurvivorGuards:
         view = _DealsView(header, False)
         row = ["2024.01.02 10:00:00", "2", "EURUSD", "sell", "out",
                "0.10", "0", "903", "0", "0", "-1.00", "Exit"]
+        times = MT5HTMLImporter._iso_time_map([row[0]])
         with pytest.raises(ValueError, match="positive and finite"):
-            MT5HTMLImporter._build_exits([row], view, None, None)
+            MT5HTMLImporter._build_exits([row], view, times)
 
     def test_exit_volume_zero_raises(self):
         from validation.importers.mt5_html import _DealsView
@@ -1422,8 +1424,9 @@ class TestMutationSurvivorGuards:
         view = _DealsView(header, False)
         row = ["2024.01.02 10:00:00", "2", "EURUSD", "sell", "out",
                "0", "1.09", "903", "0", "0", "-1.00", "Exit"]
+        times = MT5HTMLImporter._iso_time_map([row[0]])
         with pytest.raises(ValueError, match="positive and finite"):
-            MT5HTMLImporter._build_exits([row], view, None, None)
+            MT5HTMLImporter._build_exits([row], view, times)
 
     def test_missing_optional_columns_warn(self, caplog):
         import logging
@@ -1521,3 +1524,183 @@ def test_req_num_ambiguous_cell_reports_ambiguous_not_missing() -> None:
            "1.0", "151.085", "902", "0", "0", "0", "Exit"]
     with pytest.raises(ValueError, match="ambiguous"):
         view.req_num(row, view.col_price, "exit price")
+
+
+class TestReportTimesInOnePass:
+    """A deals table's time cells are converted in one broker-clock pass.
+
+    ``_iso_time_map`` converts the whole column at once (also the path
+    ``_to_iso`` takes for a single value) so a report with thousands of fills
+    does not pay one pandas round trip per cell.
+    """
+
+    @staticmethod
+    def _table(*pairs: tuple[str, str]):
+        rows = "".join(
+            f"""<tr><td>{entry}</td><td>{trade}</td><td>EURUSD</td>
+            <td>buy</td><td>in</td><td>0.10</td><td>1.08</td><td>902</td>
+            <td>0</td><td>0</td><td>0</td><td>Entry</td></tr>
+            <tr><td>{exit_time}</td><td>{trade}</td><td>EURUSD</td>
+            <td>sell</td><td>out</td><td>0.10</td><td>1.09</td><td>903</td>
+            <td>0</td><td>0</td><td>100</td><td>TP</td></tr>"""
+            for trade, (entry, exit_time) in enumerate(pairs, start=1)
+        )
+        return BeautifulSoup(
+            f"""
+            <table><thead><tr>
+              <th>Zeit</th><th>Trade</th><th>Symbol</th><th>Typ</th>
+              <th>Richtung</th><th>Volumen</th><th>Preis</th><th>Auftrag</th>
+              <th>Kommission</th><th>Swap</th><th>Gewinn</th><th>Kommentar</th>
+            </tr></thead><tbody>{rows}</tbody></table>
+            """,
+            "lxml",
+        ).find("table")
+
+    def test_batched_conversion_matches_the_single_value_conversion(self):
+        """Every clock: around each offset change and each year boundary the
+        one-pass map gives exactly the string ``_to_iso`` gives for the value,
+        and both refuse the same skipped wall times."""
+        import pandas as pd
+
+        from shared.broker_clock import BROKER_CLOCKS
+
+        for name, clock in BROKER_CLOCKS.items():
+            sampled = pd.date_range("2019-01-01", "2027-12-31", freq="6h", tz="UTC")
+            offsets = clock.offset_hours(sampled)
+            walls = []
+            for moment, before, after in zip(
+                sampled[1:], offsets[:-1], offsets[1:], strict=True
+            ):
+                if after == before:
+                    continue
+                window = pd.date_range(
+                    moment - pd.Timedelta(hours=6),
+                    moment + pd.Timedelta(hours=6),
+                    freq="h",
+                    tz="UTC",
+                )
+                walls.extend(clock.to_server_time(window))
+            for year in range(2019, 2028):
+                for day, hour in (("01-01", 0), ("12-31", 23)):
+                    walls.extend(
+                        pd.Timestamp(f"{year}-{day} {hour:02d}:00:00")
+                        + pd.Timedelta(hours=back)
+                        for back in range(-2, 3)
+                    )
+            texts = [
+                moment.strftime("%Y.%m.%d %H:%M:%S") for moment in dict.fromkeys(walls)
+            ]
+            good: dict[str, str] = {}
+            skipped: list[str] = []
+            for text in texts:
+                try:
+                    good[text] = MT5HTMLImporter._to_iso(text, None, clock)
+                except ValueError:
+                    skipped.append(text)
+            assert len(good) > 100, name
+            batch = MT5HTMLImporter._iso_time_map(list(good), None, clock)
+            assert batch == good, name
+            for text in skipped:
+                with pytest.raises(ValueError, match="never shows the server wall time"):
+                    MT5HTMLImporter._iso_time_map([text], None, clock)
+
+    def test_an_exit_row_at_a_skipped_wall_time_still_raises(self):
+        from shared.broker_clock import DUKASCOPY_MT5_INDEX
+
+        # The index clock steps from UTC+2 to UTC+3 on 2024-04-06, so
+        # 02:00-02:59 server wall time never happened.
+        table = self._table(("2024.04.05 12:00:00", "2024.04.06 02:30:00"))
+        with pytest.raises(ValueError, match="never shows the server wall time"):
+            MT5HTMLImporter._build_trades(
+                table, {}, broker_clock=DUKASCOPY_MT5_INDEX
+            )
+
+    def test_an_unparseable_exit_time_raises_the_to_iso_message(self):
+        bad = "2024.01.02 25:00:00"
+        with pytest.raises(ValueError) as single:
+            MT5HTMLImporter._to_iso(bad)
+        table = self._table(("2024.01.02 08:00:00", bad))
+        with pytest.raises(ValueError) as batched:
+            MT5HTMLImporter._build_trades(table, {})
+        assert str(batched.value) == str(single.value)
+
+    def test_only_the_first_entry_time_of_a_position_is_read(self):
+        """A trade reports its first entry time; a scale-in's time is not used,
+        so a value the clock refuses there must not fail the import."""
+        from shared.broker_clock import DUKASCOPY_MT5_INDEX
+
+        def row(when, kind, direction, volume, order):
+            return (
+                f"<tr><td>{when}</td><td>{order}</td><td>EURUSD</td><td>{kind}</td>"
+                f"<td>{direction}</td><td>{volume}</td><td>1.08</td><td>{order}</td>"
+                "<td>0</td><td>0</td><td>0</td><td></td></tr>"
+            )
+
+        table = self._table()
+        rows = BeautifulSoup(
+            "<table><tbody>"
+            + row("2024.04.05 12:00:00", "buy", "in", "0.10", 1)
+            # 02:00-02:59 server wall time never happened on 2024-04-06.
+            + row("2024.04.06 02:30:00", "buy", "in", "0.10", 2)
+            + row("2024.04.08 12:00:00", "sell", "out", "0.20", 3)
+            + "</tbody></table>",
+            "lxml",
+        ).find("tbody")
+        table.find("tbody").replace_with(rows)
+        trades, _ = MT5HTMLImporter._build_trades(
+            table, {}, broker_clock=DUKASCOPY_MT5_INDEX
+        )
+        assert [trade.entry_time for trade in trades] == ["2024-04-05T10:00:00Z"]
+        assert [e.time for e in trades[0].exits] == ["2024-04-08T09:00:00Z"]
+
+    def test_the_broker_clock_converts_a_table_in_one_call(self, monkeypatch):
+        from shared.broker_clock import DUKASCOPY_MT5_INDEX, BrokerClock
+
+        calls: list[int] = []
+        original = BrokerClock.to_utc
+
+        def spy(self, timestamps):
+            calls.append(len(timestamps))
+            return original(self, timestamps)
+
+        monkeypatch.setattr(BrokerClock, "to_utc", spy)
+        table = self._table(
+            ("2024.01.02 08:00:00", "2024.01.02 16:00:00"),
+            ("2024.01.03 08:00:00", "2024.01.03 16:00:00"),
+        )
+        trades, _ = MT5HTMLImporter._build_trades(
+            table, {}, broker_clock=DUKASCOPY_MT5_INDEX
+        )
+        assert len(trades) == 2
+        # Four time cells, one conversion for the whole table.
+        assert len(calls) == 1
+        assert calls[0] == 4
+
+    @staticmethod
+    def _map_without(monkeypatch, dropped: str):
+        original = MT5HTMLImporter._iso_time_map
+
+        def partial(raw_texts, source_tz=None, broker_clock=None):
+            full = original(raw_texts, source_tz, broker_clock)
+            return {k: v for k, v in full.items() if k != dropped}
+
+        monkeypatch.setattr(
+            MT5HTMLImporter, "_iso_time_map", staticmethod(partial)
+        )
+
+    def test_a_map_missing_an_entry_cell_refuses_it_by_name(self, monkeypatch):
+        """A time map that does not cover a row fails loudly, naming the cell."""
+        table = self._table(("2024.01.02 08:00:00", "2024.01.02 16:00:00"))
+        self._map_without(monkeypatch, "2024.01.02 08:00:00")
+        with pytest.raises(
+            ValueError, match=re.escape("MT5 report entry time '2024.01.02 08:00:00'")
+        ):
+            MT5HTMLImporter._build_trades(table, {})
+
+    def test_a_map_missing_an_exit_cell_refuses_it_by_name(self, monkeypatch):
+        table = self._table(("2024.01.02 08:00:00", "2024.01.02 16:00:00"))
+        self._map_without(monkeypatch, "2024.01.02 16:00:00")
+        with pytest.raises(
+            ValueError, match=re.escape("MT5 report exit time '2024.01.02 16:00:00'")
+        ):
+            MT5HTMLImporter._build_trades(table, {})

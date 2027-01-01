@@ -8,10 +8,12 @@ explicit, approval-gated :func:`runner.approval_gate.load_strategy_module`.
 from __future__ import annotations
 
 import ast
+import copy
 import logging
 from collections.abc import Iterable
 from dataclasses import dataclass
 from datetime import datetime, timezone
+from functools import lru_cache
 from pathlib import Path
 from typing import Any
 
@@ -314,7 +316,16 @@ def _strategy_meta_literal(source: str) -> dict[str, Any] | None:
     Never executes the file: the assignment is located in the module AST and
     decoded with ``ast.literal_eval``. Dynamic (non-literal) metadata returns
     None so callers can skip the strategy instead of importing it.
+
+    Every lookup by name reads all strategies, so the result is kept per source
+    text. An edited file is a different text, so nothing can go stale; callers
+    get their own copy.
     """
+    return copy.deepcopy(_parsed_strategy_meta(source))
+
+
+@lru_cache(maxsize=256)
+def _parsed_strategy_meta(source: str) -> dict[str, Any] | None:
     try:
         tree = ast.parse(source)
     except SyntaxError:
