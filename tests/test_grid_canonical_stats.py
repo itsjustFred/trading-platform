@@ -233,7 +233,10 @@ def test_backtest_grid_symbol_shape_is_only_the_fallback(tmp_path):
 def test_subprocess_cell_matches_the_in_process_cell(monkeypatch, tmp_path):
     """``runner.cli`` records no data source; the parent restamps the cell."""
     _write_store("CVSUB")
-    _row, in_process = _backtest_grid_artifact("CVSUB", tmp_path / "in")
+    # The stand-in child's output: the real child is told to save every bar.
+    _row, in_process = _backtest_grid_artifact(
+        "CVSUB", tmp_path / "in", equity_resolution="full"
+    )
 
     def fake_cli(cmd, **kwargs):
         child = BacktestResult.from_dict(in_process.to_dict())

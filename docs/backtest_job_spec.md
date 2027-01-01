@@ -689,6 +689,10 @@ now chosen per request:
   `runner.cli run` produces: `<name>_<ts>.trades.json` under
   `BACKTESTS_DIR`, a best-effort SQLite row, and the `Saved to:` log line
   the viewer parses for `backtest_id`.
+- The request's `equity_resolution` (`"daily"` default, or `"full"`) and
+  `keep_indicators` (default `false`) reach either child as
+  `--equity-resolution`/`--keep-indicators` and are kept in the recovery spec.
+  They only change what is saved, so they are not part of the job spec.
 - Everything else keeps `python -m runner.cli run`. The gate declines
   *closed*: multi-symbol requests (a spec expands symbols into separate
   single-capital jobs — not the shared-capital run requested), non-native
@@ -929,7 +933,8 @@ gets a column of that name. Local runs do not have the column.
 - The artifact's `equity_curve` is the daily one, `pending_entry_orders` is
   missing from its stats, and the slippage record is empty. All stats are the
   ones the run computed from its bar-level curve, so they do not follow from the
-  daily one; `scripts/recalculate_backtest_stats.py` skips them.
+  daily one; `scripts/recalculate_backtest_stats.py` skips them. A collected
+  cell is daily whatever `--equity-resolution` asks for.
 - `meta.data["source"]` names the job's OHLCV source; a local native run writes
   the literal `ohlcv`.
 - The configured rules are kept as `rules_config`. The limits the engine resolved

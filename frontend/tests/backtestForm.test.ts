@@ -664,3 +664,25 @@ test("overlayParameterPrefill only overlays matching existing parameter types", 
   });
   assert.deepEqual(overlayParameterPrefill(inputs, null), inputs);
 });
+
+test("storage options default to a daily curve without indicators and are not sent", () => {
+  const form = createDefaultForm();
+  assert.equal(form.equityResolution, "daily");
+  assert.equal(form.keepIndicators, false);
+  const payload = payloadOf({});
+  assert.equal("equity_resolution" in payload, false);
+  assert.equal("keep_indicators" in payload, false);
+});
+
+test("storage overrides are sent in the payload", () => {
+  const payload = payloadOf({ equityResolution: "full", keepIndicators: true });
+  assert.equal(payload.equity_resolution, "full");
+  assert.equal(payload.keep_indicators, true);
+});
+
+test("re-running a backtest starts from the default storage options", () => {
+  const prefill = prefillFromBacktest({ parameters: {} } as unknown as BacktestInfo, []);
+  const form = { ...createDefaultForm(), ...prefill.patch };
+  assert.equal(form.equityResolution, "daily");
+  assert.equal(form.keepIndicators, false);
+});

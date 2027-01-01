@@ -51,6 +51,11 @@ import pandas as pd
 
 from data_tools.auto_download import check_backtest_data_gaps
 from runner import job as _job
+from runner.daily_equity import (
+    EQUITY_RESOLUTIONS,
+    apply_equity_resolution,
+    check_equity_resolution,
+)
 from runner.engines._shared import ASK_COLUMNS, frame_has_ask_side
 from runner.engines.contract import is_plain_bar_modeling_resolution
 from runner.job import (
@@ -467,6 +472,8 @@ def run_spec_backtest(
     backtests_dir: str | Path | None = None,
     strategies_dir: str | Path = DEFAULT_STRATEGIES_DIR,
     progress_stdout: bool = False,
+    equity_resolution: str = "daily",
+    keep_indicators: bool = False,
 ) -> Path:
     """Run one viewer job spec and persist the ``runner.cli run`` contract.
 
@@ -475,6 +482,7 @@ def run_spec_backtest(
     viewer's task wrapper records the failure exactly like a non-zero CLI
     exit.
     """
+    check_equity_resolution(equity_resolution)
     spec = load_spec(spec_path)
     if not spec.is_single_job:
         raise JobSpecError(
@@ -517,12 +525,15 @@ def run_spec_backtest(
             data_dir=data_dir,
             strategies_dir=strategies_dir,
             progress_callback=progress,
+            keep_indicators=keep_indicators,
         )
 
         result = BacktestResult.load(job_result.result_path)
-        # Same persisted-artifact rule as ``runner.cli cmd_run``: indicator
-        # arrays never reach the viewer's trades.json.
-        result.indicators = []
+        # Same persisted-artifact rules as ``runner.cli cmd_run``: indicator
+        # arrays and per-bar equity are saved only when asked for.
+        if not keep_indicators:
+            result.indicators = []
+        apply_equity_resolution(result, equity_resolution)
         out_dir.mkdir(parents=True, exist_ok=True)
         timestamp = datetime.now(timezone.utc).strftime("%Y%m%d_%H%M%S")
         safe_name = "".join(ch if ch.isalnum() or ch in "-_" else "_" for ch in name) or "backtest"
@@ -575,6 +586,15 @@ def _build_parser() -> argparse.ArgumentParser:
         action="store_true",
         help="Emit progress updates on stdout as PROGRESS:<percent>:<message>",
     )
+    run_p.add_argument(
+        "--equity-resolution",
+        choices=EQUITY_RESOLUTIONS,
+        default="daily",
+        help="Equity curve points to save: one per UTC day (default) or every bar",
+    )
+    run_p.add_argument(
+        "--keep-indicators", action="store_true", help="Save indicator arrays"
+    )
     return parser
 
 
@@ -611,6 +631,8 @@ def main(argv: list[str] | None = None) -> int:
                 backtests_dir=args.backtests_dir,
                 strategies_dir=args.strategies_dir,
                 progress_stdout=bool(args.progress_stdout),
+                equity_resolution=args.equity_resolution,
+                keep_indicators=args.keep_indicators,
             )
         finally:
             _cleanup_spec_file(args.spec)

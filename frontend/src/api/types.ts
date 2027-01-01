@@ -64,6 +64,10 @@ export interface RunBacktestRequest {
    * or `{"loss_breaker": {}}`. Omit (or `{}`) for a rule-free run; an unknown
    * rule or field is refused with a 422. */
   rules?: Record<string, unknown>;
+  /** Equity points saved; omit for one per UTC day. */
+  equity_resolution?: "daily" | "full";
+  /** Save indicator series; omit to drop them. */
+  keep_indicators?: boolean;
 }
 
 export interface RunBacktestResponse {
@@ -221,6 +225,8 @@ export interface IndicatorStyle {
   lineStyle?: number;
   width?: number;
   pane?: string;
+  /** Symbol a recorded series was computed on. */
+  symbol?: string;
 }
 
 export interface IndicatorSeriesView {
@@ -271,6 +277,11 @@ export interface BacktestInfo {
   rules_unrecoverable?: boolean;
   /** True when `rules` was rebuilt from a legacy run's resolved values (approximate). */
   rules_rebuilt?: boolean;
+  /**
+   * Set when the saved equity curve holds one point per day; the metrics were
+   * computed from every bar. Absent or null: the curve is as the run made it.
+   */
+  equity_storage?: { resolution: "daily"; original_points?: number } | null;
   /** Resolved slippage models per symbol (`meta.data.slippage`). */
   slippage?: Record<string, unknown>;
   has_equity_curve: boolean;
@@ -1794,6 +1805,8 @@ export interface PortfolioDetail {
     profit_factor?: number | null;
     calmar?: number | null;
     max_drawdown: number | null;
+    /** What `max_drawdown` was measured on; absent on portfolios saved before it was recorded. */
+    max_drawdown_basis?: PortfolioDrawdownBasis;
     net_profit: number;
     psr?: number | null;
     p_value?: number | null;
@@ -1807,6 +1820,14 @@ export interface PortfolioDetail {
   }[];
   component_contributions: PortfolioContribution[];
   trades: PortfolioTrade[];
+}
+
+/** viewer/routers/portfolios.py::_apply_bar_drawdown */
+export interface PortfolioDrawdownBasis {
+  basis: "bars" | "daily";
+  /** Component id to the reason why it could not be measured on bars. */
+  reasons: Record<string, string>;
+  daily_max_drawdown?: number;
 }
 
 export interface PortfolioStrategy {
