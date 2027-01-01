@@ -22,11 +22,14 @@ import warnings
 from functools import lru_cache
 from typing import Any, Callable, ClassVar
 
+import numpy as np
 import pandas as pd
 
 from risk.config import DEFAULT_MAX_NOTIONAL_PER_TRADE, RiskConfig
 from risk.engine import RiskEngine
 from risk.models import SizedOrder, TradeSignal
+from runner.engine_pkg._bar_row import BarRow, BarRowSource, UnsupportedFrameError
+from runner.engine_pkg._quiet_bars import QuietBars
 from runner.engine_pkg._time import to_iso_utc
 from runner.engine_pkg.execution_model import ExecutionModelSettings
 from runner.engine_pkg.orders import (
@@ -38,6 +41,8 @@ from runner.engine_pkg.orders import (
 from runner.engine_pkg.result import build_indicator_series, build_result
 from runner.engines import contract
 from runner.engines._shared import (
+    ASK_COLUMNS,
+    _row_value,
     bar_price,
     bar_spread_units,
     frame_has_ask_side,
@@ -407,6 +412,9 @@ class TradeEngine:
         # dumps and isolate each optimisation. Never set outside tests — it
         # only costs performance, never changes results.
         self._eager_signal_rows = False
+        # Per-bar cell access of the current run; ``None`` means the loop
+        # reads ``frame.iloc`` (the eager hook, or a frame ``BarRow`` refuses).
+        self._bar_row_source: BarRowSource | None = None
         # Fail loudly even if the config bypassed pydantic validation (#153).
         self._signal_exit_next_open = (
             contract.normalize_signal_exit_fill(
@@ -1981,6 +1989,13 @@ class TradeEngine:
     def _to_iso(value: Any) -> str:
         return to_iso_utc(value)
 
+    @staticmethod
+    def _row_iso(row: Any) -> str:
+        """``_to_iso`` of the row's timestamp, formatted once per run and bar."""
+        if type(row) is BarRow:
+            return row.iso_timestamp()
+        return to_iso_utc(row["timestamp"])
+
     def _bar_spread(self, row: pd.Series) -> float:
         """Legacy ``spread_price_col`` spread in price units, for one-sided frames.
 
@@ -2376,7 +2391,7 @@ class TradeEngine:
                 "Loss breaker refuses %s %s entry at %s (rules.loss_breaker)",
                 self.symbol,
                 direction,
-                self._to_iso(row["timestamp"]),
+                self._row_iso(row),
             )
             return
         order_type, pending_level, expires_index, expires_time = (
@@ -2490,13 +2505,13 @@ class TradeEngine:
                 "Skipping %s %s order at %s: sized quantity %.6g <= 0%s",
                 self.symbol,
                 direction,
-                self._to_iso(row["timestamp"]),
+                self._row_iso(row),
                 qty,
                 f" ({rejection})" if rejection else "",
             )
             return
 
-        created_time = self._to_iso(row["timestamp"])
+        created_time = self._row_iso(row)
         order = Order(
             symbol=self.symbol,
             direction=direction,
@@ -2924,7 +2939,7 @@ class TradeEngine:
         buy_high = ask_high if ask_high is not None else bar_high
         buy_low = ask_low if ask_low is not None else bar_low
         buy_open = self._buy_open(row)
-        fill_time = self._to_iso(row["timestamp"])
+        fill_time = self._row_iso(row)
         bar_time = pd.Timestamp(row["timestamp"])
         if bar_time.tzinfo is None:
             bar_time = bar_time.tz_localize("UTC")
@@ -3667,7 +3682,7 @@ class TradeEngine:
         # the bid close (unchanged).
         base_exit = bar_price(row, "close")
         base_exit_short = self._buy_close(row)
-        time_iso = self._to_iso(row["timestamp"])
+        time_iso = self._row_iso(row)
         next_positions: list[Position] = []
         ask_high, ask_low = self._ask_bar(row)
 
@@ -3951,7 +3966,8 @@ class TradeEngine:
             # Two-sided row with a partial ask side (e.g. only ask_open):
             # price the missing high/low off the spread the row itself
             # quotes, not off the bid.
-            spread = bar_spread_units(row) or 0.0
+            if _row_value(row, "ask_high") is None or _row_value(row, "ask_low") is None:
+                spread = bar_spread_units(row) or 0.0
         return resolve_ask_high_low(row, spread)
 
     def _ask_open(self, row: pd.Series) -> float | None:
@@ -4153,7 +4169,7 @@ class TradeEngine:
             bar_time = bar_time.tz_localize("UTC")
         else:
             bar_time = bar_time.tz_convert("UTC")
-        time_iso = self._to_iso(row["timestamp"])
+        time_iso = self._row_iso(row)
 
         remaining_positions: list[Position] = []
         ask_high, ask_low = self._ask_bar(row)
@@ -4654,7 +4670,7 @@ class TradeEngine:
         # drawdown cannot deflate new sizes and unrealized profit cannot
         # compound into them either.
         self.equity_curve.append(
-            EquityPoint(time=self._to_iso(row["timestamp"]), equity=round(float(self.equity), 2))
+            EquityPoint(time=self._row_iso(row), equity=round(float(self.equity), 2))
         )
         self._observe_loss_breaker(row, i, curve_point_appended=True)
 
@@ -4891,7 +4907,7 @@ class TradeEngine:
         previous bar's (INFO — ``_update_equity`` appends the post-flatten
         point itself).
         """
-        bar_time = self._to_iso(row["timestamp"])
+        bar_time = self._row_iso(row)
         if not self.equity_curve:
             # An empty curve is the NORMAL post-fill state (``_update_equity``
             # is still to append the post-flatten point), so it is INFO there;
@@ -5084,6 +5100,62 @@ class TradeEngine:
             except Exception:  # except-kind: money-decision - uninspectable values refuse
                 return True
         return True
+
+    def _build_bar_row_source(self, frame: pd.DataFrame) -> BarRowSource | None:
+        """Fast per-bar rows for ``frame``, ``None`` when it needs ``iloc``."""
+        if frame.empty:
+            return None
+        signals = self._signals_frame
+        try:
+            source = BarRowSource(
+                frame,
+                ask_columns=ASK_COLUMNS,
+                signals_unique=signals is None or signals.columns.is_unique,
+            )
+            if signals is not None:
+                source.attach_signals(signals)
+            return source
+        except UnsupportedFrameError as exc:
+            logger.debug("%s: per-bar pandas rows (%s)", self.symbol, exc)
+            return None
+
+    def _build_quiet_bars(
+        self, frame: pd.DataFrame, fired: np.ndarray, trade_from: pd.Timestamp | None
+    ) -> QuietBars | None:
+        """Index of the bars the loop may pass in one step, ``None`` for none.
+
+        A configured loss breaker observes equity on every bar, and a
+        ``spread_price_col`` prices SHORT exits off another side per bar, so
+        both keep the full walk, like the ``_eager_signal_rows`` test hook.
+        So does an engine whose bar steps were replaced or overridden: only
+        the steps of this class are known to do nothing on a quiet bar.
+        """
+        own_steps = all(
+            getattr(getattr(self, step), "__func__", None) is getattr(TradeEngine, step)
+            for step in ("_check_stops", "_fill_pending_orders", "_update_equity")
+        )
+        if (
+            not own_steps
+            or self._bar_row_source is None
+            or self._loss_breaker_limits is not None
+            or self._account_loss_breaker is not None
+            or (self.config.parameters or {}).get("spread_price_col")
+        ):
+            return None
+        warmup = (
+            None if trade_from is None else (frame["timestamp"] < trade_from).to_numpy()
+        )
+        return QuietBars.build(frame, self._bar_row_source.iso_times, fired, warmup)
+
+    def _pass_quiet_bars(self, quiet: QuietBars, start: int, end: int) -> None:
+        """Do for bars ``[start, end)`` what the loop does on a quiet bar."""
+        if self.positions:
+            quiet.widen_excursions(start, end, self.positions)
+        points = quiet.equity_points(
+            start, end, self.config.initial_capital + self._realized_pnl, self.positions
+        )
+        self.equity_curve.extend(points)
+        self._last_valid_close = quiet.mark_after(end, self._last_valid_close)
 
     def _refuse_dead_signal_keys(self, indicators: dict[str, Any]) -> None:
         """Refuse published signal keys no supported engine executes (#484).
@@ -5364,23 +5436,34 @@ class TradeEngine:
                     trade_from.isoformat(),
                 )
 
-        for i in range(total_bars):
-            row = frame.iloc[i]
+        self._bar_row_source = (
+            None if self._eager_signal_rows else self._build_bar_row_source(frame)
+        )
+        bar_rows = self._bar_row_source
+
+        quiet_bars = self._build_quiet_bars(frame, entries_arr | exits_arr, trade_from)
+
+        i = -1
+        while (i := i + 1) < total_bars:
+            if quiet_bars is not None and not self.pending_orders and not self._pending_signal_exit:
+                # The last bar and every progress bar run through the loop.
+                end = quiet_bars.stretch_end(
+                    i, min(next_emit, total_bars - 1), self.positions
+                )
+                if end > i:
+                    self._pass_quiet_bars(quiet_bars, i, end)
+                    i = end
+            row: Any = frame.iloc[i] if bar_rows is None else bar_rows.row(i)
             if trade_from is not None and pd.to_datetime(
                 row["timestamp"], utc=True
             ) < trade_from:
                 continue  # warmup bar: indicators only, no trading
-            nominal_next_time = self._nominal_next_time(timestamps, i)
-            if self._eager_signal_rows:
-                next_time = (
-                    frame.iloc[i + 1]["timestamp"]
-                    if i + 1 < total_bars
-                    else nominal_next_time
-                )
+            if i + 1 == total_bars:
+                next_time = self._nominal_next_time(timestamps, i)
+            elif self._eager_signal_rows:
+                next_time = frame.iloc[i + 1]["timestamp"]
             else:
-                next_time = (
-                    timestamps[i + 1] if i + 1 < total_bars else nominal_next_time
-                )
+                next_time = timestamps[i + 1]
             self._check_stops(row, i, next_time)
             # The parked signal exit (if any) was consumed at this bar's open.
             self._pending_signal_exit = False
@@ -5424,12 +5507,14 @@ class TradeEngine:
                 # is built lazily on signal bars only (combine_first is pure —
                 # no observable difference from building it on every bar, ~85%
                 # of the old per-bar cost).
-                signal_row = (
-                    self._signals_frame.iloc[i]
-                    if self._signals_frame is not None
-                    else pd.Series()
-                )
-                merged_row = row.combine_first(signal_row)
+                merged_row = None if bar_rows is None else bar_rows.signal_row(i)
+                if merged_row is None:
+                    signal_row = (
+                        self._signals_frame.iloc[i]
+                        if self._signals_frame is not None
+                        else pd.Series()
+                    )
+                    merged_row = row.combine_first(signal_row)
 
             if entry_fired:
                 direction = self._resolve_direction(merged_row)
