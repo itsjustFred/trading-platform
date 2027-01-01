@@ -22,12 +22,14 @@ import warnings
 from functools import lru_cache
 from typing import Any, Callable, ClassVar
 
+import numpy as np
 import pandas as pd
 
 from risk.config import DEFAULT_MAX_NOTIONAL_PER_TRADE, RiskConfig
 from risk.engine import RiskEngine
 from risk.models import SizedOrder, TradeSignal
 from runner.engine_pkg._bar_row import BarRow, BarRowSource, UnsupportedFrameError
+from runner.engine_pkg._quiet_bars import QuietBars
 from runner.engine_pkg._time import to_iso_utc
 from runner.engine_pkg.execution_model import ExecutionModelSettings
 from runner.engine_pkg.orders import (
@@ -40,6 +42,7 @@ from runner.engine_pkg.result import build_indicator_series, build_result
 from runner.engines import contract
 from runner.engines._shared import (
     ASK_COLUMNS,
+    _row_value,
     bar_price,
     bar_spread_units,
     frame_has_ask_side,
@@ -3963,7 +3966,8 @@ class TradeEngine:
             # Two-sided row with a partial ask side (e.g. only ask_open):
             # price the missing high/low off the spread the row itself
             # quotes, not off the bid.
-            spread = bar_spread_units(row) or 0.0
+            if _row_value(row, "ask_high") is None or _row_value(row, "ask_low") is None:
+                spread = bar_spread_units(row) or 0.0
         return resolve_ask_high_low(row, spread)
 
     def _ask_open(self, row: pd.Series) -> float | None:
@@ -5103,14 +5107,55 @@ class TradeEngine:
             return None
         signals = self._signals_frame
         try:
-            return BarRowSource(
+            source = BarRowSource(
                 frame,
                 ask_columns=ASK_COLUMNS,
                 signals_unique=signals is None or signals.columns.is_unique,
             )
+            if signals is not None:
+                source.attach_signals(signals)
+            return source
         except UnsupportedFrameError as exc:
             logger.debug("%s: per-bar pandas rows (%s)", self.symbol, exc)
             return None
+
+    def _build_quiet_bars(
+        self, frame: pd.DataFrame, fired: np.ndarray, trade_from: pd.Timestamp | None
+    ) -> QuietBars | None:
+        """Index of the bars the loop may pass in one step, ``None`` for none.
+
+        A configured loss breaker observes equity on every bar, and a
+        ``spread_price_col`` prices SHORT exits off another side per bar, so
+        both keep the full walk, like the ``_eager_signal_rows`` test hook.
+        So does an engine whose bar steps were replaced or overridden: only
+        the steps of this class are known to do nothing on a quiet bar.
+        """
+        own_steps = all(
+            getattr(getattr(self, step), "__func__", None) is getattr(TradeEngine, step)
+            for step in ("_check_stops", "_fill_pending_orders", "_update_equity")
+        )
+        if (
+            not own_steps
+            or self._bar_row_source is None
+            or self._loss_breaker_limits is not None
+            or self._account_loss_breaker is not None
+            or (self.config.parameters or {}).get("spread_price_col")
+        ):
+            return None
+        warmup = (
+            None if trade_from is None else (frame["timestamp"] < trade_from).to_numpy()
+        )
+        return QuietBars.build(frame, self._bar_row_source.iso_times, fired, warmup)
+
+    def _pass_quiet_bars(self, quiet: QuietBars, start: int, end: int) -> None:
+        """Do for bars ``[start, end)`` what the loop does on a quiet bar."""
+        if self.positions:
+            quiet.widen_excursions(start, end, self.positions)
+        points = quiet.equity_points(
+            start, end, self.config.initial_capital + self._realized_pnl, self.positions
+        )
+        self.equity_curve.extend(points)
+        self._last_valid_close = quiet.mark_after(end, self._last_valid_close)
 
     def _refuse_dead_signal_keys(self, indicators: dict[str, Any]) -> None:
         """Refuse published signal keys no supported engine executes (#484).
@@ -5396,7 +5441,18 @@ class TradeEngine:
         )
         bar_rows = self._bar_row_source
 
-        for i in range(total_bars):
+        quiet_bars = self._build_quiet_bars(frame, entries_arr | exits_arr, trade_from)
+
+        i = -1
+        while (i := i + 1) < total_bars:
+            if quiet_bars is not None and not self.pending_orders and not self._pending_signal_exit:
+                # The last bar and every progress bar run through the loop.
+                end = quiet_bars.stretch_end(
+                    i, min(next_emit, total_bars - 1), self.positions
+                )
+                if end > i:
+                    self._pass_quiet_bars(quiet_bars, i, end)
+                    i = end
             row: Any = frame.iloc[i] if bar_rows is None else bar_rows.row(i)
             if trade_from is not None and pd.to_datetime(
                 row["timestamp"], utc=True
@@ -5451,12 +5507,14 @@ class TradeEngine:
                 # is built lazily on signal bars only (combine_first is pure —
                 # no observable difference from building it on every bar, ~85%
                 # of the old per-bar cost).
-                signal_row = (
-                    self._signals_frame.iloc[i]
-                    if self._signals_frame is not None
-                    else pd.Series()
-                )
-                merged_row = row.combine_first(signal_row)
+                merged_row = None if bar_rows is None else bar_rows.signal_row(i)
+                if merged_row is None:
+                    signal_row = (
+                        self._signals_frame.iloc[i]
+                        if self._signals_frame is not None
+                        else pd.Series()
+                    )
+                    merged_row = row.combine_first(signal_row)
 
             if entry_fired:
                 direction = self._resolve_direction(merged_row)

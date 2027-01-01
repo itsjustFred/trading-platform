@@ -26,6 +26,7 @@ import pytest
 
 from runner.engine import TradeEngine
 from runner.engine_pkg._bar_row import (
+    BarRow,
     BarRowSource,
     MergedRow,
     UnsupportedFrameError,
@@ -547,21 +548,32 @@ def test_loop_reads_every_bar_through_the_fast_row(monkeypatch):
     """The loop itself must use the fast rows, not only build their source."""
     data, strategy, cfg, _, _ = _scenario_long_market()
     served: list[int] = []
+    passed: list[int] = []
     original = BarRowSource.row
+    original_pass = TradeEngine._pass_quiet_bars
 
     def _spy(self, i):
         served.append(i)
         return original(self, i)
 
+    def _spy_pass(self, quiet, start, end):
+        passed.extend(range(start, end))
+        return original_pass(self, quiet, start, end)
+
     monkeypatch.setattr(BarRowSource, "row", _spy)
+    monkeypatch.setattr(TradeEngine, "_pass_quiet_bars", _spy_pass)
     TradeEngine(cfg, symbol="TEST").run(data, strategy)
-    assert served == list(range(len(data)))
+    # Every bar exactly once: read through a fast row, or passed as quiet.
+    assert served
+    assert sorted(served + passed) == list(range(len(data)))
     # The reference run of every comparison here must not use them at all.
     served.clear()
+    passed.clear()
     reference = TradeEngine(cfg, symbol="TEST")
     reference._eager_signal_rows = True
     reference.run(data, strategy)
     assert served == []
+    assert passed == []
     assert reference._bar_row_source is None
 
 
@@ -869,6 +881,107 @@ def test_merged_row_has_ask_columns():
     sig["ask_open"] = [1.0] * 4
     merged = row.combine_first(sig.iloc[0])
     assert merged.has_ask_columns() is True
+
+
+# ─── signal rows read column by column ────────────────────────────────────────
+
+
+def _signals_for(frame: pd.DataFrame) -> pd.DataFrame:
+    """Colliding, new, missing and extension cells, as a strategy may publish them."""
+    return pd.DataFrame(
+        {
+            "entries": [True, False, True, False],
+            "exits": [False, True, False, True],
+            "open": [np.nan, 8.0, 7.5, 9.0],
+            "note": pd.Series(["w", "x", None, "z"], dtype=object),
+            "sl_price": [1.5, np.nan, 3.5, -0.0],
+            "count": [1, 2, 3, 4],
+            "when": pd.date_range("2025", periods=4, tz="UTC"),
+            "naive": pd.to_datetime(["2025-01-01", None, "2025-01-03", None]),
+            "level": pd.Series([True, np.nan, "x", None], dtype=object),
+            "nullable": pd.array([7, 8, pd.NA, 9], dtype="Int64"),
+            "text": pd.array(["a", pd.NA, "c", "d"], dtype="string"),
+            "small": np.array([0.1, 0.2, 0.3, 0.4], dtype="float32"),
+        },
+        index=frame.index,
+    )
+
+
+def test_signal_row_matches_pandas_merge():
+    frame = _mixed_frame()
+    signals = _signals_for(frame)
+    source = BarRowSource(frame, ask_columns=(), signals_unique=True)
+    source.attach_signals(signals)
+    for i in range(len(frame)):
+        _assert_merged_equal(source.row(i), signals.iloc[i], source.signal_row(i))
+
+
+def _without_rows(frame: pd.DataFrame) -> pd.DataFrame:
+    return _signals_for(frame).iloc[:0]
+
+
+def _one_dtype(frame: pd.DataFrame) -> pd.DataFrame:
+    return pd.DataFrame({"entries": [True] * 4, "exits": [False] * 4}, index=frame.index)
+
+
+def _twice(frame: pd.DataFrame) -> pd.DataFrame:
+    return pd.concat([_signals_for(frame)] * 2, axis=1)
+
+
+@pytest.mark.parametrize("build", [_without_rows, _one_dtype, _twice])
+def test_signal_row_leaves_other_frames_to_pandas(build):
+    frame = _mixed_frame()
+    signals = build(frame)
+    source = BarRowSource(frame, ask_columns=(), signals_unique=signals.columns.is_unique)
+    source.attach_signals(signals)
+    assert source.signal_row(0) is None
+
+
+def test_signal_row_leaves_a_plain_number_bar_row_to_pandas():
+    frame = pd.DataFrame({"a": [1.5, 2.5, 3.5, 4.5]})
+    source = BarRowSource(frame, ask_columns=(), signals_unique=True)
+    source.attach_signals(_signals_for(frame))
+    assert source.signal_row(0) is None
+
+
+def test_signal_row_leaves_an_array_cell_to_pandas():
+    frame = _mixed_frame()
+    frame["note"] = pd.Series(["a", [1, 2], "c", "d"], dtype=object)
+    source = BarRowSource(frame, ask_columns=(), signals_unique=True)
+    source.attach_signals(_signals_for(frame))
+    assert source.signal_row(0) is not None
+    assert source.signal_row(1) is None
+
+
+def test_unfaithful_signal_column_is_left_to_pandas(monkeypatch):
+    frame = _mixed_frame()
+    source = BarRowSource(frame, ask_columns=(), signals_unique=True)
+    reversed_cells = staticmethod(lambda s: s.to_numpy(dtype=object, copy=True)[::-1])
+    monkeypatch.setattr(BarRowSource, "_column_values", reversed_cells)
+    source.attach_signals(_signals_for(frame))
+    assert source.signal_row(0) is None
+
+
+def test_engine_takes_signal_rows_from_the_columns(monkeypatch):
+    """Signal bars do not build pandas rows, and the trades stay the same."""
+    data, strategy, cfg, _, _ = _scenario_long_market()
+    expected = _run_engine(cfg, True, data, strategy)
+    served: list[int] = []
+    original = BarRowSource.signal_row
+
+    def _spy(self, i):
+        merged = original(self, i)
+        assert merged is not None
+        served.append(i)
+        return merged
+
+    def _no_pandas(self, other):
+        raise AssertionError("a pandas signal row was merged")
+
+    monkeypatch.setattr(BarRowSource, "signal_row", _spy)
+    monkeypatch.setattr(BarRow, "combine_first", _no_pandas)
+    assert _run_engine(cfg, False, data, strategy) == expected
+    assert served
 
 
 # ─── column-wise timestamp text and the float price cell ──────────────────────

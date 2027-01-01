@@ -93,6 +93,7 @@ class BarRowSource:
         "index_values",
         "iso_times",
         "row_is_object",
+        "signal_plan",
         "signals_unique",
     )
 
@@ -118,6 +119,8 @@ class BarRowSource:
         self.ask_columns = ask_columns
         self.has_ask_columns = any(c in ask_columns for c in self.columns)
         self.signals_unique = signals_unique
+        #: Per merged label: its bar column and its signal column (or ``None``).
+        self.signal_plan: list[tuple[Any, Any, Any]] | None = None
         self._union_index: pd.Index | None = None
         self._union_for: pd.Index | None = None
         # Row-0 fidelity probe: ``array[i]`` must yield the same scalar
@@ -126,13 +129,55 @@ class BarRowSource:
         if not probe.index.equals(self.columns):
             raise UnsupportedFrameError("row index mismatch")
         self.row_is_object = probe.dtype == object
-        for column in self.columns:
+        self._check_first_row(probe, self.cols)
+
+    @staticmethod
+    def _check_first_row(probe: pd.Series, cols: dict[Any, Any]) -> None:
+        for column, values in cols.items():
             expected = probe[column]
-            actual = self.cols[column][0]
+            actual = values[0]
             if type(expected) is not type(actual) or repr(expected) != repr(actual):
                 raise UnsupportedFrameError(
                     f"column {column!r}: {actual!r} != {expected!r}"
                 )
+
+    def attach_signals(self, signals: pd.DataFrame) -> None:
+        """Let :meth:`signal_row` read ``signals`` column by column.
+
+        Left undone when a row of either frame is not object dtype (pandas then
+        converts the cells to one common type) or a signal column does not give
+        back the scalars of ``signals.iloc[0]``.
+        """
+        if not self.row_is_object or not self.signals_unique or signals.empty:
+            return
+        probe = signals.iloc[0]
+        if probe.dtype != object:
+            return
+        cols = {column: self._column_values(signals[column]) for column in signals.columns}
+        try:
+            self._check_first_row(probe, cols)
+            union = self.merged_index(signals.columns)
+        except (UnsupportedFrameError, _MergedRowUnsupported):
+            return
+        self.signal_plan = [(key, self.cols.get(key), cols.get(key)) for key in union]
+
+    def signal_row(self, i: int) -> "MergedRow | None":
+        """``frame.iloc[i].combine_first(signals.iloc[i])``, ``None`` when that needs pandas."""
+        if self.signal_plan is None:
+            return None
+        data: dict[Any, Any] = {}
+        try:
+            for key, bar_values, signal_values in self.signal_plan:
+                if bar_values is not None:
+                    value = bar_values[i]
+                    if signal_values is None or not _scalar_isna(value):
+                        data[key] = value
+                        continue
+                data[key] = signal_values[i]
+        except _MergedRowUnsupported:
+            return None
+        assert self._union_index is not None
+        return MergedRow(data, self._union_index, self.index_values[i], self.ask_columns)
 
     @staticmethod
     def _column_values(series: pd.Series) -> Any:
