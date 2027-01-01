@@ -157,20 +157,29 @@ def generate_signals(df: pd.DataFrame, params: dict):
     else:
         fill_high = high
 
-    entries = pd.Series(False, index=df.index)
-    exits = pd.Series(False, index=df.index)
-    direction = pd.Series(index=df.index, dtype="object")
-    sl_price = pd.Series(np.nan, index=df.index)
-    entry_stop = pd.Series(np.nan, index=df.index)
-    entry_expiry_time = pd.Series(np.nan, index=df.index, dtype=object)
-    midnight_close = pd.Series(np.nan, index=df.index)
-    armed = pd.Series(False, index=df.index)
-    exit_price = pd.Series(np.nan, index=df.index)
-    exit_reason = pd.Series(index=df.index, dtype="object")
+    # Cells are read and written through arrays: one pandas access per cell and
+    # bar was most of this function's time. The loop's logic is unchanged.
+    n = len(df)
+    high_a = high.to_numpy(dtype=float)
+    low_a = low.to_numpy(dtype=float)
+    close_a = close.to_numpy(dtype=float)
+    fill_high_a = fill_high.to_numpy(dtype=float)
+    stop_level_a = stop_level.to_numpy(dtype=float)
+    stop_loss_level_a = stop_loss_level.to_numpy(dtype=float)
+    entries_a = np.zeros(n, dtype=bool)
+    exits_a = np.zeros(n, dtype=bool)
+    direction_a = np.full(n, np.nan, dtype=object)
+    sl_price_a = np.full(n, np.nan)
+    entry_stop_a = np.full(n, np.nan)
+    entry_expiry_time_a = np.full(n, np.nan, dtype=object)
+    midnight_close_a = np.full(n, np.nan)
+    armed_a = np.zeros(n, dtype=bool)
+    exit_price_a = np.full(n, np.nan)
+    exit_reason_a = np.full(n, np.nan, dtype=object)
     # Predicted fill bars — drives the chart markers, not the engine: the
     # engine fills the resting stop itself, this only mirrors its rule so
     # the one-fill-per-day state machine and the markers stay in sync.
-    fill_marks = pd.Series(False, index=df.index)
+    fill_marks_a = np.zeros(n, dtype=bool)
 
     cur_day = None
     ref = np.nan
@@ -182,7 +191,7 @@ def generate_signals(df: pd.DataFrame, params: dict):
     pending_sl = np.nan
 
     first_entry = first_entry_bar(df)
-    for i in range(len(df)):
+    for i in range(n):
         if et_day[i] != cur_day:
             if in_trade:
                 # B-H1: day-reset flatten. The 16:00-ET exit never fired
@@ -193,12 +202,12 @@ def generate_signals(df: pd.DataFrame, params: dict):
                 # session_day_start flatten. Marking the previous bar would
                 # be look-ahead: that bar's "signal" would depend on today's
                 # date, which live cannot know when the bar closed.
-                exits.iloc[i] = True
-                exit_reason.iloc[i] = "day_reset_flatten"
+                exits_a[i] = True
+                exit_reason_a[i] = "day_reset_flatten"
             cur_day = et_day[i]
             # H1 close into NY midnight: previous bar's close at the first bar
             # of the ET day (exactly iClose(H1,1) at 07:00 server on H1 data).
-            ref = float(close.iloc[i - 1]) if i > 0 else float(close.iloc[i])
+            ref = float(close_a[i - 1]) if i > 0 else float(close_a[i])
             cond = False
             traded = False
             in_trade = False
@@ -206,13 +215,13 @@ def generate_signals(df: pd.DataFrame, params: dict):
             pending_level = np.nan
             pending_sl = np.nan
 
-        midnight_close.iloc[i] = ref
+        midnight_close_a[i] = ref
         mins = int(minutes_now[i])
 
         if _BREAKOUT_START <= mins < _BREAKOUT_END and pd.notna(ref):
-            if float(high.iloc[i]) > ref + buffer_points:
+            if float(high_a[i]) > ref + buffer_points:
                 cond = True
-        armed.iloc[i] = cond
+        armed_a[i] = cond
 
         # #525: the resting buy-stop fills on the first bar AFTER its signal
         # bar whose high reaches the level — never on the signal bar itself.
@@ -226,25 +235,25 @@ def generate_signals(df: pd.DataFrame, params: dict):
             and not traded
             and pd.notna(pending_level)
             and mins < _ENTRY_END
-            and float(fill_high.iloc[i]) >= pending_level
+            and float(fill_high_a[i]) >= pending_level
         ):
             in_trade = True
             traded = True
             active_sl = pending_sl
             pending_level = np.nan
             pending_sl = np.nan
-            fill_marks.iloc[i] = True
+            fill_marks_a[i] = True
 
         if in_trade:
-            if float(low.iloc[i]) <= active_sl:
-                exits.iloc[i] = True
-                exit_price.iloc[i] = float(active_sl)
-                exit_reason.iloc[i] = "stop_loss"
+            if float(low_a[i]) <= active_sl:
+                exits_a[i] = True
+                exit_price_a[i] = float(active_sl)
+                exit_reason_a[i] = "stop_loss"
                 in_trade = False
                 active_sl = np.nan
             elif eod_signal[i]:
-                exits.iloc[i] = True
-                exit_reason.iloc[i] = "time_exit_eod"
+                exits_a[i] = True
+                exit_reason_a[i] = "time_exit_eod"
                 in_trade = False
                 active_sl = np.nan
             continue
@@ -254,7 +263,7 @@ def generate_signals(df: pd.DataFrame, params: dict):
             and _BREAKOUT_END <= mins < _ENTRY_END
             and cond
             and not traded
-            and pd.notna(stop_level.iloc[i])
+            and pd.notna(stop_level_a[i])
         ):
             # Re-signal the buy-stop every entry-window bar: the engine keeps
             # one pending order per side and cancel/replaces it, so the
@@ -262,30 +271,42 @@ def generate_signals(df: pd.DataFrame, params: dict):
             # hourly re-place. entry_expiry_time bounds the order to the
             # 16:00 ET flatten — without it a late touch would fill a stop
             # the EA had already cancelled.
-            level = float(stop_level.iloc[i])
-            sl = float(stop_loss_level.iloc[i])
-            entries.iloc[i] = True
-            direction.iloc[i] = "LONG"
-            entry_stop.iloc[i] = level
-            sl_price.iloc[i] = sl
+            level = float(stop_level_a[i])
+            sl = float(stop_loss_level_a[i])
+            entries_a[i] = True
+            direction_a[i] = "LONG"
+            entry_stop_a[i] = level
+            sl_price_a[i] = sl
             expiry = ts_ny.iloc[i].normalize() + pd.Timedelta(hours=16)
-            entry_expiry_time.iloc[i] = expiry.tz_convert("UTC").isoformat()
+            entry_expiry_time_a[i] = expiry.tz_convert("UTC").isoformat()
             pending_level = level
             pending_sl = sl
 
-    if in_trade and len(df) > 0:
+    if in_trade and n > 0:
         # B-H1 edge: the frame ends mid-day with an open position (no further
         # bar to trigger the 16:00 EOD exit or a day-change flatten). Signal the
         # exit on the last bar (the engine's end-of-data close takes it)
         # instead of dropping the position (phantom trade: entry without exit).
-        last = len(df) - 1
+        last = n - 1
         # PM11: skip when the entry fired on this very bar — a same-bar flatten
         # would book a phantom round trip (entry at the stop level, exit at the
         # close) for a position that never held. The next frame's day-reset or
         # EOD exit picks it up instead.
-        if not entries.iloc[last]:
-            exits.iloc[last] = True
-            exit_reason.iloc[last] = "day_reset_flatten"
+        if not entries_a[last]:
+            exits_a[last] = True
+            exit_reason_a[last] = "day_reset_flatten"
+
+    entries = pd.Series(entries_a, index=df.index)
+    exits = pd.Series(exits_a, index=df.index)
+    direction = pd.Series(direction_a, index=df.index, dtype=object)
+    sl_price = pd.Series(sl_price_a, index=df.index)
+    entry_stop = pd.Series(entry_stop_a, index=df.index)
+    entry_expiry_time = pd.Series(entry_expiry_time_a, index=df.index, dtype=object)
+    midnight_close = pd.Series(midnight_close_a, index=df.index)
+    armed = pd.Series(armed_a, index=df.index)
+    exit_price = pd.Series(exit_price_a, index=df.index)
+    exit_reason = pd.Series(exit_reason_a, index=df.index, dtype=object)
+    fill_marks = pd.Series(fill_marks_a, index=df.index)
 
     _ = open_  # retained for OHLCV-shape parity; logic keys off high/low/close
     indicators_dict = {
