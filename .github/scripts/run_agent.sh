@@ -295,7 +295,7 @@ echo "::notice::The ${report_noun} report is ${kept} of the agent's ${total} byt
 # diff elsewhere in the output does not count), and it must be one of the
 # tokens the stage's skill documents - an exact-token match, so
 # `Verdict: PASSed` and `Verdict: BLOCKED` are refused instead of matching
-# as PASS and BLOCK. scripts/agents/parse_verdict.py is the single reader
+# as PASS and BLOCK. .github/scripts/parse_verdict.py is the single reader
 # all three stages share; a sign-off note the model put on its own line
 # after the verdict is tolerated there.
 if ! verdict=$(python3 "$PARSE_VERDICT" verdict --stage "$stage" "$out" 2> /dev/null); then
