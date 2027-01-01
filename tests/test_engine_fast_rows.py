@@ -548,21 +548,32 @@ def test_loop_reads_every_bar_through_the_fast_row(monkeypatch):
     """The loop itself must use the fast rows, not only build their source."""
     data, strategy, cfg, _, _ = _scenario_long_market()
     served: list[int] = []
+    passed: list[int] = []
     original = BarRowSource.row
+    original_pass = TradeEngine._pass_quiet_bars
 
     def _spy(self, i):
         served.append(i)
         return original(self, i)
 
+    def _spy_pass(self, quiet, start, end):
+        passed.extend(range(start, end))
+        return original_pass(self, quiet, start, end)
+
     monkeypatch.setattr(BarRowSource, "row", _spy)
+    monkeypatch.setattr(TradeEngine, "_pass_quiet_bars", _spy_pass)
     TradeEngine(cfg, symbol="TEST").run(data, strategy)
-    assert served == list(range(len(data)))
+    # Every bar exactly once: read through a fast row, or passed as quiet.
+    assert served
+    assert sorted(served + passed) == list(range(len(data)))
     # The reference run of every comparison here must not use them at all.
     served.clear()
+    passed.clear()
     reference = TradeEngine(cfg, symbol="TEST")
     reference._eager_signal_rows = True
     reference.run(data, strategy)
     assert served == []
+    assert passed == []
     assert reference._bar_row_source is None
 
 
