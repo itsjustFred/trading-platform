@@ -65,7 +65,8 @@ job sets (`docs/backtest_job_spec.md`), a portfolio of job specs
   matrix summary follows which strategy was finished first.
 - N counts the process you started, which runs backtests too. The other N - 1 need about
   5 seconds to start, so a short grid loses nothing. They run with low priority (`nice 10`).
-- A backtest whose process dies runs again in the process you started.
+- A backtest whose process dies runs again in the process you started. When memory runs
+  out, Linux ends the other N - 1 before the live daemon.
 - The other processes write their service log lines (`shared/logging.py::get_logger`) to the
   terminal and the usual log files themselves. Everything else they log, the process you
   started logs for them.
