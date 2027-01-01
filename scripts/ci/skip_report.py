@@ -177,6 +177,7 @@ MUST_NOT_SKIP_PATTERNS: tuple[re.Pattern[str], ...] = tuple(
         r"^tests\.test_risk_parity",
         # Backtest engines (native) and their contract/parity/sizing
         # semantics.
+        r"^tests\.test_intrabar_",
         r"^tests\.test_engine",
         r"^tests\.test_native_",
         r"^tests\.test_trade_engine",
@@ -244,7 +245,9 @@ MUST_NOT_SKIP_PATTERNS: tuple[re.Pattern[str], ...] = tuple(
         r"^tests\.test_walkforward",
         r"^tests\.test_portfolio",
         r"^tests\.test_mtm_equity",
+        r"^tests\.test_mtm_curve_batching",
         r"^tests\.test_daily_equity",
+        r"^tests\.test_curve_times",
         r"^tests\.test_missing_data_failures",
         r"^tests\.test_differential_reference",
         r"^tests\.test_optimization",
