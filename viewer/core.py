@@ -42,6 +42,7 @@ from runner.llm_providers import (  # noqa: F401 - re-exported for viewer/main.p
 from runner.optimizer import (
     OptimizationConfig,  # noqa: F401 - re-exported for viewer/main.py and the API surface
     configured_rules_from_base_result,
+    with_room_on_this_machine,  # noqa: F401 - re-exported for viewer/main.py and the API surface
 )
 from runner.optimizer import (
     run_optimization as execute_optimization,  # noqa: F401 - re-exported for viewer/main.py and the API surface

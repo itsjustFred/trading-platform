@@ -151,6 +151,8 @@ class WindowWorkers:
         self._lock = threading.Lock()
         self._workers: list[_Worker] = []
         self._idle: list[_Worker] = []
+        self._ready = 0
+        self._unfinished = 0
         self._closed = False
         self._pending: dict[str, Future[MeasuredRun | None]] = {}
         self._threads = ThreadPoolExecutor(count, thread_name_prefix="window-worker")
@@ -176,8 +178,19 @@ class WindowWorkers:
             return
         with self._lock:
             self._idle.append(worker)
+            self._ready += 1
+
+    def free(self, queued: int = 0) -> int:
+        """How many runs can be submitted now, with ``queued`` waiting per worker."""
+        with self._lock:
+            return self._ready * (1 + queued) - self._unfinished
+
+    def knows(self, key: str) -> bool:
+        return key in self._pending
 
     def submit(self, key: str, run: Measurable) -> None:
+        with self._lock:
+            self._unfinished += 1
         self._pending[key] = self._threads.submit(self._measure, run)
 
     def _measure(self, run: Measurable) -> MeasuredRun | None:
@@ -192,15 +205,22 @@ class WindowWorkers:
                 self._idle.append(worker)
             return answer
         except Exception as exc:  # noqa: BLE001  # except-kind: best-effort - the study measures the run itself
+            with self._lock:
+                self._ready -= 1
             if not self._closed:
                 logger.warning("Window worker stopped: %s: %s", type(exc).__name__, exc)
             return None
+        finally:
+            with self._lock:
+                self._unfinished -= 1
 
     def withdraw(self, key: str) -> bool:
         """Take back a submitted run; ``False`` once a worker has begun it."""
         if not self._pending[key].cancel():
             return False
         del self._pending[key]
+        with self._lock:
+            self._unfinished -= 1
         return True
 
     def take(self, key: str) -> MeasuredRun | None:
@@ -395,6 +415,7 @@ def main() -> None:
 
     from runner import (  # noqa: F401 - the slow part of the start
         backtest_grid,
+        optimizer,
         walkforward,
     )
 

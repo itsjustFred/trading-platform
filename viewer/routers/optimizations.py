@@ -30,10 +30,12 @@ execute_optimization = _vh.legacy_viewer.execute_optimization
 
 OptimizationConfig = _vh.legacy_viewer.OptimizationConfig
 
+with_room_on_this_machine = _vh.legacy_viewer.with_room_on_this_machine
+
 @router.post("/api/optimizations/run", status_code=202)
 async def run_optimization_job(payload: dict[str, Any]) -> dict[str, Any]:
     try:
-        config = OptimizationConfig.model_validate(payload)
+        config = with_room_on_this_machine(OptimizationConfig.model_validate(payload))
     except ValidationError as exc:
         # include_context=False: a ``value_error`` entry carries the raised
         # exception in ``ctx``, which is not JSON-serializable and would turn

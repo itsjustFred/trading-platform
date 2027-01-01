@@ -138,6 +138,20 @@ the kept result, so trials, scores and the winner are the same as with a second 
 (`runner/optimizer.py::_WindowRuns`). A changed strategy file or data store, a run that
 failed, or parameters that are not plain JSON values are always measured again.
 
+### Worker processes
+
+`max_workers` runs that many backtests at the same time (`runner/window_workers.py`). The
+study itself still draws every trial, reads every score and picks the winner in one
+thread, so the result is the same for every value:
+
+- During the search the next trials are guessed by continuing a copy of the search
+  (`runner/optimizer.py::_shadow_study`). A wrong guess costs idle processor time only.
+  Only train runs start before the search is over.
+- The validation and test runs are fixed lists, which the workers take in order.
+- A run that a worker did not deliver is measured by the study.
+
+See `docs/backtest_grid.md` "Several backtests at the same time".
+
 This replaces the old "test touched once" wording: the acceptance test is that test is never read during search or selection.
 
 ## Result Payload
