@@ -445,10 +445,14 @@ def _route(
         # legacy builder then either runs it or raises its own error.
         return _legacy(request, engine, REASON_SPEC_INVALID)
     try:
-        spec_request = job_engine_request(
-            job,
-            strategy_path=rjob.resolve_strategy_path(job.strategy),
-            data_root=data_root,
+        # Only what the result carries back, so it is not part of the spec.
+        spec_request = dataclasses.replace(
+            job_engine_request(
+                job,
+                strategy_path=rjob.resolve_strategy_path(job.strategy),
+                data_root=data_root,
+            ),
+            keep_indicators=request.keep_indicators,
         )
     except ValueError as exc:
         # A VALID spec the shared builder then refuses is a regression in the

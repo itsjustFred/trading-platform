@@ -25,6 +25,7 @@ export function BacktestEquityCard({
   tradedSymbols,
   benchmarkSymbol,
   onBenchmarkChange,
+  storedDaily,
 }: Readonly<{
   points: EquityChartPoint[];
   loading: boolean;
@@ -32,6 +33,8 @@ export function BacktestEquityCard({
   tradedSymbols: readonly string[];
   benchmarkSymbol: string;
   onBenchmarkChange: (symbol: string) => void;
+  /** The saved curve was compacted to one point per day. */
+  storedDaily: boolean;
 }>) {
   const { start, end } = useMemo(() => seriesWindow(points), [points]);
   const benchmark = useBenchmark(benchmarkSymbol, start, end, tradedSymbols);
@@ -76,6 +79,11 @@ export function BacktestEquityCard({
             description="This run has no recorded equity points."
           />
         )}
+        {storedDaily ? (
+          <p className="text-[11px] text-muted-foreground">
+            The curve is stored with one point per day; the metrics were computed from every bar.
+          </p>
+        ) : null}
         {benchmark.error ? <p className="text-[11px] text-destructive">{benchmark.error}</p> : null}
       </CardBody>
     </Card>

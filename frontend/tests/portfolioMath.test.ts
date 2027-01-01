@@ -11,6 +11,7 @@ import {
   contributionChartData,
   correlationMatrixCell,
   correlationMatrixKeys,
+  drawdownBasisNote,
   filterBacktests,
   mapPortfolioTradeRows,
   portfolioSummaryMetrics,
@@ -379,4 +380,19 @@ test("portfolio trade rows carry entry and exit timestamps separately", () => {
   assert.equal(row.exitTime, "2018-05-01T00:00:00+00:00");
   assert.equal(row.pnlPct, -2.43);
   assert.equal(row.exitReason, "signal");
+});
+
+test("the drawdown note names what the figure was measured on", () => {
+  const name = (id: string) => `<${id}>`;
+  assert.equal(drawdownBasisNote(undefined, name), null);
+  assert.equal(
+    drawdownBasisNote({ basis: "bars", reasons: {} }, name)?.subtitle,
+    "on bars, incl. open positions",
+  );
+  const daily = drawdownBasisNote(
+    { basis: "daily", reasons: { c1: "no 1h price data for AAA" } },
+    name,
+  );
+  assert.equal(daily?.subtitle, "daily closes only");
+  assert.match(daily?.title ?? "", /\n<c1>: no 1h price data for AAA$/);
 });

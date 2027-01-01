@@ -109,7 +109,7 @@ def test_stats_and_daily_curve_do_not_parse_an_engine_curve_with_pandas(monkeypa
     stats._truncate_at_ruin(curve)
     stats._duplicate_timestamp_count(curve)
     stats._daily_returns_series_from_equity_curve(curve)
-    daily_equity._preserves_engine_curve(curve, curve, [])
+    assert daily_equity._engine_curve_rejection(curve, curve, [], []) is None
     daily_equity._curve_frequency(curve)
     assert max(sizes, default=0) <= 1
 

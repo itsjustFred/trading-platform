@@ -63,6 +63,24 @@ function useDrawdownUnit(): [DrawdownUnit, (unit: DrawdownUnit) => void] {
 const usd = (value: number) => `$${value.toLocaleString("en-US", { maximumFractionDigits: 0 })}`;
 const NO_OVERLAYS: EquityChartOverlay[] = [];
 
+type EquityInput = ReadonlyArray<Partial<EquityChartPoint>>;
+const normalizedSeriesCache = new WeakMap<EquityInput, EquityChartPoint[]>();
+
+/**
+ * normalizeEquitySeries per distinct input array: the same array is read in the
+ * render body, the chart effect and the overlay legend, so sorting it once per
+ * array instead of per call keeps a 20k-point render cheap. Callers must not
+ * mutate the array in place (same contract as useMemo/useEffect deps).
+ */
+function normalizeOnce(points: EquityInput | null | undefined): EquityChartPoint[] {
+  if (!Array.isArray(points)) return [];
+  const cached = normalizedSeriesCache.get(points);
+  if (cached) return cached;
+  const normalized = normalizeEquitySeries(points);
+  normalizedSeriesCache.set(points, normalized);
+  return normalized;
+}
+
 /**
  * Interactive equity curve: area series, optional drawdown in its own pane
  * below (shared time axis and crosshair, switchable between % and $), optional
@@ -90,12 +108,12 @@ export function EquityChart({
   const containerRef = useRef<HTMLDivElement>(null);
   const [tooltip, setTooltip] = useState<Tooltip | null>(null);
   const [width, setWidth] = useState(0);
-  const hasData = normalizeEquitySeries(data).length > 0;
+  const hasData = normalizeOnce(data).length > 0;
   const [unit, setUnit] = useDrawdownUnit();
 
   useEffect(() => {
     const container = containerRef.current;
-    const series = normalizeEquitySeries(data);
+    const series = normalizeOnce(data);
     if (!container || series.length === 0) return;
 
     const chart = createChart(container, {
@@ -142,7 +160,7 @@ export function EquityChart({
     main.setData(series.map((p) => ({ time: p.time as Time, value: p.equity })));
 
     overlays.forEach((overlay, index) => {
-      const points = normalizeEquitySeries(overlay.data);
+      const points = normalizeOnce(overlay.data);
       if (points.length < 2) return;
       const scale = overlay.rebase && points[0].equity !== 0 ? first / points[0].equity : 1;
       const line = chart.addSeries(LineSeries, {
@@ -224,7 +242,7 @@ export function EquityChart({
     );
   }
 
-  const series = normalizeEquitySeries(data);
+  const series = normalizeOnce(data);
   const profitable = (series.at(-1)?.equity ?? 0) >= (series[0]?.equity ?? 0);
   const legend = [
     { label: "Equity", color: profitable ? CHART_COLORS.success : CHART_COLORS.danger },
@@ -232,7 +250,7 @@ export function EquityChart({
       .map((overlay, index) => ({
         label: overlay.label,
         color: overlay.color ?? CHART_COLORS.palette[(index + 1) % CHART_COLORS.palette.length],
-        drawn: normalizeEquitySeries(overlay.data).length >= 2,
+        drawn: normalizeOnce(overlay.data).length >= 2,
       }))
       .filter((item) => item.drawn),
   ];

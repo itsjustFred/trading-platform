@@ -388,7 +388,7 @@ def test_data_staleness_reason_refuses_every_unusable_identity(identity):
 #: its hashes can be pinned across releases. These are the values ``main``
 #: produced BEFORE ``rules`` joined the identity: persisted rule-free
 #: artifacts must keep matching, so they change only with ACCOUNTING_VERSION
-#: (last: 5, #884) or STATS_CONVENTION_VERSION (#596), which refuse older
+#: (last: 6, #960) or STATS_CONVENTION_VERSION (#596), which refuse older
 #: artifacts on purpose.
 _PINNED_RULE_FREE_REQUEST = {
     "engine": "native",
@@ -403,10 +403,10 @@ _PINNED_RULE_FREE_REQUEST = {
     "data_dir": "/nonexistent/tp431/data",
 }
 _PINNED_RULE_FREE_CONFIG_FINGERPRINT = (
-    "48f28c222aed3fb366a281f7d72d0a13b16bd5ae27bc1f46c18c06996a48d9fa"
+    "40c4d7af236a3f01c6aad90e8bb71bb72a6aecc99abf2e3a24f68609fa623ebc"
 )
 _PINNED_RULE_FREE_FINGERPRINT = (
-    "5b2a8c9c1cc2466411a8df63c9ef48bf78040505e38c88cf1df59397b32a0fb7"
+    "fd9a94bf8c69f3ed158b658e4b2f172a532733ad1dd4571aff4972358f2a31e4"
 )
 
 
@@ -551,9 +551,9 @@ def test_the_imported_modules_do_not_depend_on_the_checkout(tmp_path, monkeypatc
 #: STATS_CONVENTION_VERSION.
 _PINNED_IMPORT_FREE_SOURCE = "import math\n\nSTRATEGY_META = {'name': 'demo'}\n"
 _PINNED_IMPORT_FREE_CONFIG_FINGERPRINT = (
-    "3545a9a1c3a8105b784f15552345e8b359b921e5e6776ab2bbc5e5b20fff3707"
+    "b76d8d0bff83200c06d2b7d4528201578dda163d119633787f926339eccbaf79"
 )
-_PINNED_IMPORT_FREE_FINGERPRINT = "fce7674b23292d1dc30f3a26aaaaf1ede1e45c9999f786443a77440434924ffe"
+_PINNED_IMPORT_FREE_FINGERPRINT = "cdef962f7ad03f39f32745a7439b4729860ee5a7b8d1d66601bb5b82dd6f9649"
 
 
 def test_a_strategy_without_repository_imports_keeps_its_identity(tmp_path, monkeypatch):

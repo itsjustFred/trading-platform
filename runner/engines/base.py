@@ -249,6 +249,9 @@ class BacktestConfig(BaseModel):
     # is the default and reproduces legacy behaviour exactly; only the
     # native engine applies rules so far.
     rules: BacktestRuleSet | None = None
+    # Carry the strategy's indicator series on the result. Off by default:
+    # they are large, and only a run that saves them needs them.
+    keep_indicators: bool = False
 
     def __init__(self, **data: Any) -> None:
         # Fold the deprecated max_position_pct spelling through the same shared
