@@ -188,10 +188,15 @@ SPECIAL_CLOSURES: frozenset[dt.date] = frozenset(
 )
 
 
-@lru_cache(maxsize=8)
-def holidays(start: dt.date, end: dt.date) -> frozenset[dt.date]:
-    """US equity closures (scheduled and known special) in ``[start, end]``."""
-    found: set[dt.date] = {day for day in SPECIAL_CLOSURES if start <= day <= end}
+@lru_cache(maxsize=256)
+def _closures_of_year(year: int) -> frozenset[dt.date]:
+    """US equity closures (scheduled and known special) dated in ``year``.
+
+    Cached per calendar year, not per queried window: running the pandas rules
+    takes milliseconds, and callers such as ``VenueCalendar.daily_bar_dates``
+    ask for a different small window for every day of a backtest.
+    """
+    found: set[dt.date] = {day for day in SPECIAL_CLOSURES if day.year == year}
     for rule in _HOLIDAY_RULES:
         # Naive by necessity: `Holiday.dates` is a naive-datetime API. It
         # normalises both bounds with `Timestamp(...)`, then filters the
@@ -200,14 +205,26 @@ def holidays(start: dt.date, end: dt.date) -> frozenset[dt.date]:
         # `TypeError: Cannot compare tz-naive and tz-aware ...` on the filter
         # line. `moment` is reduced to `.date()` immediately below, so no
         # timezone information is lost by the naive bound.
+        # The bounds reach one year further on each side because an observance
+        # can move a holiday across the year end.
         for moment in rule.dates(
-            dt.datetime(start.year - 1, 1, 1),  # noqa: DTZ001
-            dt.datetime(end.year + 1, 12, 31),  # noqa: DTZ001
+            dt.datetime(year - 1, 1, 1),  # noqa: DTZ001
+            dt.datetime(year + 1, 12, 31),  # noqa: DTZ001
         ):
             observed = moment.date()
-            if start <= observed <= end:
+            if observed.year == year:
                 found.add(observed)
     return frozenset(found)
+
+
+def holidays(start: dt.date, end: dt.date) -> frozenset[dt.date]:
+    """US equity closures (scheduled and known special) in ``[start, end]``."""
+    return frozenset(
+        day
+        for year in range(start.year, end.year + 1)
+        for day in _closures_of_year(year)
+        if start <= day <= end
+    )
 
 
 def is_session(day: dt.date) -> bool:

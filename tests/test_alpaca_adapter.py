@@ -104,6 +104,27 @@ _NON_TERMINAL_LEG_STATUSES = frozenset(
 )
 
 
+@pytest.fixture
+def production_cancel_waits() -> None:
+    """Request this to keep the adapter's real cancel-wait intervals in a test."""
+
+
+@pytest.fixture(autouse=True)
+def _short_cancel_waits(request: pytest.FixtureRequest, monkeypatch: pytest.MonkeyPatch) -> None:
+    """Shorten the pause between cancel re-reads, never the number of re-reads.
+
+    A fake broker answers the same after half a second as after a millisecond, so
+    the real pauses only cost wall time: 86 s of this file's 102 s. The attempt
+    counts stay as in production, and
+    ``test_the_verify_window_itself_covers_papers_settle_lag`` and
+    ``test_the_cancel_confirm_budget_is_ten_seconds`` pin the real durations.
+    """
+    if "production_cancel_waits" in request.fixturenames:
+        return
+    monkeypatch.setattr(alpaca_module, "_CANCEL_VERIFY_INTERVAL_SECONDS", 0.001)
+    monkeypatch.setattr(alpaca_module, "_CANCEL_CONFIRM_INTERVAL_SECONDS", 0.001)
+
+
 def _status_text(order: object) -> str:
     raw = getattr(order, "status", "")
     return str(getattr(raw, "value", raw) or "").strip().lower()
@@ -2410,7 +2431,22 @@ def test_the_orphan_sweep_waits_for_the_slower_of_two_legs_to_settle(
     assert "sl-leg:still-working" not in outcome.failed
 
 
-def test_the_verify_window_itself_covers_papers_settle_lag() -> None:
+def test_the_cancel_confirm_budget_is_ten_seconds(production_cancel_waits: None) -> None:
+    """The exit path's bounded wait for a cancel to leave the book.
+
+    The other tests shorten the pause between reads, so a changed budget would
+    pass them; this pins the real one.
+    """
+    budget = (
+        alpaca_module._CANCEL_CONFIRM_ATTEMPTS
+        * alpaca_module._CANCEL_CONFIRM_INTERVAL_SECONDS
+    )
+    assert budget == 10.0
+
+
+def test_the_verify_window_itself_covers_papers_settle_lag(
+    production_cancel_waits: None,
+) -> None:
     """Pin the window's size, not just its shape (#569, #574).
 
     Every other test here shrinks ``_CANCEL_VERIFY_INTERVAL_SECONDS`` to

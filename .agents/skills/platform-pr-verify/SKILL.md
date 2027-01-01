@@ -19,5 +19,7 @@ If you want a second AI-powered review bot, trigger CodeRabbit manually. Note li
 
 While these tools help provide valuable insights, they can be wrong, and the agent actions usually run on weaker models than you. Accept a finding only with a concrete reason. Record the result in one PR comment that starts with `<!-- platform-pr-verify -->`: the head commit SHA you verified and every accepted finding across all tools, each with a one-line reason, or "No accepted findings". Edit this comment when findings change instead of adding a new one.
 
+Wait for the checks with `python scripts/agents/wait_for_checks.py <N> --keep-going` (exit 3 means still running: run it again), not with a `sleep` loop or `gh pr checks --watch`.
+
 When every check on the head commit has finished and is green, or each of its findings is fixed or accepted, add the `pr-verify-pass` label.
 `pr-verify-pass` is valid only for the commit it was given on. Before you push a new commit to the PR, remove the label; after the push, run this skill again.
