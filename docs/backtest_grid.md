@@ -56,7 +56,8 @@ that `full` reruns a cell that was saved daily.
 Everything that runs several backtests spreads them over processes: the grid, the matrix,
 job sets (`docs/backtest_job_spec.md`), a portfolio of job specs
 (`docs/portfolio_optimizer.md`) and walk-forward folds (`docs/walk_forward.md`). They share
-`runner/window_workers.py::RunPool`.
+`runner/window_workers.py::RunPool`. A parameter search does it too (`docs/walk_forward.md`
+"Worker processes").
 
 - `--max-workers N` runs N backtests at the same time, 1 runs them one after another.
   Without the flag it is one per processor core, and no more than the free memory has room
