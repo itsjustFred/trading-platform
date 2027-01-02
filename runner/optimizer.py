@@ -1,14 +1,16 @@
 from __future__ import annotations
 
+import copy
 import json
 import logging
 import math
 import pickle
 import statistics
-from collections.abc import Mapping, Sequence
+from collections.abc import Iterable, Mapping, Sequence
+from contextlib import closing
 from dataclasses import dataclass
 from datetime import datetime, timezone
-from itertools import combinations
+from itertools import combinations, islice
 from pathlib import Path
 from typing import Any, Callable, NoReturn, get_args
 from uuid import uuid4
@@ -58,6 +60,7 @@ from runner.universe_provenance import (
     survivorship_bias_diagnostic,
     unknown_universe_provenance,
 )
+from runner.window_workers import WindowWorkers, open_workers, room_for_runs
 from shared import backtest_store, ohlcv_store
 from shared.atomic_io import write_text_atomically
 from shared.backtest_store import BACKTESTS_DIR
@@ -370,6 +373,10 @@ class OptimizationConfig(BaseModel):
     base_backtest_id: str
     target_metric: str
     n_trials: int = Field(default=100, gt=0)
+    # Advanced: backtests at the same time, in processes (runner.window_workers).
+    # The result is the same for every value. Off by default: 1 runs everything
+    # in this process.
+    max_workers: int = Field(default=1, ge=1, le=64)
     # Three-way split: train / validation / test. Defaults give 60/20/20.
     # If validation_split_pct and test_split_pct are not provided, the remainder
     # 1 - train_split_pct is split equally between validation and test.
@@ -582,6 +589,11 @@ def _coverage_session_from_result(result: BacktestResult) -> Mapping[str, object
     return None
 
 
+def with_room_on_this_machine(config: OptimizationConfig) -> OptimizationConfig:
+    """``config`` with no more runs at the same time than this machine has room for."""
+    return config.model_copy(update={"max_workers": min(config.max_workers, room_for_runs())})
+
+
 def _output_run_id(prefix: str, base_backtest_id: str, now: datetime) -> str:
     """A new optimization's id and file stem: ``{prefix}_{base}_{ts}_{uuid}``.
 
@@ -625,12 +637,13 @@ def run_optimization(
     the legacy engine-config construction.
     """
     _CHECKED_WINDOWS.clear()
-    with routing_ledger():
-        return _run_optimization(config, progress_callback)
+    with routing_ledger(), closing(_WindowRuns()) as window_runs:
+        return _run_optimization(config, window_runs, progress_callback)
 
 
 def _run_optimization(
     config: OptimizationConfig,
+    window_runs: _WindowRuns,
     progress_callback: ProgressCallback | None = None,
 ) -> dict[str, Any]:
     base_result = _load_base_backtest(config.base_backtest_id)
@@ -778,7 +791,25 @@ def _run_optimization(
         raise exc
 
     study = optuna.create_study(direction=_study_direction(config.target_metric))
-    window_runs = _WindowRuns()
+    window_runs.start_workers(config.max_workers)
+
+    def suggest_run(trial: optuna.Trial, period: Mapping[str, str]) -> _WindowRun:
+        """Draw a trial's symbols and parameters; the run that scores them."""
+        trial_symbols = _trial_symbols(trial, symbols, candidate_universes)
+        combined_params = dict(base_parameters)
+        for param_name, spec in config.parameter_ranges.items():
+            combined_params[param_name] = _suggest_parameter(trial, param_name, spec)
+        return _window_run(
+            strategy_slug=strategy_slug,
+            strategy_path=strategy_path,
+            symbols=trial_symbols,
+            timeframe=timeframe,
+            period=period,
+            initial_capital=initial_capital,
+            parameters=combined_params,
+            base_runtime=base_runtime,
+            subperiods=stability_subperiods,
+        )
 
     def objective(trial: optuna.Trial) -> float:
         completed_trading_values = [
@@ -786,28 +817,15 @@ def _run_optimization(
             for t in study.get_trials(deepcopy=False, states=(optuna.trial.TrialState.COMPLETE,))
             if t.value is not None and not bool(t.user_attrs.get("penalty_applied", False))
         ]
-        trial_symbols = _trial_symbols(trial, symbols, candidate_universes)
-        trial_params = {
-            param_name: _suggest_parameter(trial, param_name, spec)
-            for param_name, spec in config.parameter_ranges.items()
-        }
-        combined_params = dict(base_parameters)
-        combined_params.update(trial_params)
+        train_run = suggest_run(trial, train_period)
+        trial_symbols = list(train_run.request.symbols)
+        combined_params = dict(train_run.request.parameters)
+        window_runs.plan_search(
+            study, lambda ahead: suggest_run(ahead, train_period), config.n_trials
+        )
 
         try:
-            train = window_runs.measure(
-                _window_run(
-                    strategy_slug=strategy_slug,
-                    strategy_path=strategy_path,
-                    symbols=trial_symbols,
-                    timeframe=timeframe,
-                    period=train_period,
-                    initial_capital=initial_capital,
-                    parameters=combined_params,
-                    base_runtime=base_runtime,
-                    subperiods=stability_subperiods,
-                )
-            )
+            train = window_runs.measure(train_run)
         except (ValueError, RuntimeError, KeyError) as exc:
             return _record_failure(trial, exc)
         train_stats = train.stats
@@ -1360,6 +1378,9 @@ class _WindowRun:
     #: Daily-return moments, which only the validation segment reports.
     with_moments: bool = False
 
+    def measure(self) -> _WindowOutcome:
+        return _measure_window_run(self)
+
 
 @dataclass
 class _WindowOutcome:
@@ -1438,6 +1459,53 @@ def _price_files(root: Path, symbol: str) -> list[Path]:
     ]
 
 
+#: How far ahead of the running trial the search is continued. Repeated
+#: parameter sets need no run, so this is more than the number of workers.
+_MAX_PREDICTED_TRIALS = 64
+#: How far ahead a fixed list of runs is handed to the workers.
+_MAX_PLANNED_RUNS = 256
+
+_SHADOW_STUDY_NAME = "shadow of a running search"
+#: Optuna logs every new study; a copy per trial would flood the task log.
+logging.getLogger("optuna.storages._in_memory").addFilter(
+    lambda record: _SHADOW_STUDY_NAME not in record.getMessage()
+)
+
+
+def _shadow_study(study: optuna.Study) -> optuna.Study:
+    """A copy of the search that can be continued without touching ``study``.
+
+    Its sampler carries on from the same random state. The unfinished trial
+    counts as finished with the worst score so far.
+    """
+    trials = study.get_trials(deepcopy=False)
+    finished = optuna.trial.TrialState.COMPLETE
+    scores = [
+        trial.value
+        for trial in trials
+        if trial.state == finished and trial.value is not None
+    ]
+    maximize = study.direction == optuna.study.StudyDirection.MAXIMIZE
+    worst = (min if maximize else max)(scores, default=0.0)
+    storage = optuna.storages.InMemoryStorage()
+    storage.create_new_study([study.direction], _SHADOW_STUDY_NAME)
+    shadow = optuna.Study(
+        _SHADOW_STUDY_NAME, storage, sampler=copy.deepcopy(study.sampler)
+    )
+    shadow.add_trials(
+        [
+            optuna.trial.create_trial(
+                state=finished if trial.state == optuna.trial.TrialState.RUNNING else trial.state,
+                value=worst if trial.state == optuna.trial.TrialState.RUNNING else trial.value,
+                params=trial.params,
+                distributions=trial.distributions,
+            )
+            for trial in trials
+        ]
+    )
+    return shadow
+
+
 class _WindowRuns:
     """The window runs of ONE study; a repeated run is measured once.
 
@@ -1457,21 +1525,99 @@ class _WindowRuns:
 
     def __init__(self) -> None:
         self._outcomes: dict[str, tuple[bytes, dict[str, Any]]] = {}
+        self._workers: WindowWorkers | None = None
+        self._predict = True
+
+    def start_workers(self, count: int) -> None:
+        """Measure up to ``count`` runs at the same time, one of them here."""
+        self._workers = open_workers(count - 1)
+
+    def close(self) -> None:
+        if self._workers is not None:
+            self._workers.close()
 
     def measure(self, run: _WindowRun) -> _WindowOutcome:
         key = self._key(run)
         kept = self._outcomes.get(key) if key is not None else None
+        if kept is None and key is not None:
+            kept = self._take_from_worker(key)
         if kept is not None:
             blob, routing = kept
             # The payload's routing block counts a study's window runs.
             replay_routing(routing)
-            return pickle.loads(blob)  # noqa: S301 - written below, never leaves the process
+            outcome: _WindowOutcome = pickle.loads(blob)  # noqa: S301 - from this study or its workers
+            return outcome
         with routing_delta() as routing:
-            outcome = _measure_window_run(run)
+            outcome = run.measure()
         if key is not None:
             # Pickled, so no caller can change what the next one gets.
             self._outcomes[key] = (pickle.dumps(outcome), routing)
         return outcome
+
+    def _take_from_worker(self, key: str) -> tuple[bytes, dict[str, Any]] | None:
+        if self._workers is None or not self._workers.knows(key):
+            return None
+        # A run no worker has begun is faster done here, at once.
+        measured = None if self._workers.withdraw(key) else self._workers.take(key)
+        if measured is None:
+            return None
+        measured.relay_logs()
+        self._outcomes[key] = (measured.outcome, measured.routing)
+        return self._outcomes[key]
+
+    def _submit(self, run: _WindowRun) -> bool:
+        """Hand a run to a worker unless its outcome is known or on its way."""
+        key = self._key(run)
+        if (
+            self._workers is None
+            or key is None
+            or key in self._outcomes
+            or self._workers.knows(key)
+        ):
+            return False
+        self._workers.submit(key, run)
+        return True
+
+    def plan(self, runs: Iterable[_WindowRun]) -> None:
+        """Have the workers measure ``runs``, the next ones of a fixed list."""
+        if self._workers is None:
+            return
+        for run in runs:
+            if self._workers.free(queued=1) <= 0:
+                return
+            self._submit(run)
+
+    def plan_search(
+        self,
+        study: optuna.Study,
+        suggest: Callable[[optuna.Trial], _WindowRun],
+        n_trials: int,
+    ) -> None:
+        """Have idle workers measure the trials the search will likely ask for.
+
+        Called while a trial is running, right after its parameters were drawn.
+        The search is continued on a copy that takes every unknown score for a
+        bad one. Optuna's TPE sampler looks only at which trials are among the
+        best tenth, so this is right most of the time. A wrong guess costs
+        idle time and nothing else: the study itself draws from its own sampler
+        and its own scores.
+        """
+        if self._workers is None or not self._predict or self._workers.free() <= 0:
+            return
+        try:
+            shadow = _shadow_study(study)
+            known = [trial.value for trial in shadow.trials if trial.value is not None]
+            maximize = study.direction == optuna.study.StudyDirection.MAXIMIZE
+            bad = min(known) if maximize else max(known)
+            for _ in range(min(n_trials - len(shadow.trials), _MAX_PREDICTED_TRIALS)):
+                if self._workers.free() <= 0:
+                    return
+                trial = shadow.ask()
+                self._submit(suggest(trial))
+                shadow.tell(trial, bad)
+        except Exception as exc:  # noqa: BLE001  # except-kind: best-effort - the study draws its trials itself
+            self._predict = False
+            logger.info("Trials are not predicted: %s: %s", type(exc).__name__, exc)
 
     @staticmethod
     def _key(run: _WindowRun) -> str | None:
@@ -1608,7 +1754,22 @@ def _evaluate_trials_on_validation(
     """
     rows: list[dict[str, Any]] = []
     total = max(len(trials), 1)
+    runs = [
+        _window_run(
+            strategy_slug=strategy_slug,
+            strategy_path=strategy_path,
+            symbols=trial.user_attrs.get("symbols") or symbols,
+            timeframe=timeframe,
+            period=validation_period,
+            initial_capital=initial_capital,
+            parameters=_trial_effective_parameters(trial, base_parameters),
+            base_runtime=base_runtime,
+            with_moments=True,
+        )
+        for trial in trials
+    ]
     for index, trial in enumerate(trials, start=1):
+        window_runs.plan(islice(runs, index - 1, index - 1 + _MAX_PLANNED_RUNS))
         _emit_progress(
             progress_callback,
             100.0,
@@ -1631,19 +1792,7 @@ def _evaluate_trials_on_validation(
                 "train: no trades or unrankable result (penalty trial)"
             )
         try:
-            outcome = window_runs.measure(
-                _window_run(
-                    strategy_slug=strategy_slug,
-                    strategy_path=strategy_path,
-                    symbols=user_attrs.get("symbols") or symbols,
-                    timeframe=timeframe,
-                    period=validation_period,
-                    initial_capital=initial_capital,
-                    parameters=_trial_effective_parameters(trial, base_parameters),
-                    base_runtime=base_runtime,
-                    with_moments=True,
-                )
-            )
+            outcome = window_runs.measure(runs[index - 1])
             stats = outcome.stats
             score, raw_metric = _trial_selection_score(stats, config)
             moments = outcome.moments
@@ -1724,7 +1873,21 @@ def _evaluate_top_set_on_test(
         int(row["number"]): rank for rank, row in enumerate(ranked, start=1)
     }
     rows: list[dict[str, Any]] = []
-    for selected in selection["top_set"]:
+    runs = [
+        _window_run(
+            strategy_slug=strategy_slug,
+            strategy_path=strategy_path,
+            symbols=selected["trial"].user_attrs.get("symbols") or symbols,
+            timeframe=timeframe,
+            period=test_period,
+            initial_capital=initial_capital,
+            parameters=_trial_effective_parameters(selected["trial"], base_parameters),
+            base_runtime=base_runtime,
+        )
+        for selected in selection["top_set"]
+    ]
+    for index, selected in enumerate(selection["top_set"]):
+        window_runs.plan(islice(runs, index, index + _MAX_PLANNED_RUNS))
         trial = selected["trial"]
         number = int(trial.number)
         row: dict[str, Any] = {
@@ -1742,18 +1905,7 @@ def _evaluate_top_set_on_test(
         # Same isolation as the validation pass: one candidate whose holdout
         # run fails is recorded, and the rest of the top set still reports.
         try:
-            outcome = window_runs.measure(
-                _window_run(
-                    strategy_slug=strategy_slug,
-                    strategy_path=strategy_path,
-                    symbols=trial.user_attrs.get("symbols") or symbols,
-                    timeframe=timeframe,
-                    period=test_period,
-                    initial_capital=initial_capital,
-                    parameters=_trial_effective_parameters(trial, base_parameters),
-                    base_runtime=base_runtime,
-                )
-            )
+            outcome = window_runs.measure(runs[index])
             stats = outcome.stats
             metric_value = _metric_value(stats, config.target_metric)
             row["test_daily_observations"] = outcome.daily_observations

@@ -328,6 +328,8 @@ export interface OptimizationTuningFields {
   max_train_validation_degradation?: number;
   min_deflated_sharpe?: number;
   min_oos_daily_observations?: number;
+  /** Backtests at the same time; the backend lowers it to what the machine has room for. */
+  max_workers?: number;
 }
 
 export interface OptimizationRunRequest extends OptimizationTuningFields {

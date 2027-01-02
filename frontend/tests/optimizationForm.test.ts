@@ -244,6 +244,11 @@ test("tuning defaults are not sent; only changed knobs are", () => {
   });
 });
 
+test("a search runs one backtest at a time unless the operator asks for more", () => {
+  assert.equal(defaultTuningForm().numbers.max_workers, "1");
+  assert.deepEqual(buildTuningFields(tuningWith({ max_workers: "4" })).fields, { max_workers: 4 });
+});
+
 test("blank tuning fields fall back to the backend default instead of erroring", () => {
   const result = buildTuningFields(tuningWith({ drawdown_penalty_weight: "  " }));
   assert.deepEqual(result, { errors: {}, fields: {} });
@@ -259,6 +264,8 @@ test("tuning bounds mirror OptimizationConfig and reject out-of-range values inl
     [{ min_trades_for_full_credit: "0" }, "min_trades_for_full_credit"],
     [{ drawdown_penalty_weight: "-1" }, "drawdown_penalty_weight"],
     [{ min_oos_daily_observations: "abc" }, "min_oos_daily_observations"],
+    [{ max_workers: "0" }, "max_workers"],
+    [{ max_workers: "65" }, "max_workers"],
   ];
   for (const [numbers, key] of cases) {
     const result = buildTuningFields(tuningWith(numbers));
@@ -272,7 +279,7 @@ test("bounds text matches the spec for every tuning knob", () => {
   assert.equal(describeTuningBounds(byKey.embargo_pct), "a number ≥ 0 and ≤ 0.4");
   assert.equal(describeTuningBounds(byKey.test_top_fraction), "a number > 0 and ≤ 1");
   assert.equal(describeTuningBounds(byKey.embargo_days), "a whole number ≥ 0");
-  assert.equal(TUNING_NUMBER_FIELDS.length, 9);
+  assert.equal(TUNING_NUMBER_FIELDS.length, 10);
 });
 
 test("a valid form builds the full request with only changed tuning knobs", () => {
