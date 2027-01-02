@@ -358,6 +358,7 @@ class Merger:
         self.clock = clock
         self.say = say
         self.deadline = clock() + timeout
+        self.left_out: list[str] = []
 
     def load(self, numbers: Iterable[int]) -> list[PullRequest]:
         """The PRs that are still to be merged; stops if one of them may not be."""
@@ -391,37 +392,41 @@ class Merger:
             self.github.close_batch_pr(number, branch)
             self.say(f"closed #{number}, a batch on an older main")
         groups = [numbers]
-        left_out: list[str] = []
         while groups:
-            prs = self.load(groups[0])
-            batch, conflicting = self.git.build(self.github.main_sha(), prs)
-            left_out += [
-                f"#{pr.number}: conflicts with main or with a PR before it" for pr in conflicting
-            ]
-            groups[0] = [pr.number for pr in batch.prs]
-            if not batch.prs:
-                groups.pop(0)
-                continue
-
-            code, number = self._test(batch)
+            code, rest = self._round(groups[0])
             if code not in (EXIT_GREEN, EXIT_FAILED):
                 return code
-            if code == EXIT_FAILED:
-                if len(batch.prs) == 1:
-                    left_out.append(f"#{batch.prs[0].number}: checks fail, see #{number}")
-                    groups.pop(0)
-                else:
-                    half = (len(groups[0]) + 1) // 2
-                    groups[0:1] = [groups[0][:half], groups[0][half:]]
-                    self.say("splitting the batch to find the PR that fails")
-            elif not self.merge:
-                self.say(f"green together: {_names(batch.prs)}")
-                groups.pop(0)
-            elif self._merge(batch):
-                groups.pop(0)
-        for line in left_out:
+            groups[0:1] = rest
+        for line in self.left_out:
             self.say(f"LEFT OUT {line}")
-        return EXIT_LEFT_OUT if left_out else 0
+        return EXIT_LEFT_OUT if self.left_out else 0
+
+    def _round(self, numbers: list[int]) -> tuple[int, list[list[int]]]:
+        """Test one group of PRs and act on the result.
+
+        Returns the exit code of ``wait`` and the groups that are still to be tested.
+        """
+        batch, conflicting = self.git.build(self.github.main_sha(), self.load(numbers))
+        self.left_out += [
+            f"#{pr.number}: conflicts with main or with a PR before it" for pr in conflicting
+        ]
+        if not batch.prs:
+            return EXIT_GREEN, []
+        numbers = [pr.number for pr in batch.prs]
+        code, batch_pr = self._test(batch)
+        if code == EXIT_GREEN:
+            if self.merge:
+                return code, [] if self._merge(batch) else [numbers]
+            self.say(f"green together: {_names(batch.prs)}")
+            return code, []
+        if code == EXIT_FAILED:
+            if len(numbers) == 1:
+                self.left_out.append(f"#{numbers[0]}: checks fail, see #{batch_pr}")
+                return code, []
+            self.say("splitting the batch to find the PR that fails")
+            half = (len(numbers) + 1) // 2
+            return code, [numbers[:half], numbers[half:]]
+        return code, [numbers]
 
     def _test(self, batch: Batch) -> tuple[int, int]:
         """The result of the batch's CI, as an exit code of ``wait``, and its PR."""
@@ -517,7 +522,6 @@ def main(argv: list[str] | None = None) -> int:
     mode = parser.add_mutually_exclusive_group()
     mode.add_argument("--dry-run", action="store_true", help="only check the PRs and conflicts")
     mode.add_argument("--no-merge", action="store_true", help="test together, do not merge")
-    parser.add_argument("--repo", help="OWNER/REPO (default: the current checkout's)")
     parser.add_argument("--timeout", type=float, default=540.0, help="seconds (default 540)")
     args = parser.parse_args(argv)
     if len(set(args.prs)) != len(args.prs):
@@ -531,7 +535,7 @@ def main(argv: list[str] | None = None) -> int:
 
     try:
         merger = Merger(
-            GitHub(args.repo),
+            GitHub(),
             Git(),
             human_approved=args.human_approved,
             merge=not args.no_merge,

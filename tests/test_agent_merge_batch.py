@@ -208,10 +208,13 @@ def test_green_prs_are_tested_once_and_merged_one_by_one(world: _World) -> None:
 
 
 def test_the_local_checkout_is_left_alone(world: _World) -> None:
-    before = _git(world.clone, "rev-parse", "HEAD"), _git(world.clone, "for-each-ref")
+    def state() -> tuple[str, str]:
+        return _git(world.clone, "rev-parse", "HEAD"), _git(world.clone, "for-each-ref")
+
+    before = state()
     world.github.add_pr(1)
     assert world.run(1) == 0
-    assert (_git(world.clone, "rev-parse", "HEAD"), _git(world.clone, "for-each-ref")) == before
+    assert state() == before
     assert _git(world.clone, "status", "--porcelain") == ""
 
 
