@@ -35,9 +35,9 @@ from runner.backtest_grid import (
     GRID_TIMEFRAMES,
     CellResultLoader,
     _derive_net_profit_pct,
+    _validate_max_workers,
     build_run_id,
     get_engine,
-    grid_cells_at_once,
     normalize_symbol,
     normalize_timeframe_value,
     parse_csv_list,
@@ -45,6 +45,7 @@ from runner.backtest_grid import (
     refuse_loader_in_subprocess,
     refuse_unusable_processes,
     run_backtest_grid,
+    wants_processes,
 )
 from runner.daily_equity import check_equity_resolution
 from runner.engines.base import (
@@ -75,7 +76,7 @@ from runner.run_request import (
     check_engine_applies_rules,
 )
 from runner.slippage import assert_slippage_supported
-from runner.window_workers import MAX_WORKERS_ARG_HELP, RunPool, open_pool
+from runner.window_workers import MAX_WORKERS_ARG_HELP, RunPool, open_pool, workers_arg
 from shared.backtest_store import save_grid_result
 from shared.constants import DATA_DIR
 from shared.logging import ensure_log_dir, get_logger
@@ -622,7 +623,7 @@ def run_backtest_matrix(
     params: dict[str, Any] | None = None,
     output_dir: Path | None = None,
     data_dir: str = "",
-    max_workers: int | None = 1,
+    max_workers: int = 1,
     strategy_workers: int | None = None,
     worker_budget: int | None = None,
     timeout_seconds: int = 1800,
@@ -651,11 +652,12 @@ def run_backtest_matrix(
 
     ``use_processes`` runs the cells of all strategies in one pool of worker
     processes. ``max_workers`` is then the number of cells at the same time in
-    the WHOLE matrix, ``None`` for as many as the machine has room for.
+    the WHOLE matrix.
     """
     refuse_loader_in_subprocess(load_result, use_subprocess)
     refuse_unusable_processes(use_processes, load_result, use_subprocess)
-    max_workers = grid_cells_at_once(max_workers, use_processes)
+    if use_processes:
+        max_workers = _validate_max_workers(max_workers)
     check_equity_resolution(equity_resolution)
     rule_set = normalize_rule_set(rules)
     max_position_exposure_pct = resolve_legacy_max_position_kwarg(
@@ -972,7 +974,7 @@ def build_parser() -> argparse.ArgumentParser:
     parser.add_argument("--output-dir", type=Path, default=MATRIX_OUTPUT_DIR)
     parser.add_argument("--data-dir", default="", help="Override data directory")
     parser.add_argument(
-        "--max-workers", type=int, default=None, help=MAX_WORKERS_ARG_HELP
+        "--max-workers", type=workers_arg, default=1, help=MAX_WORKERS_ARG_HELP
     )
     parser.add_argument(
         "--strategy-workers",
@@ -1030,7 +1032,7 @@ def main() -> None:
     args = build_parser().parse_args()
     ensure_log_dir()
 
-    summary = run_backtest_matrix(**run_options(args), use_processes=not args.subprocess)
+    summary = run_backtest_matrix(**run_options(args), use_processes=wants_processes(args))
     print(json.dumps(summary, indent=2, ensure_ascii=False))
     if summary["failed_cells"]:
         raise SystemExit(1)

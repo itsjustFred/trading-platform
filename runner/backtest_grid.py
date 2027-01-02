@@ -75,7 +75,7 @@ from runner.window_workers import (
     MAX_WORKERS_ARG_HELP,
     RunPool,
     open_pool,
-    runs_at_once,
+    workers_arg,
 )
 from shared import backtest_store, loaded_code, ohlcv_store
 from shared.constants import DATA_DIR, GRID_TIMEFRAME_ALIASES, normalize_timeframe
@@ -639,17 +639,6 @@ def _validate_max_workers(max_workers: Any) -> int:
         )
         workers = 64
     return workers
-
-
-def grid_cells_at_once(max_workers: int | None, use_processes: bool) -> int:
-    """The number of cells to run at the same time.
-
-    Left open (``None``), it is what the machine has room for in worker
-    processes, and 1 without them.
-    """
-    if max_workers is None and use_processes:
-        return runs_at_once(None)
-    return _validate_max_workers(max_workers)
 
 
 def _existing_cell_matches_request(
@@ -1522,7 +1511,7 @@ def run_backtest_grid(
     params: dict[str, Any] | None = None,
     output_dir: Path | None = None,
     data_dir: str = "",
-    max_workers: int | None = 1,
+    max_workers: int = 1,
     timeout_seconds: int = 1800,
     skip_existing: bool = False,
     use_subprocess: bool = False,
@@ -1557,8 +1546,8 @@ def run_backtest_grid(
     ``use_processes`` runs the cells in worker processes instead of threads,
     which take turns on one core. Rows and artifacts are the same
     (``runner.window_workers``). ``max_workers`` is then the number of cells at
-    the same time, ``None`` for as many as the machine has room for. The matrix
-    hands every strategy's grid the same ``pool``, which replaces both.
+    the same time. The matrix hands every strategy's grid the same ``pool``,
+    which replaces both.
     """
     refuse_loader_in_subprocess(load_result, use_subprocess)
     check_equity_resolution(equity_resolution)
@@ -1649,8 +1638,7 @@ def run_backtest_grid(
     # C3: validated fan-out — unvalidated max_workers (0/negative/huge)
     # either silently serialized or exploded thread counts; one escaping
     # cell exception no longer aborts the whole grid.
-    workers = grid_cells_at_once(max_workers, use_processes)
-    summary["max_workers"] = workers
+    workers = _validate_max_workers(max_workers)
     if pool is not None:
         rows = _run_cells_in_pool(tasks, pool)
     elif workers > 1 and use_processes:
@@ -1709,13 +1697,18 @@ def build_parser() -> argparse.ArgumentParser:
     parser.add_argument("--params", default="", help='Strategy params JSON, e.g. \'{"fast": 10}\'')
     parser.add_argument("--output-dir", type=Path, default=DEFAULT_OUTPUT_DIR)
     parser.add_argument("--data-dir", default="", help="Override data directory")
-    parser.add_argument("--max-workers", type=int, default=None, help=MAX_WORKERS_ARG_HELP)
+    parser.add_argument("--max-workers", type=workers_arg, default=1, help=MAX_WORKERS_ARG_HELP)
     parser.add_argument("--timeout-seconds", type=int, default=1800, help="Timeout per cell")
     parser.add_argument("--resume", action="store_true", help="Skip cells with existing output JSON")
     parser.add_argument("--subprocess", action="store_true", help="Run each grid cell via runner.cli subprocess instead of in-process")
     parser.add_argument("--skip-sqlite", action="store_true", help="Do not persist grid cells to SQLite")
     parser.add_argument("--rules", default="", help=RULES_ARG_HELP)
     return parser
+
+
+def wants_processes(args: argparse.Namespace) -> bool:
+    """Whether the CLI flags ask for worker processes; without them nothing changes."""
+    return args.max_workers > 1 and not args.subprocess
 
 
 def run_options(args: argparse.Namespace) -> dict[str, Any]:
@@ -1752,7 +1745,7 @@ def main() -> None:
     args = build_parser().parse_args()
     ensure_log_dir()
 
-    summary = run_backtest_grid(**run_options(args), use_processes=not args.subprocess)
+    summary = run_backtest_grid(**run_options(args), use_processes=wants_processes(args))
     print(json.dumps(summary, indent=2, ensure_ascii=False))
     if summary["failed"]:
         raise SystemExit(1)

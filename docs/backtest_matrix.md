@@ -40,7 +40,7 @@ Useful options:
 - `--symbols` and `--timeframes` override the default universe.
 - `--start` / `--end` cap the backtest period.
 - `--resume` rehydrates an existing cell JSON file, attaches daily equity/returns, recomputes stats, and skips rerunning the cell — but only when the cell's recorded **grid identity** still holds (see below). A cell that fails the check is recomputed, never reused.
-- `--max-workers N` runs N cells of the whole matrix at the same time, in processes all strategies share. Default: as many as the machine has room for. See `docs/backtest_grid.md` "Several backtests at the same time".
+- `--max-workers N` runs N cells of the whole matrix at the same time, in processes all strategies share. Default: 1, off; `auto`: as many as the machine has room for. See `docs/backtest_grid.md` "Several backtests at the same time".
 - `--subprocess` runs each grid cell through `runner.cli run` for isolation.
 - `--rules JSON` applies a #431 rule set (the job spec's `rules` mapping) to every strategy's cells; a strategy whose engine cannot apply it refuses the matrix before any cell runs. See `docs/backtest_job_spec.md` "Rule sets per entry point".
 - `--equity-resolution {daily,full}` (default `daily`) sets how much of each cell's equity curve is saved; the stats are the same either way. `--keep-indicators` saves indicator series. `--resume` with `full` recomputes a cell whose curve was saved daily. See `docs/cross-engine-backtest-contract.md` "Reporting equity curve".
@@ -51,7 +51,7 @@ the strategy matrix".
 
 ## Queue runner
 
-`scripts/matrix_queue_runner.py` works through the same strategy × symbol × timeframe grid one cell at a time and writes resumable state to `data/backtests/matrix_runner_v2/` (status JSON for a status page). Its engine comes from `MATRIX_ENGINE` (default `native`). No shipped strategy is currently excluded: `entry_stop` stop-entry fills are honoured by the native engine since #525, so the dead-key set is empty; the exclusion machinery stays for future engine-unsupported signal keys. `atr*` sizing keys are not excluded: the native engine sizes risk from them exactly like the removed vectorbt adapter did.
+`scripts/matrix_queue_runner.py` works through the same strategy × symbol × timeframe grid one cell at a time and writes resumable state to `data/backtests/matrix_runner_v2/` (status JSON for a status page). `MATRIX_MAX_WORKERS` is its `--max-workers` (default 1). Its engine comes from `MATRIX_ENGINE` (default `native`). No shipped strategy is currently excluded: `entry_stop` stop-entry fills are honoured by the native engine since #525, so the dead-key set is empty; the exclusion machinery stays for future engine-unsupported signal keys. `atr*` sizing keys are not excluded: the native engine sizes risk from them exactly like the removed vectorbt adapter did.
 
 ## Grid stats convention
 

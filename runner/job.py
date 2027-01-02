@@ -93,7 +93,7 @@ from runner.window_workers import (
     MAX_WORKERS_ARG_HELP,
     check_runs_at_once,
     open_pool,
-    runs_at_once,
+    workers_arg,
 )
 from shared import ohlcv_store
 from shared.atomic_io import (
@@ -1839,7 +1839,7 @@ def _build_parser() -> argparse.ArgumentParser:
         default=str(DEFAULT_STRATEGIES_DIR),
         help="Strategies root for name resolution (default: ./strategies)",
     )
-    run_p.add_argument("--max-workers", type=int, default=None, help=MAX_WORKERS_ARG_HELP)
+    run_p.add_argument("--max-workers", type=workers_arg, default=1, help=MAX_WORKERS_ARG_HELP)
 
     expand_p = subparsers.add_parser(
         "expand", help="Print the single jobs a spec expands to (JSON)"
@@ -1867,7 +1867,7 @@ def main(argv: list[str] | None = None) -> int:
                 args.out,
                 data_dir=args.data_dir,
                 strategies_dir=args.strategies_dir,
-                max_workers=runs_at_once(args.max_workers),
+                max_workers=args.max_workers,
             )
             print(
                 json.dumps(

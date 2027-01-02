@@ -41,7 +41,7 @@ from runner.stats import (
     daily_returns_from_equity_series,
     portfolio_return_convention,
 )
-from runner.window_workers import MAX_WORKERS_ARG_HELP, runs_at_once
+from runner.window_workers import MAX_WORKERS_ARG_HELP, workers_arg
 from shared.atomic_io import write_text_atomically
 from shared.constants import OPTIMIZATIONS_DIR
 from shared.loss_breaker import run_used_loss_breaker
@@ -1285,7 +1285,7 @@ if __name__ == "__main__":
         help="Strategies root for --spec name resolution",
     )
     parser.add_argument(
-        "--max-workers", type=int, default=None, help=f"For --spec. {MAX_WORKERS_ARG_HELP}"
+        "--max-workers", type=workers_arg, default=1, help=f"For --spec. {MAX_WORKERS_ARG_HELP}"
     )
     parser.add_argument("--trials", type=int, default=100)
     parser.add_argument(
@@ -1312,7 +1312,7 @@ if __name__ == "__main__":
             out_dir=args.job_out,
             data_dir=args.data_dir,
             strategies_dir=args.strategies_dir,
-            max_workers=runs_at_once(args.max_workers),
+            max_workers=args.max_workers,
             n_trials=args.trials,
             train_months=args.train_months,
             test_months=args.test_months,

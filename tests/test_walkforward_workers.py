@@ -6,6 +6,7 @@ import inspect
 import json
 import logging
 import pickle
+import sys
 from pathlib import Path
 from typing import Any
 
@@ -237,17 +238,24 @@ def test_a_senseless_worker_count_is_refused(count: Any) -> None:
         )
 
 
-@pytest.mark.parametrize(("flags", "count"), [([], 7), (["--max-workers", "3"], 3)])
-def test_the_command_line_flag_reaches_the_run(
+@pytest.mark.parametrize(
+    ("flags", "count"),
+    [([], 1), (["--max-workers", "3"], 3), (["--max-workers", "auto"], 7)],
+)
+def test_the_command_lines_use_processes_only_when_asked_to(
     monkeypatch: pytest.MonkeyPatch, flags: list[str], count: int
 ) -> None:
-    received: dict[str, Any] = {}
-    monkeypatch.setattr(runner_cli, "runs_at_once", lambda requested: requested or 7)
-    monkeypatch.setattr(
-        runner_cli, "run_walkforward", lambda **kwargs: received.update(kwargs) or {}
-    )
-    command = ["walkforward", "-s", "x", "--symbols", SYMBOL, "--start", "2024-01-01"]
-    args = runner_cli.build_parser().parse_args([*command, "--end", "2024-12-31", *flags])
+    """Of the module itself and of ``runner.cli``."""
+    counts: list[int] = []
+    monkeypatch.setattr(window_workers, "room_for_runs", lambda: 7)
+    for patched in (wf_module, runner_cli):
+        monkeypatch.setattr(
+            patched, "run_walkforward", lambda **kwargs: counts.append(kwargs["max_workers"]) or {}
+        )
+    window = ["--symbols", SYMBOL, "--start", "2024-01-01", "--end", "2024-12-31"]
+    args = runner_cli.build_parser().parse_args(["walkforward", "-s", "x", *window, *flags])
     args.func(args)
+    monkeypatch.setattr(sys, "argv", ["walkforward", "--strategy", "x", *window, *flags])
+    wf_module.main()
 
-    assert received["max_workers"] == count
+    assert counts == [count, count]
