@@ -3,11 +3,13 @@ name: ci-main
 # CI for main. The checks themselves live in ci.yml; this file only decides
 # whether they have to run.
 #
-# The ruleset on main merges only branches that are up to date, so a merge puts
-# exactly the files on main that the pull request run of ci.yml just tested
-# (40 of the 40 merges before 2026-12-28). `reuse` proves that for each push by
-# comparing git tree hashes, see scripts/ci/find_tested_tree.py. Without that
-# proof, or if the lookup fails, everything runs.
+# Merging a branch that is up to date puts exactly the files on main that the
+# pull request run of ci.yml just tested (40 of the 40 merges before 2026-12-28).
+# The same holds for the last PR of a batch (scripts/agents/merge_batch.py); the
+# merges before it put untested states on main, which are tested here. `reuse`
+# proves it for each push by comparing git tree hashes, see
+# scripts/ci/find_tested_tree.py. Without that proof, or if the lookup fails,
+# everything runs.
 #
 # The nightly run never reuses anything. It is what notices a failure that comes
 # from outside the repository (runner image, date, network), and it refreshes the
