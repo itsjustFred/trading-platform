@@ -18,7 +18,6 @@ import shutil
 import subprocess
 import threading
 import time
-import traceback
 from datetime import datetime, timezone
 from pathlib import Path
 from typing import Any, Callable
@@ -30,15 +29,6 @@ import pyarrow.parquet as pq
 
 from data_tools import cache_manager
 from data_tools.catalog_builder import build_catalog, scan_ohlcv
-from runner.auto_agent import (  # noqa: F401 - re-exported for viewer/main.py and the API surface
-    DEFAULT_MODEL_NAME,
-    SUPPORTED_MODEL_NAMES,
-    run_auto_agent,
-)
-from runner.llm_providers import (  # noqa: F401 - re-exported for viewer/main.py and the API surface
-    DEFAULT_LLM_PROVIDER_NAME,
-    SUPPORTED_LLM_PROVIDER_NAMES,
-)
 from runner.optimizer import (
     OptimizationConfig,  # noqa: F401 - re-exported for viewer/main.py and the API surface
     configured_rules_from_base_result,
@@ -3654,161 +3644,6 @@ def _start_data_task(
     _update_task_fields(task_id, thread=thread)
     thread.start()
     return {"task_id": task_id, "status": "starting"}
-
-
-def _queue_agent_task(task_id: str, payload: dict) -> dict:
-    """Register the autonomous conversion agent before the worker thread launches."""
-    TASK_LOGS_DIR.mkdir(parents=True, exist_ok=True)
-    log_file = _task_log_path(task_id)
-    provider = str(payload.get("provider") or DEFAULT_LLM_PROVIDER_NAME).strip().lower() or DEFAULT_LLM_PROVIDER_NAME
-    model = str(payload.get("model") or "").strip() or None
-    record = _create_task_record(
-        task_id,
-        name="Strategy conversion",
-        description=(
-            f"{payload.get('strategy_name') or 'Convert strategy into the repository format'} "
-            f"(provider={provider}{f', model={model}' if model else ''})"
-        ),
-        kind="agent_conversion",
-        source="agent",
-        total_items=0,
-        log_file=log_file,
-        control_mode="thread",
-        supports_control=False,
-    )
-    record["provider"] = provider
-    record["model"] = model
-    with DATA_TASKS_LOCK:
-        DATA_TASKS[task_id] = record
-
-    return {"job_id": task_id, "task_id": task_id, "status": record["status"]}
-
-
-def _launch_agent_task(task_id: str, payload: dict) -> None:
-    task = _get_task(task_id)
-    log_file = Path(task.get("log_file", _task_log_path(task_id)) if task else _task_log_path(task_id))
-    provider = str(payload.get("provider") or DEFAULT_LLM_PROVIDER_NAME).strip().lower() or DEFAULT_LLM_PROVIDER_NAME
-    model = str(payload.get("model") or "").strip() or None
-
-    def run_agent() -> None:
-        started_at = datetime.now(timezone.utc)
-        with log_file.open("a", encoding="utf-8", buffering=1) as handle:
-            # Thread-bound log capture: route root-logger records from this
-            # thread into the task log instead of swapping the process-global
-            # sys.stdout/sys.stderr (which would swallow concurrent request
-            # logging from other threads into this task's file).
-            log_handler = _ThreadBoundTaskLogHandler(
-                task_id=task_id,
-                handle=handle,
-                source="agent-task",
-            )
-            root_logger = logging.getLogger()
-            root_logger.addHandler(log_handler)
-            try:
-                # `finally` below guarantees removal: a BaseException escaping
-                # the handler body must not leave this task's handler attached
-                # to the process-wide root logger.
-                _write_task_log_line(
-                    handle,
-                    task_id,
-                    (
-                        f"[{_task_timestamp()}] Starting strategy conversion with "
-                        f"provider={provider} model={model or 'default'}."
-                    ),
-                    stream="task",
-                    source="agent-task",
-                )
-                _set_task_status(task_id, "running")
-                _update_task_fields(task_id, provider=provider, model=model, started_at=started_at.isoformat())
-
-                def task_log(message: str, *, stream: str = "task", level: str = "info") -> None:
-                    _write_task_log_line(
-                        handle,
-                        task_id,
-                        message,
-                        stream=stream,
-                        log_level=level,
-                        source="agent-task",
-                    )
-
-                result = run_auto_agent(
-                    payload["code"],
-                    strategy_name=payload.get("strategy_name"),
-                    requested_engine=payload.get("engine"),
-                    provider=provider,
-                    model=model,
-                    symbols=payload.get("symbols"),
-                    timeframe=payload.get("timeframe"),
-                    start=payload.get("start"),
-                    end=payload.get("end"),
-                    capital=safe_float(payload.get("capital"), 100000.0),
-                    log=task_log,
-                )
-                duration_seconds = max(0.0, (datetime.now(timezone.utc) - started_at).total_seconds())
-                _update_task_fields(
-                    task_id,
-                    result=result,
-                    provider=provider,
-                    model=model,
-                    duration_seconds=round(duration_seconds, 3),
-                )
-                _write_task_log_line(
-                    handle,
-                    task_id,
-                    f"[{_task_timestamp()}] Strategy conversion completed successfully.",
-                    stream="task",
-                    source="agent-task",
-                )
-                _mark_task_finished(task_id, status="completed", returncode=0)
-            except Exception as exc:
-                duration_seconds = max(0.0, (datetime.now(timezone.utc) - started_at).total_seconds())
-                traceback_text = traceback.format_exc()
-                _write_task_log_line(
-                    handle,
-                    task_id,
-                    f"[{_task_timestamp()}] ❌ Strategy conversion failed: {exc}",
-                    stream="task",
-                    log_level="error",
-                    source="agent-task",
-                )
-                _write_task_traceback(handle, task_id, traceback_text, source="agent-task")
-                _update_task_fields(
-                    task_id,
-                    provider=provider,
-                    model=model,
-                    duration_seconds=round(duration_seconds, 3),
-                )
-                _mark_task_finished(task_id, status="failed", returncode=1, error=str(exc))
-                logger.exception(
-                    "Strategy conversion failed: %s",
-                    exc,
-                    extra={"data": {"task_id": task_id, "stream": "task", "source": "agent-task"}},
-                )
-            finally:
-                root_logger.removeHandler(log_handler)
-
-    thread = threading.Thread(target=run_agent, daemon=True, name=f"agent-convert-{task_id[:8]}")
-    _update_task_fields(task_id, thread=thread)
-    try:
-        thread.start()
-    except Exception as exc:
-        traceback_text = traceback.format_exc()
-        with log_file.open("a", encoding="utf-8", buffering=1) as handle:
-            _write_task_log_line(
-                handle,
-                task_id,
-                f"[{_task_timestamp()}] ❌ Failed to launch strategy conversion worker: {exc}",
-                stream="task",
-                log_level="error",
-                source="agent-task",
-            )
-            _write_task_traceback(handle, task_id, traceback_text, source="agent-task")
-        _mark_task_finished(task_id, status="failed", returncode=1, error=str(exc))
-        logger.exception(
-            "Failed to launch strategy conversion worker: %s",
-            exc,
-            extra={"data": {"task_id": task_id, "stream": "task", "source": "agent-task"}},
-        )
 
 
 def _dolthub_repo_status(repo_path: Path) -> tuple[dict, str]:

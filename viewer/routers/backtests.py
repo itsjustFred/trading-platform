@@ -37,7 +37,7 @@ from pydantic import BaseModel, ConfigDict
 from pydantic import Field as PydanticField
 from sqlmodel import SQLModel
 
-from runner.agent_process import build_backtest_child_env
+from runner.backtest_child_env import build_backtest_child_env
 from runner.capm import (
     align_return_series,
     calculate_capm,

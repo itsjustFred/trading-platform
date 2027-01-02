@@ -270,7 +270,7 @@ def run_strategy(slug: str) -> dict:
             "finished_at": now_iso(),
             "error": excluded_reason,
         }
-    from runner.agent_process import build_backtest_child_env
+    from runner.backtest_child_env import build_backtest_child_env
 
     cmd = [
         str(VENV_PYTHON),

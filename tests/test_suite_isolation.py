@@ -2243,9 +2243,6 @@ _ACCEPTED_PRODUCTION_ENV_READS = frozenset(
     {
         "APP_ENV",  # the deployment's own name; tests set it where they test it
         "BACKTEST_TIMEOUT_SECONDS",  # the CLI's own timeout
-        "COPILOT_CLI_EXECUTABLE",  # which copilot CLI to run
-        "COPILOT_CLI_PATH",  # ditto
-        "COPILOT_SDK_MODEL",  # model selection
         "CTRADER_CONNECT_BACKOFF_S",  # retry tuning
         "CTRADER_CONNECT_MAX_ATTEMPTS",  # retry tuning
         "CTRADER_VERIFY_ACCOUNT_ID",  # a job's input for the verify script

@@ -24,8 +24,8 @@ from typing import Any, Callable, Iterable, Mapping
 from pydantic import ValidationError
 
 from data_tools.auto_download import ensure_backtest_data
-from runner.agent_process import build_backtest_child_env
 from runner.approval_gate import require_generated_strategy_approval
+from runner.backtest_child_env import build_backtest_child_env
 from runner.daily_equity import (
     apply_equity_resolution,
     attach_daily_equity,

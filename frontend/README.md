@@ -20,7 +20,7 @@ npm run test:optimization-evidence
 
 - `src/App.tsx` — route registry; `src/Sidebar.tsx` — navigation
 - `src/pages/` — one component per page (backtests, strategies, portfolios,
-  live trading hub/detail/viewer, data management, strategy lab, ...)
+  live trading hub/detail/viewer, data management, ...)
 - `src/api/client.ts` + `src/api/types.ts` — mirror the FastAPI endpoints in
   `viewer/main.py`; keep them in sync when backend fields change
 - `src/components/TradingViewChart.tsx` — Lightweight Charts wrapper

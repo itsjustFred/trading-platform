@@ -71,7 +71,7 @@ def test_fetch_differential_slice_quiet_raises_the_root_level() -> None:
 def test_viewer_startup_shows_info_lines_of_ordinary_loggers() -> None:
     """Modules without ``shared.logging`` (``runner.optimizer``) log through the root logger.
 
-    The backend service's stderr and the strategy-conversion task logs read it, so the
+    The backend service's stderr and the optimization task logs read it, so the
     viewer has to configure it itself; it must not depend on what an import happens to do.
     """
     probe = (

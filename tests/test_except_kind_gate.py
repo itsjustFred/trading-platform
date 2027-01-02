@@ -170,7 +170,7 @@ def _handler_propagates(handler: ast.ExceptHandler) -> bool:
     exception object to the caller in a way that surfaces it later:
     appended/added to a collection (``errors.append(exc)`` — the vectorbt
     aggregate), stored into a subscript or attribute
-    (``error["value"] = exc`` — the copilot bridge), or returned. Merely
+    (``error["value"] = exc`` — a thread bridge), or returned. Merely
     *referencing* the exception — e.g. passing it to a logging call —
     does not count: that is observation, not propagation. A raise nested
     inside ``if``/``for``/``while``/``match``/``def`` is conditional and

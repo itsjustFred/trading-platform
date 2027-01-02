@@ -84,26 +84,3 @@ def test_legacy_hook_injection_is_explicit_not_import_time(monkeypatch, request)
     assert legacy._get_task is viewer.http_helpers._get_task
     assert legacy._update_task_fields is viewer.http_helpers._update_task_fields
     assert legacy._mark_task_finished is viewer.http_helpers._mark_task_finished
-
-
-def test_agent_task_runner_does_not_redirect_process_global_streams():
-    source = _read("viewer/core.py")
-    tree = ast.parse(source)
-
-    launch = None
-    for node in ast.walk(tree):
-        if isinstance(node, (ast.FunctionDef, ast.AsyncFunctionDef)) and node.name == "_launch_agent_task":
-            launch = node
-            break
-    assert launch is not None
-
-    with_items = []
-    for node in ast.walk(launch):
-        if isinstance(node, ast.withitem) and isinstance(node.context_expr, ast.Call):
-            func = node.context_expr.func
-            name = func.attr if isinstance(func, ast.Attribute) else getattr(func, "id", "")
-            with_items.append(name)
-    assert "redirect_stdout" not in with_items, (
-        "agent task runner must not swap sys.stdout globally from a thread"
-    )
-    assert "redirect_stderr" not in with_items

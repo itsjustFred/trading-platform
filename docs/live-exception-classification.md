@@ -168,19 +168,16 @@ These broad handlers landed on main while this classification was in review, and
 
 ## `runner/` and `risk/` handlers
 
-`risk/` currently has no broad handlers; it is gated so future ones must be classified. The `runner/` handlers (batch backtests, stats, engines, CLI, LLM providers) are classified as `loop-survival` (one cell/strategy/symbol failure is recorded and the batch continues), `best-effort` (optional enrichment or persistence degrades to a documented default) or `propagate` (the handler enriches and always re-raises). Line numbers move; the marker in the source is authoritative.
+`risk/` currently has no broad handlers; it is gated so future ones must be classified. The `runner/` handlers (batch backtests, stats, engines, CLI) are classified as `loop-survival` (one cell/strategy/symbol failure is recorded and the batch continues), `best-effort` (optional enrichment or persistence degrades to a documented default) or `propagate` (the handler enriches and always re-raises). Line numbers move; the marker in the source is authoritative.
 
 | File | Kind | Why |
 |---|---|---|
-| `runner/agent_backtest_target.py` | best-effort | corrupt `catalog.json` falls back to the OHLCV directory scan (debug-logged) |
 | `runner/backtest_grid.py` | loop-survival / best-effort | cell failures become `failed` rows with traceback; SQLite persist is secondary to the saved JSON (warning + traceback) |
 | `runner/backtest_matrix.py` | loop-survival | per-cell and per-strategy failures are logged and recorded as error/failed rows; unloadable strategy meta becomes `skipped_unavailable` |
 | `runner/cli.py` | loop-survival / best-effort | an unreadable OHLCV file is logged with traceback and the all-symbols check refuses to fabricate a date range; SQLite persist is secondary to the saved JSON |
 | `runner/engines/base.py` | propagate | strategy-meta load failure propagates as a `ValueError` naming the strategy and the cause (unexpected errors are wrapped identically) — running on overrides alone would silently drop `STRATEGY_META.parameters` defaults |
 | `runner/engines/native_adapter.py` | best-effort | unparseable config dates degrade to `duration_days=0` in run meta |
 | `runner/grid_tester.py` | loop-survival | a failing grid cell returns an `error` row; the grid continues |
-| `runner/llm_providers/copilot_sdk_provider.py` | propagate | auth/model errors are classified and re-raised wrapped; the thread bridge stores the error for the caller to re-raise |
-| `runner/llm_providers/nim_provider.py` | propagate | error metadata is recorded, then the exception re-raises |
 | `runner/portfolio_optimizer.py` | propagate | equity-curve load failure is wrapped in `ValueError` naming the backtest id |
 | `runner/slippage.py` | best-effort | an undescribable slippage model is treated as cost-declaring (conservative) |
 | `runner/stats.py` | best-effort | metric fallbacks degrade to documented sentinels (`None`, `0.0`, `1.0`) with debug-level tracebacks; `_safe_qs` → `None` (unknown, named in `undefined_metrics`), `_one_sided_p_value` → `1.0` (conservative "no evidence against the null") |

@@ -1,5 +1,4 @@
 import type {
-  AgentConvertRequest,
   DataCategoryResponse,
   DataDownloadRequest,
   DataHarvestRequest,
@@ -672,11 +671,6 @@ export const resampleData = (data: DataResampleRequest) =>
   });
 export const harvestData = (data: DataHarvestRequest) =>
   fetchJSON<DataTaskStartResponse>("/data/harvest", {
-    method: "POST",
-    body: JSON.stringify(data),
-  });
-export const startAgentConvert = (data: AgentConvertRequest) =>
-  fetchJSON<DataTaskStartResponse>("/agent/convert", {
     method: "POST",
     body: JSON.stringify(data),
   });

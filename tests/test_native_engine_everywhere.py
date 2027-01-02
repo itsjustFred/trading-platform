@@ -557,14 +557,6 @@ def test_stored_vectorbt_artifact_still_deserializes(tmp_path: Path):
     assert loaded.meta.id == "legacy-vectorbt"
 
 
-def test_agent_step_one_prompt_recommends_native_first():
-    """#484: the auto-agent's framework menu leads with native."""
-    from runner.agent_prompts import step_one_developer_prompt
-
-    prompt = step_one_developer_prompt(requested_engine=None)
-    assert "native" in prompt
-
-
 def test_native_run_uses_the_parameter_defaults_of_the_loaded_source(
     monkeypatch, tmp_path: Path
 ):
