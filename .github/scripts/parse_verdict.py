@@ -11,6 +11,8 @@ to be read by a per-workflow shell regex; one of the copies accepted
   "Human sign-off required." note is tolerated, everything else invalidates
   it), and accepts exactly the verdict tokens the stage's skill documents -
   an exact-token match, so ``PASSed`` and ``BLOCKED`` are refused.
+- ``trim-review`` cuts plain reasoning a review wrote after its verdict, so
+  that ``verdict`` can read the report; it never cuts a finding.
 - ``check-head`` verifies that a posted comment names the commit it was
   computed for, so a stale ``head_sha`` cannot pass for the current one.
 
@@ -90,6 +92,46 @@ def parse_verdict(report: str, stage: str) -> str | None:
     return match.group(1) if match else None
 
 
+# A verdict line as a review writes it: column 0, bold or as a heading.
+_VERDICT_LINE = re.compile(r"^(?:#{1,6}\s+)?\**Verdict:")
+
+# Text after the verdict that may carry a result: a second verdict, a severity
+# or verdict word, a finding header's confidence field, the template's
+# outside-the-diff section, or a sign-off note inside other text.
+_RESULT_AFTER_VERDICT = re.compile(
+    r"Verdict:|^\W*(?i:verdict):|(?i:\bblockers?\b|\bshould-fix(?:es)?\b|\bchanges-requested\b"
+    r"|\bnoticed outside\b|\bhuman sign-off required\b|·\s*`?(?:confirmed|possible)\b)"
+    r"|\b(?:BLOCK|INCOMPLETE|NITs?)\b"
+)
+
+
+def trim_review_report(report: str) -> str:
+    """``report`` without the reasoning a review added after its verdict.
+
+    Review models sometimes justify a clean PASS after the verdict line, which
+    ``parse_verdict`` refuses. The text is cut only when the report has exactly
+    one verdict line, outside a code fence and with a valid token, and nothing
+    after it looks like a result. Any other report comes back unchanged, so
+    ``parse_verdict`` still refuses it. A sign-off line is kept.
+    """
+    lines = report.splitlines()
+    found = [index for index, line in enumerate(lines) if _VERDICT_LINE.match(line)]
+    if len(found) != 1:
+        return report
+    position = found[0]
+    if sum(line.lstrip().startswith("```") for line in lines[:position]) % 2:
+        return report
+    verdict_line = lines[position].lstrip("#").strip()
+    if parse_verdict(verdict_line, "review") is None:
+        return report
+    tail = [line for line in lines[position + 1 :] if line.strip()]
+    sign_off = [line for line in tail if _SIGNOFF_ONLY.match(line)]
+    extra = [line for line in tail if not _SIGNOFF_ONLY.match(line)]
+    if any(_RESULT_AFTER_VERDICT.search(line) for line in extra):
+        return report
+    return "\n".join([*lines[:position], verdict_line, *sign_off[:1]]) + "\n"
+
+
 _HEAD_REF = re.compile(r"head[`'\s]*`?([0-9a-f]{7,40})`?", re.IGNORECASE)
 
 
@@ -144,6 +186,21 @@ def _cmd_verdict(args: argparse.Namespace) -> int:
     return 0
 
 
+def _cmd_trim_review(args: argparse.Namespace) -> int:
+    path = Path(args.file)
+    report = path.read_text(encoding="utf-8", errors="replace")
+    trimmed = trim_review_report(report)
+    if trimmed != report:
+        path.write_text(trimmed, encoding="utf-8")
+        cut = len(report.encode()) - len(trimmed.encode())
+        print(
+            f"::notice::Cut {cut} bytes the review wrote around or after its verdict line; "
+            "the raw output is an artifact of this run.",
+            file=sys.stderr,
+        )
+    return 0
+
+
 def _cmd_check_head(args: argparse.Namespace) -> int:
     text = Path(args.file).read_text(encoding="utf-8", errors="replace")
     if not comment_names_head(text, args.expect_head):
@@ -161,6 +218,11 @@ def main(argv: list[str] | None = None) -> int:
     verdict_cmd.add_argument("--stage", required=True, choices=sorted(STAGES))
     verdict_cmd.add_argument("file", help="the extracted report (or raw agent output)")
     verdict_cmd.set_defaults(func=_cmd_verdict)
+    trim_cmd = sub.add_parser(
+        "trim-review", help="cut reasoning after a review's verdict, in place"
+    )
+    trim_cmd.add_argument("file", help="the extracted review report")
+    trim_cmd.set_defaults(func=_cmd_trim_review)
     head_cmd = sub.add_parser(
         "check-head", help="verify the comment names the analysed head"
     )

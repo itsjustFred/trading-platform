@@ -291,6 +291,13 @@ tail -n "+${start}" "$out.raw" | sed -e '${/^```[[:space:]]*$/d}' > "$out"
 kept=$(wc -c < "$out" | tr -d '[:space:]')
 total=$(wc -c < "$out.raw" | tr -d '[:space:]')
 echo "::notice::The ${report_noun} report is ${kept} of the agent's ${total} bytes of output; $((total - kept)) bytes of streamed messages and tool output are not posted (the raw output is an artifact of this run)."
+# A review sometimes explains its PASS after the verdict line, although its skill
+# forbids it. That text is cut (the raw output keeps it) unless it may carry a
+# finding or a second verdict; then the report stays as it is and is refused below.
+# The other two stages get no such allowance: pre-mortem sets a commit status.
+if [[ "$stage" == "review" ]]; then
+  python3 "$PARSE_VERDICT" trim-review "$out"
+fi
 # The verdict must be the last non-empty line (a verdict quoted from the
 # diff elsewhere in the output does not count), and it must be one of the
 # tokens the stage's skill documents - an exact-token match, so

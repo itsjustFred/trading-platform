@@ -624,7 +624,8 @@ _STUB_OPENCODE = """#!/usr/bin/env bash
 # (the same signature on a ZERO exit - the shape run 44962245768 showed the
 # probe cannot currently see), quota-verdict (a started report that never
 # reaches a verdict, cap signature on stdout, exit 0), talked-on (a finished
-# report with text after its verdict, quota words in it), garbage (a zero exit
+# report with a finding after its verdict, quota words in it), reasoned-on (the
+# same with plain reasoning, as Nemotron reviews end), garbage (a zero exit
 # with no signature and no report), no-ok (a zero exit whose reply carries no
 # OK token), other (a non-quota failure, exit 1). kilo-429 / kilo-signup /
 # kilo-400 are what opencode 2.2.7 printed against Kilo's gateway: a 429 it
@@ -651,6 +652,11 @@ case "${STUB_OPENCODE_MODE:-ok}" in
     exit 0
     ;;
   talked-on)
+    printf 'Read docs/quota.md: rate limit\\n' >&2
+    printf '**Summary:** done.\\n**Verdict: PASS**\\n\\n### BLOCKER\\nno quota left.\\n'
+    exit 0
+    ;;
+  reasoned-on)
     printf 'Read docs/quota.md: rate limit\\n' >&2
     printf '**Summary:** done.\\n**Verdict: PASS**\\n\\nKey trace: no quota left out.\\n'
     exit 0
@@ -854,8 +860,10 @@ def test_the_mid_run_quota_skip_reports_instead_of_failing(tmp_path) -> None:
         # (quota-zero), or with a report that never reaches a verdict
         # (quota-verdict), the step must still take the quota path. A zero exit
         # with no signature (garbage) is still a failure, and so is a report that
-        # has its verdict but goes on after it (talked-on): it only mentions quota
-        # words, and a re-run "after the quota resets" would not help.
+        # names a finding after its verdict (talked-on): it only mentions quota
+        # words, and a re-run "after the quota resets" would not help. Plain
+        # reasoning after the verdict (reasoned-on) is cut from a review; the
+        # other stages refuse it.
         for mode in (
             "quota",
             "quota-zero",
@@ -866,6 +874,7 @@ def test_the_mid_run_quota_skip_reports_instead_of_failing(tmp_path) -> None:
             "nvidia-cut",
             "verdict",
             "talked-on",
+            "reasoned-on",
             "garbage",
             "other",
             "kilo-400",
@@ -953,6 +962,16 @@ def test_the_mid_run_quota_skip_reports_instead_of_failing(tmp_path) -> None:
                 assert comment.is_file() and "Verdict: PASS" in comment.read_text(
                     encoding="utf-8"
                 ), f"{name}: the verdict path wrote no comment"
+            elif mode == "reasoned-on" and stage == "review":
+                assert result.returncode == 0, (
+                    f"{name}: reasoning after the verdict failed the step:\n{result.stderr}"
+                )
+                text = comment.read_text(encoding="utf-8")
+                assert "Verdict: PASS" in text and "Key trace" not in text
+                assert "Key trace" in (runner_temp / stage / "comment.md.raw").read_text(
+                    encoding="utf-8"
+                ), "the uploaded raw output lost the cut text"
+                assert "::notice::Cut" in result.stderr, "the cut is not logged"
             else:
                 assert result.returncode == 1, (
                     f"{name} ({mode}): a non-quota failure did not fail the step"
@@ -960,6 +979,16 @@ def test_the_mid_run_quota_skip_reports_instead_of_failing(tmp_path) -> None:
                 assert not comment.is_file() or "Not run: quota" not in (
                     comment.read_text(encoding="utf-8") if comment.is_file() else ""
                 ), f"{name}: a genuine failure took the quota path"
+
+
+def test_the_review_uploads_the_raw_output_it_cuts_from() -> None:
+    """run_agent.sh cuts reasoning after the verdict and says the raw output keeps it."""
+    steps = _load(REVIEW)["jobs"][_AGENT_STEP[REVIEW][0]]["steps"]
+    (upload,) = [s for s in steps if str(s.get("uses", "")).startswith("actions/upload-artifact@")]
+    assert upload["with"]["path"].splitlines() == [
+        "${{ runner.temp }}/review/comment.md",
+        "${{ runner.temp }}/review/comment.md.raw",
+    ]
 
 
 @needs_bash
