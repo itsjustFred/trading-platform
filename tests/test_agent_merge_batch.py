@@ -8,6 +8,7 @@ from __future__ import annotations
 import json
 import subprocess
 from dataclasses import replace
+from itertools import pairwise
 from pathlib import Path
 from typing import Any
 
@@ -488,6 +489,61 @@ def test_the_ruleset_is_read(monkeypatch: pytest.MonkeyPatch, strict: bool) -> N
         {"parameters": {"strict_required_status_checks_policy": strict}},
     ]
     assert _answers(monkeypatch, rules).merges_only_updated_branches() is strict
+
+
+def test_the_merge_is_bound_to_the_tested_head(monkeypatch: pytest.MonkeyPatch) -> None:
+    """GitHub refuses the merge if the head is no longer the ``sha`` it is given."""
+    calls: list[tuple[str, ...]] = []
+
+    def run(*args: str) -> str:
+        calls.append(args)
+        return json.dumps({"sha": "c" * 40, "merged": True})
+
+    monkeypatch.setattr(mb.GitHub, "_run", staticmethod(run))
+    pr = mb.PullRequest(
+        number=7,
+        title="fix: x",
+        head="a" * 40,
+        state="OPEN",
+        draft=False,
+        base="main",
+        fork=False,
+        labels=frozenset(),
+        checks=(),
+        verify_comments=(),
+    )
+    assert mb.GitHub("o/r").squash_merge(pr) == "c" * 40
+    (call,) = calls
+    assert call[:4] == ("api", "-X", "PUT", "repos/o/r/pulls/7/merge")
+    fields = {value for flag, value in pairwise(call) if flag == "-f"}
+    assert fields == {"merge_method=squash", f"sha={'a' * 40}", "commit_title=fix: x (#7)"}
+
+
+def test_a_batch_pr_with_another_head_is_not_trusted(world: _World) -> None:
+    github = world.github
+    github.add_pr(1)
+    assert world.run(1, merge=False) == 0
+    (batch,) = github.batches.values()
+    batch["head"] = github.main_sha()
+    with pytest.raises(mb.Stop, match="does not hold the commit that was built"):
+        world.run(1)
+    assert not github.merged
+
+
+def test_a_skipped_required_check_counts_as_green(world: _World) -> None:
+    """Like in GitHub's ruleset."""
+    world.github.add_pr(1, checks=(Check(GREEN[0].name, "SKIPPED"), *GREEN[1:]))
+    assert world.run(1) == 0
+
+
+def test_every_workflow_that_tests_the_files_decides_about_a_batch() -> None:
+    assert mb.BATCH_WORKFLOWS == {"ci", "Secret scan", "ohlcv-data-tests"}
+    assert set(mb.BATCH_CHECKS) == {
+        "Python ubuntu-latest",
+        "Frontend focused checks",
+        "gitleaks",
+        "OHLCV data tests",
+    }
 
 
 def test_the_batch_workflows_exist_under_these_names() -> None:
