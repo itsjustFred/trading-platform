@@ -587,8 +587,8 @@ def run_walkforward(
 
     ``max_workers`` folds run at the same time, in worker processes
     (``runner.window_workers``). The report is the same for every value; 1 runs
-    everything in this process. The portfolio-allocation mode runs no engine and
-    ignores it.
+    everything in this process, and so does an engine other than the native
+    one. The portfolio-allocation mode runs no engine and ignores it.
     """
     check_runs_at_once(max_workers)
     rule_set = normalize_rule_set(rules)

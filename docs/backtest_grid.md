@@ -72,8 +72,9 @@ the matrix, job sets (`docs/backtest_job_spec.md`), a portfolio of job specs
 - The other processes write their service log lines (`shared/logging.py::get_logger`) to the
   terminal and the usual log files themselves. Everything else they log, the process you
   started logs for them.
-- If platform code on disk changed after that process started, a warning is logged and it
-  runs everything itself.
+- If platform code on disk changed since that process started, a warning is logged and it
+  runs everything itself. This is checked when the other processes start. An edit during the
+  run has no effect: every process keeps the code it has loaded.
 
 Called from Python, `run_backtest_grid` and the others stay in one process unless told
 otherwise (`max_workers`; the grid and the matrix also need `use_processes=True`, without it
