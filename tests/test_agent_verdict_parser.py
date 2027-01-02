@@ -243,6 +243,96 @@ def test_comment_is_real_verdict_needs_both_marker_and_head() -> None:
 
 
 # ---------------------------------------------------------------------------
+# trim_review_report: text a review adds after its verdict
+# ---------------------------------------------------------------------------
+
+_PASS = "**Verdict: PASS** — static read; CI decides the tests."
+
+
+@pytest.mark.parametrize(
+    "tail",
+    [
+        ("", "Evidence basis for the clean result:", "", "- Every consumer was re-pointed."),
+        ("**Reasoning (for the record):**", "- no human sign-off is required."),
+        ("```", "Key trace points: the curve is unchanged."),
+        ("Key trace points behind the no-finding verdict:", "- Equity marks match."),
+    ],
+    ids=["evidence", "reasoning", "after-closing-fence", "word-verdict"],
+)
+def test_trim_review_report_cuts_reasoning_after_the_verdict(tail: tuple[str, ...]) -> None:
+    trimmed = parse_verdict.trim_review_report(_report("**Summary:** x", _PASS, *tail))
+    assert trimmed == _report("**Summary:** x", _PASS)
+    assert parse_verdict.parse_verdict(trimmed, "review") == "PASS"
+
+
+def test_trim_review_report_reads_a_verdict_written_as_a_heading() -> None:
+    report = _report("**Summary:** x", "### Verdict: PASS — ok.", "Reasoning: none.")
+    trimmed = parse_verdict.trim_review_report(report)
+    assert trimmed == _report("**Summary:** x", "Verdict: PASS — ok.")
+    assert parse_verdict.parse_verdict(trimmed, "review") == "PASS"
+
+
+def test_trim_review_report_keeps_the_sign_off_note() -> None:
+    report = _report("**Summary:** x", _PASS, "Reasoning.", "Human sign-off required.", "More.")
+    assert parse_verdict.trim_review_report(report) == _report(
+        "**Summary:** x", _PASS, "Human sign-off required."
+    )
+
+
+@pytest.mark.parametrize(
+    "tail",
+    [
+        "**Verdict: BLOCK** — on second thought",
+        "> **Verdict: PASS** quoted",
+        "- verdict: blocked after all",
+        "### BLOCKER",
+        "One blocker remains.",
+        "- SHOULD-FIX: a stale doc",
+        "Two should-fixes were dropped.",
+        "- `a.py:1` · B · NIT · rename it",
+        "- `a.py:1` · A · `possible` · `lookahead`",
+        "This is really CHANGES-REQUESTED.",
+        "The review is INCOMPLETE.",
+        "Two nits: rename the helper and tighten the docstring.",
+        "This should block until CI is green.",
+        "The merge stays blocked on the deploy check.",
+        "The check of the daemon is incomplete.",
+        "Read this as changes requested.",
+        "The author should fix the stale doc.",
+        "### Noticed outside this diff",
+        "This touches risk/. Human sign-off required.",
+    ],
+)
+def test_trim_review_report_never_cuts_a_finding_or_a_second_verdict(tail: str) -> None:
+    """Cutting these would post a PASS the report itself contradicts."""
+    report = _report("**Summary:** x", _PASS, "Reasoning.", tail)
+    assert parse_verdict.trim_review_report(report) == report
+    assert parse_verdict.parse_verdict(report, "review") != "PASS"
+
+
+@pytest.mark.parametrize(
+    "report",
+    [
+        _report("**Summary:** x", "**Verdict: PASS**", "**Verdict: PASS**", "text"),
+        _report("**Summary:** x", "> **Verdict: PASS** quoted", "text"),
+        _report("**Summary:** x", "```markdown", "**Verdict: PASS**", "```", "text"),
+        _report("**Summary:** x", "**Verdict: PASSed**", "text"),
+        _report("**Summary:** x", "**Verdict: GAPS**", "text"),
+        _report("**Summary:** x", "no verdict"),
+    ],
+    ids=["two", "quoted", "fenced", "suffixed", "other-stage", "none"],
+)
+def test_trim_review_report_leaves_a_report_without_one_clear_verdict(report: str) -> None:
+    assert parse_verdict.trim_review_report(report) == report
+    assert parse_verdict.parse_verdict(report, "review") is None
+
+
+def test_trim_review_report_does_not_change_a_well_formed_report() -> None:
+    report = _report("**Summary:** x", "", _PASS, "Human sign-off required.")
+    assert parse_verdict.trim_review_report(report) == report
+
+
+# ---------------------------------------------------------------------------
 # the stage vocabularies must equal what each skill documents
 # ---------------------------------------------------------------------------
 

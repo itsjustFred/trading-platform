@@ -130,6 +130,7 @@ Your final message is exactly this block, with no preamble and at most 1,200 wor
 **Verdict: BLOCK** — <one line: what to fix first>. <"Human sign-off required." when required, see below>
 ```
 
+- Stop after the verdict line. Write no "Reasoning", "Evidence basis" or "Key trace points" block after it, also when the result is a clean PASS: text there can get the whole report refused.
 - The finding header has exactly four fields in this order: location · axis · confidence · category. Axis is `A`, `B` or `C`; `A` is only for BLOCKER and SHOULD-FIX correctness defects, so NITs use `B` or `C`.
 - NITs may be a single line (`path:line` · B · NIT · what → fix) instead of the full block.
 - Location is `path:line` (new-file numbering) of the quoted line itself, not of the enclosing `def`. Never invent a line number; cite the function name when unsure. For an affected unchanged consumer, write `consumer of <symbol>` with its location. For a spec or doc finding, use the doc path with line, or `PR body`, and quote the line.
