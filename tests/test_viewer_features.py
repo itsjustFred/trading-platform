@@ -4071,6 +4071,41 @@ def test_optimization_run_starts_background_task(viewer_client, monkeypatch, tmp
     assert "Optimization saved to opt_base-demo_20260311_100000.json" in log_text
 
 
+@pytest.mark.parametrize(
+    ("asked", "expected"),
+    [({}, 1), ({"max_workers": 2}, 2), ({"max_workers": 64}, 4), ({"max_workers": 65}, None)],
+)
+def test_optimization_run_starts_no_more_processes_than_there_is_room_for(
+    viewer_client, monkeypatch, asked, expected
+):
+    import viewer.main as viewer_app_module
+
+    started: list[int] = []
+
+    def fake_execute(config, progress_callback=None):
+        started.append(config.max_workers)
+        return {}
+
+    monkeypatch.setattr(viewer.routers.optimizations, "execute_optimization", fake_execute)
+    monkeypatch.setattr("runner.optimizer.room_for_runs", lambda: 4)
+    response = viewer_client.post(
+        "/api/optimizations/run",
+        json={
+            "base_backtest_id": "base-demo",
+            "target_metric": "sharpe",
+            "parameter_ranges": {"window": {"type": "int", "min": 5, "max": 10}},
+            **asked,
+        },
+    )
+
+    if expected is None:
+        assert response.status_code == 400
+        assert not started
+        return
+    _wait_for_viewer_task(viewer_app_module, response.json()["job_id"])
+    assert started == [expected]
+
+
 def test_optimization_run_rejects_train_split_above_max_before_queueing(viewer_client, monkeypatch):
 
     monkeypatch.setattr(
