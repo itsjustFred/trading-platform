@@ -37,7 +37,9 @@ Engine-Lauf handeln (z. B. Risk-Parity), setzt der Spec
 `symbols_mode: together` — siehe `docs/backtest_job_spec.md`. Die
 Gewichtung wird nach dem Job-Verzeichnisnamen
 (`<strategy>__<SYMBOLS>__<TF>__<digest>`) gekennzeichnet; `job_out_dir`
-und `job_directories` landen im Result-JSON. Das Result-JSON trägt außerdem
+und `job_directories` landen im Result-JSON. `--max-workers N` lässt N Jobs
+gleichzeitig laufen (Standard: 1, also aus; `auto`: so viele, wie der Rechner verkraftet), siehe
+`docs/backtest_grid.md` "Several backtests at the same time". Das Result-JSON trägt außerdem
 `equity_window` mit den tatsächlich verwendeten `fit_*`/`oos_*`
 Zeitstempeln — `train_months`/`test_months` teilen die gemeinsame Spanne
 aller Curves (globaler erster/letzter Zeitstempel), nicht absolute

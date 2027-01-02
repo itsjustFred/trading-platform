@@ -41,6 +41,7 @@ from runner.stats import (
     daily_returns_from_equity_series,
     portfolio_return_convention,
 )
+from runner.window_workers import MAX_WORKERS_ARG_HELP, workers_arg
 from shared.atomic_io import write_text_atomically
 from shared.constants import OPTIMIZATIONS_DIR
 from shared.loss_breaker import run_used_loss_breaker
@@ -1199,6 +1200,7 @@ def optimize_portfolio_job_specs(
     test_start: str | None = None,
     test_end: str | None = None,
     min_oos_daily_observations: int = MIN_OOS_DAILY_OBSERVATIONS,
+    max_workers: int = 1,
 ) -> dict[str, Any]:
     """Run a portfolio as a job set and optimize over the job equity curves.
 
@@ -1209,6 +1211,7 @@ def optimize_portfolio_job_specs(
     the exact spec that produced it.
 
     A set of more than one job refuses ``rules.loss_breaker``.
+    ``max_workers`` is handed to ``run_jobs``.
     """
     _validate_portfolio_optimizer_arguments(target_sharpe, min_oos_daily_observations)
     spec_list = [
@@ -1232,6 +1235,7 @@ def optimize_portfolio_job_specs(
             out_dir,
             data_dir=data_dir,
             strategies_dir=strategies_dir,
+            max_workers=max_workers,
         )
     )
     component_ids = [job.directory.name for job in job_results]
@@ -1280,6 +1284,9 @@ if __name__ == "__main__":
         default=str(DEFAULT_STRATEGIES_DIR),
         help="Strategies root for --spec name resolution",
     )
+    parser.add_argument(
+        "--max-workers", type=workers_arg, default=1, help=f"For --spec. {MAX_WORKERS_ARG_HELP}"
+    )
     parser.add_argument("--trials", type=int, default=100)
     parser.add_argument(
         "--train-months",
@@ -1305,6 +1312,7 @@ if __name__ == "__main__":
             out_dir=args.job_out,
             data_dir=args.data_dir,
             strategies_dir=args.strategies_dir,
+            max_workers=args.max_workers,
             n_trials=args.trials,
             train_months=args.train_months,
             test_months=args.test_months,

@@ -89,6 +89,12 @@ from runner.universe_provenance import (
     UNIVERSE_PROVENANCE_KEY,
     universe_provenance,
 )
+from runner.window_workers import (
+    MAX_WORKERS_ARG_HELP,
+    check_runs_at_once,
+    open_pool,
+    workers_arg,
+)
 from shared import ohlcv_store
 from shared.atomic_io import (
     replace_directory_atomically,
@@ -1687,12 +1693,32 @@ def _summary_payload(
     return payload
 
 
+@dataclass(frozen=True)
+class _JobRun:
+    """One job of a set for a :class:`RunPool`; it writes its own directory."""
+
+    job: JobSpec
+    out_dir: str | Path
+    data_dir: str | Path
+    strategies_dir: str | Path
+
+    def measure(self) -> JobResult:
+        return run_job(
+            self.job,
+            self.out_dir,
+            data_dir=self.data_dir,
+            strategies_dir=self.strategies_dir,
+        )
+
+
+@ohlcv_store.frames_kept()
 def run_jobs(
     specs: JobSpec | Iterable[JobSpec],
     out_dir: str | Path,
     *,
     data_dir: str | Path = "",
     strategies_dir: str | Path = DEFAULT_STRATEGIES_DIR,
+    max_workers: int = 1,
 ) -> list[JobResult]:
     """Expand and run a spec or a set of specs through :func:`run_job`.
 
@@ -1707,7 +1733,13 @@ def run_jobs(
     is still written — in a ``finally`` — recording the jobs that succeeded
     and the one that failed, so a partial result tree is never left
     unindexed.
+
+    ``max_workers`` jobs run at the same time, in worker processes
+    (:mod:`runner.window_workers`). Results and files are the same. After a
+    failure no further job is begun; later jobs that were already running are
+    finished and indexed too.
     """
+    check_runs_at_once(max_workers)
     spec_list = [specs] if isinstance(specs, JobSpec) else list(specs)
     if not spec_list:
         raise JobSpecError("run_jobs requires at least one spec")
@@ -1715,19 +1747,20 @@ def run_jobs(
     results: list[JobResult] = []
     failure: dict[str, Any] | None = None
     try:
-        for job in jobs:
-            try:
-                results.append(
-                    run_job(
-                        job,
-                        out_dir,
-                        data_dir=data_dir,
-                        strategies_dir=strategies_dir,
-                    )
-                )
-            except BaseException as exc:  # except-kind: propagate - recorded, re-raised
-                failure = {"job": job, "error": exc}
-                raise
+        with open_pool(max_workers, len(jobs)) as pool:
+            pending = pool.start(
+                [_JobRun(job, out_dir, data_dir, strategies_dir) for job in jobs]
+            )
+            for index, job in enumerate(jobs):
+                try:
+                    results.append(pending[index].outcome())
+                except BaseException as exc:  # except-kind: propagate - recorded, re-raised
+                    failure = {"job": job, "error": exc}
+                    if isinstance(exc, Exception):
+                        # Last first: no worker begins one while another is waited for.
+                        later = [run.outcome_if_begun() for run in reversed(pending[index + 1 :])]
+                        results.extend(result for result in reversed(later) if result is not None)
+                    raise
     finally:
         out_path = Path(out_dir)
         out_path.mkdir(parents=True, exist_ok=True)
@@ -1806,6 +1839,7 @@ def _build_parser() -> argparse.ArgumentParser:
         default=str(DEFAULT_STRATEGIES_DIR),
         help="Strategies root for name resolution (default: ./strategies)",
     )
+    run_p.add_argument("--max-workers", type=workers_arg, default=1, help=MAX_WORKERS_ARG_HELP)
 
     expand_p = subparsers.add_parser(
         "expand", help="Print the single jobs a spec expands to (JSON)"
@@ -1833,6 +1867,7 @@ def main(argv: list[str] | None = None) -> int:
                 args.out,
                 data_dir=args.data_dir,
                 strategies_dir=args.strategies_dir,
+                max_workers=args.max_workers,
             )
             print(
                 json.dumps(
@@ -1869,4 +1904,8 @@ def main(argv: list[str] | None = None) -> int:
 
 
 if __name__ == "__main__":
-    raise SystemExit(main())
+    # Not this copy of the module: a worker process loads the runs it is handed
+    # by their module's name, which here would be ``__main__``.
+    from runner.job import main as run_main
+
+    raise SystemExit(run_main())

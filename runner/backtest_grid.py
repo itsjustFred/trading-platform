@@ -71,6 +71,12 @@ from runner.run_request import (
 )
 from runner.slippage import assert_slippage_supported, engine_supports_slippage
 from runner.stats import merge_canonical_stats
+from runner.window_workers import (
+    MAX_WORKERS_ARG_HELP,
+    RunPool,
+    open_pool,
+    workers_arg,
+)
 from shared import backtest_store, loaded_code, ohlcv_store
 from shared.constants import DATA_DIR, GRID_TIMEFRAME_ALIASES, normalize_timeframe
 from shared.logging import ensure_log_dir, get_logger
@@ -99,6 +105,14 @@ def refuse_loader_in_subprocess(
     """A subprocess cell runs the engine itself and would ignore the loader."""
     if load_result is not None and use_subprocess:
         raise ValueError("load_result cannot be combined with use_subprocess")
+
+
+def refuse_unusable_processes(
+    use_processes: bool, load_result: CellResultLoader | None, use_subprocess: bool
+) -> None:
+    """Worker processes run the engine in-process; the other two modes do not."""
+    if use_processes and (load_result is not None or use_subprocess):
+        raise ValueError("use_processes cannot be combined with load_result or use_subprocess")
 
 
 def parse_csv_list(raw: str | Iterable[str]) -> list[str]:
@@ -1334,6 +1348,40 @@ def run_one_backtest(
     return result
 
 
+@dataclass(frozen=True)
+class _CellRun:
+    """One grid cell for a :class:`RunPool`; the cell saves its own artifact."""
+
+    cell: dict[str, Any]
+
+    def measure(self) -> dict[str, Any]:
+        return run_one_backtest(**self.cell)
+
+
+def _escaped_cell_row(exc: Exception) -> dict[str, Any]:
+    """The row of a cell that raised outside its own error handling."""
+    return {
+        "status": "failed",
+        "error": f"grid cell raised outside isolation: {exc}",
+        "error_class": "fanout",
+    }
+
+
+def _run_cells_in_pool(tasks: list[dict[str, Any]], pool: RunPool) -> list[dict[str, Any]]:
+    """The row of every cell, measured by ``pool``.
+
+    A cell a worker did not deliver runs here. It writes the same paths, so
+    it replaces whatever a lost worker left behind.
+    """
+    rows: list[dict[str, Any]] = []
+    for pending in pool.start([_CellRun(task) for task in tasks]):
+        try:
+            rows.append(pending.outcome())
+        except Exception as exc:  # except-kind: loop-survival - becomes a failed row
+            rows.append(_escaped_cell_row(exc))
+    return rows
+
+
 def write_matrix_csv(output_dir: Path, rows: list[dict[str, Any]]) -> Path:
     path = output_dir / "grid_matrix.csv"
     fieldnames = [
@@ -1473,6 +1521,8 @@ def run_backtest_grid(
     rules: RuleSetInput = None,
     load_result: CellResultLoader | None = None,
     equity_resolution: str = "daily",
+    use_processes: bool = False,
+    pool: RunPool | None = None,
 ) -> dict[str, Any]:
     """Run one strategy across every symbol/timeframe combination.
 
@@ -1492,9 +1542,16 @@ def run_backtest_grid(
     grid that ran on GitHub Actions this way (#651). The cell gets the identity
     of this checkout's code and data, so the callable must return only results
     it has verified against both.
+
+    ``use_processes`` runs the cells in worker processes instead of threads,
+    which take turns on one core. Rows and artifacts are the same
+    (``runner.window_workers``). ``max_workers`` is then the number of cells at
+    the same time. The matrix hands every strategy's grid the same ``pool``,
+    which replaces both.
     """
     refuse_loader_in_subprocess(load_result, use_subprocess)
     check_equity_resolution(equity_resolution)
+    refuse_unusable_processes(use_processes, load_result, use_subprocess)
     max_position_exposure_pct = resolve_legacy_max_position_kwarg(
         max_position_exposure_pct,
         max_position_pct,
@@ -1582,20 +1639,19 @@ def run_backtest_grid(
     # either silently serialized or exploded thread counts; one escaping
     # cell exception no longer aborts the whole grid.
     workers = _validate_max_workers(max_workers)
-    if workers > 1:
+    if pool is not None:
+        rows = _run_cells_in_pool(tasks, pool)
+    elif workers > 1 and use_processes:
+        with open_pool(workers, len(tasks)) as own_pool:
+            rows = _run_cells_in_pool(tasks, own_pool)
+    elif workers > 1:
         with ThreadPoolExecutor(max_workers=workers) as executor:
             futures = [executor.submit(run_one_backtest, **task) for task in tasks]
             for future in as_completed(futures):
                 try:
                     rows.append(future.result())
                 except Exception as exc:  # except-kind: loop-survival - becomes a failed row
-                    rows.append(
-                        {
-                            "status": "failed",
-                            "error": f"grid cell raised outside isolation: {exc}",
-                            "error_class": "fanout",
-                        }
-                    )
+                    rows.append(_escaped_cell_row(exc))
     else:
         rows = [run_one_backtest(**task) for task in tasks]
 
@@ -1641,13 +1697,18 @@ def build_parser() -> argparse.ArgumentParser:
     parser.add_argument("--params", default="", help='Strategy params JSON, e.g. \'{"fast": 10}\'')
     parser.add_argument("--output-dir", type=Path, default=DEFAULT_OUTPUT_DIR)
     parser.add_argument("--data-dir", default="", help="Override data directory")
-    parser.add_argument("--max-workers", type=int, default=1, help="Parallel backtest cells")
+    parser.add_argument("--max-workers", type=workers_arg, default=1, help=MAX_WORKERS_ARG_HELP)
     parser.add_argument("--timeout-seconds", type=int, default=1800, help="Timeout per cell")
     parser.add_argument("--resume", action="store_true", help="Skip cells with existing output JSON")
     parser.add_argument("--subprocess", action="store_true", help="Run each grid cell via runner.cli subprocess instead of in-process")
     parser.add_argument("--skip-sqlite", action="store_true", help="Do not persist grid cells to SQLite")
     parser.add_argument("--rules", default="", help=RULES_ARG_HELP)
     return parser
+
+
+def wants_processes(args: argparse.Namespace) -> bool:
+    """Whether the CLI flags ask for worker processes; without them nothing changes."""
+    return args.max_workers > 1 and not args.subprocess
 
 
 def run_options(args: argparse.Namespace) -> dict[str, Any]:
@@ -1684,11 +1745,15 @@ def main() -> None:
     args = build_parser().parse_args()
     ensure_log_dir()
 
-    summary = run_backtest_grid(**run_options(args))
+    summary = run_backtest_grid(**run_options(args), use_processes=wants_processes(args))
     print(json.dumps(summary, indent=2, ensure_ascii=False))
     if summary["failed"]:
         raise SystemExit(1)
 
 
 if __name__ == "__main__":
-    main()
+    # Not this copy of the module: a worker process loads the runs it is handed
+    # by their module's name, which here would be ``__main__``.
+    from runner.backtest_grid import main as run_main
+
+    run_main()

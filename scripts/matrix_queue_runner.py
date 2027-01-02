@@ -26,7 +26,8 @@ MATRIX_DIR = Path(
 )
 STATE_PATH = MATRIX_DIR / "queue_state.json"
 LOCK_PATH = MATRIX_DIR / "queue.lock"
-MAX_WORKERS = os.environ.get("MATRIX_MAX_WORKERS", "2")
+#: Cells at the same time, a number or "auto" (``runner.cli matrix --max-workers``).
+MAX_WORKERS = os.environ.get("MATRIX_MAX_WORKERS", "1")
 TIMEOUT_SECONDS = os.environ.get("MATRIX_TIMEOUT_SECONDS", "3600")
 # #318 / ADR 0001 + #484: the native engine is the single strategy engine;
 # MATRIX_ENGINE is still read as an override but only ``native`` is accepted.

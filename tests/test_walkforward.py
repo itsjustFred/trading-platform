@@ -493,6 +493,47 @@ def test_walkforward_anchors_embargo_to_unpurged_training_end() -> None:
     )
 
 
+@pytest.mark.parametrize(
+    "extra",
+    [
+        None,
+        {"time": "2024-01-05", "equity": 3.0},
+        {"time": 1704412800, "equity": 3.0},
+        {"time": "2024-01-05T23:00:00-05:00", "equity": 3.0},
+        {"time": "not a time", "equity": 3.0},
+        {"time": True, "equity": 3.0},
+        {"time": [1], "equity": 3.0},
+        {"equity": 3.0},
+        {"time": "2024-01-05T10:00:00+00:00", "equity": float("nan")},
+        {"time": "2024-01-05T10:00:00+00:00", "equity": None},
+        {"time": "2024-01-01T00:00:00+00:00", "equity": 3.0},
+    ],
+    ids=str,
+)
+def test_daily_closes_do_not_depend_on_how_the_times_are_read(
+    monkeypatch: pytest.MonkeyPatch, extra: dict[str, Any] | None
+) -> None:
+    curve: list[dict[str, Any]] = [
+        {"time": f"2024-01-{day:02d}T{hour:02d}:00:00+00:00", "equity": 100.0 + day * hour}
+        for day in (1, 2, 4)
+        for hour in range(24)
+    ]
+    curve[30:30] = [extra] if extra is not None else []
+    at_once = wf_module._daily_close_series(curve)
+    monkeypatch.setattr(wf_module, "text_order_is_time_order", lambda values: False)
+
+    pd.testing.assert_series_equal(at_once, wf_module._daily_close_series(curve))
+    assert len(at_once) >= 3
+
+
+def test_the_engines_times_are_not_read_one_by_one(monkeypatch: pytest.MonkeyPatch) -> None:
+    """A year of 5-minute bars would take half a minute."""
+    monkeypatch.setattr(wf_module, "_parse_equity_timestamp", None)
+    curve = [{"time": f"2024-01-0{day}T12:00:00+00:00", "equity": 1.0} for day in (1, 2)]
+
+    assert len(wf_module._daily_close_series(curve)) == 2
+
+
 def test_daily_close_series_drops_days_without_observations() -> None:
     series = wf_module._daily_close_series(
         [

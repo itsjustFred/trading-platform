@@ -7,6 +7,7 @@ from __future__ import annotations
 import argparse
 import json
 import math
+from dataclasses import dataclass
 from datetime import datetime, timezone
 from numbers import Real
 from pathlib import Path
@@ -16,19 +17,25 @@ from uuid import uuid4
 import pandas as pd
 
 from data_tools.auto_download import is_us_equity_holiday
+from runner.curve_times import curve_times, text_order_is_time_order
 from runner.daily_equity import attach_daily_equity
 from runner.engines.base import (
     EngineAdapter,
     resolve_legacy_max_position_kwarg,
     resolve_strategy_parameters,
 )
+from runner.engines.native_adapter import NativeAdapter
 from runner.engines.rules import (
     BacktestRuleSet,
     RuleSetInput,
     canonical_rule_set,
     normalize_rule_set,
 )
-from runner.job_trials import RoutingLedger, route_window_config
+from runner.job_trials import (
+    RoutingLedger,
+    route_window_config,
+    routing_ledger,
+)
 from runner.portfolio_optimizer import (
     MIN_OOS_DAILY_OBSERVATIONS,
     optimize_portfolio_allocation,
@@ -44,6 +51,12 @@ from runner.stats import (
     daily_returns_for_result,
     merge_canonical_stats,
     record_data_dir,
+)
+from runner.window_workers import (
+    MAX_WORKERS_ARG_HELP,
+    check_runs_at_once,
+    open_pool,
+    workers_arg,
 )
 from shared import ohlcv_store
 from shared.atomic_io import write_text_atomically
@@ -206,6 +219,29 @@ def _run_fold_backtest(
     return stats
 
 
+@dataclass(frozen=True)
+class _FoldRun:
+    """One backtest of a walk-forward run: the strategy over one window."""
+
+    #: What :func:`_run_fold_backtest` is called with.
+    arguments: dict[str, Any]
+    #: Only the out-of-sample folds publish their curve and daily returns.
+    keep_curve: bool
+
+    def measure(self) -> dict[str, Any]:
+        stats = _run_fold_backtest(**self.arguments)
+        if not self.keep_curve:
+            stats.pop("_equity_curve", None)
+            stats.pop("_daily_returns", None)
+        return stats
+
+
+def _measure_runs(runs: list[_FoldRun], max_workers: int) -> list[dict[str, Any]]:
+    """The stats of every run, in order; the first failing run raises."""
+    with open_pool(max_workers, len(runs)) as pool:
+        return [pending.outcome() for pending in pool.start(runs)]
+
+
 def _summary_from_folds(folds: list[dict[str, Any]]) -> dict[str, Any]:
     oos_sharpes = [
         value
@@ -256,23 +292,33 @@ def _parse_equity_timestamp(value: Any) -> pd.Timestamp | None:
             parsed = pd.to_datetime(value, unit="s", utc=True, errors="coerce")
         else:
             parsed = pd.to_datetime(value, utc=True, errors="coerce")
+        return None if pd.isna(parsed) else pd.Timestamp(parsed)
     except (TypeError, ValueError, OverflowError):
         return None
-    if pd.isna(parsed):
-        return None
-    return pd.Timestamp(parsed)
+
+
+def _parse_equity_timestamps(values: list[Any]) -> list[pd.Timestamp | None]:
+    """:func:`_parse_equity_timestamp` of every value, at once in the engine's shape."""
+    if text_order_is_time_order(values):
+        return list(curve_times(values, format="ISO8601"))
+    return [_parse_equity_timestamp(value) for value in values]
 
 
 def _daily_close_series(curve: list[dict[str, Any]]) -> pd.Series:
-    observations: list[tuple[pd.Timestamp, float]] = []
+    points: list[tuple[Any, float]] = []
     for point in curve or []:
         try:
-            timestamp = _parse_equity_timestamp(point["time"])
-            equity = float(point["equity"])
+            value, equity = point["time"], float(point["equity"])
         except (KeyError, TypeError, ValueError, OverflowError):
             continue
-        if timestamp is not None and math.isfinite(equity):
-            observations.append((timestamp, equity))
+        if math.isfinite(equity):
+            points.append((value, equity))
+    timestamps = _parse_equity_timestamps([value for value, _ in points])
+    observations = [
+        (timestamp, equity)
+        for timestamp, (_, equity) in zip(timestamps, points, strict=True)
+        if timestamp is not None
+    ]
     if not observations:
         return pd.Series(dtype=float)
     series = pd.Series(
@@ -521,6 +567,7 @@ def run_walkforward(
     embargo_days: int = 0,
     min_oos_daily_observations: int = MIN_OOS_DAILY_OBSERVATIONS,
     rules: RuleSetInput = None,
+    max_workers: int = 1,
 ) -> dict[str, Any]:
     """Run generic strategy walk-forward validation.
 
@@ -537,7 +584,13 @@ def run_walkforward(
     route alike). The portfolio-allocation mode re-weights stored backtests
     and runs no engine, so it refuses a non-empty rule set rather than
     report results the rules never touched.
+
+    ``max_workers`` folds run at the same time, in worker processes
+    (``runner.window_workers``). The report is the same for every value; 1 runs
+    everything in this process, and so does an engine other than the native
+    one. The portfolio-allocation mode runs no engine and ignores it.
     """
+    check_runs_at_once(max_workers)
     rule_set = normalize_rule_set(rules)
     if (
         isinstance(min_oos_daily_observations, bool)
@@ -603,39 +656,44 @@ def run_walkforward(
         embargo_days=embargo_days,
     )
 
+    # One shared kwargs block for both folds of a window: train and test
+    # folds must always receive IDENTICAL sizing/context parameters — a
+    # parameter added here must not silently reach only one of the two
+    # (otherwise OOS folds run with different sizing than IS).
+    fold_kwargs = {
+        "engine": engine,
+        "strategy": strategy,
+        "strategy_name": strategy_name,
+        "symbols": symbols,
+        "timeframe": normalized_timeframe,
+        "capital": capital,
+        "risk_pct": risk_pct,
+        "max_position_exposure_pct": max_position_exposure_pct,
+        "max_leverage": max_leverage,
+        "modeling_resolution": modeling_resolution,
+        "data_dir": data_dir,
+        "parameters": parameters,
+        "rules": rule_set,
+    }
+    runs = [
+        _FoldRun(
+            {"start": window[f"{part}_start"], "end": window[f"{part}_end"], **fold_kwargs},
+            keep_curve=part == "test",
+        )
+        for window in windows
+        for part in ("train", "test")
+    ]
+
     folds: list[dict[str, Any]] = []
-    routing = RoutingLedger()
+    with routing_ledger() as routing:
+        # Only the platform's own adapter carries no state a second process lacks.
+        native = type(engine) is NativeAdapter
+        fold_stats = _measure_runs(runs, max_workers if native else 1)
     for index, window in enumerate(windows, start=1):
-        # One shared kwargs block for both folds of a window: train and test
-        # folds must always receive IDENTICAL sizing/context parameters — a
-        # parameter added here must not silently reach only one of the two
-        # calls (otherwise OOS folds run with different sizing than IS).
-        fold_kwargs = {
-            "engine": engine,
-            "strategy": strategy,
-            "strategy_name": strategy_name,
-            "symbols": symbols,
-            "timeframe": normalized_timeframe,
-            "capital": capital,
-            "risk_pct": risk_pct,
-            "max_position_exposure_pct": max_position_exposure_pct,
-            "max_leverage": max_leverage,
-            "modeling_resolution": modeling_resolution,
-            "data_dir": data_dir,
-            "parameters": parameters,
-            "ledger": routing,
-            "rules": rule_set,
-        }
-        train_stats = _run_fold_backtest(
-            start=window["train_start"], end=window["train_end"], **fold_kwargs
-        )
-        test_stats = _run_fold_backtest(
-            start=window["test_start"], end=window["test_end"], **fold_kwargs
-        )
+        train_stats = fold_stats[2 * index - 2]
+        test_stats = fold_stats[2 * index - 1]
         oos_curve = test_stats.pop("_equity_curve", [])
         oos_daily_returns = test_stats.pop("_daily_returns", None)
-        train_stats.pop("_equity_curve", None)
-        train_stats.pop("_daily_returns", None)
         # #133: OOS statistics need a minimum number of DAILY observations —
         # raw intraday bars on the same day are one observation. Below the
         # minimum the fold is flagged and its derived metrics withheld.
@@ -715,7 +773,7 @@ def run_walkforward(
     return payload
 
 
-if __name__ == "__main__":
+def main() -> None:
     parser = argparse.ArgumentParser(description="Walk-Forward Strategy Validation")
     parser.add_argument("--strategy", default="")
     parser.add_argument("--backtest-ids", nargs="*", default=[])
@@ -727,6 +785,7 @@ if __name__ == "__main__":
     parser.add_argument("--test-months", type=int, default=3)
     parser.add_argument("--step-months", type=int, default=1)
     parser.add_argument("--trials", type=int, default=100)
+    parser.add_argument("--max-workers", type=workers_arg, default=1, help=MAX_WORKERS_ARG_HELP)
     args = parser.parse_args()
 
     result = run_walkforward(
@@ -740,5 +799,14 @@ if __name__ == "__main__":
         test_months=args.test_months,
         step_months=args.step_months,
         n_trials=args.trials,
+        max_workers=args.max_workers,
     )
     print(json.dumps(result, indent=2))
+
+
+if __name__ == "__main__":
+    # Not this copy of the module: a worker process loads the runs it is handed
+    # by their module's name, which here would be ``__main__``.
+    from runner.walkforward import main as run_main
+
+    run_main()

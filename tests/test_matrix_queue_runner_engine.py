@@ -38,6 +38,16 @@ def queue_runner(tmp_path: Path, monkeypatch):
 def test_matrix_queue_runner_defaults_to_native_engine(queue_runner) -> None:
     assert queue_runner.ENGINE == "native"
 
+@pytest.mark.parametrize("workers", [None, "auto"])
+def test_matrix_queue_runner_runs_one_cell_at_a_time_unless_told_otherwise(
+    monkeypatch, workers: str | None
+) -> None:
+    if workers is None:
+        monkeypatch.delenv("MATRIX_MAX_WORKERS", raising=False)
+    else:
+        monkeypatch.setenv("MATRIX_MAX_WORKERS", workers)
+    assert _load_script("matrix_queue_runner.py").MAX_WORKERS == (workers or "1")
+
 def test_matrix_queue_runner_honors_engine_override(monkeypatch, tmp_path: Path) -> None:
     monkeypatch.setenv("MATRIX_ENGINE", "native")
     module = _load_script("matrix_queue_runner.py")

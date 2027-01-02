@@ -23,6 +23,7 @@ import json
 import math
 import os
 from concurrent.futures import ThreadPoolExecutor, as_completed
+from contextlib import nullcontext
 from datetime import datetime, timezone
 from pathlib import Path
 from typing import Any, Callable, Iterable
@@ -34,6 +35,7 @@ from runner.backtest_grid import (
     GRID_TIMEFRAMES,
     CellResultLoader,
     _derive_net_profit_pct,
+    _validate_max_workers,
     build_run_id,
     get_engine,
     normalize_symbol,
@@ -41,7 +43,9 @@ from runner.backtest_grid import (
     parse_csv_list,
     parse_params,
     refuse_loader_in_subprocess,
+    refuse_unusable_processes,
     run_backtest_grid,
+    wants_processes,
 )
 from runner.daily_equity import check_equity_resolution
 from runner.engines.base import (
@@ -72,6 +76,7 @@ from runner.run_request import (
     check_engine_applies_rules,
 )
 from runner.slippage import assert_slippage_supported
+from runner.window_workers import MAX_WORKERS_ARG_HELP, RunPool, open_pool, workers_arg
 from shared.backtest_store import save_grid_result
 from shared.constants import DATA_DIR
 from shared.logging import ensure_log_dir, get_logger
@@ -422,6 +427,7 @@ def _run_strategy_matrix_cell(
     rules: BacktestRuleSet | None = None,
     load_result: CellResultLoader | None = None,
     equity_resolution: str = "daily",
+    pool: RunPool | None = None,
 ) -> dict[str, Any]:
     strategy_engine = engine or entry.engine
     require_generated_strategy_approval(str(entry.file_path))
@@ -444,6 +450,7 @@ def _run_strategy_matrix_cell(
         output_dir=strategy_output_dir,
         data_dir=data_dir,
         max_workers=max_workers,
+        pool=pool,
         timeout_seconds=timeout_seconds,
         skip_existing=skip_existing,
         use_subprocess=use_subprocess,
@@ -629,6 +636,7 @@ def run_backtest_matrix(
     rules: RuleSetInput = None,
     load_result: CellResultLoader | None = None,
     equity_resolution: str = "daily",
+    use_processes: bool = False,
 ) -> dict[str, Any]:
     """Run every selected strategy over the symbol/timeframe grid.
 
@@ -641,8 +649,15 @@ def run_backtest_matrix(
     :func:`runner.backtest_grid.run_backtest_grid`; every strategy's engine
     must apply it — checked for all of them before any cell runs.
     ``load_result`` is handed on too: see ``run_backtest_grid``.
+
+    ``use_processes`` runs the cells of all strategies in one pool of worker
+    processes. ``max_workers`` is then the number of cells at the same time in
+    the WHOLE matrix.
     """
     refuse_loader_in_subprocess(load_result, use_subprocess)
+    refuse_unusable_processes(use_processes, load_result, use_subprocess)
+    if use_processes:
+        max_workers = _validate_max_workers(max_workers)
     check_equity_resolution(equity_resolution)
     rule_set = normalize_rule_set(rules)
     max_position_exposure_pct = resolve_legacy_max_position_kwarg(
@@ -713,7 +728,11 @@ def run_backtest_matrix(
     strategy_summaries: list[dict[str, Any]] = []
     started_at = datetime.now(timezone.utc).isoformat()
 
-    strategy_worker_count = strategy_workers or min(len(entries), max(1, os.cpu_count() or 1))
+    # With worker processes a strategy's thread only waits for its cells. As many
+    # threads as cells at once keep the pool busy when every strategy has one cell.
+    strategy_worker_count = strategy_workers or min(
+        len(entries), max_workers if use_processes else max(1, os.cpu_count() or 1)
+    )
     strategy_worker_count = max(1, min(strategy_worker_count, len(entries)))
 
     # The two pools multiply. Each of the `strategy_worker_count` outer tasks
@@ -733,7 +752,7 @@ def run_backtest_matrix(
     # behaviour change nobody asked for, on a run that was never at risk.
     worker_budget = max(1, worker_budget if worker_budget is not None else (os.cpu_count() or 1))
     per_strategy_workers = max_workers
-    if strategy_worker_count > 1:
+    if strategy_worker_count > 1 and not use_processes:
         per_strategy_workers = max(1, min(max_workers, worker_budget // strategy_worker_count))
     if per_strategy_workers < max_workers:
         logger.info(
@@ -780,16 +799,35 @@ def run_backtest_matrix(
         all_rows.extend(result["rows"])
         all_daily_rows.extend(result["daily_rows"])
 
-    if strategy_worker_count > 1:
-        with ThreadPoolExecutor(max_workers=strategy_worker_count) as executor:
-            futures = {
-                executor.submit(_run_strategy_matrix_cell, **task): task["entry"]
-                for task in strategy_tasks
-            }
-            for future in as_completed(futures):
-                entry = futures[future]
+    def run_strategies(pool: RunPool | None) -> None:
+        if strategy_worker_count > 1:
+            with ThreadPoolExecutor(max_workers=strategy_worker_count) as executor:
+                futures = {
+                    executor.submit(_run_strategy_matrix_cell, pool=pool, **task): task["entry"]
+                    for task in strategy_tasks
+                }
+                for future in as_completed(futures):
+                    entry = futures[future]
+                    try:
+                        handle_strategy_result(entry, future.result())
+                    except Exception as exc:  # except-kind: loop-survival - logged; failed row
+                        logger.exception("Matrix strategy failed: %s", entry.slug)
+                        all_rows.append(
+                            {
+                                "strategy": entry.slug,
+                                "strategy_name": entry.display_name,
+                                "symbol": "",
+                                "timeframe": "",
+                                "status": "failed",
+                                "error": str(exc),
+                            }
+                        )
+        else:
+            for task in strategy_tasks:
+                entry = task["entry"]
+                assert isinstance(entry, StrategyEntry)
                 try:
-                    handle_strategy_result(entry, future.result())
+                    handle_strategy_result(entry, _run_strategy_matrix_cell(pool=pool, **task))
                 except Exception as exc:  # except-kind: loop-survival - logged; failed row
                     logger.exception("Matrix strategy failed: %s", entry.slug)
                     all_rows.append(
@@ -802,24 +840,10 @@ def run_backtest_matrix(
                             "error": str(exc),
                         }
                     )
-    else:
-        for task in strategy_tasks:
-            entry = task["entry"]
-            assert isinstance(entry, StrategyEntry)
-            try:
-                handle_strategy_result(entry, _run_strategy_matrix_cell(**task))
-            except Exception as exc:  # except-kind: loop-survival - logged; failed row
-                logger.exception("Matrix strategy failed: %s", entry.slug)
-                all_rows.append(
-                    {
-                        "strategy": entry.slug,
-                        "strategy_name": entry.display_name,
-                        "symbol": "",
-                        "timeframe": "",
-                        "status": "failed",
-                        "error": str(exc),
-                    }
-                )
+
+    cells = len(entries) * len(normalized_symbols) * len(normalized_timeframes)
+    with open_pool(max_workers, cells) if use_processes else nullcontext() as shared_pool:
+        run_strategies(shared_pool)
 
     all_rows.sort(
         key=lambda row: (row.get("strategy", ""), row.get("symbol", ""), row.get("timeframe", ""))
@@ -868,7 +892,9 @@ def run_backtest_matrix(
         "max_workers": max_workers,
         "per_strategy_max_workers": per_strategy_workers,
         "worker_budget": worker_budget,
-        "effective_total_workers": strategy_worker_count * per_strategy_workers,
+        "effective_total_workers": (
+            max_workers if use_processes else strategy_worker_count * per_strategy_workers
+        ),
         "strategy_workers": strategy_worker_count,
         "timeout_seconds": timeout_seconds,
         "skip_existing": skip_existing,
@@ -948,7 +974,7 @@ def build_parser() -> argparse.ArgumentParser:
     parser.add_argument("--output-dir", type=Path, default=MATRIX_OUTPUT_DIR)
     parser.add_argument("--data-dir", default="", help="Override data directory")
     parser.add_argument(
-        "--max-workers", type=int, default=1, help="Parallel backtest cells per strategy"
+        "--max-workers", type=workers_arg, default=1, help=MAX_WORKERS_ARG_HELP
     )
     parser.add_argument(
         "--strategy-workers",
@@ -1006,7 +1032,7 @@ def main() -> None:
     args = build_parser().parse_args()
     ensure_log_dir()
 
-    summary = run_backtest_matrix(**run_options(args))
+    summary = run_backtest_matrix(**run_options(args), use_processes=wants_processes(args))
     print(json.dumps(summary, indent=2, ensure_ascii=False))
     if summary["failed_cells"]:
         raise SystemExit(1)

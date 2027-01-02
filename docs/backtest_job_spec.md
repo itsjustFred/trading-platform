@@ -596,7 +596,9 @@ exactly one job (use `run_jobs`/`expand_jobs` for sets). It:
    stats), then writes the output contract below.
 
 `run_jobs(specs, out_dir)` expands every spec and runs each job;
-`summary.json` at `out_dir` indexes the set.
+`summary.json` at `out_dir` indexes the set. `max_workers` jobs run at the same
+time; the files are the same. See `docs/backtest_grid.md` "Several backtests at
+the same time".
 
 ## Output contract
 
@@ -644,6 +646,8 @@ latter).
   succeeded before a failure are listed under `jobs`; the job that raised
   is listed under `failed_jobs` with its error — the file is written even
   when the set aborts, so a partial result tree is never left unindexed.
+  After a failure no further job starts. With several jobs at the same time,
+  those already running are finished and listed under `jobs` too.
   `run_jobs` deduplicates jobs on their full canonical payload across all
   input specs: two specs expanding to an identical single job run once.
 
@@ -734,12 +738,14 @@ now chosen per request:
 ```bash
 python -m runner.job run --spec job.yaml --out DIR [--data-dir DIR]
                           [--strategies-dir DIR] [--spec job2.yaml ...]
+                          [--max-workers N|auto]
 python -m runner.job expand --spec job.yaml   # JSON list of single jobs
 python -m runner.job manifest-sha --source dukascopy [--data-dir DIR]
 ```
 
 `--spec` is repeatable: several specs form one job set (the portfolio
-shape). `--data-dir` overrides the OHLCV root (default `DATA_DIR`); data is
+shape). `--max-workers` is the number of jobs at the same time (default: 1;
+`auto`: as many as the machine has room for). `--data-dir` overrides the OHLCV root (default `DATA_DIR`); data is
 read only through `shared.ohlcv_store` — nothing downloads.
 
 ## Running on GitHub Actions
