@@ -6,8 +6,8 @@ A worker only fills in a run's outcome early. An outcome that is missing, late
 or failed is measured by the study itself, so workers change when a run happens
 and never its result.
 
-:func:`open_pool` is the entry point, :func:`runs_at_once` the number of runs
-the command lines use unless told otherwise.
+:func:`open_pool` is the entry point. Nothing starts a worker unless asked to:
+``--max-workers`` is 1 by default, :func:`workers_arg` reads it.
 
 A run is any object that pickles and has a ``measure()`` method.
 
@@ -48,8 +48,8 @@ WORKER_NICENESS = 10
 MEMORY_PER_RUN = 2_500_000_000
 MAX_RUNS_AT_ONCE = 64
 MAX_WORKERS_ARG_HELP = (
-    "Backtests at the same time, each in its own process. "
-    "Default: one per processor core, as far as the free memory allows"
+    "Advanced: backtests at the same time, each in its own process. 'auto' is one "
+    "per processor core, as far as the free memory allows. Default: 1 (off)"
 )
 
 
@@ -239,19 +239,22 @@ def _available_memory() -> int:
     raise OSError("no MemAvailable in /proc/meminfo")
 
 
-def runs_at_once(requested: int | None) -> int:
-    """How many backtests to run at the same time.
+def room_for_runs() -> int:
+    """How many backtests this machine has room for at the same time.
 
-    ``None`` leaves it to this machine: one per processor core, and no more than
-    fit into the memory that is free right now.
+    One per processor core, and no more than fit into the memory that is free
+    right now.
     """
-    if requested is not None:
-        return check_runs_at_once(requested)
     try:
         fitting = _available_memory() // MEMORY_PER_RUN
     except OSError:
         return 1  # not Linux: the free memory is unknown
     return max(1, min(len(os.sched_getaffinity(0)), fitting, MAX_RUNS_AT_ONCE))
+
+
+def workers_arg(text: str) -> int:
+    """The value of ``--max-workers``: a number, or ``auto`` for what has room."""
+    return room_for_runs() if text == "auto" else int(text)
 
 
 def check_runs_at_once(value: Any) -> int:

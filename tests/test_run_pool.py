@@ -124,14 +124,14 @@ def test_this_process_counts_as_one_of_the_runs_at_once(
     ("cores", "free_gb", "expected"),
     [(4, 100.0, 4), (4, 6.0, 2), (4, 1.0, 1), (128, 1000.0, 64)],
 )
-def test_the_machine_decides_unless_told_otherwise(
+def test_auto_is_what_the_machine_has_room_for(
     monkeypatch: pytest.MonkeyPatch, cores: int, free_gb: float, expected: int
 ) -> None:
     monkeypatch.setattr(window_workers.os, "sched_getaffinity", lambda pid: set(range(cores)))
     monkeypatch.setattr(window_workers, "_available_memory", lambda: int(free_gb * 1e9))
 
-    assert window_workers.runs_at_once(None) == expected
-    assert window_workers.runs_at_once(3) == 3
+    assert window_workers.workers_arg("auto") == window_workers.room_for_runs() == expected
+    assert window_workers.workers_arg("3") == 3, "a number stands"
 
 
 def test_the_free_memory_is_read_from_this_machine() -> None:
@@ -143,13 +143,13 @@ def test_unknown_free_memory_means_one_run(monkeypatch: pytest.MonkeyPatch) -> N
         raise FileNotFoundError("/proc/meminfo")
 
     monkeypatch.setattr(window_workers, "_available_memory", unknown)
-    assert window_workers.runs_at_once(None) == 1
+    assert window_workers.room_for_runs() == 1
 
 
 @pytest.mark.parametrize("count", [0, -1, 65, 1.5, True, "2"])
 def test_a_senseless_count_is_refused(count: Any, tmp_path: Path) -> None:
     with pytest.raises(ValueError, match="max_workers"):
-        window_workers.runs_at_once(count)
+        window_workers.check_runs_at_once(count)
     with pytest.raises(ValueError, match="max_workers"):
         rjob.run_jobs([], tmp_path, max_workers=count)
 
@@ -292,6 +292,25 @@ def test_the_command_line_hands_its_jobs_to_workers(store: Path, tmp_path: Path)
 
     assert done.returncode == 0, done.stderr
     assert len(json.loads(done.stdout)) == 3
+
+
+@pytest.mark.parametrize(
+    ("flags", "count"),
+    [([], 1), (["--max-workers", "3"], 3), (["--max-workers", "auto"], 7)],
+)
+def test_a_job_set_uses_processes_only_when_asked_to(
+    store: Path, tmp_path: Path, monkeypatch: pytest.MonkeyPatch, flags: list[str], count: int
+) -> None:
+    counts: list[int] = []
+    monkeypatch.setattr(window_workers, "room_for_runs", lambda: 7)
+    monkeypatch.setattr(
+        rjob, "run_jobs", lambda *args, **kwargs: counts.append(kwargs["max_workers"]) or []
+    )
+    spec = tmp_path / "spec.json"
+    spec.write_text(_spec(store).model_dump_json(by_alias=True))
+
+    assert rjob.main(["run", "--spec", str(spec), "--out", str(tmp_path / "out"), *flags]) == 0
+    assert counts == [count]
 
 
 def test_a_portfolio_of_specs_passes_the_number_on(

@@ -26,8 +26,8 @@ MATRIX_DIR = Path(
 )
 STATE_PATH = MATRIX_DIR / "queue_state.json"
 LOCK_PATH = MATRIX_DIR / "queue.lock"
-#: Cells at the same time; unset, runner.cli takes what the machine has room for.
-MAX_WORKERS = os.environ.get("MATRIX_MAX_WORKERS", "")
+#: Cells at the same time, a number or "auto" (``runner.cli matrix --max-workers``).
+MAX_WORKERS = os.environ.get("MATRIX_MAX_WORKERS", "1")
 TIMEOUT_SECONDS = os.environ.get("MATRIX_TIMEOUT_SECONDS", "3600")
 # #318 / ADR 0001 + #484: the native engine is the single strategy engine;
 # MATRIX_ENGINE is still read as an override but only ``native`` is accepted.
@@ -282,7 +282,8 @@ def run_strategy(slug: str) -> dict:
         slug,
         "--engine",
         ENGINE,
-        *(["--max-workers", MAX_WORKERS] if MAX_WORKERS else []),
+        "--max-workers",
+        MAX_WORKERS,
         "--timeout-seconds",
         TIMEOUT_SECONDS,
         "--skip-sqlite",
@@ -374,7 +375,7 @@ def main() -> int:
 
             state["current_strategy"] = slug
             save_state(state)
-            print(f"Matrix queue: starting {slug} with max_workers={MAX_WORKERS or 'auto'}")
+            print(f"Matrix queue: starting {slug} with max_workers={MAX_WORKERS}")
             result = run_strategy(slug)
             ran_any = True
             state["last_run"] = result

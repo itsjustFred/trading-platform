@@ -37,8 +37,8 @@ records it. An engine that cannot apply it is refused before any fold runs.
 Portfolio walk-forward (`backtest_ids`) runs no engine and refuses a rule set.
 See `docs/backtest_job_spec.md` "Rule sets per entry point".
 
-`--max-workers N` runs N folds at the same time (default: as many as the machine has room
-for). The report is the same for every N, and a fold that fails raises the same error. See
+`--max-workers N` runs N folds at the same time (default: 1, off; `auto`: as many as
+the machine has room for). The report is the same for every N, and a fold that fails raises the same error. See
 `docs/backtest_grid.md` "Several backtests at the same time".
 
 ## Parameter

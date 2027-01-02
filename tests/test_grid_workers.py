@@ -4,6 +4,7 @@ from __future__ import annotations
 
 import json
 import sys
+from contextlib import nullcontext
 from pathlib import Path
 from typing import Any
 
@@ -178,9 +179,14 @@ def test_processes_do_not_combine_with_the_other_modes(
 @pytest.mark.parametrize("module", [bg, matrix], ids=["grid", "matrix"])
 @pytest.mark.parametrize(
     ("flags", "expected"),
-    [([], (None, True)), (["--max-workers", "3"], (3, True)), (["--subprocess"], (None, False))],
+    [
+        ([], (1, False)),
+        (["--max-workers", "3"], (3, True)),
+        (["--max-workers", "auto"], (4, True)),
+        (["--max-workers", "3", "--subprocess"], (3, False)),
+    ],
 )
-def test_the_command_lines_use_processes(
+def test_the_command_lines_use_processes_only_when_asked_to(
     monkeypatch: pytest.MonkeyPatch, module: Any, flags: list[str], expected: tuple[Any, bool]
 ) -> None:
     """Of the module itself and of ``runner.cli``."""
@@ -191,6 +197,7 @@ def test_the_command_lines_use_processes(
         calls.append(kwargs)
         return {"failed": 0, "failed_cells": 0}
 
+    monkeypatch.setattr(window_workers, "room_for_runs", lambda: 4)
     for patched in (module, runner_cli):
         monkeypatch.setattr(patched, f"run_backtest_{command}", run)
     monkeypatch.setattr(sys, "argv", [command, "-s", "x", *flags])
@@ -199,16 +206,6 @@ def test_the_command_lines_use_processes(
     args.func(args)
 
     assert [(call["max_workers"], call["use_processes"]) for call in calls] == [expected] * 2
-
-
-def test_a_grid_left_to_itself_uses_what_the_machine_has(
-    pools: list[Any], tmp_path: Path, monkeypatch: pytest.MonkeyPatch
-) -> None:
-    monkeypatch.setattr(bg, "runs_at_once", lambda requested: {None: 2}[requested])
-
-    assert _grid(tmp_path, "processes", max_workers=None, use_processes=True)["max_workers"] == 2
-    assert [pool.count for pool in pools] == [1]
-    assert _grid(tmp_path, "threads", max_workers=None)["max_workers"] == 1
 
 
 def _matrix(tmp_path: Path, name: str, **overrides: Any) -> dict[str, Any]:
@@ -255,3 +252,16 @@ def test_processes_of_the_matrix_do_not_combine_with_the_other_modes(
 ) -> None:
     with pytest.raises(ValueError, match="use_processes cannot be combined"):
         _matrix(tmp_path, "refused", use_processes=True, **other)
+
+
+def test_the_matrix_limits_the_processes_it_starts(
+    pools: list[Any], tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    asked: list[int] = []
+    monkeypatch.setattr(
+        matrix, "open_pool", lambda at_once, runs: asked.append(at_once) or nullcontext()
+    )
+    assert _matrix(tmp_path, "many", max_workers=1000, use_processes=True)["max_workers"] == 64
+    with pytest.raises(ValueError, match="max_workers"):
+        _matrix(tmp_path, "none", max_workers=0, use_processes=True)
+    assert asked == [64]

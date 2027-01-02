@@ -53,14 +53,15 @@ that `full` reruns a cell that was saved daily.
 
 ### Several backtests at the same time
 
-Everything that runs several backtests spreads them over processes: the grid, the matrix,
-job sets (`docs/backtest_job_spec.md`), a portfolio of job specs
+An advanced setting, off by default: it is faster, but leaves less of the machine to the live
+daemon. With it, everything that runs several backtests spreads them over processes: the grid,
+the matrix, job sets (`docs/backtest_job_spec.md`), a portfolio of job specs
 (`docs/portfolio_optimizer.md`) and walk-forward folds (`docs/walk_forward.md`). They share
 `runner/window_workers.py::RunPool`.
 
-- `--max-workers N` runs N backtests at the same time, 1 runs them one after another.
-  Without the flag it is one per processor core, and no more than the free memory has room
-  for (2.5 GB each, `runner/window_workers.py::runs_at_once`).
+- `--max-workers N` runs N backtests at the same time. The default 1 is off.
+- `--max-workers auto` is one per processor core, and no more than the free memory has room
+  for (2.5 GB each, `runner/window_workers.py::room_for_runs`).
 - Results and files are the same for every N. Only the order of `strategy_summaries` in a
   matrix summary follows which strategy was finished first.
 - N counts the process you started, which runs backtests too. The other N - 1 need about

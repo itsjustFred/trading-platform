@@ -738,14 +738,14 @@ now chosen per request:
 ```bash
 python -m runner.job run --spec job.yaml --out DIR [--data-dir DIR]
                           [--strategies-dir DIR] [--spec job2.yaml ...]
-                          [--max-workers N]
+                          [--max-workers N|auto]
 python -m runner.job expand --spec job.yaml   # JSON list of single jobs
 python -m runner.job manifest-sha --source dukascopy [--data-dir DIR]
 ```
 
 `--spec` is repeatable: several specs form one job set (the portfolio
-shape). `--max-workers` is the number of jobs at the same time (default: as
-many as the machine has room for). `--data-dir` overrides the OHLCV root (default `DATA_DIR`); data is
+shape). `--max-workers` is the number of jobs at the same time (default: 1;
+`auto`: as many as the machine has room for). `--data-dir` overrides the OHLCV root (default `DATA_DIR`); data is
 read only through `shared.ohlcv_store` — nothing downloads.
 
 ## Running on GitHub Actions

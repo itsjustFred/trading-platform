@@ -56,7 +56,7 @@ from runner.window_workers import (
     MAX_WORKERS_ARG_HELP,
     check_runs_at_once,
     open_pool,
-    runs_at_once,
+    workers_arg,
 )
 from shared import ohlcv_store
 from shared.atomic_io import write_text_atomically
@@ -785,7 +785,7 @@ def main() -> None:
     parser.add_argument("--test-months", type=int, default=3)
     parser.add_argument("--step-months", type=int, default=1)
     parser.add_argument("--trials", type=int, default=100)
-    parser.add_argument("--max-workers", type=int, default=None, help=MAX_WORKERS_ARG_HELP)
+    parser.add_argument("--max-workers", type=workers_arg, default=1, help=MAX_WORKERS_ARG_HELP)
     args = parser.parse_args()
 
     result = run_walkforward(
@@ -799,7 +799,7 @@ def main() -> None:
         test_months=args.test_months,
         step_months=args.step_months,
         n_trials=args.trials,
-        max_workers=runs_at_once(args.max_workers),
+        max_workers=args.max_workers,
     )
     print(json.dumps(result, indent=2))
 
