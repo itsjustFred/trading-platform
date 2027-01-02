@@ -1,7 +1,8 @@
 """Find the pull request run that already tested exactly the checked-out files.
 
-The ruleset on main only merges a branch that is up to date, so the commit a
-merge puts on main has the same git tree as the pull request CI just tested.
+If a branch is up to date when it is merged, the commit that lands on main has
+the same git tree as the pull request CI just tested. The same goes for the last
+merge of a tested batch (``scripts/agents/merge_batch.py``).
 Running the same checks on the same files again tells nothing new.
 
 A test job uploads an artifact named ``<prefix>-<tree hash>`` once its tests
