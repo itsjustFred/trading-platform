@@ -592,12 +592,12 @@ def test_a_sampler_that_cannot_be_continued_only_stops_the_predictions(
 
 
 @pytest.mark.parametrize(
-    ("asked", "expected"), [({}, 4), ({"max_workers": 2}, 2), ({"max_workers": 64}, 4)]
+    ("asked", "expected"), [({}, 1), ({"max_workers": 2}, 2), ({"max_workers": 64}, 4)]
 )
-def test_the_viewer_uses_no_more_than_the_machine_has_room_for(
+def test_the_viewer_uses_processes_only_when_asked_to_and_as_far_as_there_is_room(
     monkeypatch: pytest.MonkeyPatch, asked: dict[str, int], expected: int
 ) -> None:
-    monkeypatch.setattr(optimizer_module, "runs_at_once", lambda requested: 4)
+    monkeypatch.setattr(optimizer_module, "room_for_runs", lambda: 4)
     config = _config(**asked)
 
     assert optimizer_module.with_room_on_this_machine(config).max_workers == expected

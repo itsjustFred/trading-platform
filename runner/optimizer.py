@@ -60,7 +60,7 @@ from runner.universe_provenance import (
     survivorship_bias_diagnostic,
     unknown_universe_provenance,
 )
-from runner.window_workers import WindowWorkers, open_workers, runs_at_once
+from runner.window_workers import WindowWorkers, open_workers, room_for_runs
 from shared import backtest_store, ohlcv_store
 from shared.atomic_io import write_text_atomically
 from shared.backtest_store import BACKTESTS_DIR
@@ -373,8 +373,9 @@ class OptimizationConfig(BaseModel):
     base_backtest_id: str
     target_metric: str
     n_trials: int = Field(default=100, gt=0)
-    # Backtests at the same time, in processes (runner.window_workers). The
-    # result is the same for every value; 1 runs everything in this process.
+    # Advanced: backtests at the same time, in processes (runner.window_workers).
+    # The result is the same for every value. Off by default: 1 runs everything
+    # in this process.
     max_workers: int = Field(default=1, ge=1, le=64)
     # Three-way split: train / validation / test. Defaults give 60/20/20.
     # If validation_split_pct and test_split_pct are not provided, the remainder
@@ -589,14 +590,8 @@ def _coverage_session_from_result(result: BacktestResult) -> Mapping[str, object
 
 
 def with_room_on_this_machine(config: OptimizationConfig) -> OptimizationConfig:
-    """``config`` with as many runs at the same time as this machine has room for.
-
-    A smaller number the config asks for stands.
-    """
-    room = runs_at_once(None)
-    if "max_workers" in config.model_fields_set:
-        room = min(room, config.max_workers)
-    return config.model_copy(update={"max_workers": room})
+    """``config`` with no more runs at the same time than this machine has room for."""
+    return config.model_copy(update={"max_workers": min(config.max_workers, room_for_runs())})
 
 
 def _output_run_id(prefix: str, base_backtest_id: str, now: datetime) -> str:

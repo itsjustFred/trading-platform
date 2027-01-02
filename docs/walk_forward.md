@@ -140,9 +140,11 @@ failed, or parameters that are not plain JSON values are always measured again.
 
 ### Worker processes
 
-`max_workers` runs that many backtests at the same time (`runner/window_workers.py`). The
-study itself still draws every trial, reads every score and picks the winner in one
-thread, so the result is the same for every value:
+An advanced setting, off by default: `max_workers` runs that many backtests at the same time
+(`runner/window_workers.py`). In the viewer it is "Backtests at the same time" under "Advanced
+tuning", and never more than the machine has room for. The study itself still draws every
+trial, reads every score and picks the winner in one thread, so the result is the same for
+every value:
 
 - During the search the next trials are guessed by continuing a copy of the search
   (`runner/optimizer.py::_shadow_study`). A wrong guess costs idle processor time only.

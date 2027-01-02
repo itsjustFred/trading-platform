@@ -230,7 +230,8 @@ export type TuningKey =
   | "test_top_fraction"
   | "max_train_validation_degradation"
   | "min_deflated_sharpe"
-  | "min_oos_daily_observations";
+  | "min_oos_daily_observations"
+  | "max_workers";
 
 export interface TuningNumberSpec {
   key: TuningKey;
@@ -338,6 +339,18 @@ export const TUNING_NUMBER_FIELDS: readonly TuningNumberSpec[] = [
     minExclusive: false,
     fallback: 20,
     help: "Distinct OOS trading days needed before out-of-sample stats are trusted.",
+  },
+  {
+    key: "max_workers",
+    label: "Backtests at the same time",
+    integer: true,
+    min: 1,
+    max: 64,
+    minExclusive: false,
+    fallback: 1,
+    help:
+      "1 is off. More is faster with the same result, but takes processor cores and memory from "
+      + "everything else here. Never more than the machine has room for.",
   },
 ];
 
