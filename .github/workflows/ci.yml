@@ -50,11 +50,6 @@ jobs:
         # Fails when an MT5 reference is older than the .mq5 it was produced
         # from (see scripts/ci/check_mt5_reference_drift.py).
         run: uv run --no-sync --no-build python scripts/ci/check_mt5_reference_drift.py
-      - name: Lint packaging and import seams
-        # The seam list lives in ruff-seams.toml, which extends pyproject's
-        # lint config so this blocking run cannot drift from the advisory
-        # `ruff check .` below (#297).
-        run: uv run --no-sync --no-build ruff check --config ruff-seams.toml .
       - name: Lint (advisory)
         # Only E501 (line length) is still advisory: main carries a backlog of
         # long lines. Every other finding is gated by the blocking step below.

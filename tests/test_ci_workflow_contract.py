@@ -1,4 +1,4 @@
-"""CI workflow contract for #297: concurrency, uv cache, seam scope, agent gates.
+"""CI workflow contract for #297: concurrency, uv cache, agent gates.
 
 Each assertion pins a property whose regression would be invisible in a green
 build: a dropped `cancel-in-progress` only shows up as wasted runner minutes, a
@@ -396,28 +396,6 @@ def test_ci_uses_setup_uv_with_cache() -> None:
     )
     # The old pip install must not come back next to the action.
     assert not any("pip install" in c and "uv==" in c for c in _run_commands(workflow))
-
-
-def test_ruff_seam_scope_is_config_not_a_hand_list() -> None:
-    seams = ROOT / "ruff-seams.toml"
-    assert seams.is_file(), "the seam lint scope must live in ruff-seams.toml"
-    config = tomllib.loads(seams.read_text(encoding="utf-8"))
-    assert config.get("extend") == "pyproject.toml", (
-        "ruff-seams.toml must extend pyproject.toml so select/per-file-ignores "
-        "cannot drift from the advisory `ruff check .`"
-    )
-    include = config.get("include") or []
-    assert include, "ruff-seams.toml must name the seam files"
-    for pattern in include:
-        assert (ROOT / pattern).is_file(), f"seam file missing: {pattern}"
-
-    commands = _run_commands(_workflow("ci.yml"))
-    seam_runs = [c for c in commands if "ruff check" in c and "seams" in c]
-    assert seam_runs, "ci.yml must run ruff against the seam config"
-    assert all("--config ruff-seams.toml" in c for c in seam_runs)
-    # The hand-listed form must not return: no ruff invocation may carry the
-    # seam filenames as arguments.
-    assert not any("live_runner/__init__.py" in c for c in commands)
 
 
 def test_agent_workflows_skip_drafts_and_keep_free_model_defaults() -> None:

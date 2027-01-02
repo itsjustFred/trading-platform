@@ -95,9 +95,6 @@ tmp/
 # Kimchi runtime data (generiert, gross)
 .kimchi/
 
-# Graphify output (generiert, nicht versioniert)
-graphify-out/
-
 # Generierte Backtest-/Grid-Artefakte (lokal regenerieren; kuratierte
 # Fixtures liegen unter tests/fixtures/)
 *.trades.json
