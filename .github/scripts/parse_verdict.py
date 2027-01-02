@@ -99,9 +99,10 @@ _VERDICT_LINE = re.compile(r"^(?:#{1,6}\s+)?\**Verdict:")
 # or verdict word, a finding header's confidence field, the template's
 # outside-the-diff section, or a sign-off note inside other text.
 _RESULT_AFTER_VERDICT = re.compile(
-    r"Verdict:|^\W*(?i:verdict):|(?i:\bblockers?\b|\bshould-fix(?:es)?\b|\bchanges-requested\b"
-    r"|\bnoticed outside\b|\bhuman sign-off required\b|·\s*`?(?:confirmed|possible)\b)"
-    r"|\b(?:BLOCK|INCOMPLETE|NITs?)\b"
+    r"Verdict:|^\W*(?i:verdict):"
+    r"|(?i:\bblock(?:s|ed|ing|ers?)?\b|\bshould[- ]fix(?:es)?\b|\bchanges[- ]requested\b"
+    r"|\bincomplete\b|\bnits?\b|\bnoticed outside\b|\bhuman sign-off required\b"
+    r"|·\s*`?(?:confirmed|possible)\b)"
 )
 
 

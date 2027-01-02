@@ -967,7 +967,8 @@ def test_the_mid_run_quota_skip_reports_instead_of_failing(tmp_path) -> None:
                     f"{name}: reasoning after the verdict failed the step:\n{result.stderr}"
                 )
                 text = comment.read_text(encoding="utf-8")
-                assert "Verdict: PASS" in text and "Key trace" not in text
+                assert "Verdict: PASS" in text
+                assert "Key trace" not in text
                 assert "Key trace" in (runner_temp / stage / "comment.md.raw").read_text(
                     encoding="utf-8"
                 ), "the uploaded raw output lost the cut text"
