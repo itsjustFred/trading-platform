@@ -35,7 +35,6 @@ test("task types come from category and fall back to kind/source", () => {
   assert.equal(taskTypeLabel(task({ category: "resample" })), "Resample");
   assert.equal(taskCategory(task({ kind: "backtest" })), "backtest");
   assert.equal(taskCategory(task({ kind: "optimization" })), "optimization");
-  assert.equal(taskCategory(task({ kind: "agent_conversion" })), "optimization");
   assert.equal(taskCategory(task({ source: "resample" })), "resample");
   assert.equal(taskCategory(task({ kind: "data" })), "download");
   assert.equal(taskCategoryLabel("resample"), "Resample");

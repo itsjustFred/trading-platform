@@ -34,7 +34,6 @@ python -m uvicorn viewer.main:app --host 0.0.0.0 --port 5556 --no-access-log
 # Terminal 2:
 cd frontend && npm install && npm run dev
 # Open http://localhost:3000
-# Strategy Lab live conversion runs also require NVIDIA_API_KEY
 ```
 
 ## Dependency Reproducibility
@@ -95,11 +94,6 @@ python -m runner.cli run \
 
 # Saved backtests keep one equity point per day and no indicator series.
 # Add --equity-resolution full and/or --keep-indicators to keep them.
-
-# Use the Strategy Lab auto-conversion agent from the web UI
-# 1. Export NVIDIA_API_KEY
-# 2. Start the viewer
-# 3. Open http://localhost:5556/lab
 
 # Build data catalog
 python -m data_tools.catalog_builder -o "$DATA_DIR/catalog.json"
@@ -184,7 +178,6 @@ tests/               — Test suite
 | `VITE_SENTRY_TRACES_SAMPLE_RATE` | — | Optional frontend performance trace sample rate |
 | `UVICORN_HOST` | `0.0.0.0` | Recommended host for `python -m uvicorn viewer.main:app` |
 | `UVICORN_PORT` | `5556` | Recommended port for `python -m uvicorn viewer.main:app` |
-| `NVIDIA_API_KEY` | — | API key for the Strategy Lab auto-conversion agent via NVIDIA NIM |
 | `OPS_ALERT_WEBHOOK_URL` | — | Discord-compatible webhook for ops alerts from the live daemon (`ERROR`/`CRITICAL` records plus records carrying a `data.alert` marker). Empty disables alerting |
 | `OPS_ALERT_MAX_PER_MINUTE` | `12` | Ops alerts per sliding minute before overflow is dropped |
 | `OPS_ALERT_DEDUP_SECONDS` | `300` | Ops alerts with the same dedup key (alert marker or message template, scoped by account/deployment/symbol) inside this window are sent once |

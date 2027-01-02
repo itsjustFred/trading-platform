@@ -89,14 +89,13 @@ cover them.
 The module is registered in `sys.modules` under a name that is unique per file.
 Any new execution route for generated
 strategy files MUST call `runner.approval_gate.require_generated_strategy_approval`
-(or `runner.auto_agent.run_validated_backtest`) before importing or executing
-the module. Engine adapters and grid entry points re-check the approval as a
+before importing or executing the module. Engine adapters and grid entry points re-check the approval as a
 second layer (`require_generated_strategy_approval` in each adapter and
 `runner/backtest_grid.py`), which also re-runs the `codegen_safety` source
-screening — defence in depth; the auto-agent validation route runs the approved
-backtest in a subprocess with an allowlisted environment
-(`runner/agent_process.build_backtest_child_env` — no API keys) and a
-wall-clock timeout.
+screening — defence in depth. The platform no longer generates strategies itself;
+the gate covers any file that carries the generated marker or provenance. Backtest
+child processes get an allowlisted environment
+(`runner/backtest_child_env.py::build_backtest_child_env` — no API keys).
 
 ## Conventions worth knowing
 

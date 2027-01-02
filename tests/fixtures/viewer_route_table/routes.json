@@ -764,14 +764,6 @@
   "APIRoute"
  ],
  [
-  "/api/agent/convert",
-  [
-   "POST"
-  ],
-  "agent_convert",
-  "APIRoute"
- ],
- [
   "/api/data/dukascopy/genesis",
   [
    "GET"

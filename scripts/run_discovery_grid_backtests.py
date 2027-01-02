@@ -34,7 +34,7 @@ import import_origin as _guard
 
 _guard.ensure_own_checkout("run_discovery_grid_backtests")
 # --- end import-origin guard ---
-from runner.agent_process import build_backtest_child_env
+from runner.backtest_child_env import build_backtest_child_env
 from shared import ohlcv_store
 
 PROJECT_ROOT = Path(__file__).resolve().parents[1]

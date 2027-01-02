@@ -291,17 +291,12 @@ _ALLOWED: dict[str, dict[str, int]] = {
     "strategies/cross_asset_momentum/cross_asset_momentum.py": {
         "rolling@generate_signals": 2,
     },
-    "strategies/demo_agent/demo_agent.py": {"rolling@generate_signals": 2},
     "strategies/example_sma/example_sma.py": {"ewm@generate_signals": 2},
     "strategies/gold_momentum/gold_momentum.py": {"rolling@generate_signals": 2},
     "strategies/intraday_volatility_breakout/intraday_volatility_breakout.py": {
         "def:_mt5_atr": 1,
         "def:_wilder_atr": 1,
     },
-    "strategies/lab_generated_strategy/lab_generated_strategy.py": {
-        "ewm@generate_signals": 2,
-    },
-    "strategies/long_agent/long_agent.py": {"rolling@generate_signals": 2},
     "strategies/mean_reversion_rsi_bb/mean_reversion_rsi_bb.py": {
         "rolling@generate_signals": 1,
     },
@@ -326,7 +321,6 @@ _ALLOWED: dict[str, dict[str, int]] = {
     "strategies/ref_sma_cross_all_in/ref_sma_cross_all_in.py": {
         "rolling@generate_signals": 2,
     },
-    "strategies/retry_agent/retry_agent.py": {"rolling@generate_signals": 2},
     "strategies/risk_parity/risk_parity.py": {"rolling@generate_signals": 4},
     "strategies/sector_rotation/sector_rotation.py": {
         "rolling@generate_signals": 1,

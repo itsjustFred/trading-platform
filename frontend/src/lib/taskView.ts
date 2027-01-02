@@ -38,7 +38,7 @@ export function taskCategory(task: DataTaskStatusResponse): TaskCategory {
   const kind = asString(task.kind).toLowerCase();
   const source = asString(task.source).toLowerCase();
   if (kind === "backtest") return "backtest";
-  if (kind === "optimization" || kind === "agent_conversion") return "optimization";
+  if (kind === "optimization") return "optimization";
   if (source === "resample") return "resample";
   return "download";
 }

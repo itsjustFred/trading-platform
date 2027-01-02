@@ -2098,21 +2098,6 @@ export interface DataCacheInvalidationResponse {
   cache_stats: Record<string, unknown>;
 }
 
-export type AgentModelId =
-  | "moonshotai/kimi-k2.5"
-  | "meta/llama-3.3-70b-instruct"
-  | "deepseek-ai/deepseek-v3.2"
-  | "qwen/qwen2.5-coder-32b-instruct";
-
-export type AgentProviderId = "nim" | "copilot_sdk";
-
-export interface AgentConvertRequest {
-  code: string;
-  strategy_name?: string;
-  provider?: AgentProviderId;
-  model?: string;
-}
-
 export interface BacktestCompareStats {
   // null means the producer could not compute the metric; it must render as
   // unavailable, never as a measured zero.

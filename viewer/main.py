@@ -181,7 +181,7 @@ async def _prewarm_tasks_cache_background() -> None:
 @asynccontextmanager
 async def lifespan(app: FastAPI):
     # Modules that log through the plain root logger (``runner.optimizer``)
-    # reach the service's stderr and the strategy-conversion task logs only if
+    # reach the service's stderr and the optimization task logs only if
     # it is configured, and it is the entry point's job to do that.
     logging.basicConfig(level=logging.INFO, format="%(levelname)s  %(message)s")
     # ``get_logger`` creates the file lazily now (G28); uvicorn imports this

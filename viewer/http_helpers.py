@@ -800,7 +800,7 @@ def _task_category_from_kind_source(kind: Any, source: Any) -> str:
     source_key = str(source or "").strip().lower()
     if kind_key == "backtest":
         return "backtest"
-    if kind_key in {"optimization", "agent_conversion"}:
+    if kind_key == "optimization":
         return "optimization"
     if source_key == "resample":
         return "resample"

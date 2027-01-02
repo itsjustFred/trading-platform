@@ -3,9 +3,6 @@
 Seams under test:
 - ``runner.codegen_safety.screen_strategy_source``: static screening of
   generated strategy code before it is ever executed.
-- ``runner.auto_agent.run_auto_agent``: the human-review gate that keeps
-  generated code registry-inert until a hash-bound approval exists, plus the
-  failure cleanup that removes the last generated file when validation fails.
 """
 
 from __future__ import annotations

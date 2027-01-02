@@ -111,10 +111,8 @@ export default function App() {
               <Route path="/tasks" element={<TaskHubPage />} />
               <Route path="/logging" element={<LoggingPage />} />
               {/* "/logs" is the backend API prefix, not a page; redirect the
-                  obvious guess to the canonical logging route (#489). The old
-                  AI Lab route goes home: the lab left the UI. */}
+                  obvious guess to the canonical logging route (#489). */}
               <Route path="/logs" element={<Navigate to="/logging" replace />} />
-              <Route path="/lab" element={<Navigate to="/strategies" replace />} />
               <Route path="*" element={<NotFound />} />
             </Routes>
           </Suspense>

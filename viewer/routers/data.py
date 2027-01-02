@@ -4,7 +4,6 @@ from __future__ import annotations
 
 import asyncio
 import copy
-import os
 import sys
 import uuid
 from contextlib import suppress
@@ -13,7 +12,6 @@ from typing import Any
 
 from fastapi import (
     APIRouter,
-    BackgroundTasks,
     HTTPException,
     Query,
 )
@@ -25,18 +23,6 @@ symbol_router = APIRouter()
 
 router = APIRouter()
 
-
-AGENT_CONVERT_PROVIDER_NAMES: tuple[str, ...] = ("nim", "copilot_sdk")
-
-_queue_agent_task = _vh.legacy_viewer._queue_agent_task
-
-_launch_agent_task = _vh.legacy_viewer._launch_agent_task
-
-DEFAULT_MODEL_NAME = _vh.legacy_viewer.DEFAULT_MODEL_NAME
-
-SUPPORTED_MODEL_NAMES = _vh.legacy_viewer.SUPPORTED_MODEL_NAMES
-
-DEFAULT_LLM_PROVIDER_NAME = _vh.legacy_viewer.DEFAULT_LLM_PROVIDER_NAME
 
 _parse_symbol_list = _vh.legacy_viewer._parse_symbol_list
 
@@ -75,18 +61,6 @@ class DataHarvestRequest(SQLModel):
     symbol: str
     asset_class: str | None = None
     start: str | None = None
-
-class AgentConvertRequest(SQLModel):
-    code: str
-    strategy_name: str | None = None
-    engine: str | None = None
-    provider: str | None = None
-    model: str | None = None
-    symbols: list[str] | None = None
-    timeframe: str | None = None
-    start: str | None = None
-    end: str | None = None
-    capital: float = 100000.0
 
 class DataValidateRequest(SQLModel):
     symbol: str | None = None
@@ -257,66 +231,6 @@ def _manual_cache_invalidation_payload(
         "include_validation": include_validation,
         "cache_stats": _vh.cache_manager.get_cache_stats(),
     }
-
-@router.post(
-    "/api/agent/convert",
-    status_code=202,
-    responses={400: {"description": "Invalid conversion request"}},
-)
-async def agent_convert(payload: AgentConvertRequest, background_tasks: BackgroundTasks) -> dict[str, Any]:
-    code = str(payload.code or "")
-    if not code.strip():
-        raise HTTPException(status_code=400, detail="A non-empty 'code' field is required")
-
-    provider = str(payload.provider or "").strip().lower() or DEFAULT_LLM_PROVIDER_NAME
-    if provider not in AGENT_CONVERT_PROVIDER_NAMES:
-        raise HTTPException(status_code=400, detail=f"Unsupported provider '{provider}'")
-
-    model = str(payload.model or "").strip() or None
-    if provider == "nim":
-        model = model or DEFAULT_MODEL_NAME
-        if model not in SUPPORTED_MODEL_NAMES:
-            raise HTTPException(
-                status_code=400,
-                detail=f"Unsupported model '{model}' for provider '{provider}'",
-            )
-    elif provider == "copilot_sdk":
-        model = (
-            model
-            or str(os.getenv("COPILOT_SDK_MODEL") or "gpt-5-mini").strip()
-            or "gpt-5-mini"
-        )
-
-    # #318: refuse a removed engine at the edge — the background task would
-    # only fail later with a less actionable error.
-    engine = str(payload.engine or "").strip().lower() or None
-    if engine is not None and engine != "native":
-        raise HTTPException(
-            status_code=400,
-            detail=f"Unsupported engine '{engine}': only 'native' exists",
-        )
-
-    task_payload = {
-        "code": code,
-        "strategy_name": str(payload.strategy_name or "").strip() or None,
-        "engine": engine,
-        "provider": provider,
-        "model": model,
-        "symbols": (
-            [str(symbol).strip().upper() for symbol in payload.symbols if str(symbol).strip()]
-            if isinstance(payload.symbols, list)
-            else None
-        ),
-        "timeframe": str(payload.timeframe or "").strip().lower() or None,
-        "start": str(payload.start or "").strip() or None,
-        "end": str(payload.end or "").strip() or None,
-        "capital": payload.capital,
-    }
-
-    task_id = str(uuid.uuid4())
-    queued = _queue_agent_task(task_id, task_payload)
-    background_tasks.add_task(_launch_agent_task, task_id, task_payload)
-    return queued
 
 @router.get("/api/data/dukascopy/genesis")
 async def get_dukascopy_genesis(
